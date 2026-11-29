@@ -267,7 +267,7 @@ fn collect_dgpu(laptop_selected: bool) -> Option<DgpuStatus> {
             gnome: "unknown".to_string(),
             power: "-".to_string(),
             open_by: "-".to_string(),
-            advice: vec!["Run `sudo -v && chezmoi apply` to install /usr/local/libexec/dgpu-display.".to_string()],
+            advice: vec!["Run `dotfiles sync` to install /usr/local/libexec/dgpu-display.".to_string()],
         });
     }
     let (rc, out, err) = run_capture(DGPU_HELPER_PATH, &["status"]);
@@ -461,7 +461,7 @@ fn cmd_status(json_out: bool) -> Result<i32> {
 
 fn cmd_dgpu(action: DgpuAction) -> Result<i32> {
     if !Path::new(DGPU_HELPER_PATH).is_file() {
-        eprintln!("dotfiles host dgpu: {DGPU_HELPER_PATH} is missing; run 'sudo -v && chezmoi apply' on laptop.");
+        eprintln!("dotfiles host dgpu: {DGPU_HELPER_PATH} is missing; run 'dotfiles sync' on laptop.");
         return Ok(1);
     }
     let arg = match action {
@@ -599,7 +599,7 @@ fn cmd_logid(action: LogidAction) -> Result<i32> {
         }
         LogidAction::Restart => {
             if find_logid_bin().is_none() {
-                eprintln!("dotfiles host logid: logid is not installed; run 'sudo -v && chezmoi apply'.");
+                eprintln!("dotfiles host logid: logid is not installed; run 'dotfiles sync'.");
                 return Ok(1);
             }
             let status = Command::new("sudo")

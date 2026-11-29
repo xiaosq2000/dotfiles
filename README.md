@@ -45,7 +45,7 @@ else assumed.
 
 ## Day to day
 
-Checked on 2026-11-22. The unified `dotfiles` CLI (built in Rust under
+Checked on 2026-11-29. The unified `dotfiles` CLI (built in Rust under
 [cli/](cli/Cargo.toml) and installed via `mise` in the `core` bundle) wraps
 daily operations, dynamic Zsh tab completion (via `fzf-tab`), and an
 interactive Ratatui TUI:
@@ -53,7 +53,8 @@ interactive Ratatui TUI:
 ```sh
 dotfiles                            # interactive Ratatui TUI (6 tabs: Overview, Themes, Agents, Toolchain, Machines, Host)
 dotfiles doctor [--json]            # host health, drift, secrets, toolchain, agents, sandbox, and system/
-dotfiles sync [--update] [--dry-run] # chezmoi apply/update (--init + dirty-tree guard)
+dotfiles sync [--update] [--dry-run] [--no-sudo] [--no-initramfs]
+                                    # reconcile ~ and / (prompts sudo once when / changes) & verify
 dotfiles upgrade [--dry-run] [--now] [--only mise,pixi,fetch,sheldon,pi]
                                     # upgrade toolchains locally & run doctor (--now skips mise 24h cooldown)
 dotfiles machine [--list]           # describe this host or list known machines
@@ -459,20 +460,28 @@ and selected by bundles.
 `.chezmoiscripts/run_after_80-system-files.sh.tmpl` runs only on personal hosts
 with `sudo = true` and `manageSystem = true` (`laptop` and `workstation`);
 rootless hosts (`sicc`) and shared servers (`imrl`, whose root services live in
-`lab-infra`) skip cleanly. It deploys differing
-files, installs missing `system_packages` per entry via the distribution package
-manager (`apt-get`, `dnf`, `pacman`, or `zypper`) without aborting if one
-package is unavailable, and never asks for a password: without cached sudo it
-lists what is pending and exits 0. To install:
+`lab-infra`) skip cleanly. It deploys differing files, prunes files removed from
+`system/` via `/var/lib/dotfiles/managed-system-files` and
+[.chezmoidata/system.toml](.chezmoidata/system.toml) (strictly gated by an
+allowlist of managed prefixes), installs missing `system_packages` per entry via
+the distribution package manager (`apt-get`, `dnf`, `pacman`, or `zypper`),
+reloads affected daemons (`systemd`, `udev`, active `keyd` and `logid`), and
+rebuilds initramfs (`update-initramfs -u -k all`, falling back to `dracut`)
+whenever `/etc/udev/rules.d/`, `/etc/modprobe.d/`, or `/etc/dracut.conf.d/`
+changes.
+
+The script itself never prompts for a password: without cached sudo it lists
+what is pending and exits 0. On an interactive terminal, run `dotfiles sync` as
+your normal user (never `sudo dotfiles`):
 
 ```sh
-sudo -v && chezmoi apply
+dotfiles sync              # prints / plan and calls sudo -v once only if / has changes
+dotfiles sync --update     # pull latest commits first, then reconcile ~ and /
+dotfiles sync --dry-run    # preview ~ and / plan without modifying anything or prompting sudo
 ```
 
-It reloads systemd, udev, an active `keyd` daemon, and an active `logid` daemon,
-and enables installed units. Deleting a file from `system/` leaves the installed
-copy in place; `dotfiles doctor` audits `system/` drift, missing
-`system_packages`, and superseded `/usr/local/sbin/*` copies without sudo.
+`dotfiles doctor` audits `system/` drift, obsolete `/` files, manifest state,
+and missing `system_packages` without sudo.
 
 Manage personal host controls from the unified CLI or Tab 6 (`6 Host`) of `dotfiles`:
 

@@ -6,10 +6,12 @@ Split into three test classes so CI jobs can run the matching subset cleanly:
   - SecretHookChecks: local Gitleaks pre-commit/pre-push hook tests
 """
 
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 
@@ -54,6 +56,40 @@ class UnitChecks(unittest.TestCase):
             for pkg_id in bundle.get("system_packages", []):
                 self.assertIn(pkg_id, sys_pkgs, f"bundle {bundle_name} selects unknown system_package {pkg_id}")
 
+    def test_system_policy_schema_and_coverage(self):
+        policy = tomllib.loads((ROOT / ".chezmoidata/system.toml").read_text(encoding="utf-8"))["system_policy"]
+        manifest_path = policy.get("manifest_path", "")
+        self.assertTrue(isinstance(manifest_path, str) and manifest_path.startswith("/"))
+        prefixes = policy.get("allowed_prune_prefixes", [])
+        self.assertTrue(prefixes, "allowed_prune_prefixes must not be empty")
+        for prefix in prefixes:
+            self.assertTrue(isinstance(prefix, str) and prefix.startswith("/"), f"invalid prefix {prefix!r}")
+            self.assertNotIn("..", prefix, f"prefix must not contain ..: {prefix!r}")
+
+        def is_allowed(path: str) -> bool:
+            return any(
+                (path.startswith(p) and len(path) > len(p)) if p.endswith("/") else (path == p)
+                for p in prefixes
+            )
+
+        sys_dir = ROOT / "system"
+        for root_dir in sorted(p for p in sys_dir.iterdir() if p.is_dir()):
+            for src in sorted(root_dir.rglob("*")):
+                if not src.is_file():
+                    continue
+                rel = src.relative_to(root_dir).as_posix()
+                if "__pycache__/" in f"/{rel}" or rel.endswith((".pyc", ".pyo")):
+                    continue
+                dst = f"/{rel}"
+                self.assertTrue(
+                    is_allowed(dst),
+                    f"tracked system file {dst} is not covered by system_policy.allowed_prune_prefixes",
+                )
+
+        for entry in policy.get("superseded_files", []):
+            old_path = entry.get("path", "")
+            self.assertTrue(is_allowed(old_path), f"superseded_files entry {old_path!r} outside allowlist")
+
     def test_fetch_offline(self):
         _run_script([sys.executable, str(TESTS / "check_fetch.py")])
 
@@ -92,6 +128,64 @@ class UnitChecks(unittest.TestCase):
 class ChezmoiChecks(unittest.TestCase):
     def test_render_all_machines_and_themes(self):
         _run_script([sys.executable, str(TESTS / "check_render.py")])
+
+    def test_system_files_manifest_prune_guardrails(self):
+        with tempfile.TemporaryDirectory(prefix="dotfiles-sysprune-") as tmp:
+            root = Path(tmp)
+            allowed_dir = root / "allowed"
+            blocked_dir = root / "blocked"
+            allowed_dir.mkdir()
+            blocked_dir.mkdir()
+            safe_stale = allowed_dir / "obsolete.conf"
+            unsafe_file = blocked_dir / "keep.conf"
+            safe_stale.write_text("old\n", encoding="utf-8")
+            unsafe_file.write_text("keep\n", encoding="utf-8")
+
+            manifest = root / "managed-system-files"
+            manifest.write_text(
+                "\n".join([
+                    "# Managed by dotfiles (chezmoi system/)",
+                    str(safe_stale),
+                    str(unsafe_file),
+                    f"{allowed_dir}/../blocked/keep.conf",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+
+            override = {
+                "machine": "workstation",
+                "system_policy": {
+                    "manifest_path": str(manifest),
+                    "allowed_prune_prefixes": [f"{allowed_dir}/"],
+                    "superseded_files": [],
+                },
+            }
+            rendered = subprocess.check_output(
+                [
+                    "chezmoi", "--source", str(ROOT), "--no-tty",
+                    "--override-data", json.dumps(override),
+                    "execute-template", "--file",
+                    str(ROOT / ".chezmoiscripts/run_after_80-system-files.sh.tmpl"),
+                ],
+                text=True,
+            )
+            subprocess.run(["sh", "-n"], input=rendered, text=True, check=True)
+            subprocess.run(["shellcheck", "--severity=warning", "-"], input=rendered, text=True, check=True)
+            self.assertIn(f"sudo -n rm -f '{safe_stale}'", rendered)
+            self.assertNotIn(str(unsafe_file), rendered)
+            self.assertNotIn("keep.conf", rendered)
+
+            # DOTFILES_SKIP_SYSTEM=1 must exit 0 without modifying files.
+            skip_res = subprocess.run(
+                ["sh", "-s"],
+                input=rendered,
+                env={**os.environ, "DOTFILES_SKIP_SYSTEM": "1"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(skip_res.returncode, 0, skip_res.stderr)
+            self.assertTrue(safe_stale.exists())
 
     def test_git_xdg_config(self):
         _run_script([sys.executable, str(TESTS / "check_git_difftastic.py")])

@@ -113,7 +113,7 @@ fn keyd_enabled() -> Option<bool> {
 fn print_install_hint() {
     eprintln!("dotfiles host keymap: keyd is not installed.");
     eprintln!("Install and activate automatically on desktop hosts with:");
-    eprintln!("  sudo -v && chezmoi apply");
+    eprintln!("  dotfiles sync");
 }
 
 pub fn collect_report() -> KeymapReport {
@@ -196,7 +196,7 @@ fn cmd_status(json_out: bool) -> Result<i32> {
     }
 
     if !report.installed || !report.config_present || !report.polkit_rule_present {
-        println!("hint:          sudo -v && chezmoi apply");
+        println!("hint:          dotfiles sync");
     }
     Ok(0)
 }
@@ -275,7 +275,7 @@ fn cmd_set(enable: bool) -> Result<i32> {
     }
     if enable && !Path::new(KEYD_CONFIG_PATH).is_file() {
         eprintln!(
-            "dotfiles keymap: {KEYD_CONFIG_PATH} is missing; run 'sudo -v && chezmoi apply' first."
+            "dotfiles keymap: {KEYD_CONFIG_PATH} is missing; run 'dotfiles sync' first."
         );
         return Ok(1);
     }
@@ -312,7 +312,7 @@ fn cmd_reload() -> Result<i32> {
     }
     if !Path::new(KEYD_CONFIG_PATH).is_file() {
         eprintln!(
-            "dotfiles keymap: {KEYD_CONFIG_PATH} is missing; run 'sudo -v && chezmoi apply' first."
+            "dotfiles keymap: {KEYD_CONFIG_PATH} is missing; run 'dotfiles sync' first."
         );
         return Ok(1);
     }

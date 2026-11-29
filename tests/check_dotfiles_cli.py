@@ -205,4 +205,16 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     dyn_res = subprocess.run([*CMD, "__complete", "themes"], env=test_env, text=True, capture_output=True, check=True)
     assert "rose-pine:" in dyn_res.stdout
 
+    # `dotfiles sync --dry-run --no-externals` succeeds cleanly without prompting.
+    sync_help = subprocess.run([*CMD, "sync", "--help"], env=test_env, text=True, capture_output=True, check=True)
+    assert "--no-sudo" in sync_help.stdout and "--no-initramfs" in sync_help.stdout, sync_help.stdout
+    sync_dry = subprocess.run(
+        [*CMD, "sync", "--dry-run", "--no-externals"],
+        env=test_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert sync_dry.returncode == 0, sync_dry.stderr
+
 print(f"ok       Rust dotfiles CLI ({RUST_CLI}): help, doctor --json, loose-key detection, agent status, and completion pass")

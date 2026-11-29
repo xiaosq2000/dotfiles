@@ -451,6 +451,14 @@ fn render_overview(frame: &mut Frame, app: &App, p: TuiTheme, area: Rect) {
                 lines.push(kv("Missing Pkgs", &sys.missing_packages.len().to_string(), p));
                 lines.push(kv("Stale sbin", &sys.stale_sbin_files.len().to_string(), p));
                 lines.push(kv("Stale system", &sys.stale_system_files.len().to_string(), p));
+                lines.push(kv(
+                    "Manifest",
+                    if sys.manifest_needs_update { "needs update" } else { "synced" },
+                    p,
+                ));
+                if sys.needs_initramfs {
+                    lines.push(kv("Initramfs", "rebuild queued", p));
+                }
                 lines.push(Line::raw(""));
                 lines.push(section_heading("Findings", p));
                 if sys.issues.is_empty() {
@@ -1256,7 +1264,7 @@ fn render_host(frame: &mut Frame, app: &App, p: TuiTheme, area: Rect) {
                 lines.push(kv("Source", "system/desktop/etc/logid.cfg (shared desktop)", p));
                 lines.push(Line::raw(""));
                 lines.push(Line::from(Span::styled(
-                    "  Space/t/R: restart via sudo · e: edit logid.cfg · a: sudo apply",
+                    "  Space/t/R: restart via sudo · e: edit logid.cfg · a: dotfiles sync",
                     Style::default().fg(p.accent),
                 )));
             }
@@ -1291,7 +1299,7 @@ fn render_footer(frame: &mut Frame, app: &App, p: TuiTheme, area: Rect) {
         Tab::Agents => "j/k select agent · Enter/x jail dry-run · S skills · r refresh · q quit",
         Tab::Toolchain => "j/k select tool · U upgrade dry-run · u fetch outdated · f fetch sync · r refresh · q quit",
         Tab::Machines => "j/k select machine · 1-6/Tab switch · r refresh · ? help · q quit",
-        Tab::Host => "j/k control · Space/Enter/t toggle · R reload · e edit config · a sudo apply · r refresh · q quit",
+        Tab::Host => "j/k control · Space/Enter/t toggle · R reload · e edit config · a sync · r refresh · q quit",
     };
 
     let mut lines = vec![Line::from(vec![
@@ -1328,7 +1336,7 @@ fn render_help_modal(frame: &mut Frame, p: TuiTheme, area: Rect) {
         kv("Enter / p", "Themes: apply selected theme / dry-run diff", p),
         kv("Enter / x / S", "Agents: jail dry-run / skills", p),
         kv("U / u / f", "Toolchain: upgrade dry-run / fetch outdated / fetch sync", p),
-        kv("Space / R / e / a", "Host: toggle / reload / edit config / sudo apply", p),
+        kv("Space / R / e / a", "Host: toggle / reload / edit config / dotfiles sync", p),
         kv("? / Esc / q", "Toggle help / Quit", p),
     ];
     let modal = Paragraph::new(lines)

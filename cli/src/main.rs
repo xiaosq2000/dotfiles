@@ -70,17 +70,23 @@ enum Commands {
         action: Option<host::HostAction>,
     },
 
-    /// Apply or update dotfiles via chezmoi (inherits caller network environment)
+    /// Apply or update dotfiles via chezmoi, reconciling / via internal sudo when needed
     Sync {
-        /// Pull latest git changes before applying (`chezmoi update`)
+        /// Pull latest git changes before applying
         #[arg(long)]
         update: bool,
-        /// Show what would change without modifying ~
+        /// Show what would change (~ and /) without modifying anything or prompting sudo
         #[arg(long)]
         dry_run: bool,
         /// Skip external downloads during apply
         #[arg(long)]
         no_externals: bool,
+        /// Skip / system-files reconciliation even if sudo is available
+        #[arg(long)]
+        no_sudo: bool,
+        /// Skip initramfs rebuild when udev/modprobe/dracut rules change
+        #[arg(long)]
+        no_initramfs: bool,
     },
 
     /// Upgrade managed toolchains locally (mise, pixi, fetch, sheldon, pi)
@@ -247,6 +253,17 @@ _dotfiles_dynamic_upgrade() {
 
 fn run() -> anyhow::Result<i32> {
     let cli = Cli::parse();
+    let allow_root = matches!(
+        cli.command,
+        Some(Commands::Completion { .. }) | Some(Commands::InternalComplete { .. })
+    );
+    if !allow_root && commands::is_running_as_root() {
+        eprintln!("dotfiles: refusing to run as root.");
+        eprintln!(
+            "Run `dotfiles` as your normal user instead — `dotfiles sync` and `dotfiles host` invoke `sudo` internally only for `/` operations."
+        );
+        return Ok(1);
+    }
     match cli.command {
         None => {
             if io::stdout().is_terminal() && io::stdin().is_terminal() {
@@ -272,7 +289,15 @@ fn run() -> anyhow::Result<i32> {
             update,
             dry_run,
             no_externals,
-        }) => commands::cmd_sync(update, dry_run, no_externals),
+            no_sudo,
+            no_initramfs,
+        }) => commands::cmd_sync(commands::SyncOptions {
+            update,
+            dry_run,
+            no_externals,
+            no_sudo,
+            no_initramfs,
+        }),
         Some(Commands::Upgrade { args }) => {
             commands::exec_helper("upgrade-toolchain.py", &args)
         }
@@ -398,5 +423,112 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn system_prune_allowlist_and_manifest_planning() {
+        use crate::doctor::{
+            format_expected_manifest, is_prune_path_allowed, parse_manifest_entries,
+            path_triggers_initramfs, plan_prune_paths,
+        };
+        use crate::model::{SupersededFileSpec, SystemPolicy};
+        use std::collections::BTreeSet;
+
+        let prefixes = vec![
+            "/etc/systemd/system/".to_string(),
+            "/etc/udev/rules.d/".to_string(),
+            "/etc/logid.cfg".to_string(),
+            "/usr/local/sbin/".to_string(),
+        ];
+
+        assert!(is_prune_path_allowed("/etc/udev/rules.d/99-old.rules", &prefixes));
+        assert!(is_prune_path_allowed("/etc/logid.cfg", &prefixes));
+        assert!(!is_prune_path_allowed("/etc/logid.cfg.bak", &prefixes));
+        assert!(!is_prune_path_allowed("/etc/udev/rules.d/", &prefixes));
+        assert!(!is_prune_path_allowed("/etc/passwd", &prefixes));
+        assert!(!is_prune_path_allowed(
+            "/etc/systemd/system/../../etc/passwd",
+            &prefixes
+        ));
+        assert!(!is_prune_path_allowed("etc/udev/rules.d/a.rules", &prefixes));
+
+        let manifest = format_expected_manifest(&[
+            "/etc/keyd/default.conf".to_string(),
+            "/etc/systemd/system/logid.service".to_string(),
+        ]);
+        assert_eq!(
+            parse_manifest_entries(&manifest),
+            vec![
+                "/etc/keyd/default.conf".to_string(),
+                "/etc/systemd/system/logid.service".to_string(),
+            ]
+        );
+
+        let desired: BTreeSet<String> = ["/etc/systemd/system/logid.service".to_string()]
+            .into_iter()
+            .collect();
+        let old_manifest = vec![
+            "/etc/systemd/system/logid.service".to_string(),
+            "/etc/udev/rules.d/99-removed.rules".to_string(),
+            "/etc/passwd".to_string(),
+            "/etc/udev/rules.d/99-already-gone.rules".to_string(),
+        ];
+        let policy = SystemPolicy {
+            manifest_path: "/var/lib/dotfiles/managed-system-files".to_string(),
+            allowed_prune_prefixes: prefixes,
+            superseded_files: vec![
+                SupersededFileSpec {
+                    path: "/etc/systemd/system/logid.service.d/bluetooth.conf".to_string(),
+                    replaced_by: Some("/etc/systemd/system/logid.service".to_string()),
+                },
+                SupersededFileSpec {
+                    path: "/usr/local/sbin/bt-autoenable".to_string(),
+                    replaced_by: Some("/usr/local/libexec/bt-autoenable".to_string()),
+                },
+            ],
+        };
+        let on_disk: BTreeSet<&str> = [
+            "/etc/udev/rules.d/99-removed.rules",
+            "/etc/passwd",
+            "/etc/systemd/system/logid.service.d/bluetooth.conf",
+            "/usr/local/sbin/bt-autoenable",
+        ]
+        .into_iter()
+        .collect();
+        let planned = plan_prune_paths(&desired, &old_manifest, &policy, |p| on_disk.contains(p));
+        assert_eq!(
+            planned,
+            vec![
+                "/etc/systemd/system/logid.service.d/bluetooth.conf".to_string(),
+                "/etc/udev/rules.d/99-removed.rules".to_string(),
+            ]
+        );
+
+        assert!(path_triggers_initramfs("/etc/udev/rules.d/99-old.rules"));
+        assert!(path_triggers_initramfs("/etc/modprobe.d/nvidia-pm.conf"));
+        assert!(path_triggers_initramfs("/etc/dracut.conf.d/custom.conf"));
+        assert!(!path_triggers_initramfs("/etc/systemd/system/logid.service"));
+    }
+
+    #[test]
+    fn sync_sudo_prompt_and_euid_guards() {
+        use crate::commands::{parse_proc_status_euid, should_prompt_sudo};
+
+        assert!(should_prompt_sudo(true, false, false, false));
+        assert!(!should_prompt_sudo(false, false, false, false));
+        assert!(!should_prompt_sudo(true, true, false, false));
+        assert!(!should_prompt_sudo(true, false, true, false));
+        assert!(!should_prompt_sudo(true, false, false, true));
+
+        assert_eq!(parse_proc_status_euid("Name:\tdotfiles\nUid:\t0\t0\t0\t0\n"), Some(0));
+        assert_eq!(
+            parse_proc_status_euid("Name:\tdotfiles\nUid:\t1000\t1000\t1000\t1000\n"),
+            Some(1000)
+        );
+        assert_eq!(
+            parse_proc_status_euid("Name:\tdotfiles\nUid:\t1000\t0\t0\t0\n"),
+            Some(0)
+        );
+        assert_eq!(parse_proc_status_euid("Name:\tdotfiles\n"), None);
     }
 }

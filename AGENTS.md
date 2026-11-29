@@ -169,14 +169,25 @@ apply before any file is written.
 
 ## Files outside ~
 
-`system/<bundle>/` (for shared bundle hosts such as `system/desktop/`) and
-`system/<machine>/` (which overrides shared paths) hold root-owned files at
-their paths under `/`, and `.chezmoiscripts/run_after_80-system-files.sh.tmpl`
-installs the ones that differ plus missing `[system_packages.*]` from
-`.chezmoidata/tools.toml` with `sudo -n` only on personal hosts with
-`sudo = true` and `manageSystem = true` (`laptop` and `workstation`; shared
-lab servers like `imrl` manage `/` in `lab-infra`). An agent's apply has no
-sudo and only lists them, so ask the user to run `sudo -v && chezmoi apply`.
+Checked on 2026-11-29. `system/<bundle>/` (for shared bundle hosts such as
+`system/desktop/`) and `system/<machine>/` (which overrides shared paths) hold
+root-owned files at their paths under `/`.
+`.chezmoiscripts/run_after_80-system-files.sh.tmpl` is the single execution
+engine on personal hosts with `sudo = true` and `manageSystem = true` (`laptop`
+and `workstation`; shared lab servers like `imrl` manage `/` in `lab-infra`):
+it installs differing files, prunes obsolete files via the managed-file manifest
+(`/var/lib/dotfiles/managed-system-files`) and `.chezmoidata/system.toml`,
+installs missing `[system_packages.*]` from `.chezmoidata/tools.toml`, reloads
+affected daemons, and rebuilds initramfs (`update-initramfs -u -k all`, falling
+back to `dracut`) when `/etc/udev/rules.d/`, `/etc/modprobe.d/`, or
+`/etc/dracut.conf.d/` changes.
+
+Run `dotfiles sync` as the normal user (never `sudo dotfiles`): on an
+interactive terminal outside `agent-jail`/CI it prints the `/` plan, calls
+`sudo -v` once only when `/` changes are pending, runs `chezmoi apply`, and
+verifies convergence. An agent's `chezmoi apply` or `dotfiles sync` never
+prompts for `sudo` and only lists pending `/` changes, so ask the user to run
+`dotfiles sync` (or `sudo -v && chezmoi apply`).
 
 - chezmoi's name prefixes do not apply there. Files install verbatim as root,
   0755 if executable in git, else 0644.
@@ -185,12 +196,15 @@ sudo and only lists them, so ask the user to run `sudo -v && chezmoi apply`.
   entry points converge on `dotfiles host`.
 - Keep every file world-readable, because the comparison and `dotfiles doctor`
   run as the user.
-- Deleting a file there leaves the installed copy; remove it by hand
-  (`dotfiles doctor` flags superseded `/usr/local/sbin/*` files once their
-  `/usr/local/libexec/*` replacements are installed).
+- Removing or renaming a file under `system/` is pruned automatically on the
+  next privileged `dotfiles sync` / `chezmoi apply` via
+  `/var/lib/dotfiles/managed-system-files`, gated by
+  `system_policy.allowed_prune_prefixes` in `.chezmoidata/system.toml`. Add any
+  new root directory prefix to `allowed_prune_prefixes` (enforced by CI).
 - Do not track a file a program rewrites: `/etc/udev/rules.d/61-dgpu-display-off.rules`
-  (dGPU setting) and `/var/lib/dotfiles/battery-full` (persistent 100% battery
-  override) are runtime state, not tracked source files.
+  (dGPU setting), `/var/lib/dotfiles/battery-full` (persistent 100% battery
+  override), and `/var/lib/dotfiles/managed-system-files` (reconciliation
+  manifest) are runtime state, not tracked source files.
 
 ## Commits and writing
 

@@ -1,8 +1,88 @@
-use crate::doctor::{build_snapshot, home_dir, load_chezmoi_data, print_doctor_pretty, run_capture, which};
+use crate::doctor::{
+    build_snapshot, home_dir, inspect_system_plan, load_chezmoi_data, print_doctor_pretty,
+    run_capture, which,
+};
+use crate::model::SystemCheck;
 use anyhow::{Result, bail};
 use std::env;
+use std::fs;
+use std::io::{self, IsTerminal};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SyncOptions {
+    pub update: bool,
+    pub dry_run: bool,
+    pub no_externals: bool,
+    pub no_sudo: bool,
+    pub no_initramfs: bool,
+}
+
+pub fn parse_proc_status_euid(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut cols = rest.split_whitespace();
+            let _real = cols.next()?;
+            let effective = cols.next()?;
+            return effective.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+pub fn is_running_as_root() -> bool {
+    if let Ok(status) = fs::read_to_string("/proc/self/status")
+        && let Some(euid) = parse_proc_status_euid(&status)
+    {
+        return euid == 0;
+    }
+    if env::var("EUID").as_deref() == Ok("0") {
+        return true;
+    }
+    run_capture("id", &["-u"]).1 == "0"
+}
+
+pub fn should_prompt_sudo(
+    is_tty: bool,
+    no_sudo: bool,
+    in_agent_jail: bool,
+    in_ci: bool,
+) -> bool {
+    is_tty && !no_sudo && !in_agent_jail && !in_ci
+}
+
+fn sudo_cached() -> bool {
+    which("sudo").is_some() && run_capture("sudo", &["-n", "true"]).0 == 0
+}
+
+fn print_system_plan(plan: &SystemCheck, no_initramfs: bool, dry_run: bool) {
+    let header = if dry_run {
+        "dotfiles sync: [dry-run] pending / changes:"
+    } else {
+        "dotfiles sync: pending / changes:"
+    };
+    println!("{header}");
+    for path in &plan.drifted_files {
+        println!("  install   {path}");
+    }
+    for path in &plan.prune_files {
+        println!("  remove    {path}");
+    }
+    for pkg in &plan.missing_packages {
+        println!("  package   {pkg}");
+    }
+    if plan.manifest_needs_update {
+        println!("  manifest  {}", plan.manifest_path);
+    }
+    if plan.needs_initramfs {
+        if no_initramfs {
+            println!("  initramfs skipped (--no-initramfs)");
+        } else {
+            println!("  initramfs rebuild via update-initramfs -u -k all (or dracut)");
+        }
+    }
+}
 
 pub fn exec_helper(name: &str, args: &[String]) -> Result<i32> {
     let binary = home_dir().join(".local/libexec/dotfiles").join(name);
@@ -28,19 +108,20 @@ pub fn cmd_doctor(json_out: bool) -> Result<i32> {
     Ok(if snap.report.status == "error" { 1 } else { 0 })
 }
 
-pub fn cmd_sync(update: bool, dry_run: bool, no_externals: bool) -> Result<i32> {
+pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
     if which("chezmoi").is_none() {
         bail!("chezmoi not found on PATH");
     }
-    if update {
+    if opts.update {
         let (src_rc, src, _) = run_capture("chezmoi", &["source-path"]);
         if src_rc == 0 && !src.is_empty() && which("git").is_some() {
-            let (in_git, _, _) = run_capture("git", &["-C", &src, "rev-parse", "--is-inside-work-tree"]);
+            let (in_git, _, _) =
+                run_capture("git", &["-C", &src, "rev-parse", "--is-inside-work-tree"]);
             if in_git == 0 {
                 let (st_rc, dirty, _) = run_capture("git", &["-C", &src, "status", "--porcelain"]);
                 if st_rc == 0 && !dirty.is_empty() {
                     let lines: Vec<&str> = dirty.lines().collect();
-                    if dry_run {
+                    if opts.dry_run {
                         eprintln!(
                             "dotfiles sync: warning: source repo ({src}) has {} uncommitted change(s):",
                             lines.len()
@@ -57,7 +138,7 @@ pub fn cmd_sync(update: bool, dry_run: bool, no_externals: bool) -> Result<i32> 
                     if lines.len() > 10 {
                         eprintln!("  ... ({} more)", lines.len() - 10);
                     }
-                    if !dry_run {
+                    if !opts.dry_run {
                         eprintln!(
                             "Run `git -C {src} status` to inspect, then commit/stash/clean them before retrying `dotfiles sync --update`."
                         );
@@ -74,21 +155,122 @@ pub fn cmd_sync(update: bool, dry_run: bool, no_externals: bool) -> Result<i32> 
                 }
             }
         }
+
+        if !opts.dry_run {
+            let pull_status = Command::new("chezmoi")
+                .args(["update", "--apply=false", "--init"])
+                .status()?;
+            if !pull_status.success() {
+                return Ok(pull_status.code().unwrap_or(1));
+            }
+        }
     }
-    let mut args = vec![if update { "update" } else { "apply" }];
-    if update {
-        args.push("--init");
+
+    let plan = inspect_system_plan();
+    let system_pending = matches!(&plan, Ok(p) if p.has_pending_changes());
+    if let Ok(p) = &plan
+        && p.has_pending_changes()
+    {
+        print_system_plan(p, opts.no_initramfs, opts.dry_run);
     }
-    if dry_run {
+
+    if opts.dry_run {
+        let mut args = vec![if opts.update { "update" } else { "apply" }];
+        if opts.update {
+            args.push("--init");
+        }
         args.push("--dry-run");
         args.push("--verbose");
+        if opts.no_externals {
+            args.push("--exclude");
+            args.push("externals");
+        }
+        let status = Command::new("chezmoi")
+            .args(&args)
+            .env("DOTFILES_SKIP_SYSTEM", "1")
+            .status()?;
+        return Ok(status.code().unwrap_or(1));
     }
-    if no_externals {
-        args.push("--exclude");
-        args.push("externals");
+
+    let mut system_will_skip = opts.no_sudo;
+    if system_pending {
+        let in_agent_jail = env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1");
+        let in_ci = env::var_os("CI").is_some_and(|v| !v.is_empty());
+        let is_tty = io::stdin().is_terminal();
+
+        if opts.no_sudo {
+            eprintln!("dotfiles sync: skipping / changes (--no-sudo).");
+        } else if sudo_cached() {
+            // Sudo timestamp is already active; proceed without another prompt.
+        } else if should_prompt_sudo(is_tty, opts.no_sudo, in_agent_jail, in_ci) {
+            if which("sudo").is_none() {
+                eprintln!("dotfiles sync: sudo not found on PATH; / changes will be skipped.");
+                system_will_skip = true;
+            } else {
+                eprintln!("dotfiles sync: authenticating with sudo for / changes...");
+                let auth_status = Command::new("sudo").arg("-v").status()?;
+                if !auth_status.success() {
+                    eprintln!("dotfiles sync: sudo authentication failed or cancelled; aborting.");
+                    return Ok(auth_status.code().unwrap_or(1));
+                }
+            }
+        } else {
+            eprintln!(
+                "dotfiles sync: non-interactive environment without cached sudo; / changes will be skipped."
+            );
+            system_will_skip = true;
+        }
     }
-    let status = Command::new("chezmoi").args(&args).status()?;
-    Ok(status.code().unwrap_or(1))
+
+    let mut apply_cmd = Command::new("chezmoi");
+    apply_cmd.arg("apply");
+    if opts.no_externals {
+        apply_cmd.args(["--exclude", "externals"]);
+    }
+    if opts.no_sudo {
+        apply_cmd.env("DOTFILES_SKIP_SYSTEM", "1");
+    }
+    if opts.no_initramfs {
+        apply_cmd.env("DOTFILES_SKIP_INITRAMFS", "1");
+    }
+    let apply_status = apply_cmd.status()?;
+    if !apply_status.success() {
+        return Ok(apply_status.code().unwrap_or(1));
+    }
+
+    let mut verify_cmd = Command::new("chezmoi");
+    verify_cmd.arg("verify");
+    if system_will_skip && system_pending {
+        if opts.no_externals {
+            verify_cmd.args(["--exclude", "externals,scripts"]);
+        } else {
+            verify_cmd.args(["--exclude", "scripts"]);
+        }
+    } else if opts.no_externals {
+        verify_cmd.args(["--exclude", "externals"]);
+    }
+    let verify_status = verify_cmd.status()?;
+    if !verify_status.success() {
+        eprintln!("dotfiles sync: `chezmoi verify` reported remaining drift.");
+        return Ok(verify_status.code().unwrap_or(1));
+    }
+
+    if system_will_skip && system_pending {
+        println!(
+            "dotfiles sync: ~ verified (pending / changes skipped; run `dotfiles sync` on an interactive terminal)."
+        );
+    } else if matches!(&plan, Ok(p) if !p.skipped) {
+        if matches!(inspect_system_plan(), Ok(post) if post.has_pending_changes()) {
+            eprintln!(
+                "dotfiles sync: ~ verified, but some / items remain pending (run `dotfiles doctor` for details)."
+            );
+        } else {
+            println!("dotfiles sync: verified (~ and / converged).");
+        }
+    } else {
+        println!("dotfiles sync: verified (~ converged).");
+    }
+    Ok(0)
 }
 
 pub fn cmd_check() -> Result<i32> {
@@ -113,7 +295,7 @@ pub fn cmd_check() -> Result<i32> {
 }
 
 pub fn cmd_bootstrap() -> Result<i32> {
-    let rc = cmd_sync(false, false, false)?;
+    let rc = cmd_sync(SyncOptions::default())?;
     if rc != 0 {
         return Ok(rc);
     }

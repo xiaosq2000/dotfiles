@@ -1,0 +1,49 @@
+# Declarative policy for root-owned files under / managed from system/.
+# Read by both .chezmoiscripts/run_after_80-system-files.sh.tmpl and
+# cli/src/doctor.rs (via `chezmoi data --format json`) so apply, sync, and
+# doctor share a single source of truth.
+# Checked on 2026-11-29.
+
+[system_policy]
+manifest_path = "/var/lib/dotfiles/managed-system-files"
+
+# Allowlisted prefixes under / that automatic manifest or legacy pruning may
+# remove. Entries ending in `/` match files beneath that directory; entries
+# without a trailing `/` match that exact path. Paths containing `..` are
+# always refused.
+allowed_prune_prefixes = [
+    "/etc/systemd/system/",
+    "/etc/udev/rules.d/",
+    "/etc/modprobe.d/",
+    "/etc/dracut.conf.d/",
+    "/etc/keyd/",
+    "/etc/logid.cfg",
+    "/etc/polkit-1/rules.d/",
+    "/usr/share/polkit-1/rules.d/",
+    "/usr/local/libexec/",
+    "/usr/local/sbin/",
+    "/usr/local/bin/",
+]
+
+# Historical files removed from system/ before the managed-file manifest
+# existed. `replaced_by` scopes each entry so only hosts managing the
+# replacement prune it.
+[[system_policy.superseded_files]]
+path = "/usr/local/sbin/bt-autoenable"
+replaced_by = "/usr/local/libexec/bt-autoenable"
+
+[[system_policy.superseded_files]]
+path = "/usr/local/sbin/power-tunables"
+replaced_by = "/usr/local/libexec/power-tunables"
+
+[[system_policy.superseded_files]]
+path = "/usr/local/sbin/dgpu-display"
+replaced_by = "/usr/local/libexec/dgpu-display"
+
+[[system_policy.superseded_files]]
+path = "/etc/udev/rules.d/99-logid-restart.rules"
+replaced_by = "/etc/systemd/system/logid.service"
+
+[[system_policy.superseded_files]]
+path = "/etc/systemd/system/logid.service.d/bluetooth.conf"
+replaced_by = "/etc/systemd/system/logid.service"

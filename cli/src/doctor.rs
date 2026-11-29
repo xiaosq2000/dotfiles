@@ -1,7 +1,7 @@
 use crate::model::{
-    AgentEntry, AgentsCheck, ChezmoiCheck, ChezmoiData, DoctorChecks, DoctorReport,
-    FetchItemStatus, FullSnapshot, LooseKey, PolicyFile, SecretsCheck, ShellGitCheck,
-    SystemCheck, ToolchainCheck,
+    AgentEntry, AgentsCheck, ChezmoiCheck, ChezmoiData, DEFAULT_SYSTEM_MANIFEST_PATH,
+    DoctorChecks, DoctorReport, FetchItemStatus, FullSnapshot, LooseKey, PolicyFile,
+    SecretsCheck, ShellGitCheck, SystemCheck, SystemPolicy, ToolchainCheck,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -688,16 +688,79 @@ fn load_fetch_items(home: &Path, bundles: &[String], data: Option<&ChezmoiData>)
     items
 }
 
-const MIGRATED_SBIN_TO_LIBEXEC: [(&str, &str); 3] = [
-    ("/usr/local/sbin/bt-autoenable", "/usr/local/libexec/bt-autoenable"),
-    ("/usr/local/sbin/power-tunables", "/usr/local/libexec/power-tunables"),
-    ("/usr/local/sbin/dgpu-display", "/usr/local/libexec/dgpu-display"),
-];
+pub fn is_prune_path_allowed(path: &str, allowed_prefixes: &[String]) -> bool {
+    if !path.starts_with('/')
+        || path == ".."
+        || path.contains("/../")
+        || path.ends_with("/..")
+    {
+        return false;
+    }
+    allowed_prefixes.iter().any(|prefix| {
+        if prefix.ends_with('/') {
+            path.starts_with(prefix) && path.len() > prefix.len()
+        } else {
+            path == prefix
+        }
+    })
+}
 
-const SUPERSEDED_SYSTEM_FILES: [(&str, &str); 2] = [
-    ("/etc/udev/rules.d/99-logid-restart.rules", "/etc/systemd/system/logid.service"),
-    ("/etc/systemd/system/logid.service.d/bluetooth.conf", "/etc/systemd/system/logid.service"),
-];
+pub fn parse_manifest_entries(contents: &str) -> Vec<String> {
+    contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(ToString::to_string)
+        .collect()
+}
+
+pub fn format_expected_manifest(desired_paths: &[String]) -> String {
+    let mut lines = Vec::with_capacity(desired_paths.len() + 1);
+    lines.push("# Managed by dotfiles (chezmoi system/)".to_string());
+    lines.extend(desired_paths.iter().cloned());
+    format!("{}\n", lines.join("\n"))
+}
+
+pub fn path_triggers_initramfs(path: &str) -> bool {
+    path.starts_with("/etc/udev/rules.d/")
+        || path.starts_with("/etc/modprobe.d/")
+        || path.starts_with("/etc/dracut.conf.d/")
+}
+
+pub fn plan_prune_paths<F>(
+    desired: &BTreeSet<String>,
+    manifest_entries: &[String],
+    policy: &SystemPolicy,
+    mut exists_non_dir: F,
+) -> Vec<String>
+where
+    F: FnMut(&str) -> bool,
+{
+    let mut candidates = BTreeSet::new();
+    for old in manifest_entries {
+        if !desired.contains(old) {
+            candidates.insert(old.clone());
+        }
+    }
+    for spec in &policy.superseded_files {
+        if spec.path.is_empty() || desired.contains(&spec.path) {
+            continue;
+        }
+        let scope_matches = spec
+            .replaced_by
+            .as_deref()
+            .is_none_or(|rep| rep.is_empty() || desired.contains(rep));
+        if scope_matches {
+            candidates.insert(spec.path.clone());
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|cand| {
+            is_prune_path_allowed(cand, &policy.allowed_prune_prefixes) && exists_non_dir(cand)
+        })
+        .collect()
+}
 
 fn walk_system_root(root: &Path, cur: &Path, out: &mut BTreeMap<String, (PathBuf, u32)>) {
     let Ok(entries) = fs::read_dir(cur) else {
@@ -733,6 +796,14 @@ fn walk_system_root(root: &Path, cur: &Path, out: &mut BTreeMap<String, (PathBuf
 }
 
 fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemCheck {
+    let default_policy = SystemPolicy::default();
+    let policy = data.map(|d| &d.system_policy).unwrap_or(&default_policy);
+    let manifest_path = if policy.manifest_path.is_empty() {
+        DEFAULT_SYSTEM_MANIFEST_PATH.to_string()
+    } else {
+        policy.manifest_path.clone()
+    };
+
     if !chezmoi.sudo || !chezmoi.manage_system {
         let reason = if !chezmoi.sudo {
             "rootless host"
@@ -749,6 +820,10 @@ fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemChe
             missing_packages: Vec::new(),
             stale_sbin_files: Vec::new(),
             stale_system_files: Vec::new(),
+            prune_files: Vec::new(),
+            manifest_path,
+            manifest_needs_update: false,
+            needs_initramfs: false,
             issues: Vec::new(),
         };
     }
@@ -769,6 +844,20 @@ fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemChe
             walk_system_root(&machine_root, &machine_root, &mut merged);
         }
     }
+
+    let desired_paths: Vec<String> = merged.keys().cloned().collect();
+    let desired_set: BTreeSet<String> = desired_paths.iter().cloned().collect();
+    let expected_manifest = format_expected_manifest(&desired_paths);
+
+    let (manifest_needs_update, manifest_entries) =
+        match (fs::metadata(&manifest_path), fs::read_to_string(&manifest_path)) {
+            (Ok(meta), Ok(cur)) if meta.is_file() => {
+                let needs =
+                    cur != expected_manifest || (meta.permissions().mode() & 0o777) != 0o644;
+                (needs, parse_manifest_entries(&cur))
+            }
+            _ => (true, Vec::new()),
+        };
 
     let mut drifted_files = Vec::new();
     for (dst, (src, expected_mode)) in &merged {
@@ -808,47 +897,54 @@ fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemChe
         }
     }
 
-    let mut stale_sbin_files = Vec::new();
-    for (old_sbin, new_libexec) in MIGRATED_SBIN_TO_LIBEXEC {
-        if merged.contains_key(new_libexec)
-            && Path::new(new_libexec).is_file()
-            && Path::new(old_sbin).exists()
-        {
-            stale_sbin_files.push(old_sbin.to_string());
-        }
-    }
+    let prune_files = plan_prune_paths(&desired_set, &manifest_entries, policy, |p| {
+        fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir())
+    });
+    let stale_sbin_files: Vec<String> = prune_files
+        .iter()
+        .filter(|p| p.starts_with("/usr/local/sbin/"))
+        .cloned()
+        .collect();
+    let stale_system_files: Vec<String> = prune_files
+        .iter()
+        .filter(|p| !p.starts_with("/usr/local/sbin/"))
+        .cloned()
+        .collect();
 
-    let mut stale_system_files = Vec::new();
-    for (old_path, replacement) in SUPERSEDED_SYSTEM_FILES {
-        if merged.contains_key(replacement) && Path::new(old_path).exists() {
-            stale_system_files.push(old_path.to_string());
-        }
-    }
+    let needs_initramfs = drifted_files
+        .iter()
+        .chain(prune_files.iter())
+        .any(|p| path_triggers_initramfs(p));
 
     let mut issues = Vec::new();
     if !drifted_files.is_empty() {
         issues.push(format!(
-            "{} system/ file(s) differ from / (run `sudo -v && chezmoi apply`): {}",
+            "{} system/ file(s) differ from / (run `dotfiles sync`): {}",
             drifted_files.len(),
             drifted_files.join(", ")
         ));
     }
     if !missing_packages.is_empty() {
         issues.push(format!(
-            "missing system_packages (run `sudo -v && chezmoi apply`): {}",
+            "missing system_packages (run `dotfiles sync`): {}",
             missing_packages.join(", ")
         ));
     }
     if !stale_sbin_files.is_empty() {
         issues.push(format!(
-            "superseded /usr/local/sbin files remain; remove with `sudo rm -f {}`",
-            stale_sbin_files.join(" ")
+            "superseded /usr/local/sbin file(s) remain (run `dotfiles sync` to remove): {}",
+            stale_sbin_files.join(", ")
         ));
     }
     if !stale_system_files.is_empty() {
         issues.push(format!(
-            "superseded system files remain; remove with `sudo rm -f {}` (then reload udev/systemd)",
-            stale_system_files.join(" ")
+            "obsolete system file(s) remain under / (run `dotfiles sync` to remove): {}",
+            stale_system_files.join(", ")
+        ));
+    }
+    if manifest_needs_update {
+        issues.push(format!(
+            "managed system manifest needs update: {manifest_path} (run `dotfiles sync`)"
         ));
     }
 
@@ -863,8 +959,35 @@ fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemChe
         missing_packages,
         stale_sbin_files,
         stale_system_files,
+        prune_files,
+        manifest_path,
+        manifest_needs_update,
+        needs_initramfs,
         issues,
     }
+}
+
+pub fn inspect_system_plan() -> Result<SystemCheck, String> {
+    let data = load_chezmoi_data()?;
+    let m_info = data.machines.get(&data.machine);
+    let bundles = m_info.map(|m| m.bundles.clone()).unwrap_or_default();
+    let sudo = m_info.map(|m| m.sudo).unwrap_or(false);
+    let manage_system = m_info.map(|m| m.manage_system).unwrap_or(false);
+    let (src_rc, src_out, _) = run_capture("chezmoi", &["source-path"]);
+    let chezmoi = ChezmoiCheck {
+        status: "ok".to_string(),
+        detail: None,
+        machine: Some(data.machine.clone()),
+        description: None,
+        theme: None,
+        bundles,
+        sudo,
+        manage_system,
+        source_path: (src_rc == 0 && !src_out.is_empty()).then_some(src_out),
+        drifted_count: 0,
+        drifted: Vec::new(),
+    };
+    Ok(check_system(&chezmoi, Some(&data)))
 }
 
 pub fn build_snapshot() -> FullSnapshot {
@@ -1051,13 +1174,18 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
             sys.skip_reason.as_deref().unwrap_or("unmanaged")
         )
     } else {
-        format!(
-            "files: {} ({} drifted) | pkgs: {} ({} missing)",
-            sys.managed_files,
-            sys.drifted_files.len(),
-            sys.selected_system_packages.len(),
-            sys.missing_packages.len()
-        )
+        let mut parts = vec![
+            format!("files: {} ({} drifted)", sys.managed_files, sys.drifted_files.len()),
+            format!(
+                "pkgs: {} ({} missing)",
+                sys.selected_system_packages.len(),
+                sys.missing_packages.len()
+            ),
+        ];
+        if !sys.prune_files.is_empty() {
+            parts.push(format!("obsolete: {}", sys.prune_files.len()));
+        }
+        parts.join(" | ")
     };
     println!("  {} {:<10} {}", badge(&sys.status), "system", sys_summary);
     for issue in &sys.issues {

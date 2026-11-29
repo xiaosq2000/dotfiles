@@ -18,6 +18,8 @@ pub struct ChezmoiData {
     #[serde(default)]
     pub system_packages: BTreeMap<String, SystemPackageSpec>,
     #[serde(default)]
+    pub system_policy: SystemPolicy,
+    #[serde(default)]
     pub schemes: BTreeMap<String, SchemeSpec>,
     #[serde(default)]
     pub themes: BTreeMap<String, ThemeSpec>,
@@ -83,6 +85,40 @@ pub struct SystemPackageSpec {
     pub description: String,
     #[serde(default)]
     pub probe: Vec<String>,
+}
+
+pub const DEFAULT_SYSTEM_MANIFEST_PATH: &str = "/var/lib/dotfiles/managed-system-files";
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SystemPolicy {
+    #[serde(default = "default_system_manifest_path")]
+    pub manifest_path: String,
+    #[serde(default)]
+    pub allowed_prune_prefixes: Vec<String>,
+    #[serde(default)]
+    pub superseded_files: Vec<SupersededFileSpec>,
+}
+
+impl Default for SystemPolicy {
+    fn default() -> Self {
+        Self {
+            manifest_path: default_system_manifest_path(),
+            allowed_prune_prefixes: Vec::new(),
+            superseded_files: Vec::new(),
+        }
+    }
+}
+
+fn default_system_manifest_path() -> String {
+    DEFAULT_SYSTEM_MANIFEST_PATH.to_string()
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SupersededFileSpec {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub replaced_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -329,7 +365,21 @@ pub struct SystemCheck {
     pub missing_packages: Vec<String>,
     pub stale_sbin_files: Vec<String>,
     pub stale_system_files: Vec<String>,
+    pub prune_files: Vec<String>,
+    pub manifest_path: String,
+    pub manifest_needs_update: bool,
+    pub needs_initramfs: bool,
     pub issues: Vec<String>,
+}
+
+impl SystemCheck {
+    pub fn has_pending_changes(&self) -> bool {
+        !self.skipped
+            && (!self.drifted_files.is_empty()
+                || !self.prune_files.is_empty()
+                || !self.missing_packages.is_empty()
+                || self.manifest_needs_update)
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -26,6 +26,13 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+fn current_dotfiles_exe() -> String {
+    env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "dotfiles".to_string())
+}
+
 fn spawn_refresh() -> mpsc::Receiver<FullSnapshot> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -162,9 +169,9 @@ fn handle_key(
         }
         KeyCode::Char('s') if app.tab == Tab::Overview => {
             app.pending_action = Some(PendingAction::RunCommand {
-                label: "chezmoi apply".to_string(),
-                prog: "chezmoi".to_string(),
-                args: vec!["apply".to_string()],
+                label: "dotfiles sync".to_string(),
+                prog: current_dotfiles_exe(),
+                args: vec!["sync".to_string()],
                 pause: true,
             });
         }
@@ -267,9 +274,9 @@ fn handle_key(
         }
         KeyCode::Char('a') if app.tab == Tab::Host => {
             app.pending_action = Some(PendingAction::RunCommand {
-                label: "sudo -v && chezmoi apply".to_string(),
-                prog: "sh".to_string(),
-                args: vec!["-c".to_string(), "sudo -v && chezmoi apply".to_string()],
+                label: "dotfiles sync".to_string(),
+                prog: current_dotfiles_exe(),
+                args: vec!["sync".to_string()],
                 pause: true,
             });
         }
@@ -295,8 +302,7 @@ fn activate_host_control_in_tui(app: &mut App) {
             };
             if !dgpu.helper_present {
                 app.status_msg = Some(
-                    "dgpu-display helper missing — press 'a' to run `sudo -v && chezmoi apply`."
-                        .to_string(),
+                    "dgpu-display helper missing — press 'a' to run `dotfiles sync`.".to_string(),
                 );
                 return;
             }
@@ -444,14 +450,14 @@ fn edit_host_config_in_tui(app: &mut App) {
 fn toggle_keymap_in_tui(app: &mut App) {
     if !app.snapshot.host.keymap.installed {
         app.status_msg = Some(
-            "keyd is not installed — press 'a' to run `sudo -v && chezmoi apply`.".to_string(),
+            "keyd is not installed — press 'a' to run `dotfiles sync`.".to_string(),
         );
         return;
     }
     let target_on = !app.snapshot.host.keymap.active;
     if target_on && !app.snapshot.host.keymap.config_present {
         app.status_msg = Some(format!(
-            "{} missing — press 'a' to run `sudo -v && chezmoi apply`.",
+            "{} missing — press 'a' to run `dotfiles sync`.",
             keymap::KEYD_CONFIG_PATH
         ));
         return;
@@ -483,7 +489,7 @@ fn toggle_keymap_in_tui(app: &mut App) {
 fn reload_keymap_in_tui(app: &mut App) {
     if !app.snapshot.host.keymap.installed {
         app.status_msg = Some(
-            "keyd is not installed — press 'a' to run `sudo -v && chezmoi apply`.".to_string(),
+            "keyd is not installed — press 'a' to run `dotfiles sync`.".to_string(),
         );
         return;
     }
