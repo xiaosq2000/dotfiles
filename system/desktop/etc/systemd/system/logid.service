@@ -1,0 +1,25 @@
+# Installed by chezmoi from system/desktop/ in the dotfiles repository. Edit it
+# there, then run `sudo -v && chezmoi apply`.
+#
+# Overrides /usr/lib/systemd/system/logid.service (checked on 2026-11-29 for
+# Ubuntu logiops 0.3.5-1build2), whose Wants=multi-user.target pulls
+# getty@tty1.service, plymouth-quit.service, and sssd-*.socket into start and
+# restart transactions. A systemd drop-in cannot clear Wants= or After=.
+
+[Unit]
+Description=Logitech Configuration Daemon
+Documentation=https://github.com/PixlOne/logiops
+StartLimitIntervalSec=0
+After=systemd-udevd.service
+
+[Service]
+Type=dbus
+BusName=pizza.pixl.LogiOps
+ExecSearchPath=/usr/local/bin:/usr/bin
+ExecStart=logid
+Restart=on-failure
+RestartSec=2
+User=root
+
+[Install]
+WantedBy=graphical.target

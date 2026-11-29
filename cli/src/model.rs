@@ -328,6 +328,7 @@ pub struct SystemCheck {
     pub selected_system_packages: Vec<String>,
     pub missing_packages: Vec<String>,
     pub stale_sbin_files: Vec<String>,
+    pub stale_system_files: Vec<String>,
     pub issues: Vec<String>,
 }
 

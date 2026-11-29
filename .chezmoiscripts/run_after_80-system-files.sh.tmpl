@@ -77,7 +77,7 @@ This runs before 90-downloads, which has to run last.
 {{-       if hasPrefix "/etc/keyd/" $dst -}}
 {{-         $keyd = true -}}
 {{-       end -}}
-{{-       if or (eq $dst "/etc/logid.cfg") (hasPrefix "/etc/systemd/system/logid.service.d/" $dst) -}}
+{{-       if or (eq $dst "/etc/logid.cfg") (eq $dst "/etc/systemd/system/logid.service") (hasPrefix "/etc/systemd/system/logid.service.d/" $dst) -}}
 {{-         $logid = true -}}
 {{-       end -}}
 {{-     end -}}

@@ -694,6 +694,11 @@ const MIGRATED_SBIN_TO_LIBEXEC: [(&str, &str); 3] = [
     ("/usr/local/sbin/dgpu-display", "/usr/local/libexec/dgpu-display"),
 ];
 
+const SUPERSEDED_SYSTEM_FILES: [(&str, &str); 2] = [
+    ("/etc/udev/rules.d/99-logid-restart.rules", "/etc/systemd/system/logid.service"),
+    ("/etc/systemd/system/logid.service.d/bluetooth.conf", "/etc/systemd/system/logid.service"),
+];
+
 fn walk_system_root(root: &Path, cur: &Path, out: &mut BTreeMap<String, (PathBuf, u32)>) {
     let Ok(entries) = fs::read_dir(cur) else {
         return;
@@ -743,6 +748,7 @@ fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemChe
             selected_system_packages: Vec::new(),
             missing_packages: Vec::new(),
             stale_sbin_files: Vec::new(),
+            stale_system_files: Vec::new(),
             issues: Vec::new(),
         };
     }
@@ -812,6 +818,13 @@ fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemChe
         }
     }
 
+    let mut stale_system_files = Vec::new();
+    for (old_path, replacement) in SUPERSEDED_SYSTEM_FILES {
+        if merged.contains_key(replacement) && Path::new(old_path).exists() {
+            stale_system_files.push(old_path.to_string());
+        }
+    }
+
     let mut issues = Vec::new();
     if !drifted_files.is_empty() {
         issues.push(format!(
@@ -832,6 +845,12 @@ fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemChe
             stale_sbin_files.join(" ")
         ));
     }
+    if !stale_system_files.is_empty() {
+        issues.push(format!(
+            "superseded system files remain; remove with `sudo rm -f {}` (then reload udev/systemd)",
+            stale_system_files.join(" ")
+        ));
+    }
 
     let status = if issues.is_empty() { "ok" } else { "warn" }.to_string();
     SystemCheck {
@@ -843,6 +862,7 @@ fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemChe
         selected_system_packages,
         missing_packages,
         stale_sbin_files,
+        stale_system_files,
         issues,
     }
 }

@@ -450,6 +450,7 @@ fn render_overview(frame: &mut Frame, app: &App, p: TuiTheme, area: Rect) {
                 ));
                 lines.push(kv("Missing Pkgs", &sys.missing_packages.len().to_string(), p));
                 lines.push(kv("Stale sbin", &sys.stale_sbin_files.len().to_string(), p));
+                lines.push(kv("Stale system", &sys.stale_system_files.len().to_string(), p));
                 lines.push(Line::raw(""));
                 lines.push(section_heading("Findings", p));
                 if sys.issues.is_empty() {
@@ -1053,7 +1054,7 @@ fn render_host(frame: &mut Frame, app: &App, p: TuiTheme, area: Rect) {
                         } else {
                             (" OFF ", p.warn)
                         };
-                        (b, c, "LogiOps (logid)", format!("MX Master 3 ({})", l.service_state))
+                        (b, c, "LogiOps (logid)", format!("Logitech MX mice ({})", l.service_state))
                     }
                 };
                 ListItem::new(vec![
@@ -1244,7 +1245,7 @@ fn render_host(frame: &mut Frame, app: &App, p: TuiTheme, area: Rect) {
         }
         Some(HostControlKind::Logid) => {
             if let Some(lg) = &h.logid {
-                lines.push(section_heading("Logitech MX Master 3 (logid)", p));
+                lines.push(section_heading("Logitech MX Mice (logid)", p));
                 lines.push(kv("Service", &format!("logid.service ({})", lg.service_state), p));
                 lines.push(kv("Binary", lg.binary.as_deref().unwrap_or("not installed"), p));
                 lines.push(kv(

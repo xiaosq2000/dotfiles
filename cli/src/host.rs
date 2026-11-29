@@ -43,7 +43,7 @@ pub enum HostAction {
         #[command(subcommand)]
         action: Option<RefreshAction>,
     },
-    /// Inspect or restart the Logitech MX Master daemon (logid)
+    /// Inspect or restart the Logitech HID++ daemon (logid)
     Logid {
         #[command(subcommand)]
         action: Option<LogidAction>,
