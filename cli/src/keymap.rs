@@ -1,4 +1,5 @@
 use crate::doctor::{run_capture, which};
+use crate::ui::Ui;
 use anyhow::Result;
 use clap::Subcommand;
 use serde::Serialize;
@@ -111,9 +112,9 @@ fn keyd_enabled() -> Option<bool> {
 }
 
 fn print_install_hint() {
-    eprintln!("dotfiles host keymap: keyd is not installed.");
-    eprintln!("Install and activate automatically on desktop hosts with:");
-    eprintln!("  dotfiles sync");
+    let u = Ui::stderr();
+    u.print_err_stderr("keyd is not installed", None);
+    u.print_note_stderr("Install and activate automatically on desktop hosts with `dotfiles sync`.", None);
 }
 
 pub fn collect_report() -> KeymapReport {
@@ -156,47 +157,81 @@ fn cmd_status(json_out: bool) -> Result<i32> {
         return Ok(0);
     }
 
-    let summary = if !report.installed {
-        "not installed".to_string()
+    let u = Ui::stdout();
+    let (st, summary) = if !report.installed {
+        ("warn", u.yellow("not installed"))
     } else if report.active {
-        "on (HHKB remap active)".to_string()
+        ("on", format!("{} {}", u.green("on"), u.dim("HHKB remap active")))
     } else {
-        format!("off (standard keyboard; unit={})", report.service_state)
+        (
+            "off",
+            format!(
+                "{} {}",
+                u.dim("off"),
+                u.dim(&format!("standard keyboard ({})", report.service_state))
+            ),
+        )
     };
-    println!("keymap (keyd): {summary}");
+    u.print_header("keymap", Some("keyd"), None);
+    println!();
+    u.print_status_row(st, "service", &summary);
     if report.installed {
         let boot = match report.enabled {
             Some(true) => "enabled",
             Some(false) => "disabled",
             None => "unknown",
         };
-        println!("boot:          {boot}");
+        u.print_kv("boot", 12, boot);
     }
-    println!(
-        "config:        {} ({})",
-        report.config_path,
-        if report.config_present { "present" } else { "missing" }
+    u.print_kv(
+        "config",
+        12,
+        &format!(
+            "{} {}",
+            report.config_path,
+            if report.config_present {
+                u.green("present")
+            } else {
+                u.yellow("missing")
+            }
+        ),
     );
-    println!(
-        "polkit rule:   {} ({})",
-        report.polkit_rule_path,
-        if report.polkit_rule_present {
-            "present"
-        } else {
-            "missing"
-        }
+    u.print_kv(
+        "polkit rule",
+        12,
+        &format!(
+            "{} {}",
+            report.polkit_rule_path,
+            if report.polkit_rule_present {
+                u.green("present")
+            } else {
+                u.yellow("missing")
+            }
+        ),
     );
 
     if !report.keyboards.is_empty() {
-        println!("keyboards:");
+        println!();
+        println!("  {}", u.dim("keyboards"));
         for kb in &report.keyboards {
             let tag = if kb.internal { " (internal)" } else { "" };
-            println!("  {:<9} {}{} [{}]", kb.id, kb.name, tag, kb.state);
+            let state = match kb.state.as_str() {
+                "remapped" => u.green(&kb.state),
+                "excluded" => u.cyan(&kb.state),
+                _ => u.dim(&kb.state),
+            };
+            println!(
+                "    {}  {}{}  {state}",
+                u.cyan(&format!("{:<9}", kb.id)),
+                kb.name,
+                u.dim(tag),
+            );
         }
     }
 
     if !report.installed || !report.config_present || !report.polkit_rule_present {
-        println!("hint:          dotfiles sync");
+        println!();
+        u.print_kv("hint", 12, "run `dotfiles sync`");
     }
     Ok(0)
 }
@@ -217,7 +252,7 @@ pub fn try_manage_unit_passwordless(verb: &str) -> Result<bool> {
 
 fn manage_keyd_unit(verb: &str) -> Result<i32> {
     if which("systemctl").is_none() {
-        eprintln!("dotfiles keymap: systemctl not found on PATH");
+        Ui::stderr().print_err_stderr("systemctl not found on PATH", None);
         return Ok(1);
     }
 
@@ -241,7 +276,7 @@ fn manage_keyd_unit(verb: &str) -> Result<i32> {
 
     let err = String::from_utf8_lossy(&direct.stderr);
     if !err.trim().is_empty() {
-        eprintln!("dotfiles keymap: {}", err.trim());
+        Ui::stderr().print_err_stderr("keymap", Some(err.trim()));
     }
     Ok(direct.status.code().unwrap_or(1))
 }
@@ -269,24 +304,27 @@ pub fn notify_state(enabled: bool) {
 }
 
 fn cmd_set(enable: bool) -> Result<i32> {
+    let u = Ui::stdout();
+    let uerr = Ui::stderr();
     if !keyd_installed() {
         print_install_hint();
         return Ok(1);
     }
     if enable && !Path::new(KEYD_CONFIG_PATH).is_file() {
-        eprintln!(
-            "dotfiles keymap: {KEYD_CONFIG_PATH} is missing; run 'dotfiles sync' first."
+        uerr.print_err_stderr(
+            &format!("{KEYD_CONFIG_PATH} is missing"),
+            Some("run `dotfiles sync` first"),
         );
         return Ok(1);
     }
 
     let currently_active = keyd_active();
     if enable && currently_active {
-        println!("keymap (keyd): already on (HHKB remap active)");
+        u.print_status_row("on", "keymap", &u.dim("already on (HHKB remap active)"));
         return Ok(0);
     }
     if !enable && !currently_active {
-        println!("keymap (keyd): already off (standard keyboard)");
+        u.print_status_row("off", "keymap", &u.dim("already off (standard keyboard)"));
         return Ok(0);
     }
 
@@ -297,34 +335,41 @@ fn cmd_set(enable: bool) -> Result<i32> {
     }
 
     if enable {
-        println!("keymap (keyd): on (HHKB remap active)");
+        u.print_ok("keymap on", Some("HHKB remap active"));
     } else {
-        println!("keymap (keyd): off (standard keyboard)");
+        u.print_ok("keymap off", Some("standard keyboard"));
     }
     notify_state(enable);
     Ok(0)
 }
 
 fn cmd_reload() -> Result<i32> {
+    let u = Ui::stdout();
+    let uerr = Ui::stderr();
     if !keyd_installed() {
         print_install_hint();
         return Ok(1);
     }
     if !Path::new(KEYD_CONFIG_PATH).is_file() {
-        eprintln!(
-            "dotfiles keymap: {KEYD_CONFIG_PATH} is missing; run 'dotfiles sync' first."
+        uerr.print_err_stderr(
+            &format!("{KEYD_CONFIG_PATH} is missing"),
+            Some("run `dotfiles sync` first"),
         );
         return Ok(1);
     }
 
     if !keyd_active() {
-        println!("keymap (keyd): keyd is currently off (run `dotfiles host keymap on`)");
+        u.print_status_row(
+            "off",
+            "keymap",
+            &u.dim("keyd is off — run `dotfiles host keymap on`"),
+        );
         return Ok(0);
     }
 
     let rc = manage_keyd_unit("restart")?;
     if rc == 0 {
-        println!("keymap (keyd): reloaded {KEYD_CONFIG_PATH}");
+        u.print_ok("keymap reloaded", Some(KEYD_CONFIG_PATH));
     }
     Ok(rc)
 }

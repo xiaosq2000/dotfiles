@@ -63,12 +63,78 @@ class Failure(Exception):
     """A download that could not be installed. Others still proceed."""
 
 
+def _color_enabled(stream):
+    return (
+        stream.isatty()
+        and not os.environ.get("NO_COLOR")
+        and os.environ.get("TERM") not in ("", "dumb")
+    )
+
+
+def _can_encode(stream, sample):
+    enc = getattr(stream, "encoding", None) or "ascii"
+    try:
+        sample.encode(enc)
+        return True
+    except (LookupError, UnicodeEncodeError):
+        return False
+
+
+def _nerd_font_enabled(stream):
+    if not stream.isatty():
+        return False
+    nf = os.environ.get("NERD_FONT", "").strip().lower()
+    if nf in ("0", "false", "no", "off"):
+        return False
+    if nf:
+        return True
+    use_nf = os.environ.get("USE_NERD_FONT", "").strip().lower()
+    if use_nf in ("true", "1"):
+        return True
+    if use_nf in ("false", "0"):
+        return False
+    locale_str = "".join(os.environ.get(k, "") for k in ("LC_ALL", "LC_CTYPE", "LANG")).upper()
+    if "UTF-8" not in locale_str and "UTF8" not in locale_str:
+        return False
+    if os.environ.get("HERDR_ENV") == "1":
+        return True
+    if os.environ.get("TERM_PROGRAM") in ("herdr", "WezTerm", "iTerm.app", "ghostty", "Rio"):
+        return True
+    if any(
+        os.environ.get(k)
+        for k in ("KITTY_WINDOW_ID", "ALACRITTY_SOCKET", "WEZTERM_EXECUTABLE", "GHOSTTY_RESOURCES_DIR")
+    ):
+        return True
+    term = os.environ.get("TERM", "").lower()
+    return any(tok in term for tok in ("kitty", "alacritty", "wezterm", "ghostty"))
+
+
+def _paint(code, text, stream=sys.stdout):
+    if _color_enabled(stream):
+        return f"\033[{code}m{text}\033[0m"
+    return text
+
+
+def _glyphs(stream=sys.stdout):
+    if _nerd_font_enabled(stream) and _can_encode(stream, "○→"):
+        return {"brand": "", "ok": "", "warn": "", "off": "○", "info": "", "arrow": "→"}
+    if _can_encode(stream, "◈✓▲○●→"):
+        return {"brand": "◈", "ok": "✓", "warn": "▲", "off": "○", "info": "●", "arrow": "→"}
+    return {"brand": "*", "ok": "ok", "warn": "!", "off": "-", "info": "i", "arrow": "->"}
+
+
 def log(message):
-    print(f"dotfiles-fetch: {message}", flush=True)
+    g = _glyphs(sys.stdout)
+    print(f"  {_paint('32', g['ok'])} {_paint('1', 'fetch')}  {message}", flush=True)
 
 
 def warn(message):
-    print(f"dotfiles-fetch: warning: {message}", file=sys.stderr, flush=True)
+    g = _glyphs(sys.stderr)
+    print(
+        f"  {_paint('33', g['warn'], sys.stderr)} {_paint('33', f'fetch: {message}', sys.stderr)}",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 def digest(path, algorithm="sha256"):
@@ -617,40 +683,77 @@ def sync(manifest, lock, update=()):
 
 
 def outdated(manifest, lock):
+    g = _glyphs(sys.stdout)
     resources = lock.get("resources", {})
+    rows = []
+    failed = 0
     for identifier, spec in selected(manifest).items():
         entry = resources.get(identifier)
         if not spec.get("github") and not spec.get("manifest"):
-            print(f"{identifier:24} {entry['version'] if entry else '-':20} "
-                  "follows a URL; `dotfiles fetch update` downloads it to check")
+            cur = entry["version"] if entry else "-"
+            rows.append(
+                f"  {_paint('34', g['info'])}  {_paint('1', f'{identifier:<22}')} "
+                f"{_paint('2', f'{cur:<18}')} "
+                f"{_paint('2', 'follows a URL; `dotfiles fetch update` checks it')}"
+            )
             continue
         try:
             target = resolve(spec, manifest["platform"], latest=True)
         except Failure as error:
             warn(f"{identifier}: {error}")
+            failed += 1
             continue
         if not entry or target["url"] != entry["url"]:
-            pin = f" (catalog pin: {spec['tag']}; change it to upgrade)" if spec.get("tag") else ""
-            print(f"{identifier:24} {entry['version'] if entry else '-':20} -> {target['version'] or '-'}{pin}")
+            cur = entry["version"] if entry else "-"
+            nxt = target["version"] or "-"
+            tag = spec.get("tag")
+            pin = (
+                f" {_paint('2', f'(catalog pin: {tag}; change it to upgrade)')}"
+                if tag
+                else ""
+            )
+            rows.append(
+                f"  {_paint('33', g['warn'])}  {_paint('1', f'{identifier:<22}')} "
+                f"{_paint('2', f'{cur:<18}')} {_paint('2', g['arrow'])} {_paint('36', nxt)}{pin}"
+            )
+    if rows:
+        print(f"  {_paint('36', g['brand'])} {_paint('1', 'fetch outdated')}\n")
+        for row in rows:
+            print(row)
+    elif failed == 0:
+        print(f"  {_paint('32', g['ok'])} {_paint('1;32', 'fetch')}  {_paint('2', 'all downloads up to date')}")
+    if failed:
+        warn(f"{failed} lookup(s) failed; outdated check incomplete")
+        return 1
     return 0
 
 
 def status(manifest, lock):
+    g = _glyphs(sys.stdout)
     resources = lock.get("resources", {})
     wanted = selected(manifest)
+    print(f"  {_paint('36', g['brand'])} {_paint('1', 'fetch status')}  {_paint('2', f'{len(wanted)} selected')}\n")
     for identifier, spec in wanted.items():
         entry = resources.get(identifier)
         if not entry:
-            state = "not installed"
+            icon = _paint("2", g["off"])
+            state = _paint("2", "not installed")
         elif entry["spec"] != fingerprint(spec):
-            state = f"{entry['version']}, catalog changed; sync pending"
+            icon = _paint("33", g["warn"])
+            state = _paint("33", f"{entry['version']}, catalog changed; sync pending")
         elif not installed(identifier, spec, entry):
-            state = f"{entry['version']}, missing files"
+            icon = _paint("33", g["warn"])
+            state = _paint("33", f"{entry['version']}, missing files")
         else:
+            icon = _paint("32", g["ok"])
             state = entry["version"]
-        print(f"{identifier:24} {state}")
+        print(f"  {icon}  {_paint('1', f'{identifier:<22}')} {state}")
     for identifier in sorted(set(resources) - set(wanted)):
-        print(f"{identifier:24} {resources[identifier]['version']}, removed by the next sync")
+        ver = resources[identifier]["version"]
+        print(
+            f"  {_paint('2', g['off'])}  {_paint('2', f'{identifier:<22}')} "
+            f"{_paint('2', f'{ver}, removed by the next sync')}"
+        )
     return 0
 
 

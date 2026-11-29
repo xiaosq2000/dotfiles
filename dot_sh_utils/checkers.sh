@@ -3,36 +3,39 @@
 # Interactive shell overview helpers (sourced from ~/.zshrc after basics.sh).
 : "${INDENT:=  }"
 display_xdg_envs() {
-    echo "${BLUE}XDG Environment Variables:${RESET}"
-    echo "${INDENT}XDG_DATA_HOME=$XDG_DATA_HOME"
-    echo "${INDENT}XDG_CONFIG_HOME=$XDG_CONFIG_HOME"
-    echo "${INDENT}XDG_STATE_HOME=$XDG_STATE_HOME"
-    echo "${INDENT}XDG_CACHE_HOME=$XDG_CACHE_HOME"
-    echo "${INDENT}XDG_DATA_DIRS=$XDG_DATA_DIRS"
-    echo "${INDENT}XDG_CONFIG_DIRS=$XDG_CONFIG_DIRS"
-    echo "${INDENT}XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
-    echo "${INDENT}# non-standard variables"
-    echo "${INDENT}XDG_PREFIX_DIR=$XDG_PREFIX_DIR"
-    echo "${INDENT}XDG_PREFIX_HOME=$XDG_PREFIX_HOME"
+    header "XDG Environment Variables"
+    printf '  %s%-18s%s %s\n' "${DIM}" "XDG_DATA_HOME" "${RESET}" "$XDG_DATA_HOME"
+    printf '  %s%-18s%s %s\n' "${DIM}" "XDG_CONFIG_HOME" "${RESET}" "$XDG_CONFIG_HOME"
+    printf '  %s%-18s%s %s\n' "${DIM}" "XDG_STATE_HOME" "${RESET}" "$XDG_STATE_HOME"
+    printf '  %s%-18s%s %s\n' "${DIM}" "XDG_CACHE_HOME" "${RESET}" "$XDG_CACHE_HOME"
+    printf '  %s%-18s%s %s\n' "${DIM}" "XDG_DATA_DIRS" "${RESET}" "$XDG_DATA_DIRS"
+    printf '  %s%-18s%s %s\n' "${DIM}" "XDG_CONFIG_DIRS" "${RESET}" "$XDG_CONFIG_DIRS"
+    printf '  %s%-18s%s %s\n' "${DIM}" "XDG_RUNTIME_DIR" "${RESET}" "$XDG_RUNTIME_DIR"
+    printf '  %s%-18s%s %s\n' "${DIM}" "XDG_PREFIX_DIR" "${RESET}" "$XDG_PREFIX_DIR"
+    printf '  %s%-18s%s %s\n' "${DIM}" "XDG_PREFIX_HOME" "${RESET}" "$XDG_PREFIX_HOME"
 }
 
 software_overview() {
-    echo "${BLUE}Software Overview: ${RESET}"
-    local WIDTH=16
+    header "Software Overview"
+    local WIDTH=14
     _software_overview_row() {
         local cli_name="$1"
         shift
         if has "$cli_name"; then
             local version
             version="$("$@" 2>/dev/null || true)"
-            printf "${INDENT}%-${WIDTH}s%s\n" "$cli_name" "${version:-installed}"
+            printf '  %s%s%s  %s%-'"${WIDTH}"'s%s %s\n' \
+                "${GREEN}" "${ICON_SUCCESS:-✓}" "${RESET}" \
+                "${BOLD}" "$cli_name" "${RESET}" "${version:-installed}"
         else
-            printf "${INDENT}${BOLD}${RED}%-${WIDTH}s%s${RESET}\n" "$cli_name" "not found"
+            printf '  %s%s%s  %s%-'"${WIDTH}"'s%s %snot found%s\n' \
+                "${RED}" "${ICON_ERROR:-✗}" "${RESET}" \
+                "${DIM}" "$cli_name" "${RESET}" "${DIM}" "${RESET}"
         fi
     }
-    printf "${INDENT}%-${WIDTH}s${RESET}%s\n" "Linux Kernel" "$(uname -sr)"
+    printf '  %s%-17s%s %s\n' "${DIM}" "kernel" "${RESET}" "$(uname -sr)"
     if [ -r /etc/os-release ]; then
-        printf "${INDENT}%-${WIDTH}s${RESET}%s\n" "Linux Distro" "$(sed -n 's/^PRETTY_NAME="\([^"]*\)"/\1/p' /etc/os-release)"
+        printf '  %s%-17s%s %s\n' "${DIM}" "distro" "${RESET}" "$(sed -n 's/^PRETTY_NAME="\([^"]*\)"/\1/p' /etc/os-release)"
     fi
     _software_overview_row "chezmoi" bash -c 'chezmoi --version | awk "{print \$3}" | tr -d ,'
     _software_overview_row "pixi" bash -c 'pixi --version | awk "{print \$2}"'

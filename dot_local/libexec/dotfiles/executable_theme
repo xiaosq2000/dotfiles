@@ -20,6 +20,14 @@
 # unreachable through the only command anyone uses to reach it.
 set -euo pipefail
 
+UI_LIB="$HOME/.sh_utils/lib/ui.sh"
+if [ -f "$UI_LIB" ]; then
+    # shellcheck disable=SC1090
+    source "$UI_LIB"
+fi
+: "${BOLD:=}" "${DIM:=}" "${RED:=}" "${GREEN:=}" "${YELLOW:=}" "${BLUE:=}" "${CYAN:=}" "${MAGENTA:=}" "${RESET:=}"
+: "${ICON_BRAND:=◈}" "${ICON_SUCCESS:=✓}" "${ICON_ERROR:=✗}" "${ICON_STEP:=▸}" "${ICON_HINT:=›}"
+
 CONFIG="${CHEZMOI_CONFIG_FILE:-$HOME/.config/chezmoi/chezmoi.toml}"
 DRY_RUN=false
 
@@ -50,7 +58,7 @@ ROWS='{{ range $scheme, $s := .schemes }}{{ range $name, $t := $.themes }}{{ if 
 {{ end }}{{ end }}{{ end }}'
 
 die() {
-    printf 'theme: %s\n' "$*" >&2
+    printf '  %s%s%s %s%s%s\n' "${RED}" "${ICON_ERROR:-✗}" "${RESET}" "${BOLD}${RED}" "theme: $*" "${RESET}" >&2
     exit 1
 }
 
@@ -74,23 +82,18 @@ variants() {
 usage() {
     local current
     current="$(current_theme)"
-    printf 'usage: dotfiles theme [--dry-run] [<variant>]\n\n'
-    # Worth saying, because this listing is now also what you get *instead of*
-    # the picker. Without the second sentence, someone who just lost their
-    # picker to a missing fzf has no way to tell that is what happened.
-    printf 'with no variant, pick one with fzf; this listing is the fallback\n'
-    printf 'when fzf is missing or there is no terminal, and what --help prints.\n\n'
-    printf 'current: %s\n\n' "${current:-unknown}"
-    printf 'available:\n'
-    # Grouped by scheme. Every variant covers every tool since starship stopped
-    # depending on a per-scheme checkout, but the list stays printed: it is the
-    # answer to "what will actually change if I switch", and the next scheme
-    # added could reintroduce a gap.
+    printf '  %s%s%s %sdotfiles theme%s  %s·%s  %s%s%s\n' \
+        "${CYAN}" "${ICON_BRAND:-◈}" "${RESET}" "${BOLD}" "${RESET}" \
+        "${DIM}" "${RESET}" "${MAGENTA}" "${current:-unknown}" "${RESET}"
+    printf '    %susage: dotfiles theme [--dry-run] [<variant>]  (no args launches fzf picker)%s\n' \
+        "${DIM}" "${RESET}"
+    # Grouped by scheme.
     data '{{ range $scheme, $s := .schemes }}
-  {{ $scheme }} — {{ $s.description }}
-{{ range $name, $t := $.themes }}{{ if eq $t.scheme $scheme }}    {{ if eq $name $.theme }}*{{ else }} {{ end }} {{ printf "%-22s" $name }} {{ printf "%-5s" $t.appearance }}  {{ $t.description }}
-      covers: btop kitty nvim zathura fzf starship herdr tmux
+  '"${BOLD}${CYAN}"'{{ $scheme }}'"${RESET}"'  '"${DIM}"'— {{ $s.description }}'"${RESET}"'
+{{ range $name, $t := $.themes }}{{ if eq $t.scheme $scheme }}  {{ if eq $name $.theme }}'"${YELLOW}"'★'"${RESET}"' '"${BOLD}"'{{ printf "%-22s" $name }}'"${RESET}"'{{ else }}  {{ printf "%-22s" $name }}{{ end }} {{ if eq $t.appearance "light" }}'"${YELLOW}"'{{ printf "%-5s" $t.appearance }}'"${RESET}"'{{ else }}'"${BLUE}"'{{ printf "%-5s" $t.appearance }}'"${RESET}"'{{ end }}  '"${DIM}"'{{ $t.description }}'"${RESET}"'
 {{ end }}{{ end }}{{ end }}'
+    printf '\n    %scovers: btop · kitty · nvim · zathura · fzf · starship · herdr · tmux%s\n' \
+        "${DIM}" "${RESET}"
 }
 
 # The picker, for when `theme` is run with nothing to switch to. Runs only when
@@ -167,10 +170,10 @@ pick() {
         --layout=reverse
         --height='~60%'
         --border=rounded
-        --border-label=" theme: now ${current:-unknown} "
-        --info=inline
-        --prompt='switch to> '
-        --header='enter: switch and apply    ctrl-d: diff    esc: cancel'
+        --border-label=" theme · ${current:-unknown} "
+        --info=inline-right
+        --prompt='❯ '
+        --header='enter apply  ·  ctrl-d diff  ·  esc cancel'
         --header-first
         --with-shell='sh -c'
         --bind="ctrl-d:execute:$self --dry-run {1} 2>&1 | \${PAGER:-less -R}"
@@ -256,7 +259,9 @@ have="$(current_theme)"
 [ -n "$have" ] || die "no theme setting found in $CONFIG"
 
 if [ "$DRY_RUN" = true ]; then
-    printf 'theme: %s -> %s (dry run)\n\n' "$have" "$want"
+    printf '  %s%s%s %stheme%s  %s → %s %s(dry-run)%s\n\n' \
+        "${CYAN}" "${ICON_STEP:-▸}" "${RESET}" "${BOLD}" "${RESET}" \
+        "$have" "$want" "${DIM}" "${RESET}"
     tmp="$(mktemp)"
     # The only temp file in this process, and so the only EXIT trap. bash keeps
     # one handler per signal and a second `trap ... EXIT` replaces the first
@@ -280,11 +285,15 @@ if [ "$DRY_RUN" = true ]; then
 fi
 
 if [ "$have" = "$want" ]; then
-    printf 'theme: already %s\n' "$want"
+    printf '  %s%s%s %stheme%s  %salready %s%s\n' \
+        "${CYAN}" "${ICON_STEP:-▸}" "${RESET}" "${BOLD}" "${RESET}" \
+        "${DIM}" "$want" "${RESET}"
 else
     # Rewrite only the assignment, so the explanatory comments around it stay.
     sed -i "s/^\([[:space:]]*theme[[:space:]]*=[[:space:]]*\)\"[^\"]*\"/\1\"$want\"/" "$CONFIG"
-    printf 'theme: %s -> %s\n' "$have" "$want"
+    printf '  %s%s%s %stheme%s  %s%s%s → %s%s%s\n' \
+        "${CYAN}" "${ICON_STEP:-▸}" "${RESET}" "${BOLD}" "${RESET}" \
+        "${DIM}" "$have" "${RESET}" "${MAGENTA}" "$want" "${RESET}"
 fi
 
 chezmoi apply
@@ -294,28 +303,17 @@ chezmoi apply
 # not an error, the new colours just arrive with the next start.
 if [ -n "${KITTY_WINDOW_ID:-}" ] && command -v kitten >/dev/null 2>&1; then
     kitten @ set-colors --all --configured "$HOME/.config/kitty/current-theme.conf" 2>/dev/null &&
-        printf 'theme: reloaded kitty\n' || true
+        printf '  %s%s%s %sreloaded kitty%s\n' "${GREEN}" "${ICON_SUCCESS:-✓}" "${RESET}" "${DIM}" "${RESET}" || true
 fi
 
 if command -v herdr >/dev/null 2>&1; then
     herdr server reload-config >/dev/null 2>&1 &&
-        printf 'theme: reloaded herdr\n' || true
+        printf '  %s%s%s %sreloaded herdr%s\n' "${GREEN}" "${ICON_SUCCESS:-✓}" "${RESET}" "${DIM}" "${RESET}" || true
 fi
 
 if command -v tmux >/dev/null 2>&1 && tmux list-sessions >/dev/null 2>&1; then
     tmux source-file "$HOME/.config/tmux/current-theme.conf" 2>/dev/null &&
-        printf 'theme: reloaded tmux\n' || true
+        printf '  %s%s%s %sreloaded tmux%s\n' "${GREEN}" "${ICON_SUCCESS:-✓}" "${RESET}" "${DIM}" "${RESET}" || true
 fi
 
-# What is left needing a restart, which is less than this used to claim.
-#
-# starship was never on the list: zsh spawns `starship prompt` for every prompt
-# it draws, so it re-reads starship.toml on the next one and the colours change
-# under you. fzf came off it when FZF_DEFAULT_OPTS moved to a fixed-name file
-# that the zsh wrapper around this script re-sources; from bash, or from a shell
-# without that wrapper, it stays stale until the next shell.
-#
-# nvim is the honest remainder. The colorscheme is applied at startup, and every
-# scheme's plugin is declared so there is nothing left to install — but a
-# running instance keeps the colours it started with.
-printf 'theme: restart nvim to pick up %s\n' "$want"
+printf '  %s%s restart nvim to pick up %s%s\n' "${DIM}" "${ICON_HINT:-›}" "$want" "${RESET}"

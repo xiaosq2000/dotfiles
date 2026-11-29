@@ -1,5 +1,7 @@
 use crate::model::{FullSnapshot, ThemeSpec};
 use crate::tui::theme::TuiTheme;
+use crate::ui::Glyphs;
+use ratatui::layout::Rect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -21,14 +23,36 @@ impl Tab {
         Tab::Host,
     ];
 
-    pub fn title(self) -> &'static str {
+    pub fn number(self) -> &'static str {
         match self {
-            Tab::Overview => "1 Overview",
-            Tab::Themes => "2 Themes",
-            Tab::Agents => "3 Agents",
-            Tab::Toolchain => "4 Toolchain",
-            Tab::Machines => "5 Machines",
-            Tab::Host => "6 Host",
+            Tab::Overview => "1",
+            Tab::Themes => "2",
+            Tab::Agents => "3",
+            Tab::Toolchain => "4",
+            Tab::Machines => "5",
+            Tab::Host => "6",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Overview => "Overview",
+            Tab::Themes => "Themes",
+            Tab::Agents => "Agents",
+            Tab::Toolchain => "Toolchain",
+            Tab::Machines => "Machines",
+            Tab::Host => "Host",
+        }
+    }
+
+    pub fn icon(self, g: Glyphs) -> &'static str {
+        match self {
+            Tab::Overview => g.tab_overview,
+            Tab::Themes => g.tab_themes,
+            Tab::Agents => g.tab_agents,
+            Tab::Toolchain => g.tab_toolchain,
+            Tab::Machines => g.tab_machines,
+            Tab::Host => g.tab_host,
         }
     }
 
@@ -49,22 +73,6 @@ impl Tab {
 
     pub fn prev(self) -> Self {
         Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
-    }
-
-    /// Resolve which tab covers a given 0-based terminal column inside the top
-    /// tab bar (1-cell left border + 1-cell padding, 3-cell `" │ "` divider).
-    pub fn at_column(col: u16) -> Option<Self> {
-        let mut x: usize = 2;
-        let col = col as usize;
-        for (i, tab) in Self::ALL.iter().enumerate() {
-            let width = tab.title().len();
-            let end = x + width;
-            if col >= x && col <= end {
-                return Some(*tab);
-            }
-            x = end + if i + 1 < Self::ALL.len() { 3 } else { 0 };
-        }
-        None
     }
 }
 
@@ -113,10 +121,18 @@ pub struct App {
     pub toolchain_idx: usize,
     pub machine_idx: usize,
     pub host_idx: usize,
+    pub inspector_scroll: u16,
+    pub inspector_max_scroll: u16,
+    pub visible_tab_bounds: Vec<(Tab, u16, u16)>,
+    pub inspector_rect: Rect,
+    pub toolchain_filter: String,
+    pub filter_active: bool,
     pub themes: Vec<ThemeListItem>,
     pub toolchain_rows: Vec<ToolchainRow>,
     pub machine_names: Vec<String>,
     pub host_controls: Vec<HostControlKind>,
+    pub glyphs: Glyphs,
+    pub has_nerd_icons: bool,
     pub refreshing: bool,
     pub tick: usize,
     pub status_msg: Option<String>,
@@ -129,6 +145,8 @@ pub const AGENT_NAMES: [&str; 4] = ["claude", "codex", "agy", "pi"];
 
 impl App {
     pub fn new(snapshot: FullSnapshot) -> Self {
+        let glyphs = Glyphs::detect();
+        let has_nerd_icons = !glyphs.tab_overview.is_empty();
         let mut app = Self {
             snapshot,
             tab: Tab::Overview,
@@ -138,10 +156,18 @@ impl App {
             toolchain_idx: 0,
             machine_idx: 0,
             host_idx: 0,
+            inspector_scroll: 0,
+            inspector_max_scroll: 0,
+            visible_tab_bounds: Vec::new(),
+            inspector_rect: Rect::default(),
+            toolchain_filter: String::new(),
+            filter_active: false,
             themes: Vec::new(),
             toolchain_rows: Vec::new(),
             machine_names: Vec::new(),
             host_controls: Vec::new(),
+            glyphs,
+            has_nerd_icons,
             refreshing: false,
             tick: 0,
             status_msg: None,
@@ -254,11 +280,7 @@ impl App {
             });
         }
         self.toolchain_rows = rows;
-        if !self.toolchain_rows.is_empty() {
-            self.toolchain_idx = self.toolchain_idx.min(self.toolchain_rows.len() - 1);
-        } else {
-            self.toolchain_idx = 0;
-        }
+        self.clamp_toolchain_idx();
 
         // Build machine list: real hosts first, virtual fallback/CI profiles last.
         let mut machines = Vec::new();
@@ -311,8 +333,58 @@ impl App {
         }
     }
 
+    pub fn filtered_toolchain_indices(&self) -> Vec<usize> {
+        let q = self.toolchain_filter.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return (0..self.toolchain_rows.len()).collect();
+        }
+        self.toolchain_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                r.id.to_ascii_lowercase().contains(&q)
+                    || r.category.to_ascii_lowercase().contains(&q)
+                    || r.detail.to_ascii_lowercase().contains(&q)
+                    || r.status.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn clamp_toolchain_idx(&mut self) {
+        let count = self.filtered_toolchain_indices().len();
+        if count == 0 {
+            self.toolchain_idx = 0;
+        } else {
+            self.toolchain_idx = self.toolchain_idx.min(count - 1);
+        }
+    }
+
+    pub fn selected_toolchain_row(&self) -> Option<&ToolchainRow> {
+        let indices = self.filtered_toolchain_indices();
+        let &real_idx = indices.get(self.toolchain_idx)?;
+        self.toolchain_rows.get(real_idx)
+    }
+
+    pub fn set_tab(&mut self, tab: Tab) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.inspector_scroll = 0;
+            self.filter_active = false;
+        }
+    }
+
+    /// True only when Theme Studio is highlighting a theme other than the active one.
+    pub fn is_previewing_other_theme(&self) -> bool {
+        self.tab == Tab::Themes
+            && self
+                .themes
+                .get(self.theme_idx)
+                .is_some_and(|item| !item.active)
+    }
+
     pub fn active_palette(&self) -> TuiTheme {
-        // On the Themes tab, live-preview the currently highlighted theme!
+        // On the Themes tab, live-preview the currently highlighted theme.
         if self.tab == Tab::Themes
             && let Some(item) = self.themes.get(self.theme_idx)
         {
@@ -338,14 +410,18 @@ impl App {
     }
 
     pub fn move_down(&mut self) {
+        self.inspector_scroll = 0;
         match self.tab {
             Tab::Overview => self.overview_idx = (self.overview_idx + 1) % 6,
             Tab::Themes if !self.themes.is_empty() => {
                 self.theme_idx = (self.theme_idx + 1) % self.themes.len();
             }
             Tab::Agents => self.agent_idx = (self.agent_idx + 1) % AGENT_NAMES.len(),
-            Tab::Toolchain if !self.toolchain_rows.is_empty() => {
-                self.toolchain_idx = (self.toolchain_idx + 1) % self.toolchain_rows.len();
+            Tab::Toolchain => {
+                let n = self.filtered_toolchain_indices().len();
+                if n > 0 {
+                    self.toolchain_idx = (self.toolchain_idx + 1) % n;
+                }
             }
             Tab::Machines if !self.machine_names.is_empty() => {
                 self.machine_idx = (self.machine_idx + 1) % self.machine_names.len();
@@ -358,6 +434,7 @@ impl App {
     }
 
     pub fn move_up(&mut self) {
+        self.inspector_scroll = 0;
         match self.tab {
             Tab::Overview => self.overview_idx = (self.overview_idx + 5) % 6,
             Tab::Themes if !self.themes.is_empty() => {
@@ -366,9 +443,11 @@ impl App {
             Tab::Agents => {
                 self.agent_idx = (self.agent_idx + AGENT_NAMES.len() - 1) % AGENT_NAMES.len();
             }
-            Tab::Toolchain if !self.toolchain_rows.is_empty() => {
-                self.toolchain_idx =
-                    (self.toolchain_idx + self.toolchain_rows.len() - 1) % self.toolchain_rows.len();
+            Tab::Toolchain => {
+                let n = self.filtered_toolchain_indices().len();
+                if n > 0 {
+                    self.toolchain_idx = (self.toolchain_idx + n - 1) % n;
+                }
             }
             Tab::Machines if !self.machine_names.is_empty() => {
                 self.machine_idx =
@@ -380,5 +459,23 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    pub fn tab_at_column(&self, col: u16) -> Option<Tab> {
+        self.visible_tab_bounds
+            .iter()
+            .find(|&&(_, start, end)| col >= start && col < end)
+            .map(|&(tab, _, _)| tab)
+    }
+
+    pub fn scroll_inspector_down(&mut self, lines: u16) {
+        self.inspector_scroll = self
+            .inspector_scroll
+            .saturating_add(lines)
+            .min(self.inspector_max_scroll);
+    }
+
+    pub fn scroll_inspector_up(&mut self, lines: u16) {
+        self.inspector_scroll = self.inspector_scroll.saturating_sub(lines);
     }
 }

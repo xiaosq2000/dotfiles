@@ -12,9 +12,116 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 ALL_LAYERS = ("mise", "pixi", "fetch", "sheldon", "pi")
 PROXY_KEYS = ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")
+
+
+def _color_enabled(stream):
+    return (
+        stream.isatty()
+        and not os.environ.get("NO_COLOR")
+        and os.environ.get("TERM") not in ("", "dumb")
+    )
+
+
+def _can_encode(stream, sample):
+    enc = getattr(stream, "encoding", None) or "ascii"
+    try:
+        sample.encode(enc)
+        return True
+    except (LookupError, UnicodeEncodeError):
+        return False
+
+
+def _nerd_font_enabled(stream):
+    if not stream.isatty():
+        return False
+    nf = os.environ.get("NERD_FONT", "").strip().lower()
+    if nf in ("0", "false", "no", "off"):
+        return False
+    if nf:
+        return True
+    use_nf = os.environ.get("USE_NERD_FONT", "").strip().lower()
+    if use_nf in ("true", "1"):
+        return True
+    if use_nf in ("false", "0"):
+        return False
+    locale_str = "".join(os.environ.get(k, "") for k in ("LC_ALL", "LC_CTYPE", "LANG")).upper()
+    if "UTF-8" not in locale_str and "UTF8" not in locale_str:
+        return False
+    if os.environ.get("HERDR_ENV") == "1":
+        return True
+    if os.environ.get("TERM_PROGRAM") in ("herdr", "WezTerm", "iTerm.app", "ghostty", "Rio"):
+        return True
+    if any(
+        os.environ.get(k)
+        for k in ("KITTY_WINDOW_ID", "ALACRITTY_SOCKET", "WEZTERM_EXECUTABLE", "GHOSTTY_RESOURCES_DIR")
+    ):
+        return True
+    term = os.environ.get("TERM", "").lower()
+    return any(tok in term for tok in ("kitty", "alacritty", "wezterm", "ghostty"))
+
+
+def _paint(code, text, stream=sys.stdout):
+    if _color_enabled(stream):
+        return f"\033[{code}m{text}\033[0m"
+    return text
+
+
+def _glyphs(stream=sys.stdout):
+    if _nerd_font_enabled(stream) and _can_encode(stream, "│·"):
+        return {
+            "brand": "",
+            "step": "",
+            "ok": "",
+            "warn": "",
+            "err": "",
+            "info": "",
+            "bar": "│",
+            "sep": " · ",
+        }
+    if _can_encode(stream, "◈▸✓▲✗●│·"):
+        return {
+            "brand": "◈",
+            "step": "▸",
+            "ok": "✓",
+            "warn": "▲",
+            "err": "✗",
+            "info": "●",
+            "bar": "│",
+            "sep": " · ",
+        }
+    return {
+        "brand": "*",
+        "step": ">",
+        "ok": "ok",
+        "warn": "!",
+        "err": "x",
+        "info": "i",
+        "bar": "|",
+        "sep": " / ",
+    }
+
+
+def _print_step(layer, desc):
+    g = _glyphs(sys.stdout)
+    print(
+        f"\n  {_paint('36', g['step'])} {_paint('1', layer)}  {_paint('2', desc)}",
+        flush=True,
+    )
+
+
+def _print_detail(text):
+    g = _glyphs(sys.stdout)
+    print(f"     {_paint('2', g['bar'])} {_paint('2', text)}", flush=True)
+
+
+def _format_duration(seconds):
+    if seconds < 0.1:
+        return f"{int(seconds * 1000)}ms"
+    return f"{seconds:.1f}s"
 
 
 def parse_only(raw_values):
@@ -37,14 +144,14 @@ def parse_only(raw_values):
 
 
 def active_proxy_summary(env):
-    """Describe active proxy env vars without modifying `env`."""
+    """List active proxy variable names without logging full URLs or credentials."""
     found = []
     seen = set()
     for key in PROXY_KEYS:
         val = env.get(key)
         if val and key.lower() not in seen:
             seen.add(key.lower())
-            found.append(f"{key}={val}")
+            found.append(key)
     return ", ".join(found) if found else None
 
 
@@ -80,17 +187,18 @@ def build_env(base_env=None):
 
 
 def _run_step(cmd, env, cwd=None):
-    print(f"  $ {' '.join(cmd)}", flush=True)
+    shown = " ".join([Path(cmd[0]).name, *cmd[1:]])
+    _print_detail(f"$ {shown}")
     res = subprocess.run(cmd, env=env, cwd=cwd, check=False)
     return res.returncode
 
 
 def upgrade_mise(args, env):
     """Check or upgrade global mise tools (latest / configured tracks)."""
-    print("\n==> [mise] CLIs, runtimes, LSPs, and agents", flush=True)
+    _print_step("mise", "CLIs, runtimes, LSPs, and agents")
     mise_bin = shutil.which("mise", path=env.get("PATH"))
     if not mise_bin:
-        print("  mise not found on PATH; skipping.", flush=True)
+        _print_detail("mise not found on PATH; skipping")
         return "skipped"
     home = Path(env.get("HOME") or Path.home())
     mise_env = {**env, "MISE_MINIMUM_RELEASE_AGE": "0"} if args.now else env
@@ -101,19 +209,19 @@ def upgrade_mise(args, env):
     rc = _run_step([mise_bin, "upgrade"], env=upgrade_env, cwd=home)
     if rc != 0:
         return "error"
-    _run_step([mise_bin, "reshim"], env=upgrade_env, cwd=home)
-    return "ok"
+    reshim_rc = _run_step([mise_bin, "reshim"], env=upgrade_env, cwd=home)
+    return "ok" if reshim_rc == 0 else "error"
 
 
 def upgrade_pixi(args, env):
     """Upgrade global pixi environments via `pixi global update`."""
-    print("\n==> [pixi] Global environments", flush=True)
+    _print_step("pixi", "Global environments")
     pixi_bin = shutil.which("pixi", path=env.get("PATH"))
     if not pixi_bin:
-        print("  pixi not found on PATH; skipping.", flush=True)
+        _print_detail("pixi not found on PATH; skipping")
         return "skipped"
     if args.dry_run:
-        print("  [dry-run] would run: pixi global update", flush=True)
+        _print_detail("dry-run: pixi global update")
         return "dry-run"
     rc = _run_step([pixi_bin, "global", "update"], env=env)
     return "ok" if rc == 0 else "error"
@@ -121,11 +229,11 @@ def upgrade_pixi(args, env):
 
 def upgrade_fetch(args, env):
     """Upgrade dotfiles-fetch downloads (GUI apps, fonts, Zotero plugins, agy)."""
-    print("\n==> [fetch] Managed apps, fonts, and plugins", flush=True)
+    _print_step("fetch", "Managed apps, fonts, and plugins")
     home = Path(env.get("HOME") or Path.home())
     fetch_path = home / ".local/libexec/dotfiles/dotfiles-fetch"
     if not fetch_path.is_file():
-        print(f"  {fetch_path} not found; skipping.", flush=True)
+        _print_detail(f"{fetch_path} not found; skipping")
         return "skipped"
     fetch_bin = str(fetch_path)
     if args.dry_run:
@@ -137,13 +245,13 @@ def upgrade_fetch(args, env):
 
 def upgrade_sheldon(args, env):
     """Upgrade Zsh plugins via `sheldon --non-interactive lock --update`."""
-    print("\n==> [sheldon] Zsh plugins", flush=True)
+    _print_step("sheldon", "Zsh plugins")
     sheldon_bin = shutil.which("sheldon", path=env.get("PATH"))
     if not sheldon_bin:
-        print("  sheldon not found on PATH; skipping.", flush=True)
+        _print_detail("sheldon not found on PATH; skipping")
         return "skipped"
     if args.dry_run:
-        print("  [dry-run] would run: sheldon --non-interactive lock --update", flush=True)
+        _print_detail("dry-run: sheldon --non-interactive lock --update")
         return "dry-run"
     rc = _run_step([sheldon_bin, "--non-interactive", "lock", "--update"], env=env)
     return "ok" if rc == 0 else "error"
@@ -151,13 +259,13 @@ def upgrade_sheldon(args, env):
 
 def upgrade_pi(args, env):
     """Upgrade Pi npm extensions via `pi update --extensions` (mise owns pi itself)."""
-    print("\n==> [pi] Pi extensions", flush=True)
+    _print_step("pi", "Pi extensions")
     pi_bin = shutil.which("pi", path=env.get("PATH"))
     if not pi_bin:
-        print("  pi not found on PATH; skipping.", flush=True)
+        _print_detail("pi not found on PATH; skipping")
         return "skipped"
     if args.dry_run:
-        print("  [dry-run] would run: pi update --extensions", flush=True)
+        _print_detail("dry-run: pi update --extensions")
         return "dry-run"
     home = Path(env.get("HOME") or Path.home())
     pi_env = {
@@ -202,11 +310,20 @@ def main(argv=None):
     except ValueError as exc:
         parser.error(str(exc))
 
+    started = time.monotonic()
+    g = _glyphs(sys.stdout)
     env = build_env()
+    mode = "upgrade (dry-run)" if args.dry_run else "upgrade"
+    print(
+        f"  {_paint('36', g['brand'])} {_paint('1', f'dotfiles {mode}')}  "
+        f"{_paint('2', g['sep'].join(layers))}",
+        flush=True,
+    )
+
     proxy_note = active_proxy_summary(env)
     if proxy_note:
         print(
-            f"note: inheriting shell proxy ({proxy_note}) — unset proxy vars to run direct",
+            f"  {_paint('34', g['info'])} {_paint('2', f'inheriting shell proxy ({proxy_note}); unset proxy vars to run direct')}",
             flush=True,
         )
 
@@ -218,17 +335,43 @@ def main(argv=None):
         "pi": upgrade_pi,
     }
     had_error = False
+    had_warn = False
     for layer in layers:
-        if runners[layer](args, env) == "error":
+        outcome = runners[layer](args, env)
+        if outcome == "error":
             had_error = True
+        elif outcome == "warn":
+            had_warn = True
 
     if not args.dry_run:
         dotfiles_bin = shutil.which("dotfiles", path=env.get("PATH"))
         if dotfiles_bin:
-            print("\n==> [doctor] Verifying host state", flush=True)
-            _run_step([dotfiles_bin, "doctor"], env=env)
+            _print_step("doctor", "Verifying host state")
+            if _run_step([dotfiles_bin, "doctor"], env=env) != 0:
+                had_error = True
 
-    return 1 if had_error else 0
+    elapsed = _format_duration(time.monotonic() - started)
+    if had_error:
+        print(
+            f"\n  {_paint('31', g['err'])} {_paint('1;31', 'upgrade finished with errors')}  "
+            f"{_paint('2', f'({elapsed})')}",
+            flush=True,
+        )
+        return 1
+    if had_warn:
+        print(
+            f"\n  {_paint('33', g['warn'])} {_paint('1;33', 'dry-run completed with warnings')}  "
+            f"{_paint('2', f'({elapsed})')}",
+            flush=True,
+        )
+        return 1
+    done_label = "dry-run complete" if args.dry_run else "upgrade complete"
+    print(
+        f"\n  {_paint('32', g['ok'])} {_paint('1;32', done_label)}  "
+        f"{_paint('2', f'({elapsed})')}",
+        flush=True,
+    )
+    return 0
 
 
 if __name__ == "__main__":

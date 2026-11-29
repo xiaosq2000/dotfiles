@@ -1,18 +1,29 @@
 #!/usr/bin/env bash
 
-# Simple UI library for consistent CLI output across scripts
-# Automatically detects interactive vs headless environments
+# Shared UI library for consistent CLI output across shell scripts.
+# Automatically adapts to TTY, NO_COLOR, and Nerd Font capability.
 
 # The colour and icon names below are the library's interface: scripts that
 # source this file use them directly, so shellcheck cannot see the uses.
 # shellcheck disable=SC2034
 
-# Detect if we're in an interactive environment
+# Detect if we're in an interactive environment (stdout)
 if [ -t 1 ] && [ -z "${DOCKER_CONTAINER:-}" ]; then
     INTERACTIVE=true
 else
     INTERACTIVE=false
 fi
+
+_term_supports_ansi() {
+    case "${TERM:-}" in
+        ansi|linux|xterm*|rxvt*|screen*|tmux*|alacritty*|foot*|wezterm*|kitty*|ghostty*)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
 
 # Clear every style on each source, including when a terminal becomes a pipe.
 BOLD=""
@@ -24,82 +35,105 @@ GREEN=""
 YELLOW=""
 BLUE=""
 MAGENTA=""
+CYAN=""
 RESET=""
 
-if [ "$INTERACTIVE" = true ] && [ -z "${NO_COLOR:-}" ]; then
-    # These terminal families support ANSI SGR. Unknown, unset and dumb TERM
-    # values stay plain. Bash and zsh both decode these literals without the
-    # ten subprocesses that querying terminfo used to start on every shell.
-    case "${TERM:-}" in
-        ansi|linux|xterm*|rxvt*|screen*|tmux*|alacritty*|foot*|wezterm*|kitty*)
-            BOLD=$'\033[1m'
-            DIM=$'\033[2m'
-            GREY=$'\033[30m'
-            UNDERLINE=$'\033[4m'
-            RED=$'\033[31m'
-            GREEN=$'\033[32m'
-            YELLOW=$'\033[33m'
-            BLUE=$'\033[34m'
-            MAGENTA=$'\033[35m'
-            RESET=$'\033[0m'
-            ;;
-    esac
+if [ "$INTERACTIVE" = true ] && [ -z "${NO_COLOR:-}" ] && _term_supports_ansi; then
+    # Bash and zsh both decode these literals without spawning terminfo subprocesses.
+    BOLD=$'\033[1m'
+    DIM=$'\033[2m'
+    GREY=$'\033[30m'
+    UNDERLINE=$'\033[4m'
+    RED=$'\033[31m'
+    GREEN=$'\033[32m'
+    YELLOW=$'\033[33m'
+    BLUE=$'\033[34m'
+    MAGENTA=$'\033[35m'
+    CYAN=$'\033[36m'
+    RESET=$'\033[0m'
 fi
 
-# Detect Nerd Font support
+# Detect Nerd Font support (mirrors cli/src/ui.rs; bash & zsh safe).
 _has_nerd_font() {
-    # Check if terminal supports UTF-8
-    if [[ "${LANG-}" != *"UTF-8"* ]] && [[ "${LC_ALL-}" != *"UTF-8"* ]]; then
-        return 1
-    fi
+    case "${NERD_FONT-}" in
+        0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) return 1 ;;
+        ?*) return 0 ;;
+    esac
+    case "${USE_NERD_FONT-}" in
+        [Tt][Rr][Uu][Ee]|1) return 0 ;;
+        [Ff][Aa][Ll][Ss][Ee]|0) return 1 ;;
+    esac
 
-    # Check for known terminals/fonts that support Nerd Fonts
-    if [[ -n "${KITTY_WINDOW_ID-}" ]] || \
-        [[ -n "${ALACRITTY_SOCKET-}" ]] || \
-        [[ -n "${WEZTERM_EXECUTABLE-}" ]] || \
-        [[ "${TERM_PROGRAM-}" == "iTerm.app" ]] || \
-        [[ "${TERM_PROGRAM-}" == "WezTerm" ]] || \
-        [[ "${TERM-}" == *"kitty"* ]] || \
-        [[ "${TERM-}" == *"alacritty"* ]]; then
+    # Require UTF-8 locale before emitting Nerd Font codepoints.
+    case "${LC_ALL-}${LC_CTYPE-}${LANG-}" in
+        *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) ;;
+        *) return 1 ;;
+    esac
+
+    if [ "${HERDR_ENV-}" = "1" ] || \
+        [ -n "${KITTY_WINDOW_ID-}" ] || \
+        [ -n "${ALACRITTY_SOCKET-}" ] || \
+        [ -n "${WEZTERM_EXECUTABLE-}" ] || \
+        [ -n "${GHOSTTY_RESOURCES_DIR-}" ]; then
         return 0
     fi
 
-    # Check if a Nerd Font is explicitly set
-    if [[ -n "${NERD_FONT-}" ]] || [[ "${USE_NERD_FONT-}" == "true" ]]; then
-        return 0
-    fi
+    case "${TERM_PROGRAM-}" in
+        herdr|WezTerm|iTerm.app|ghostty|Rio) return 0 ;;
+    esac
+
+    case "${TERM-}" in
+        *kitty*|*alacritty*|*wezterm*|*ghostty*) return 0 ;;
+    esac
 
     return 1
 }
 
-# Set icons based on Nerd Font support
-if _has_nerd_font; then
-    ICON_ERROR="󰅚 "
-    ICON_WARNING="󰀪 "
-    ICON_INFO="󰋽 "
-    ICON_DEBUG="󰃤 "
-    ICON_SUCCESS="󰄬 "
-    ICON_HINT="󰛿 "
-    ICON_STEP="󰛿 "
-    ICON_ROS=" "
+# Set semantic icons: Nerd Font only on interactive TTYs, crisp Unicode fallback otherwise.
+if [ "$INTERACTIVE" = true ] && _has_nerd_font; then
+    ICON_BRAND=""
+    ICON_ERROR=""
+    ICON_WARNING=""
+    ICON_INFO=""
+    ICON_DEBUG=""
+    ICON_SUCCESS=""
+    ICON_HINT=""
+    ICON_STEP=""
+    ICON_ROS=""
 else
-    ICON_ERROR=""
-    ICON_WARNING=""
-    ICON_INFO=""
-    ICON_DEBUG=""
-    ICON_SUCCESS=""
-    ICON_HINT=""
-    ICON_STEP=""
-    ICON_ROS=""
+    ICON_BRAND="◈"
+    ICON_ERROR="✗"
+    ICON_WARNING="▲"
+    ICON_INFO="●"
+    ICON_DEBUG="·"
+    ICON_SUCCESS="✓"
+    ICON_HINT="›"
+    ICON_STEP="▸"
+    ICON_ROS="◈"
 fi
 
-# Core message helpers (prefer snippet style)
-error() { printf '%s\n' "${BOLD}${RED}${UNDERLINE}${ICON_ERROR}error:${RESET} $*" >&2; }
-warning() { printf '%s\n' "${BOLD}${YELLOW}${UNDERLINE}${ICON_WARNING}warning:${RESET} $*"; }
-info() { printf '%s\n' "${BOLD}${MAGENTA}${UNDERLINE}${ICON_INFO}info:${RESET} $*"; }
-completed() { printf '%s\n' "${BOLD}${GREEN}${UNDERLINE}${ICON_SUCCESS}success:${RESET} $*"; }
+# Core message helpers (harmonized with cli/src/ui.rs).
+# error() writes to stderr, so detect ANSI/Nerd capability on fd 2 rather than fd 1.
+error() {
+    local e_red="" e_bold="" e_reset="" e_icon="✗"
+    if [ -t 2 ] && [ -z "${DOCKER_CONTAINER:-}" ]; then
+        if [ -z "${NO_COLOR:-}" ] && _term_supports_ansi; then
+            e_bold=$'\033[1m'
+            e_red=$'\033[31m'
+            e_reset=$'\033[0m'
+        fi
+        if _has_nerd_font; then
+            e_icon=""
+        fi
+    fi
+    printf '  %s%s%s %s%s%s\n' "$e_red" "$e_icon" "$e_reset" "${e_bold}${e_red}" "$*" "$e_reset" >&2
+}
+warning() { printf '  %s%s%s %s%s%s\n' "${YELLOW}" "${ICON_WARNING}" "${RESET}" "${YELLOW}" "$*" "${RESET}"; }
+info() { printf '  %s%s%s %s\n' "${BLUE}" "${ICON_INFO}" "${RESET}" "$*"; }
+completed() { printf '  %s%s%s %s\n' "${GREEN}" "${ICON_SUCCESS}" "${RESET}" "$*"; }
 success() { completed "$@"; }
-hint() { printf '%s\n' "${BOLD}${BLUE}${UNDERLINE}${ICON_HINT}hint:${RESET} $*"; }
+hint() { printf '  %s%s %s%s\n' "${DIM}" "${ICON_HINT}" "$*" "${RESET}"; }
+detail() { printf '     %s│%s %s\n' "${DIM}" "${RESET}" "$*"; }
 debug() {
     local debug_enabled=false
     local value
@@ -112,55 +146,44 @@ debug() {
         esac
     done
     if [ "$debug_enabled" = "true" ]; then
-        printf '%s\n' "${BOLD}${DIM}${UNDERLINE}${ICON_DEBUG}debug:${RESET} $*"
+        printf '  %s%s %s%s\n' "${DIM}" "${ICON_DEBUG}" "$*" "${RESET}"
     fi
 }
 msg() { printf '%s\n' "$*"; }
 
-# Simple spinner for long-running operations
+# Lightweight spinner for long-running shell operations (bash & zsh compatible).
+# Animates on stderr and propagates the child process exit status.
 spinner() {
-    if [ "$INTERACTIVE" = true ]; then
-        local pid=$1
-        local delay=0.1
-        # shellcheck disable=SC1003
-        local spinstr='|/-\'
+    local pid=$1
+    local rc=0
+    if [ -t 2 ] && [ -z "${DOCKER_CONTAINER:-}" ]; then
+        local s_cyan="" s_reset="" frame
+        if [ -z "${NO_COLOR:-}" ] && _term_supports_ansi; then
+            s_cyan=$'\033[36m'
+            s_reset=$'\033[0m'
+        fi
         while kill -0 "$pid" 2>/dev/null; do
-            local temp=${spinstr#?}
-            printf " [%c]  " "$spinstr"
-            spinstr=$temp${spinstr%"$temp"}
-            sleep $delay
-            printf "\b\b\b\b\b\b"
+            for frame in ⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏; do
+                kill -0 "$pid" 2>/dev/null || break
+                printf '\r  %s%s%s ' "$s_cyan" "$frame" "$s_reset" >&2
+                sleep 0.08
+            done
         done
-        printf "    \b\b\b\b"
-    else
-        # In headless mode, just wait
-        wait "$1" 2>/dev/null || true
+        printf '\r\033[2K' >&2
     fi
+    wait "$pid" || rc=$?
+    return "$rc"
 }
 
 # Display a step/action being performed
 step() {
-    if [ "$INTERACTIVE" = true ]; then
-        printf '%s\n' "${BLUE}${ICON_STEP} ${BOLD}$*${RESET}"
-    else
-        printf 'step: %s\n' "$*"
-    fi
+    printf '  %s%s%s %s%s%s\n' "${CYAN}" "${ICON_STEP}" "${RESET}" "${BOLD}" "$*" "${RESET}"
 }
 
-# Display a header (for main scripts)
+# Display a compact section header (without noisy ==> banners)
 header() {
-    if [ "$INTERACTIVE" = true ]; then
-        printf '\n%s\n' "${BOLD}${MAGENTA}==> $*${RESET}"
-    else
-        printf '==> %s\n' "$*"
-    fi
+    printf '  %s%s%s %s%s%s\n' "${CYAN}" "${ICON_BRAND}" "${RESET}" "${BOLD}" "$*" "${RESET}"
 }
 
-# Display a footer (for main scripts)
-footer() {
-    if [ "$INTERACTIVE" = true ]; then
-        printf '\n%s\n' "${BOLD}${MAGENTA}<== $*${RESET}"
-    else
-        printf '<== %s\n' "$*"
-    fi
-}
+# Kept as a no-op for caller compatibility (replaces noisy <== footers).
+footer() { :; }

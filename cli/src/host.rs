@@ -1,5 +1,6 @@
 use crate::doctor::{load_chezmoi_data, run_capture, which};
 use crate::keymap::{self, KeymapAction, KeymapReport};
+use crate::ui::Ui;
 use anyhow::Result;
 use clap::Subcommand;
 use serde::Serialize;
@@ -536,67 +537,138 @@ fn cmd_status(json_out: bool) -> Result<i32> {
         return Ok(0);
     }
 
-    println!("host: {} (kernel {}, up {})", report.system.os_pretty, report.system.kernel, report.system.uptime);
+    let u = Ui::stdout();
+    let sep = u.sep();
+    u.print_header("host", Some(&report.system.os_pretty), None);
+    u.print_submeta(&format!(
+        "kernel {} · up {}",
+        report.system.kernel, report.system.uptime
+    ));
+    println!();
 
     let mut any = false;
     if report.desktop_selected || report.keymap.installed || report.keymap.config_present {
         any = true;
-        let state = if !report.keymap.installed {
-            "not installed"
+        let (st, summary) = if !report.keymap.installed {
+            ("warn", u.yellow("not installed"))
         } else if report.keymap.active {
-            "on (HHKB remap active)"
+            ("on", format!("{}{sep}{}", u.green("on"), u.dim("HHKB remap")))
         } else {
-            "off (standard keyboard)"
+            ("off", format!("{}{sep}{}", u.dim("off"), u.dim("standard keyboard")))
         };
-        println!("  keymap    {state}");
+        u.print_status_row(st, "keymap", &summary);
     }
     if let Some(dgpu) = &report.dgpu {
         any = true;
-        println!("  dgpu      setting={} | GNOME: {} | {}", dgpu.setting, dgpu.gnome, dgpu.power);
+        let st = match dgpu.setting.as_str() {
+            "on" => "on",
+            "off" => "off",
+            _ => "warn",
+        };
+        let summary = format!(
+            "{} {}{sep}{} {}{sep}{}",
+            u.dim("setting"),
+            dgpu.setting,
+            u.dim("GNOME"),
+            dgpu.gnome,
+            u.dim(&dgpu.power)
+        );
+        u.print_status_row(st, "dgpu", &summary);
     }
     if let Some(bat) = &report.battery {
         any = true;
         let live = bat.live_mode.as_deref().unwrap_or("unavailable");
-        println!("  battery   setting={} | live={live}", bat.persistent_mode);
+        let st = if !bat.available {
+            "off"
+        } else if bat.persistent_mode == "full" {
+            "warn"
+        } else {
+            "ok"
+        };
+        let summary = format!(
+            "{} {}{sep}{} {live}",
+            u.dim("mode"),
+            bat.persistent_mode,
+            u.dim("live")
+        );
+        u.print_status_row(st, "battery", &summary);
     }
     if let Some(rf) = &report.refresh {
         any = true;
-        println!("  refresh   {} ({})", if rf.active { "on" } else { "off" }, rf.service_state);
+        let st = if rf.active { "on" } else { "off" };
+        let summary = format!(
+            "{} {}",
+            if rf.active { u.green("on") } else { u.dim("off") },
+            u.dim(&format!("({})", rf.service_state))
+        );
+        u.print_status_row(st, "refresh", &summary);
     }
     if let Some(ts) = &report.tunnel {
         any = true;
         if ts.entries.is_empty() {
-            println!("  tunnel    (no targets configured)");
+            u.print_status_row("off", "tunnel", &u.dim("no targets configured"));
         } else {
+            let all_on = ts.entries.iter().all(|e| e.active);
+            let any_run = ts
+                .entries
+                .iter()
+                .any(|e| tunnel_is_running_or_retrying(&e.service_state));
+            let st = if all_on {
+                "on"
+            } else if any_run {
+                "warn"
+            } else {
+                "off"
+            };
             let parts: Vec<String> = ts
                 .entries
                 .iter()
                 .map(|e| {
-                    format!(
-                        "{}={} ({})",
-                        e.target,
-                        tunnel_state_label(&e.service_state),
-                        e.service_state
-                    )
+                    let lbl = tunnel_state_label(&e.service_state);
+                    let styled = match lbl {
+                        "on" => u.green(lbl),
+                        "retrying" => u.yellow(lbl),
+                        _ => u.dim(lbl),
+                    };
+                    if e.active {
+                        format!("{} {styled}", e.target)
+                    } else {
+                        format!("{} {styled} {}", e.target, u.dim(&format!("({})", e.service_state)))
+                    }
                 })
                 .collect();
-            println!("  tunnel    {}", parts.join(" | "));
+            u.print_status_row(st, "tunnel", &parts.join(&sep));
         }
     }
     if let Some(lg) = &report.logid {
         any = true;
+        let st = if lg.binary.is_none() {
+            "warn"
+        } else if lg.active {
+            "on"
+        } else {
+            "off"
+        };
         let bin = lg.binary.as_deref().unwrap_or("not installed");
-        println!("  logid     {} ({bin})", lg.service_state);
+        let state_str = if lg.active {
+            u.green(&lg.service_state)
+        } else {
+            u.dim(&lg.service_state)
+        };
+        u.print_status_row(st, "logid", &format!("{state_str} {}", u.dim(&format!("({bin})"))));
     }
     if !any {
-        println!("  (no managed host hardware controls active on this profile)");
+        u.print_submeta("no managed host hardware controls active on this profile");
     }
     Ok(0)
 }
 
 fn cmd_dgpu(action: DgpuAction) -> Result<i32> {
     if !Path::new(DGPU_HELPER_PATH).is_file() {
-        eprintln!("dotfiles host dgpu: {DGPU_HELPER_PATH} is missing; run 'dotfiles sync' on laptop.");
+        Ui::stderr().print_err_stderr(
+            "dgpu helper missing",
+            Some(&format!("{DGPU_HELPER_PATH} — run `dotfiles sync` on laptop")),
+        );
         return Ok(1);
     }
     let arg = match action {
@@ -609,18 +681,37 @@ fn cmd_dgpu(action: DgpuAction) -> Result<i32> {
 }
 
 fn cmd_battery(action: BatteryAction) -> Result<i32> {
+    let u = Ui::stdout();
+    let sep = u.sep();
     match action {
         BatteryAction::Status => {
             let Some(bat) = collect_battery(true) else {
-                eprintln!("dotfiles host battery: battery control unavailable");
+                Ui::stderr().print_err_stderr("battery control unavailable", None);
                 return Ok(1);
             };
-            println!(
-                "battery:  persistent={} | live={} | modes=[{}]",
-                bat.persistent_mode,
-                bat.live_mode.as_deref().unwrap_or("unavailable"),
-                bat.available_modes.join(", ")
-            );
+            let st = if !bat.available {
+                "off"
+            } else if bat.persistent_mode == "full" {
+                "warn"
+            } else {
+                "ok"
+            };
+            let mut parts = vec![
+                format!("{} {}", u.dim("persistent"), bat.persistent_mode),
+                format!(
+                    "{} {}",
+                    u.dim("live"),
+                    bat.live_mode.as_deref().unwrap_or("unavailable")
+                ),
+            ];
+            if !bat.available_modes.is_empty() {
+                parts.push(format!(
+                    "{} {}",
+                    u.dim("modes"),
+                    bat.available_modes.join(", ")
+                ));
+            }
+            u.print_status_row(st, "battery", &parts.join(&sep));
             Ok(0)
         }
         BatteryAction::Limit => set_battery_mode(false),
@@ -630,7 +721,10 @@ fn cmd_battery(action: BatteryAction) -> Result<i32> {
 
 pub fn set_battery_mode(full: bool) -> Result<i32> {
     if !Path::new(BATTERY_CHARGE_TYPES_PATH).exists() {
-        eprintln!("dotfiles host battery: {BATTERY_CHARGE_TYPES_PATH} not found on this host.");
+        Ui::stderr().print_err_stderr(
+            "battery sysfs missing",
+            Some(&format!("{BATTERY_CHARGE_TYPES_PATH} not found on this host")),
+        );
         return Ok(1);
     }
     let script = if full {
@@ -644,10 +738,17 @@ pub fn set_battery_mode(full: bool) -> Result<i32> {
     };
     let status = Command::new("sudo").args(["sh", "-c", &script]).status()?;
     if status.success() {
+        let u = Ui::stdout();
         if full {
-            println!("battery: full (Standard, ~100%; persists until `dotfiles host battery limit`)");
+            u.print_ok(
+                "battery full",
+                Some("Standard ~100% — persists until `dotfiles host battery limit`"),
+            );
         } else {
-            println!("battery: limit (Long_Life, ~80%; enforced across suspend and reboot)");
+            u.print_ok(
+                "battery limit",
+                Some("Long_Life ~80% — enforced across suspend and reboot"),
+            );
         }
     }
     Ok(status.code().unwrap_or(1))
@@ -679,41 +780,51 @@ pub fn restart_refresh_inline() -> Result<bool> {
 }
 
 fn cmd_refresh(action: RefreshAction) -> Result<i32> {
+    let u = Ui::stdout();
+    let uerr = Ui::stderr();
     match action {
         RefreshAction::Status => {
             let (active, state) = unit_is_active(REFRESH_USER_UNIT, true);
-            println!("refresh ({REFRESH_USER_UNIT}): {} ({state})", if active { "on" } else { "off" });
+            u.print_status_row(
+                if active { "on" } else { "off" },
+                "refresh",
+                &format!(
+                    "{} {}",
+                    if active { u.green("on") } else { u.dim("off") },
+                    u.dim(&format!("{REFRESH_USER_UNIT} ({state})"))
+                ),
+            );
             Ok(0)
         }
         RefreshAction::On => {
-            let ok = set_refresh_inline(true)?;
-            if ok {
-                println!("refresh ({REFRESH_USER_UNIT}): on");
+            if set_refresh_inline(true)? {
+                u.print_ok("refresh on", Some(REFRESH_USER_UNIT));
                 Ok(0)
             } else {
-                eprintln!("dotfiles host refresh: failed to start {REFRESH_USER_UNIT}");
+                uerr.print_err_stderr("failed to start refresh unit", Some(REFRESH_USER_UNIT));
                 Ok(1)
             }
         }
         RefreshAction::Off => {
-            let ok = set_refresh_inline(false)?;
-            if ok {
-                println!("refresh ({REFRESH_USER_UNIT}): off");
+            if set_refresh_inline(false)? {
+                u.print_ok("refresh off", Some(REFRESH_USER_UNIT));
                 Ok(0)
             } else {
-                eprintln!("dotfiles host refresh: failed to stop {REFRESH_USER_UNIT}");
+                uerr.print_err_stderr("failed to stop refresh unit", Some(REFRESH_USER_UNIT));
                 Ok(1)
             }
         }
         RefreshAction::Toggle => {
             let (active, _) = unit_is_active(REFRESH_USER_UNIT, true);
             let target = !active;
-            let ok = set_refresh_inline(target)?;
-            if ok {
-                println!("refresh ({REFRESH_USER_UNIT}): {}", if target { "on" } else { "off" });
+            if set_refresh_inline(target)? {
+                u.print_ok(
+                    if target { "refresh on" } else { "refresh off" },
+                    Some(REFRESH_USER_UNIT),
+                );
                 Ok(0)
             } else {
-                eprintln!("dotfiles host refresh: failed to toggle {REFRESH_USER_UNIT}");
+                uerr.print_err_stderr("failed to toggle refresh unit", Some(REFRESH_USER_UNIT));
                 Ok(1)
             }
         }
@@ -767,28 +878,49 @@ pub fn restart_tunnel_targets(targets: &[String]) -> Result<bool> {
 }
 
 fn cmd_tunnel(action: TunnelAction) -> Result<i32> {
+    let u = Ui::stdout();
+    let uerr = Ui::stderr();
+    let sep = u.sep();
     match action {
         TunnelAction::Status => {
             let (_, configured) = current_bundles_and_tunnels();
             let Some(ts) = collect_tunnel(&configured) else {
-                println!("tunnel: no reverse SSH tunnels configured on this host");
+                u.print_status_row("off", "tunnel", &u.dim("no reverse SSH tunnels configured"));
                 return Ok(0);
             };
             if ts.entries.is_empty() {
-                println!(
-                    "tunnel ({TUNNEL_TEMPLATE_UNIT}): template={} | no active targets",
-                    if ts.template_present { "present" } else { "missing" }
+                u.print_status_row(
+                    "off",
+                    "tunnel",
+                    &u.dim(&format!(
+                        "template {} · no active targets",
+                        if ts.template_present { "present" } else { "missing" }
+                    )),
                 );
                 return Ok(0);
             }
             for e in &ts.entries {
-                println!(
-                    "tunnel [{}]: {} ({}) | unit={} | boot={}",
-                    e.target,
-                    tunnel_state_label(&e.service_state),
-                    e.service_state,
-                    e.unit,
-                    if e.enabled { "enabled" } else { "disabled" }
+                let lbl = tunnel_state_label(&e.service_state);
+                let st = match lbl {
+                    "on" => "on",
+                    "retrying" => "warn",
+                    _ => "off",
+                };
+                let styled_lbl = match lbl {
+                    "on" => u.green(lbl),
+                    "retrying" => u.yellow(lbl),
+                    _ => u.dim(lbl),
+                };
+                u.print_status_row(
+                    st,
+                    &e.target,
+                    &format!(
+                        "{styled_lbl} {}{sep}{}{sep}{} {}",
+                        u.dim(&format!("({})", e.service_state)),
+                        u.dim(&e.unit),
+                        u.dim("boot"),
+                        if e.enabled { "enabled" } else { "disabled" }
+                    ),
                 );
             }
             Ok(0)
@@ -796,49 +928,52 @@ fn cmd_tunnel(action: TunnelAction) -> Result<i32> {
         TunnelAction::On { target } => {
             let targets = resolve_tunnel_targets(target.as_deref());
             if targets.is_empty() {
-                eprintln!("dotfiles host tunnel: no tunnel targets configured on this host.");
+                uerr.print_err_stderr("no tunnel targets configured on this host", None);
                 return Ok(1);
             }
+            let joined = targets.join(", ");
             if set_tunnel_targets(&targets, true)? {
-                println!("tunnel ({}): on", targets.join(", "));
+                u.print_ok("tunnel on", Some(&joined));
                 Ok(0)
             } else {
-                eprintln!("dotfiles host tunnel: failed to start tunnel unit(s): {}", targets.join(", "));
+                uerr.print_err_stderr("failed to start tunnel unit(s)", Some(&joined));
                 Ok(1)
             }
         }
         TunnelAction::Off { target } => {
             let targets = resolve_tunnel_targets(target.as_deref());
             if targets.is_empty() {
-                eprintln!("dotfiles host tunnel: no tunnel targets configured on this host.");
+                uerr.print_err_stderr("no tunnel targets configured on this host", None);
                 return Ok(1);
             }
+            let joined = targets.join(", ");
             if set_tunnel_targets(&targets, false)? {
-                println!("tunnel ({}): off", targets.join(", "));
+                u.print_ok("tunnel off", Some(&joined));
                 Ok(0)
             } else {
-                eprintln!("dotfiles host tunnel: failed to stop tunnel unit(s): {}", targets.join(", "));
+                uerr.print_err_stderr("failed to stop tunnel unit(s)", Some(&joined));
                 Ok(1)
             }
         }
         TunnelAction::Restart { target } => {
             let targets = resolve_tunnel_targets(target.as_deref());
             if targets.is_empty() {
-                eprintln!("dotfiles host tunnel: no tunnel targets configured on this host.");
+                uerr.print_err_stderr("no tunnel targets configured on this host", None);
                 return Ok(1);
             }
+            let joined = targets.join(", ");
             if restart_tunnel_targets(&targets)? {
-                println!("tunnel ({}): restarted", targets.join(", "));
+                u.print_ok("tunnel restarted", Some(&joined));
                 Ok(0)
             } else {
-                eprintln!("dotfiles host tunnel: failed to restart tunnel unit(s): {}", targets.join(", "));
+                uerr.print_err_stderr("failed to restart tunnel unit(s)", Some(&joined));
                 Ok(1)
             }
         }
         TunnelAction::Toggle { target } => {
             let targets = resolve_tunnel_targets(target.as_deref());
             if targets.is_empty() {
-                eprintln!("dotfiles host tunnel: no tunnel targets configured on this host.");
+                uerr.print_err_stderr("no tunnel targets configured on this host", None);
                 return Ok(1);
             }
             let any_running = targets.iter().any(|t| {
@@ -846,15 +981,12 @@ fn cmd_tunnel(action: TunnelAction) -> Result<i32> {
                 tunnel_is_running_or_retrying(&state)
             });
             let enable = !any_running;
+            let joined = targets.join(", ");
             if set_tunnel_targets(&targets, enable)? {
-                println!(
-                    "tunnel ({}): {}",
-                    targets.join(", "),
-                    if enable { "on" } else { "off" }
-                );
+                u.print_ok(if enable { "tunnel on" } else { "tunnel off" }, Some(&joined));
                 Ok(0)
             } else {
-                eprintln!("dotfiles host tunnel: failed to toggle tunnel unit(s): {}", targets.join(", "));
+                uerr.print_err_stderr("failed to toggle tunnel unit(s)", Some(&joined));
                 Ok(1)
             }
         }
@@ -862,27 +994,49 @@ fn cmd_tunnel(action: TunnelAction) -> Result<i32> {
 }
 
 fn cmd_logid(action: LogidAction) -> Result<i32> {
+    let u = Ui::stdout();
+    let sep = u.sep();
     match action {
         LogidAction::Status => {
             let st = collect_logid(true).expect("desktop flag forces Some");
-            println!(
-                "logid ({LOGID_UNIT}): {} | binary={} | config={}",
-                st.service_state,
-                st.binary.as_deref().unwrap_or("not installed"),
-                if st.config_present { "present" } else { "missing" }
+            let icon_st = if st.binary.is_none() {
+                "warn"
+            } else if st.active {
+                "on"
+            } else {
+                "off"
+            };
+            u.print_status_row(
+                icon_st,
+                "logid",
+                &format!(
+                    "{}{sep}{} {}{sep}{} {}",
+                    if st.active {
+                        u.green(&st.service_state)
+                    } else {
+                        u.dim(&st.service_state)
+                    },
+                    u.dim("bin"),
+                    st.binary.as_deref().unwrap_or("not installed"),
+                    u.dim("config"),
+                    if st.config_present { "present" } else { "missing" }
+                ),
             );
             Ok(0)
         }
         LogidAction::Restart => {
             if find_logid_bin().is_none() {
-                eprintln!("dotfiles host logid: logid is not installed; run 'dotfiles sync'.");
+                Ui::stderr().print_err_stderr(
+                    "logid is not installed",
+                    Some("run `dotfiles sync`"),
+                );
                 return Ok(1);
             }
             let status = Command::new("sudo")
                 .args(["systemctl", "restart", LOGID_UNIT])
                 .status()?;
             if status.success() {
-                println!("logid ({LOGID_UNIT}): restarted");
+                u.print_ok("logid restarted", Some(LOGID_UNIT));
             }
             Ok(status.code().unwrap_or(1))
         }

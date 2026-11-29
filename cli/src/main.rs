@@ -4,6 +4,7 @@ mod host;
 mod keymap;
 mod model;
 mod tui;
+mod ui;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
@@ -14,6 +15,7 @@ use std::process::ExitCode;
 #[command(
     name = "dotfiles",
     version,
+    styles = ui::clap_styles(),
     about = "Unified Rust CLI & TUI for managing and diagnosing this dotfiles environment",
     long_about = "Run `dotfiles` with no arguments on a terminal to open the interactive Ratatui TUI.\nRun `dotfiles <subcommand> --help` for subcommand usage."
 )]
@@ -258,9 +260,11 @@ fn run() -> anyhow::Result<i32> {
         Some(Commands::Completion { .. }) | Some(Commands::InternalComplete { .. })
     );
     if !allow_root && commands::is_running_as_root() {
-        eprintln!("dotfiles: refusing to run as root.");
-        eprintln!(
-            "Run `dotfiles` as your normal user instead — `dotfiles sync` and `dotfiles host` invoke `sudo` internally only for `/` operations."
+        let u = ui::Ui::stderr();
+        u.print_err_stderr("refusing to run as root", None);
+        u.print_note_stderr(
+            "Run `dotfiles` as your normal user — `sync` and `host` invoke `sudo` internally only for `/` operations.",
+            None,
         );
         return Ok(1);
     }
@@ -325,7 +329,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code as u8),
         Err(err) => {
-            eprintln!("dotfiles: error: {err:#}");
+            ui::Ui::stderr().print_err_stderr("error", Some(&format!("{err:#}")));
             ExitCode::from(1)
         }
     }
@@ -402,26 +406,68 @@ mod tests {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
-        assert_eq!(Tab::at_column(2), Some(Tab::Overview));
-        assert_eq!(Tab::at_column(66), Some(Tab::Host));
         assert_eq!(Tab::Overview.prev(), Tab::Host);
         assert_eq!(Tab::Host.next(), Tab::Overview);
 
         let mut app = App::new(build_snapshot());
-        for (tab, ov_idx) in [(Tab::Overview, 5), (Tab::Agents, 0), (Tab::Host, 0)] {
-            app.tab = tab;
+        for (tab, ov_idx) in [
+            (Tab::Overview, 5),
+            (Tab::Themes, 0),
+            (Tab::Agents, 0),
+            (Tab::Toolchain, 0),
+            (Tab::Machines, 0),
+            (Tab::Host, 0),
+        ] {
+            app.set_tab(tab);
             app.overview_idx = ov_idx;
             for agent_idx in 0..crate::tui::app::AGENT_NAMES.len() {
                 app.agent_idx = agent_idx;
-                for (w, h) in [(120, 34), (80, 24)] {
+                for (w, h) in [(120, 34), (80, 24), (60, 24), (40, 8), (40, 5), (10, 2)] {
                     let backend = TestBackend::new(w, h);
                     let mut terminal = Terminal::new(backend).expect("test terminal");
-                    terminal.draw(|f| ui::render(f, &app)).expect("render tab");
+                    terminal.draw(|f| ui::render(f, &mut app)).expect("render tab");
                 }
                 if tab != Tab::Agents {
                     break;
                 }
             }
+        }
+
+        // Verify mouse hit-testing matches actual rendered cells and never hits hidden tabs.
+        app.set_tab(Tab::Overview);
+        app.glyphs = crate::ui::Glyphs::for_nerd_font(true);
+        app.has_nerd_icons = true;
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|f| ui::render(f, &mut app)).expect("render 80x24 nf");
+        let row0: String = (0..80)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        for &(tab, start, end) in &app.visible_tab_bounds {
+            assert!(row0.contains(tab.label()), "rendered row0 missing {tab:?}: {row0}");
+            assert_eq!(app.tab_at_column(start), Some(tab));
+            assert_eq!(app.tab_at_column(end - 1), Some(tab));
+        }
+        // Hidden tabs that did not fit in 80 columns must not be clickable.
+        for tab in Tab::ALL {
+            let rendered = row0.contains(tab.label());
+            let clickable = app.visible_tab_bounds.iter().any(|&(t, _, _)| t == tab);
+            assert_eq!(rendered, clickable, "mismatch for {tab:?} in row0: {row0}");
+        }
+
+        // Verify inspector scroll clamps immediately to rendered max scroll.
+        app.set_tab(Tab::Overview);
+        app.overview_idx = 2; // Toolchain section wraps on narrow panes
+        let narrow = TestBackend::new(60, 14);
+        let mut narrow_term = Terminal::new(narrow).expect("narrow terminal");
+        narrow_term
+            .draw(|f| ui::render(f, &mut app))
+            .expect("render narrow");
+        app.scroll_inspector_down(500);
+        assert_eq!(app.inspector_scroll, app.inspector_max_scroll);
+        if app.inspector_max_scroll > 0 {
+            app.scroll_inspector_up(1);
+            assert_eq!(app.inspector_scroll, app.inspector_max_scroll - 1);
         }
     }
 

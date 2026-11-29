@@ -967,19 +967,21 @@ fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemChe
     }
 }
 
-pub fn inspect_system_plan() -> Result<SystemCheck, String> {
+pub fn inspect_system_plan() -> Result<(SystemCheck, Option<String>, Option<String>), String> {
     let data = load_chezmoi_data()?;
     let m_info = data.machines.get(&data.machine);
     let bundles = m_info.map(|m| m.bundles.clone()).unwrap_or_default();
     let sudo = m_info.map(|m| m.sudo).unwrap_or(false);
     let manage_system = m_info.map(|m| m.manage_system).unwrap_or(false);
     let (src_rc, src_out, _) = run_capture("chezmoi", &["source-path"]);
+    let machine = (!data.machine.is_empty()).then(|| data.machine.clone());
+    let theme = (!data.theme.is_empty()).then(|| data.theme.clone());
     let chezmoi = ChezmoiCheck {
         status: "ok".to_string(),
         detail: None,
-        machine: Some(data.machine.clone()),
+        machine: machine.clone(),
         description: None,
-        theme: None,
+        theme: theme.clone(),
         bundles,
         sudo,
         manage_system,
@@ -987,7 +989,7 @@ pub fn inspect_system_plan() -> Result<SystemCheck, String> {
         drifted_count: 0,
         drifted: Vec::new(),
     };
-    Ok(check_system(&chezmoi, Some(&data)))
+    Ok((check_system(&chezmoi, Some(&data)), machine, theme))
 }
 
 pub fn build_snapshot() -> FullSnapshot {
@@ -1046,99 +1048,104 @@ pub fn build_snapshot() -> FullSnapshot {
 }
 
 pub fn print_doctor_pretty(report: &DoctorReport) {
-    let use_color = std::io::IsTerminal::is_terminal(&std::io::stdout())
-        && env::var_os("NO_COLOR").is_none();
-    let (bold, dim, green, yellow, red, cyan, reset) = if use_color {
-        ("\x1b[1m", "\x1b[2m", "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[36m", "\x1b[0m")
-    } else {
-        ("", "", "", "", "", "", "")
-    };
-
-    let status_color = match report.status.as_str() {
-        "ok" => green,
-        "warn" => yellow,
-        _ => red,
-    };
-
-    println!(
-        "{bold}dotfiles doctor:{reset} {status_color}{bold}{}{reset}",
-        report.status.to_uppercase()
-    );
+    let u = crate::ui::Ui::stdout();
+    let sep = u.sep();
     let cz = &report.checks.chezmoi;
-    if let Some(machine) = &cz.machine {
-        println!(
-            "  {dim}machine{reset}    {cyan}{bold}{machine}{reset} ({}) — {}",
-            cz.theme.as_deref().unwrap_or("unknown"),
-            cz.description.as_deref().unwrap_or("")
-        );
-        let b = if cz.bundles.is_empty() {
-            "(none)".to_string()
-        } else {
-            cz.bundles.join(" ")
-        };
-        println!("  {dim}bundles{reset}    {b}");
+
+    u.print_header(
+        "dotfiles doctor",
+        cz.machine.as_deref(),
+        cz.theme.as_deref(),
+    );
+    if cz.machine.is_some() {
+        let mut meta = Vec::new();
+        if !cz.bundles.is_empty() {
+            meta.push(cz.bundles.join(" · "));
+        }
+        if let Some(desc) = cz.description.as_deref()
+            && !desc.is_empty()
+        {
+            meta.push(desc.to_string());
+        }
+        if !meta.is_empty() {
+            u.print_submeta(&meta.join("  —  "));
+        }
     }
     println!();
 
-    let badge = |s: &str| match s {
-        "ok" => format!("{green}[OK  ]{reset}"),
-        "warn" => format!("{yellow}[WARN]{reset}"),
-        "error" => format!("{red}[ERR ]{reset}"),
-        other => format!("[{other}]"),
-    };
-
     // chezmoi
     let cz_summary = if let Some(detail) = &cz.detail {
-        detail.clone()
+        u.red(detail)
     } else if cz.drifted_count == 0 {
-        "clean".to_string()
+        u.dim("clean")
     } else {
-        format!("{} drifted/pending target(s)", cz.drifted_count)
+        u.yellow(&format!("{} drifted/pending target(s)", cz.drifted_count))
     };
-    println!("  {} {:<10} {}", badge(&cz.status), "chezmoi", cz_summary);
+    u.print_status_row(&cz.status, "chezmoi", &cz_summary);
     for item in cz.drifted.iter().take(5) {
-        println!("          {dim}-{reset} {item}");
+        u.print_detail("warn", item);
     }
     if cz.drifted.len() > 5 {
-        println!("          {dim}- ... ({} more){reset}", cz.drifted.len() - 5);
+        u.print_detail("dim", &format!("... ({} more)", cz.drifted.len() - 5));
     }
 
     // secrets
     let sec = &report.checks.secrets;
-    let age_state = if sec.age_identity_present { "present" } else { "absent" };
-    let sec_summary = format!(
-        "age key {age_state} ({}) | {}",
-        sec.age_identity_mode.as_deref().unwrap_or("-"),
-        if sec.policy_json_valid { "policy.json ok" } else { "policy.json missing" }
+    let age_part = if sec.age_identity_present {
+        let mode = sec
+            .age_identity_mode
+            .as_deref()
+            .map(crate::ui::clean_mode)
+            .unwrap_or("-");
+        format!("{} {}", u.dim("age"), mode)
+    } else {
+        format!("{} {}", u.dim("age"), u.dim("absent"))
+    };
+    let policy_part = if sec.policy_json_valid {
+        format!("{} {}", u.dim("policy"), "valid")
+    } else {
+        format!("{} {}", u.dim("policy"), u.yellow("missing"))
+    };
+    u.print_status_row(
+        &sec.status,
+        "secrets",
+        &format!("{age_part}{sep}{policy_part}"),
     );
-    println!("  {} {:<10} {}", badge(&sec.status), "secrets", sec_summary);
     for issue in &sec.issues {
-        println!("          {dim}-{reset} {issue}");
+        u.print_detail(&sec.status, issue);
     }
 
     // toolchain
     let tc = &report.checks.toolchain;
-    let mut tc_parts = vec![format!("mise tools: {}", tc.selected_mise_tools.len())];
-    if !tc.pending_markers.is_empty() {
-        tc_parts.push(format!("pending: {}", tc.pending_markers.join(", ")));
+    let mut tc_parts = vec![format!(
+        "{} {}",
+        tc.selected_mise_tools.len(),
+        u.dim("mise tools")
+    )];
+    if !tc.missing_mise_shims.is_empty() {
+        tc_parts.push(u.yellow(&format!("{} missing", tc.missing_mise_shims.len())));
     }
-    println!("  {} {:<10} {}", badge(&tc.status), "toolchain", tc_parts.join(" | "));
+    if !tc.pending_markers.is_empty() {
+        tc_parts.push(u.yellow(&format!("pending {}", tc.pending_markers.join(", "))));
+    }
+    u.print_status_row(&tc.status, "toolchain", &tc_parts.join(&sep));
     for issue in &tc.issues {
-        println!("          {dim}-{reset} {issue}");
+        u.print_detail(&tc.status, issue);
     }
 
-    // shell_git
+    // shell & git
     let sg = &report.checks.shell_git;
     let mut sg_parts = vec![format!(
-        "git diff={}",
+        "{} {}",
+        u.dim("diff"),
         sg.git_diff_algorithm.as_deref().unwrap_or("?")
     )];
     if let Some(route) = &sg.sbc_route {
-        sg_parts.push(format!("sbc: {route}"));
+        sg_parts.push(format!("{} {}", u.dim("sbc"), crate::ui::clean_sbc_route(route)));
     }
-    println!("  {} {:<10} {}", badge(&sg.status), "shell_git", sg_parts.join(" | "));
+    u.print_status_row(&sg.status, "shell & git", &sg_parts.join(&sep));
     for issue in &sg.issues {
-        println!("          {dim}-{reset} {issue}");
+        u.print_detail(&sg.status, issue);
     }
 
     // agents
@@ -1148,52 +1155,100 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
         .filter(|name| ag.agents.get(*name).and_then(|a| a.binary.as_ref()).is_some())
         .collect();
     let inst_str = if installed.is_empty() {
-        "none".to_string()
+        u.dim("none")
     } else {
         installed.join(", ")
     };
     let mut jail_str = if ag.agent_jail_backends.is_empty() {
-        "none".to_string()
+        u.dim("none")
     } else {
         ag.agent_jail_backends.join(", ")
     };
     if let Some(active) = &ag.active_jail {
-        jail_str.push_str(&format!(" (active: {active})"));
+        jail_str.push_str(&format!(" {}", u.cyan(&format!("({active} active)"))));
     }
-    println!(
-        "  {} {:<10} installed: {} | jail: {}",
-        badge(&ag.status),
+    u.print_status_row(
+        &ag.status,
         "agents",
-        inst_str,
-        jail_str
+        &format!("{inst_str}{sep}{} {jail_str}", u.dim("jail")),
     );
     for issue in &ag.issues {
-        println!("          {dim}-{reset} {issue}");
+        u.print_detail(&ag.status, issue);
     }
 
     // system
     let sys = &report.checks.system;
     let sys_summary = if sys.skipped {
-        format!(
+        u.dim(&format!(
             "{} (skipped)",
             sys.skip_reason.as_deref().unwrap_or("unmanaged")
-        )
+        ))
     } else {
-        let mut parts = vec![
-            format!("files: {} ({} drifted)", sys.managed_files, sys.drifted_files.len()),
+        let files_part = if sys.drifted_files.is_empty() {
+            format!("{} {}", sys.managed_files, u.dim("files"))
+        } else {
             format!(
-                "pkgs: {} ({} missing)",
+                "{} {} {}",
+                sys.managed_files,
+                u.dim("files"),
+                u.yellow(&format!("({} drifted)", sys.drifted_files.len()))
+            )
+        };
+        let pkgs_part = if sys.missing_packages.is_empty() {
+            format!("{} {}", sys.selected_system_packages.len(), u.dim("pkgs"))
+        } else {
+            format!(
+                "{} {} {}",
                 sys.selected_system_packages.len(),
-                sys.missing_packages.len()
-            ),
-        ];
+                u.dim("pkgs"),
+                u.yellow(&format!("({} missing)", sys.missing_packages.len()))
+            )
+        };
+        let mut parts = vec![files_part, pkgs_part];
         if !sys.prune_files.is_empty() {
-            parts.push(format!("obsolete: {}", sys.prune_files.len()));
+            parts.push(u.yellow(&format!("{} obsolete", sys.prune_files.len())));
         }
-        parts.join(" | ")
+        parts.join(&sep)
     };
-    println!("  {} {:<10} {}", badge(&sys.status), "system", sys_summary);
+    u.print_status_row(&sys.status, "system", &sys_summary);
     for issue in &sys.issues {
-        println!("          {dim}-{reset} {issue}");
+        u.print_detail(&sys.status, issue);
+    }
+
+    if report.status != "ok" {
+        let statuses = [
+            cz.status.as_str(),
+            sec.status.as_str(),
+            tc.status.as_str(),
+            sg.status.as_str(),
+            ag.status.as_str(),
+            sys.status.as_str(),
+        ];
+        let errors = statuses.iter().filter(|&&s| s == "error").count();
+        let warns = statuses.iter().filter(|&&s| s == "warn").count();
+        let mut counts = Vec::new();
+        if errors > 0 {
+            counts.push(format!("{errors} error{}", if errors == 1 { "" } else { "s" }));
+        }
+        if warns > 0 {
+            counts.push(format!("{warns} warning{}", if warns == 1 { "" } else { "s" }));
+        }
+        println!();
+        let summary = counts.join(&sep);
+        if errors > 0 {
+            println!(
+                "  {} {}  {}",
+                u.red(u.glyphs.err),
+                u.bold_red(&summary),
+                u.dim("inspect findings above")
+            );
+        } else {
+            println!(
+                "  {} {}  {}",
+                u.yellow(u.glyphs.warn),
+                u.bold_yellow(&summary),
+                u.dim("run `dotfiles sync` to reconcile")
+            );
+        }
     }
 }

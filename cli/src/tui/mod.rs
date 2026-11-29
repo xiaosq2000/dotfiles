@@ -18,6 +18,7 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Position;
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -41,30 +42,61 @@ fn spawn_refresh() -> mpsc::Receiver<(FullSnapshot, Option<String>)> {
     rx
 }
 
-fn enter_tui() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-    Ok(terminal)
+struct TerminalGuard {
+    terminal: Option<Terminal<CrosstermBackend<io::Stdout>>>,
 }
 
-fn leave_tui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) {
-    let _ = disable_raw_mode();
-    let _ = execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    );
-    let _ = terminal.show_cursor();
+impl TerminalGuard {
+    fn enter() -> Result<Self> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
+            let _ = disable_raw_mode();
+            return Err(err.into());
+        }
+        let backend = CrosstermBackend::new(stdout);
+        let mut terminal = match Terminal::new(backend) {
+            Ok(t) => t,
+            Err(err) => {
+                let _ = disable_raw_mode();
+                let mut out = io::stdout();
+                let _ = execute!(out, LeaveAlternateScreen, DisableMouseCapture);
+                return Err(err.into());
+            }
+        };
+        terminal.clear()?;
+        Ok(Self {
+            terminal: Some(terminal),
+        })
+    }
+
+    fn terminal_mut(&mut self) -> &mut Terminal<CrosstermBackend<io::Stdout>> {
+        self.terminal.as_mut().expect("terminal active")
+    }
+
+    fn leave(&mut self) {
+        if let Some(mut term) = self.terminal.take() {
+            let _ = disable_raw_mode();
+            let _ = execute!(
+                term.backend_mut(),
+                LeaveAlternateScreen,
+                DisableMouseCapture
+            );
+            let _ = term.show_cursor();
+        }
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        self.leave();
+    }
 }
 
 pub fn run() -> Result<i32> {
     let initial = build_snapshot();
     let mut app = App::new(initial);
-    let mut terminal = enter_tui()?;
+    let mut guard = TerminalGuard::enter()?;
     let mut refresh_rx: Option<mpsc::Receiver<(FullSnapshot, Option<String>)>> = None;
 
     let result = loop {
@@ -76,14 +108,14 @@ pub fn run() -> Result<i32> {
             refresh_rx = None;
         }
 
-        if let Err(err) = terminal.draw(|f| ui::render(f, &app)) {
+        if let Err(err) = guard.terminal_mut().draw(|f| ui::render(f, &mut app)) {
             break Err(err.into());
         }
 
         if let Some(action) = app.pending_action.take() {
-            leave_tui(&mut terminal);
+            guard.leave();
             let msg = execute_action(action);
-            terminal = enter_tui()?;
+            guard = TerminalGuard::enter()?;
             app.status_msg = Some(msg);
             app.refreshing = true;
             refresh_rx = Some(spawn_refresh());
@@ -100,15 +132,23 @@ pub fn run() -> Result<i32> {
                     handle_key(&mut app, key.code, key.modifiers, &mut refresh_rx);
                 }
                 Event::Mouse(mouse) => {
-                    if mouse.kind == MouseEventKind::Down(MouseButton::Left) && mouse.row <= 2 {
-                        // Clicking the top tab bar switches tabs smoothly.
-                        if let Some(tab) = Tab::at_column(mouse.column) {
-                            app.tab = tab;
+                    let pos = Position::new(mouse.column, mouse.row);
+                    if mouse.kind == MouseEventKind::Down(MouseButton::Left) && mouse.row <= 1 {
+                        if let Some(tab) = app.tab_at_column(mouse.column) {
+                            app.set_tab(tab);
                         }
                     } else if mouse.kind == MouseEventKind::ScrollDown {
-                        app.move_down();
+                        if app.inspector_rect.contains(pos) {
+                            app.scroll_inspector_down(2);
+                        } else {
+                            app.move_down();
+                        }
                     } else if mouse.kind == MouseEventKind::ScrollUp {
-                        app.move_up();
+                        if app.inspector_rect.contains(pos) {
+                            app.scroll_inspector_up(2);
+                        } else {
+                            app.move_up();
+                        }
                     }
                 }
                 _ => {}
@@ -118,7 +158,7 @@ pub fn run() -> Result<i32> {
         }
     };
 
-    leave_tui(&mut terminal);
+    guard.leave();
     result
 }
 
@@ -140,26 +180,67 @@ fn handle_key(
         return;
     }
 
+    if app.filter_active {
+        match code {
+            KeyCode::Esc => {
+                app.toolchain_filter.clear();
+                app.filter_active = false;
+                app.clamp_toolchain_idx();
+            }
+            KeyCode::Enter => {
+                app.filter_active = false;
+            }
+            KeyCode::Backspace => {
+                app.toolchain_filter.pop();
+                app.clamp_toolchain_idx();
+            }
+            KeyCode::Down => app.move_down(),
+            KeyCode::Up => app.move_up(),
+            KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) => {
+                app.toolchain_filter.push(c);
+                app.toolchain_idx = 0;
+                app.inspector_scroll = 0;
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if code == KeyCode::Char('d') && mods.contains(KeyModifiers::CONTROL) {
+        app.scroll_inspector_down(5);
+        return;
+    }
+    if code == KeyCode::Char('u') && mods.contains(KeyModifiers::CONTROL) {
+        app.scroll_inspector_up(5);
+        return;
+    }
+
     match code {
-        KeyCode::Char('q') | KeyCode::Esc => app.should_quit = true,
+        KeyCode::Esc => {
+            if app.tab == Tab::Toolchain && !app.toolchain_filter.is_empty() {
+                app.toolchain_filter.clear();
+                app.clamp_toolchain_idx();
+            } else {
+                app.should_quit = true;
+            }
+        }
+        KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Char('?') => app.show_help = true,
-        KeyCode::Char('1') => app.tab = Tab::Overview,
-        KeyCode::Char('2') => app.tab = Tab::Themes,
-        KeyCode::Char('3') => app.tab = Tab::Agents,
-        KeyCode::Char('4') => app.tab = Tab::Toolchain,
-        KeyCode::Char('5') => app.tab = Tab::Machines,
-        KeyCode::Char('6') => app.tab = Tab::Host,
-        KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => app.tab = app.tab.next(),
-        KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => app.tab = app.tab.prev(),
-        KeyCode::Down | KeyCode::Char('j') if app.tab != Tab::Agents || code == KeyCode::Down => {
-            app.move_down();
-        }
-        KeyCode::Char('j') if app.tab == Tab::Agents => {
-            // In Agents tab, Down/Up moves, and 'j' previews agent-jail plan (Wait: keep j/k vim navigation!).
-            // Let's keep j/k ALWAYS vim navigation across all tabs, and use 'x' for jail dry-run or handle below.
-            app.move_down();
-        }
+        KeyCode::Char('1') => app.set_tab(Tab::Overview),
+        KeyCode::Char('2') => app.set_tab(Tab::Themes),
+        KeyCode::Char('3') => app.set_tab(Tab::Agents),
+        KeyCode::Char('4') => app.set_tab(Tab::Toolchain),
+        KeyCode::Char('5') => app.set_tab(Tab::Machines),
+        KeyCode::Char('6') => app.set_tab(Tab::Host),
+        KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => app.set_tab(app.tab.next()),
+        KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => app.set_tab(app.tab.prev()),
+        KeyCode::Down | KeyCode::Char('j') => app.move_down(),
         KeyCode::Up | KeyCode::Char('k') => app.move_up(),
+        KeyCode::Char('J') | KeyCode::PageDown => app.scroll_inspector_down(3),
+        KeyCode::Char('K') | KeyCode::PageUp => app.scroll_inspector_up(3),
+        KeyCode::Char('/') if app.tab == Tab::Toolchain => {
+            app.filter_active = true;
+        }
         KeyCode::Char('r') => {
             if !app.refreshing {
                 app.refreshing = true;
@@ -609,7 +690,9 @@ fn execute_action(action: PendingAction) -> String {
             args,
             pause,
         } => {
-            println!("\x1b[1m▸ {label}\x1b[0m\n");
+            let u = crate::ui::Ui::stdout();
+            u.print_step(&label, None);
+            println!();
             let status = Command::new(&prog).args(&args).status();
             let summary = match status {
                 Ok(st) if st.success() => format!("Completed: {label}"),
@@ -617,7 +700,11 @@ fn execute_action(action: PendingAction) -> String {
                 Err(err) => format!("Error running {label}: {err}"),
             };
             if pause {
-                print!("\n\x1b[2m[{summary}] Press Enter to return to TUI...\x1b[0m");
+                print!(
+                    "\n  {}  {}",
+                    u.dim(&summary),
+                    u.cyan("Press Enter to return to TUI...")
+                );
                 let _ = io::stdout().flush();
                 let mut line = String::new();
                 let _ = io::stdin().lock().read_line(&mut line);

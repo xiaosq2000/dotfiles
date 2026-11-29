@@ -1,23 +1,20 @@
 #!/usr/bin/env bash
 # Show which entry of .chezmoidata/machines.toml describes this host.
 #
-# The machine name is the one piece of per-host state in
-# ~/.config/chezmoi/chezmoi.toml, and every other per-host decision is derived
-# from it. This prints the derivation so you do not have to read the templates
-# to find out why a tool is or is not installed here.
-#
 #   dotfiles machine           describe this machine
 #   dotfiles machine --list    list every machine the repository knows about
-#
-# Changing machine means editing the entry in .chezmoidata/machines.toml, or
-# re-running `chezmoi init --promptString machine=<name>` to point this host at
-# a different entry. There is deliberately no `dotfiles machine <name>` that
-# rewrites the config the way `dotfiles theme <variant>` does: a machine is
-# what the hardware is, not a preference to flip.
 set -euo pipefail
 
+UI_LIB="$HOME/.sh_utils/lib/ui.sh"
+if [ -f "$UI_LIB" ]; then
+    # shellcheck disable=SC1090
+    source "$UI_LIB"
+fi
+: "${BOLD:=}" "${DIM:=}" "${RED:=}" "${YELLOW:=}" "${CYAN:=}" "${MAGENTA:=}" "${RESET:=}"
+: "${ICON_BRAND:=◈}" "${ICON_ERROR:=✗}"
+
 die() {
-    printf 'machine: %s\n' "$*" >&2
+    printf '  %s%s%s %s%s%s\n' "${RED}" "${ICON_ERROR:-✗}" "${RESET}" "${BOLD}${RED}" "machine: $*" "${RESET}" >&2
     exit 1
 }
 
@@ -31,28 +28,30 @@ usage() {
 # Formatting happens in a chezmoi template rather than by parsing `chezmoi data`
 # with jq, so this works on a machine whose bundle set does not include jq.
 describe='{{- $m := index .machines .machine }}
-{{ .machine }} — {{ $m.description }}
+  '"${CYAN}${ICON_BRAND:-◈}${RESET}"' '"${BOLD}"'{{ .machine }}'"${RESET}"'  '"${DIM}"'— {{ $m.description }}'"${RESET}"'
 
-  theme      {{ .theme }}
-  bundles    {{ if $m.bundles }}{{ join " " $m.bundles }}{{ else }}(none; config files only){{ end }}
-  sudo       {{ $m.sudo }}
+  '"${DIM}"'theme     '"${RESET}"'  '"${MAGENTA}"'{{ .theme }}'"${RESET}"'
+  '"${DIM}"'bundles   '"${RESET}"'  {{ if $m.bundles }}{{ join " · " $m.bundles }}{{ else }}'"${DIM}"'(none; config files only)'"${RESET}"'{{ end }}
+  '"${DIM}"'sudo      '"${RESET}"'  {{ $m.sudo }}
 {{- if (get $m "tunnels") }}
-  tunnels    {{ join " " (get $m "tunnels") }}
+  '"${DIM}"'tunnels   '"${RESET}"'  {{ join " · " (get $m "tunnels") }}
 {{- end }}
-{{ if or $m.pixi.cacheDir $m.pixi.detachedEnvironments }}
-  pixi cache        {{ if $m.pixi.cacheDir }}{{ $m.pixi.cacheDir }}{{ else }}(default){{ end }}
-  pixi environments {{ if $m.pixi.detachedEnvironments }}{{ $m.pixi.detachedEnvironments }}{{ else }}(beside each workspace){{ end }}
-{{ else }}
-  pixi       defaults; home has room
-{{ end }}
+{{- if or $m.pixi.cacheDir $m.pixi.detachedEnvironments }}
+  '"${DIM}"'pixi cache'"${RESET}"'  {{ if $m.pixi.cacheDir }}{{ $m.pixi.cacheDir }}{{ else }}'"${DIM}"'(default)'"${RESET}"'{{ end }}
+  '"${DIM}"'pixi envs '"${RESET}"'  {{ if $m.pixi.detachedEnvironments }}{{ $m.pixi.detachedEnvironments }}{{ else }}'"${DIM}"'(beside each workspace)'"${RESET}"'{{ end }}
+{{- else }}
+  '"${DIM}"'pixi      '"${RESET}"'  '"${DIM}"'defaults; home has room'"${RESET}"'
+{{- end }}
 {{- if $m.docs }}
-  docs       ~/{{ $m.docs }}{{ if not (stat (joinPath .chezmoi.homeDir $m.docs)) }} (absent; decrypted only where the age key is){{ end }}
+  '"${DIM}"'docs      '"${RESET}"'  ~/{{ $m.docs }}{{ if not (stat (joinPath .chezmoi.homeDir $m.docs)) }} '"${DIM}"'(absent; decrypted only where age key is present)'"${RESET}"'{{ end }}
 {{ end }}'
 
-list='{{ range $name, $m := .machines }}{{ if not (get $m "virtual") }}{{ if eq $name $.machine }}* {{ else }}  {{ end }}{{ printf "%-12s" $name }} {{ $m.description }}
+list='  '"${CYAN}${ICON_BRAND:-◈}${RESET}"' '"${BOLD}"'machines'"${RESET}"'
+
+{{ range $name, $m := .machines }}{{ if not (get $m "virtual") }}  {{ if eq $name $.machine }}'"${YELLOW}"'★'"${RESET}"' '"${BOLD}${CYAN}"'{{ printf "%-12s" $name }}'"${RESET}"'{{ else }}  '"${BOLD}"'{{ printf "%-12s" $name }}'"${RESET}"'{{ end }}  '"${DIM}"'{{ $m.description }}'"${RESET}"'
 {{ end }}{{ end }}
-profiles:
-{{ range $name, $m := .machines }}{{ if (get $m "virtual") }}{{ if eq $name $.machine }}* {{ else }}  {{ end }}{{ printf "%-12s" $name }} {{ $m.description }}
+  '"${DIM}"'profiles'"${RESET}"'
+{{ range $name, $m := .machines }}{{ if (get $m "virtual") }}  {{ if eq $name $.machine }}'"${YELLOW}"'★'"${RESET}"' '"${BOLD}${CYAN}"'{{ printf "%-12s" $name }}'"${RESET}"'{{ else }}  {{ printf "%-12s" $name }}{{ end }}  '"${DIM}"'{{ $m.description }}'"${RESET}"'
 {{ end }}{{ end }}'
 
 case "${1:-}" in
@@ -67,10 +66,11 @@ case "${1:-}" in
     template="$describe"
     ;;
 *)
-    die "unknown argument: $1 (this command does not set the machine; see the comment at the top)"
+    die "unknown argument: $1 (this command does not set the machine; edit .chezmoidata/machines.toml)"
     ;;
 esac
 
 command -v chezmoi >/dev/null 2>&1 || die "chezmoi is not on PATH"
 
-chezmoi execute-template "$template"
+# Strip any leading blank line produced by template newlines.
+chezmoi execute-template "$template" | sed '/./,$!d'

@@ -3,12 +3,14 @@ use crate::doctor::{
     run_capture, which,
 };
 use crate::model::SystemCheck;
+use crate::ui::{Spinner, Ui, format_duration};
 use anyhow::{Result, bail};
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SyncOptions {
@@ -56,30 +58,33 @@ fn sudo_cached() -> bool {
     which("sudo").is_some() && run_capture("sudo", &["-n", "true"]).0 == 0
 }
 
-fn print_system_plan(plan: &SystemCheck, no_initramfs: bool, dry_run: bool) {
-    let header = if dry_run {
-        "dotfiles sync: [dry-run] pending / changes:"
+fn print_system_plan(u: &Ui, plan: &SystemCheck, no_initramfs: bool, dry_run: bool) {
+    let title = if dry_run {
+        "system plan (dry-run)"
     } else {
-        "dotfiles sync: pending / changes:"
+        "system plan (/)"
     };
-    println!("{header}");
+    u.print_step(title, None);
     for path in &plan.drifted_files {
-        println!("  install   {path}");
+        u.print_detail("dim", &format!("{}  {path}", u.green("install  ")));
     }
     for path in &plan.prune_files {
-        println!("  remove    {path}");
+        u.print_detail("dim", &format!("{}  {path}", u.red("remove   ")));
     }
     for pkg in &plan.missing_packages {
-        println!("  package   {pkg}");
+        u.print_detail("dim", &format!("{}  {pkg}", u.cyan("package  ")));
     }
     if plan.manifest_needs_update {
-        println!("  manifest  {}", plan.manifest_path);
+        u.print_detail("dim", &format!("{}  {}", u.dim("manifest "), plan.manifest_path));
     }
     if plan.needs_initramfs {
         if no_initramfs {
-            println!("  initramfs skipped (--no-initramfs)");
+            u.print_detail("dim", "initramfs  skipped (--no-initramfs)");
         } else {
-            println!("  initramfs rebuild via update-initramfs -u -k all (or dracut)");
+            u.print_detail(
+                "warn",
+                "initramfs  rebuild via update-initramfs -u -k all (or dracut)",
+            );
         }
     }
 }
@@ -87,9 +92,9 @@ fn print_system_plan(plan: &SystemCheck, no_initramfs: bool, dry_run: bool) {
 pub fn exec_helper(name: &str, args: &[String]) -> Result<i32> {
     let binary = home_dir().join(".local/libexec/dotfiles").join(name);
     if !binary.is_file() {
-        eprintln!(
-            "dotfiles: helper '{name}' not found at {}; run 'chezmoi apply'",
-            binary.display()
+        Ui::stderr().print_err_stderr(
+            &format!("helper '{name}' not found"),
+            Some(&format!("{} — run `chezmoi apply`", binary.display())),
         );
         return Ok(1);
     }
@@ -99,7 +104,11 @@ pub fn exec_helper(name: &str, args: &[String]) -> Result<i32> {
 }
 
 pub fn cmd_doctor(json_out: bool) -> Result<i32> {
+    let spinner = (!json_out).then(|| Spinner::start("Checking host health..."));
     let snap = build_snapshot();
+    if let Some(s) = spinner {
+        s.finish();
+    }
     if json_out {
         println!("{}", serde_json::to_string_pretty(&snap.report)?);
     } else {
@@ -112,6 +121,44 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
     if which("chezmoi").is_none() {
         bail!("chezmoi not found on PATH");
     }
+    let started = Instant::now();
+    let u = Ui::stdout();
+    let uerr = Ui::stderr();
+
+    let (machine, theme) = load_chezmoi_data()
+        .ok()
+        .map(|d| {
+            (
+                (!d.machine.is_empty()).then_some(d.machine),
+                (!d.theme.is_empty()).then_some(d.theme),
+            )
+        })
+        .unwrap_or((None, None));
+
+    let mode_title = match (opts.update, opts.dry_run) {
+        (true, true) => "sync --update (dry-run)",
+        (true, false) => "sync --update",
+        (false, true) => "sync (dry-run)",
+        (false, false) => "sync",
+    };
+    let mut ctx_parts = Vec::new();
+    if let Some(m) = &machine {
+        ctx_parts.push(u.bold_cyan(m));
+    }
+    if let Some(t) = &theme {
+        ctx_parts.push(u.magenta(t));
+    }
+    if ctx_parts.is_empty() {
+        u.print_step(mode_title, None);
+    } else {
+        println!(
+            "  {} {}  {}",
+            u.cyan(u.glyphs.step),
+            u.bold(mode_title),
+            ctx_parts.join(&u.sep())
+        );
+    }
+
     if opts.update {
         let (src_rc, src, _) = run_capture("chezmoi", &["source-path"]);
         if src_rc == 0 && !src.is_empty() && which("git").is_some() {
@@ -122,25 +169,28 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
                 if st_rc == 0 && !dirty.is_empty() {
                     let lines: Vec<&str> = dirty.lines().collect();
                     if opts.dry_run {
-                        eprintln!(
-                            "dotfiles sync: warning: source repo ({src}) has {} uncommitted change(s):",
-                            lines.len()
+                        uerr.print_warn_stderr(
+                            &format!("source repo has {} uncommitted change(s)", lines.len()),
+                            Some(&src),
                         );
                     } else {
-                        eprintln!(
-                            "dotfiles sync: source repo ({src}) has {} uncommitted change(s); refusing to auto-stash during update:",
-                            lines.len()
+                        uerr.print_err_stderr(
+                            &format!("source repo has {} uncommitted change(s)", lines.len()),
+                            Some(&format!("{src} — refusing to auto-stash during update")),
                         );
                     }
                     for line in lines.iter().take(10) {
-                        eprintln!("  {line}");
+                        eprintln!("     {} {line}", uerr.dim("│"));
                     }
                     if lines.len() > 10 {
-                        eprintln!("  ... ({} more)", lines.len() - 10);
+                        eprintln!("     {} ... ({} more)", uerr.dim("│"), lines.len() - 10);
                     }
                     if !opts.dry_run {
-                        eprintln!(
-                            "Run `git -C {src} status` to inspect, then commit/stash/clean them before retrying `dotfiles sync --update`."
+                        uerr.print_note_stderr(
+                            &format!(
+                                "Inspect with `git -C {src} status`, then commit/stash/clean before retrying."
+                            ),
+                            None,
                         );
                         return Ok(1);
                     }
@@ -148,9 +198,12 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
                 let (stash_rc, stashes, _) = run_capture("git", &["-C", &src, "stash", "list"]);
                 if stash_rc == 0 && !stashes.is_empty() {
                     let count = stashes.lines().count();
-                    eprintln!(
-                        "dotfiles sync: note: {count} git stash entr{} in {src} (inspect with `git -C {src} stash list`)",
-                        if count == 1 { "y" } else { "ies" }
+                    uerr.print_note_stderr(
+                        &format!(
+                            "{count} git stash entr{} in {src}",
+                            if count == 1 { "y" } else { "ies" }
+                        ),
+                        Some(&format!("`git -C {src} stash list`")),
                     );
                 }
             }
@@ -166,12 +219,14 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         }
     }
 
-    let plan = inspect_system_plan();
+    // Compute the / system plan *after* `chezmoi update --apply=false --init` so
+    // newly pulled root-owned files or packages are included in display & sudo decisions.
+    let plan = inspect_system_plan().map(|(p, _, _)| p);
     let system_pending = matches!(&plan, Ok(p) if p.has_pending_changes());
     if let Ok(p) = &plan
         && p.has_pending_changes()
     {
-        print_system_plan(p, opts.no_initramfs, opts.dry_run);
+        print_system_plan(&u, p, opts.no_initramfs, opts.dry_run);
     }
 
     if opts.dry_run {
@@ -199,24 +254,25 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         let is_tty = io::stdin().is_terminal();
 
         if opts.no_sudo {
-            eprintln!("dotfiles sync: skipping / changes (--no-sudo).");
+            uerr.print_note_stderr("skipping / changes (--no-sudo)", None);
         } else if sudo_cached() {
             // Sudo timestamp is already active; proceed without another prompt.
         } else if should_prompt_sudo(is_tty, opts.no_sudo, in_agent_jail, in_ci) {
             if which("sudo").is_none() {
-                eprintln!("dotfiles sync: sudo not found on PATH; / changes will be skipped.");
+                uerr.print_warn_stderr("sudo not found on PATH", Some("/ changes skipped"));
                 system_will_skip = true;
             } else {
-                eprintln!("dotfiles sync: authenticating with sudo for / changes...");
+                uerr.print_note_stderr("authenticating with sudo for / changes...", None);
                 let auth_status = Command::new("sudo").arg("-v").status()?;
                 if !auth_status.success() {
-                    eprintln!("dotfiles sync: sudo authentication failed or cancelled; aborting.");
+                    uerr.print_err_stderr("sudo authentication failed or cancelled", None);
                     return Ok(auth_status.code().unwrap_or(1));
                 }
             }
         } else {
-            eprintln!(
-                "dotfiles sync: non-interactive environment without cached sudo; / changes will be skipped."
+            uerr.print_note_stderr(
+                "non-interactive session without cached sudo",
+                Some("/ changes skipped"),
             );
             system_will_skip = true;
         }
@@ -251,24 +307,44 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
     }
     let verify_status = verify_cmd.status()?;
     if !verify_status.success() {
-        eprintln!("dotfiles sync: `chezmoi verify` reported remaining drift.");
+        uerr.print_err_stderr(
+            "verification failed",
+            Some("`chezmoi verify` reported remaining drift"),
+        );
         return Ok(verify_status.code().unwrap_or(1));
     }
 
+    let elapsed = format_duration(started.elapsed());
     if system_will_skip && system_pending {
-        println!(
-            "dotfiles sync: ~ verified (pending / changes skipped; run `dotfiles sync` on an interactive terminal)."
+        u.print_ok(
+            "~ verified",
+            Some(&format!(
+                "pending / changes skipped — run `dotfiles sync` interactively ({elapsed})"
+            )),
         );
     } else if matches!(&plan, Ok(p) if !p.skipped) {
-        if matches!(inspect_system_plan(), Ok(post) if post.has_pending_changes()) {
-            eprintln!(
-                "dotfiles sync: ~ verified, but some / items remain pending (run `dotfiles doctor` for details)."
-            );
-        } else {
-            println!("dotfiles sync: verified (~ and / converged).");
+        match inspect_system_plan() {
+            Ok((post, _, _)) if post.skipped => {
+                u.print_ok("converged", Some(&format!("~ verified ({elapsed})")));
+            }
+            Ok((post, _, _)) if post.has_pending_changes() => {
+                uerr.print_warn_stderr(
+                    "~ verified, / items still pending",
+                    Some(&format!("run `dotfiles doctor` ({elapsed})")),
+                );
+            }
+            Ok(_) => {
+                u.print_ok("converged", Some(&format!("~ and / verified ({elapsed})")));
+            }
+            Err(err) => {
+                uerr.print_warn_stderr(
+                    "~ verified, could not verify / state",
+                    Some(&format!("{err} ({elapsed})")),
+                );
+            }
         }
     } else {
-        println!("dotfiles sync: verified (~ converged).");
+        u.print_ok("converged", Some(&format!("~ verified ({elapsed})")));
     }
     Ok(0)
 }
@@ -309,44 +385,75 @@ pub fn cmd_agent_status(json_out: bool) -> Result<i32> {
         println!("{}", serde_json::to_string_pretty(agents)?);
         return Ok(0);
     }
-    println!(
-        "dev bundle (agents): {}",
-        if agents.agent_tools_selected { "enabled" } else { "disabled" }
-    );
+    let u = Ui::stdout();
+    let sep = u.sep();
+    let bundle_label = if agents.agent_tools_selected {
+        "dev bundle"
+    } else {
+        "dev disabled"
+    };
+    u.print_header("agent status", Some(bundle_label), None);
+
     let mut jail = if agents.agent_jail_backends.is_empty() {
         "none".to_string()
     } else {
         agents.agent_jail_backends.join(", ")
     };
     if let Some(active) = &agents.active_jail {
-        jail.push_str(&format!(" (active: {active})"));
+        jail.push_str(&format!(" ({active} active)"));
     }
-    println!("agent-jail backends: {jail}");
-    println!(
-        "hooks: key-guard={} notify={}",
+    let hooks_summary = format!(
+        "key-guard {} · notify {} · jail {jail}",
         if agents.key_guard { "ok" } else { "missing" },
         if agents.agent_notify { "ok" } else { "missing" }
     );
+    u.print_submeta(&hooks_summary);
+    println!();
+
+    let home = home_dir().to_string_lossy().into_owned();
     for name in ["claude", "codex", "agy", "pi"] {
         if let Some(info) = agents.agents.get(name) {
-            let bin = info.binary.as_deref().unwrap_or("not installed");
+            let installed = info.binary.is_some();
+            let icon = u.status_icon(if installed { "on" } else { "off" });
             let guard = if name == "pi" {
                 info.guard_extension.unwrap_or(false)
             } else {
                 info.key_guard_configured.unwrap_or(false)
             };
-            let mut line = format!(
-                "  {name:<7} binary={bin} instructions={} guard={}",
-                if info.instructions { "ok" } else { "missing" },
-                if guard { "ok" } else { "missing" }
-            );
+            let ok_flag = |key: &str, ok: bool| -> String {
+                if u.color {
+                    format!(
+                        "{}{}",
+                        u.dim(&format!("{key}=")),
+                        if ok { u.green("ok") } else { u.yellow("missing") }
+                    )
+                } else {
+                    format!("{key}={}", if ok { "ok" } else { "missing" })
+                }
+            };
+            let mut traits = vec![
+                ok_flag("instructions", info.instructions),
+                ok_flag("guard", guard),
+            ];
             if let Some(sandbox) = info.sandbox_profile {
-                line.push_str(&format!(
-                    " sandbox={}",
-                    if sandbox { "ok" } else { "missing" }
-                ));
+                traits.push(ok_flag("sandbox", sandbox));
             }
-            println!("{line}");
+            let bin_part = match info.binary.as_deref() {
+                Some(b) => {
+                    let short = b
+                        .strip_prefix(&home)
+                        .map(|rest| format!("~{rest}"))
+                        .unwrap_or_else(|| b.to_string());
+                    u.dim(&short)
+                }
+                None => u.dim("not installed"),
+            };
+            println!(
+                "  {icon}  {}  {}",
+                u.bold(&format!("{name:<7}")),
+                traits.join(&sep)
+            );
+            println!("     {} {bin_part}", u.dim("│"));
         }
     }
     Ok(0)
