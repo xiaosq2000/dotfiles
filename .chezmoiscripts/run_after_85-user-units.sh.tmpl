@@ -1,0 +1,240 @@
+{{- /*
+Reconcile user-level systemd units (laptop refresh-rate service and reverse SSH
+tunnels declared under `machines.<host>.tunnels` in `.chezmoidata/machines.toml`):
+  - Tracks converged inputs (unit template digests, encrypted SSH config digest,
+    and declared tunnel target list) in ~/.local/state/dotfiles/user-units.state.
+  - Verifies that every desired ~/.config/systemd/user/default.target.wants/ssh-tunnel@<target>.service
+    is a symlink whose readlink target is `../ssh-tunnel@.service`, repairing
+    missing or mismatched entries on every apply without deleting directories.
+  - Marks the state file pending before mutating on-disk links (preserving prior
+    `tunnel=` entries) and writes the converged state only after live user
+    systemd commands (`list-units`, `stop`, `daemon-reload`, `start`/`restart`)
+    succeed.
+  - Renders to nothing when all on-disk links and the state file already match,
+    keeping `chezmoi diff`, `chezmoi status`, and `chezmoi verify` clean.
+*/ -}}
+{{- $m := index .machines .machine -}}
+{{- $hasLaptop := has "laptop" $m.bundles -}}
+{{- $tunnels := get $m "tunnels" | default list -}}
+{{- range $t := $tunnels -}}
+{{-   if not (regexMatch "^[A-Za-z0-9._-]+$" $t) -}}
+{{-     fail (printf "machine %q declares invalid tunnel target %q in .chezmoidata/machines.toml" $.machine $t) -}}
+{{-   end -}}
+{{- end -}}
+{{- $statePath := joinPath .chezmoi.homeDir ".local/state/dotfiles/user-units.state" -}}
+{{- $userUnitDir := joinPath .chezmoi.homeDir ".config/systemd/user" -}}
+{{- $wantsDir := joinPath $userUnitDir "default.target.wants" -}}
+{{- $tunnelTemplateSrc := joinPath .chezmoi.sourceDir "private_dot_config/systemd/user/ssh-tunnel@.service" -}}
+{{- $tunnelTemplateContent := include $tunnelTemplateSrc -}}
+{{- $expectedLines := list "# Managed by dotfiles (user systemd units)" -}}
+{{- if $hasLaptop -}}
+{{-   $expectedLines = append $expectedLines (printf "refresh-unit=%s" (include "private_dot_config/systemd/user/refresh-rate-on-power.service" | sha256sum)) -}}
+{{-   $expectedLines = append $expectedLines (printf "refresh-helper=%s" (include "dot_local/libexec/dotfiles/executable_refresh-rate-on-power" | sha256sum)) -}}
+{{- end -}}
+{{- if $tunnels -}}
+{{-   $expectedLines = append $expectedLines (printf "tunnel-unit=%s" ($tunnelTemplateContent | sha256sum)) -}}
+{{-   $expectedLines = append $expectedLines (printf "ssh-config=%s" (include "private_dot_ssh/encrypted_private_config.age" | sha256sum)) -}}
+{{-   range $t := $tunnels -}}
+{{-     $expectedLines = append $expectedLines (printf "tunnel=%s" $t) -}}
+{{-   end -}}
+{{- end -}}
+{{- $expectedState := printf "%s\n" (join "\n" $expectedLines) -}}
+{{- $stateStat := stat $statePath -}}
+{{- $stateNeedsWrite := false -}}
+{{- $stateNeedsRemove := false -}}
+{{- $prevTunnels := list -}}
+{{- if and $stateStat (not $stateStat.isDir) -}}
+{{-   $curState := include $statePath -}}
+{{-   range $rawLine := splitList "\n" $curState -}}
+{{-     $line := trim $rawLine -}}
+{{-     if hasPrefix "tunnel=" $line -}}
+{{-       $cand := trimPrefix "tunnel=" $line -}}
+{{-       if regexMatch "^[A-Za-z0-9._-]+$" $cand -}}
+{{-         $prevTunnels = append $prevTunnels $cand -}}
+{{-       end -}}
+{{-     end -}}
+{{-   end -}}
+{{-   if or $hasLaptop $tunnels -}}
+{{-     if ne $curState $expectedState -}}
+{{-       $stateNeedsWrite = true -}}
+{{-     end -}}
+{{-   else -}}
+{{-     $stateNeedsRemove = true -}}
+{{-   end -}}
+{{- else if or $hasLaptop $tunnels -}}
+{{-   $stateNeedsWrite = true -}}
+{{- end -}}
+{{- $missingLinks := list -}}
+{{- range $t := $tunnels -}}
+{{-   $linkPath := joinPath $wantsDir (printf "ssh-tunnel@%s.service" $t) -}}
+{{-   $linkLstat := lstat $linkPath -}}
+{{-   $validLink := false -}}
+{{-   if and $linkLstat (eq $linkLstat.type "symlink") -}}
+{{-     if eq (output "readlink" $linkPath | trim) "../ssh-tunnel@.service" -}}
+{{-       $validLink = true -}}
+{{-     end -}}
+{{-   end -}}
+{{-   if not $validLink -}}
+{{-     $missingLinks = append $missingLinks $t -}}
+{{-   end -}}
+{{- end -}}
+{{- $extraTargets := list -}}
+{{- range $linkPath := glob (joinPath $wantsDir "ssh-tunnel@*.service") -}}
+{{-   $unitName := base $linkPath -}}
+{{-   $targetName := trimSuffix ".service" (trimPrefix "ssh-tunnel@" $unitName) -}}
+{{-   if and (regexMatch "^[A-Za-z0-9._-]+$" $targetName) (not (has $targetName $tunnels)) -}}
+{{-     $extraTargets = append $extraTargets $targetName -}}
+{{-   end -}}
+{{- end -}}
+{{- range $oldTarget := $prevTunnels -}}
+{{-   if and (not (has $oldTarget $tunnels)) (not (has $oldTarget $extraTargets)) -}}
+{{-     $extraTargets = append $extraTargets $oldTarget -}}
+{{-   end -}}
+{{- end -}}
+{{- $staleTemplate := and (not $tunnels) (not (empty (lstat (joinPath $userUnitDir "ssh-tunnel@.service")))) -}}
+{{- $legacyFiles := concat (glob (joinPath $userUnitDir "nat-traversal*.service")) (glob (joinPath $wantsDir "nat-traversal@*.service")) -}}
+{{- if or $missingLinks $extraTargets $staleTemplate $legacyFiles $stateNeedsWrite $stateNeedsRemove -}}
+#!/bin/sh
+# Reconcile user systemd units and enablement links with declared machine state.
+# Rendered from .chezmoiscripts/run_after_85-user-units.sh.tmpl.
+set -eu
+
+user_unit_dir={{ $userUnitDir | squote }}
+wants_dir={{ $wantsDir | squote }}
+state_file={{ $statePath | squote }}
+desired_tunnels={{ join " " $tunnels | squote }}
+
+in_desired_tunnels() {
+    candidate="$1"
+    for item in $desired_tunnels; do
+        if [ "$item" = "$candidate" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Mark state pending before mutating on-disk links so an interrupted or offline
+# run always re-triggers live systemd reconciliation on the next apply while
+# preserving any previously recorded `tunnel=` targets.
+mkdir -p "$(dirname "$state_file")"
+{
+    echo "# Pending live systemd reconciliation"
+{{- range $oldTarget := $prevTunnels }}
+    printf 'tunnel=%s\n' {{ $oldTarget | squote }}
+{{- end }}
+{{- range $t := $tunnels }}
+    printf 'tunnel=%s\n' {{ $t | squote }}
+{{- end }}
+} >"$state_file"
+
+# 1. Reconcile on-disk enablement symlinks and legacy files.
+legacy_present=0
+for legacy_link in "$wants_dir"/nat-traversal@*.service; do
+    if [ -e "$legacy_link" ] || [ -L "$legacy_link" ]; then
+        rm -f "$legacy_link"
+        legacy_present=1
+    fi
+done
+for legacy_tmpl in "$user_unit_dir/nat-traversal@.service" "$user_unit_dir/nat-traversal-notify@.service"; do
+    if [ -f "$legacy_tmpl" ] || [ -L "$legacy_tmpl" ]; then
+        rm -f "$legacy_tmpl"
+        legacy_present=1
+    fi
+done
+
+removed_tunnel_units=""
+for link in "$wants_dir"/ssh-tunnel@*.service; do
+    if [ -e "$link" ] || [ -L "$link" ]; then
+        unit_name=$(basename "$link")
+        target_name=${unit_name#ssh-tunnel@}
+        target_name=${target_name%.service}
+        if ! in_desired_tunnels "$target_name"; then
+            if [ -d "$link" ] && [ ! -L "$link" ]; then
+                echo "user-units: refusing to remove directory $link" >&2
+                exit 1
+            fi
+            rm -f "$link"
+            removed_tunnel_units="$removed_tunnel_units $unit_name"
+        fi
+    fi
+done
+{{- range $oldTarget := $extraTargets }}
+removed_tunnel_units="$removed_tunnel_units ssh-tunnel@{{ $oldTarget }}.service"
+{{- end }}
+
+if [ -n "$desired_tunnels" ]; then
+    mkdir -p "$wants_dir"
+    for target_name in $desired_tunnels; do
+        link_path="$wants_dir/ssh-tunnel@${target_name}.service"
+        if [ -d "$link_path" ] && [ ! -L "$link_path" ]; then
+            echo "user-units: refusing to overwrite directory $link_path" >&2
+            exit 1
+        fi
+        if [ ! -L "$link_path" ] || [ "$(readlink "$link_path")" != "../ssh-tunnel@.service" ]; then
+            ln -sfn ../ssh-tunnel@.service "$link_path"
+        fi
+    done
+fi
+
+# 2. Reconcile live user systemd manager state when a user bus is available.
+if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
+    echo "user-units: user systemd bus unavailable; live unit reload deferred to next apply with an active user session" >&2
+    exit 0
+fi
+
+raw_units="$(systemctl --user list-units --full --all --no-legend 'ssh-tunnel@*.service' 'nat-traversal@*' 'nat-traversal-notify@*')"
+loaded_units="$(printf '%s\n' "$raw_units" | awk '{print $1}')"
+
+if [ "$legacy_present" -eq 1 ] || printf '%s\n' "$loaded_units" | grep -q '^nat-traversal'; then
+    systemctl --user stop 'nat-traversal@*' 'nat-traversal-notify@*'
+    systemctl --user reset-failed 'nat-traversal@*' 'nat-traversal-notify@*' >/dev/null 2>&1 || true
+fi
+
+for active_unit in $loaded_units; do
+    case "$active_unit" in
+        ssh-tunnel@*.service)
+            target_name=${active_unit#ssh-tunnel@}
+            target_name=${target_name%.service}
+            if ! in_desired_tunnels "$target_name"; then
+                removed_tunnel_units="$removed_tunnel_units $active_unit"
+            fi
+            ;;
+    esac
+done
+
+for old_unit in $removed_tunnel_units; do
+    if printf '%s\n' "$loaded_units" | grep -Fxq "$old_unit"; then
+        systemctl --user stop "$old_unit"
+        systemctl --user reset-failed "$old_unit" >/dev/null 2>&1 || true
+    fi
+done
+
+if [ -z "$desired_tunnels" ]; then
+    rm -f "$user_unit_dir/ssh-tunnel@.service"
+fi
+
+systemctl --user daemon-reload
+{{- if and $hasLaptop $stateNeedsWrite }}
+
+if systemctl --user is-active --quiet refresh-rate-on-power.service; then
+    systemctl --user restart refresh-rate-on-power.service
+fi
+{{- end }}
+{{- range $target := $tunnels }}
+{{-   if $stateNeedsWrite }}
+systemctl --user restart --no-block "ssh-tunnel@{{ $target }}.service"
+{{-   else if has $target $missingLinks }}
+systemctl --user start --no-block "ssh-tunnel@{{ $target }}.service"
+{{-   end }}
+{{- end }}
+{{- if and (not $hasLaptop) (not $tunnels) }}
+
+rm -f "$state_file"
+{{- else }}
+
+cat <<'DOTFILES_USER_UNITS_EOF' >"$state_file"
+{{ $expectedState -}}
+DOTFILES_USER_UNITS_EOF
+{{- end }}
+{{- end -}}

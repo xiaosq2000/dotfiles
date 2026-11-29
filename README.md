@@ -62,7 +62,7 @@ dotfiles theme [variant]            # switch or preview colour theme across tool
 dotfiles fetch <status|sync|outdated|update>
 dotfiles jail [options] -- <cmd>    # run any command inside agent-jail
 dotfiles agent <skills|status>
-dotfiles host [status|keymap|dgpu|battery|refresh|logid]
+dotfiles host [status|keymap|dgpu|battery|refresh|tunnel|logid]
                                     # manage personal host hardware & system controls
 dotfiles check                      # pre-commit + full tests/ suite via `mise run check`
 dotfiles completion <zsh|bash|fish> # cached automatically on fpath in zsh
@@ -496,6 +496,9 @@ Manage personal host controls from the unified CLI or Tab 6 (`6 Host`) of `dotfi
   `/var/lib/dotfiles/battery-full`).
 - `dotfiles host refresh [status|on|off|toggle]` — control the 60 Hz-on-battery
   user service (`refresh-rate-on-power.service`).
+- `dotfiles host tunnel [status|on|off|restart|toggle] [target]` — control
+  reverse SSH tunnel user services (`ssh-tunnel@<target>.service`, declared
+  under `machines.<host>.tunnels` in `.chezmoidata/machines.toml`).
 - `dotfiles host logid [status|restart]` — inspect or restart Logitech MX mice
   `logid.service` (MX Master 3, MX Anywhere 2S; shared across `desktop` hosts).
 

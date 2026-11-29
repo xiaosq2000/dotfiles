@@ -1,2 +1,6 @@
 # Superseded user-level helper moved from ~/.local/bin/ to ~/.local/libexec/dotfiles/.
 .local/bin/refresh-rate-on-power
+
+# Expired vps-sg machine reference pages removed from private_dot_agents/skills/private_machines/references/.
+.agents/skills/machines/references/vps-sg.md
+.agents/skills/machines/references/vps-sg-network.md

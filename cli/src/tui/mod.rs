@@ -33,10 +33,10 @@ fn current_dotfiles_exe() -> String {
         .unwrap_or_else(|| "dotfiles".to_string())
 }
 
-fn spawn_refresh() -> mpsc::Receiver<FullSnapshot> {
+fn spawn_refresh() -> mpsc::Receiver<(FullSnapshot, Option<String>)> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let _ = tx.send(build_snapshot());
+        let _ = tx.send((build_snapshot(), None));
     });
     rx
 }
@@ -65,14 +65,14 @@ pub fn run() -> Result<i32> {
     let initial = build_snapshot();
     let mut app = App::new(initial);
     let mut terminal = enter_tui()?;
-    let mut refresh_rx: Option<mpsc::Receiver<FullSnapshot>> = None;
+    let mut refresh_rx: Option<mpsc::Receiver<(FullSnapshot, Option<String>)>> = None;
 
     let result = loop {
         if let Some(rx) = &refresh_rx
-            && let Ok(snap) = rx.try_recv()
+            && let Ok((snap, custom_msg)) = rx.try_recv()
         {
             app.update_snapshot(snap);
-            app.status_msg = Some("Refreshed host state.".to_string());
+            app.status_msg = Some(custom_msg.unwrap_or_else(|| "Refreshed host state.".to_string()));
             refresh_rx = None;
         }
 
@@ -126,7 +126,7 @@ fn handle_key(
     app: &mut App,
     code: KeyCode,
     mods: KeyModifiers,
-    refresh_rx: &mut Option<mpsc::Receiver<FullSnapshot>>,
+    refresh_rx: &mut Option<mpsc::Receiver<(FullSnapshot, Option<String>)>>,
 ) {
     if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
         app.should_quit = true;
@@ -167,6 +167,7 @@ fn handle_key(
                 *refresh_rx = Some(spawn_refresh());
             }
         }
+        _ if app.refreshing => {}
         KeyCode::Char('s') if app.tab == Tab::Overview => {
             app.pending_action = Some(PendingAction::RunCommand {
                 label: "dotfiles sync".to_string(),
@@ -264,10 +265,10 @@ fn handle_key(
             });
         }
         KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Char('t') if app.tab == Tab::Host => {
-            activate_host_control_in_tui(app);
+            activate_host_control_in_tui(app, refresh_rx);
         }
         KeyCode::Char('R') if app.tab == Tab::Host => {
-            reload_host_control_in_tui(app);
+            reload_host_control_in_tui(app, refresh_rx);
         }
         KeyCode::Char('e') if app.tab == Tab::Host => {
             edit_host_config_in_tui(app);
@@ -286,10 +287,20 @@ fn handle_key(
 
 fn refresh_host_inline(app: &mut App) {
     let bundles = app.snapshot.report.checks.chezmoi.bundles.clone();
-    app.snapshot.host = host::collect_report(&bundles);
+    let tunnels = app
+        .snapshot
+        .data
+        .as_ref()
+        .and_then(|d| d.machines.get(&d.machine))
+        .map(|m| m.tunnels.clone())
+        .unwrap_or_default();
+    app.snapshot.host = host::collect_report(&bundles, &tunnels);
 }
 
-fn activate_host_control_in_tui(app: &mut App) {
+fn activate_host_control_in_tui(
+    app: &mut App,
+    refresh_rx: &mut Option<mpsc::Receiver<(FullSnapshot, Option<String>)>>,
+) {
     let Some(&kind) = app.host_controls.get(app.host_idx) else {
         app.status_msg = Some("No host hardware controls on this profile.".to_string());
         return;
@@ -365,6 +376,49 @@ fn activate_host_control_in_tui(app: &mut App) {
                 app.status_msg = Some("Failed to toggle refresh-rate-on-power.service.".to_string());
             }
         }
+        HostControlKind::Tunnel => {
+            if app.refreshing {
+                return;
+            }
+            let Some(ts) = &app.snapshot.host.tunnel else {
+                return;
+            };
+            let targets: Vec<String> = ts.entries.iter().map(|e| e.target.clone()).collect();
+            if targets.is_empty() {
+                app.status_msg = Some("No reverse SSH tunnel targets configured.".to_string());
+                return;
+            }
+            let any_running = ts
+                .entries
+                .iter()
+                .any(|e| host::tunnel_is_running_or_retrying(&e.service_state));
+            let enable = !any_running;
+            app.refreshing = true;
+            app.status_msg = Some(if enable {
+                format!("Starting reverse SSH tunnel(s): {}...", targets.join(", "))
+            } else {
+                format!("Stopping reverse SSH tunnel(s): {}...", targets.join(", "))
+            });
+            let (tx, rx) = mpsc::channel();
+            *refresh_rx = Some(rx);
+            thread::spawn(move || {
+                let ok = matches!(host::set_tunnel_targets(&targets, enable), Ok(true));
+                let msg = if ok {
+                    format!(
+                        "Reverse SSH tunnel(s) ({}): {}",
+                        targets.join(", "),
+                        if enable { "ON" } else { "OFF" }
+                    )
+                } else {
+                    format!(
+                        "Failed to {} reverse SSH tunnel(s): {}",
+                        if enable { "start" } else { "stop" },
+                        targets.join(", ")
+                    )
+                };
+                let _ = tx.send((build_snapshot(), Some(msg)));
+            });
+        }
         HostControlKind::Logid => {
             app.pending_action = Some(PendingAction::RunCommand {
                 label: format!("sudo systemctl restart {}", host::LOGID_UNIT),
@@ -380,7 +434,10 @@ fn activate_host_control_in_tui(app: &mut App) {
     }
 }
 
-fn reload_host_control_in_tui(app: &mut App) {
+fn reload_host_control_in_tui(
+    app: &mut App,
+    refresh_rx: &mut Option<mpsc::Receiver<(FullSnapshot, Option<String>)>>,
+) {
     let Some(&kind) = app.host_controls.get(app.host_idx) else {
         return;
     };
@@ -393,6 +450,35 @@ fn reload_host_control_in_tui(app: &mut App) {
             } else {
                 app.status_msg = Some("Failed to restart refresh-rate-on-power.service.".to_string());
             }
+        }
+        HostControlKind::Tunnel => {
+            if app.refreshing {
+                return;
+            }
+            let Some(ts) = &app.snapshot.host.tunnel else {
+                return;
+            };
+            let targets: Vec<String> = ts.entries.iter().map(|e| e.target.clone()).collect();
+            if targets.is_empty() {
+                app.status_msg = Some("No reverse SSH tunnel targets configured.".to_string());
+                return;
+            }
+            app.refreshing = true;
+            app.status_msg = Some(format!(
+                "Restarting reverse SSH tunnel(s): {}...",
+                targets.join(", ")
+            ));
+            let (tx, rx) = mpsc::channel();
+            *refresh_rx = Some(rx);
+            thread::spawn(move || {
+                let ok = matches!(host::restart_tunnel_targets(&targets), Ok(true));
+                let msg = if ok {
+                    format!("Restarted reverse SSH tunnel(s): {}.", targets.join(", "))
+                } else {
+                    format!("Failed to restart reverse SSH tunnel(s): {}.", targets.join(", "))
+                };
+                let _ = tx.send((build_snapshot(), Some(msg)));
+            });
         }
         HostControlKind::Logid => {
             app.pending_action = Some(PendingAction::RunCommand {

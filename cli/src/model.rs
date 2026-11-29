@@ -47,6 +47,8 @@ pub struct MachineSpec {
     pub sudo: bool,
     #[serde(rename = "manageSystem", default)]
     pub manage_system: bool,
+    #[serde(default)]
+    pub tunnels: Vec<String>,
     #[serde(rename = "virtual", default)]
     pub is_virtual: bool,
     #[serde(default)]

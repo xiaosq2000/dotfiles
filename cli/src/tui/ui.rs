@@ -961,6 +961,9 @@ fn render_machines(frame: &mut Frame, app: &App, p: TuiTheme, area: Rect) {
         ));
         lines.push(kv("Role", &spec.description, p));
         lines.push(kv("Sudo", if spec.sudo { "yes" } else { "no (rootless)" }, p));
+        if !spec.tunnels.is_empty() {
+            lines.push(kv("Reverse Tunnels", &spec.tunnels.join(" · "), p));
+        }
         if !spec.docs.is_empty() {
             lines.push(kv("Encrypted Doc", &spec.docs, p));
         }
@@ -1052,6 +1055,39 @@ fn render_host(frame: &mut Frame, app: &App, p: TuiTheme, area: Rect) {
                         let r = h.refresh.as_ref().expect("refresh present");
                         let (b, c) = if r.active { (" ON  ", p.ok) } else { (" OFF ", p.warn) };
                         (b, c, "Refresh Rate", format!("60 Hz on battery ({})", r.service_state))
+                    }
+                    HostControlKind::Tunnel => {
+                        let t = h.tunnel.as_ref().expect("tunnel present");
+                        let all_active = !t.entries.is_empty() && t.entries.iter().all(|e| e.active);
+                        let any_running = t
+                            .entries
+                            .iter()
+                            .any(|e| crate::host::tunnel_is_running_or_retrying(&e.service_state));
+                        let all_unknown = !t.entries.is_empty()
+                            && t.entries
+                                .iter()
+                                .all(|e| crate::host::tunnel_state_label(&e.service_state) == "unknown");
+                        let (b, c) = if !t.template_present {
+                            ("MISS ", p.warn)
+                        } else if all_active {
+                            (" ON  ", p.ok)
+                        } else if any_running {
+                            ("PART ", p.warn)
+                        } else if all_unknown {
+                            (" UNK ", p.border)
+                        } else {
+                            (" OFF ", p.warn)
+                        };
+                        let summary = if t.entries.is_empty() {
+                            "no targets".to_string()
+                        } else {
+                            t.entries
+                                .iter()
+                                .map(|e| format!("{} ({})", e.target, e.service_state))
+                                .collect::<Vec<_>>()
+                                .join(" · ")
+                        };
+                        (b, c, "Reverse Tunnel", summary)
                     }
                     HostControlKind::Logid => {
                         let l = h.logid.as_ref().expect("logid present");
@@ -1247,6 +1283,45 @@ fn render_host(frame: &mut Frame, app: &App, p: TuiTheme, area: Rect) {
                 lines.push(Line::raw(""));
                 lines.push(Line::from(Span::styled(
                     "  Space/t: start/stop (passwordless) · R: restart",
+                    Style::default().fg(p.accent),
+                )));
+            }
+        }
+        Some(HostControlKind::Tunnel) => {
+            if let Some(ts) = &h.tunnel {
+                lines.push(section_heading("Reverse SSH Tunnel (ssh-tunnel@<target>)", p));
+                lines.push(kv(
+                    "Template Unit",
+                    if ts.template_present {
+                        "~/.config/systemd/user/ssh-tunnel@.service (deployed ✓)"
+                    } else {
+                        "~/.config/systemd/user/ssh-tunnel@.service (missing — press 'a')"
+                    },
+                    p,
+                ));
+                lines.push(kv(
+                    "Supervision",
+                    "systemd Type=forking · 1s → 64s (×2 backoff, RestartSteps=6)",
+                    p,
+                ));
+                lines.push(Line::raw(""));
+                lines.push(section_heading("Configured Targets", p));
+                for e in &ts.entries {
+                    lines.push(kv(
+                        &e.target,
+                        &format!(
+                            "{} ({}) · Host tunnel-{} · boot={}",
+                            crate::host::tunnel_state_label(&e.service_state),
+                            e.service_state,
+                            e.target,
+                            if e.enabled { "enabled" } else { "disabled" }
+                        ),
+                        p,
+                    ));
+                }
+                lines.push(Line::raw(""));
+                lines.push(Line::from(Span::styled(
+                    "  Space/t: start/stop · R: restart · a: dotfiles sync",
                     Style::default().fg(p.accent),
                 )));
             }

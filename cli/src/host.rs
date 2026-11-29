@@ -3,6 +3,7 @@ use crate::keymap::{self, KeymapAction, KeymapReport};
 use anyhow::Result;
 use clap::Subcommand;
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -12,8 +13,26 @@ pub const BATTERY_CHARGE_TYPES_PATH: &str = "/sys/class/power_supply/BAT0/charge
 pub const BATTERY_FULL_MARKER: &str = "/var/lib/dotfiles/battery-full";
 pub const BATTERY_LIMIT_UNIT: &str = "battery-charge-limit.service";
 pub const REFRESH_USER_UNIT: &str = "refresh-rate-on-power.service";
+pub const TUNNEL_TEMPLATE_UNIT: &str = "ssh-tunnel@.service";
 pub const LOGID_UNIT: &str = "logid.service";
 pub const LOGID_CONFIG_PATH: &str = "/etc/logid.cfg";
+
+pub fn tunnel_unit_name(target: &str) -> String {
+    format!("ssh-tunnel@{target}.service")
+}
+
+pub fn tunnel_state_label(service_state: &str) -> &'static str {
+    match service_state {
+        "active" => "on",
+        "activating" | "reloading" => "retrying",
+        "unknown" | "unavailable" => "unknown",
+        _ => "off",
+    }
+}
+
+pub fn tunnel_is_running_or_retrying(service_state: &str) -> bool {
+    matches!(service_state, "active" | "activating" | "reloading")
+}
 
 #[derive(Subcommand, Debug)]
 pub enum HostAction {
@@ -42,6 +61,11 @@ pub enum HostAction {
     Refresh {
         #[command(subcommand)]
         action: Option<RefreshAction>,
+    },
+    /// Control reverse SSH tunnel user services (ssh-tunnel@<target>.service)
+    Tunnel {
+        #[command(subcommand)]
+        action: Option<TunnelAction>,
     },
     /// Inspect or restart the Logitech HID++ daemon (logid)
     Logid {
@@ -83,6 +107,32 @@ pub enum RefreshAction {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum TunnelAction {
+    /// Show status of configured ssh-tunnel@<target>.service user units (default)
+    Status,
+    /// Start ssh-tunnel@<target>.service (all configured targets if omitted)
+    On {
+        /// Specific tunnel target name (e.g. `imrl`)
+        target: Option<String>,
+    },
+    /// Stop ssh-tunnel@<target>.service (all configured targets if omitted)
+    Off {
+        /// Specific tunnel target name (e.g. `imrl`)
+        target: Option<String>,
+    },
+    /// Restart ssh-tunnel@<target>.service (all configured targets if omitted)
+    Restart {
+        /// Specific tunnel target name (e.g. `imrl`)
+        target: Option<String>,
+    },
+    /// Toggle ssh-tunnel@<target>.service on/off (all configured targets if omitted)
+    Toggle {
+        /// Specific tunnel target name (e.g. `imrl`)
+        target: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum LogidAction {
     /// Show logid.service and /etc/logid.cfg status (default)
     Status,
@@ -118,6 +168,21 @@ pub struct RefreshStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TunnelEntry {
+    pub target: String,
+    pub unit: String,
+    pub active: bool,
+    pub service_state: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TunnelStatus {
+    pub template_present: bool,
+    pub entries: Vec<TunnelEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LogidStatus {
     pub binary: Option<String>,
     pub active: bool,
@@ -143,6 +208,8 @@ pub struct HostReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh: Option<RefreshStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<TunnelStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub logid: Option<LogidStatus>,
     pub system: HostSummary,
 }
@@ -154,18 +221,23 @@ pub fn cmd_host(action: Option<HostAction>) -> Result<i32> {
         HostAction::Dgpu { action } => cmd_dgpu(action.unwrap_or(DgpuAction::Status)),
         HostAction::Battery { action } => cmd_battery(action.unwrap_or(BatteryAction::Status)),
         HostAction::Refresh { action } => cmd_refresh(action.unwrap_or(RefreshAction::Status)),
+        HostAction::Tunnel { action } => cmd_tunnel(action.unwrap_or(TunnelAction::Status)),
         HostAction::Logid { action } => cmd_logid(action.unwrap_or(LogidAction::Status)),
     }
 }
 
-fn current_bundles() -> Vec<String> {
+fn current_bundles_and_tunnels() -> (Vec<String>, Vec<String>) {
     load_chezmoi_data()
         .ok()
-        .and_then(|d| d.machines.get(&d.machine).map(|m| m.bundles.clone()))
+        .and_then(|d| {
+            d.machines
+                .get(&d.machine)
+                .map(|m| (m.bundles.clone(), m.tunnels.clone()))
+        })
         .unwrap_or_default()
 }
 
-pub fn collect_report(bundles: &[String]) -> HostReport {
+pub fn collect_report(bundles: &[String], tunnels: &[String]) -> HostReport {
     let desktop_selected = bundles.iter().any(|b| b == "desktop");
     let laptop_selected = bundles.iter().any(|b| b == "laptop");
 
@@ -173,6 +245,7 @@ pub fn collect_report(bundles: &[String]) -> HostReport {
     let dgpu = collect_dgpu(laptop_selected);
     let battery = collect_battery(laptop_selected);
     let refresh = collect_refresh(laptop_selected);
+    let tunnel = collect_tunnel(tunnels);
     let logid = collect_logid(desktop_selected);
     let system = collect_host_summary();
 
@@ -182,6 +255,7 @@ pub fn collect_report(bundles: &[String]) -> HostReport {
         dgpu,
         battery,
         refresh,
+        tunnel,
         logid,
         system,
     }
@@ -385,6 +459,47 @@ fn collect_refresh(laptop_selected: bool) -> Option<RefreshStatus> {
     })
 }
 
+#[cfg(test)]
+pub fn parse_tunnel_instance_name(file_name: &str) -> Option<String> {
+    file_name
+        .strip_prefix("ssh-tunnel@")
+        .and_then(|s| s.strip_suffix(".service"))
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn collect_tunnel(configured_tunnels: &[String]) -> Option<TunnelStatus> {
+    let user_systemd = crate::doctor::home_dir().join(".config/systemd/user");
+    let template_present = user_systemd.join(TUNNEL_TEMPLATE_UNIT).is_file();
+    let wants_dir = user_systemd.join("default.target.wants");
+
+    let targets: BTreeSet<String> = configured_tunnels.iter().cloned().collect();
+    if !template_present && targets.is_empty() {
+        return None;
+    }
+
+    let entries = targets
+        .into_iter()
+        .map(|target| {
+            let unit = tunnel_unit_name(&target);
+            let enabled = fs::symlink_metadata(wants_dir.join(&unit)).is_ok();
+            let (active, service_state) = unit_is_active(&unit, true);
+            TunnelEntry {
+                target,
+                unit,
+                active,
+                service_state,
+                enabled,
+            }
+        })
+        .collect();
+
+    Some(TunnelStatus {
+        template_present,
+        entries,
+    })
+}
+
 fn find_logid_bin() -> Option<String> {
     for candidate in ["/usr/local/bin/logid", "/usr/bin/logid"] {
         if Path::new(candidate).is_file() {
@@ -414,8 +529,8 @@ fn collect_logid(desktop_selected: bool) -> Option<LogidStatus> {
 }
 
 fn cmd_status(json_out: bool) -> Result<i32> {
-    let bundles = current_bundles();
-    let report = collect_report(&bundles);
+    let (bundles, tunnels) = current_bundles_and_tunnels();
+    let report = collect_report(&bundles, &tunnels);
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(0);
@@ -447,6 +562,26 @@ fn cmd_status(json_out: bool) -> Result<i32> {
     if let Some(rf) = &report.refresh {
         any = true;
         println!("  refresh   {} ({})", if rf.active { "on" } else { "off" }, rf.service_state);
+    }
+    if let Some(ts) = &report.tunnel {
+        any = true;
+        if ts.entries.is_empty() {
+            println!("  tunnel    (no targets configured)");
+        } else {
+            let parts: Vec<String> = ts
+                .entries
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{}={} ({})",
+                        e.target,
+                        tunnel_state_label(&e.service_state),
+                        e.service_state
+                    )
+                })
+                .collect();
+            println!("  tunnel    {}", parts.join(" | "));
+        }
     }
     if let Some(lg) = &report.logid {
         any = true;
@@ -585,6 +720,147 @@ fn cmd_refresh(action: RefreshAction) -> Result<i32> {
     }
 }
 
+fn resolve_tunnel_targets(explicit: Option<&str>) -> Vec<String> {
+    if let Some(t) = explicit {
+        return vec![t.to_string()];
+    }
+    current_bundles_and_tunnels().1
+}
+
+pub fn set_tunnel_targets(targets: &[String], enable: bool) -> Result<bool> {
+    if which("systemctl").is_none() || targets.is_empty() {
+        return Ok(false);
+    }
+    let verb = if enable { "start" } else { "stop" };
+    let mut all_ok = true;
+    for t in targets {
+        let unit = tunnel_unit_name(t);
+        let st = Command::new("systemctl")
+            .args(["--user", verb, &unit])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if !st.success() {
+            all_ok = false;
+        }
+    }
+    Ok(all_ok)
+}
+
+pub fn restart_tunnel_targets(targets: &[String]) -> Result<bool> {
+    if which("systemctl").is_none() || targets.is_empty() {
+        return Ok(false);
+    }
+    let mut all_ok = true;
+    for t in targets {
+        let unit = tunnel_unit_name(t);
+        let st = Command::new("systemctl")
+            .args(["--user", "restart", &unit])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if !st.success() {
+            all_ok = false;
+        }
+    }
+    Ok(all_ok)
+}
+
+fn cmd_tunnel(action: TunnelAction) -> Result<i32> {
+    match action {
+        TunnelAction::Status => {
+            let (_, configured) = current_bundles_and_tunnels();
+            let Some(ts) = collect_tunnel(&configured) else {
+                println!("tunnel: no reverse SSH tunnels configured on this host");
+                return Ok(0);
+            };
+            if ts.entries.is_empty() {
+                println!(
+                    "tunnel ({TUNNEL_TEMPLATE_UNIT}): template={} | no active targets",
+                    if ts.template_present { "present" } else { "missing" }
+                );
+                return Ok(0);
+            }
+            for e in &ts.entries {
+                println!(
+                    "tunnel [{}]: {} ({}) | unit={} | boot={}",
+                    e.target,
+                    tunnel_state_label(&e.service_state),
+                    e.service_state,
+                    e.unit,
+                    if e.enabled { "enabled" } else { "disabled" }
+                );
+            }
+            Ok(0)
+        }
+        TunnelAction::On { target } => {
+            let targets = resolve_tunnel_targets(target.as_deref());
+            if targets.is_empty() {
+                eprintln!("dotfiles host tunnel: no tunnel targets configured on this host.");
+                return Ok(1);
+            }
+            if set_tunnel_targets(&targets, true)? {
+                println!("tunnel ({}): on", targets.join(", "));
+                Ok(0)
+            } else {
+                eprintln!("dotfiles host tunnel: failed to start tunnel unit(s): {}", targets.join(", "));
+                Ok(1)
+            }
+        }
+        TunnelAction::Off { target } => {
+            let targets = resolve_tunnel_targets(target.as_deref());
+            if targets.is_empty() {
+                eprintln!("dotfiles host tunnel: no tunnel targets configured on this host.");
+                return Ok(1);
+            }
+            if set_tunnel_targets(&targets, false)? {
+                println!("tunnel ({}): off", targets.join(", "));
+                Ok(0)
+            } else {
+                eprintln!("dotfiles host tunnel: failed to stop tunnel unit(s): {}", targets.join(", "));
+                Ok(1)
+            }
+        }
+        TunnelAction::Restart { target } => {
+            let targets = resolve_tunnel_targets(target.as_deref());
+            if targets.is_empty() {
+                eprintln!("dotfiles host tunnel: no tunnel targets configured on this host.");
+                return Ok(1);
+            }
+            if restart_tunnel_targets(&targets)? {
+                println!("tunnel ({}): restarted", targets.join(", "));
+                Ok(0)
+            } else {
+                eprintln!("dotfiles host tunnel: failed to restart tunnel unit(s): {}", targets.join(", "));
+                Ok(1)
+            }
+        }
+        TunnelAction::Toggle { target } => {
+            let targets = resolve_tunnel_targets(target.as_deref());
+            if targets.is_empty() {
+                eprintln!("dotfiles host tunnel: no tunnel targets configured on this host.");
+                return Ok(1);
+            }
+            let any_running = targets.iter().any(|t| {
+                let (_, state) = unit_is_active(&tunnel_unit_name(t), true);
+                tunnel_is_running_or_retrying(&state)
+            });
+            let enable = !any_running;
+            if set_tunnel_targets(&targets, enable)? {
+                println!(
+                    "tunnel ({}): {}",
+                    targets.join(", "),
+                    if enable { "on" } else { "off" }
+                );
+                Ok(0)
+            } else {
+                eprintln!("dotfiles host tunnel: failed to toggle tunnel unit(s): {}", targets.join(", "));
+                Ok(1)
+            }
+        }
+    }
+}
+
 fn cmd_logid(action: LogidAction) -> Result<i32> {
     match action {
         LogidAction::Status => {
@@ -646,5 +922,24 @@ Log out and back in to apply.
         let (active2, modes2) = parse_charge_types("Fast [Standard] Long_Life");
         assert_eq!(active2.as_deref(), Some("Standard"));
         assert_eq!(modes2, vec!["Fast", "Standard", "Long_Life"]);
+    }
+
+    #[test]
+    fn parses_tunnel_instance_names() {
+        assert_eq!(
+            parse_tunnel_instance_name("ssh-tunnel@imrl.service").as_deref(),
+            Some("imrl")
+        );
+        assert_eq!(parse_tunnel_instance_name("ssh-tunnel@.service"), None);
+        assert_eq!(parse_tunnel_instance_name("refresh-rate-on-power.service"), None);
+        assert_eq!(tunnel_unit_name("imrl"), "ssh-tunnel@imrl.service");
+        assert_eq!(tunnel_state_label("active"), "on");
+        assert_eq!(tunnel_state_label("activating"), "retrying");
+        assert_eq!(tunnel_state_label("unknown"), "unknown");
+        assert_eq!(tunnel_state_label("inactive"), "off");
+        assert!(tunnel_is_running_or_retrying("active"));
+        assert!(tunnel_is_running_or_retrying("activating"));
+        assert!(!tunnel_is_running_or_retrying("inactive"));
+        assert!(!tunnel_is_running_or_retrying("unknown"));
     }
 }

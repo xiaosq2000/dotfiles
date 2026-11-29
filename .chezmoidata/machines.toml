@@ -7,7 +7,7 @@
 # encrypted machines skill. Filesystem paths below are the deliberate exception
 # explained in docs/secrets.md: cache locations must work before a key exists.
 #
-# Checked on 2026-11-22.
+# Checked on 2026-11-29.
 
 ################################################################################
 # Fields
@@ -22,6 +22,9 @@
 #                          `/` and distro `system_packages` (true only on personal
 #                          hosts; shared lab servers such as `imrl` belong in
 #                          lab-infra instead)
+#   tunnels                reverse SSH tunnel targets enabled on this host via
+#                          `ssh-tunnel@<target>.service` (connecting to
+#                          `Host tunnel-<target>` in `~/.ssh/config`)
 #   virtual                true for non-host fallback/CI profiles (`generic`,
 #                          `container`); grouped separately in the dotfiles TUI
 #   docs                   the machine's page, relative to $HOME; present only
@@ -46,6 +49,7 @@ hostnamePattern = "^shuqixiao-ThinkStation-P3-Tower$"
 bundles = ["core", "secrets", "dev", "desktop"]
 sudo = true
 manageSystem = true
+tunnels = ["imrl"]
 docs = ".agents/skills/machines/references/workstation.md"
 # Home is on a local NVMe with room to spare, so pixi's defaults are right.
 [machines.workstation.pixi]

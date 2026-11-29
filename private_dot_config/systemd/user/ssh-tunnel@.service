@@ -1,0 +1,15 @@
+[Unit]
+Description=Reverse SSH tunnel (%i)
+StartLimitIntervalSec=0
+
+[Service]
+Type=forking
+ExecStart=/usr/bin/ssh -f -N -T -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -o BatchMode=yes tunnel-%i
+ExecStartPost=-/usr/bin/systemctl --user reset-failed ssh-tunnel@%i.service
+Restart=always
+RestartSec=1s
+RestartSteps=6
+RestartMaxDelaySec=64s
+
+[Install]
+WantedBy=default.target

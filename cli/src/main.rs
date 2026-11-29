@@ -64,7 +64,7 @@ enum Commands {
         action: AgentAction,
     },
 
-    /// Manage personal host hardware & system controls (keymap, dgpu, battery, refresh, logid)
+    /// Manage personal host hardware & system controls (keymap, dgpu, battery, refresh, tunnel, logid)
     Host {
         #[command(subcommand)]
         action: Option<host::HostAction>,

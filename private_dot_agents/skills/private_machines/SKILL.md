@@ -5,7 +5,7 @@ description: "Look up host-specific access, compute, storage, or service facts f
 
 # Machines
 
-Checked on 2026-11-20.
+Checked on 2026-11-29.
 
 Run `dotfiles machine` only if the current host is unknown. Do not infer it from the hostname.
 Read `references/<host>.md` for access, resources, or host-wide boundaries.
@@ -20,7 +20,6 @@ Choose task references directly. Links are lookup choices, not required reading.
 | imrl | [storage](references/imrl-storage.md), [compute](references/imrl-compute.md), [services](references/imrl-services.md) |
 | sicc | [compute](references/sicc-compute.md), [storage and quota](references/sicc-storage.md) |
 | vps | [services](references/vps-services.md), [manager](references/vps-manager.md), [recovery](references/vps-recovery.md) |
-| vps-sg | [network evidence](references/vps-sg-network.md) |
 
 | Shared task | Reference |
 | --- | --- |

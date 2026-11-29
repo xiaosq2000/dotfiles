@@ -42,7 +42,7 @@ assert (
 ), help_res.stdout
 
 host_help = subprocess.run([*CMD, "host", "--help"], text=True, capture_output=True, check=True)
-for sub in ("keymap", "dgpu", "battery", "refresh", "logid"):
+for sub in ("keymap", "dgpu", "battery", "refresh", "tunnel", "logid"):
     assert sub in host_help.stdout, host_help.stdout
 assert "fans" not in host_help.stdout, host_help.stdout
 

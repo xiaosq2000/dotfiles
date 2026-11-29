@@ -121,6 +121,11 @@ tests
 .gemini/config/plugins/rtk/**
 {{ end -}}
 
+{{ $tunnels := get (index .machines .machine) "tunnels" | default list -}}
+{{ if not $tunnels -}}
+.config/systemd/user/ssh-tunnel@.service
+{{ end -}}
+
 # Configuration a machine's bundles do not select, from the `config` lists in
 # .chezmoidata/tools.toml. The second pattern of each pair matters: a bare
 # directory hides the files chezmoi manages there, but not an external fetched

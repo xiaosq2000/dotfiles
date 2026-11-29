@@ -100,6 +100,7 @@ pub enum HostControlKind {
     Dgpu,
     Battery,
     Refresh,
+    Tunnel,
     Logid,
 }
 
@@ -295,6 +296,9 @@ impl App {
         }
         if h.refresh.is_some() {
             controls.push(HostControlKind::Refresh);
+        }
+        if h.tunnel.is_some() {
+            controls.push(HostControlKind::Tunnel);
         }
         if h.logid.is_some() {
             controls.push(HostControlKind::Logid);
