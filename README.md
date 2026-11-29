@@ -275,7 +275,8 @@ merges hooks and declared MCP servers into `~/.gemini/config/hooks.json` and
 
 The workstation, laptop, imrl and sicc include Herdr through the `dev` bundle.
 Start `herdr` in a project directory. The shared `herdr` skill teaches agents to
-control panes when asked.
+inspect and control local or remote (`--machine`) panes, sibling terminals, and
+long-running jobs.
 
 `dotfiles theme` selects a supported Herdr palette, preserving light or dark appearance,
 and reloads the running session when available. It owns the `[theme]` section of

@@ -1,12 +1,11 @@
 ---
 name: herdr
-description: "Control Herdr, a terminal multiplexer for coding agents. Use only when the user explicitly mentions Herdr or asks to use Herdr to inspect or control panes, tabs, workspaces, commands, or another agent. Do not use merely because a task could benefit from a background terminal, delegation, or parallel work. Requires HERDR_ENV=1."
-disable-model-invocation: true
+description: "Control Herdr, a terminal multiplexer for coding agents. Use when the user mentions Herdr, asks to inspect or control panes, tabs, workspaces, sibling terminals, or another running agent, or needs a persistent local or remote (--machine) pane for long-running jobs (builds, training, evaluations, downloads, watchers). Do not use for ordinary short commands or routine subagent delegation. Local session commands require HERDR_ENV=1."
 ---
 
 # Herdr
 
-Verify Herdr context before issuing any command; stop if the check fails:
+Verify Herdr context before issuing local session commands; stop if the check fails (not required for `--machine` commands targeting a saved SSH profile):
 
 ```bash
 test "${HERDR_ENV:-}" = 1
@@ -66,7 +65,7 @@ herdr pane read <pane-id> --source recent-unwrapped --lines 120
 | `recent-unwrapped` | Soft wraps joined (default for logs/transcripts) |
 | `detection` | Plain-text bottom buffer used for agent detection |
 
-**Remote SSH machine** (use `--machine <label-or-id>` consistently on discovery and actions; do not combine with `--session`/`--remote`; never pass local pane IDs or `--current`):
+**Remote SSH machine** (use `--machine <label-or-id>` consistently on discovery and actions; run `herdr machine list --json` for saved labels/IDs; do not combine with `--session`/`--remote`; never pass local pane IDs or `--current`):
 ```bash
 herdr --machine <label-or-id> agent list
 herdr --machine <label-or-id> agent prompt <name> "<prompt>" --wait --timeout 120000
