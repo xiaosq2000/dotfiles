@@ -326,8 +326,9 @@ conda-forge runtimes (`node`, `openssl`, `python3.14`, `tclsh`, `wish`) stay off
 **CLIs, runtimes, LSPs, and agents (`mise`).** `mise` is the primary manager
 for cross-platform CLIs, language runtimes (`node` on `lts`, `pnpm`, `deno`,
 `uv`, `ruff`, `ty`), language servers, and coding agents (`codex`,
-`claude-code`, `pi`, `rtk`, `herdr`, plus `dotfiles-cli`). Tools follow
-upstream `latest` by default (verified via `mise`'s built-in SLSA / cosign /
+`claude-code`, `pi`, `rtk`, `herdr`, plus `dotfiles-cli`). Third-party tools follow
+upstream `latest` by default (`dotfiles-cli` pins its `cli/Cargo.toml` release version
+so `dotfiles sync --update` upgrades it automatically; verified via `mise`'s built-in SLSA / cosign /
 GitHub attestation / npm provenance checks). `chezmoi apply` renders
 `~/.config/mise/config.toml` and runs `mise install`, `mise reshim`, and
 `mise prune --yes` without churning already-installed tools. Shims live in

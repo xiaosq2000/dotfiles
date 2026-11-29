@@ -38,6 +38,12 @@ class UnitChecks(unittest.TestCase):
         for bundle_name, bundle in bundles.items():
             for tool_id in bundle.get("mise", []):
                 self.assertIn(tool_id, catalog, f"bundle {bundle_name} selects unknown mise tool {tool_id}")
+        cli_cargo = tomllib.loads((ROOT / "cli/Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(
+            catalog["dotfiles-cli"].get("version"),
+            cli_cargo["package"]["version"],
+            ".chezmoidata/mise.toml [mise.dotfiles-cli].version must match cli/Cargo.toml",
+        )
 
     def test_system_packages_schema(self):
         tools = tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text(encoding="utf-8"))
