@@ -2,7 +2,7 @@
 # Read by both .chezmoiscripts/run_after_80-system-files.sh.tmpl and
 # cli/src/doctor.rs (via `chezmoi data --format json`) so apply, sync, and
 # doctor share a single source of truth.
-# Checked on 2026-11-29.
+# Checked on 2026-12-01.
 
 [system_policy]
 manifest_path = "/var/lib/dotfiles/managed-system-files"
@@ -13,6 +13,9 @@ manifest_path = "/var/lib/dotfiles/managed-system-files"
 # always refused.
 allowed_prune_prefixes = [
     "/etc/systemd/system/",
+    "/etc/sysctl.d/",
+    "/etc/NetworkManager/conf.d/",
+    "/etc/NetworkManager/dispatcher.d/",
     "/etc/udev/rules.d/",
     "/etc/modprobe.d/",
     "/etc/dracut.conf.d/",

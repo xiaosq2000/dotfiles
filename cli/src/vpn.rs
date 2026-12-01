@@ -38,17 +38,22 @@ const BROWSERS: &[&str] = &[
 
 const INTERACTIVE_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const HEADLESS_INITIAL_TIMEOUT: Duration = Duration::from_secs(15);
-const DEFAULT_HEADLESS_MFA_GRACE: Duration = Duration::from_secs(6);
+const HEADLESS_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_HEADLESS_MFA_GRACE: Duration = Duration::from_millis(2500);
 const BROWSER_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const PAGE_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
 
-// Keepalive probes stay well inside the 300s idle drop measured on UM's gateway.
-const SUPERVISE_TICK: Duration = Duration::from_secs(3);
-const PROBE_INTERVAL: Duration = Duration::from_secs(45);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-const FAST_RETRY_DELAY: Duration = Duration::from_secs(5);
-const MAX_PROBE_FAILURES: u32 = 3;
+// Fast closed-loop probing detects silent tunnel stalls within ~3s while
+// openconnect-ctl keeps the outer TLS socket alive past the 300s NAT timeout.
+const SUPERVISE_TICK: Duration = Duration::from_secs(2);
+const PROBE_INTERVAL: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const FAST_RETRY_DELAY: Duration = Duration::from_millis(250);
+const FAST_CONFIRM_ATTEMPTS: u32 = 2;
+const ENSURE_FRESH_SECS: u64 = 15;
+const MAX_INPLACE_RECONNECTS: u32 = 2;
+const RECONNECT_SETTLE_TIMEOUT: Duration = Duration::from_secs(8);
 const RUNTIME_FRESH_SECS: u64 = 120;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -85,6 +90,9 @@ pub enum VpnAction {
     On {
         /// Optional VPN profile id (defaults when one profile is configured)
         target: Option<String>,
+        /// Force TLS-only TCP transport (`disable_udp=yes`) instead of UDP ESP
+        #[arg(long)]
+        tcp: bool,
     },
     /// Stop supervisor and disconnect tunnel (logs out gateway session)
     Off {
@@ -168,6 +176,8 @@ struct VpnRuntimeFile {
     pub rtt_ms: Option<u64>,
     #[serde(default)]
     pub updated_epoch: u64,
+    #[serde(default)]
+    pub last_verified_epoch: Option<u64>,
     #[serde(default)]
     pub credentials_stored: Option<bool>,
     #[serde(default)]
@@ -455,6 +465,12 @@ impl VpnPaths {
         self.state_home.join("dotfiles/vpn").join(format!("{id}.json"))
     }
 
+    fn state_lock_path(&self, id: &str) -> PathBuf {
+        self.state_home
+            .join("dotfiles/vpn")
+            .join(format!("{id}.state.lock"))
+    }
+
     fn supervisor_lock_path(&self, id: &str) -> PathBuf {
         self.state_home.join("dotfiles/vpn").join(format!("{id}.lock"))
     }
@@ -481,6 +497,18 @@ fn write_runtime_state(paths: &VpnPaths, id: &str, update: impl FnOnce(&mut VpnR
     if fs::create_dir_all(parent).is_err() {
         return;
     }
+    let _state_lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(paths.state_lock_path(id))
+        .ok()
+        .inspect(|fh| {
+            unsafe {
+                libc::flock(fh.as_raw_fd(), libc::LOCK_EX);
+            }
+        });
     let mut cur = read_runtime_state(paths, id);
     update(&mut cur);
     cur.updated_epoch = now_epoch();
@@ -998,10 +1026,159 @@ fn create_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), VpnError> {
     unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
 }
 
+/// Normalize and validate an explicit or detected proxy URL for Chromium's
+/// `--proxy-server` flag. Rejects whitespace, control characters, and embedded
+/// credentials; normalizes `socks5h://` to `socks5://` because Chromium rejects
+/// `socks5h://` and already resolves DNS remotely on `socks5://`.
+pub fn normalize_chromium_proxy_url(raw: &str) -> Option<(String, String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '@' || c == ';')
+    {
+        return None;
+    }
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    let scheme = match scheme_raw.to_ascii_lowercase().as_str() {
+        "http" => "http",
+        "https" => "https",
+        "socks5" | "socks5h" => "socks5",
+        _ => return None,
+    };
+    let authority = rest.trim_end_matches('/');
+    if authority.is_empty() || authority.contains(['/', '?', '#']) {
+        return None;
+    }
+    let (host_raw, port_str) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (ipv6, tail) = bracketed.split_once(']')?;
+        let p = tail.strip_prefix(':')?;
+        (ipv6, p)
+    } else {
+        authority.rsplit_once(':')?
+    };
+    let host = host_raw.to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+    let formatted = if host.contains(':') {
+        format!("{scheme}://[{host}]:{port}")
+    } else {
+        format!("{scheme}://{host}:{port}")
+    };
+    Some((formatted, host, port))
+}
+
+fn gnome_manual_proxy() -> Option<String> {
+    which("gsettings")?;
+    let (rc, mode, _) = run_capture("gsettings", &["get", "org.gnome.system.proxy", "mode"]);
+    if rc != 0 || mode.trim().trim_matches('\'') != "manual" {
+        return None;
+    }
+    for (schema, scheme) in [
+        ("org.gnome.system.proxy.https", "http"),
+        ("org.gnome.system.proxy.http", "http"),
+        ("org.gnome.system.proxy.socks", "socks5"),
+    ] {
+        let (rc_h, host_out, _) = run_capture("gsettings", &["get", schema, "host"]);
+        let (rc_p, port_out, _) = run_capture("gsettings", &["get", schema, "port"]);
+        if rc_h != 0 || rc_p != 0 {
+            continue;
+        }
+        let host = host_out.trim().trim_matches('\'');
+        let port = port_out.trim().parse::<u16>().ok().unwrap_or(0);
+        if !host.is_empty() && port > 0 {
+            let formatted = if host.contains(':') {
+                format!("{scheme}://[{host}]:{port}")
+            } else {
+                format!("{scheme}://{host}:{port}")
+            };
+            return Some(formatted);
+        }
+    }
+    None
+}
+
+fn detect_system_proxy() -> Option<String> {
+    if let Ok(explicit) = env::var("DOTFILES_VPN_PROXY") {
+        let trimmed = explicit.trim();
+        if trimmed.eq_ignore_ascii_case("direct") || trimmed.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        if let Ok(val) = env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    gnome_manual_proxy()
+}
+
+pub fn chrome_proxy_args_for_candidate(
+    parsed_portal: &ParsedUrl,
+    candidate: Option<&str>,
+    check_loopback_reachability: bool,
+) -> Vec<String> {
+    // Keep loopback / non-https test portals completely direct and hermetic.
+    if parsed_portal.scheme != "https" || is_loopback_host(&parsed_portal.host) {
+        return vec!["--no-proxy-server".to_string()];
+    }
+    let Some(raw) = candidate else {
+        return vec!["--no-proxy-server".to_string()];
+    };
+    let Some((proxy_url, host, port)) = normalize_chromium_proxy_url(raw) else {
+        return vec!["--no-proxy-server".to_string()];
+    };
+    if check_loopback_reachability && is_loopback_host(&host) {
+        let endpoint = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        if !tcp_probe_reachable(&endpoint, Duration::from_millis(50)) {
+            return vec!["--no-proxy-server".to_string()];
+        }
+    }
+    // Chromium only honors `--proxy-bypass-list` when paired with `--proxy-server`.
+    // Omit `<-loopback>` (which would disable implicit loopback protection) and keep
+    // portal + ADFS hostnames direct while allowing external MFA (e.g. Duo) via proxy.
+    let bypass = match login_domain(&parsed_portal.host) {
+        Some(dom) => format!("{};*.{dom}", parsed_portal.host),
+        None => parsed_portal.host.clone(),
+    };
+    vec![
+        format!("--proxy-server={proxy_url}"),
+        format!("--proxy-bypass-list={bypass}"),
+    ]
+}
+
+fn resolve_chrome_proxy_args(parsed_portal: &ParsedUrl) -> Vec<String> {
+    if parsed_portal.scheme != "https" || is_loopback_host(&parsed_portal.host) {
+        return vec!["--no-proxy-server".to_string()];
+    }
+    let candidate = detect_system_proxy();
+    chrome_proxy_args_for_candidate(parsed_portal, candidate.as_deref(), true)
+}
+
 fn launch_chrome(
     browser: &str,
     profile: &Path,
     url: &str,
+    parsed_portal: &ParsedUrl,
     headless: bool,
 ) -> Result<(Child, DevTools), VpnError> {
     fs::create_dir_all(profile)
@@ -1017,10 +1194,10 @@ fn launch_chrome(
     cmd.arg(format!("--user-data-dir={}", profile.display()))
         .arg("--remote-debugging-pipe")
         .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        // The tunnel dials the gateway directly, so authentication must bypass
-        // desktop proxies as well.
-        .arg("--no-proxy-server");
+        .arg("--no-default-browser-check");
+    for arg in resolve_chrome_proxy_args(parsed_portal) {
+        cmd.arg(arg);
+    }
 
     if headless {
         cmd.arg("--headless=new").arg(url);
@@ -1127,12 +1304,96 @@ pub fn find_dsid_in_cookies(cookies: &[Value], portal_domain: &str) -> Option<St
     None
 }
 
-fn find_dsid(devtools: &mut DevTools, portal_domain: &str) -> Result<Option<String>, VpnError> {
-    let res = devtools.call("Storage.getCookies", BROWSER_CALL_TIMEOUT, None, json!({}))?;
+fn remaining_call_timeout(deadline: Instant, max_dur: Duration) -> Duration {
+    deadline
+        .saturating_duration_since(Instant::now())
+        .clamp(Duration::from_millis(200), max_dur)
+}
+
+fn find_dsid(
+    devtools: &mut DevTools,
+    portal_domain: &str,
+    timeout: Duration,
+) -> Result<Option<String>, VpnError> {
+    let res = devtools.call("Storage.getCookies", timeout, None, json!({}))?;
     let Some(arr) = res.get("cookies").and_then(Value::as_array) else {
         return Ok(None);
     };
     Ok(find_dsid_in_cookies(arr, portal_domain))
+}
+
+// Read-only MFA observer executed in an isolated world with zero arguments / zero secrets.
+const OBSERVE_MFA_PAGE: &str = r#"function () {
+    "use strict";
+    const body = document.body;
+    const hasText = !!(body && body.innerText && body.innerText.trim().length > 0);
+    return [document.readyState, hasText];
+}"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExternalTabState {
+    None,
+    Loading,
+    MfaReady,
+    NetworkError,
+}
+
+fn observe_external_targets(
+    devtools: &mut DevTools,
+    parsed_portal: &ParsedUrl,
+    allowed_domain: Option<&str>,
+    browser_timeout: Duration,
+    page_timeout: Duration,
+) -> ExternalTabState {
+    let Ok(res) = devtools.call("Target.getTargets", browser_timeout, None, json!({})) else {
+        return ExternalTabState::None;
+    };
+    let Some(infos) = res.get("targetInfos").and_then(Value::as_array) else {
+        return ExternalTabState::None;
+    };
+    let mut saw_loading = false;
+    for info in infos {
+        if info.get("type").and_then(Value::as_str) != Some("page") {
+            continue;
+        }
+        let Some(target_id) = info.get("targetId").and_then(Value::as_str) else {
+            continue;
+        };
+        let raw_url = info.get("url").and_then(Value::as_str).unwrap_or("");
+        if raw_url.starts_with("chrome-error://") {
+            return ExternalTabState::NetworkError;
+        }
+        let Ok(parsed) = parse_portal_url(raw_url) else {
+            continue;
+        };
+        let is_portal_or_adfs = parsed.host.eq_ignore_ascii_case(&parsed_portal.host)
+            || allowed_domain.is_some_and(|dom| host_in_domain(&parsed.host, dom));
+        if is_portal_or_adfs {
+            continue;
+        }
+        // External MFA tab (e.g. `*.duosecurity.com` or stand-in `duo.other.localhost`).
+        let Ok(Some(val)) =
+            call_in_isolated_world(devtools, target_id, OBSERVE_MFA_PAGE, Vec::new(), page_timeout)
+        else {
+            saw_loading = true;
+            continue;
+        };
+        let Some(arr) = val.as_array() else {
+            saw_loading = true;
+            continue;
+        };
+        let ready = arr.first().and_then(Value::as_str) == Some("complete");
+        let has_text = arr.get(1).and_then(Value::as_bool) == Some(true);
+        if ready && has_text {
+            return ExternalTabState::MfaReady;
+        }
+        saw_loading = true;
+    }
+    if saw_loading {
+        ExternalTabState::Loading
+    } else {
+        ExternalTabState::None
+    }
 }
 
 // Executed in an isolated world so page scripts cannot tamper with built-ins.
@@ -1174,10 +1435,11 @@ fn call_in_isolated_world(
     tab: &str,
     function_decl: &str,
     args: Vec<Value>,
+    timeout: Duration,
 ) -> Result<Option<Value>, VpnError> {
     let attached = devtools.call(
         "Target.attachToTarget",
-        PAGE_CALL_TIMEOUT,
+        timeout,
         None,
         json!({ "targetId": tab, "flatten": true }),
     )?;
@@ -1189,7 +1451,7 @@ fn call_in_isolated_world(
     let result = (|| -> Result<Option<Value>, VpnError> {
         let tree = devtools.call(
             "Page.getFrameTree",
-            PAGE_CALL_TIMEOUT,
+            timeout,
             Some(&session),
             json!({}),
         )?;
@@ -1201,7 +1463,7 @@ fn call_in_isolated_world(
         };
         let world = devtools.call(
             "Page.createIsolatedWorld",
-            PAGE_CALL_TIMEOUT,
+            timeout,
             Some(&session),
             json!({
                 "frameId": frame_id,
@@ -1214,7 +1476,7 @@ fn call_in_isolated_world(
         let cdp_args: Vec<Value> = args.into_iter().map(|v| json!({ "value": v })).collect();
         let reply = devtools.call(
             "Runtime.callFunctionOn",
-            PAGE_CALL_TIMEOUT,
+            timeout,
             Some(&session),
             json!({
                 "functionDeclaration": function_decl,
@@ -1231,7 +1493,7 @@ fn call_in_isolated_world(
 
     let _ = devtools.call(
         "Target.detachFromTarget",
-        PAGE_CALL_TIMEOUT,
+        timeout.min(PAGE_CALL_TIMEOUT),
         None,
         json!({ "sessionId": session }),
     );
@@ -1281,12 +1543,16 @@ impl AdfsSignIn {
         }
     }
 
-    fn candidate_tabs(&self, devtools: &mut DevTools) -> Result<BTreeMap<String, String>, VpnError> {
+    fn candidate_tabs(
+        &self,
+        devtools: &mut DevTools,
+        timeout: Duration,
+    ) -> Result<BTreeMap<String, String>, VpnError> {
         let mut tabs = BTreeMap::new();
         let Some(domain) = &self.allowed_domain else {
             return Ok(tabs);
         };
-        let res = devtools.call("Target.getTargets", BROWSER_CALL_TIMEOUT, None, json!({}))?;
+        let res = devtools.call("Target.getTargets", timeout, None, json!({}))?;
         let Some(infos) = res.get("targetInfos").and_then(Value::as_array) else {
             return Ok(tabs);
         };
@@ -1314,6 +1580,7 @@ impl AdfsSignIn {
         tab: &str,
         host: &str,
         password: Option<&str>,
+        timeout: Duration,
     ) -> (Option<String>, String) {
         let args = match password {
             Some(pw) => vec![
@@ -1329,7 +1596,8 @@ impl AdfsSignIn {
                 Value::Null,
             ],
         };
-        let Ok(Some(val)) = call_in_isolated_world(devtools, tab, FILL_ADFS_SIGN_IN, args) else {
+        let Ok(Some(val)) = call_in_isolated_world(devtools, tab, FILL_ADFS_SIGN_IN, args, timeout)
+        else {
             return (None, String::new());
         };
         let Some(arr) = val.as_array() else {
@@ -1343,7 +1611,12 @@ impl AdfsSignIn {
         (st, origin)
     }
 
-    fn step(&mut self, devtools: &mut DevTools) -> &SignInProgress {
+    fn step(
+        &mut self,
+        devtools: &mut DevTools,
+        browser_timeout: Duration,
+        page_timeout: Duration,
+    ) -> &SignInProgress {
         match &self.state {
             SignInProgress::Disabled
             | SignInProgress::PastPassword { .. }
@@ -1353,14 +1626,15 @@ impl AdfsSignIn {
             _ => {}
         }
 
-        let Ok(tabs) = self.candidate_tabs(devtools) else {
+        let Ok(tabs) = self.candidate_tabs(devtools, browser_timeout) else {
             return &self.state;
         };
 
         match self.state.clone() {
             SignInProgress::WaitingForForm => {
                 for (tab, host) in &tabs {
-                    let (st, page_origin) = self.probe_or_fill(devtools, tab, host, None);
+                    let (st, page_origin) =
+                        self.probe_or_fill(devtools, tab, host, None, page_timeout);
                     if matches!(st.as_deref(), Some("form" | "other" | "error" | "submitted")) {
                         self.saw_loaded_page = true;
                     }
@@ -1377,7 +1651,7 @@ impl AdfsSignIn {
                                 return &self.state;
                             };
                             let (sub_st, sent_origin) =
-                                self.probe_or_fill(devtools, tab, host, Some(&pw));
+                                self.probe_or_fill(devtools, tab, host, Some(&pw), page_timeout);
                             match sub_st.as_deref() {
                                 Some("submitted") => {
                                     self.state = SignInProgress::WatchingSubmit {
@@ -1410,7 +1684,8 @@ impl AdfsSignIn {
                     };
                     return &self.state;
                 };
-                let (st, now_origin) = self.probe_or_fill(devtools, &tab, host, None);
+                let (st, now_origin) =
+                    self.probe_or_fill(devtools, &tab, host, None, page_timeout);
                 match st.as_deref() {
                     None | Some("elsewhere") | Some("loading") => {}
                     Some("error") => {
@@ -1484,10 +1759,14 @@ fn run_browser_attempt(
         sign_in,
         clear_keyring_on_reject,
     } = attempt;
-    let (chrome, mut devtools) = launch_chrome(browser, profile_dir, portal_url, headless)?;
+    let had_sign_in = sign_in.is_some();
+    let (chrome, mut devtools) =
+        launch_chrome(browser, profile_dir, portal_url, parsed_portal, headless)?;
     let chrome_pid = chrome.id();
     let mut form = AdfsSignIn::new(parsed_portal, sign_in);
+    let allowed_domain = form.allowed_domain.clone();
     let mut noted_submit = false;
+    let mut mfa_ready_since: Option<Instant> = None;
     let started = Instant::now();
     let deadline = started + timeout;
     let mfa_grace = headless_mfa_grace();
@@ -1497,12 +1776,20 @@ fn run_browser_attempt(
             if STOP_REQUESTED.load(Ordering::Relaxed) {
                 return Err(VpnError::Message("cancelled".to_string()));
             }
-            if let Some(dsid) = find_dsid(&mut devtools, &parsed_portal.host)? {
+            let cookie_timeout = remaining_call_timeout(deadline, BROWSER_CALL_TIMEOUT);
+            if let Some(dsid) = find_dsid(&mut devtools, &parsed_portal.host, cookie_timeout)? {
                 return Ok(AttemptResult::Authenticated(dsid));
             }
 
-            let progress = form.step(&mut devtools).clone();
-            if !noted_submit && matches!(progress, SignInProgress::WatchingSubmit { .. } | SignInProgress::PastPassword { .. }) {
+            let browser_timeout = remaining_call_timeout(deadline, BROWSER_CALL_TIMEOUT);
+            let step_timeout = remaining_call_timeout(deadline, PAGE_CALL_TIMEOUT);
+            let progress = form.step(&mut devtools, browser_timeout, step_timeout).clone();
+            if !noted_submit
+                && matches!(
+                    progress,
+                    SignInProgress::WatchingSubmit { .. } | SignInProgress::PastPassword { .. }
+                )
+            {
                 noted_submit = true;
                 if !headless {
                     uerr.print_note_stderr("filled in stored sign-in; approve MFA if prompted", None);
@@ -1549,49 +1836,63 @@ fn run_browser_attempt(
                     uerr.print_warn_stderr(msg, None);
                     form.state = SignInProgress::Disabled;
                 }
-                SignInProgress::PastPassword { since }
-                    if headless && since.elapsed() >= mfa_grace =>
-                {
-                    return Ok(AttemptResult::EscalateToGui {
-                        reason: "Duo interactive approval required".to_string(),
-                        keep_credentials: true,
-                    });
-                }
-                SignInProgress::WaitingForForm
-                    if headless && started.elapsed() >= HEADLESS_INITIAL_TIMEOUT =>
-                {
-                    if !form.saw_loaded_page {
+                _ => {}
+            }
+
+            if headless {
+                let obs_browser_timeout = remaining_call_timeout(deadline, BROWSER_CALL_TIMEOUT);
+                let obs_page_timeout = remaining_call_timeout(deadline, PAGE_CALL_TIMEOUT);
+                match observe_external_targets(
+                    &mut devtools,
+                    parsed_portal,
+                    allowed_domain.as_deref(),
+                    obs_browser_timeout,
+                    obs_page_timeout,
+                ) {
+                    ExternalTabState::NetworkError => {
                         return Err(VpnError::Message(
-                            "portal unreachable or timed out loading".to_string(),
+                            "portal or MFA page failed to load (network error)".to_string(),
                         ));
                     }
+                    ExternalTabState::MfaReady => {
+                        let since = *mfa_ready_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= mfa_grace {
+                            return Ok(AttemptResult::EscalateToGui {
+                                reason: "Duo interactive approval required".to_string(),
+                                keep_credentials: true,
+                            });
+                        }
+                    }
+                    ExternalTabState::Loading | ExternalTabState::None => {
+                        mfa_ready_since = None;
+                    }
+                }
+
+                if !had_sign_in
+                    && form.saw_loaded_page
+                    && started.elapsed() >= HEADLESS_INITIAL_TIMEOUT
+                {
                     return Ok(AttemptResult::EscalateToGui {
                         reason: "portal requires interactive sign-in".to_string(),
-                        keep_credentials: true,
+                        keep_credentials: false,
                     });
                 }
-                _ => {}
             }
 
             thread::sleep(POLL_INTERVAL);
         }
 
         if headless {
-            if matches!(form.state, SignInProgress::WatchingSubmit { .. }) {
-                Ok(AttemptResult::EscalateToGui {
-                    reason: "sign-in response timed out; finish manually to avoid a duplicate password attempt"
-                        .to_string(),
-                    keep_credentials: false,
-                })
-            } else if !form.saw_loaded_page && !matches!(form.state, SignInProgress::PastPassword { .. }) {
+            // Do not convert a slow or stalled network load into a permanent `NeedsAuth`;
+            // return a transient error so the supervisor retries with backoff.
+            if !form.saw_loaded_page && !matches!(form.state, SignInProgress::PastPassword { .. }) {
                 Err(VpnError::Message(
                     "portal unreachable or timed out loading".to_string(),
                 ))
             } else {
-                Ok(AttemptResult::EscalateToGui {
-                    reason: "headless sign-in timed out waiting for session cookie".to_string(),
-                    keep_credentials: true,
-                })
+                Err(VpnError::Message(
+                    "headless sign-in timed out waiting for network navigation".to_string(),
+                ))
             }
         } else {
             Err(VpnError::Message(format!(
@@ -1656,7 +1957,9 @@ pub fn authenticate_portal(
 
     // 1. Silent `--headless=new` fast path whenever credentials exist (or when no GUI is allowed).
     let gui_sign_in = if let Some(creds) = sign_in.clone() {
-        let headless_timeout = HEADLESS_INITIAL_TIMEOUT + headless_mfa_grace() + Duration::from_secs(5);
+        let headless_timeout = HEADLESS_TOTAL_TIMEOUT.max(
+            HEADLESS_INITIAL_TIMEOUT + headless_mfa_grace() + Duration::from_secs(5),
+        );
         match run_browser_attempt(
             BrowserAttempt {
                 paths,
@@ -1736,30 +2039,44 @@ pub fn nm_connection_exists(conn_name: &str) -> bool {
         && run_capture("nmcli", &["-g", "connection.id", "connection", "show", conn_name]).0 == 0
 }
 
-fn nm_connection_is_vpn(conn_name: &str) -> bool {
-    which("nmcli").is_some() && {
-        let (rc, out, _) = run_capture(
-            "nmcli",
-            &["-g", "connection.type", "connection", "show", conn_name],
-        );
-        rc == 0 && out.trim() == "vpn"
+fn nm_connection_is_openconnect_vpn(conn_name: &str) -> bool {
+    if which("nmcli").is_none() {
+        return false;
     }
+    let (rc_type, type_out, _) = run_capture(
+        "nmcli",
+        &["-g", "connection.type", "connection", "show", conn_name],
+    );
+    if rc_type != 0 || type_out.trim() != "vpn" {
+        return false;
+    }
+    let (rc_svc, svc_out, _) = run_capture(
+        "nmcli",
+        &["-g", "vpn.service-type", "connection", "show", conn_name],
+    );
+    rc_svc == 0 && svc_out.trim() == "org.freedesktop.NetworkManager.openconnect"
 }
 
-pub fn nm_connection_state(conn_name: &str) -> Option<String> {
-    which("nmcli")?;
-    let (rc, out, _) = run_capture("nmcli", &["-t", "-f", "NAME,STATE", "connection", "show", "--active"]);
+pub fn nm_connection_state_checked(conn_name: &str) -> Result<Option<String>, VpnError> {
+    let (rc, out, err) = nmcli_capture(&["-t", "-f", "NAME,STATE", "connection", "show", "--active"])?;
     if rc != 0 {
-        return None;
+        return Err(VpnError::Message(format!(
+            "nmcli active connection query failed: {}",
+            first_line(&err)
+        )));
     }
     for line in out.lines() {
         if let Some((name, state)) = line.rsplit_once(':')
             && name == conn_name
         {
-            return Some(state.to_string());
+            return Ok(Some(state.to_string()));
         }
     }
-    None
+    Ok(None)
+}
+
+pub fn nm_connection_state(conn_name: &str) -> Option<String> {
+    nm_connection_state_checked(conn_name).ok().flatten()
 }
 
 pub fn nm_connection_address(conn_name: &str) -> Option<String> {
@@ -1798,27 +2115,37 @@ fn current_username() -> String {
     run_capture("id", &["-un"]).1
 }
 
-fn ensure_nm_connection(profile: &ResolvedVpnProfile) -> Result<(), VpnError> {
+fn resolve_disable_udp(force_tcp: bool) -> bool {
+    force_tcp || env::var("DOTFILES_VPN_DISABLE_UDP").as_deref() == Ok("1")
+}
+
+fn ensure_nm_connection(profile: &ResolvedVpnProfile, force_tcp: bool) -> Result<(), VpnError> {
     let parsed = parse_portal_url(&profile.portal)?;
     let protocol = match profile.provider {
         VpnProviderKind::IvantiNc => "nc",
         VpnProviderKind::GlobalProtect => "gp",
     };
+    let disable_udp_val = if resolve_disable_udp(force_tcp) {
+        "yes"
+    } else {
+        "no"
+    };
 
     if nm_connection_exists(&profile.name) {
-        if !nm_connection_is_vpn(&profile.name) {
+        if !nm_connection_is_openconnect_vpn(&profile.name) {
             return Err(VpnError::Message(format!(
-                "NetworkManager connection '{}' already exists and is not a VPN connection",
+                "NetworkManager connection '{}' already exists and is not an OpenConnect VPN connection",
                 profile.name
             )));
         }
         if profile.provider == VpnProviderKind::IvantiNc {
+            let udp_flag = format!("disable_udp={disable_udp_val}");
             let (rc, _, err) = nmcli_capture(&[
                 "connection",
                 "modify",
                 &profile.name,
                 "+vpn.data",
-                "disable_udp=yes",
+                &udp_flag,
             ])?;
             if rc != 0 {
                 return Err(VpnError::Message(format!(
@@ -1833,11 +2160,13 @@ fn ensure_nm_connection(profile: &ResolvedVpnProfile) -> Result<(), VpnError> {
 
     let user = current_username();
     let user_perm = format!("user:{user}");
-    // `disable_udp=yes` keeps Ivanti nc traffic on the TLS stream that our closed-loop
-    // DNS probe holds open; `*-flags=2` marks secrets volatile ("not saved" to disk).
+    // Default `disable_udp=no` enables UDP ESP to avoid TCP-over-TCP HoL blocking while
+    // OpenConnect 9.12 falls back to TLS natively if UDP is blocked; `openconnect-ctl`
+    // keeps the outer TCP:443 socket alive past the 300s NAT idle drop.
+    // `*-flags=2` marks secrets volatile ("not saved" to disk).
     let vpn_data = if profile.provider == VpnProviderKind::IvantiNc {
         format!(
-            "protocol={protocol}, gateway={}, disable_udp=yes, cookie-flags=2, gateway-flags=2, gwcert-flags=2",
+            "protocol={protocol}, gateway={}, disable_udp={disable_udp_val}, cookie-flags=2, gateway-flags=2, gwcert-flags=2",
             parsed.host
         )
     } else {
@@ -2078,15 +2407,103 @@ pub fn probe_dns_server(server: &str, qname: &str, timeout: Duration) -> Option<
     None
 }
 
-pub fn probe_active_tunnel(profile: &ResolvedVpnProfile, timeout: Duration) -> Option<u64> {
+pub fn probe_active_tunnel(profile: &ResolvedVpnProfile, budget: Duration) -> Option<u64> {
     let servers = nm_connection_dns(&profile.name);
     let qname = parse_portal_url(&profile.portal).ok()?.host;
+    let deadline = Instant::now() + budget;
     for srv in servers {
-        if let Some(rtt) = probe_dns_server(&srv, &qname, timeout) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        if let Some(rtt) = probe_dns_server(&srv, &qname, rem) {
             return Some(rtt);
         }
     }
     None
+}
+
+/// Pure `/sys/class/net` check for any UP tunnel interface (`vpn*` or `tun*`) with zero subprocesses.
+fn has_up_tunnel_netdev() -> bool {
+    let Ok(entries) = fs::read_dir("/sys/class/net") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("vpn") && !name_str.starts_with("tun") {
+            continue;
+        }
+        let Ok(flags_txt) = fs::read_to_string(entry.path().join("flags")) else {
+            continue;
+        };
+        let trimmed = flags_txt.trim().trim_start_matches("0x");
+        if let Ok(flags) = u32::from_str_radix(trimmed, 16)
+            && (flags & 0x1) != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_ensure_cache_fresh(rt: &VpnRuntimeFile, now: u64, tunnel_up: bool) -> bool {
+    tunnel_up
+        && rt.phase == "on"
+        && rt
+            .last_verified_epoch
+            .is_some_and(|verified| now.saturating_sub(verified) <= ENSURE_FRESH_SECS)
+}
+
+/// Request an in-place OpenConnect transport reconnect (`SIGUSR2`) via the Polkit-authorized
+/// static system unit, preserving `vpn0` and active SSH connections. Never prompts for a password.
+fn trigger_openconnect_reconnect() -> bool {
+    if which("systemctl").is_none() {
+        return false;
+    }
+    Command::new("systemctl")
+        .args(["start", "--no-ask-password", "openconnect-reconnect.service"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn wait_for_tunnel_recovery(profile: &ResolvedVpnProfile, timeout: Duration) -> Option<u64> {
+    let deadline = Instant::now() + timeout;
+    while !STOP_REQUESTED.load(Ordering::Relaxed) && Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if let Some(rtt) = probe_active_tunnel(profile, rem.min(Duration::from_millis(800))) {
+            return Some(rtt);
+        }
+        let sleep_for = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(400));
+        if sleep_for.is_zero() {
+            break;
+        }
+        thread::sleep(sleep_for);
+    }
+    None
+}
+
+fn try_inplace_reconnect(profile: &ResolvedVpnProfile) -> Option<u64> {
+    if !trigger_openconnect_reconnect() {
+        return None;
+    }
+    wait_for_tunnel_recovery(profile, RECONNECT_SETTLE_TIMEOUT)
+}
+
+/// Corroborate whether campus SSH is reachable *through the VPN* (not physical LAN) so a
+/// campus DNS-only hiccup does not tear down an otherwise healthy tunnel.
+fn campus_reachable_over_vpn(profile: &ResolvedVpnProfile) -> bool {
+    let Some(endpoint) = resolve_ssh_campus_endpoint(&profile.campus_ssh_host) else {
+        return false;
+    };
+    !route_uses_physical_lan(&endpoint)
+        && tcp_probe_reachable(&endpoint, Duration::from_millis(600))
 }
 
 pub fn tcp_probe_reachable(host_port: &str, timeout: Duration) -> bool {
@@ -2320,10 +2737,11 @@ fn sleep_interruptible(total: Duration) {
     }
 }
 
-fn connect_profile_once(
+fn connect_profile_unlocked(
     paths: &VpnPaths,
     profile: &ResolvedVpnProfile,
     allow_gui: bool,
+    force_tcp: bool,
     uerr: &Ui,
 ) -> Result<Option<u64>, VpnError> {
     if profile.provider == VpnProviderKind::GlobalProtect {
@@ -2332,14 +2750,15 @@ fn connect_profile_once(
             profile.id
         )));
     }
-    let _connect_lock = acquire_connect_lock(paths, &profile.id)?;
-    // Recheck after acquiring the per-profile connect lock so concurrent SSH panes share one login.
-    if nm_connection_state(&profile.name).as_deref() == Some("activated")
+    // Recheck while holding the connect lock so concurrent SSH panes share one login.
+    if !force_tcp
+        && nm_connection_state(&profile.name).as_deref() == Some("activated")
         && let Some(rtt) = probe_active_tunnel(profile, Duration::from_millis(800))
     {
         write_runtime_state(paths, &profile.id, |st| {
             st.phase = "on".to_string();
             st.rtt_ms = Some(rtt);
+            st.last_verified_epoch = Some(now_epoch());
             st.detail = None;
         });
         return Ok(Some(rtt));
@@ -2347,7 +2766,7 @@ fn connect_profile_once(
 
     migrate_legacy_profile_if_needed(paths, &profile.id);
     let browser = find_browser()?;
-    ensure_nm_connection(profile)?;
+    ensure_nm_connection(profile, force_tcp)?;
     let profile_dir = paths.chrome_profile_dir(&profile.id);
     let dsid = authenticate_portal(
         paths,
@@ -2360,12 +2779,25 @@ fn connect_profile_once(
     )?;
     connect_nm(&profile.name, &dsid, &profile.portal)?;
     let rtt = probe_active_tunnel(profile, PROBE_TIMEOUT);
+    let verified = rtt.map(|_| now_epoch());
     write_runtime_state(paths, &profile.id, |st| {
         st.phase = "on".to_string();
         st.rtt_ms = rtt;
+        st.last_verified_epoch = verified;
         st.detail = None;
     });
     Ok(rtt)
+}
+
+fn connect_profile_once(
+    paths: &VpnPaths,
+    profile: &ResolvedVpnProfile,
+    allow_gui: bool,
+    force_tcp: bool,
+    uerr: &Ui,
+) -> Result<Option<u64>, VpnError> {
+    let _connect_lock = acquire_connect_lock(paths, &profile.id)?;
+    connect_profile_unlocked(paths, profile, allow_gui, force_tcp, uerr)
 }
 
 fn cmd_supervise(target: &str) -> Result<i32> {
@@ -2391,57 +2823,171 @@ fn cmd_supervise(target: &str) -> Result<i32> {
 
     let uerr = Ui::stderr();
     let mut last_probe: Option<Instant> = None;
-    let mut consecutive_failures: u32 = 0;
+    let mut inplace_attempts: u32 = 0;
     let mut backoff = Duration::from_secs(5);
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
-        match nm_connection_state(&profile.name).as_deref() {
+        let nm_state = match nm_connection_state_checked(&profile.name) {
+            Ok(st) => st,
+            Err(e) => {
+                eprintln!("vpn-supervise({}): {e}", profile.id);
+                sleep_interruptible(SUPERVISE_TICK);
+                continue;
+            }
+        };
+
+        match nm_state.as_deref() {
             Some("activated") => {
                 if is_directly_on_campus(&profile, true) {
                     eprintln!(
                         "vpn-supervise({}): direct campus LAN detected; disconnecting tunnel into standby",
                         profile.id
                     );
-                    let _ = disconnect_nm(&profile.name);
-                    consecutive_failures = 0;
+                    if let Ok(_connect_lock) = acquire_connect_lock(&paths, &profile.id) {
+                        let _ = disconnect_nm(&profile.name);
+                        write_runtime_state(&paths, &profile.id, |st| {
+                            st.phase = "standby".to_string();
+                            st.rtt_ms = None;
+                            st.last_verified_epoch = None;
+                            st.detail = Some("on campus network".to_string());
+                        });
+                    }
+                    inplace_attempts = 0;
                     last_probe = None;
-                    write_runtime_state(&paths, &profile.id, |st| {
-                        st.phase = "standby".to_string();
-                        st.rtt_ms = None;
-                        st.detail = Some("on campus network".to_string());
-                    });
                     sleep_interruptible(Duration::from_secs(15));
                     continue;
                 }
 
                 let due = match last_probe {
                     None => true,
-                    Some(prev) if consecutive_failures > 0 => prev.elapsed() >= FAST_RETRY_DELAY,
                     Some(prev) => prev.elapsed() >= PROBE_INTERVAL,
                 };
 
                 if due {
                     last_probe = Some(Instant::now());
                     if let Some(rtt) = probe_active_tunnel(&profile, PROBE_TIMEOUT) {
-                        consecutive_failures = 0;
+                        inplace_attempts = 0;
                         backoff = Duration::from_secs(5);
                         write_runtime_state(&paths, &profile.id, |st| {
                             st.phase = "on".to_string();
                             st.rtt_ms = Some(rtt);
+                            st.last_verified_epoch = Some(now_epoch());
                             st.detail = None;
                         });
                     } else {
-                        consecutive_failures += 1;
-                        if consecutive_failures >= MAX_PROBE_FAILURES {
-                            eprintln!(
-                                "vpn-supervise({}): probe timed out {}x; cycling dead tunnel",
-                                profile.id, consecutive_failures
-                            );
-                            let _ = disconnect_nm(&profile.name);
-                            consecutive_failures = 0;
-                            last_probe = None;
+                        // Invalidate ensure fast-path immediately on first missed probe.
+                        write_runtime_state(&paths, &profile.id, |st| {
+                            st.last_verified_epoch = None;
+                        });
+                        if !has_non_vpn_default_route() {
+                            sleep_interruptible(SUPERVISE_TICK);
                             continue;
                         }
+
+                        // Fast confirmation rounds (~3s total) before taking recovery action.
+                        let mut recovered_rtt = None;
+                        for _ in 0..FAST_CONFIRM_ATTEMPTS {
+                            if STOP_REQUESTED.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            thread::sleep(FAST_RETRY_DELAY);
+                            if let Some(rtt) = probe_active_tunnel(&profile, PROBE_TIMEOUT) {
+                                recovered_rtt = Some(rtt);
+                                break;
+                            }
+                        }
+
+                        if let Some(rtt) = recovered_rtt {
+                            inplace_attempts = 0;
+                            write_runtime_state(&paths, &profile.id, |st| {
+                                st.phase = "on".to_string();
+                                st.rtt_ms = Some(rtt);
+                                st.last_verified_epoch = Some(now_epoch());
+                                st.detail = None;
+                            });
+                            sleep_interruptible(SUPERVISE_TICK);
+                            continue;
+                        }
+
+                        if STOP_REQUESTED.load(Ordering::Relaxed) {
+                            break;
+                        }
+
+                        // Serialize recovery and any teardown with `Ensure` via `connect_lock`.
+                        let Ok(_connect_lock) = acquire_connect_lock(&paths, &profile.id) else {
+                            sleep_interruptible(SUPERVISE_TICK);
+                            continue;
+                        };
+                        if let Some(rtt) =
+                            probe_active_tunnel(&profile, Duration::from_millis(1000))
+                        {
+                            inplace_attempts = 0;
+                            write_runtime_state(&paths, &profile.id, |st| {
+                                st.phase = "on".to_string();
+                                st.rtt_ms = Some(rtt);
+                                st.last_verified_epoch = Some(now_epoch());
+                                st.detail = None;
+                            });
+                            continue;
+                        }
+                        if campus_reachable_over_vpn(&profile) {
+                            // Campus DNS hiccup while VPN data path is still passing TCP.
+                            inplace_attempts = 0;
+                            write_runtime_state(&paths, &profile.id, |st| {
+                                st.phase = "on".to_string();
+                                st.last_verified_epoch = Some(now_epoch());
+                                st.detail = None;
+                            });
+                            continue;
+                        }
+
+                        // Tier 1: SIGUSR2 in-place transport reconnect keeping vpn0 & SSH intact.
+                        if inplace_attempts < MAX_INPLACE_RECONNECTS {
+                            eprintln!(
+                                "vpn-supervise({}): tunnel stalled; triggering in-place SIGUSR2 reconnect ({}/{})",
+                                profile.id,
+                                inplace_attempts + 1,
+                                MAX_INPLACE_RECONNECTS
+                            );
+                            if let Some(rtt) = try_inplace_reconnect(&profile) {
+                                eprintln!(
+                                    "vpn-supervise({}): recovered in-place via SIGUSR2 (rtt={rtt}ms)",
+                                    profile.id
+                                );
+                                inplace_attempts = 0;
+                                last_probe = Some(Instant::now());
+                                write_runtime_state(&paths, &profile.id, |st| {
+                                    st.phase = "on".to_string();
+                                    st.rtt_ms = Some(rtt);
+                                    st.last_verified_epoch = Some(now_epoch());
+                                    st.detail = None;
+                                });
+                                continue;
+                            }
+                            inplace_attempts += 1;
+                            if inplace_attempts < MAX_INPLACE_RECONNECTS {
+                                last_probe = None;
+                                continue;
+                            }
+                        }
+
+                        // Tier 2: in-place recovery exhausted or unavailable; cycle NM session.
+                        if !has_non_vpn_default_route() {
+                            sleep_interruptible(SUPERVISE_TICK);
+                            continue;
+                        }
+                        eprintln!(
+                            "vpn-supervise({}): in-place recovery exhausted; cycling dead tunnel",
+                            profile.id
+                        );
+                        let _ = disconnect_nm(&profile.name);
+                        write_runtime_state(&paths, &profile.id, |st| {
+                            st.rtt_ms = None;
+                            st.last_verified_epoch = None;
+                        });
+                        inplace_attempts = 0;
+                        last_probe = None;
+                        continue;
                     }
                 }
                 sleep_interruptible(SUPERVISE_TICK);
@@ -2450,13 +2996,14 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                 sleep_interruptible(SUPERVISE_TICK);
             }
             _ => {
-                consecutive_failures = 0;
+                inplace_attempts = 0;
                 last_probe = None;
 
                 if !has_non_vpn_default_route() {
                     write_runtime_state(&paths, &profile.id, |st| {
                         st.phase = "waiting-network".to_string();
                         st.rtt_ms = None;
+                        st.last_verified_epoch = None;
                         st.detail = Some("waiting for network route".to_string());
                     });
                     sleep_interruptible(SUPERVISE_TICK);
@@ -2467,6 +3014,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                     write_runtime_state(&paths, &profile.id, |st| {
                         st.phase = "standby".to_string();
                         st.rtt_ms = None;
+                        st.last_verified_epoch = None;
                         st.detail = Some("on campus network".to_string());
                     });
                     sleep_interruptible(Duration::from_secs(15));
@@ -2478,7 +3026,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                     "vpn-supervise({}): reconnecting headless to {}",
                     profile.id, profile.portal
                 );
-                match connect_profile_once(&paths, &profile, false, &uerr) {
+                match connect_profile_once(&paths, &profile, false, false, &uerr) {
                     Ok(rtt) => {
                         eprintln!(
                             "vpn-supervise({}): connected (rtt={:?}ms)",
@@ -2492,6 +3040,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                         write_runtime_state(&paths, &profile.id, |st| {
                             st.phase = "needs-auth".to_string();
                             st.rtt_ms = None;
+                            st.last_verified_epoch = None;
                             st.detail = Some(reason.clone());
                         });
                         maybe_notify(
@@ -2510,6 +3059,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                         write_runtime_state(&paths, &profile.id, |st| {
                             st.phase = "retrying".to_string();
                             st.rtt_ms = None;
+                            st.last_verified_epoch = None;
                             st.detail = Some(other.to_string());
                         });
                         sleep_interruptible(backoff);
@@ -2681,10 +3231,30 @@ pub fn set_vpn_targets_off(targets: &[String], catalog: &BTreeMap<String, VpnPro
         write_runtime_state(&paths, id, |st| {
             st.phase = "off".to_string();
             st.rtt_ms = None;
+            st.last_verified_epoch = None;
             st.detail = None;
         });
     }
     all_ok
+}
+
+/// Zero-subprocess `<1ms` fast-path for SSH `Match ... exec "dotfiles host vpn ensure ..."`.
+/// Runs before `load_catalog_and_configured()` (which spawns `chezmoi data`) and `nmcli`.
+fn try_ensure_fast_path(target: Option<&str>) -> bool {
+    if env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1")
+        || env::var("DOTFILES_VPN_AUTO").as_deref() == Ok("0")
+    {
+        return true;
+    }
+    let has_tty = env::var("DOTFILES_VPN_FORCE_TTY").as_deref() == Ok("1")
+        || OpenOptions::new().read(true).open("/dev/tty").is_ok();
+    if !has_tty {
+        return true;
+    }
+    let id = target.unwrap_or("um");
+    let paths = VpnPaths::from_env();
+    let rt = read_runtime_state(&paths, id);
+    is_ensure_cache_fresh(&rt, now_epoch(), has_up_tunnel_netdev())
 }
 
 pub fn cmd_vpn(action: Option<VpnAction>) -> Result<i32> {
@@ -2694,6 +3264,18 @@ pub fn cmd_vpn(action: Option<VpnAction>) -> Result<i32> {
     }) {
         VpnAction::Status { json, target } => cmd_status(json, target.as_deref()),
         VpnAction::Supervise { target } => cmd_supervise(&target),
+        VpnAction::Ensure { target, probe } => {
+            if try_ensure_fast_path(target.as_deref()) {
+                return Ok(0);
+            }
+            match run_user_action(VpnAction::Ensure { target, probe }) {
+                Ok(code) => Ok(code),
+                Err(e) => {
+                    Ui::stderr().print_err_stderr("vpn", Some(&e.to_string()));
+                    Ok(1)
+                }
+            }
+        }
         other => match run_user_action(other) {
             Ok(code) => Ok(code),
             Err(e) => {
@@ -2777,11 +3359,12 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
     let (catalog, configured) = load_catalog_and_configured();
 
     match action {
-        VpnAction::On { target } => {
+        VpnAction::On { target, tcp } => {
             let profile = select_single_target(target.as_deref(), &configured, &catalog)?;
             let nm_state = nm_connection_state(&profile.name);
             let nm_active = nm_state.is_some();
-            if nm_state.as_deref() == Some("activated")
+            if !tcp
+                && nm_state.as_deref() == Some("activated")
                 && let Some(rtt) = probe_active_tunnel(&profile, Duration::from_millis(800))
             {
                 if which("systemctl").is_some() && !start_supervisor_unit(&profile.id) {
@@ -2803,6 +3386,7 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 write_runtime_state(&paths, &profile.id, |st| {
                     st.phase = "standby".to_string();
                     st.rtt_ms = None;
+                    st.last_verified_epoch = None;
                     st.detail = Some("on campus network".to_string());
                 });
                 let sup_ok = start_supervisor_unit(&profile.id);
@@ -2819,7 +3403,12 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 return Ok(0);
             }
 
-            let rtt = connect_profile_once(&paths, &profile, true, &uerr)?;
+            if tcp && nm_active {
+                let _connect_lock = acquire_connect_lock(&paths, &profile.id)?;
+                let _ = disconnect_nm(&profile.name);
+            }
+
+            let rtt = connect_profile_once(&paths, &profile, true, tcp, &uerr)?;
             if which("systemctl").is_some() && !start_supervisor_unit(&profile.id) {
                 uerr.print_warn_stderr(
                     &format!("connected, but could not start {}", vpn_unit_name(&profile.id)),
@@ -2850,6 +3439,7 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 write_runtime_state(&paths, &p.id, |st| {
                     st.phase = "off".to_string();
                     st.rtt_ms = None;
+                    st.last_verified_epoch = None;
                     st.detail = None;
                 });
                 if was_svc || was_nm {
@@ -2875,6 +3465,7 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
             } else {
                 run_user_action(VpnAction::On {
                     target: Some(profile.id),
+                    tcp: false,
                 })
             }
         }
@@ -2929,9 +3520,9 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
             let _ = stop_supervisor_unit(&profile.id);
             let mut removed = Vec::new();
             if nm_connection_exists(&profile.name) {
-                if !nm_connection_is_vpn(&profile.name) {
+                if !nm_connection_is_openconnect_vpn(&profile.name) {
                     return Err(VpnError::Message(format!(
-                        "refusing to delete non-VPN NetworkManager connection '{}'",
+                        "refusing to delete non-OpenConnect VPN NetworkManager connection '{}'",
                         profile.name
                     )));
                 }
@@ -3003,29 +3594,53 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
             let profile = select_single_target(target.as_deref(), &configured, &catalog)?;
             let probe_target = probe.or_else(|| resolve_ssh_campus_endpoint(&profile.campus_ssh_host));
 
-            // Fast path (<5 ms on campus LAN or healthy active VPN): direct TCP check.
+            // Direct TCP check (handles campus LAN or active VPN whose cache just rolled over).
             if let Some(hp) = &probe_target
                 && tcp_probe_reachable(hp, Duration::from_millis(350))
             {
                 return Ok(0);
             }
 
-            // If NM claims `activated` while the target failed TCP probe, verify tunnel health
-            // twice before tearing down an active session.
-            if nm_connection_state(&profile.name).as_deref() == Some("activated") {
-                if probe_active_tunnel(&profile, Duration::from_millis(1000)).is_some()
-                    || probe_active_tunnel(&profile, Duration::from_millis(1000)).is_some()
-                {
+            // Serialize all recovery and teardown with `vpn@<id>.service` via `connect_lock`.
+            let _connect_lock = acquire_connect_lock(&paths, &profile.id)?;
+            if let Some(hp) = &probe_target
+                && tcp_probe_reachable(hp, Duration::from_millis(350))
+            {
+                return Ok(0);
+            }
+            if let Some(rtt) = probe_active_tunnel(&profile, Duration::from_millis(1200)) {
+                write_runtime_state(&paths, &profile.id, |st| {
+                    st.phase = "on".to_string();
+                    st.rtt_ms = Some(rtt);
+                    st.last_verified_epoch = Some(now_epoch());
+                    st.detail = None;
+                });
+                return Ok(0);
+            }
+
+            // If NM claims `activated`, try Tier 1 in-place SIGUSR2 before tearing down DSID.
+            if nm_connection_state_checked(&profile.name)?.as_deref() == Some("activated") {
+                if let Some(rtt) = try_inplace_reconnect(&profile) {
+                    write_runtime_state(&paths, &profile.id, |st| {
+                        st.phase = "on".to_string();
+                        st.rtt_ms = Some(rtt);
+                        st.last_verified_epoch = Some(now_epoch());
+                        st.detail = None;
+                    });
                     return Ok(0);
                 }
                 let _ = disconnect_nm(&profile.name);
+                write_runtime_state(&paths, &profile.id, |st| {
+                    st.rtt_ms = None;
+                    st.last_verified_epoch = None;
+                });
             }
 
             uerr.print_note_stderr(
                 &format!("connecting {} VPN...", profile.name),
                 None,
             );
-            let rtt = connect_profile_once(&paths, &profile, true, &uerr)?;
+            let rtt = connect_profile_unlocked(&paths, &profile, true, false, &uerr)?;
             if which("systemctl").is_some() && !start_supervisor_unit(&profile.id) {
                 uerr.print_warn_stderr(
                     &format!("connected, but could not start {}", vpn_unit_name(&profile.id)),
@@ -3264,6 +3879,7 @@ var Login = {
         dsid: String,
         error_on_load: String,
         require_duo_on_headless: bool,
+        hang_duo: bool,
         signed_in: bool,
         posts: Vec<(String, String)>,
         duo_hits: usize,
@@ -3343,6 +3959,11 @@ var Login = {
                                 }
                             } else if host == "duo.other.localhost" {
                                 guard.duo_hits += 1;
+                                if guard.hang_duo {
+                                    drop(guard);
+                                    thread::sleep(Duration::from_secs(15));
+                                    return;
+                                }
                                 // First visit (headless) stalls on Duo prompt; second visit (`--app` escalation) approves!
                                 if guard.duo_hits >= 2 {
                                     guard.signed_in = true;
@@ -3474,6 +4095,7 @@ var Login = {
             dsid: "dsid-happy-123".to_string(),
             error_on_load: String::new(),
             require_duo_on_headless: false,
+            hang_duo: false,
             signed_in: false,
             posts: Vec::new(),
             duo_hits: 0,
@@ -3518,6 +4140,7 @@ var Login = {
             dsid: "dsid-never".to_string(),
             error_on_load: String::new(),
             require_duo_on_headless: false,
+            hang_duo: false,
             signed_in: false,
             posts: Vec::new(),
             duo_hits: 0,
@@ -3558,6 +4181,7 @@ var Login = {
             dsid: "dsid-after-duo".to_string(),
             error_on_load: String::new(),
             require_duo_on_headless: true,
+            hang_duo: false,
             signed_in: false,
             posts: Vec::new(),
             duo_hits: 0,
@@ -3611,6 +4235,97 @@ var Login = {
         let argv_after = fs::read_to_string(tmp.join("chrome-argv.log")).unwrap_or_default();
         assert!(argv_after.contains(&format!("--app={url3}")));
 
+        // 4. Slow/unreachable Duo navigation must return a transient VpnError::Message
+        //    (so supervisor retries with backoff) rather than EscalateToGui / NeedsAuth.
+        let state4 = Arc::new(Mutex::new(StandInState {
+            expected_user: "s1234567@um.edu.mo".to_string(),
+            expected_pass: "right-pw".to_string(),
+            dsid: "dsid-never".to_string(),
+            error_on_load: String::new(),
+            require_duo_on_headless: true,
+            hang_duo: true,
+            signed_in: false,
+            posts: Vec::new(),
+            duo_hits: 0,
+        }));
+        let (port4, stop4) = spawn_stand_in_portal(Arc::clone(&state4));
+        let url4 = format!("http://sslvpn.um.localhost:{port4}/");
+        let parsed4 = parse_portal_url(&url4).unwrap();
+        let res4 = run_browser_attempt(
+            BrowserAttempt {
+                paths: &test_paths,
+                profile_id: "um",
+                browser: &browser_str,
+                profile_dir: &tmp.join("p4"),
+                portal_url: &url4,
+                parsed_portal: &parsed4,
+                headless: true,
+                timeout: Duration::from_secs(12),
+                sign_in: Some(("s1234567".to_string(), "right-pw".to_string())),
+                clear_keyring_on_reject: false,
+            },
+            &uerr,
+        );
+        stop4.store(true, Ordering::Relaxed);
+        match res4 {
+            Err(VpnError::Message(_)) => {}
+            other => panic!(
+                "slow/stalled Duo navigation must return transient Err(Message), got {other:?}"
+            ),
+        }
+
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn chrome_proxy_split_args_pair_proxy_server_and_bypass_without_loopback_removal() {
+        let um = parse_portal_url("https://sslvpn.um.edu.mo").unwrap();
+        assert_eq!(
+            chrome_proxy_args_for_candidate(&um, Some("socks5h://127.0.0.1:1080"), false),
+            vec![
+                "--proxy-server=socks5://127.0.0.1:1080".to_string(),
+                "--proxy-bypass-list=sslvpn.um.edu.mo;*.um.edu.mo".to_string(),
+            ]
+        );
+        assert_eq!(
+            chrome_proxy_args_for_candidate(&um, Some("http://127.0.0.1:1080/"), false),
+            vec![
+                "--proxy-server=http://127.0.0.1:1080".to_string(),
+                "--proxy-bypass-list=sslvpn.um.edu.mo;*.um.edu.mo".to_string(),
+            ]
+        );
+        // Reject embedded credentials, control chars, unsupported schemes, and loopback test URLs.
+        assert_eq!(
+            chrome_proxy_args_for_candidate(&um, Some("http://user:pw@127.0.0.1:1080"), false),
+            vec!["--no-proxy-server".to_string()]
+        );
+        assert_eq!(
+            chrome_proxy_args_for_candidate(&um, Some("http://127.0.0.1:1080\nfoo"), false),
+            vec!["--no-proxy-server".to_string()]
+        );
+        let local = parse_portal_url("http://sslvpn.um.localhost:12345/").unwrap();
+        assert_eq!(
+            chrome_proxy_args_for_candidate(&local, Some("http://127.0.0.1:1080"), false),
+            vec!["--no-proxy-server".to_string()]
+        );
+    }
+
+    #[test]
+    fn ensure_fast_path_requires_fresh_verified_epoch_and_up_tunnel() {
+        let mut rt = VpnRuntimeFile {
+            phase: "on".to_string(),
+            rtt_ms: Some(12),
+            updated_epoch: 1000,
+            last_verified_epoch: Some(995),
+            credentials_stored: Some(true),
+            detail: None,
+        };
+        assert!(is_ensure_cache_fresh(&rt, 1005, true));
+        assert!(!is_ensure_cache_fresh(&rt, 1005, false));
+        assert!(!is_ensure_cache_fresh(&rt, 1020, true));
+
+        // Credential update bumps updated_epoch, but cleared last_verified_epoch stays stale.
+        rt.last_verified_epoch = None;
+        assert!(!is_ensure_cache_fresh(&rt, 1000, true));
     }
 }
