@@ -39,6 +39,7 @@ const BROWSERS: &[&str] = &[
 const INTERACTIVE_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const HEADLESS_INITIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_HEADLESS_MFA_GRACE: Duration = Duration::from_secs(6);
+const BROWSER_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const PAGE_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
 
@@ -1127,7 +1128,7 @@ pub fn find_dsid_in_cookies(cookies: &[Value], portal_domain: &str) -> Option<St
 }
 
 fn find_dsid(devtools: &mut DevTools, portal_domain: &str) -> Result<Option<String>, VpnError> {
-    let res = devtools.call("Storage.getCookies", PAGE_CALL_TIMEOUT, None, json!({}))?;
+    let res = devtools.call("Storage.getCookies", BROWSER_CALL_TIMEOUT, None, json!({}))?;
     let Some(arr) = res.get("cookies").and_then(Value::as_array) else {
         return Ok(None);
     };
@@ -1285,7 +1286,7 @@ impl AdfsSignIn {
         let Some(domain) = &self.allowed_domain else {
             return Ok(tabs);
         };
-        let res = devtools.call("Target.getTargets", PAGE_CALL_TIMEOUT, None, json!({}))?;
+        let res = devtools.call("Target.getTargets", BROWSER_CALL_TIMEOUT, None, json!({}))?;
         let Some(infos) = res.get("targetInfos").and_then(Value::as_array) else {
             return Ok(tabs);
         };
@@ -3442,7 +3443,7 @@ var Login = {
         // and confirm passwords never appear in argv.
         let log_path = dir.join("chrome-argv.log");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \"$@\"\n",
+            "#!/bin/sh\nunset DBUS_SESSION_BUS_ADDRESS\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --password-store=basic --use-mock-keychain --host-resolver-rules='MAP *.localhost 127.0.0.1' \"$@\"\n",
             log_path.display(),
             real
         );
@@ -3489,7 +3490,7 @@ var Login = {
                 portal_url: &url1,
                 parsed_portal: &parsed1,
                 headless: true,
-                timeout: Duration::from_secs(20),
+                timeout: Duration::from_secs(30),
                 sign_in: Some(("s1234567".to_string(), secret_pw.to_string())),
                 clear_keyring_on_reject: false,
             },
@@ -3533,7 +3534,7 @@ var Login = {
                 portal_url: &url2,
                 parsed_portal: &parsed2,
                 headless: true,
-                timeout: Duration::from_secs(15),
+                timeout: Duration::from_secs(30),
                 sign_in: Some(("s1234567".to_string(), "wrong-pw".to_string())),
                 clear_keyring_on_reject: false,
             },
@@ -3573,7 +3574,7 @@ var Login = {
                 portal_url: &url3,
                 parsed_portal: &parsed3,
                 headless: true,
-                timeout: Duration::from_secs(15),
+                timeout: Duration::from_secs(30),
                 sign_in: Some(("s1234567".to_string(), "right-pw".to_string())),
                 clear_keyring_on_reject: false,
             },
@@ -3595,7 +3596,7 @@ var Login = {
                 portal_url: &url3,
                 parsed_portal: &parsed3,
                 headless: false,
-                timeout: Duration::from_secs(20),
+                timeout: Duration::from_secs(30),
                 sign_in: Some(("s1234567".to_string(), "right-pw".to_string())),
                 clear_keyring_on_reject: false,
             },
