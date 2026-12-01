@@ -84,15 +84,18 @@ This runs before 90-downloads, which has to run last.
 {{-   end -}}
 {{-   $files := list -}}
 {{-   $units := list -}}
+{{-   $timers := list -}}
 {{-   $disableUnits := list -}}
 {{-   $dropinDirMap := dict -}}
 {{-   $pruneMap := dict -}}
+{{-   $sysctlFiles := list -}}
 {{-   $systemd := false -}}
 {{-   $udev := false -}}
 {{-   $modprobe := false -}}
 {{-   $initramfs := false -}}
 {{-   $keyd := false -}}
 {{-   $logid := false -}}
+{{-   $nmConf := false -}}
 {{-   range $dst := $desiredPaths -}}
 {{-     $entry := index $byDst $dst -}}
 {{-     $cur := stat $dst -}}
@@ -101,8 +104,17 @@ This runs before 90-downloads, which has to run last.
 {{-       if hasPrefix "/etc/systemd/" $dst -}}
 {{-         $systemd = true -}}
 {{-       end -}}
-{{-       if regexMatch "^/etc/systemd/system/[^/]+\\.(service|socket|timer|path)$" $dst -}}
+{{-       if and (regexMatch "^/etc/systemd/system/[^/]+\\.(service|socket|timer|path)$" $dst) (not (contains "@." (base $dst))) (contains "[Install]" (include $entry.src)) -}}
 {{-         $units = append $units (base $dst) -}}
+{{-         if hasSuffix ".timer" $dst -}}
+{{-           $timers = append $timers (base $dst) -}}
+{{-         end -}}
+{{-       end -}}
+{{-       if and (hasPrefix "/etc/sysctl.d/" $dst) (hasSuffix ".conf" $dst) -}}
+{{-         $sysctlFiles = append $sysctlFiles $dst -}}
+{{-       end -}}
+{{-       if hasPrefix "/etc/NetworkManager/conf.d/" $dst -}}
+{{-         $nmConf = true -}}
 {{-       end -}}
 {{-       if hasPrefix "/etc/udev/rules.d/" $dst -}}
 {{-         $udev = true -}}
@@ -157,7 +169,14 @@ This runs before 90-downloads, which has to run last.
 {{-     end -}}
 {{-   end -}}
 {{-   $pruneFiles := keys $pruneMap | sortAlpha -}}
+{{-   $prunePolkit := list -}}
+{{-   $pruneOther := list -}}
 {{-   range $old := $pruneFiles -}}
+{{-     if or (hasPrefix "/usr/share/polkit-1/rules.d/" $old) (hasPrefix "/etc/polkit-1/rules.d/" $old) -}}
+{{-       $prunePolkit = append $prunePolkit $old -}}
+{{-     else -}}
+{{-       $pruneOther = append $pruneOther $old -}}
+{{-     end -}}
 {{-     if hasPrefix "/etc/systemd/" $old -}}
 {{-       $systemd = true -}}
 {{-     end -}}
@@ -166,6 +185,9 @@ This runs before 90-downloads, which has to run last.
 {{-     end -}}
 {{-     if regexMatch "^/etc/systemd/system/[^/]+\\.d/[^/]+$" $old -}}
 {{-       $_ := set $dropinDirMap (dir $old) true -}}
+{{-     end -}}
+{{-     if hasPrefix "/etc/NetworkManager/conf.d/" $old -}}
+{{-       $nmConf = true -}}
 {{-     end -}}
 {{-     if hasPrefix "/etc/udev/rules.d/" $old -}}
 {{-       $udev = true -}}
@@ -239,10 +261,16 @@ fi
 sudo -n install -D -o root -g root -m {{ .mode }} {{ .src | squote }} {{ .dst | squote }}
 echo "system-files: installed {{ .dst }}"
 {{-     end }}
+{{-     range $prunePolkit }}
+if [ -f {{ . | squote }} ] || [ -L {{ . | squote }} ]; then
+    sudo -n rm -f {{ . | squote }}
+    echo "system-files: removed {{ . }}"
+fi
+{{-     end }}
 {{-     range $disableUnits }}
 sudo -n systemctl disable --now {{ . | squote }} 2>/dev/null || true
 {{-     end }}
-{{-     range $pruneFiles }}
+{{-     range $pruneOther }}
 if [ -f {{ . | squote }} ] || [ -L {{ . | squote }} ]; then
     sudo -n rm -f {{ . | squote }}
     echo "system-files: removed {{ . }}"
@@ -273,6 +301,19 @@ sudo -n systemctl daemon-reload
 {{-     end }}
 {{-     range $units }}
 sudo -n systemctl enable {{ . | squote }}
+{{-     end }}
+{{-     range $timers }}
+sudo -n systemctl start {{ . | squote }} || true
+{{-     end }}
+{{-     range $sysctlFiles }}
+sudo -n sysctl -p {{ . | squote }} >/dev/null
+echo "system-files: applied sysctl {{ . }}"
+{{-     end }}
+{{-     if $nmConf }}
+if command -v nmcli >/dev/null 2>&1 && systemctl is-active --quiet NetworkManager.service 2>/dev/null; then
+    sudo -n nmcli general reload conf || true
+    echo "system-files: reloaded NetworkManager configuration"
+fi
 {{-     end }}
 {{-     if $udev }}
 sudo -n udevadm control --reload
