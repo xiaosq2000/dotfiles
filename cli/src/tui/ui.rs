@@ -1600,6 +1600,36 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                         };
                         (ic, c, lbl, "Reverse Tunnel", summary)
                     }
+                    HostControlKind::Vpn => {
+                        let v = h.vpn.as_ref().expect("vpn present");
+                        let all_on = !v.entries.is_empty() && v.entries.iter().all(|e| e.state == "on");
+                        let any_standby = v.entries.iter().any(|e| e.state == "standby");
+                        let any_warn = v.entries.iter().any(|e| {
+                            matches!(e.state.as_str(), "connecting" | "needs-auth" | "stalled")
+                        });
+                        let (ic, c, lbl) = if !v.openconnect_plugin || any_warn {
+                            (app.glyphs.warn, p.warn, "warn")
+                        } else if all_on {
+                            (app.glyphs.on, p.ok, "on")
+                        } else if any_standby {
+                            (app.glyphs.ok, p.info, "standby")
+                        } else {
+                            (app.glyphs.off, p.fg, "off")
+                        };
+                        let summary = if v.entries.is_empty() {
+                            "no profiles".to_string()
+                        } else {
+                            v.entries
+                                .iter()
+                                .map(|e| match (&e.address, e.rtt_ms) {
+                                    (Some(addr), Some(ms)) => format!("{} ({addr} · {ms}ms)", e.id),
+                                    _ => format!("{} ({})", e.id, e.state),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" · ")
+                        };
+                        (ic, c, lbl, "Campus VPN", summary)
+                    }
                     HostControlKind::Logid => {
                         let l = h.logid.as_ref().expect("logid present");
                         let (ic, c, lbl) = if l.binary.is_none() {
@@ -1798,6 +1828,58 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                 }
             }
             "REVERSE SSH TUNNEL"
+        }
+        Some(HostControlKind::Vpn) => {
+            if let Some(vs) = &h.vpn {
+                lines.push(kv(
+                    "Template",
+                    if vs.template_present {
+                        "~/.config/systemd/user/vpn@.service"
+                    } else {
+                        "missing (press 'a' to sync)"
+                    },
+                    p,
+                ));
+                lines.push(kv(
+                    "NM Plugin",
+                    if vs.openconnect_plugin {
+                        "network-manager-openconnect (present)"
+                    } else {
+                        "missing (press 'a' to sync)"
+                    },
+                    p,
+                ));
+                lines.push(kv(
+                    "Browser",
+                    vs.browser.as_deref().unwrap_or("missing (install Google Chrome)"),
+                    p,
+                ));
+                lines.push(kv(
+                    "Mode",
+                    "headless CDP fast-path → --app MFA fallback · 45s DNS RTT probe",
+                    p,
+                ));
+                lines.push(Line::raw(""));
+                lines.push(section_heading("Configured Profiles", p));
+                for e in &vs.entries {
+                    let mut detail = format!("{} · {} · unit {}", e.state, e.provider, e.service_state);
+                    if let Some(addr) = &e.address {
+                        detail.push_str(&format!(" · {addr}"));
+                    }
+                    if let Some(ms) = e.rtt_ms {
+                        detail.push_str(&format!(" · {ms} ms"));
+                    }
+                    lines.push(kv(&format!("{} ({})", e.id, e.name), &detail, p));
+                    lines.push(kv("  Portal", &e.portal, p));
+                    if let Some(note) = &e.detail {
+                        lines.push(Line::from(Span::styled(
+                            format!("  {}  {note}", app.glyphs.warn),
+                            Style::default().fg(p.warn),
+                        )));
+                    }
+                }
+            }
+            "CAMPUS SSL VPN"
         }
         Some(HostControlKind::Logid) => {
             if let Some(lg) = &h.logid {

@@ -24,7 +24,23 @@ pub struct ChezmoiData {
     #[serde(default)]
     pub themes: BTreeMap<String, ThemeSpec>,
     #[serde(default)]
+    pub vpns: BTreeMap<String, VpnProfileSpec>,
+    #[serde(default)]
     pub secrets: SecretsConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct VpnProfileSpec {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub portal: String,
+    #[serde(default)]
+    pub campus_ssh_host: String,
+    #[serde(default)]
+    pub description: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -49,6 +65,8 @@ pub struct MachineSpec {
     pub manage_system: bool,
     #[serde(default)]
     pub tunnels: Vec<String>,
+    #[serde(default)]
+    pub vpns: Vec<String>,
     #[serde(rename = "virtual", default)]
     pub is_virtual: bool,
     #[serde(default)]

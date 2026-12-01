@@ -47,6 +47,9 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     (home / ".cargo/credentials.toml").write_text("[registry]\ntoken = \"CARGO_SECRET\"\n")
     (home / ".secrets").mkdir(parents=True)
     (home / ".secrets/private.txt").write_text("SECRET_STORE\n")
+    (home / ".local/share/dotfiles/vpn/um/chrome").mkdir(parents=True)
+    (home / ".local/share/dotfiles/vpn/um/chrome/Cookies").write_text("DUO_DEVICE\n")
+    (home / ".local/share/um-vpn/chrome").mkdir(parents=True)
     (home / ".claude").mkdir(parents=True)
     (home / ".claude.json").write_text('{"numStartups":1}\n')
     (home / ".codex").mkdir(parents=True)
@@ -106,6 +109,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     assert str(home / ".cargo") in plan["rw_dirs"]
     assert str(machine_pixi) in plan["rw_dirs"]
     assert str(home / ".secrets") in plan["masked_dirs"]
+    assert str(home / ".local/share/dotfiles/vpn") in plan["masked_dirs"]
+    assert str(home / ".local/share/um-vpn") in plan["masked_dirs"]
     assert str(home / ".codex/auth.json") in plan["masked_files"]
     assert str(home / ".pi/agent/auth.json") in plan["masked_files"]
     assert str(ws / ".git/hooks") in plan["ro_overrides"]

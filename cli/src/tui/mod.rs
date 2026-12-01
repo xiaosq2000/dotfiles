@@ -368,14 +368,20 @@ fn handle_key(
 
 fn refresh_host_inline(app: &mut App) {
     let bundles = app.snapshot.report.checks.chezmoi.bundles.clone();
-    let tunnels = app
+    let (tunnels, vpns, vpn_catalog) = app
         .snapshot
         .data
         .as_ref()
-        .and_then(|d| d.machines.get(&d.machine))
-        .map(|m| m.tunnels.clone())
+        .map(|d| {
+            let (t, v) = d
+                .machines
+                .get(&d.machine)
+                .map(|m| (m.tunnels.clone(), m.vpns.clone()))
+                .unwrap_or_default();
+            (t, v, d.vpns.clone())
+        })
         .unwrap_or_default();
-    app.snapshot.host = host::collect_report(&bundles, &tunnels);
+    app.snapshot.host = host::collect_report(&bundles, &tunnels, &vpns, &vpn_catalog);
 }
 
 fn activate_host_control_in_tui(
@@ -500,6 +506,65 @@ fn activate_host_control_in_tui(
                 let _ = tx.send((build_snapshot(), Some(msg)));
             });
         }
+        HostControlKind::Vpn => {
+            if app.refreshing {
+                return;
+            }
+            let Some(vs) = &app.snapshot.host.vpn else {
+                return;
+            };
+            let targets: Vec<String> = vs.entries.iter().map(|e| e.id.clone()).collect();
+            if targets.is_empty() {
+                app.status_msg = Some("No campus VPN profiles configured.".to_string());
+                return;
+            }
+            let any_active = vs.entries.iter().any(|e| {
+                matches!(e.state.as_str(), "on" | "standby" | "connecting" | "stalled")
+            });
+            if any_active {
+                let catalog = app
+                    .snapshot
+                    .data
+                    .as_ref()
+                    .map(|d| d.vpns.clone())
+                    .unwrap_or_default();
+                app.refreshing = true;
+                app.status_msg = Some(format!(
+                    "Disconnecting campus VPN(s): {}...",
+                    targets.join(", ")
+                ));
+                let (tx, rx) = mpsc::channel();
+                *refresh_rx = Some(rx);
+                thread::spawn(move || {
+                    let ok = crate::vpn::set_vpn_targets_off(&targets, &catalog);
+                    let msg = if ok {
+                        format!("Campus VPN ({}): OFF", targets.join(", "))
+                    } else {
+                        format!("Failed to disconnect campus VPN: {}", targets.join(", "))
+                    };
+                    let _ = tx.send((build_snapshot(), Some(msg)));
+                });
+            } else {
+                let exe = std::env::current_exe()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "dotfiles".to_string());
+                let mut args = vec!["host".to_string(), "vpn".to_string(), "on".to_string()];
+                let label = if let [only] = targets.as_slice() {
+                    args.push(only.clone());
+                    format!("dotfiles host vpn on {only}")
+                } else {
+                    args.push(targets[0].clone());
+                    format!("dotfiles host vpn on {}", targets[0])
+                };
+                app.pending_action = Some(PendingAction::RunCommand {
+                    label,
+                    prog: exe,
+                    args,
+                    pause: true,
+                });
+            }
+        }
         HostControlKind::Logid => {
             app.pending_action = Some(PendingAction::RunCommand {
                 label: format!("sudo systemctl restart {}", host::LOGID_UNIT),
@@ -573,7 +638,7 @@ fn reload_host_control_in_tui(
                 pause: false,
             });
         }
-        HostControlKind::Dgpu | HostControlKind::Battery => {
+        HostControlKind::Dgpu | HostControlKind::Battery | HostControlKind::Vpn => {
             refresh_host_inline(app);
             app.status_msg = Some("Refreshed host hardware telemetry.".to_string());
         }
@@ -586,6 +651,7 @@ fn edit_host_config_in_tui(app: &mut App) {
     };
     let rel = match kind {
         HostControlKind::Keymap => "system/desktop/etc/keyd/default.conf",
+        HostControlKind::Vpn => ".chezmoidata/vpns.toml",
         HostControlKind::Logid => "system/desktop/etc/logid.cfg",
         _ => {
             app.status_msg = Some("No editable config file for this control.".to_string());

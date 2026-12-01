@@ -62,6 +62,8 @@ deny = [
     "Read(~/.ssh/id_xmss)",
     "Read(~/.config/chezmoi/key.txt)",
     "Read(~/.secrets/**)",
+    "Read(~/.local/share/dotfiles/vpn/**)",
+    "Read(~/.local/share/um-vpn/**)",
     "Read(~/.config/gh/hosts.yml)",
     "Read(~/.aws/credentials)",
     "Read(~/.netrc)",

@@ -109,6 +109,7 @@ pub enum HostControlKind {
     Battery,
     Refresh,
     Tunnel,
+    Vpn,
     Logid,
 }
 
@@ -321,6 +322,9 @@ impl App {
         }
         if h.tunnel.is_some() {
             controls.push(HostControlKind::Tunnel);
+        }
+        if h.vpn.is_some() {
+            controls.push(HostControlKind::Vpn);
         }
         if h.logid.is_some() {
             controls.push(HostControlKind::Logid);

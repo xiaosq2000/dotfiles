@@ -42,9 +42,13 @@ assert (
 ), help_res.stdout
 
 host_help = subprocess.run([*CMD, "host", "--help"], text=True, capture_output=True, check=True)
-for sub in ("keymap", "dgpu", "battery", "refresh", "tunnel", "logid"):
+for sub in ("keymap", "dgpu", "battery", "refresh", "tunnel", "vpn", "logid"):
     assert sub in host_help.stdout, host_help.stdout
 assert "fans" not in host_help.stdout, host_help.stdout
+
+vpn_help = subprocess.run([*CMD, "host", "vpn", "--help"], text=True, capture_output=True, check=True)
+for sub in ("status", "on", "off", "toggle", "remember", "forget", "logs"):
+    assert sub in vpn_help.stdout, vpn_help.stdout
 
 # 2. Unknown subcommand exits 2.
 bad_res = subprocess.run([*CMD, "no-such-cmd"], text=True, capture_output=True, check=False)
@@ -204,6 +208,18 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     assert comp_res.stdout.startswith("#compdef dotfiles")
     dyn_res = subprocess.run([*CMD, "__complete", "themes"], env=test_env, text=True, capture_output=True, check=True)
     assert "rose-pine:" in dyn_res.stdout
+    vpn_dyn = subprocess.run([*CMD, "__complete", "vpns"], env=test_env, text=True, capture_output=True, check=True)
+    assert "um:" in vpn_dyn.stdout, vpn_dyn.stdout
+    vpn_stub_dir = home / "vpn-stubs"
+    vpn_stub_dir.mkdir()
+    (vpn_stub_dir / "nmcli").write_text("#!/bin/sh\nexit 1\n")
+    (vpn_stub_dir / "nmcli").chmod(0o755)
+    (vpn_stub_dir / "systemctl").write_text("#!/bin/sh\necho inactive\nexit 3\n")
+    (vpn_stub_dir / "systemctl").chmod(0o755)
+    vpn_env = {**test_env, "PATH": f"{vpn_stub_dir}{os.pathsep}{test_env['PATH']}"}
+    vpn_json = subprocess.run([*CMD, "host", "vpn", "status", "--json"], env=vpn_env, text=True, capture_output=True, check=True)
+    vpn_rep = json.loads(vpn_json.stdout)
+    assert vpn_rep["entries"][0]["id"] == "um" and vpn_rep["entries"][0]["state"] == "off", vpn_rep
 
     # `dotfiles sync --dry-run --no-externals` succeeds cleanly without prompting.
     sync_help = subprocess.run([*CMD, "sync", "--help"], env=test_env, text=True, capture_output=True, check=True)

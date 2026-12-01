@@ -1002,12 +1002,18 @@ pub fn build_snapshot() -> FullSnapshot {
     let agents = check_agents(&home, &bundles);
     let system = check_system(&chezmoi, data.as_ref());
     let fetch_items = load_fetch_items(&home, &bundles, data.as_ref());
-    let tunnels = data
+    let (tunnels, vpns, vpn_catalog) = data
         .as_ref()
-        .and_then(|d| d.machines.get(&d.machine))
-        .map(|m| m.tunnels.clone())
+        .map(|d| {
+            let (t, v) = d
+                .machines
+                .get(&d.machine)
+                .map(|m| (m.tunnels.clone(), m.vpns.clone()))
+                .unwrap_or_default();
+            (t, v, d.vpns.clone())
+        })
         .unwrap_or_default();
-    let host = crate::host::collect_report(&bundles, &tunnels);
+    let host = crate::host::collect_report(&bundles, &tunnels, &vpns, &vpn_catalog);
 
     let statuses = [
         chezmoi.status.as_str(),

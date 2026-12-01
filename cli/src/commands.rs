@@ -482,6 +482,12 @@ pub fn cmd_complete(kind: &str) -> Result<i32> {
                 println!("{id}:{kind_label}");
             }
         }
+        "vpns" => {
+            for (id, spec) in &data.vpns {
+                let desc = spec.description.replace(':', "\\:");
+                println!("{id}:{desc}");
+            }
+        }
         _ => {}
     }
     Ok(0)

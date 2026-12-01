@@ -30,7 +30,11 @@ ssh_public_names = [
     "authorized_keys2",
 ]
 ssh_public_dirs = ["config.d"]
-masked_dirs = [".secrets"]
+masked_dirs = [
+    ".secrets",
+    ".local/share/dotfiles/vpn",
+    ".local/share/um-vpn",
+]
 # ~/.config/gh/hosts.yml stays readable inside agent-jail so `gh pr` / `gh run`
 # work out of the box; key-guard.py, Codex gh.rules, and Claude deny rules
 # continue to block direct reads of hosts.yml and token/destructive gh commands.

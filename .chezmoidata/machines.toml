@@ -25,6 +25,9 @@
 #   tunnels                reverse SSH tunnel targets enabled on this host via
 #                          `ssh-tunnel@<target>.service` (connecting to
 #                          `Host tunnel-<target>` in `~/.ssh/config`)
+#   vpns                   campus SSL VPN profile ids from `.chezmoidata/vpns.toml`
+#                          available on this host via `dotfiles host vpn` and
+#                          supervised when active by `vpn@<id>.service`
 #   virtual                true for non-host fallback/CI profiles (`generic`,
 #                          `container`); grouped separately in the dotfiles TUI
 #   docs                   the machine's page, relative to $HOME; present only
@@ -63,6 +66,7 @@ hostnamePattern = "^shuqixiao-Legion-Y9000P-IAH7H$"
 bundles = ["core", "secrets", "dev", "desktop", "laptop"]
 sudo = true
 manageSystem = true
+vpns = ["um"]
 docs = ".agents/skills/machines/references/laptop.md"
 # One 468 GB volume holds home, the checkout and the environments. Worth
 # watching, but still local and still one filesystem.

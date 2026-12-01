@@ -41,7 +41,11 @@ DEFAULT_POLICY = {
             "authorized_keys2",
         ],
         "ssh_public_dirs": ["config.d"],
-        "masked_dirs": [".secrets"],
+        "masked_dirs": [
+            ".secrets",
+            ".local/share/dotfiles/vpn",
+            ".local/share/um-vpn",
+        ],
         "masked_files": [
             ".config/chezmoi/key.txt",
             ".aws/credentials",

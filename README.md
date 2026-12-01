@@ -45,7 +45,7 @@ else assumed.
 
 ## Day to day
 
-Checked on 2026-11-29. The unified `dotfiles` CLI (built in Rust under
+Checked on 2026-12-01. The unified `dotfiles` CLI (built in Rust under
 [cli/](cli/Cargo.toml) and installed via `mise` in the `core` bundle) wraps
 daily operations, dynamic Zsh tab completion (via `fzf-tab`), and an
 interactive Ratatui TUI:
@@ -62,7 +62,7 @@ dotfiles theme [variant]            # switch or preview colour theme across tool
 dotfiles fetch <status|sync|outdated|update>
 dotfiles jail [options] -- <cmd>    # run any command inside agent-jail
 dotfiles agent <skills|status>
-dotfiles host [status|keymap|dgpu|battery|refresh|tunnel|logid]
+dotfiles host [status|keymap|dgpu|battery|refresh|tunnel|vpn|logid]
                                     # manage personal host hardware & system controls
 dotfiles check                      # pre-commit + full tests/ suite via `mise run check`
 dotfiles completion <zsh|bash|fish> # cached automatically on fpath in zsh
@@ -311,7 +311,7 @@ plugins and `agy`, and `config` paths that only a machine selecting it receives.
 | `secrets` | encryption, password vault, and GitHub CLI auth boundary (`age`, `sops`, `rbw`, `libsecret`, `gh`) — trusted machines only; never on VPS |
 | `dev` | full development, Python/ML (`uv`, `ruff`, `ty`, `huggingface_hub`), C++/Web/LaTeX, all Neovim LSPs, `ffmpeg`, diagnostics, 4 coding agents (`codex`, `claude`, `agy`, `pi`, `rtk`), and `herdr` |
 | `desktop` | `kitty`, 19 font families, `zathura`/`fcitx5`/Wayland config, and Zotero with Better BibTeX, Extra Meta, and arXiv Workflow |
-| `laptop` | `um-vpn` (built by pixi from git) and a user service that drops the panel to 60 Hz on battery |
+| `laptop` | `network-manager-openconnect` plugin for `dotfiles host vpn` and a user service that drops the panel to 60 Hz on battery |
 
 To add software, add it to a bundle and run `chezmoi apply`.
 
@@ -335,7 +335,7 @@ GitHub attestation / npm provenance checks). `chezmoi apply` renders
 `~/.local/share/mise/shims`. Upgrade anytime on any machine with
 `dotfiles upgrade` or `mise upgrade [tool]`. `pixi global` stays minimal for
 conda-forge / HPC ABI strongholds (`zsh`, `mosh`, `ffmpeg`, `sqlite`,
-`clang-tools`, `rbw`, `libsecret`, `huggingface_hub`, `um-vpn`).
+`clang-tools`, `rbw`, `libsecret`, `huggingface_hub`).
 
 **Downloads.** chezmoi renders the selection into
 `~/.config/dotfiles/downloads.json` and runs `dotfiles fetch sync` whenever it
@@ -455,7 +455,7 @@ polkit rules, systemd units, and udev rules, live in `system/<bundle>/` (shared
 by every host selecting that bundle, such as `system/desktop/`) and
 `system/<machine>/` (host-specific overrides) at their paths under `/`.
 Required distribution packages (`keyd`, `zathura`, `fcitx5`, `fcitx5-pinyin`,
-`libnotify`, `logiops`, `bubblewrap`) are declared in
+`libnotify`, `logiops`, `bubblewrap`, `openconnect-nm`) are declared in
 [.chezmoidata/tools.toml](.chezmoidata/tools.toml) under `[system_packages.*]`
 and selected by bundles.
 
@@ -501,6 +501,12 @@ Manage personal host controls from the unified CLI or Tab 6 (`6 Host`) of `dotfi
 - `dotfiles host tunnel [status|on|off|restart|toggle] [target]` — control
   reverse SSH tunnel user services (`ssh-tunnel@<target>.service`, declared
   under `machines.<host>.tunnels` in `.chezmoidata/machines.toml`).
+- `dotfiles host vpn [status|on|off|toggle|remember|forget|logs] [id]` — connect
+  and supervise campus SSL VPN profiles (`vpn@<id>.service`, declared in
+  [.chezmoidata/vpns.toml](.chezmoidata/vpns.toml) and `machines.<host>.vpns`:
+  headless Chrome CDP sign-in with `--app` MFA fallback, keyring/`rbw`
+  credentials, 45 s verified DNS RTT probe, sleep/resume auto-heal, campus LAN
+  auto-standby, and interactive SSH on-demand connect).
 - `dotfiles host logid [status|restart]` — inspect or restart Logitech MX mice
   `logid.service` (MX Master 3, MX Anywhere 2S; shared across `desktop` hosts).
 

@@ -1,0 +1,15 @@
+# Declarative campus SSL VPN profiles. Selected per host via `machines.<host>.vpns`
+# in .chezmoidata/machines.toml and managed by `dotfiles host vpn` and `vpn@<id>.service`.
+#
+# Keep this file free of private IP addresses and account names (public repo):
+# `campus_ssh_host` names an alias from encrypted ~/.ssh/config and resolves
+# locally via `ssh -G` at runtime to detect direct campus LAN reachability.
+#
+# Checked on 2026-12-01.
+
+[vpns.um]
+name = "University of Macau"
+provider = "ivanti-nc"
+portal = "https://sslvpn.um.edu.mo"
+campus_ssh_host = "imrl"
+description = "University of Macau SSL VPN (UMPASS ADFS + Duo, OpenConnect nc split tunnel)"

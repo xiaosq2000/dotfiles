@@ -125,6 +125,10 @@ tests
 {{ if not $tunnels -}}
 .config/systemd/user/ssh-tunnel@.service
 {{ end -}}
+{{ $vpns := get (index .machines .machine) "vpns" | default list -}}
+{{ if not $vpns -}}
+.config/systemd/user/vpn@.service
+{{ end -}}
 
 # Configuration a machine's bundles do not select, from the `config` lists in
 # .chezmoidata/tools.toml. The second pattern of each pair matters: a bare

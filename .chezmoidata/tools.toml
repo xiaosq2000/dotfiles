@@ -1,8 +1,7 @@
 # Named software bundles combining four complementary layers:
 #
-#   packages         conda-forge / source-built pixi global environments (kept slim
-#                    for rootless HPC ABI strongholds, C/C++ shared-lib tools, Python
-#                    CLI packages, and git-built recipes like um-vpn)
+#   packages         conda-forge pixi global environments (kept slim for rootless
+#                    HPC ABI strongholds, C/C++ shared-lib tools, and Python CLIs)
 #   mise             cross-platform CLIs, runtimes, LSPs, and coding agents from
 #                    .chezmoidata/mise.toml (floating latest, upgraded locally via
 #                    dotfiles upgrade)
@@ -170,8 +169,9 @@ config = [
 ]
 
 [bundles.laptop]
-description = "Laptop mobility: university VPN client and battery panel refresh-rate service."
-packages = ["um-vpn"]
+description = "Laptop mobility: off-campus VPN plugin and battery panel refresh-rate service."
+packages = []
+system_packages = ["openconnect-nm"]
 # The refresh-rate service watches UPower over the system bus and changes mode
 # through mutter over the session bus using system python3 with gi bindings.
 config = [
@@ -213,12 +213,6 @@ exposed = ["rbw", "rbw-agent"]
 
 [packages.libsecret]
 exposed = ["secret-tool"]
-
-[packages.um-vpn]
-# conda-forge does not package um-vpn, so pixi builds it from its repository.
-# The environment brings its own secret-tool for the stored UMPASS sign-in.
-git = "https://github.com/xiaosq2000/um-vpn"
-exposed = ["um-vpn"]
 
 [packages.speedtest-cli]
 exposed = ["speedtest", "speedtest-cli"]
@@ -297,3 +291,15 @@ apt = ["bubblewrap"]
 dnf = ["bubblewrap"]
 pacman = ["bubblewrap"]
 zypper = ["bubblewrap"]
+
+[system_packages.openconnect-nm]
+description = "NetworkManager OpenConnect VPN plugin for campus SSL VPN tunnels"
+probe = [
+    "/usr/lib/NetworkManager/VPN/nm-openconnect-service.name",
+    "/usr/libexec/nm-openconnect-service",
+    "/usr/lib/NetworkManager/nm-openconnect-service",
+]
+apt = ["network-manager-openconnect"]
+dnf = ["NetworkManager-openconnect"]
+pacman = ["networkmanager-openconnect"]
+zypper = ["NetworkManager-openconnect"]
