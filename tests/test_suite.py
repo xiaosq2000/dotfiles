@@ -130,6 +130,25 @@ class UnitChecks(unittest.TestCase):
             "--selftest",
         ])
 
+    def test_academic_research_skill_assets(self):
+        skill_root = ROOT / "private_dot_agents/skills/academic-research"
+        _run_script([
+            sys.executable,
+            str(skill_root / "scripts/executable_audit-overleaf.py"),
+            "--selftest",
+        ])
+        _run_script([
+            sys.executable,
+            str(skill_root / "scripts/executable_lint-manuscript.py"),
+            "--selftest",
+        ])
+        theme = tomllib.loads(
+            (skill_root / "resources/paper_theme.toml").read_text(encoding="utf-8")
+        )
+        self.assertTrue(theme.get("palettes"), "paper_theme.toml missing palettes")
+        self.assertTrue(theme.get("font_presets"), "paper_theme.toml missing font_presets")
+        self.assertTrue(theme.get("venues"), "paper_theme.toml missing venues")
+
 
 class ChezmoiChecks(unittest.TestCase):
     def test_render_all_machines_and_themes(self):

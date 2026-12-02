@@ -83,18 +83,16 @@ rewrite a commit that has been pushed.
 
 ## Research and academic writing
 
-- Scientific integrity and fairness come first. Never rely on weakened or buggy
-  baselines to inflate benchmark margins; actively strengthen and tune baselines
-  under equalized budgets so genuine innovation and failure regimes stand out.
-- Aim first AI manuscript drafts at roughly 70% comprehension for a junior PhD
-  student in the area, using minimal faithful formalization without decorative
-  jargon. During human-in-the-loop refinement, adopt higher-level mathematical
-  abstraction whenever it communicates the core idea more concisely and
-  powerfully, accepting the trade-off in introductory readability.
-- Report negative results, parity regimes, stronger baselines, and failure
-  boundaries honestly. Never post-filter metrics with oracle labels, mix
-  variance definitions, or add result-gating assertions to benchmark scripts.
-- Stamp result artifacts with `git_sha`, `git_dirty`, and hyperparameters, and
-  keep generating scripts in git while their numbers remain cited.
-- Load the `academic-research` skill when designing experiments, auditing
-  baselines, or drafting and shipping manuscripts.
+- Strengthen and verify baselines under equalized budgets; never weaken
+  baselines, post-filter metrics with oracle labels, mix variance definitions,
+  or add result-gating assertions.
+- Report negative results, parity regimes, and failure boundaries honestly;
+  stamp result artifacts with `git_sha`, `git_dirty`, and hyperparameters,
+  keeping generating scripts in git while cited.
+- Aim first AI drafts at ~70% comprehension for a junior PhD student with
+  minimal faithful formalization, then adopt higher-level mathematical
+  abstraction during human-in-the-loop refinement when it states the core
+  principle more concisely and powerfully.
+- Load the `academic-research` skill when designing experiments, implementing
+  or auditing baselines, running adversarial reviews, generating figures or
+  slides, or drafting and shipping manuscripts.

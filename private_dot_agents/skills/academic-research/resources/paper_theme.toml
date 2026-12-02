@@ -1,0 +1,159 @@
+# Single Source of Truth (SSOT) starter template for manuscript metadata,
+# venue column widths, typography presets, and double-blind semantic palettes.
+# Copy to <code-repo>/configs/paper_theme.toml and customize per project.
+
+[paper]
+title_lines = [
+  "Paper Title Line 1",
+  "Paper Title Line 2",
+]
+method_full = "Proposed Method Full Name"
+method_short = "OURS"
+manuscript_dir = "../paper"
+active_venue = "ieee_two_col"
+
+[venues.ieee_two_col]
+col_width_cm = 8.84
+full_width_cm = 18.14
+
+[venues.neurips]
+col_width_cm = 6.75
+full_width_cm = 13.97
+
+[venues.icml]
+col_width_cm = 8.25
+full_width_cm = 17.15
+
+[venues.cvpr]
+col_width_cm = 8.30
+full_width_cm = 17.46
+
+[typography]
+font_family = "sans-serif"
+sans_serif = ["Arial", "Helvetica", "Liberation Sans", "DejaVu Sans"]
+mathtext_fontset = "cm"
+base_size_pt = 7.4
+title_size_pt = 7.8
+label_size_pt = 7.3
+tick_size_pt = 6.7
+legend_size_pt = 6.4
+spine_width_pt = 0.68
+line_width_pt = 1.45
+marker_size_pt = 3.8
+
+[style]
+active_palette = "crimson_navy"
+active_font_preset = "libertinus_math"
+
+# Switchable cross-pipeline (TikZ + Matplotlib pdflatex) typography presets.
+[font_presets.helvet_cm]
+label = "Helvetica/Arial + Computer Modern"
+usetex = false
+font_family = "sans-serif"
+tikz_label_cmd = "\\sffamily"
+align_teaser_sizes = false
+latex_preamble = """
+\\usepackage[scaled=0.90]{helvet}
+\\usepackage{amsmath,amssymb}
+"""
+mpl_extra_preamble = ""
+
+[font_presets.libertinus_math]
+label = "Libertinus Sans + Libertinus Math"
+usetex = true
+font_family = "sans-serif"
+tikz_label_cmd = "\\sffamily"
+align_teaser_sizes = true
+latex_preamble = """
+\\usepackage[T1]{fontenc}
+\\usepackage[sfdefault,ScaleSF=0.96]{libertinus-type1}
+\\usepackage{amsmath}
+\\usepackage{libertinust1math}
+"""
+mpl_extra_preamble = "\\renewcommand{\\mathdefault}[1]{\\textsf{#1}}"
+
+[font_presets.palatino_newpx]
+label = "Palatino (newpxtext + newpxmath)"
+usetex = true
+font_family = "serif"
+tikz_label_cmd = "\\rmfamily"
+align_teaser_sizes = true
+latex_preamble = """
+\\usepackage[T1]{fontenc}
+\\usepackage{newpxtext}
+\\usepackage{amsmath}
+\\usepackage{newpxmath}
+"""
+mpl_extra_preamble = ""
+
+[font_presets.libertinus_newtx]
+label = "Libertinus Sans + newtxmath"
+usetex = true
+font_family = "sans-serif"
+tikz_label_cmd = "\\sffamily"
+align_teaser_sizes = true
+latex_preamble = """
+\\usepackage[T1]{fontenc}
+\\usepackage{newtxtext}
+\\usepackage[sf,sfdefault,ScaleSF=0.98]{libertinus-type1}
+\\usepackage{amsmath}
+\\usepackage{newtxmath}
+"""
+mpl_extra_preamble = "\\renewcommand{\\mathdefault}[1]{\\textsf{#1}}"
+
+# 1. High-contrast crimson and navy editorial palette (default)
+[palettes.crimson_navy]
+ours = "#9E2435"
+ours_ablation = "#0067A0"
+oracle = "#002855"
+prior = "#94A3B8"
+baseline_1 = "#2B6CB0"
+baseline_2 = "#6BA4C8"
+baseline_3 = "#6D597A"
+baseline_4 = "#B5654D"
+ours_fill = "#FBEFF1"
+accent_fill = "#EBF4FA"
+danger = "#C83E4D"
+success = "#1F7A6E"
+ink = "#1E293B"
+muted = "#64748B"
+spine = "#334155"
+grid = "#EEF2F6"
+
+# 2. High-clarity vibrant scientific palette
+[palettes.geometric_vibrant]
+ours = "#D9383A"
+ours_ablation = "#2563EB"
+oracle = "#1E293B"
+prior = "#94A3B8"
+baseline_1 = "#0D9488"
+baseline_2 = "#38BDF8"
+baseline_3 = "#7C3AED"
+baseline_4 = "#EA580C"
+ours_fill = "#FEE2E2"
+accent_fill = "#DBEAFE"
+danger = "#DC2626"
+success = "#0D9488"
+ink = "#0F172A"
+muted = "#64748B"
+spine = "#334155"
+grid = "#F1F5F9"
+
+# 3. Nature Publishing Group (NPG) classic scientific palette
+[palettes.nature_npg]
+ours = "#E64B35"
+ours_ablation = "#3C5488"
+oracle = "#1F2937"
+prior = "#9CA3AF"
+baseline_1 = "#00A087"
+baseline_2 = "#4DBBD5"
+baseline_3 = "#8491B4"
+baseline_4 = "#7E6148"
+ours_fill = "#FDECE9"
+accent_fill = "#EBF1F6"
+danger = "#DC0000"
+success = "#00A087"
+ink = "#1F2937"
+muted = "#6B7280"
+spine = "#374151"
+grid = "#F3F4F6"
