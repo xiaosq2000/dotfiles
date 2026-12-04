@@ -124,7 +124,7 @@ fi
 [ -s "$tmp" ] || give_up "'$ITEM' gave an empty value"
 
 grep -q '^AGE-SECRET-KEY-' "$tmp" ||
-    give_up "'$ITEM' does not contain a line starting with AGE-SECRET-KEY-; see docs/secrets.md"
+    give_up "'$ITEM' does not contain a line starting with AGE-SECRET-KEY-; check Bitwarden entry '$ITEM'"
 
 # Check the key is the right one before installing it. Fetching the wrong entry
 # or a malformed key would otherwise surface later as an unhelpful age failure.

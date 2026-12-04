@@ -43,7 +43,7 @@ alias pmake='time nice make -j${NUMCPUS} --load-average=${NUMCPUS}'
 # plugin loader, an updater polling GitHub behind the prompt and a theme engine
 # that starship makes redundant, to get a compinit call and the options below.
 # Each one is spelled out here so that none of it arrives as a side effect of
-# sourcing something. See ~/.sh_utils/CAVEATS.md
+# sourcing something. Verified by tests/check_shell_invariants.py.
 #
 # History, from lib/history.zsh.
 HISTFILE="$HOME/.zsh_history"
@@ -93,7 +93,7 @@ setopt prompt_subst           # expand variables inside PROMPT; starship wants i
 # Shared POSIX environment (~/.config/dotfiles/env.sh, sourced by ~/.zshenv)
 # sets XDG dirs, PNPM_HOME, PATH (dotfiles/bin, mise shims, pixi, pnpm,
 # ~/.local/bin, cuda, cargo), BASH_ENV, and agent telemetry defaults.
-# Completion for pixi, codex and uv is cached on fpath below. See ~/.sh_utils/CAVEATS.md
+# Completion for pixi, codex and uv is cached on fpath below (verified by tests/check_shell_invariants.py).
 [[ -d "${PNPM_HOME:-}/bin" ]] && prepend_env PATH "$PNPM_HOME/bin"
 
 ################################################################################
@@ -158,7 +158,7 @@ if [ "$TERM" = "xterm-kitty" ] && has kitten; then
     # NOTE: the inner guard is on the local window variables, not on TERM. A
     # remote shell started by `kitten ssh` also has TERM=xterm-kitty and a copied
     # `kitten` on PATH, so a second hop from there would run a kitten that has no
-    # kitty window to talk to. See ~/.sh_utils/CAVEATS.md
+    # kitty window to talk to (verified by tests/check_shell_invariants.py).
     # NOTE: the kitten only when stdin and stdout are both a terminal. It
     # refuses to run otherwise ("The SSH kitten is meant for interactive use
     # only"), and its bootstrap talks to the terminal, so a piped `ssh host cmd`
@@ -461,7 +461,7 @@ unset _zcompdump
 # and third were anchored, and those are what made kitty's completion stop with
 # "ZSH anchored matching active, cannot complete". Losing them costs substring
 # completion; it also removes the reason the `ssh` function above exists, though
-# that function is still right for the other reason given in CAVEATS.md.
+# that function is still right for non-TTY / second-hop safety (tests/check_shell_invariants.py).
 zstyle ':completion:*' matcher-list 'm:{[:lower:][:upper:]-_}={[:upper:][:lower:]_-}'
 zstyle ':completion:*' use-cache on
 zstyle ':completion:*' cache-path "${XDG_CACHE_HOME:-$HOME/.cache}/zsh/zcompcache"
@@ -483,7 +483,7 @@ unsetopt flowcontrol          # ^S and ^Q are not freeze and unfreeze
 # One binary and one file: ~/.config/sheldon/plugins.toml lists the plugins and
 # their order, and `sheldon source` prints the source lines. The clones live in
 # ~/.local/share/sheldon and are made by `sheldon lock`, which chezmoi runs from
-# run_onchange_after_06-sheldon.sh so that starting a shell never touches the
+# run_onchange_after_07-sheldon.sh.tmpl so that starting a shell never touches the
 # network.
 #
 # setup_fzf and zvm_config are defined above this line on purpose: zsh-vi-mode

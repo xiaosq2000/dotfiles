@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Offline behavioral invariants for env.sh, dot_zshenv, and dot_zshrc.
+
+Replaces shell-caveat prose with executable checks covering non-interactive
+zero-output safety, deterministic PATH precedence, fpath completion caching,
+unanchored matchers, and kitty SSH wrapper boundaries.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+ENV_SH = ROOT / "private_dot_config/dotfiles/env.sh"
+ZSHENV = ROOT / "dot_zshenv"
+ZSHRC = ROOT / "dot_zshrc"
+
+
+def check_env_sh() -> None:
+    text = ENV_SH.read_text(encoding="utf-8")
+    assert ".zshrc" not in text, "env.sh must never reference or source .zshrc"
+    subprocess.run(["sh", "-n", str(ENV_SH)], check=True)
+    if shutil.which("shellcheck"):
+        subprocess.run(["shellcheck", "--severity=warning", str(ENV_SH)], check=True)
+
+    with tempfile.TemporaryDirectory(prefix="dotfiles-envsh-") as tmp:
+        home = Path(tmp) / "home"
+        for sub in (".local/opt/dotfiles/bin", ".local/share/mise/shims", ".pixi/bin", ".local/bin", ".cargo/bin"):
+            (home / sub).mkdir(parents=True)
+        venv_bin = Path(tmp) / "active-venv/bin"
+        venv_bin.mkdir(parents=True)
+
+        # 1. Pure POSIX sh sourcing must emit zero stdout and zero stderr.
+        base_env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+        silent = subprocess.run(
+            ["sh", "-c", f'. "{ENV_SH}"'],
+            env=base_env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert silent.stdout == "", f"env.sh emitted stdout: {silent.stdout!r}"
+        assert silent.stderr == "", f"env.sh emitted stderr: {silent.stderr!r}"
+
+        # 2. Deterministic PATH order.
+        path_res = subprocess.run(
+            ["sh", "-c", f'. "{ENV_SH}" && printf "%s" "$PATH"'],
+            env=base_env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        entries = path_res.stdout.split(":")
+        expected_order = [
+            str(home / ".local/opt/dotfiles/bin"),
+            str(home / ".local/share/mise/shims"),
+            str(home / ".pixi/bin"),
+            str(home / ".local/bin"),
+            "/usr/bin",
+            str(home / ".cargo/bin"),
+        ]
+        positions = [entries.index(p) for p in expected_order]
+        assert positions == sorted(positions), f"unexpected PATH precedence: {entries}"
+
+        # 3. Re-sourcing after activating a venv keeps the venv ahead of managed bins.
+        venv_path = f"{venv_bin}:{path_res.stdout}"
+        resourced = subprocess.run(
+            ["sh", "-c", f'. "{ENV_SH}" && printf "%s" "$PATH"'],
+            env={"HOME": str(home), "PATH": venv_path},
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert resourced.stdout.split(":")[0] == str(venv_bin), (
+            f"re-sourcing env.sh displaced active venv from PATH head: {resourced.stdout}"
+        )
+
+
+def check_zshenv_non_interactive_silent() -> None:
+    zsh = shutil.which("zsh")
+    assert zsh, "zsh is required"
+    with tempfile.TemporaryDirectory(prefix="dotfiles-zshenv-") as tmp:
+        home = Path(tmp) / "home"
+        cfg = home / ".config/dotfiles"
+        cfg.mkdir(parents=True)
+        shutil.copyfile(ENV_SH, cfg / "env.sh")
+        shutil.copyfile(ZSHENV, home / ".zshenv")
+
+        res = subprocess.run(
+            [zsh, "-o", "noglobalrcs", "-c", ":"],
+            env={"HOME": str(home), "ZDOTDIR": str(home), "PATH": "/usr/bin:/bin"},
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert res.stdout == "", f"non-interactive zshenv emitted stdout: {res.stdout!r}"
+        assert res.stderr == "", f"non-interactive zshenv emitted stderr: {res.stderr!r}"
+
+
+def check_zshrc_invariants() -> None:
+    zsh = shutil.which("zsh")
+    assert zsh, "zsh is required"
+    text = ZSHRC.read_text(encoding="utf-8")
+
+    # 1. Completions cached on fpath before compinit, never eval'd at startup.
+    assert not re.search(r'eval\s+"\$\((?:pixi|codex|uv|dotfiles)\s+(?:completion|generate-shell-completion)', text), (
+        "dot_zshrc must cache tool completions on fpath instead of eval'ing them at startup"
+    )
+    fpath_idx = text.index('fpath=("$_zcompcache" $fpath)')
+    compinit_idx = text.index("autoload -Uz compinit")
+    assert fpath_idx < compinit_idx, "_zcompcache must join fpath before compinit"
+
+    # 2. Matcher list must stay unanchored so kitty/kitten completion works.
+    matchers = re.findall(r"zstyle\s+':completion:\*'\s+matcher-list\s+(.+)", text)
+    assert matchers, "matcher-list zstyle missing from dot_zshrc"
+    for m in matchers:
+        assert "r:|=*" not in m and "l:|=*" not in m, f"anchored completion matcher breaks kitty completion: {m}"
+
+    # 3. Kitty ssh wrapper behavioral checks:
+    #    - Never an alias (`alias ssh=`).
+    #    - Guarded on KITTY_WINDOW_ID and KITTY_PID (not TERM alone).
+    #    - Falls back to `command ssh` when stdin or stdout is not a terminal.
+    assert not re.search(r"^\s*alias\s+ssh=", text, re.MULTILINE), "ssh must be a function, never an alias"
+
+    start = text.index('if [ "$TERM" = "xterm-kitty" ] && has kitten; then')
+    end = text.index("\n################################################################################\n################## yazi", start)
+    kitty_block = text[start:end]
+
+    with tempfile.TemporaryDirectory(prefix="dotfiles-kittyssh-") as tmp:
+        stub_bin = Path(tmp) / "bin"
+        stub_bin.mkdir()
+        for name, tag in (("kitten", "KITTEN"), ("ssh", "PLAIN_SSH")):
+            stub = stub_bin / name
+            stub.write_text(f'#!/bin/sh\nprintf "{tag}:%s\\n" "$*"\n', encoding="utf-8")
+            stub.chmod(0o755)
+
+        preamble = (
+            'has() { command -v "$1" >/dev/null 2>&1; }\n'
+            'warning() { :; }\n'
+            + kitty_block
+            + "\n"
+        )
+        base_env = {
+            "HOME": tmp,
+            "PATH": f"{stub_bin}:/usr/bin:/bin",
+            "TERM": "xterm-kitty",
+        }
+
+        # Case A: TERM=xterm-kitty without KITTY_WINDOW_ID/KITTY_PID (e.g. remote second hop)
+        # must NOT define an ssh function or alias.
+        remote_res = subprocess.run(
+            [zsh, "-o", "noglobalrcs", "-c", preamble + "whence -w ssh"],
+            env=base_env,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert "function" not in remote_res.stdout and "alias" not in remote_res.stdout, (
+            f"ssh wrapper leaked without KITTY_WINDOW_ID/KITTY_PID: {remote_res.stdout!r}"
+        )
+
+        # Case B: Local kitty window defines ssh as a function (not alias), and non-TTY stdin
+        # (such as agent shells or pipes) invokes plain `command ssh`, not `kitten ssh`.
+        local_env = {**base_env, "KITTY_WINDOW_ID": "1", "KITTY_PID": "12345"}
+        local_res = subprocess.run(
+            [zsh, "-o", "noglobalrcs", "-c", preamble + "whence -w ssh; ssh demo-host"],
+            env=local_env,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        lines = local_res.stdout.strip().splitlines()
+        assert lines[0].endswith("function"), f"expected ssh to be a function, got: {lines[0]!r}"
+        assert lines[1] == "PLAIN_SSH:demo-host", f"non-TTY ssh must bypass kitten, got: {lines[1]!r}"
+
+
+def main() -> int:
+    check_env_sh()
+    check_zshenv_non_interactive_silent()
+    check_zshrc_invariants()
+    print("Shell behavioral invariants (env.sh, zshenv, completions, kitty ssh) passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

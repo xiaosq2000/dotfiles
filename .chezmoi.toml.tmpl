@@ -113,8 +113,8 @@ umask = 0o022
 # The recipient is a public key and lives in .chezmoidata/secrets.toml; the
 # identity is the private half and is never committed. A machine without the
 # identity cannot apply an encrypted file at all: chezmoi fails rather than
-# writing anything, which is the behaviour you want. docs/secrets.md covers how
-# a new machine gets the key out of Bitwarden.
+# writing anything, which is the behaviour you want. .chezmoiscripts/run_onchange_before_00-age-identity.sh.tmpl
+# fetches the key out of Bitwarden.
 encryption = "age"
 useBuiltinAge = true
 
@@ -126,7 +126,7 @@ useBuiltinAge = true
 # yet. That is the off state and it is deliberate: until the key exists there
 # are no encrypted_ files to read, and a half-configured [age] section would
 # make every apply fail looking for an identity nobody created. See
-# docs/secrets.md.
+# .chezmoidata/secrets.toml.
 {{- end }}
 
 [data]

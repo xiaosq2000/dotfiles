@@ -64,7 +64,7 @@ repos:
         name: shellcheck
         entry: shellcheck --severity=warning
         language: system
-        files: (\.sh$|^dot_bashrc$|^modify_dot_profile$|^dot_local/bin/executable_zathura$|^dot_local/libexec/dotfiles/executable_(theme|machine)$|^private_dot_(claude|codex|gemini)/modify_|^private_dot_config/btop/modify_|^system/[^/]+/usr/local/s?bin/)
+        files: (\.sh$|^dot_bashrc$|^modify_dot_profile$|^dot_local/bin/executable_zathura$|^dot_local/libexec/dotfiles/executable_(theme|machine)$|^private_dot_(claude|codex|gemini)/modify_|^private_dot_config/btop/modify_|^system/[^/]+/usr/local/s?bin/|^system/[^/]+/etc/NetworkManager/dispatcher\.d/|^system/[^/]+/usr/local/libexec/(bt-autoenable|dgpu-display|power-tunables)$)
         exclude: \.tmpl$
       # The repository is public, so plaintext must never reach a commit under
       # a directory that holds secrets. The script reads the whole index itself,
@@ -103,3 +103,10 @@ repos:
         language: system
         pass_filenames: false
         files: ^(private_dot_agents/hooks/executable_key-guard\.py|\.github/scripts/check-key-guard\.sh)$
+      - id: repo-invariants
+        name: repository structural, naming, system/, schema, and skill invariants
+        entry: python3 tests/check_repo_invariants.py
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]

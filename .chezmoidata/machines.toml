@@ -5,7 +5,7 @@
 #
 # This repository is public. Addresses, account names and tokens belong in the
 # encrypted machines skill. Filesystem paths below are the deliberate exception
-# explained in docs/secrets.md: cache locations must work before a key exists.
+# deliberate exception: cache locations must work before an age key exists.
 #
 # Checked on 2026-11-29.
 

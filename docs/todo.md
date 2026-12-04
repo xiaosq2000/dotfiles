@@ -15,7 +15,7 @@ meantime). On each machine, after `dotfiles sync`:
    `~/.agents/hooks/agent-notify.py` (`Stop`).
 
 Machines still to do: laptop, imrl, sicc. Drop a name once done,
-and delete this entry when none are left. See [secrets.md](secrets.md).
+and delete this entry when none are left.
 
 ## Finish the laptop's move to dotfiles-fetch
 

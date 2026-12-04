@@ -104,6 +104,40 @@ pub fn load_chezmoi_data() -> Result<ChezmoiData, String> {
     serde_json::from_str::<ChezmoiData>(&out).map_err(|e| format!("invalid chezmoi data: {e}"))
 }
 
+pub fn find_nested_chezmoidata(source_root: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if matches!(name.as_ref(), ".git" | "target" | ".ruff_cache") {
+                continue;
+            }
+            if depth >= 1 && name == ".chezmoidata" {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    out.push(rel.to_string_lossy().into_owned());
+                }
+                continue;
+            }
+            walk(root, &path, depth + 1, out);
+        }
+    }
+
+    let mut found = Vec::new();
+    walk(source_root, source_root, 0, &mut found);
+    found.sort();
+    found
+}
+
 fn check_chezmoi() -> (ChezmoiCheck, Option<ChezmoiData>) {
     match load_chezmoi_data() {
         Err(detail) => (
@@ -119,6 +153,7 @@ fn check_chezmoi() -> (ChezmoiCheck, Option<ChezmoiData>) {
                 source_path: None,
                 drifted_count: 0,
                 drifted: Vec::new(),
+                nested_chezmoidata: Vec::new(),
             },
             None,
         ),
@@ -130,6 +165,11 @@ fn check_chezmoi() -> (ChezmoiCheck, Option<ChezmoiData>) {
             let manage_system = m_info.map(|m| m.manage_system).unwrap_or(false);
 
             let (src_rc, src_out, _) = run_capture("chezmoi", &["source-path"]);
+            let source_path = (src_rc == 0 && !src_out.is_empty()).then_some(src_out);
+            let nested_chezmoidata = source_path
+                .as_deref()
+                .map(|p| find_nested_chezmoidata(Path::new(p)))
+                .unwrap_or_default();
             let (st_rc, st_out, _) =
                 run_capture("chezmoi", &["status", "--exclude", "externals"]);
             let drifted: Vec<String> = if st_rc == 0 {
@@ -143,11 +183,23 @@ fn check_chezmoi() -> (ChezmoiCheck, Option<ChezmoiData>) {
                 Vec::new()
             };
             let drifted_count = drifted.len();
-            let status = if drifted_count == 0 { "ok" } else { "warn" }.to_string();
+            let (status, detail) = if !nested_chezmoidata.is_empty() {
+                (
+                    "error".to_string(),
+                    Some(format!(
+                        "nested .chezmoidata inside source tree ({}) — move worktrees beside repo",
+                        nested_chezmoidata.join(", ")
+                    )),
+                )
+            } else if drifted_count == 0 {
+                ("ok".to_string(), None)
+            } else {
+                ("warn".to_string(), None)
+            };
 
             let check = ChezmoiCheck {
                 status,
-                detail: None,
+                detail,
                 machine: Some(if data.machine.is_empty() {
                     "unknown".to_string()
                 } else {
@@ -162,9 +214,10 @@ fn check_chezmoi() -> (ChezmoiCheck, Option<ChezmoiData>) {
                 bundles,
                 sudo,
                 manage_system,
-                source_path: (src_rc == 0 && !src_out.is_empty()).then_some(src_out),
+                source_path,
                 drifted_count,
                 drifted: drifted.into_iter().take(20).collect(),
+                nested_chezmoidata,
             };
             (check, Some(data))
         }
@@ -988,6 +1041,7 @@ pub fn inspect_system_plan() -> Result<(SystemCheck, Option<String>, Option<Stri
         source_path: (src_rc == 0 && !src_out.is_empty()).then_some(src_out),
         drifted_count: 0,
         drifted: Vec::new(),
+        nested_chezmoidata: Vec::new(),
     };
     Ok((check_system(&chezmoi, Some(&data)), machine, theme))
 }
@@ -1256,5 +1310,27 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
                 u.dim("run `dotfiles sync` to reconcile")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_nested_chezmoidata;
+    use std::fs;
+
+    #[test]
+    fn nested_chezmoidata_detects_nested_worktree_and_ignores_root_and_git() {
+        let base = std::env::temp_dir().join(format!(
+            "dotfiles-nested-chezmoidata-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join(".chezmoidata")).unwrap();
+        fs::create_dir_all(base.join(".git/worktrees/.chezmoidata")).unwrap();
+        fs::create_dir_all(base.join(".worktrees/old/.chezmoidata")).unwrap();
+
+        let found = find_nested_chezmoidata(&base);
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!(found, vec![".worktrees/old/.chezmoidata".to_string()]);
     }
 }

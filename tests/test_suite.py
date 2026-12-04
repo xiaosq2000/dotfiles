@@ -96,6 +96,12 @@ class UnitChecks(unittest.TestCase):
             old_path = entry.get("path", "")
             self.assertTrue(is_allowed(old_path), f"superseded_files entry {old_path!r} outside allowlist")
 
+    def test_repo_invariants(self):
+        _run_script([sys.executable, str(TESTS / "check_repo_invariants.py")])
+
+    def test_shell_invariants(self):
+        _run_script([sys.executable, str(TESTS / "check_shell_invariants.py")])
+
     def test_fetch_offline(self):
         _run_script([sys.executable, str(TESTS / "check_fetch.py")])
 
@@ -151,6 +157,9 @@ class UnitChecks(unittest.TestCase):
 
 
 class ChezmoiChecks(unittest.TestCase):
+    def test_chezmoi_invariants(self):
+        _run_script([sys.executable, str(TESTS / "check_chezmoi_invariants.py")])
+
     def test_render_all_machines_and_themes(self):
         _run_script([sys.executable, str(TESTS / "check_render.py")])
 

@@ -73,6 +73,6 @@ while IFS= read -r -d '' f; do
 done < <(git ls-files -z)
 
 if [ "$status" -ne 0 ]; then
-    echo "Plaintext under a protected directory would be published by the next push. See docs/secrets.md." >&2
+    echo "Plaintext under a protected directory would be published by the next push. See .chezmoidata/policy.toml." >&2
 fi
 exit "$status"

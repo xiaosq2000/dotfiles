@@ -306,6 +306,8 @@ pub struct ChezmoiCheck {
     pub source_path: Option<String>,
     pub drifted_count: usize,
     pub drifted: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested_chezmoidata: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

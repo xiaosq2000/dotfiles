@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""Offline static and schema invariants for the dotfiles repository.
+
+Enforces structural, naming, encryption, system/, .chezmoidata/, skill, and
+documentation-link contracts so rules live in executable checks rather than prose.
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# Directories at repo root that are not chezmoi target source trees.
+NON_CHEZMOI_TOP_DIRS = {
+    ".git",
+    ".github",
+    ".ruff_cache",
+    "cli",
+    "docs",
+    "system",
+    "tests",
+}
+
+# Chezmoi filename attribute order (from chezmoi's fileattr parser):
+#   File: [create_|modify_|remove_|symlink_] [encrypted_] [private_] [readonly_] [empty_] [executable_] [dot_] <name>
+#   Dir:  [remove_] [external_] [exact_] [private_] [readonly_] [dot_] <name>
+FILE_KIND_PREFIXES = ("create_", "modify_", "remove_", "symlink_")
+FILE_ATTR_ORDER = ("encrypted_", "private_", "readonly_", "empty_", "executable_", "dot_")
+DIR_ATTR_ORDER = ("remove_", "external_", "exact_", "private_", "readonly_", "dot_")
+ALL_CHEZMOI_PREFIXES = (
+    "create_",
+    "modify_",
+    "remove_",
+    "symlink_",
+    "external_",
+    "exact_",
+    "encrypted_",
+    "private_",
+    "readonly_",
+    "empty_",
+    "executable_",
+    "dot_",
+)
+
+FORBIDDEN_SYSTEM_RUNTIME_PATHS = {
+    "/etc/udev/rules.d/61-dgpu-display-off.rules",
+    "/var/lib/dotfiles/battery-full",
+    "/var/lib/dotfiles/managed-system-files",
+}
+
+PORTABLE_SKILL_FRONTMATTER_KEYS = {
+    "name",
+    "description",
+    "version",
+    "disable-model-invocation",
+}
+
+REQUIRED_STARSHIP_KEYS = {
+    "surface",
+    "error",
+    "warn",
+    "accent",
+    "lang",
+    "vcs",
+    "primary",
+}
+
+REQUIRED_FZF_KEYS = {
+    "fg",
+    "bg",
+    "hl",
+    "fgPlus",
+    "bgPlus",
+    "hlPlus",
+    "border",
+    "header",
+    "gutter",
+    "spinner",
+    "info",
+    "pointer",
+    "marker",
+    "prompt",
+}
+
+ERRORS: list[str] = []
+
+
+def fail(msg: str) -> None:
+    ERRORS.append(msg)
+
+
+def tracked_files_with_modes() -> list[tuple[str, str]]:
+    out = subprocess.check_output(
+        ["git", "ls-files", "-s"],
+        cwd=ROOT,
+        text=True,
+    )
+    items: list[tuple[str, str]] = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        meta, path = line.split("\t", 1)
+        if not (ROOT / path).exists():
+            continue
+        mode = meta.split()[0]
+        items.append((mode, path))
+    return items
+
+
+FORBIDDEN_ROOT_SCRATCH_NAMES = {
+    ".check-tmp",
+    ".verification",
+    ".tmp",
+    ".pytest_cache",
+    "tmp",
+    "logs",
+}
+
+def check_no_nested_chezmoidata() -> None:
+    """Nested worktrees, embedded .git dirs, and root scratch dirs pollute chezmoi/git."""
+    for entry in sorted(ROOT.iterdir()):
+        if entry.name in FORBIDDEN_ROOT_SCRATCH_NAMES or (entry.is_file() and entry.suffix == ".log"):
+            fail(f"scratch or verification artifact left at repo root: {entry.name}")
+
+    for dirpath, dirnames, _filenames in os.walk(ROOT):
+        rel = Path(dirpath).relative_to(ROOT)
+        if rel != Path(".") and ".git" in dirnames:
+            fail(f"embedded/nested .git directory inside repo: {(rel / '.git').as_posix()}")
+        # Do not descend into .git or Rust build artifacts.
+        dirnames[:] = [d for d in dirnames if d not in {".git", "target", ".ruff_cache"}]
+        if rel == Path("."):
+            continue
+        if ".chezmoidata" in dirnames:
+            nested = (rel / ".chezmoidata").as_posix()
+            fail(f"nested .chezmoidata directory inside source tree: {nested} (move worktrees beside repo or under /tmp)")
+
+
+def _check_attr_sequence(component: str, *, is_dir: bool, full_path: str) -> None:
+    rest = component
+    seen: list[str] = []
+
+    if not is_dir:
+        for prefix in FILE_KIND_PREFIXES:
+            if rest.startswith(prefix):
+                seen.append(prefix)
+                rest = rest[len(prefix):]
+                break
+        order = FILE_ATTR_ORDER
+    else:
+        order = DIR_ATTR_ORDER
+
+    last_idx = -1
+    while True:
+        matched = None
+        for prefix in ALL_CHEZMOI_PREFIXES:
+            if rest.startswith(prefix):
+                matched = prefix
+                break
+        if matched is None:
+            break
+        if matched in seen:
+            fail(f"{full_path}: duplicate chezmoi prefix {matched!r} in {component!r}")
+            return
+        if matched not in order:
+            fail(f"{full_path}: invalid chezmoi prefix order or kind {matched!r} after {seen} in {component!r}")
+            return
+        idx = order.index(matched)
+        if idx <= last_idx:
+            fail(
+                f"{full_path}: out-of-order chezmoi prefixes in {component!r} "
+                f"({matched!r} must precede {order[last_idx]!r})"
+            )
+            return
+        last_idx = idx
+        seen.append(matched)
+        rest = rest[len(matched):]
+
+
+def check_chezmoi_naming_and_scripts(tracked: list[tuple[str, str]]) -> None:
+    checked_dirs: set[str] = set()
+    age_script_found = False
+
+    for _mode, rel in tracked:
+        parts = Path(rel).parts
+        if not parts:
+            continue
+        top = parts[0]
+
+        if top == ".chezmoiscripts":
+            name = parts[-1]
+            if not re.match(r"^run_(?:(?:once|onchange)_)?(?:(?:before|after)_)?[A-Za-z0-9._-]+$", name):
+                fail(f"{rel}: invalid .chezmoiscripts filename")
+            if "age-identity" in name:
+                age_script_found = True
+                if not name.startswith("run_onchange_before_"):
+                    fail(f"{rel}: age-identity fetcher must use run_onchange_before_ prefix")
+            continue
+
+        if top in NON_CHEZMOI_TOP_DIRS or top.startswith("."):
+            continue
+
+        # Check directory components.
+        for i in range(len(parts) - 1):
+            d_rel = "/".join(parts[: i + 1])
+            if d_rel in checked_dirs:
+                continue
+            checked_dirs.add(d_rel)
+            _check_attr_sequence(parts[i], is_dir=True, full_path=d_rel)
+
+        # Check file component.
+        _check_attr_sequence(parts[-1], is_dir=False, full_path=rel)
+
+    if not age_script_found:
+        fail(".chezmoiscripts/run_onchange_before_00-age-identity.sh.tmpl not found")
+
+
+def check_encrypted_files_and_policy(tracked: list[tuple[str, str]], policy: dict) -> None:
+    protected_dirs = tuple(policy["repo"]["protected_source_dirs"])
+    for _mode, rel in tracked:
+        name = Path(rel).name
+        is_enc_name = "encrypted_" in name or name.endswith(".age")
+        in_protected = any(rel.startswith(d) for d in protected_dirs)
+
+        if is_enc_name:
+            if not name.startswith("encrypted_private_") or not name.endswith(".age"):
+                fail(f"{rel}: encrypted file must be named encrypted_private_*.age")
+            if not in_protected:
+                fail(
+                    f"{rel}: encrypted file sits outside policy.repo.protected_source_dirs "
+                    f"({list(protected_dirs)})"
+                )
+            head = (ROOT / rel).read_bytes()[:34]
+            if not (
+                head.startswith(b"-----BEGIN AGE ENCRYPTED FILE-----")
+                or head.startswith(b"age-encryption.org/v1")
+            ):
+                fail(f"{rel}: encrypted file does not start with an age header")
+        elif in_protected:
+            fail(f"{rel}: plaintext file under protected_source_dirs; use chezmoi add --encrypt")
+
+
+def _lint_script_by_shebang(rel: str, full: Path, shellcheck_bin: str | None) -> None:
+    first_line = full.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
+    shebang = first_line[0] if first_line else ""
+    if "python" in shebang:
+        try:
+            ast.parse(full.read_text(encoding="utf-8"), filename=rel)
+        except SyntaxError as exc:
+            fail(f"{rel}: python syntax error: {exc}")
+    elif shebang.startswith("#!") and ("sh" in shebang or "bash" in shebang):
+        if "zsh" in shebang:
+            return
+        shell = "bash" if "bash" in shebang else "sh"
+        res = subprocess.run([shell, "-n", str(full)], text=True, capture_output=True, check=False)
+        if res.returncode != 0:
+            fail(f"{rel}: {shell} -n failed: {res.stderr.strip()}")
+        if shellcheck_bin:
+            sc = subprocess.run(
+                [shellcheck_bin, "--severity=warning", str(full)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if sc.returncode != 0:
+                fail(f"{rel}: shellcheck failed:\n{(sc.stdout + sc.stderr).strip()}")
+
+
+def check_dot_local_scripts(tracked: list[tuple[str, str]]) -> None:
+    """Syntax-check and shellcheck every executable_* user script under dot_local/ automatically."""
+    shellcheck_bin = shutil.which("shellcheck")
+    for _mode, rel in tracked:
+        if not rel.startswith(("dot_local/bin/", "dot_local/libexec/")):
+            continue
+        name = Path(rel).name
+        if not name.startswith("executable_") or name.endswith(".tmpl"):
+            continue
+        _lint_script_by_shebang(rel, ROOT / rel, shellcheck_bin)
+
+
+def check_system_invariants(
+    tracked: list[tuple[str, str]],
+    machines: dict,
+    bundles: dict,
+) -> None:
+    valid_roots = set(machines) | set(bundles)
+    shellcheck_bin = shutil.which("shellcheck")
+
+    for mode, rel in tracked:
+        if not rel.startswith("system/"):
+            continue
+        parts = Path(rel).parts
+        if len(parts) < 3:
+            fail(f"{rel}: expected system/<bundle-or-machine>/<target-path>")
+            continue
+        root_name = parts[1]
+        if root_name not in valid_roots:
+            fail(f"{rel}: system root {root_name!r} is neither a machine nor a bundle")
+
+        dst = "/" + "/".join(parts[2:])
+        if dst in FORBIDDEN_SYSTEM_RUNTIME_PATHS:
+            fail(f"{rel}: runtime-rewritten state file {dst} must not be tracked under system/")
+
+        if dst.startswith(("/usr/local/sbin/", "/usr/local/bin/")):
+            fail(f"{rel}: internal root helpers belong under /usr/local/libexec/, not {dst}")
+
+        for comp in parts[2:]:
+            if comp.endswith(".tmpl"):
+                fail(f"{rel}: chezmoi .tmpl suffix does not apply under system/")
+            if any(comp.startswith(p) for p in ALL_CHEZMOI_PREFIXES):
+                fail(f"{rel}: chezmoi attribute prefix in {comp!r} does not apply under system/")
+
+        if mode not in {"100644", "100755"}:
+            fail(f"{rel}: unexpected git mode {mode} under system/ (expected 100644 or 100755)")
+
+        full = ROOT / rel
+        st_mode = full.stat().st_mode
+        if (st_mode & 0o004) == 0:
+            fail(f"{rel}: file under system/ must be world-readable (mode {oct(st_mode & 0o777)})")
+
+        if mode == "100755":
+            _lint_script_by_shebang(rel, full, shellcheck_bin)
+
+
+def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, vpns: dict) -> None:
+    bundles = tools["bundles"]
+
+    # Machine schema & semantic invariants.
+    for m_name, spec in machines.items():
+        for b in spec.get("bundles", []):
+            if b not in bundles:
+                fail(f"machines.{m_name}: unknown bundle {b!r}")
+        for v in spec.get("vpns", []):
+            if v not in vpns:
+                fail(f"machines.{m_name}: unknown vpn {v!r}")
+        pixi = spec.get("pixi", {})
+        cache_dir = bool(pixi.get("cacheDir", "").strip())
+        detached = bool(pixi.get("detachedEnvironments", "").strip())
+        if cache_dir != detached:
+            fail(
+                f"machines.{m_name}.pixi: cacheDir and detachedEnvironments must be set together "
+                "or both empty so rattler hardlinks stay on one filesystem"
+            )
+        docs_path = spec.get("docs", "").strip()
+        if docs_path:
+            stem = Path(docs_path).name
+            expected = ROOT / "private_dot_agents/skills/private_machines/references" / f"encrypted_private_{stem}.age"
+            if not expected.is_file():
+                fail(f"machines.{m_name}.docs={docs_path!r} missing encrypted source {expected.relative_to(ROOT)}")
+
+    vps = machines.get("vps", {})
+    if "secrets" in vps.get("bundles", []):
+        fail("machines.vps must never select the 'secrets' bundle")
+    if vps.get("manageSystem", False):
+        fail("machines.vps must not enable manageSystem")
+
+    # Downloads catalog & bundle references.
+    dl_catalog = downloads.get("downloads", {})
+    for b_name, b_spec in bundles.items():
+        for dl_id in b_spec.get("downloads", []):
+            if dl_id not in dl_catalog:
+                fail(f"bundles.{b_name}: unknown download {dl_id!r}")
+    for dl_id, dl_spec in dl_catalog.items():
+        if not any(k in dl_spec for k in ("github", "url", "manifest")):
+            fail(f"downloads.{dl_id}: missing source (github, url, or manifest)")
+        if dl_spec.get("extract") is False and not dl_spec.get("filename"):
+            fail(f"downloads.{dl_id}: extract=false requires filename")
+
+    # Theme files schema & zathura coverage.
+    schemes: dict = {}
+    themes: dict = {}
+    for theme_file in sorted((ROOT / ".chezmoidata").glob("themes-*.toml")):
+        data = tomllib.loads(theme_file.read_text(encoding="utf-8"))
+        schemes.update(data.get("schemes", {}))
+        themes.update(data.get("themes", {}))
+
+    if not themes:
+        fail("no themes defined in .chezmoidata/themes-*.toml")
+    for slug, t_spec in themes.items():
+        if t_spec.get("scheme") not in schemes:
+            fail(f"themes.{slug}: unknown scheme {t_spec.get('scheme')!r}")
+        if t_spec.get("appearance") not in {"light", "dark"}:
+            fail(f"themes.{slug}: appearance must be 'light' or 'dark'")
+        for field in ("btop", "kitty", "kittyName", "nvim", "zathura", "herdr"):
+            if not isinstance(t_spec.get(field), str) or not t_spec[field].strip():
+                fail(f"themes.{slug}: missing required string field {field!r}")
+        zathura_file = ROOT / "private_dot_config/zathura" / str(t_spec.get("zathura", ""))
+        if not zathura_file.is_file():
+            fail(f"themes.{slug}: missing zathura theme file {zathura_file.relative_to(ROOT)}")
+        elif re.search(r'^\s*set\s+recolor\s+"?true"?\b', zathura_file.read_text(encoding="utf-8"), re.MULTILINE):
+            fail(f"{zathura_file.relative_to(ROOT)}: theme file must not enable recolor by default")
+        starship = t_spec.get("starship", {})
+        missing_ss = REQUIRED_STARSHIP_KEYS - set(starship)
+        if missing_ss:
+            fail(f"themes.{slug}.starship missing keys: {sorted(missing_ss)}")
+        fzf = t_spec.get("fzf", {})
+        missing_fzf = REQUIRED_FZF_KEYS - set(fzf)
+        if missing_fzf:
+            fail(f"themes.{slug}.fzf missing keys: {sorted(missing_fzf)}")
+
+    # Ensure zathurarc.tmpl derives its theme from .theme rather than hard-coding a slug.
+    zathurarc = (ROOT / "private_dot_config/zathura/zathurarc.tmpl").read_text(encoding="utf-8")
+    for line in zathurarc.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("include ") and "{{" not in stripped:
+            fail(f"private_dot_config/zathura/zathurarc.tmpl hard-codes theme include: {stripped}")
+
+
+def _parse_frontmatter(text: str) -> dict[str, str] | None:
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None
+    end = None
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            end = i
+            break
+    if end is None:
+        return None
+    fm: dict[str, str] = {}
+    current_key: str | None = None
+    for raw in lines[1:end]:
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if not raw[0].isspace() and ":" in raw:
+            k, v = raw.split(":", 1)
+            current_key = k.strip()
+            fm[current_key] = v.strip()
+        elif current_key is not None:
+            fm[current_key] = (fm[current_key] + " " + raw.strip()).strip()
+    return fm
+
+
+def check_skills_and_agent_links() -> None:
+    skills_dir = ROOT / "private_dot_agents/skills"
+    for child in sorted(p for p in skills_dir.iterdir() if p.is_dir()):
+        skill_md = child / "SKILL.md"
+        if not skill_md.is_file():
+            fail(f"{child.relative_to(ROOT)}: skill directory missing SKILL.md")
+            continue
+        fm = _parse_frontmatter(skill_md.read_text(encoding="utf-8"))
+        if fm is None:
+            fail(f"{skill_md.relative_to(ROOT)}: missing YAML frontmatter")
+            continue
+        for req in ("name", "description"):
+            if not fm.get(req):
+                fail(f"{skill_md.relative_to(ROOT)}: frontmatter missing {req!r}")
+        unknown = set(fm) - PORTABLE_SKILL_FRONTMATTER_KEYS
+        if unknown:
+            fail(f"{skill_md.relative_to(ROOT)}: non-portable frontmatter keys {sorted(unknown)}")
+
+    # asd-ste100 explicit-only and MIT license preservation.
+    ste_dir = skills_dir / "asd-ste100"
+    if ste_dir.is_dir():
+        if not (ste_dir / "LICENSE").is_file():
+            fail("private_dot_agents/skills/asd-ste100/LICENSE missing")
+        ste_fm = _parse_frontmatter((ste_dir / "SKILL.md").read_text(encoding="utf-8")) or {}
+        if ste_fm.get("disable-model-invocation") != "true":
+            fail("asd-ste100 SKILL.md must keep disable-model-invocation: true")
+        openai_yaml = ste_dir / "agents/openai.yaml"
+        if not openai_yaml.is_file() or "allow_implicit_invocation: false" not in openai_yaml.read_text(encoding="utf-8"):
+            fail("asd-ste100 agents/openai.yaml must keep allow_implicit_invocation: false")
+
+    # private_machines must stay private_ with encrypted references.
+    if (skills_dir / "machines").exists():
+        fail("machines skill directory must carry private_ prefix (private_machines)")
+    pm_skill = skills_dir / "private_machines/SKILL.md"
+    if pm_skill.is_file():
+        text = pm_skill.read_text(encoding="utf-8")
+        for target in re.findall(r"\]\((references/[^)#]+)\)", text):
+            enc = skills_dir / "private_machines/references" / f"encrypted_private_{Path(target).name}.age"
+            if not enc.is_file():
+                fail(f"private_machines/SKILL.md links to {target!r} but {enc.relative_to(ROOT)} does not exist")
+
+    # Global AGENTS.md symlink wiring for all four agents.
+    expected_symlinks = {
+        "private_dot_claude/symlink_CLAUDE.md": "../.agents/AGENTS.md",
+        "private_dot_codex/symlink_AGENTS.md": "../.agents/AGENTS.md",
+        "private_dot_gemini/symlink_AGENTS.md": "../.agents/AGENTS.md",
+        "private_dot_pi/private_agent/symlink_AGENTS.md": "../../.agents/AGENTS.md",
+    }
+    for rel, expected_target in expected_symlinks.items():
+        path = ROOT / rel
+        if not path.is_file():
+            fail(f"missing agent AGENTS.md symlink template: {rel}")
+            continue
+        actual = path.read_text(encoding="utf-8").strip()
+        if actual != expected_target:
+            fail(f"{rel}: expected symlink target {expected_target!r}, got {actual!r}")
+
+
+def check_markdown_links(tracked: list[tuple[str, str]]) -> None:
+    link_re = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
+    fence_re = re.compile(r"^\s*(?:```|~~~)")
+
+    for _mode, rel in tracked:
+        if not rel.endswith(".md"):
+            continue
+        # Vendored upstream examples/docs are not repo-local links.
+        if rel.startswith("private_dot_agents/skills/asd-ste100/"):
+            continue
+        path = ROOT / rel
+        in_fence = False
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            if fence_re.match(line):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            for raw_target in link_re.findall(line):
+                target = raw_target.strip().split()[0]
+                if not target or target.startswith(("#", "http://", "https://", "mailto:")):
+                    continue
+                if "<" in target or ">" in target:
+                    continue
+                target_path = target.split("#", 1)[0]
+                if not target_path:
+                    continue
+                # Deployed encrypted machine references are validated separately above.
+                if rel == "private_dot_agents/skills/private_machines/SKILL.md" and target_path.startswith("references/"):
+                    continue
+                resolved = (path.parent / target_path).resolve()
+                # Also accept executable_ source-tree name for deployed skill scripts.
+                alt_exec = resolved.parent / f"executable_{resolved.name}"
+                if not resolved.exists() and not alt_exec.exists():
+                    fail(f"{rel}:{lineno}: broken relative markdown link {raw_target!r}")
+
+
+def main() -> int:
+    tracked = tracked_files_with_modes()
+    policy = tomllib.loads((ROOT / ".chezmoidata/policy.toml").read_text(encoding="utf-8"))["policy"]
+    machines = tomllib.loads((ROOT / ".chezmoidata/machines.toml").read_text(encoding="utf-8"))["machines"]
+    tools = tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text(encoding="utf-8"))
+    downloads = tomllib.loads((ROOT / ".chezmoidata/downloads.toml").read_text(encoding="utf-8"))
+    vpns = tomllib.loads((ROOT / ".chezmoidata/vpns.toml").read_text(encoding="utf-8")).get("vpns", {})
+
+    check_no_nested_chezmoidata()
+    check_chezmoi_naming_and_scripts(tracked)
+    check_encrypted_files_and_policy(tracked, policy)
+    check_system_invariants(tracked, machines, tools["bundles"])
+    check_dot_local_scripts(tracked)
+    check_chezmoidata_invariants(machines, tools, downloads, vpns)
+    check_skills_and_agent_links()
+    check_markdown_links(tracked)
+
+    if ERRORS:
+        for err in ERRORS:
+            print(f"repo-invariants: {err}", file=sys.stderr)
+        return 1
+    print("Repository structural, naming, encryption, system/, schema, skill, and link invariants passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

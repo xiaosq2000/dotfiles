@@ -1,6 +1,6 @@
 # GitHub CLI pull request rules for Codex execpolicy.
-# Managed by chezmoi from dot_codex/rules/gh.rules.
-# See docs/secrets.md.
+# Managed by chezmoi from private_dot_codex/rules/gh.rules.
+# See .chezmoidata/policy.toml.
 
 prefix_rule(
     pattern = ["gh", "pr", ["view", "list", "diff", "checks", "status", "create", "edit", "comment", "review", "ready"]],

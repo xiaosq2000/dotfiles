@@ -23,12 +23,12 @@ TOML_HEADER = re.compile(r"^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$")
 TOML_TOP_DEFAULT = re.compile(r"^\s*default_permissions\s*=\s*(.*?)\s*(#.*)?$")
 CODEX_COMMENT = [
     "# Managed by chezmoi from .chezmoidata/agents.toml and .chezmoidata/policy.toml (agent-reconcile.py).",
-    "# Edits to managed sections are overwritten on the next apply. See docs/secrets.md.",
+    "# Edits to managed sections are overwritten on the next apply. See .chezmoidata/agents.toml.",
 ]
 MANAGED_CODEX_COMMENTS = set(CODEX_COMMENT) | {
     "# Managed by chezmoi from .chezmoidata/agents.toml (agent-reconcile.py).",
     "# Set by chezmoi from dot_codex/modify_private_config.toml, so an edit to",
-    "# this profile is undone by the next apply. See docs/secrets.md.",
+    "# this profile is undone by the next apply. See .chezmoidata/policy.toml.",
 }
 
 
