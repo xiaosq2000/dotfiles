@@ -49,6 +49,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     (home / ".secrets/private.txt").write_text("SECRET_STORE\n")
     (home / ".local/share/dotfiles/vpn/um/chrome").mkdir(parents=True)
     (home / ".local/share/dotfiles/vpn/um/chrome/Cookies").write_text("DUO_DEVICE\n")
+    (home / ".local/share/dotfiles/wg").mkdir(parents=True)
+    (home / ".local/share/dotfiles/wg/private.key").write_text("WG_SECRET_KEY\n")
     (home / ".local/share/um-vpn/chrome").mkdir(parents=True)
     (home / ".claude").mkdir(parents=True)
     (home / ".claude.json").write_text('{"numStartups":1}\n')
@@ -110,6 +112,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     assert str(machine_pixi) in plan["rw_dirs"]
     assert str(home / ".secrets") in plan["masked_dirs"]
     assert str(home / ".local/share/dotfiles/vpn") in plan["masked_dirs"]
+    assert str(home / ".local/share/dotfiles/wg") in plan["masked_dirs"]
     assert str(home / ".local/share/um-vpn") in plan["masked_dirs"]
     assert str(home / ".codex/auth.json") in plan["masked_files"]
     assert str(home / ".pi/agent/auth.json") in plan["masked_files"]

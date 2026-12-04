@@ -110,6 +110,7 @@ pub enum HostControlKind {
     Refresh,
     Tunnel,
     Vpn,
+    Wg,
     Logid,
 }
 
@@ -325,6 +326,9 @@ impl App {
         }
         if h.vpn.is_some() {
             controls.push(HostControlKind::Vpn);
+        }
+        if h.wg.is_some() {
+            controls.push(HostControlKind::Wg);
         }
         if h.logid.is_some() {
             controls.push(HostControlKind::Logid);

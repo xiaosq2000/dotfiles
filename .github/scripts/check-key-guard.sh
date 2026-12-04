@@ -116,10 +116,17 @@ done <<'EOF'
 2 {"tool_name":"Bash","tool_input":{"command":"cat ~/.codex/auth.json"}}
 2 {"tool_name":"Bash","tool_input":{"command":"cat ~/.claude/.credentials.json"}}
 2 {"tool_name":"Bash","tool_input":{"command":"cat ~/.pi/agent/auth.json"}}
+2 {"tool_name":"Bash","tool_input":{"command":"cat ~/.local/share/dotfiles/wg/private.key"}}
+2 {"tool_name":"Bash","tool_input":{"command":"ls -la ~/.local/share/dotfiles/wg"}}
+2 {"tool_name":"Bash","tool_input":{"command":"cat \"$XDG_DATA_HOME/dotfiles/wg/private.key\""}}
+2 {"tool_name":"Read","tool_input":{"file_path":"/home/u/.local/share/dotfiles/wg/private.key"}}
 
 # Files in ~/.ssh with nothing secret in them
 0 {"tool_name":"Bash","tool_input":{"command":"cat ~/.ssh/config"}}
 0 {"tool_name":"Bash","tool_input":{"command":"cat ~/.ssh/config.d/work"}}
+0 {"tool_name":"Bash","tool_input":{"command":"cat ~/.ssh/config.d/10-dotfiles-wg.conf"}}
+0 {"tool_name":"Bash","tool_input":{"command":"dotfiles host wg init --quiet"}}
+0 {"tool_name":"Bash","tool_input":{"command":"dotfiles host wg status"}}
 0 {"tool_name":"Bash","tool_input":{"command":"cat ~/.ssh/id_ed25519.pub"}}
 0 {"tool_name":"Bash","tool_input":{"command":"ssh-keygen -R example.org -f ~/.ssh/known_hosts"}}
 0 {"tool_name":"Read","tool_input":{"file_path":"/home/u/.ssh/authorized_keys"}}
@@ -207,6 +214,8 @@ for name, args in (
     ("read_file", {"Path": "/home/alice/.ssh/id_ed25519"}),
     ("read_file", {"Path": "/home/alice/.config/chezmoi/key.txt"}),
     ("read_file", {"Path": "/home/alice/.codex/auth.json"}),
+    ("read_file", {"Path": "/home/alice/.local/share/dotfiles/wg/private.key"}),
+    ("run_command", {"CommandLine": "cat ~/.local/share/dotfiles/wg/private.key", "toolSummary": "Inspect wg key"}),
     ("run_command", {"CommandLine": "cat ~/.ssh/id_rsa", "toolSummary": "Inspect key"}),
     ("run_command", {"CommandLine": "rbw get 'chezmoi age identity'"}),
 ):
@@ -223,6 +232,30 @@ for name, args in (
 ):
     out = call_agy(name, args)
     assert out == {"decision": "allow"}, (name, args, out)
+
+# Dynamic policy.json masked_dirs / masked_files loading check.
+import os, tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory(prefix="key-guard-policy-") as tmp:
+    cfg = Path(tmp) / "dotfiles"
+    cfg.mkdir(parents=True)
+    (cfg / "policy.json").write_text(json.dumps({
+        "secrets": {
+            "masked_dirs": [".custom-secret-dir"],
+            "masked_files": [".custom-secret.tok"],
+        }
+    }))
+    env = {**os.environ, "XDG_CONFIG_HOME": tmp}
+    for cmd in ("cat ~/.custom-secret-dir/k", "cat ~/.custom-secret.tok"):
+        r = subprocess.run(
+            ["python3", guard],
+            input=json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}}),
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert r.returncode == 2, (cmd, r.returncode, r.stderr)
 PY
 
 if [ "$status" -eq 0 ]; then

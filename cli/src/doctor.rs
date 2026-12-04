@@ -291,6 +291,8 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
     let policy_ok = policy.is_some();
 
     let mut issues = Vec::new();
+    let wg_perm_issues = crate::wg::check_wg_secret_permissions(home, in_jail);
+    let bad_wg_mode = !wg_perm_issues.is_empty();
     let bad_age_mode = age_exists
         && !age_masked
         && !matches!(age_mode.as_deref(), Some("0o600") | Some("0o400"));
@@ -300,6 +302,7 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
             age_mode.as_deref().unwrap_or("?")
         ));
     }
+    issues.extend(wg_perm_issues);
     if !loose_keys.is_empty() {
         issues.push(format!(
             "{} ssh private key(s) readable by group/other",
@@ -308,6 +311,20 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
     }
     if !policy_ok {
         issues.push("policy.json missing or invalid".to_string());
+    } else if let Some(p) = &policy
+        && data
+            .and_then(|d| d.machines.get(&d.machine))
+            .is_some_and(|m| m.wg)
+        && !p
+            .secrets
+            .masked_dirs
+            .iter()
+            .any(|d| d == ".local/share/dotfiles/wg")
+    {
+        issues.push(
+            "policy.json masked_dirs missing .local/share/dotfiles/wg (run `dotfiles sync`)"
+                .to_string(),
+        );
     }
     if age_exists && which("chezmoi").is_some() {
         let (rc, cfg_json, _) = run_capture("chezmoi", &["dump-config", "--format", "json"]);
@@ -322,7 +339,7 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
         }
     }
 
-    let status = if !loose_keys.is_empty() || bad_age_mode {
+    let status = if !loose_keys.is_empty() || bad_age_mode || bad_wg_mode {
         "error"
     } else if !issues.is_empty() {
         "warn"
@@ -1047,6 +1064,14 @@ pub fn inspect_system_plan() -> Result<(SystemCheck, Option<String>, Option<Stri
 }
 
 pub fn build_snapshot() -> FullSnapshot {
+    build_snapshot_inner(false)
+}
+
+pub fn build_doctor_snapshot() -> FullSnapshot {
+    build_snapshot_inner(true)
+}
+
+fn build_snapshot_inner(live_wg_probe: bool) -> FullSnapshot {
     let home = home_dir();
     let (chezmoi, data) = check_chezmoi();
     let bundles = chezmoi.bundles.clone();
@@ -1056,20 +1081,32 @@ pub fn build_snapshot() -> FullSnapshot {
     let agents = check_agents(&home, &bundles);
     let system = check_system(&chezmoi, data.as_ref());
     let fetch_items = load_fetch_items(&home, &bundles, data.as_ref());
-    let (tunnels, vpns, vpn_catalog) = data
+    let (machine_name, tunnels, vpns, wg_enabled, vpn_catalog) = data
         .as_ref()
         .map(|d| {
-            let (t, v) = d
+            let (t, v, w) = d
                 .machines
                 .get(&d.machine)
-                .map(|m| (m.tunnels.clone(), m.vpns.clone()))
+                .map(|m| (m.tunnels.clone(), m.vpns.clone(), m.wg))
                 .unwrap_or_default();
-            (t, v, d.vpns.clone())
+            (d.machine.clone(), t, v, w, d.vpns.clone())
         })
         .unwrap_or_default();
-    let host = crate::host::collect_report(&bundles, &tunnels, &vpns, &vpn_catalog);
+    let host = crate::host::collect_report(
+        &machine_name,
+        &bundles,
+        &tunnels,
+        &vpns,
+        wg_enabled,
+        &vpn_catalog,
+    );
+    let wg = if live_wg_probe {
+        crate::wg::check_wg_doctor(&machine_name, wg_enabled, &vpns, true)
+    } else {
+        host.wg.as_ref().map(crate::wg::evaluate_wg_doctor)
+    };
 
-    let statuses = [
+    let mut statuses = vec![
         chezmoi.status.as_str(),
         secrets.status.as_str(),
         toolchain.status.as_str(),
@@ -1077,6 +1114,9 @@ pub fn build_snapshot() -> FullSnapshot {
         agents.status.as_str(),
         system.status.as_str(),
     ];
+    if let Some(wg_check) = &wg {
+        statuses.push(wg_check.status.as_str());
+    }
     let overall = if statuses.contains(&"error") {
         "error"
     } else if statuses.contains(&"warn") {
@@ -1095,6 +1135,7 @@ pub fn build_snapshot() -> FullSnapshot {
             shell_git,
             agents,
             system,
+            wg,
         },
     };
 
@@ -1275,8 +1316,35 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
         u.print_detail(&sys.status, issue);
     }
 
+    // wireguard
+    if let Some(wg) = &report.checks.wg {
+        let mut wg_parts = vec![match wg.state.as_str() {
+            "on" => u.green("on"),
+            "standby" => u.cyan("standby"),
+            "uninitialized" => u.dim("uninitialized"),
+            "warn" => u.yellow("warn"),
+            _ => u.dim(&wg.state),
+        }];
+        if let Some(role) = &wg.role {
+            wg_parts.push(u.dim(role));
+        }
+        if let Some(route) = &wg.route {
+            wg_parts.push(u.dim(route));
+        }
+        if let Some(ms) = wg.rtt_ms {
+            wg_parts.push(u.green(&format!("{ms} ms")));
+        }
+        if let Some(linger) = &wg.linger {
+            wg_parts.push(format!("{} {linger}", u.dim("linger")));
+        }
+        u.print_status_row(&wg.status, "wireguard", &wg_parts.join(&sep));
+        for issue in &wg.issues {
+            u.print_detail(&wg.status, issue);
+        }
+    }
+
     if report.status != "ok" {
-        let statuses = [
+        let mut statuses = vec![
             cz.status.as_str(),
             sec.status.as_str(),
             tc.status.as_str(),
@@ -1284,6 +1352,9 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
             ag.status.as_str(),
             sys.status.as_str(),
         ];
+        if let Some(wg) = &report.checks.wg {
+            statuses.push(wg.status.as_str());
+        }
         let errors = statuses.iter().filter(|&&s| s == "error").count();
         let warns = statuses.iter().filter(|&&s| s == "warn").count();
         let mut counts = Vec::new();

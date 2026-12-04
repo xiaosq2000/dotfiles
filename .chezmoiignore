@@ -45,12 +45,18 @@ tests
 # are harmless, so they stay addable.
 .ssh/id_*
 !.ssh/id_*.pub
+# Laptop-local WireGuard SSH drop-in managed by `dotfiles host wg`.
+.ssh/config.d/10-dotfiles-wg.conf
 
 # .secrets is a separate, local-only repository that happens to live in $HOME.
 # It must never be managed here and must never reach this public repo. chezmoi
 # would not pick it up on its own, but a stray `chezmoi add ~/.secrets` would,
 # and that mistake is unrecoverable once pushed.
 .secrets
+
+# Local-only WireGuard private keys live under ~/.local/share/dotfiles/wg
+# (0700) and must never be added to this public repository.
+.local/share/dotfiles/wg
 
 # lazy.nvim's lockfile. It cannot be one shared file: lazy rewrites it whenever
 # a machine updates its plugins, and the plugin set is theme-dependent, so a
@@ -101,6 +107,9 @@ tests
 # SKILL.md is plaintext and could deploy, but it tells an agent to read pages
 # that would not be there.
 .agents/skills/machines
+
+# Encrypted WireGuard mesh topology (peer /32 addresses, port, public keys).
+.config/dotfiles/wireguard
 {{ end -}}
 
 {{ if not (or (lookPath "claude") (stat (joinPath .chezmoi.homeDir ".local/share/mise/shims/claude")) (stat (joinPath .chezmoi.homeDir ".claude"))) -}}
@@ -128,6 +137,11 @@ tests
 {{ $vpns := get (index .machines .machine) "vpns" | default list -}}
 {{ if not $vpns -}}
 .config/systemd/user/vpn@.service
+{{ end -}}
+{{ $wg := get (index .machines .machine) "wg" | default false -}}
+{{ if not $wg -}}
+.config/systemd/user/wg.service
+.config/dotfiles/wireguard
 {{ end -}}
 
 # Configuration a machine's bundles do not select, from the `config` lists in

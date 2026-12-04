@@ -42,13 +42,17 @@ assert (
 ), help_res.stdout
 
 host_help = subprocess.run([*CMD, "host", "--help"], text=True, capture_output=True, check=True)
-for sub in ("keymap", "dgpu", "battery", "refresh", "tunnel", "vpn", "logid"):
+for sub in ("keymap", "dgpu", "battery", "refresh", "tunnel", "vpn", "wg", "logid"):
     assert sub in host_help.stdout, host_help.stdout
 assert "fans" not in host_help.stdout, host_help.stdout
 
 vpn_help = subprocess.run([*CMD, "host", "vpn", "--help"], text=True, capture_output=True, check=True)
 for sub in ("status", "on", "off", "toggle", "remember", "forget", "logs"):
     assert sub in vpn_help.stdout, vpn_help.stdout
+
+wg_help = subprocess.run([*CMD, "host", "wg", "--help"], text=True, capture_output=True, check=True)
+for sub in ("status", "init", "bootstrap", "run", "on", "off", "toggle", "restart", "promote", "demote"):
+    assert sub in wg_help.stdout, wg_help.stdout
 
 # 2. Unknown subcommand exits 2.
 bad_res = subprocess.run([*CMD, "no-such-cmd"], text=True, capture_output=True, check=False)
@@ -233,4 +237,263 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     )
     assert sync_dry.returncode == 0, sync_dry.stderr
 
-print(f"ok       Rust dotfiles CLI ({RUST_CLI}): help, doctor --json, loose-key detection, agent status, and completion pass")
+    # WireGuard CLI tests: wg init (canonical path even under non-default XDG_DATA_HOME),
+    # loose private.key detection in doctor, readiness gating on wg on, promote/demote/off lifecycle.
+    import socket, threading, time
+
+    def free_port(kind=socket.SOCK_STREAM):
+        with socket.socket(socket.AF_INET, kind) as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    wg_stub_dir = home / "wg-stubs"
+    wg_stub_dir.mkdir()
+    sample_priv = "+MY09NzXzzA4eiiw6vxb6A67jfY2hh/GWzxbzwj/IUo="
+    sample_pub = "DCOyqJI2iEt7S/jFHow2QvzQozaWxF6rlbr0fkiAnlI="
+    stub_sb = wg_stub_dir / "sing-box"
+    stub_sb.write_text(
+        f'#!/bin/sh\n'
+        f'if [ "$1" = "version" ]; then\n'
+        f'  printf "sing-box version 1.14.3\\n\\nTags: with_gvisor,with_wireguard\\n"\n'
+        f'  exit 0\n'
+        f'fi\n'
+        f'if [ "$1" = "generate" ] && [ "$2" = "wg-keypair" ]; then\n'
+        f'  printf "PrivateKey: {sample_priv}\\nPublicKey: {sample_pub}\\n"\n'
+        f'  exit 0\n'
+        f'fi\nexit 0\n'
+    )
+    stub_sb.chmod(0o755)
+    sc_state = home / "wg-stub-active"
+    stub_sc = wg_stub_dir / "systemctl"
+    stub_sc.write_text(
+        f'#!/bin/sh\n'
+        f'case "$2" in\n'
+        f'  enable) touch "{sc_state}"; exit 0 ;;\n'
+        f'  disable|stop) rm -f "{sc_state}"; exit 0 ;;\n'
+        f'  restart|try-restart) [ -f "{sc_state}" ] && exit 0; exit 0 ;;\n'
+        f'  is-active) if [ -f "{sc_state}" ]; then echo active; exit 0; else echo inactive; exit 3; fi ;;\n'
+        f'  is-enabled) if [ -f "{sc_state}" ]; then echo enabled; exit 0; else echo disabled; exit 1; fi ;;\n'
+        f'  *) exit 0 ;;\n'
+        f'esac\n'
+    )
+    stub_sc.chmod(0o755)
+    alt_xdg_data = home / "alt-xdg-data"
+    wg_env = {
+        **test_env,
+        "PATH": f"{wg_stub_dir}{os.pathsep}{test_env['PATH']}",
+        "XDG_DATA_HOME": str(alt_xdg_data),
+        "DOTFILES_MACHINE": "laptop",
+        "DOTFILES_SING_BOX_BIN": str(stub_sb),
+        "DOTFILES_WG_SSH_USER": "testuser",
+    }
+
+    init_res = subprocess.run(
+        [*CMD, "host", "wg", "init", "--quiet"],
+        env=wg_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert init_res.stdout.strip() == sample_pub, init_res.stdout
+    assert sample_priv not in init_res.stdout and sample_priv not in init_res.stderr
+    # Must land in canonical ~/.local/share/dotfiles/wg even when XDG_DATA_HOME is overridden.
+    wg_dir = home / ".local/share/dotfiles/wg"
+    wg_pk = wg_dir / "private.key"
+    assert not (alt_xdg_data / "dotfiles/wg/private.key").exists()
+    assert (wg_dir.stat().st_mode & 0o777) == 0o700
+    assert (wg_pk.stat().st_mode & 0o777) == 0o600
+
+    # Loose wg/private.key permissions trigger doctor secrets error.
+    wg_pk.chmod(0o644)
+    wg_loose = subprocess.run(
+        [*CMD, "doctor", "--json"],
+        env=test_env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert wg_loose.returncode == 1, wg_loose
+    assert json.loads(wg_loose.stdout)["checks"]["secrets"]["status"] == "error"
+    wg_pk.chmod(0o600)
+
+    # Write synthetic topology.toml with an ephemeral local port.
+    mock_wg_port = free_port(socket.SOCK_STREAM)
+    topo_path = home / ".config/dotfiles/wireguard/topology.toml"
+    topo_path.parent.mkdir(parents=True, exist_ok=True)
+    topo_path.write_text(
+        f'hub = "imrl"\nlisten_port = 28518\nmtu = 1280\nlocal_ssh_port = {mock_wg_port}\n\n'
+        '[peers.imrl]\nrole = "hub"\naddress = "100.64.0.1/32"\n'
+        'public_key = "ECPyqJI2iEt7S/jFHow2QvzQozaWxF6rlbr0fkiAnlI="\n'
+        'endpoint = "127.0.0.1:28518"\n\n'
+        '[peers.workstation]\nrole = "responder"\naddress = "100.64.0.2/32"\n'
+        'public_key = "FCPyqJI2iEt7S/jFHow2QvzQozaWxF6rlbr0fkiAnlI="\n'
+        'ssh_port = 22\npersistent_keepalive = 25\n\n'
+        '[peers.laptop]\nrole = "initiator"\naddress = "100.64.0.3/32"\n'
+        f'public_key = "{sample_pub}"\n'
+    )
+    topo_path.chmod(0o600)
+
+    dropin = home / ".ssh/config.d/10-dotfiles-wg.conf"
+    # Without a live listener on mock_wg_port, `wg on` must fail and NOT publish drop-in.
+    on_not_ready = subprocess.run([*CMD, "host", "wg", "on"], env=wg_env, text=True, capture_output=True, check=False)
+    assert on_not_ready.returncode == 1, on_not_ready
+    assert not dropin.exists(), "wg on must not leave dead 10-dotfiles-wg.conf when listener is not ready"
+
+    # Bind mock listener on mock_wg_port to exercise ready on -> promote -> off -> on -> demote -> off.
+    mock_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    mock_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    mock_listener.bind(("127.0.0.1", mock_wg_port))
+    mock_listener.listen(8)
+    try:
+        subprocess.run([*CMD, "host", "wg", "on"], env=wg_env, text=True, capture_output=True, check=True)
+        assert dropin.is_file(), "wg on must write 10-dotfiles-wg.conf once listener is ready"
+        canary_txt = dropin.read_text()
+        assert "Host workstation-wg\n" in canary_txt and "Host workstation-bulk" not in canary_txt
+
+        # Promote without pinned known_hosts and live SSH must refuse.
+        promo_fail = subprocess.run([*CMD, "host", "wg", "promote"], env=wg_env, text=True, capture_output=True, check=False)
+        assert promo_fail.returncode == 1, promo_fail
+        # Promote with --force succeeds and persists default mode across off -> on.
+        subprocess.run([*CMD, "host", "wg", "promote", "--force"], env=wg_env, text=True, capture_output=True, check=True)
+        default_txt = dropin.read_text()
+        assert "Host workstation-wg workstation\n" in default_txt and "Host workstation-bulk\n" in default_txt
+        subprocess.run([*CMD, "host", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
+        assert not dropin.exists(), "wg off must remove 10-dotfiles-wg.conf"
+        subprocess.run([*CMD, "host", "wg", "on"], env=wg_env, text=True, capture_output=True, check=True)
+        assert "Host workstation-bulk\n" in dropin.read_text(), "promoted mode must persist across off/on"
+        subprocess.run([*CMD, "host", "wg", "demote"], env=wg_env, text=True, capture_output=True, check=True)
+        assert "Host workstation-bulk" not in dropin.read_text()
+        subprocess.run([*CMD, "host", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
+    finally:
+        mock_listener.close()
+
+# 4. Live 3-node loopback `dotfiles host wg run` integration (relay + supervisor lock + hub restart DPD recovery)
+#    when sing-box 1.14+ is present locally.
+real_sb = Path.home() / ".local/share/sbc/bin/sing-box"
+if real_sb.is_file() and os.access(real_sb, os.X_OK):
+    import socket, threading, time
+
+    def free_port_lb(kind=socket.SOCK_STREAM):
+        with socket.socket(socket.AF_INET, kind) as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    target_port = srv.getsockname()[1]
+    srv.listen(8)
+
+    def mock_sshd():
+        while True:
+            try:
+                conn, _ = srv.accept()
+                conn.sendall(b"SSH-2.0-MockDotfilesWg\r\n")
+                data = conn.recv(64)
+                if data:
+                    conn.sendall(b"OK:" + data)
+                conn.close()
+            except OSError:
+                break
+
+    threading.Thread(target=mock_sshd, daemon=True).start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="dotfiles-wg-loopback-") as lb_tmp:
+            lb_root = Path(lb_tmp)
+            hub_udp = free_port_lb(socket.SOCK_DGRAM)
+            lap_tcp = free_port_lb(socket.SOCK_STREAM)
+            node_homes = {}
+            node_envs = {}
+            node_pubs = {}
+            for role_name in ("imrl", "workstation", "laptop"):
+                nh = lb_root / role_name
+                nh.mkdir()
+                node_homes[role_name] = nh
+                nenv = {
+                    **os.environ,
+                    "HOME": str(nh),
+                    "XDG_CONFIG_HOME": str(nh / ".config"),
+                    "XDG_DATA_HOME": str(nh / ".local/share"),
+                    "XDG_STATE_HOME": str(nh / ".local/state"),
+                    "DOTFILES_MACHINE": role_name,
+                    "DOTFILES_SING_BOX_BIN": str(real_sb),
+                }
+                node_envs[role_name] = nenv
+                r = subprocess.run([*CMD, "host", "wg", "init", "--quiet"], env=nenv, text=True, capture_output=True, check=True)
+                node_pubs[role_name] = r.stdout.strip()
+
+            topo_text = (
+                f'hub = "imrl"\nlisten_port = {hub_udp}\nmtu = 1280\nlocal_ssh_port = {lap_tcp}\n\n'
+                f'[peers.imrl]\nrole = "hub"\naddress = "100.64.0.1/32"\npublic_key = "{node_pubs["imrl"]}"\n'
+                f'endpoint = "127.0.0.1:{hub_udp}"\n\n'
+                f'[peers.workstation]\nrole = "responder"\naddress = "100.64.0.2/32"\npublic_key = "{node_pubs["workstation"]}"\n'
+                f'ssh_port = 22\ntarget_ssh_port = {target_port}\npersistent_keepalive = 25\n\n'
+                f'[peers.laptop]\nrole = "initiator"\naddress = "100.64.0.3/32"\npublic_key = "{node_pubs["laptop"]}"\n'
+            )
+            procs = {}
+            try:
+                for role_name in ("imrl", "workstation", "laptop"):
+                    nh = node_homes[role_name]
+                    tp = nh / ".config/dotfiles/wireguard/topology.toml"
+                    tp.parent.mkdir(parents=True, exist_ok=True)
+                    tp.write_text(topo_text)
+                    tp.chmod(0o600)
+                    procs[role_name] = subprocess.Popen(
+                        [*CMD, "host", "wg", "run"],
+                        env=node_envs[role_name],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                    )
+
+                def wait_banner(timeout_s, payload):
+                    deadline = time.monotonic() + timeout_s
+                    while time.monotonic() < deadline:
+                        try:
+                            with socket.create_connection(("127.0.0.1", lap_tcp), timeout=0.6) as conn:
+                                conn.settimeout(0.8)
+                                banner = conn.recv(64)
+                                if b"SSH-2.0-MockDotfilesWg" in banner:
+                                    conn.sendall(payload)
+                                    reply = conn.recv(64)
+                                    if reply == b"OK:" + payload:
+                                        return True
+                        except OSError:
+                            time.sleep(0.3)
+                    return False
+
+                assert wait_banner(8.0, b"HELLO\n"), "initial 3-node dotfiles host wg run relay failed"
+
+                # A second concurrent `wg run` on laptop must fail cleanly without unlinking live state.
+                dup_run = subprocess.run(
+                    [*CMD, "host", "wg", "run"],
+                    env=node_envs["laptop"],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                assert dup_run.returncode != 0, dup_run
+                assert (node_homes["laptop"] / ".local/share/dotfiles/wg/runtime-config.json").is_file()
+
+                # Restart ONLY hub (`imrl`) and verify automatic DPD recovery (~15s).
+                procs["imrl"].terminate()
+                procs["imrl"].communicate(timeout=5)
+                procs["imrl"] = subprocess.Popen(
+                    [*CMD, "host", "wg", "run"],
+                    env=node_envs["imrl"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                assert wait_banner(24.0, b"RECOVERED\n"), "hub restart DPD recovery did not complete within 24s"
+            finally:
+                for pr in procs.values():
+                    pr.terminate()
+                for pr in procs.values():
+                    pr.communicate(timeout=5)
+                for role_name, nh in node_homes.items():
+                    assert not (nh / ".local/share/dotfiles/wg/runtime-config.json").exists(), role_name
+    finally:
+        srv.close()
+
+print(f"ok       Rust dotfiles CLI ({RUST_CLI}): help, doctor --json, loose-key detection, agent status, wg mesh, and completion pass")

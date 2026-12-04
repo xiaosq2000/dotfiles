@@ -28,6 +28,9 @@
 #   vpns                   campus SSL VPN profile ids from `.chezmoidata/vpns.toml`
 #                          available on this host via `dotfiles host vpn` and
 #                          supervised when active by `vpn@<id>.service`
+#   wg                     whether this host participates in the userspace
+#                          sing-box WireGuard mesh via `wg.service` and
+#                          `dotfiles host wg`
 #   virtual                true for non-host fallback/CI profiles (`generic`,
 #                          `container`); grouped separately in the dotfiles TUI
 #   docs                   the machine's page, relative to $HOME; present only
@@ -53,6 +56,7 @@ bundles = ["core", "secrets", "dev", "desktop"]
 sudo = true
 manageSystem = true
 tunnels = ["imrl"]
+wg = true
 docs = ".agents/skills/machines/references/workstation.md"
 # Home is on a local NVMe with room to spare, so pixi's defaults are right.
 [machines.workstation.pixi]
@@ -67,6 +71,7 @@ bundles = ["core", "secrets", "dev", "desktop", "laptop"]
 sudo = true
 manageSystem = true
 vpns = ["um"]
+wg = true
 docs = ".agents/skills/machines/references/laptop.md"
 # One 468 GB volume holds home, the checkout and the environments. Worth
 # watching, but still local and still one filesystem.
@@ -82,6 +87,7 @@ hostnamePattern = "^capios-SYS-420GP-TNR$"
 bundles = ["core", "secrets", "dev"]
 sudo = true
 manageSystem = false
+wg = true
 # Shared and headless: reached over SSH, so no terminal emulator or font cache.
 docs = ".agents/skills/machines/references/imrl.md"
 # Measured 2026-09-18: 31 GB of package cache in home, on a root filesystem 89%

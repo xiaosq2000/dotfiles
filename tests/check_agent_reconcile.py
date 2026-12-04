@@ -57,6 +57,8 @@ assert strict_out["env"]["DISABLE_TELEMETRY"] == "1"
 assert strict_out["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
 assert "Read(~/.custom)" in strict_out["permissions"]["deny"]
 assert "Read(~/.config/chezmoi/key.txt)" in strict_out["permissions"]["deny"]
+assert "Read(~/.local/share/dotfiles/wg/**)" in strict_out["permissions"]["deny"]
+assert "Read(~/.claude/.credentials.json)" not in strict_out["permissions"]["deny"]
 assert "Bash(gh api:*)" in strict_out["permissions"]["ask"]
 assert any(
     h["command"] == AGENTS["hooks"]["key_guard"]
@@ -98,6 +100,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-reconcile-codex-") as tmp:
     fake_home = Path(tmp)
     (fake_home / ".secrets").mkdir(parents=True)
     (fake_home / ".secrets/api.txt").write_text("SECRET\n")
+    (fake_home / ".local/share/dotfiles/wg").mkdir(parents=True)
+    (fake_home / ".local/share/dotfiles/wg/private.key").write_text("WG_KEY\n")
     (fake_home / ".config/chezmoi").mkdir(parents=True)
     (fake_home / ".config/chezmoi/key.txt").write_text("AGE-SECRET-KEY-TEST\n")
     (fake_home / ".claude").mkdir(parents=True)
@@ -150,6 +154,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-reconcile-codex-") as tmp:
         assert fs_rules[glob_pat] == "deny", fs_rules
     assert fs_rules["/etc/ssh/ssh_config.d"] == "deny", fs_rules
     assert fs_rules["~/.secrets"] == "deny", fs_rules
+    assert fs_rules["~/.local/share/dotfiles/wg"] == "deny", fs_rules
     assert fs_rules["~/.config/chezmoi/key.txt"] == "deny", fs_rules
     assert fs_rules["~/.claude/.credentials.json"] == "deny", fs_rules
     assert fs_rules["~/.ssh/custom_deploy_key"] == "deny", fs_rules

@@ -3,6 +3,7 @@ use crate::keymap::{self, KeymapAction, KeymapReport};
 use crate::model::VpnProfileSpec;
 use crate::ui::Ui;
 use crate::vpn::{self, VpnAction, VpnStatusReport};
+use crate::wg::{self, WgAction, WgStatusReport};
 use anyhow::Result;
 use clap::Subcommand;
 use serde::Serialize;
@@ -74,6 +75,11 @@ pub enum HostAction {
     Vpn {
         #[command(subcommand)]
         action: Option<VpnAction>,
+    },
+    /// Manage userspace sing-box WireGuard mesh (wg.service and laptop SSH drop-in)
+    Wg {
+        #[command(subcommand)]
+        action: Option<WgAction>,
     },
     /// Inspect or restart the Logitech HID++ daemon (logid)
     Logid {
@@ -220,6 +226,8 @@ pub struct HostReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vpn: Option<VpnStatusReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub wg: Option<WgStatusReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub logid: Option<LogidStatus>,
     pub system: HostSummary,
 }
@@ -233,33 +241,54 @@ pub fn cmd_host(action: Option<HostAction>) -> Result<i32> {
         HostAction::Refresh { action } => cmd_refresh(action.unwrap_or(RefreshAction::Status)),
         HostAction::Tunnel { action } => cmd_tunnel(action.unwrap_or(TunnelAction::Status)),
         HostAction::Vpn { action } => vpn::cmd_vpn(action),
+        HostAction::Wg { action } => wg::cmd_wg(action),
         HostAction::Logid { action } => cmd_logid(action.unwrap_or(LogidAction::Status)),
     }
 }
 
-fn current_host_inputs() -> (
-    Vec<String>,
-    Vec<String>,
-    Vec<String>,
-    BTreeMap<String, VpnProfileSpec>,
-) {
+struct HostInputs {
+    machine: String,
+    bundles: Vec<String>,
+    tunnels: Vec<String>,
+    vpns: Vec<String>,
+    wg: bool,
+    vpn_catalog: BTreeMap<String, VpnProfileSpec>,
+}
+
+fn current_host_inputs() -> HostInputs {
     load_chezmoi_data()
         .ok()
         .map(|d| {
-            let (bundles, tunnels, vpns) = d
+            let (bundles, tunnels, vpns, wg) = d
                 .machines
                 .get(&d.machine)
-                .map(|m| (m.bundles.clone(), m.tunnels.clone(), m.vpns.clone()))
+                .map(|m| (m.bundles.clone(), m.tunnels.clone(), m.vpns.clone(), m.wg))
                 .unwrap_or_default();
-            (bundles, tunnels, vpns, d.vpns)
+            HostInputs {
+                machine: d.machine,
+                bundles,
+                tunnels,
+                vpns,
+                wg,
+                vpn_catalog: d.vpns,
+            }
         })
-        .unwrap_or_default()
+        .unwrap_or(HostInputs {
+            machine: String::new(),
+            bundles: Vec::new(),
+            tunnels: Vec::new(),
+            vpns: Vec::new(),
+            wg: false,
+            vpn_catalog: BTreeMap::new(),
+        })
 }
 
 pub fn collect_report(
+    machine: &str,
     bundles: &[String],
     tunnels: &[String],
     vpns: &[String],
+    wg_enabled: bool,
     vpn_catalog: &BTreeMap<String, VpnProfileSpec>,
 ) -> HostReport {
     let desktop_selected = bundles.iter().any(|b| b == "desktop");
@@ -271,6 +300,7 @@ pub fn collect_report(
     let refresh = collect_refresh(laptop_selected);
     let tunnel = collect_tunnel(tunnels);
     let vpn = vpn::collect_vpn(vpns, vpn_catalog, false);
+    let wg = wg::collect_wg(machine, wg_enabled, vpns, false);
     let logid = collect_logid(desktop_selected);
     let system = collect_host_summary();
 
@@ -282,6 +312,7 @@ pub fn collect_report(
         refresh,
         tunnel,
         vpn,
+        wg,
         logid,
         system,
     }
@@ -555,8 +586,15 @@ fn collect_logid(desktop_selected: bool) -> Option<LogidStatus> {
 }
 
 fn cmd_status(json_out: bool) -> Result<i32> {
-    let (bundles, tunnels, vpns, vpn_catalog) = current_host_inputs();
-    let report = collect_report(&bundles, &tunnels, &vpns, &vpn_catalog);
+    let inputs = current_host_inputs();
+    let report = collect_report(
+        &inputs.machine,
+        &inputs.bundles,
+        &inputs.tunnels,
+        &inputs.vpns,
+        inputs.wg,
+        &inputs.vpn_catalog,
+    );
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(0);
@@ -703,6 +741,27 @@ fn cmd_status(json_out: bool) -> Result<i32> {
                 .collect();
             u.print_status_row(st, "vpn", &parts.join(&sep));
         }
+    }
+    if let Some(wg) = &report.wg {
+        any = true;
+        let (st, styled) = match wg.state.as_str() {
+            "on" => ("on", u.green("on")),
+            "standby" => ("ok", u.cyan("standby")),
+            "uninitialized" => ("off", u.dim("uninitialized")),
+            "warn" => ("warn", u.yellow("warn")),
+            _ => ("off", u.dim("off")),
+        };
+        let mut parts = vec![styled];
+        if let Some(role) = &wg.role {
+            parts.push(u.dim(role));
+        }
+        if let Some(mode) = &wg.mode {
+            parts.push(u.dim(mode));
+        }
+        if let Some(route) = &wg.route {
+            parts.push(u.dim(route));
+        }
+        u.print_status_row(st, "wg", &parts.join(&sep));
     }
     if let Some(lg) = &report.logid {
         any = true;
@@ -899,7 +958,7 @@ fn resolve_tunnel_targets(explicit: Option<&str>) -> Vec<String> {
     if let Some(t) = explicit {
         return vec![t.to_string()];
     }
-    current_host_inputs().1
+    current_host_inputs().tunnels
 }
 
 pub fn set_tunnel_targets(targets: &[String], enable: bool) -> Result<bool> {
@@ -947,7 +1006,7 @@ fn cmd_tunnel(action: TunnelAction) -> Result<i32> {
     let sep = u.sep();
     match action {
         TunnelAction::Status => {
-            let (_, configured, _, _) = current_host_inputs();
+            let configured = current_host_inputs().tunnels;
             let Some(ts) = collect_tunnel(&configured) else {
                 u.print_status_row("off", "tunnel", &u.dim("no reverse SSH tunnels configured"));
                 return Ok(0);

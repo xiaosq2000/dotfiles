@@ -38,6 +38,7 @@ try:
 except Exception:
     print("private_dot_ssh/")
     print("private_dot_agents/skills/private_machines/references/")
+    print("private_dot_config/dotfiles/private_wireguard/")
 PY
     )
 fi
@@ -45,6 +46,7 @@ if [ "${#PROTECTED[@]}" -eq 0 ]; then
     PROTECTED=(
         private_dot_ssh/
         private_dot_agents/skills/private_machines/references/
+        private_dot_config/dotfiles/private_wireguard/
     )
 fi
 

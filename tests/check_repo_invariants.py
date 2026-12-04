@@ -340,6 +340,8 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
         for v in spec.get("vpns", []):
             if v not in vpns:
                 fail(f"machines.{m_name}: unknown vpn {v!r}")
+        if "wg" in spec and not isinstance(spec["wg"], bool):
+            fail(f"machines.{m_name}.wg must be a boolean")
         pixi = spec.get("pixi", {})
         cache_dir = bool(pixi.get("cacheDir", "").strip())
         detached = bool(pixi.get("detachedEnvironments", "").strip())
@@ -360,6 +362,8 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
         fail("machines.vps must never select the 'secrets' bundle")
     if vps.get("manageSystem", False):
         fail("machines.vps must not enable manageSystem")
+    if vps.get("wg", False):
+        fail("machines.vps must not enable wg")
 
     # Downloads catalog & bundle references.
     dl_catalog = downloads.get("downloads", {})

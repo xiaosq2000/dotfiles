@@ -6,6 +6,7 @@ mod model;
 mod tui;
 mod ui;
 mod vpn;
+mod wg;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
@@ -67,7 +68,7 @@ enum Commands {
         action: AgentAction,
     },
 
-    /// Manage personal host hardware & system controls (keymap, dgpu, battery, refresh, tunnel, vpn, logid)
+    /// Manage personal host hardware & system controls (keymap, dgpu, battery, refresh, tunnel, vpn, wg, logid)
     Host {
         #[command(subcommand)]
         action: Option<host::HostAction>,
