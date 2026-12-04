@@ -3,6 +3,39 @@
 What is left to do, most useful first. Nothing here stops a machine from
 working. Delete an entry once it is done; git keeps the history.
 
+## WireGuard direct access and remote LaTeX preview
+
+Planned on 2026-12-04. Replace the off-campus `mosh` + reverse-tunnel workflow
+and manual PDF `scp` copies with direct L3 WireGuard connectivity between
+`laptop` and `workstation` (anchored on `imrl` over campus LAN or
+`dotfiles host vpn`), native Wayland Zathura forwarding via `waypipe`, and
+Kitty graphics previews over `kitten ssh`.
+
+| Layer | Design decision | Key details |
+| --- | --- | --- |
+| Network hub (`imrl` / `lab-infra`) | Kernel `wg0` hub with pair-isolated forwarding | Use a dedicated RFC 6598 CGNAT `/24` subnet so it never collides with campus, Docker, or residential/hotspot RFC 1918 ranges. Manage `wg0`, IP forwarding, and `DOCKER-USER` rules in `lab-infra` (`services/wireguard/` + `inventory/wireguard-imrl.sops.yaml`), allowing forwarding only per explicit `(client, desktop)` peer pair so labmates can share the hub while remaining L3-isolated. |
+| Personal peers and keys (`chezmoi`) | Host-local root private keys + `dotfiles host wg` | Generate `/etc/wireguard/private.key` (`0600 root:root`) locally on `laptop` and `workstation` so keys never enter Git and stay unreadable to user-space coding agents. Keep public topology metadata in `.chezmoidata/wireguard.toml` and resolve the hub endpoint locally via `ssh -G imrl` (matching `.chezmoidata/vpns.toml`). Route only the WireGuard `/24` (`AllowedIPs`), enable always-on startup, and manage lifecycle/health via `dotfiles host wg` (`init`, `status`, `on`, `off`) and `dotfiles doctor`. Keep `ssh-tunnel@imrl.service` active as a TCP fallback. |
+| Display transport (`waypipe` + SSH) | Fixed Wayland socket + automatic `waypipe recon` | Keep interactive `ssh` delegating to `kitten ssh` (preserving remote-CWD splits, `kitty-scrollback.nvim`, and Kitty graphics). Decouple `waypipe` (`-c zstd=3`, lossless) with SSH `RemoteForward` Unix sockets and helpers under `~/.local/libexec/dotfiles/` that keep a fixed `WAYLAND_DISPLAY` and `--control` pipe on `workstation`, running `waypipe recon` on reconnect so long-lived `tmux` and `herdr` Neovim sessions recover Zathura after multi-hour suspend without restarting. |
+| Viewers (Zathura + Yazi) | Native Wayland Zathura + existing `yazi.nvim` | Update `dot_local/bin/executable_zathura` to force `GDK_BACKEND=x11` under SSH only when `WAYLAND_DISPLAY` is unset, keeping native Wayland HiDPI rendering and bidirectional SyncTeX over `waypipe`. Declare `wireguard-tools`, `waypipe`, and `poppler-utils` in `.chezmoidata/tools.toml`, and reuse existing `yazi` / `yazi.nvim` (`<localleader>-`) for quick PDF and figure previews instead of adding new Neovim image plugins. |
+
+Rollout order:
+
+1. **Stage 1 (`chezmoi`)**: Add `.chezmoidata/wireguard.toml`, declare
+   `wireguard-tools`, `waypipe`, and `poppler-utils` in `.chezmoidata/tools.toml`,
+   implement `dotfiles host wg` and `dotfiles doctor` checks in `cli/`, fix
+   `dot_local/bin/executable_zathura`, and add the fixed-socket `waypipe recon`
+   helpers under `~/.local/libexec/dotfiles/`. Verify with `mise run cli-check`
+   and `mise run check`.
+2. **Stage 2 (`lab-infra`)**: Add the `services/wireguard/` Ansible role,
+   pair-scoped `DOCKER-USER` ACL rules, and SOPS inventory template, then pass
+   offline syntax and repository checks.
+3. **Stage 3 (deployment)**: Run `dotfiles sync` and `dotfiles host wg init` on
+   `laptop` and `workstation`, register their public keys in `lab-infra` and
+   deploy `imrl`, point the primary `workstation` host entry in encrypted
+   `~/.ssh/config` to its WireGuard address (keeping the reverse-tunnel alias as
+   fallback), and verify bidirectional SyncTeX, `<localleader>-` PDF previews,
+   and suspend-reconnect recovery.
+
 ## Trust user hooks in Codex on each machine
 
 Codex skips a user hook until it has been trusted, so on every machine that
