@@ -3,38 +3,36 @@
 What is left to do, most useful first. Nothing here stops a machine from
 working. Delete an entry once it is done; git keeps the history.
 
-## WireGuard direct access and remote LaTeX preview
+## Userspace WireGuard mesh via `sing-box`
 
-Planned on 2026-12-04. Replace the off-campus `mosh` + reverse-tunnel workflow
-and manual PDF `scp` copies with direct L3 WireGuard connectivity between
-`laptop` and `workstation` (anchored on `imrl` over campus LAN or
-`dotfiles host vpn`), native Wayland Zathura forwarding via `waypipe`, and
-Kitty graphics previews over `kitten ssh`.
+Checked on 2026-12-04. Add direct UDP WireGuard connectivity from `laptop` (and
+optionally `sicc`) to `workstation` anchored on `imrl` over campus LAN or
+`dotfiles host vpn`, running entirely in unprivileged userspace via `sing-box`
+1.14+ (`with_wireguard`, `with_gvisor`) with zero `lab-infra`, `sudo`, kernel
+`wg0`, or `DOCKER-USER` changes. Defer `waypipe` and remote PDF viewers until
+the transport layer is deployed.
 
 | Layer | Design decision | Key details |
 | --- | --- | --- |
-| Network hub (`imrl` / `lab-infra`) | Kernel `wg0` hub with pair-isolated forwarding | Use a dedicated RFC 6598 CGNAT `/24` subnet so it never collides with campus, Docker, or residential/hotspot RFC 1918 ranges. Manage `wg0`, IP forwarding, and `DOCKER-USER` rules in `lab-infra` (`services/wireguard/` + `inventory/wireguard-imrl.sops.yaml`), allowing forwarding only per explicit `(client, desktop)` peer pair so labmates can share the hub while remaining L3-isolated. |
-| Personal peers and keys (`chezmoi`) | Host-local root private keys + `dotfiles host wg` | Generate `/etc/wireguard/private.key` (`0600 root:root`) locally on `laptop` and `workstation` so keys never enter Git and stay unreadable to user-space coding agents. Keep public topology metadata in `.chezmoidata/wireguard.toml` and resolve the hub endpoint locally via `ssh -G imrl` (matching `.chezmoidata/vpns.toml`). Route only the WireGuard `/24` (`AllowedIPs`), enable always-on startup, and manage lifecycle/health via `dotfiles host wg` (`init`, `status`, `on`, `off`) and `dotfiles doctor`. Keep `ssh-tunnel@imrl.service` active as a TCP fallback. |
-| Display transport (`waypipe` + SSH) | Fixed Wayland socket + automatic `waypipe recon` | Keep interactive `ssh` delegating to `kitten ssh` (preserving remote-CWD splits, `kitty-scrollback.nvim`, and Kitty graphics). Decouple `waypipe` (`-c zstd=3`, lossless) with SSH `RemoteForward` Unix sockets and helpers under `~/.local/libexec/dotfiles/` that keep a fixed `WAYLAND_DISPLAY` and `--control` pipe on `workstation`, running `waypipe recon` on reconnect so long-lived `tmux` and `herdr` Neovim sessions recover Zathura after multi-hour suspend without restarting. |
-| Viewers (Zathura + Yazi) | Native Wayland Zathura + existing `yazi.nvim` | Update `dot_local/bin/executable_zathura` to force `GDK_BACKEND=x11` under SSH only when `WAYLAND_DISPLAY` is unset, keeping native Wayland HiDPI rendering and bidirectional SyncTeX over `waypipe`. Declare `wireguard-tools`, `waypipe`, and `poppler-utils` in `.chezmoidata/tools.toml`, and reuse existing `yazi` / `yazi.nvim` (`<localleader>-`) for quick PDF and figure previews instead of adding new Neovim image plugins. |
+| Mesh data plane (`sing-box`) | Unprivileged `system = false` WireGuard endpoints | Run `imrl` as hub (`listen_port = 28518`, `Linger=yes`), `workstation` as responder (`persistent_keepalive_interval = 25`, `expose_ports = [22]` -> `direct`), and `laptop` as initiator with a local `direct` TCP inbound (`127.0.0.1:28022` -> `workstation` `:22`). Assign RFC 6598 CGNAT `/32` addresses per node so gVisor routes mesh peers over the tunnel instead of an on-link subnet, enforce `(source_ip_cidr, ip_cidr)` pair rules on the hub, and keep `route.auto_detect_interface = false` (`UNCONN 0.0.0.0` UDP socket) so `laptop` roams seamlessly across `vpn0` and campus LAN without restarts. |
+| Topology and secret boundary (`chezmoi`) | Public `.chezmoidata/wireguard.toml` + masked local keys | Store only non-secret role, RFC 6598 `/32` address, port, and public-key metadata in `.chezmoidata/wireguard.toml`, resolving the hub endpoint locally via `ssh -G imrl` (matching `.chezmoidata/vpns.toml`). Add `.local/share/dotfiles/wg` to `policy.secrets.masked_dirs` in `.chezmoidata/policy.toml` so host-local `private.key` (`0600`) and rendered `runtime.json` (`0600`) stay unreadable to `agent-jail`, `key-guard.py`, and Codex sandboxes without requiring root. |
+| Service and Rust CLI (`cli/src/wg.rs`) | Independent `wg.service` sharing the `sing-box` binary | Manage `private_dot_config/systemd/user/wg.service` (`ExecStart=/usr/bin/env dotfiles host wg run`) via `dotfiles host wg` (`init`, `run`, `status`, `on`, `off`, `restart`), `dotfiles host status`, `dotfiles doctor` (including `Linger=yes` checks on `imrl` and `workstation`), and the TUI. Resolve `~/.local/share/sbc/bin/sing-box` (falling back to `PATH`), generate keys via `sing-box generate wg-keypair`, validate with `sing-box check`, and `exec` `sing-box run`. |
+| Daemon boundary and SSH integration | Separate mesh plane + `ssh-tunnel@imrl` TCP fallback | Keep `wg.service` separate from `sbc.service` (both now and when personal `sbc` is rewritten in Rust inside `dotfiles`, where `sbc-tun` should also exclude campus and `100.64.0.0/10` via `route_exclude_address`) so subscription refreshes, route changes, or TUN toggles never sever active SSH sessions. Keep `dotfiles host vpn` (`vpn0`) and `ssh-tunnel@imrl.service` (`workstation-imrl` on `28080`) unchanged; point `laptop`'s `Host workstation` (and `ControlPath none` `workstation-bulk`) to `127.0.0.1:28022` with `HostKeyAlias workstation` under the existing `dotfiles host vpn ensure` match rule. |
 
 Rollout order:
 
-1. **Stage 1 (`chezmoi`)**: Add `.chezmoidata/wireguard.toml`, declare
-   `wireguard-tools`, `waypipe`, and `poppler-utils` in `.chezmoidata/tools.toml`,
-   implement `dotfiles host wg` and `dotfiles doctor` checks in `cli/`, fix
-   `dot_local/bin/executable_zathura`, and add the fixed-socket `waypipe recon`
-   helpers under `~/.local/libexec/dotfiles/`. Verify with `mise run cli-check`
-   and `mise run check`.
-2. **Stage 2 (`lab-infra`)**: Add the `services/wireguard/` Ansible role,
-   pair-scoped `DOCKER-USER` ACL rules, and SOPS inventory template, then pass
-   offline syntax and repository checks.
-3. **Stage 3 (deployment)**: Run `dotfiles sync` and `dotfiles host wg init` on
-   `laptop` and `workstation`, register their public keys in `lab-infra` and
-   deploy `imrl`, point the primary `workstation` host entry in encrypted
-   `~/.ssh/config` to its WireGuard address (keeping the reverse-tunnel alias as
-   fallback), and verify bidirectional SyncTeX, `<localleader>-` PDF previews,
-   and suspend-reconnect recovery.
+1. **Stage 1 (`chezmoi`)**: Add `.chezmoidata/wireguard.toml`, mask
+   `.local/share/dotfiles/wg` in `.chezmoidata/policy.toml`, add
+   `private_dot_config/systemd/user/wg.service`, and implement `dotfiles host wg`,
+   `dotfiles doctor`, and TUI integration in `cli/`. Verify with
+   `mise run cli-check` and `mise run check`.
+2. **Stage 2 (bootstrap keys)**: Run `dotfiles sync` and `dotfiles host wg init`
+   on `imrl`, `workstation`, and `laptop`, commit their public keys to
+   `.chezmoidata/wireguard.toml`, and sync all three hosts.
+3. **Stage 3 (cutover and verification)**: Enable `wg.service` on `imrl`,
+   `workstation`, and `laptop`, update `workstation` and `workstation-bulk` in
+   encrypted `~/.ssh/config` (keeping `workstation-imrl` as TCP fallback), and
+   verify off-campus `vpn0` auto-connect, bulk `rsync`, and suspend/roam recovery.
 
 ## Trust user hooks in Codex on each machine
 
