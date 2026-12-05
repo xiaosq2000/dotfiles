@@ -448,10 +448,26 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         subprocess.run([*CMD, "host", "wg", "demote"], env=wg_env, text=True, capture_output=True, check=True)
         assert "Host workstation-bulk" not in dropin.read_text()
         subprocess.run([*CMD, "host", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
+
+        # Responder (`workstation`) `wg on` installs `Host laptop laptop-wg` + `Host laptop-bulk` drop-in.
+        topo_path.write_text(
+            topo_path.read_text().replace(
+                f"local_ssh_port = {mock_wg_port}\n",
+                f"local_ssh_port = {mock_wg_port}\nresponder_local_ssh_port = {mock_wg_port}\n",
+            )
+        )
+        ws_wg_env = {**wg_env, "DOTFILES_MACHINE": "workstation"}
+        subprocess.run([*CMD, "host", "wg", "on"], env=ws_wg_env, text=True, capture_output=True, check=True)
+        ws_dropin_txt = dropin.read_text()
+        assert "Host laptop laptop-wg\n" in ws_dropin_txt and "Host laptop-bulk\n" in ws_dropin_txt
+        assert "ConnectTimeout 4\n" in ws_dropin_txt
+        subprocess.run([*CMD, "host", "wg", "off"], env=ws_wg_env, text=True, capture_output=True, check=True)
+        assert not dropin.exists(), "responder wg off must remove 10-dotfiles-wg.conf"
     finally:
         mock_listener.close()
 
-# 4. Live 3-node loopback `dotfiles host wg run` integration (relay + supervisor lock + hub restart DPD recovery)
+# 4. Live 3-node loopback bidirectional `dotfiles host wg run` integration
+#    (workstation -> laptop AND laptop -> workstation + supervisor lock + hub restart DPD recovery)
 #    when sing-box 1.14+ is present locally.
 real_sb = Path.home() / ".local/share/sbc/bin/sing-box"
 if real_sb.is_file() and os.access(real_sb, os.X_OK):
@@ -462,30 +478,36 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
             s.bind(("127.0.0.1", 0))
             return s.getsockname()[1]
 
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", 0))
-    target_port = srv.getsockname()[1]
-    srv.listen(8)
+    def start_mock_sshd(banner_bytes):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.listen(8)
 
-    def mock_sshd():
-        while True:
-            try:
-                conn, _ = srv.accept()
-                conn.sendall(b"SSH-2.0-MockDotfilesWg\r\n")
-                data = conn.recv(64)
-                if data:
-                    conn.sendall(b"OK:" + data)
-                conn.close()
-            except OSError:
-                break
+        def loop():
+            while True:
+                try:
+                    conn, _ = s.accept()
+                    conn.sendall(banner_bytes)
+                    data = conn.recv(64)
+                    if data:
+                        conn.sendall(b"OK:" + data)
+                    conn.close()
+                except OSError:
+                    break
 
-    threading.Thread(target=mock_sshd, daemon=True).start()
+        threading.Thread(target=loop, daemon=True).start()
+        return s, port
+
+    srv, target_port = start_mock_sshd(b"SSH-2.0-MockDotfilesWg\r\n")
+    lap_srv, lap_target_port = start_mock_sshd(b"SSH-2.0-MockLaptopWg\r\n")
     try:
         with tempfile.TemporaryDirectory(prefix="dotfiles-wg-loopback-") as lb_tmp:
             lb_root = Path(lb_tmp)
             hub_udp = free_port_lb(socket.SOCK_DGRAM)
             lap_tcp = free_port_lb(socket.SOCK_STREAM)
+            ws_tcp = free_port_lb(socket.SOCK_STREAM)
             node_homes = {}
             node_envs = {}
             node_pubs = {}
@@ -507,12 +529,14 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
                 node_pubs[role_name] = r.stdout.strip()
 
             topo_text = (
-                f'hub = "imrl"\nlisten_port = {hub_udp}\nmtu = 1280\nlocal_ssh_port = {lap_tcp}\n\n'
+                f'hub = "imrl"\nlisten_port = {hub_udp}\nmtu = 1280\n'
+                f'local_ssh_port = {lap_tcp}\nresponder_local_ssh_port = {ws_tcp}\n\n'
                 f'[peers.imrl]\nrole = "hub"\naddress = "100.64.0.1/32"\npublic_key = "{node_pubs["imrl"]}"\n'
                 f'endpoint = "127.0.0.1:{hub_udp}"\n\n'
                 f'[peers.workstation]\nrole = "responder"\naddress = "100.64.0.2/32"\npublic_key = "{node_pubs["workstation"]}"\n'
                 f'ssh_port = 22\ntarget_ssh_port = {target_port}\npersistent_keepalive = 25\n\n'
                 f'[peers.laptop]\nrole = "initiator"\naddress = "100.64.0.3/32"\npublic_key = "{node_pubs["laptop"]}"\n'
+                f'ssh_port = 22\ntarget_ssh_port = {lap_target_port}\npersistent_keepalive = 25\n'
             )
             procs = {}
             try:
@@ -530,14 +554,14 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
                         text=True,
                     )
 
-                def wait_banner(timeout_s, payload):
+                def wait_banner(port, expected_banner, timeout_s, payload):
                     deadline = time.monotonic() + timeout_s
                     while time.monotonic() < deadline:
                         try:
-                            with socket.create_connection(("127.0.0.1", lap_tcp), timeout=0.6) as conn:
+                            with socket.create_connection(("127.0.0.1", port), timeout=0.6) as conn:
                                 conn.settimeout(0.8)
                                 banner = conn.recv(64)
-                                if b"SSH-2.0-MockDotfilesWg" in banner:
+                                if expected_banner in banner:
                                     conn.sendall(payload)
                                     reply = conn.recv(64)
                                     if reply == b"OK:" + payload:
@@ -546,7 +570,13 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
                             time.sleep(0.3)
                     return False
 
-                assert wait_banner(8.0, b"HELLO\n"), "initial 3-node dotfiles host wg run relay failed"
+                # Exercise workstation -> laptop FIRST (proves laptop's startup DPD registers it on hub).
+                assert wait_banner(ws_tcp, b"SSH-2.0-MockLaptopWg", 8.0, b"FROM_WS\n"), (
+                    "initial workstation -> laptop bidirectional wg relay failed"
+                )
+                assert wait_banner(lap_tcp, b"SSH-2.0-MockDotfilesWg", 8.0, b"HELLO\n"), (
+                    "initial laptop -> workstation wg relay failed"
+                )
 
                 # A second concurrent `wg run` on laptop must fail cleanly without unlinking live state.
                 dup_run = subprocess.run(
@@ -559,7 +589,7 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
                 assert dup_run.returncode != 0, dup_run
                 assert (node_homes["laptop"] / ".local/share/dotfiles/wg/runtime-config.json").is_file()
 
-                # Restart ONLY hub (`imrl`) and verify automatic DPD recovery (~15s).
+                # Restart ONLY hub (`imrl`) and verify automatic DPD recovery (~15s) in BOTH directions.
                 procs["imrl"].terminate()
                 procs["imrl"].communicate(timeout=5)
                 procs["imrl"] = subprocess.Popen(
@@ -569,7 +599,12 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
                     stderr=subprocess.STDOUT,
                     text=True,
                 )
-                assert wait_banner(24.0, b"RECOVERED\n"), "hub restart DPD recovery did not complete within 24s"
+                assert wait_banner(ws_tcp, b"SSH-2.0-MockLaptopWg", 24.0, b"RECOVERED_WS\n"), (
+                    "hub restart DPD recovery (workstation -> laptop) did not complete within 24s"
+                )
+                assert wait_banner(lap_tcp, b"SSH-2.0-MockDotfilesWg", 24.0, b"RECOVERED\n"), (
+                    "hub restart DPD recovery (laptop -> workstation) did not complete within 24s"
+                )
             finally:
                 for pr in procs.values():
                     pr.terminate()
@@ -580,7 +615,9 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
                 for role_name, nh in node_homes.items():
                     assert not (nh / ".local/share/dotfiles/wg/runtime-config.json").exists(), role_name
             assert "connection was refused" not in proc_logs.get("workstation", ""), proc_logs["workstation"]
+            assert "connection was refused" not in proc_logs.get("laptop", ""), proc_logs["laptop"]
     finally:
         srv.close()
+        lap_srv.close()
 
 print(f"ok       Rust dotfiles CLI ({RUST_CLI}): help, doctor --json, loose-key detection, agent status, wg mesh, and completion pass")

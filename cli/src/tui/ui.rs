@@ -1950,6 +1950,30 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                         },
                         p,
                     ));
+                } else if wg.role.as_deref() == Some("responder") && wg.local_ssh_port.is_some() {
+                    if wg.active {
+                        lines.push(kv("SSH Routing", "direct (laptop, laptop-wg, laptop-bulk)", p));
+                        lines.push(kv(
+                            "Drop-In",
+                            if wg.dropin_present {
+                                "~/.ssh/config.d/10-dotfiles-wg.conf (active)"
+                            } else {
+                                "absent (run `dotfiles host wg restart`)"
+                            },
+                            p,
+                        ));
+                    } else {
+                        lines.push(kv("SSH Routing", "inactive (wg.service off)", p));
+                        lines.push(kv(
+                            "Drop-In",
+                            if wg.dropin_present {
+                                "~/.ssh/config.d/10-dotfiles-wg.conf (stale)"
+                            } else {
+                                "absent (wg off)"
+                            },
+                            p,
+                        ));
+                    }
                 }
                 lines.push(kv(
                     "Topology",
