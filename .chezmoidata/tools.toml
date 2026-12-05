@@ -169,9 +169,9 @@ config = [
 ]
 
 [bundles.laptop]
-description = "Laptop mobility: off-campus VPN plugin and battery panel refresh-rate service."
+description = "Laptop mobility: off-campus VPN plugin, loopback SSH ingress, and battery panel refresh-rate service."
 packages = []
-system_packages = ["openconnect-nm"]
+system_packages = ["openconnect-nm", "openssh-server"]
 # The refresh-rate service watches UPower over the system bus and changes mode
 # through mutter over the session bus using system python3 with gi bindings.
 config = [
@@ -303,3 +303,11 @@ apt = ["network-manager-openconnect"]
 dnf = ["NetworkManager-openconnect"]
 pacman = ["networkmanager-openconnect"]
 zypper = ["NetworkManager-openconnect"]
+
+[system_packages.openssh-server]
+description = "OpenSSH server (bound strictly to 127.0.0.1:22 on laptop for WireGuard mesh ingress)"
+probe = ["/usr/sbin/sshd", "/usr/bin/sshd"]
+apt = ["openssh-server"]
+dnf = ["openssh-server"]
+pacman = ["openssh"]
+zypper = ["openssh-server"]
