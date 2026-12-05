@@ -1148,6 +1148,31 @@ fn build_snapshot_inner(live_wg_probe: bool) -> FullSnapshot {
     }
 }
 
+pub fn warning_footer_hint(checks: &DoctorChecks) -> &'static str {
+    let sync_reconcilable = [
+        checks.chezmoi.status.as_str(),
+        checks.toolchain.status.as_str(),
+        checks.shell_git.status.as_str(),
+        checks.agents.status.as_str(),
+        checks.system.status.as_str(),
+    ]
+    .contains(&"warn")
+        || checks
+            .secrets
+            .issues
+            .iter()
+            .any(|i| i.contains("dotfiles sync"))
+        || checks
+            .wg
+            .as_ref()
+            .is_some_and(|w| w.issues.iter().any(|i| i.contains("dotfiles sync")));
+    if sync_reconcilable {
+        "run `dotfiles sync` to reconcile"
+    } else {
+        "inspect findings above"
+    }
+}
+
 pub fn print_doctor_pretty(report: &DoctorReport) {
     let u = crate::ui::Ui::stdout();
     let sep = u.sep();
@@ -1378,7 +1403,7 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
                 "  {} {}  {}",
                 u.yellow(u.glyphs.warn),
                 u.bold_yellow(&summary),
-                u.dim("run `dotfiles sync` to reconcile")
+                u.dim(warning_footer_hint(&report.checks))
             );
         }
     }
@@ -1386,8 +1411,129 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
 
 #[cfg(test)]
 mod tests {
-    use super::find_nested_chezmoidata;
+    use super::{find_nested_chezmoidata, warning_footer_hint};
+    use crate::model::{
+        AgentsCheck, ChezmoiCheck, DoctorChecks, SecretsCheck, ShellGitCheck, SystemCheck,
+        ToolchainCheck, WgDoctorCheck,
+    };
+    use std::collections::BTreeMap;
     use std::fs;
+
+    fn clean_checks() -> DoctorChecks {
+        DoctorChecks {
+            chezmoi: ChezmoiCheck {
+                status: "ok".to_string(),
+                detail: None,
+                machine: Some("laptop".to_string()),
+                description: None,
+                theme: Some("rose-pine-moon".to_string()),
+                bundles: vec![],
+                sudo: true,
+                manage_system: true,
+                source_path: None,
+                drifted_count: 0,
+                drifted: vec![],
+                nested_chezmoidata: vec![],
+            },
+            secrets: SecretsCheck {
+                status: "ok".to_string(),
+                age_identity_present: true,
+                age_identity_mode: Some("0o600".to_string()),
+                loose_ssh_keys: vec![],
+                policy_json_valid: true,
+                issues: vec![],
+            },
+            toolchain: ToolchainCheck {
+                status: "ok".to_string(),
+                pixi: None,
+                mise: None,
+                selected_mise_tools: vec![],
+                missing_mise_shims: vec![],
+                pending_markers: vec![],
+                shadow_dotfiles_bin: None,
+                issues: vec![],
+            },
+            shell_git: ShellGitCheck {
+                status: "ok".to_string(),
+                env_sh: true,
+                git_xdg_config: true,
+                git_diff_algorithm: Some("histogram".to_string()),
+                git_diff_external: None,
+                zoxide: None,
+                sbc_route: None,
+                issues: vec![],
+            },
+            agents: AgentsCheck {
+                status: "ok".to_string(),
+                agent_tools_selected: true,
+                key_guard: true,
+                agent_notify: true,
+                agent_jail_backends: vec![],
+                active_jail: None,
+                agents: BTreeMap::new(),
+                issues: vec![],
+            },
+            system: SystemCheck {
+                status: "ok".to_string(),
+                skipped: false,
+                skip_reason: None,
+                managed_files: 0,
+                drifted_files: vec![],
+                selected_system_packages: vec![],
+                missing_packages: vec![],
+                stale_sbin_files: vec![],
+                stale_system_files: vec![],
+                prune_files: vec![],
+                manifest_path: String::new(),
+                manifest_needs_update: false,
+                needs_initramfs: false,
+                issues: vec![],
+            },
+            wg: None,
+        }
+    }
+
+    #[test]
+    fn warning_footer_hint_distinguishes_runtime_wg_warnings_from_sync_drift() {
+        let mut runtime_only = clean_checks();
+        runtime_only.wg = Some(WgDoctorCheck {
+            status: "warn".to_string(),
+            state: "warn".to_string(),
+            role: Some("initiator".to_string()),
+            route: Some("vpn0".to_string()),
+            hub_reachable: Some(false),
+            linger: None,
+            rtt_ms: None,
+            issues: vec![
+                "hub campus endpoint unreachable over vpn0 (tunnel may be stalled — run `dotfiles host vpn on`, or `dotfiles host vpn off` if off-campus)"
+                    .to_string(),
+            ],
+        });
+        assert_eq!(warning_footer_hint(&runtime_only), "inspect findings above");
+
+        let mut wg_missing_unit = clean_checks();
+        wg_missing_unit.wg = Some(WgDoctorCheck {
+            status: "warn".to_string(),
+            state: "warn".to_string(),
+            role: Some("initiator".to_string()),
+            route: None,
+            hub_reachable: None,
+            linger: None,
+            rtt_ms: None,
+            issues: vec!["~/.config/systemd/user/wg.service missing (run `dotfiles sync`)".to_string()],
+        });
+        assert_eq!(
+            warning_footer_hint(&wg_missing_unit),
+            "run `dotfiles sync` to reconcile"
+        );
+
+        let mut chezmoi_drift = clean_checks();
+        chezmoi_drift.chezmoi.status = "warn".to_string();
+        assert_eq!(
+            warning_footer_hint(&chezmoi_drift),
+            "run `dotfiles sync` to reconcile"
+        );
+    }
 
     #[test]
     fn nested_chezmoidata_detects_nested_worktree_and_ignores_root_and_git() {

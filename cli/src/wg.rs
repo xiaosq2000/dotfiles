@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
@@ -1118,8 +1118,8 @@ fn resolve_hub_udp_endpoint(topo: &WgTopology) -> Result<(String, u16)> {
 }
 
 fn allocate_loopback_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").context("allocate loopback DPD probe port")?;
-    Ok(listener.local_addr()?.port())
+    let sock = UdpSocket::bind("127.0.0.1:0").context("allocate loopback DPD probe UDP port")?;
+    Ok(sock.local_addr()?.port())
 }
 
 /// Build an empirically verified sing-box 1.14+ JSON config for `machine`.
@@ -1234,7 +1234,7 @@ pub fn build_sing_box_config(
                     "tag": "dpd-probe",
                     "listen": "127.0.0.1",
                     "listen_port": probe_port,
-                    "network": "tcp",
+                    "network": "udp",
                     "override_address": hub_ip,
                     "override_port": 9,
                 }],
@@ -1262,7 +1262,7 @@ pub fn build_sing_box_config(
                     "rules": [
                         {
                             "inbound": ["dpd-probe"],
-                            "network": ["tcp"],
+                            "network": ["udp"],
                             "ip_cidr": [hub_peer.address],
                             "port": [9],
                             "action": "route",
@@ -1832,6 +1832,13 @@ pub fn collect_wg(
                     if reach {
                         detail.get_or_insert_with(|| {
                             "hub reachable, but end-to-end WG SSH probe to workstation timed out"
+                                .to_string()
+                        });
+                    } else if campus_vpn_active
+                        || route.as_deref().is_some_and(|r| r.starts_with("vpn"))
+                    {
+                        detail.get_or_insert_with(|| {
+                            "hub campus endpoint unreachable over vpn0 (tunnel may be stalled — run `dotfiles host vpn on`, or `dotfiles host vpn off` if off-campus)"
                                 .to_string()
                         });
                     } else {
@@ -2585,7 +2592,9 @@ fn terminate_child(child: &mut Child) {
 
 fn poke_dpd_probe(port: u16) {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+    if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
+        let _ = sock.send_to(&[0u8], addr);
+    }
 }
 
 struct SingBoxInstance {
@@ -3387,7 +3396,9 @@ mod tests {
             ws["endpoints"][0]["peers"][0]["persistent_keepalive_interval"],
             json!(25)
         );
+        assert_eq!(ws["inbounds"][0]["network"], json!("udp"));
         assert_eq!(ws["route"]["rules"][0]["inbound"], json!(["dpd-probe"]));
+        assert_eq!(ws["route"]["rules"][0]["network"], json!(["udp"]));
         assert_eq!(
             ws["route"]["rules"][1]["source_ip_cidr"],
             json!(["100.64.0.1/32"])

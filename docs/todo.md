@@ -3,29 +3,26 @@
 What is left to do, most useful first. Nothing here stops a machine from
 working. Delete an entry once it is done; git keeps the history.
 
-## Roll out userspace WireGuard mesh (Stages 2–3)
+## Remote Wayland PDF preview over WireGuard (`waypipe` + Zathura)
 
-Stage 1 (`cli-v0.7.0`, `wg.service`, `masked_dirs` closure, `dotfiles host wg`,
-`doctor`, and TUI) is implemented. Defer `waypipe` and remote PDF viewers until
-the mesh is active and cut over.
+Checked on 2026-12-05. The userspace WireGuard mesh (`dotfiles host wg`) is
+deployed across `laptop`, `imrl`, and `workstation`. Once `laptop` promotes
+`workstation` to default (`dotfiles host wg promote`), layer remote LaTeX PDF
+preview on top:
 
-After merging and tagging `cli-v0.7.0`:
-
-1. **Sync `imrl` and `workstation`**: run `dotfiles sync --update` on both hosts
-   so `~/.local/share/dotfiles/wg` (`0700`) is masked and `dotfiles` `0.7.0` is
-   installed.
-2. **Bootstrap and enable canary on `laptop`**: run
-   `dotfiles sync --update && dotfiles host wg bootstrap && dotfiles host wg on`
-   (collects public keys over SSH while private keys remain local, encrypts
-   `topology.toml` via `chezmoi`, enables `wg.service` on `imrl` and
-   `workstation`, pins `workstation`'s host key, and writes `canary`
-   `~/.ssh/config.d/10-dotfiles-wg.conf`). Commit and push the encrypted
-   `private_dot_config/dotfiles/private_wireguard/encrypted_private_topology.toml.age`.
-3. **Dual-path acceptance and promote**: validate `ssh -o ControlPath=none workstation-wg`
-   alongside `workstation-imrl` on campus LAN, off-campus `vpn0` auto-connect,
-   bulk `rsync`, `sbc` route switches, and `imrl` `wg.service` restart (~15 s
-   recovery), then run `dotfiles host wg promote` on `laptop` (revert anytime
-   with `dotfiles host wg demote` or `dotfiles host wg off`).
+- **Display transport (`waypipe` + SSH)**: Keep interactive `ssh` delegating to
+  `kitten ssh` (preserving remote-CWD splits, `kitty-scrollback.nvim`, and Kitty
+  graphics). Decouple `waypipe` (`-c zstd=3`, lossless) with SSH
+  `RemoteForward` Unix sockets and helpers under `~/.local/libexec/dotfiles/`
+  that maintain a fixed `WAYLAND_DISPLAY` and `--control` pipe on
+  `workstation`, running `waypipe recon` on reconnect so long-lived `tmux` and
+  `herdr` Neovim sessions survive multi-hour suspend without restarting.
+- **Viewers (Zathura + Yazi)**: Update `dot_local/bin/executable_zathura` to
+  force `GDK_BACKEND=x11` under SSH only when `WAYLAND_DISPLAY` is unset
+  (keeping native Wayland HiDPI rendering and bidirectional SyncTeX over
+  `waypipe`), declare `waypipe` and `poppler-utils` in
+  `.chezmoidata/tools.toml`, and reuse existing `yazi` / `yazi.nvim`
+  (`<localleader>-`) for quick PDF and figure previews.
 
 ## Trust user hooks in Codex on each machine
 
