@@ -1,6 +1,6 @@
 use crate::doctor::{
-    build_snapshot, home_dir, inspect_system_plan, load_chezmoi_data, print_doctor_pretty,
-    run_capture, which,
+    build_doctor_snapshot, build_snapshot, home_dir, inspect_system_plan, load_chezmoi_data,
+    print_doctor_pretty, run_capture, which,
 };
 use crate::model::SystemCheck;
 use crate::ui::{Spinner, Ui, format_duration};
@@ -105,7 +105,7 @@ pub fn exec_helper(name: &str, args: &[String]) -> Result<i32> {
 
 pub fn cmd_doctor(json_out: bool) -> Result<i32> {
     let spinner = (!json_out).then(|| Spinner::start("Checking host health..."));
-    let snap = build_snapshot();
+    let snap = build_doctor_snapshot();
     if let Some(s) = spinner {
         s.finish();
     }

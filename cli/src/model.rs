@@ -67,6 +67,8 @@ pub struct MachineSpec {
     pub tunnels: Vec<String>,
     #[serde(default)]
     pub vpns: Vec<String>,
+    #[serde(default)]
+    pub wg: bool,
     #[serde(rename = "virtual", default)]
     pub is_virtual: bool,
     #[serde(default)]
@@ -287,6 +289,25 @@ pub struct DoctorChecks {
     pub shell_git: ShellGitCheck,
     pub agents: AgentsCheck,
     pub system: SystemCheck,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wg: Option<WgDoctorCheck>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WgDoctorCheck {
+    pub status: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hub_reachable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub linger: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    pub issues: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

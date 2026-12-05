@@ -2553,6 +2553,35 @@ fn resolve_ssh_campus_endpoint(ssh_alias: &str) -> Option<String> {
     Some(format!("{host}:{port}"))
 }
 
+pub fn has_active_campus_vpn(vpns: &[String]) -> bool {
+    if vpns.is_empty() {
+        return false;
+    }
+    let catalog = builtin_catalog();
+    if let Some(report) = collect_vpn(vpns, &catalog, false) {
+        return report
+            .entries
+            .iter()
+            .any(|e| e.nm_state.as_deref() == Some("activated"));
+    }
+    false
+}
+
+pub fn resolve_ssh_campus_endpoint_pub(ssh_alias: &str) -> Option<String> {
+    resolve_ssh_campus_endpoint(ssh_alias)
+}
+
+pub fn is_fast_path_ready(target: Option<&str>) -> bool {
+    try_ensure_fast_path(target)
+}
+
+pub fn ensure_campus_for_wg(target: Option<&str>, probe: Option<String>) -> Result<i32> {
+    cmd_vpn(Some(VpnAction::Ensure {
+        target: target.map(str::to_string),
+        probe,
+    }))
+}
+
 fn route_uses_physical_lan(host: &str) -> bool {
     if which("ip").is_none() {
         return false;
@@ -2786,6 +2815,7 @@ fn connect_profile_unlocked(
         st.last_verified_epoch = verified;
         st.detail = None;
     });
+    crate::wg::try_restart_wg_if_active();
     Ok(rtt)
 }
 
@@ -2962,6 +2992,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                                     st.last_verified_epoch = Some(now_epoch());
                                     st.detail = None;
                                 });
+                                crate::wg::try_restart_wg_if_active();
                                 continue;
                             }
                             inplace_attempts += 1;
@@ -3627,6 +3658,7 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                         st.last_verified_epoch = Some(now_epoch());
                         st.detail = None;
                     });
+                    crate::wg::try_restart_wg_if_active();
                     return Ok(0);
                 }
                 let _ = disconnect_nm(&profile.name);

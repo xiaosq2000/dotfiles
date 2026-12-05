@@ -351,6 +351,9 @@ fn handle_key(
         KeyCode::Char('R') if app.tab == Tab::Host => {
             reload_host_control_in_tui(app, refresh_rx);
         }
+        KeyCode::Char('m') if app.tab == Tab::Host => {
+            toggle_wg_mode_in_tui(app);
+        }
         KeyCode::Char('e') if app.tab == Tab::Host => {
             edit_host_config_in_tui(app);
         }
@@ -368,20 +371,21 @@ fn handle_key(
 
 fn refresh_host_inline(app: &mut App) {
     let bundles = app.snapshot.report.checks.chezmoi.bundles.clone();
-    let (tunnels, vpns, vpn_catalog) = app
+    let (machine, tunnels, vpns, wg_enabled, vpn_catalog) = app
         .snapshot
         .data
         .as_ref()
         .map(|d| {
-            let (t, v) = d
+            let (t, v, w) = d
                 .machines
                 .get(&d.machine)
-                .map(|m| (m.tunnels.clone(), m.vpns.clone()))
+                .map(|m| (m.tunnels.clone(), m.vpns.clone(), m.wg))
                 .unwrap_or_default();
-            (t, v, d.vpns.clone())
+            (d.machine.clone(), t, v, w, d.vpns.clone())
         })
         .unwrap_or_default();
-    app.snapshot.host = host::collect_report(&bundles, &tunnels, &vpns, &vpn_catalog);
+    app.snapshot.host =
+        host::collect_report(&machine, &bundles, &tunnels, &vpns, wg_enabled, &vpn_catalog);
 }
 
 fn activate_host_control_in_tui(
@@ -565,6 +569,43 @@ fn activate_host_control_in_tui(
                 });
             }
         }
+        HostControlKind::Wg => {
+            if app.refreshing {
+                return;
+            }
+            let Some(wg) = &app.snapshot.host.wg else {
+                return;
+            };
+            if wg.state == "uninitialized" {
+                app.status_msg = Some(
+                    "WireGuard uninitialized: run `dotfiles host wg bootstrap` on laptop."
+                        .to_string(),
+                );
+                return;
+            }
+            let enable = !(wg.active || matches!(wg.service_state.as_str(), "activating" | "reloading"));
+            app.refreshing = true;
+            app.status_msg = Some(if enable {
+                "Enabling WireGuard mesh (wg.service)...".to_string()
+            } else {
+                "Disabling WireGuard mesh (wg.service)...".to_string()
+            });
+            let (tx, rx) = mpsc::channel();
+            *refresh_rx = Some(rx);
+            thread::spawn(move || {
+                let ok = matches!(crate::wg::set_wg_inline(enable), Ok(true));
+                let msg = if ok {
+                    if enable {
+                        "WireGuard mesh: ON".to_string()
+                    } else {
+                        "WireGuard mesh: OFF (fallback active)".to_string()
+                    }
+                } else {
+                    "Failed to toggle wg.service (run `dotfiles host wg status`).".to_string()
+                };
+                let _ = tx.send((build_snapshot(), Some(msg)));
+            });
+        }
         HostControlKind::Logid => {
             app.pending_action = Some(PendingAction::RunCommand {
                 label: format!("sudo systemctl restart {}", host::LOGID_UNIT),
@@ -626,6 +667,24 @@ fn reload_host_control_in_tui(
                 let _ = tx.send((build_snapshot(), Some(msg)));
             });
         }
+        HostControlKind::Wg => {
+            if app.refreshing {
+                return;
+            }
+            app.refreshing = true;
+            app.status_msg = Some("Restarting WireGuard mesh (wg.service)...".to_string());
+            let (tx, rx) = mpsc::channel();
+            *refresh_rx = Some(rx);
+            thread::spawn(move || {
+                let ok = matches!(crate::wg::restart_wg_inline(), Ok(true));
+                let msg = if ok {
+                    "Restarted wg.service.".to_string()
+                } else {
+                    "Failed to restart wg.service.".to_string()
+                };
+                let _ = tx.send((build_snapshot(), Some(msg)));
+            });
+        }
         HostControlKind::Logid => {
             app.pending_action = Some(PendingAction::RunCommand {
                 label: format!("sudo systemctl restart {}", host::LOGID_UNIT),
@@ -641,6 +700,31 @@ fn reload_host_control_in_tui(
         HostControlKind::Dgpu | HostControlKind::Battery | HostControlKind::Vpn => {
             refresh_host_inline(app);
             app.status_msg = Some("Refreshed host hardware telemetry.".to_string());
+        }
+    }
+}
+
+fn toggle_wg_mode_in_tui(app: &mut App) {
+    if app.host_controls.get(app.host_idx) != Some(&HostControlKind::Wg) {
+        return;
+    }
+    let Some(wg) = &app.snapshot.host.wg else {
+        return;
+    };
+    if wg.role.as_deref() != Some("initiator") {
+        app.status_msg = Some("Canary/default mode switching applies on initiator hosts (laptop).".to_string());
+        return;
+    }
+    match crate::wg::toggle_wg_mode_inline() {
+        Ok((true, next_mode)) => {
+            refresh_host_inline(app);
+            app.status_msg = Some(format!("WireGuard routing mode: {next_mode}."));
+        }
+        _ => {
+            app.status_msg = Some(
+                "Mode switch failed (ensure host key pinned & tunnel healthy, or run `dotfiles host wg promote`)."
+                    .to_string(),
+            );
         }
     }
 }

@@ -72,17 +72,69 @@ GLOB_CHARS = re.compile(r"[*?\[{]")
 AGE_KEY_BASENAME = re.compile(r"^key(?:$|[._-]|[*?\[{])")
 
 # Local credential stores and agent auth files that agents must never read.
-CREDENTIAL_PATTERNS = (
-    (re.compile(r"(?<![\w.-])\.secrets(?![\w.-])"), "it names the local ~/.secrets directory"),
-    (re.compile(r"(?<![\w.-])\.config/gh/hosts[^\s\"'`;|&<>()]*"), "it names GitHub CLI credentials (~/.config/gh/hosts.yml)"),
-    (re.compile(r"(?<![\w.-])\.aws/credentials(?![\w.-])"), "it names AWS credentials (~/.aws/credentials)"),
-    (re.compile(r"(?<![\w.-])\.netrc(?![\w.-])"), "it names ~/.netrc credentials"),
-    (re.compile(r"(?<![\w.-])\.git-credentials(?![\w.-])"), "it names ~/.git-credentials"),
-    (re.compile(r"(?<![\w.-])(?:cache/)?\.?huggingface/token(?![\w.-])"), "it names a Hugging Face token"),
-    (re.compile(r"(?<![\w.-])\.claude/\.credentials\.json(?![\w.-])"), "it names Claude Code credentials"),
-    (re.compile(r"(?<![\w.-])\.codex/auth\.json(?![\w.-])"), "it names Codex credentials"),
-    (re.compile(r"(?<![\w.-])\.pi/agent/auth\.json(?![\w.-])"), "it names Pi credentials"),
+# Dynamically incorporates policy.secrets.masked_dirs / masked_files from
+# ~/.config/dotfiles/policy.json alongside fail-closed embedded defaults.
+DEFAULT_MASKED_DIRS = (
+    ".secrets",
+    ".local/share/dotfiles/vpn",
+    ".local/share/um-vpn",
+    ".local/share/dotfiles/wg",
 )
+DEFAULT_MASKED_FILES = (
+    ".aws/credentials",
+    ".netrc",
+    ".git-credentials",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".huggingface/token",
+    ".cache/huggingface/token",
+    ".claude/.credentials.json",
+    ".codex/auth.json",
+    ".pi/agent/auth.json",
+)
+
+
+def _build_credential_patterns(policy):
+    patterns = [
+        (re.compile(r"(?<![\w.-])\.config/gh/hosts[^\s\"'`;|&<>()]*"), "it names GitHub CLI credentials (~/.config/gh/hosts.yml)"),
+        (re.compile(r"(?<![\w.-])(?:cache/)?\.?huggingface/token(?![\w.-])"), "it names a Hugging Face token"),
+    ]
+    seen_dirs = set()
+    age_id = (policy.get("age_identity") or ".config/chezmoi/key.txt").strip("/")
+    for rel in list(DEFAULT_MASKED_DIRS) + list(policy.get("masked_dirs") or []):
+        if not isinstance(rel, str):
+            continue
+        norm = rel.strip("/")
+        if not norm or norm in seen_dirs:
+            continue
+        seen_dirs.add(norm)
+        escaped = re.escape(norm)
+        reason = f"it names the masked secret directory (~/{norm})"
+        patterns.append((re.compile(rf"(?<![\w.-]){escaped}(?![\w.-])"), reason))
+        if norm.startswith(".local/share/"):
+            sub = re.escape(norm[len(".local/share/"):])
+            patterns.append((
+                re.compile(rf"(?<![\w.-])(?:\$XDG_DATA_HOME|\$\{{XDG_DATA_HOME\}}|XDG_DATA_HOME)/{sub}(?![\w.-])"),
+                reason,
+            ))
+
+    seen_files = set()
+    for rel in list(DEFAULT_MASKED_FILES) + list(policy.get("masked_files") or []):
+        if not isinstance(rel, str):
+            continue
+        norm = rel.strip("/")
+        if not norm or norm == age_id or norm in seen_files:
+            continue
+        seen_files.add(norm)
+        escaped = re.escape(norm)
+        patterns.append((
+            re.compile(rf"(?<![\w.-]){escaped}(?![\w.-])"),
+            f"it names the masked secret file (~/{norm})",
+        ))
+    return tuple(patterns)
+
+
+CREDENTIAL_PATTERNS = _build_credential_patterns(_POLICY)
 
 # Vault CLI subcommands that print stored secrets (including the age identity).
 _raw_vault = _POLICY.get("vault_read_commands")

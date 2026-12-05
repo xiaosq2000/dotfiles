@@ -127,6 +127,13 @@ class SecretHooks(unittest.TestCase):
         self.write(path, "Host example\n")
         self.git("add", path)
         self.assert_blocked(self.run_staged(), "no age ciphertext header")
+        self.git("rm", "--cached", path)
+        wg_plain = "private_dot_config/dotfiles/private_wireguard/private_topology.toml"
+        self.write(wg_plain, 'hub = "imrl"\n')
+        self.git("add", wg_plain)
+        self.assert_blocked(self.run_staged(), "must be an encrypted_")
+        # Also verify fallback protected dirs when tomllib is absent (Python 3.10 on imrl).
+        self.assertIn("private_dot_config/dotfiles/private_wireguard/", check._DEFAULT_PROTECTED)
 
     def test_age_identity_and_home_path(self):
         self.write("notes.txt", "AGE-SECRET-KEY-1" + "Q" * 58 + "\n")

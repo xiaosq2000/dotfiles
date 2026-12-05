@@ -4,7 +4,7 @@
 #   - key-guard.py (private_dot_agents/hooks/executable_key-guard.py)
 #   - Git secret hooks (.github/scripts/check-encrypted.sh and check-secrets.py)
 #
-# Checked on 2026-11-23.
+# Checked on 2026-12-05.
 
 [policy.repo]
 # Source paths (relative to chezmoi source root) where every tracked file MUST
@@ -12,6 +12,7 @@
 protected_source_dirs = [
     "private_dot_ssh/",
     "private_dot_agents/skills/private_machines/references/",
+    "private_dot_config/dotfiles/private_wireguard/",
 ]
 # Narrow allowlist for files containing placeholder /home/<name>/ paths.
 home_path_exceptions = [
@@ -34,6 +35,7 @@ masked_dirs = [
     ".secrets",
     ".local/share/dotfiles/vpn",
     ".local/share/um-vpn",
+    ".local/share/dotfiles/wg",
 ]
 # ~/.config/gh/hosts.yml stays readable inside agent-jail so `gh pr` / `gh run`
 # work out of the box; key-guard.py, Codex gh.rules, and Claude deny rules

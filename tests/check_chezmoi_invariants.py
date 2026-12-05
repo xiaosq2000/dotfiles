@@ -33,7 +33,10 @@ FORBIDDEN_MANAGED_PREFIXES = (
     ".ssh/id_ed25519",
     ".ssh/id_rsa",
     ".ssh/config",
+    ".ssh/config.d/10-dotfiles-wg.conf",
     ".agents/skills/machines",
+    ".local/share/dotfiles/wg",
+    ".config/dotfiles/wireguard",
 )
 
 
@@ -100,6 +103,11 @@ def main() -> int:
                     assert target != bad and not target.startswith(bad + "/"), (
                         f"machine={machine}: forbidden target {target!r} is managed by chezmoi"
                     )
+            has_wg_unit = ".config/systemd/user/wg.service" in managed
+            want_wg_unit = bool(machines[machine].get("wg", False))
+            assert has_wg_unit == want_wg_unit, (
+                f"machine={machine}: wg.service managed={has_wg_unit}, expected {want_wg_unit}"
+            )
 
         # 3. Verify run_onchange_before_00-age-identity.sh.tmpl re-renders when rbw arrives
         #    and exits 0 both without rbw and with a locked Bitwarden vault.
@@ -147,6 +155,27 @@ def main() -> int:
         )
         assert res_locked.returncode == 0, f"age-identity before-script failed on locked vault: {res_locked.stderr}"
         assert not (home / secrets["ageIdentity"]).exists()
+
+        # 4. Verify run_before_05-masked-dirs.sh.tmpl pre-creates 0700 ~/.local/share/dotfiles/wg
+        #    on wg-enabled hosts and then renders to empty string once converged.
+        wg_before_tmpl = ROOT / ".chezmoiscripts/run_before_05-masked-dirs.sh.tmpl"
+        render_wg = subprocess.check_output(
+            base_cmd
+            + ["--override-data", json.dumps({"machine": "workstation"}), "execute-template", "--file", str(wg_before_tmpl)],
+            env=env,
+            text=True,
+        )
+        assert render_wg.strip(), "run_before_05-masked-dirs.sh.tmpl should render when wg dir is absent"
+        subprocess.run(["sh", "-s"], input=render_wg, env=env, text=True, check=True)
+        wg_dir = home / ".local/share/dotfiles/wg"
+        assert wg_dir.is_dir() and (wg_dir.stat().st_mode & 0o777) == 0o700, oct(wg_dir.stat().st_mode)
+        render_wg_after = subprocess.check_output(
+            base_cmd
+            + ["--override-data", json.dumps({"machine": "workstation"}), "execute-template", "--file", str(wg_before_tmpl)],
+            env=env,
+            text=True,
+        )
+        assert render_wg_after.strip() == "", f"run_before_05 should converge to empty: {render_wg_after!r}"
 
     print("Chezmoi behavioral invariants (config encryption placement, keyless managed, age-identity fail-open) passed.")
     return 0

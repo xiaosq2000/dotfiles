@@ -3,6 +3,30 @@
 What is left to do, most useful first. Nothing here stops a machine from
 working. Delete an entry once it is done; git keeps the history.
 
+## Roll out userspace WireGuard mesh (Stages 2–3)
+
+Stage 1 (`cli-v0.7.0`, `wg.service`, `masked_dirs` closure, `dotfiles host wg`,
+`doctor`, and TUI) is implemented. Defer `waypipe` and remote PDF viewers until
+the mesh is active and cut over.
+
+After merging and tagging `cli-v0.7.0`:
+
+1. **Sync `imrl` and `workstation`**: run `dotfiles sync --update` on both hosts
+   so `~/.local/share/dotfiles/wg` (`0700`) is masked and `dotfiles` `0.7.0` is
+   installed.
+2. **Bootstrap and enable canary on `laptop`**: run
+   `dotfiles sync --update && dotfiles host wg bootstrap && dotfiles host wg on`
+   (collects public keys over SSH while private keys remain local, encrypts
+   `topology.toml` via `chezmoi`, enables `wg.service` on `imrl` and
+   `workstation`, pins `workstation`'s host key, and writes `canary`
+   `~/.ssh/config.d/10-dotfiles-wg.conf`). Commit and push the encrypted
+   `private_dot_config/dotfiles/private_wireguard/encrypted_private_topology.toml.age`.
+3. **Dual-path acceptance and promote**: validate `ssh -o ControlPath=none workstation-wg`
+   alongside `workstation-imrl` on campus LAN, off-campus `vpn0` auto-connect,
+   bulk `rsync`, `sbc` route switches, and `imrl` `wg.service` restart (~15 s
+   recovery), then run `dotfiles host wg promote` on `laptop` (revert anytime
+   with `dotfiles host wg demote` or `dotfiles host wg off`).
+
 ## Trust user hooks in Codex on each machine
 
 Codex skips a user hook until it has been trusted, so on every machine that

@@ -18,6 +18,7 @@ declared under `machines.<host>.vpns` in `.chezmoidata/machines.toml`):
 */ -}}
 {{- $m := index .machines .machine -}}
 {{- $hasLaptop := has "laptop" $m.bundles -}}
+{{- $hasWg := get $m "wg" | default false -}}
 {{- $tunnels := get $m "tunnels" | default list -}}
 {{- range $t := $tunnels -}}
 {{-   if not (regexMatch "^[A-Za-z0-9._-]+$" $t) -}}
@@ -35,62 +36,119 @@ declared under `machines.<host>.vpns` in `.chezmoidata/machines.toml`):
 {{- end -}}
 {{- $statePath := joinPath .chezmoi.homeDir ".local/state/dotfiles/user-units.state" -}}
 {{- $vpnDataDir := joinPath .chezmoi.homeDir ".local/share/dotfiles/vpn" -}}
+{{- $wgDataDir := joinPath .chezmoi.homeDir ".local/share/dotfiles/wg" -}}
 {{- $userUnitDir := joinPath .chezmoi.homeDir ".config/systemd/user" -}}
 {{- $wantsDir := joinPath $userUnitDir "default.target.wants" -}}
 {{- $tunnelTemplateSrc := joinPath .chezmoi.sourceDir "private_dot_config/systemd/user/ssh-tunnel@.service" -}}
 {{- $tunnelTemplateContent := include $tunnelTemplateSrc -}}
 {{- $vpnTemplateSrc := joinPath .chezmoi.sourceDir "private_dot_config/systemd/user/vpn@.service" -}}
 {{- $vpnTemplateContent := include $vpnTemplateSrc -}}
+{{- $wgUnitSrc := joinPath .chezmoi.sourceDir "private_dot_config/systemd/user/wg.service" -}}
+{{- $wgUnitContent := include $wgUnitSrc -}}
+{{- $wgTopologySrc := joinPath .chezmoi.sourceDir "private_dot_config/dotfiles/private_wireguard/encrypted_private_topology.toml.age" -}}
 {{- $expectedLines := list "# Managed by dotfiles (user systemd units)" -}}
+{{- $expectedRefreshLines := list -}}
+{{- $expectedTunnelLines := list -}}
+{{- $expectedVpnLines := list -}}
+{{- $expectedWgLines := list -}}
 {{- if $hasLaptop -}}
-{{-   $expectedLines = append $expectedLines (printf "refresh-unit=%s" (include "private_dot_config/systemd/user/refresh-rate-on-power.service" | sha256sum)) -}}
-{{-   $expectedLines = append $expectedLines (printf "refresh-helper=%s" (include "dot_local/libexec/dotfiles/executable_refresh-rate-on-power" | sha256sum)) -}}
+{{-   $expectedRefreshLines = append $expectedRefreshLines (printf "refresh-unit=%s" (include "private_dot_config/systemd/user/refresh-rate-on-power.service" | sha256sum)) -}}
+{{-   $expectedRefreshLines = append $expectedRefreshLines (printf "refresh-helper=%s" (include "dot_local/libexec/dotfiles/executable_refresh-rate-on-power" | sha256sum)) -}}
+{{-   $expectedLines = concat $expectedLines $expectedRefreshLines -}}
 {{- end -}}
 {{- if $tunnels -}}
-{{-   $expectedLines = append $expectedLines (printf "tunnel-unit=%s" ($tunnelTemplateContent | sha256sum)) -}}
-{{-   $expectedLines = append $expectedLines (printf "ssh-config=%s" (include "private_dot_ssh/encrypted_private_config.age" | sha256sum)) -}}
+{{-   $expectedTunnelLines = append $expectedTunnelLines (printf "tunnel-unit=%s" ($tunnelTemplateContent | sha256sum)) -}}
+{{-   $expectedTunnelLines = append $expectedTunnelLines (printf "ssh-config=%s" (include "private_dot_ssh/encrypted_private_config.age" | sha256sum)) -}}
 {{-   range $t := $tunnels -}}
-{{-     $expectedLines = append $expectedLines (printf "tunnel=%s" $t) -}}
+{{-     $expectedTunnelLines = append $expectedTunnelLines (printf "tunnel=%s" $t) -}}
 {{-   end -}}
+{{-   $expectedLines = concat $expectedLines $expectedTunnelLines -}}
 {{- end -}}
 {{- if $vpns -}}
-{{-   $expectedLines = append $expectedLines (printf "vpn-unit=%s" ($vpnTemplateContent | sha256sum)) -}}
-{{-   $expectedLines = append $expectedLines (printf "vpns-config=%s" (include ".chezmoidata/vpns.toml" | sha256sum)) -}}
+{{-   $expectedVpnLines = append $expectedVpnLines (printf "vpn-unit=%s" ($vpnTemplateContent | sha256sum)) -}}
+{{-   $expectedVpnLines = append $expectedVpnLines (printf "vpns-config=%s" (include ".chezmoidata/vpns.toml" | sha256sum)) -}}
 {{-   range $v := $vpns -}}
-{{-     $expectedLines = append $expectedLines (printf "vpn=%s" $v) -}}
+{{-     $expectedVpnLines = append $expectedVpnLines (printf "vpn=%s" $v) -}}
 {{-   end -}}
+{{-   $expectedLines = concat $expectedLines $expectedVpnLines -}}
+{{- end -}}
+{{- if $hasWg -}}
+{{-   $expectedWgLines = append $expectedWgLines (printf "wg-unit=%s" ($wgUnitContent | sha256sum)) -}}
+{{-   if stat $wgTopologySrc -}}
+{{-     $expectedWgLines = append $expectedWgLines (printf "wg-topology=%s" (include $wgTopologySrc | sha256sum)) -}}
+{{-   end -}}
+{{-   $expectedWgLines = append $expectedWgLines "wg=1" -}}
+{{-   $expectedLines = concat $expectedLines $expectedWgLines -}}
 {{- end -}}
 {{- $expectedState := printf "%s\n" (join "\n" $expectedLines) -}}
 {{- $stateStat := stat $statePath -}}
 {{- $stateNeedsWrite := false -}}
 {{- $stateNeedsRemove := false -}}
+{{- $refreshChanged := false -}}
+{{- $tunnelChanged := false -}}
+{{- $vpnChanged := false -}}
+{{- $wgChanged := false -}}
 {{- $prevTunnels := list -}}
 {{- $prevVpns := list -}}
+{{- $prevWg := false -}}
+{{- $curRefreshLines := list -}}
+{{- $curTunnelLines := list -}}
+{{- $curVpnLines := list -}}
+{{- $curWgLines := list -}}
 {{- if and $stateStat (not $stateStat.isDir) -}}
 {{-   $curState := include $statePath -}}
 {{-   range $rawLine := splitList "\n" $curState -}}
 {{-     $line := trim $rawLine -}}
-{{-     if hasPrefix "tunnel=" $line -}}
+{{-     if or (hasPrefix "refresh-unit=" $line) (hasPrefix "refresh-helper=" $line) -}}
+{{-       $curRefreshLines = append $curRefreshLines $line -}}
+{{-     else if or (hasPrefix "tunnel-unit=" $line) (hasPrefix "ssh-config=" $line) -}}
+{{-       $curTunnelLines = append $curTunnelLines $line -}}
+{{-     else if hasPrefix "tunnel=" $line -}}
+{{-       $curTunnelLines = append $curTunnelLines $line -}}
 {{-       $cand := trimPrefix "tunnel=" $line -}}
 {{-       if regexMatch "^[A-Za-z0-9._-]+$" $cand -}}
 {{-         $prevTunnels = append $prevTunnels $cand -}}
 {{-       end -}}
+{{-     else if or (hasPrefix "vpn-unit=" $line) (hasPrefix "vpns-config=" $line) -}}
+{{-       $curVpnLines = append $curVpnLines $line -}}
 {{-     else if hasPrefix "vpn=" $line -}}
+{{-       $curVpnLines = append $curVpnLines $line -}}
 {{-       $cand := trimPrefix "vpn=" $line -}}
 {{-       if regexMatch "^[A-Za-z0-9._-]+$" $cand -}}
 {{-         $prevVpns = append $prevVpns $cand -}}
 {{-       end -}}
+{{-     else if or (hasPrefix "wg-unit=" $line) (hasPrefix "wg-topology=" $line) (eq $line "wg=1") -}}
+{{-       $curWgLines = append $curWgLines $line -}}
+{{-       if eq $line "wg=1" -}}
+{{-         $prevWg = true -}}
+{{-       end -}}
 {{-     end -}}
 {{-   end -}}
-{{-   if or $hasLaptop $tunnels $vpns -}}
+{{-   if or $hasLaptop $tunnels $vpns $hasWg -}}
 {{-     if ne $curState $expectedState -}}
 {{-       $stateNeedsWrite = true -}}
+{{-     end -}}
+{{-     if and $hasLaptop (ne (join "\n" $curRefreshLines) (join "\n" $expectedRefreshLines)) -}}
+{{-       $refreshChanged = true -}}
+{{-     end -}}
+{{-     if and $tunnels (ne (join "\n" $curTunnelLines) (join "\n" $expectedTunnelLines)) -}}
+{{-       $tunnelChanged = true -}}
+{{-     end -}}
+{{-     if and $vpns (ne (join "\n" $curVpnLines) (join "\n" $expectedVpnLines)) -}}
+{{-       $vpnChanged = true -}}
+{{-     end -}}
+{{-     if and $hasWg (ne (join "\n" $curWgLines) (join "\n" $expectedWgLines)) -}}
+{{-       $wgChanged = true -}}
 {{-     end -}}
 {{-   else -}}
 {{-     $stateNeedsRemove = true -}}
 {{-   end -}}
-{{- else if or $hasLaptop $tunnels $vpns -}}
+{{- else if or $hasLaptop $tunnels $vpns $hasWg -}}
 {{-   $stateNeedsWrite = true -}}
+{{-   $refreshChanged = $hasLaptop -}}
+{{-   $tunnelChanged = not (empty $tunnels) -}}
+{{-   $vpnChanged = not (empty $vpns) -}}
+{{-   $wgChanged = $hasWg -}}
 {{- end -}}
 {{- $missingLinks := list -}}
 {{- range $t := $tunnels -}}
@@ -127,9 +185,13 @@ declared under `machines.<host>.vpns` in `.chezmoidata/machines.toml`):
 {{- end -}}
 {{- $staleTemplate := and (not $tunnels) (not (empty (lstat (joinPath $userUnitDir "ssh-tunnel@.service")))) -}}
 {{- $staleVpnTemplate := and (not $vpns) (not (empty (lstat (joinPath $userUnitDir "vpn@.service")))) -}}
+{{- $staleWgUnit := and (not $hasWg) (not (empty (lstat (joinPath $userUnitDir "wg.service")))) -}}
+{{- $staleWgLink := and (not $hasWg) (not (empty (lstat (joinPath $wantsDir "wg.service")))) -}}
+{{- $removedWg := and $prevWg (not $hasWg) -}}
 {{- $missingVpnDir := and (not (empty $vpns)) (empty (stat $vpnDataDir)) -}}
+{{- $missingWgDir := and $hasWg (empty (stat $wgDataDir)) -}}
 {{- $legacyFiles := concat (glob (joinPath $userUnitDir "nat-traversal*.service")) (glob (joinPath $wantsDir "nat-traversal@*.service")) -}}
-{{- if or $missingLinks $extraTargets $extraVpns $staleTemplate $staleVpnTemplate $missingVpnDir $legacyFiles $stateNeedsWrite $stateNeedsRemove -}}
+{{- if or $missingLinks $extraTargets $extraVpns $staleTemplate $staleVpnTemplate $staleWgUnit $staleWgLink $removedWg $missingVpnDir $missingWgDir $legacyFiles $stateNeedsWrite $stateNeedsRemove -}}
 #!/bin/sh
 # Reconcile user systemd units and enablement links with declared machine state.
 # Rendered from .chezmoiscripts/run_after_85-user-units.sh.tmpl.
@@ -178,6 +240,9 @@ mkdir -p "$(dirname "$state_file")"
 {{- end }}
 {{- range $v := $vpns }}
     printf 'vpn=%s\n' {{ $v | squote }}
+{{- end }}
+{{- if or $prevWg $hasWg }}
+    printf 'wg=1\n'
 {{- end }}
 } >"$state_file"
 
@@ -254,6 +319,26 @@ if [ -n "$desired_vpns" ]; then
     mkdir -p {{ $vpnDataDir | squote }}
     chmod 0700 {{ $vpnDataDir | squote }}
 fi
+{{- if $hasWg }}
+
+wg_data_dir={{ $wgDataDir | squote }}
+if [ -L "$wg_data_dir" ]; then
+    echo "user-units: refusing symlink at $wg_data_dir" >&2
+    exit 1
+fi
+mkdir -p "$wg_data_dir"
+chmod 0700 "$wg_data_dir"
+{{- else }}
+
+wg_link="$wants_dir/wg.service"
+if [ -e "$wg_link" ] || [ -L "$wg_link" ]; then
+    if [ -d "$wg_link" ] && [ ! -L "$wg_link" ]; then
+        echo "user-units: refusing to remove directory $wg_link" >&2
+        exit 1
+    fi
+    rm -f "$wg_link"
+fi
+{{- end }}
 
 # 2. Reconcile live user systemd manager state when a user bus is available.
 if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
@@ -261,7 +346,7 @@ if ! command -v systemctl >/dev/null 2>&1 || ! systemctl --user show-environment
     exit 0
 fi
 
-raw_units="$(systemctl --user list-units --full --all --no-legend 'ssh-tunnel@*.service' 'vpn@*.service' 'nat-traversal@*' 'nat-traversal-notify@*')"
+raw_units="$(systemctl --user list-units --full --all --no-legend 'ssh-tunnel@*.service' 'vpn@*.service' 'wg.service' 'nat-traversal@*' 'nat-traversal-notify@*')"
 loaded_units="$(printf '%s\n' "$raw_units" | awk '{print $1}')"
 
 if [ "$legacy_present" -eq 1 ] || printf '%s\n' "$loaded_units" | grep -q '^nat-traversal'; then
@@ -322,29 +407,52 @@ fi
 if [ -z "$desired_vpns" ]; then
     rm -f "$user_unit_dir/vpn@.service"
 fi
+{{- if not $hasWg }}
+wg_needs_off=0
+if printf '%s\n' "$loaded_units" | grep -Fxq 'wg.service'; then
+    systemctl --user stop wg.service
+    systemctl --user reset-failed wg.service >/dev/null 2>&1 || true
+    wg_needs_off=1
+fi
+if [ "$wg_needs_off" -eq 1 ] || [ -e {{ joinPath .chezmoi.homeDir ".ssh/config.d/10-dotfiles-wg.conf" | squote }} ]; then
+    dotfiles_wg_path={{ joinPath .chezmoi.homeDir ".local/share/mise/shims" | squote }}:{{ joinPath .chezmoi.homeDir ".local/opt/dotfiles/bin" | squote }}:"$PATH"
+    dotfiles_wg_bin="$(PATH="$dotfiles_wg_path" command -v dotfiles 2>/dev/null || true)"
+    if [ -n "$dotfiles_wg_bin" ]; then
+        "$dotfiles_wg_bin" host wg off >/dev/null 2>&1 || true
+    else
+        rm -f {{ joinPath .chezmoi.homeDir ".ssh/config.d/10-dotfiles-wg.conf" | squote }}
+    fi
+fi
+rm -f "$user_unit_dir/wg.service"
+{{- end }}
 
 systemctl --user daemon-reload
-{{- if and $hasLaptop $stateNeedsWrite }}
+{{- if and $hasLaptop $refreshChanged }}
 
 if systemctl --user is-active --quiet refresh-rate-on-power.service; then
     systemctl --user restart refresh-rate-on-power.service
 fi
 {{- end }}
 {{- range $target := $tunnels }}
-{{-   if $stateNeedsWrite }}
+{{-   if $tunnelChanged }}
 systemctl --user restart --no-block "ssh-tunnel@{{ $target }}.service"
 {{-   else if has $target $missingLinks }}
 systemctl --user start --no-block "ssh-tunnel@{{ $target }}.service"
 {{-   end }}
 {{- end }}
 {{- range $v := $vpns }}
-{{-   if $stateNeedsWrite }}
+{{-   if $vpnChanged }}
 if systemctl --user is-active --quiet "vpn@{{ $v }}.service"; then
     systemctl --user restart --no-block "vpn@{{ $v }}.service"
 fi
 {{-   end }}
 {{- end }}
-{{- if and (not $hasLaptop) (not $tunnels) (not $vpns) }}
+{{- if and $hasWg $wgChanged }}
+if systemctl --user is-active --quiet wg.service; then
+    systemctl --user restart --no-block wg.service
+fi
+{{- end }}
+{{- if and (not $hasLaptop) (not $tunnels) (not $vpns) (not $hasWg) }}
 
 rm -f "$state_file"
 {{- else }}

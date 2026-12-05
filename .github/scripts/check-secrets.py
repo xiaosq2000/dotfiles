@@ -14,6 +14,7 @@ MIN_VERSION = (8, 30, 0)
 _DEFAULT_PROTECTED = (
     "private_dot_ssh/",
     "private_dot_agents/skills/private_machines/references/",
+    "private_dot_config/dotfiles/private_wireguard/",
 )
 _DEFAULT_HOME_EXCEPTIONS = {
     "private_dot_config/btop/modify_btop.conf",

@@ -96,6 +96,44 @@ def upsert_hook_group(groups, command, matcher, hook_entry):
     return merged
 
 
+def _claude_policy_deny_rules(spec):
+    """Derive Claude Read(...) deny rules dynamically from policy.toml."""
+    policy = spec.get("policy")
+    if not isinstance(policy, dict):
+        return []
+    secrets = policy.get("secrets")
+    if not isinstance(secrets, dict) or not secrets:
+        return []
+    jail = policy.get("jail") or {}
+    claude_jail = ((jail.get("agents") or {}).get("claude") or {}) if isinstance(jail, dict) else {}
+    own_auth = {rel.strip("/") for rel in (claude_jail.get("own_auth_files") or []) if isinstance(rel, str)}
+
+    rules = []
+    seen = set()
+
+    def add(rule):
+        if rule not in seen:
+            seen.add(rule)
+            rules.append(rule)
+
+    for rel in secrets.get("masked_dirs") or []:
+        if not isinstance(rel, str):
+            continue
+        norm = rel.strip("/")
+        if norm:
+            add(f"Read(~/{norm}/**)")
+
+    for rel in secrets.get("masked_files") or []:
+        if not isinstance(rel, str):
+            continue
+        norm = rel.strip("/")
+        if not norm or norm in own_auth:
+            continue
+        add(f"Read(~/{norm})")
+
+    return rules
+
+
 def reconcile_claude_settings(raw, spec):
     agents = spec["agents"]
     privacy = agents["privacy"]
@@ -116,7 +154,8 @@ def reconcile_claude_settings(raw, spec):
     deny = perms.setdefault("deny", [])
     if not isinstance(deny, list):
         raise ValueError("'permissions.deny' is not a JSON array")
-    deny.extend(rule for rule in claude.get("deny", []) if rule not in deny)
+    desired_deny = list(claude.get("deny", [])) + _claude_policy_deny_rules(spec)
+    deny.extend(rule for rule in desired_deny if rule not in deny)
     ask = perms.setdefault("ask", [])
     if not isinstance(ask, list):
         raise ValueError("'permissions.ask' is not a JSON array")

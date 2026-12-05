@@ -1630,6 +1630,32 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                         };
                         (ic, c, lbl, "Campus VPN", summary)
                     }
+                    HostControlKind::Wg => {
+                        let w = h.wg.as_ref().expect("wg present");
+                        let (ic, c, lbl) = match w.state.as_str() {
+                            "on" => (app.glyphs.on, p.ok, "on"),
+                            "standby" => (app.glyphs.ok, p.info, "standby"),
+                            "uninitialized" => (app.glyphs.off, p.border, "uninit"),
+                            "warn" => (app.glyphs.warn, p.warn, "warn"),
+                            _ => (app.glyphs.off, p.fg, "off"),
+                        };
+                        let mut parts = Vec::new();
+                        if let Some(role) = &w.role {
+                            parts.push(role.clone());
+                        }
+                        if let Some(mode) = &w.mode {
+                            parts.push(mode.clone());
+                        }
+                        if let Some(route) = &w.route {
+                            parts.push(route.clone());
+                        }
+                        let summary = if parts.is_empty() {
+                            w.service_state.clone()
+                        } else {
+                            parts.join(" · ")
+                        };
+                        (ic, c, lbl, "WireGuard Mesh", summary)
+                    }
                     HostControlKind::Logid => {
                         let l = h.logid.as_ref().expect("logid present");
                         let (ic, c, lbl) = if l.binary.is_none() {
@@ -1881,6 +1907,69 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             }
             "CAMPUS SSL VPN"
         }
+        Some(HostControlKind::Wg) => {
+            if let Some(wg) = &h.wg {
+                lines.push(kv(
+                    "Service",
+                    &format!("wg.service ({})", wg.service_state),
+                    p,
+                ));
+                lines.push(kv(
+                    "Role",
+                    wg.role.as_deref().unwrap_or("uninitialized"),
+                    p,
+                ));
+                lines.push(kv(
+                    "Binary",
+                    wg.sing_box.as_deref().unwrap_or("sing-box not found"),
+                    p,
+                ));
+                if let Some(addr) = &wg.address {
+                    let mtu_str = wg.mtu.map(|m| format!(" · MTU {m}")).unwrap_or_default();
+                    lines.push(kv("Peer IP", &format!("{addr}{mtu_str}"), p));
+                }
+                if let Some(route) = &wg.route {
+                    lines.push(kv("Route", route, p));
+                }
+                if let Some(linger) = &wg.linger {
+                    lines.push(kv("Linger", linger, p));
+                }
+                if let Some(mode) = &wg.mode {
+                    let desc = if mode == "default" {
+                        "default (workstation-wg, workstation, workstation-bulk)"
+                    } else {
+                        "canary (workstation-wg only; press 'm' to promote)"
+                    };
+                    lines.push(kv("SSH Routing", desc, p));
+                    lines.push(kv(
+                        "Drop-In",
+                        if wg.dropin_present {
+                            "~/.ssh/config.d/10-dotfiles-wg.conf (active)"
+                        } else {
+                            "absent (fallback active)"
+                        },
+                        p,
+                    ));
+                }
+                lines.push(kv(
+                    "Topology",
+                    if wg.topology_present {
+                        "~/.config/dotfiles/wireguard/topology.toml (present)"
+                    } else {
+                        "missing (run `dotfiles host wg bootstrap` on laptop)"
+                    },
+                    p,
+                ));
+                if let Some(note) = &wg.detail {
+                    lines.push(Line::raw(""));
+                    lines.push(Line::from(Span::styled(
+                        format!("{}  {note}", app.glyphs.warn),
+                        Style::default().fg(p.warn),
+                    )));
+                }
+            }
+            "WIREGUARD MESH · SING-BOX"
+        }
         Some(HostControlKind::Logid) => {
             if let Some(lg) = &h.logid {
                 lines.push(kv("Service", &format!("logid.service ({})", lg.service_state), p));
@@ -2001,6 +2090,7 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
             Tab::Host => &[
                 ("Space", "toggle"),
                 ("R", "reload"),
+                ("m", "wg mode"),
                 ("e", "edit"),
                 ("a", "sync"),
                 ("r", "refresh"),

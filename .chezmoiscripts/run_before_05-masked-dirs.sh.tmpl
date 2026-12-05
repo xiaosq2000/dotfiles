@@ -1,0 +1,47 @@
+{{- /*
+Pre-create masked secret data directories (0700) before modify_ scripts such as
+agent-reconcile.py run, so Codex's [permissions.key-guard.filesystem] profile
+denies them on the very first apply without drift.
+
+Renders to nothing once all required directories exist with mode 0700.
+*/ -}}
+{{- $m := index .machines .machine -}}
+{{- $hasWg := get $m "wg" | default false -}}
+{{- $vpns := get $m "vpns" | default list -}}
+{{- $needed := list -}}
+{{- if $hasWg -}}
+{{-   $wgDir := joinPath .chezmoi.homeDir ".local/share/dotfiles/wg" -}}
+{{-   $wgLstat := lstat $wgDir -}}
+{{-   $wgOk := and $wgLstat (eq $wgLstat.type "dir") (eq (int $wgLstat.perm) 448) -}}
+{{-   if not $wgOk -}}
+{{-     $needed = append $needed $wgDir -}}
+{{-   end -}}
+{{- end -}}
+{{- if $vpns -}}
+{{-   $vpnDir := joinPath .chezmoi.homeDir ".local/share/dotfiles/vpn" -}}
+{{-   $vpnLstat := lstat $vpnDir -}}
+{{-   $vpnOk := and $vpnLstat (eq $vpnLstat.type "dir") (eq (int $vpnLstat.perm) 448) -}}
+{{-   if not $vpnOk -}}
+{{-     $needed = append $needed $vpnDir -}}
+{{-   end -}}
+{{- end -}}
+{{- if $needed -}}
+#!/bin/sh
+# Pre-create masked dotfiles secret data directories (0700) before modify_ scripts run.
+# Rendered from .chezmoiscripts/run_before_05-masked-dirs.sh.tmpl.
+set -eu
+{{- range $dir := $needed }}
+
+dir={{ $dir | squote }}
+if [ -L "$dir" ]; then
+    echo "masked-dirs: refusing symlink at $dir" >&2
+    exit 1
+fi
+if [ -e "$dir" ] && [ ! -d "$dir" ]; then
+    echo "masked-dirs: refusing non-directory at $dir" >&2
+    exit 1
+fi
+mkdir -p "$dir"
+chmod 0700 "$dir"
+{{- end }}
+{{- end -}}
