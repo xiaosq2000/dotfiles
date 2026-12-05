@@ -221,6 +221,72 @@ class ChezmoiChecks(unittest.TestCase):
             self.assertEqual(skip_res.returncode, 0, skip_res.stderr)
             self.assertTrue(safe_stale.exists())
 
+            # Retiring a loopback sshd policy drop-in when no desired sshd policy remains must
+            # disable the listener rather than enabling an unrestricted default sshd/ssh.socket.
+            retired_sshd_dir = root / "etc/ssh/sshd_config.d"
+            retired_sshd_dir.mkdir(parents=True)
+            retired_sshd = retired_sshd_dir / "10-dotfiles-loopback.conf"
+            retired_sshd.write_text("ListenAddress 127.0.0.1:22\n", encoding="utf-8")
+            retire_manifest = root / "managed-system-files-retire"
+            retire_manifest.write_text(
+                f"# Managed by dotfiles (chezmoi system/)\n{retired_sshd}\n",
+                encoding="utf-8",
+            )
+            retire_override = {
+                "machine": "workstation",
+                "system_policy": {
+                    "manifest_path": str(retire_manifest),
+                    "allowed_prune_prefixes": [f"{retired_sshd_dir}/"],
+                    "superseded_files": [],
+                    "test_root_prefix": str(root),
+                },
+            }
+            retire_rendered = subprocess.check_output(
+                [
+                    "chezmoi", "--source", str(ROOT), "--no-tty",
+                    "--override-data", json.dumps(retire_override),
+                    "execute-template", "--file",
+                    str(ROOT / ".chezmoiscripts/run_after_80-system-files.sh.tmpl"),
+                ],
+                text=True,
+            )
+            subprocess.run(["sh", "-n"], input=retire_rendered, text=True, check=True)
+            subprocess.run(["shellcheck", "--severity=warning", "-"], input=retire_rendered, text=True, check=True)
+            self.assertIn("disabled retired dotfiles ssh listener", retire_rendered)
+            self.assertIn("systemctl disable --now", retire_rendered)
+            for ssh_enable in (
+                "systemctl enable --now ssh.socket",
+                "systemctl enable --now sshd.socket",
+                "systemctl enable --now ssh.service",
+                "systemctl enable --now sshd.service",
+            ):
+                self.assertNotIn(ssh_enable, retire_rendered)
+
+            # Activating laptop loopback sshd policy must run `sshd -t` preflight and reload
+            # socket/service without triggering the retire branch.
+            laptop_override = {
+                "machine": "laptop",
+                "system_policy": {
+                    "manifest_path": str(root / "empty-laptop-manifest"),
+                    "allowed_prune_prefixes": [],
+                    "superseded_files": [],
+                },
+            }
+            laptop_rendered = subprocess.check_output(
+                [
+                    "chezmoi", "--source", str(ROOT), "--no-tty",
+                    "--override-data", json.dumps(laptop_override),
+                    "execute-template", "--file",
+                    str(ROOT / ".chezmoiscripts/run_after_80-system-files.sh.tmpl"),
+                ],
+                text=True,
+            )
+            subprocess.run(["sh", "-n"], input=laptop_rendered, text=True, check=True)
+            subprocess.run(["shellcheck", "--severity=warning", "-"], input=laptop_rendered, text=True, check=True)
+            self.assertIn('sudo -n "$SSHD_BIN" -t', laptop_rendered)
+            self.assertIn("systemctl enable --now ssh.socket", laptop_rendered)
+            self.assertNotIn("disabled retired dotfiles ssh listener", laptop_rendered)
+
     def test_git_xdg_config(self):
         _run_script([sys.executable, str(TESTS / "check_git_difftastic.py")])
 

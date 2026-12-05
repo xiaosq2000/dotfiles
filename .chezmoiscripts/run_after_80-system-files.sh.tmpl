@@ -36,6 +36,7 @@ This runs before 90-downloads, which has to run last.
 {{-   $manifestPath := get $policy "manifest_path" | default "/var/lib/dotfiles/managed-system-files" -}}
 {{-   $allowedPrefixes := get $policy "allowed_prune_prefixes" | default list -}}
 {{-   $superseded := get $policy "superseded_files" | default list -}}
+{{-   $testRootPrefix := trimSuffix "/" (get $policy "test_root_prefix" | default "") -}}
 {{-   $roots := list -}}
 {{-   range $b := $bundles -}}
 {{-     if ne $b $.machine -}}
@@ -212,7 +213,8 @@ This runs before 90-downloads, which has to run last.
 {{-     if or (eq $old "/etc/logid.cfg") (eq $old "/etc/systemd/system/logid.service") (hasPrefix "/etc/systemd/system/logid.service.d/" $old) -}}
 {{-       $logid = true -}}
 {{-     end -}}
-{{-     if or (hasPrefix "/etc/ssh/sshd_config.d/" $old) (hasPrefix "/etc/systemd/system/ssh.socket.d/" $old) -}}
+{{-     $logicalOld := trimPrefix $testRootPrefix $old -}}
+{{-     if or (hasPrefix "/etc/ssh/sshd_config.d/" $logicalOld) (hasPrefix "/etc/systemd/system/ssh.socket.d/" $logicalOld) -}}
 {{-       if $hasDesiredSshdPolicy -}}
 {{-         $sshdActivate = true -}}
 {{-       else -}}

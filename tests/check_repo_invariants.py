@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -328,6 +329,210 @@ def check_system_invariants(
         if mode == "100755":
             _lint_script_by_shebang(rel, full, shellcheck_bin)
 
+        # Systemd socket drop-ins overriding generator-managed ssh(d).socket must sort
+        # lexically AFTER `/run/systemd/generator/ssh.socket.d/addresses.conf` (ASCII '9' < 'a').
+        m_sock = re.match(r"^/etc/systemd/system/(?:ssh|sshd)\.socket\.d/([^/]+\.conf)$", dst)
+        if m_sock:
+            dropin_name = m_sock.group(1)
+            body = full.read_text(encoding="utf-8", errors="replace")
+            if re.search(r"^\s*(?:ListenStream|ListenDatagram|ListenSequentialPacket)=\s*$", body, re.MULTILINE):
+                if not dropin_name.startswith("z") or dropin_name <= "addresses.conf":
+                    fail(
+                        f"{rel}: ssh socket reset drop-in {dropin_name!r} must start with 'z' "
+                        "(e.g. zz-*.conf) so it sorts after sshd-socket-generator's addresses.conf"
+                    )
+
+
+SYSTEMD_POST_249_DIRECTIVES = {
+    "ExitType": 250,
+    "MemoryZSwapMax": 253,
+    "OpenFile": 253,
+    "RestartSteps": 254,
+    "RestartMaxDelaySec": 254,
+    "SurviveFinalKillSignal": 255,
+    "PollLimitIntervalSec": 255,
+    "PollLimitBurst": 255,
+}
+
+
+MODERN_SYSTEMD_254_HOSTS = {"workstation", "laptop"}
+
+
+def _systemd_unit_target_hosts(rel: str, machines: dict) -> set[str]:
+    if rel == "private_dot_config/systemd/user/wg.service":
+        return {m for m, s in machines.items() if s.get("wg")}
+    if rel == "private_dot_config/systemd/user/ssh-tunnel@.service":
+        return {m for m, s in machines.items() if s.get("tunnels")}
+    if rel == "private_dot_config/systemd/user/vpn@.service":
+        return {m for m, s in machines.items() if s.get("vpns")}
+    if rel == "private_dot_config/systemd/user/refresh-rate-on-power.service":
+        return {m for m, s in machines.items() if "laptop" in s.get("bundles", [])}
+    if rel == "private_dot_config/systemd/user/wayland-xhost.service":
+        return {m for m, s in machines.items() if "desktop" in s.get("bundles", [])}
+    if rel.startswith("system/"):
+        root = Path(rel).parts[1]
+        return {
+            m
+            for m, s in machines.items()
+            if s.get("manageSystem") and (m == root or root in s.get("bundles", []))
+        }
+    return set(machines)
+
+
+def check_systemd_unit_compatibility(tracked: list[tuple[str, str]], machines: dict) -> None:
+    """Reject systemd directives newer than 249 on units targeting Ubuntu 22.04 / non-254+ hosts."""
+    for _mode, rel in tracked:
+        name = Path(rel).name
+        if name.startswith("symlink_"):
+            continue
+        is_unit = (
+            rel.startswith("private_dot_config/systemd/")
+            or (rel.startswith("system/") and "/systemd/" in rel)
+        )
+        if not is_unit or Path(rel).suffix not in {".service", ".socket", ".timer", ".conf"}:
+            continue
+        legacy_hosts = sorted(_systemd_unit_target_hosts(rel, machines) - MODERN_SYSTEMD_254_HOSTS)
+        if not legacy_hosts:
+            continue
+        for lineno, raw in enumerate((ROOT / rel).read_text(encoding="utf-8").splitlines(), start=1):
+            stripped = raw.strip()
+            if not stripped or stripped.startswith(("#", ";", "[")) or "=" not in stripped:
+                continue
+            key = stripped.split("=", 1)[0].strip()
+            min_ver = SYSTEMD_POST_249_DIRECTIVES.get(key)
+            if min_ver is not None:
+                fail(
+                    f"{rel}:{lineno}: systemd directive {key!r} requires systemd {min_ver}+ "
+                    f"(incompatible with systemd 249 baseline on {legacy_hosts})"
+                )
+
+
+def check_laptop_sshd_loopback_policy() -> None:
+    """Semantically verify laptop sshd_config.d drop-ins via offline non-root `sshd -T`."""
+    sshd_dropin = ROOT / "system/laptop/etc/ssh/sshd_config.d/10-dotfiles-loopback.conf"
+    socket_dropin = ROOT / "system/laptop/etc/systemd/system/ssh.socket.d/zz-dotfiles-loopback.conf"
+    if not sshd_dropin.is_file():
+        fail(f"missing laptop loopback sshd policy: {sshd_dropin.relative_to(ROOT)}")
+        return
+    if not socket_dropin.is_file():
+        fail(f"missing laptop loopback ssh.socket policy: {socket_dropin.relative_to(ROOT)}")
+        return
+
+    sshd_bin = shutil.which("sshd") or ("/usr/sbin/sshd" if Path("/usr/sbin/sshd").is_file() else None)
+    keygen_bin = shutil.which("ssh-keygen")
+    if not sshd_bin or not keygen_bin:
+        return
+
+    with tempfile.TemporaryDirectory(prefix="dotfiles-sshd-check-") as tmp:
+        tdir = Path(tmp)
+        host_key = tdir / "ssh_host_ed25519_key"
+        subprocess.run(
+            [keygen_bin, "-q", "-t", "ed25519", "-N", "", "-f", str(host_key)],
+            check=True,
+        )
+        cfg = tdir / "sshd_config"
+        cfg.write_text(
+            f"Include {sshd_dropin.parent}/*.conf\n"
+            "KbdInteractiveAuthentication no\n"
+            "UsePAM yes\n"
+            f"HostKey {host_key}\n"
+            f"PidFile {tdir / 'sshd.pid'}\n",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [sshd_bin, "-T", "-f", str(cfg), "-C", "user=nobody,host=localhost,addr=127.0.0.1"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            fail(f"laptop sshd_config.d failed `sshd -T`: {res.stderr.strip()}")
+            return
+        effective: dict[str, list[str]] = {}
+        for line in res.stdout.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2:
+                effective.setdefault(parts[0].lower(), []).append(parts[1])
+        expected = {
+            "listenaddress": ["127.0.0.1:22"],
+            "port": ["22"],
+            "addressfamily": ["inet"],
+            "pubkeyauthentication": ["yes"],
+            "authenticationmethods": ["publickey"],
+            "passwordauthentication": ["no"],
+            "kbdinteractiveauthentication": ["no"],
+            "gssapiauthentication": ["no"],
+            "hostbasedauthentication": ["no"],
+            "permitrootlogin": ["no"],
+        }
+        for key, want in expected.items():
+            got = effective.get(key)
+            if got != want:
+                fail(f"laptop sshd -T effective {key}={got!r}, expected {want!r}")
+
+
+def _unescape_rust_string(raw: str) -> str:
+    out: list[str] = []
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch == "\\" and i + 1 < len(raw):
+            nxt = raw[i + 1]
+            if nxt == '"':
+                out.append('"')
+            elif nxt == "\\":
+                out.append("\\")
+            elif nxt == "n":
+                out.append("\n")
+            elif nxt == "t":
+                out.append("\t")
+            else:
+                out.append("\\" + nxt)
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def check_rust_remote_shell_snippets() -> None:
+    """Syntax-check and shellcheck every `const REMOTE_*_SH*` POSIX script embedded in Rust CLI."""
+    shellcheck_bin = shutil.which("shellcheck")
+    pattern = re.compile(
+        r'const\s+(REMOTE_[A-Z0-9_]+_SH(?:_TEMPLATE)?)\s*:\s*&str\s*=\s*"((?:\\.|[^"\\])*)"\s*;',
+        re.DOTALL,
+    )
+    found = 0
+    for rs_path in sorted((ROOT / "cli/src").rglob("*.rs")):
+        rel = rs_path.relative_to(ROOT).as_posix()
+        text = rs_path.read_text(encoding="utf-8")
+        for match in pattern.finditer(text):
+            found += 1
+            const_name = match.group(1)
+            script = _unescape_rust_string(match.group(2)).replace(
+                "__DOTFILES_PATH_PREFIX__",
+                'PATH="$HOME/.local/bin:$PATH"',
+            )
+            if re.search(r";\s*\[\s+-[fe]\s+[^\]]+\]\s*&&[^;|&\n]+;\s*done\b", script):
+                fail(
+                    f"{rel}:{const_name}: bare `[ -f/-e ... ] && ...; done` exits 1 when the last item is absent"
+                )
+            sh_res = subprocess.run(["sh", "-n"], input=script, text=True, capture_output=True, check=False)
+            if sh_res.returncode != 0:
+                fail(f"{rel}:{const_name}: sh -n failed: {sh_res.stderr.strip()}")
+            if shellcheck_bin:
+                sc = subprocess.run(
+                    [shellcheck_bin, "-s", "sh", "--severity=warning", "-"],
+                    input=script,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                if sc.returncode != 0:
+                    fail(f"{rel}:{const_name}: shellcheck failed:\n{(sc.stdout + sc.stderr).strip()}")
+    if found < 3:
+        fail(f"expected at least 3 REMOTE_*_SH constants in cli/src/, found {found}")
+
 
 def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, vpns: dict) -> None:
     bundles = tools["bundles"]
@@ -549,6 +754,9 @@ def main() -> int:
     check_chezmoi_naming_and_scripts(tracked)
     check_encrypted_files_and_policy(tracked, policy)
     check_system_invariants(tracked, machines, tools["bundles"])
+    check_systemd_unit_compatibility(tracked, machines)
+    check_laptop_sshd_loopback_policy()
+    check_rust_remote_shell_snippets()
     check_dot_local_scripts(tracked)
     check_chezmoidata_invariants(machines, tools, downloads, vpns)
     check_skills_and_agent_links()
