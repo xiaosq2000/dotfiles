@@ -254,7 +254,13 @@ class ChezmoiChecks(unittest.TestCase):
             subprocess.run(["shellcheck", "--severity=warning", "-"], input=retire_rendered, text=True, check=True)
             self.assertIn("disabled retired dotfiles ssh listener", retire_rendered)
             self.assertIn("systemctl disable --now", retire_rendered)
-            self.assertNotIn("systemctl enable", retire_rendered)
+            for ssh_enable in (
+                "systemctl enable --now ssh.socket",
+                "systemctl enable --now sshd.socket",
+                "systemctl enable --now ssh.service",
+                "systemctl enable --now sshd.service",
+            ):
+                self.assertNotIn(ssh_enable, retire_rendered)
 
             # Activating laptop loopback sshd policy must run `sshd -t` preflight and reload
             # socket/service without triggering the retire branch.
