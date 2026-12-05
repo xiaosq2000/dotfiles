@@ -277,6 +277,39 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         f'esac\n'
     )
     stub_sc.chmod(0o755)
+    stub_ssh_keygen = wg_stub_dir / "ssh-keygen"
+    stub_ssh_keygen.write_text(
+        '#!/bin/sh\n'
+        'if [ "${MOCK_WG_SSH_MODE:-}" = "ok" ] || [ "${MOCK_WG_SSH_MODE:-}" = "hang" ]; then\n'
+        '  printf "workstation ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey\\n"\n'
+        '  exit 0\n'
+        'fi\n'
+        'exit 1\n'
+    )
+    stub_ssh_keygen.chmod(0o755)
+    stub_ssh = wg_stub_dir / "ssh"
+    stub_ssh.write_text(
+        f'#!/bin/sh\n'
+        f'case "${{MOCK_WG_SSH_MODE:-}}" in\n'
+        f'  ok)\n'
+        f'    case " $* " in\n'
+        f'      *" workstation-wg "*)\n'
+        f'        DOTFILES_AGENT_JAIL=0 DOTFILES_VPN_AUTO=1 "{RUST_CLI}" host wg ensure || exit 1\n'
+        f'        ;;\n'
+        f'    esac\n'
+        f'    exit 0\n'
+        f'    ;;\n'
+        f'  hang)\n'
+        f'    sleep 10\n'
+        f'    exit 0\n'
+        f'    ;;\n'
+        f'  *)\n'
+        f'    echo "mock ssh refused" >&2\n'
+        f'    exit 255\n'
+        f'    ;;\n'
+        f'esac\n'
+    )
+    stub_ssh.chmod(0o755)
     alt_xdg_data = home / "alt-xdg-data"
     wg_env = {
         **test_env,
@@ -316,6 +349,18 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     assert json.loads(wg_loose.stdout)["checks"]["secrets"]["status"] == "error"
     wg_pk.chmod(0o600)
 
+    # Bootstrapping initial topology from hub/responder must refuse without writing topology.toml.
+    hub_boot = subprocess.run(
+        [*CMD, "host", "wg", "bootstrap"],
+        env={**wg_env, "DOTFILES_MACHINE": "imrl"},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert hub_boot.returncode == 1, hub_boot
+    assert "hub/responder" in hub_boot.stderr, hub_boot.stderr
+    assert not (home / ".config/dotfiles/wireguard/topology.toml").exists()
+
     # Write synthetic topology.toml with an ephemeral local port.
     mock_wg_port = free_port(socket.SOCK_STREAM)
     topo_path = home / ".config/dotfiles/wireguard/topology.toml"
@@ -353,6 +398,45 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         # Promote without pinned known_hosts and live SSH must refuse.
         promo_fail = subprocess.run([*CMD, "host", "wg", "promote"], env=wg_env, text=True, capture_output=True, check=False)
         assert promo_fail.returncode == 1, promo_fail
+
+        # Non-force promote with live SSH triggering `Match exec ... dotfiles host wg ensure`
+        # (and stale/absent runtime state) must NOT self-deadlock on lifecycle.lock.
+        kh_path = home / ".ssh/known_hosts"
+        kh_path.parent.mkdir(parents=True, exist_ok=True)
+        kh_path.write_text("workstation ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey\n")
+        wg_runtime_state = home / ".local/state/dotfiles/wg/runtime.json"
+        wg_runtime_state.unlink(missing_ok=True)
+        promo_live = subprocess.run(
+            [*CMD, "host", "wg", "promote"],
+            env={**wg_env, "MOCK_WG_SSH_MODE": "ok"},
+            text=True,
+            capture_output=True,
+            timeout=5,
+            check=True,
+        )
+        assert "wg promoted to default" in promo_live.stdout, promo_live.stdout
+        assert wg_runtime_state.is_file(), "mock ssh Match exec must have exercised locked wg ensure"
+        default_txt = dropin.read_text()
+        assert "Host workstation-wg workstation\n" in default_txt and "Host workstation-bulk\n" in default_txt
+        subprocess.run([*CMD, "host", "wg", "demote"], env=wg_env, text=True, capture_output=True, check=True)
+        assert "Host workstation-bulk" not in dropin.read_text()
+
+        # A hung SSH verification child must be killed within the configured timeout.
+        promo_hang = subprocess.run(
+            [*CMD, "host", "wg", "promote"],
+            env={
+                **wg_env,
+                "MOCK_WG_SSH_MODE": "hang",
+                "DOTFILES_WG_SSH_VERIFY_TIMEOUT_MS": "250",
+            },
+            text=True,
+            capture_output=True,
+            timeout=3,
+            check=False,
+        )
+        assert promo_hang.returncode == 1, promo_hang
+        assert "timed out" in promo_hang.stderr, promo_hang.stderr
+
         # Promote with --force succeeds and persists default mode across off -> on.
         subprocess.run([*CMD, "host", "wg", "promote", "--force"], env=wg_env, text=True, capture_output=True, check=True)
         default_txt = dropin.read_text()
