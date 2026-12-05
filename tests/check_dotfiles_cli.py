@@ -573,10 +573,13 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
             finally:
                 for pr in procs.values():
                     pr.terminate()
-                for pr in procs.values():
-                    pr.communicate(timeout=5)
+                proc_logs = {}
+                for role_name, pr in procs.items():
+                    out, _ = pr.communicate(timeout=5)
+                    proc_logs[role_name] = out or ""
                 for role_name, nh in node_homes.items():
                     assert not (nh / ".local/share/dotfiles/wg/runtime-config.json").exists(), role_name
+            assert "connection was refused" not in proc_logs.get("workstation", ""), proc_logs["workstation"]
     finally:
         srv.close()
 

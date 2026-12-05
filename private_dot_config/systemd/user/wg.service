@@ -8,9 +8,7 @@ Type=simple
 Environment="PATH=%h/.local/share/mise/shims:%h/.local/opt/dotfiles/bin:%h/.pixi/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
 ExecStart=/usr/bin/env dotfiles host wg run
 Restart=always
-RestartSec=2s
-RestartSteps=5
-RestartMaxDelaySec=30s
+RestartSec=3s
 
 [Install]
 WantedBy=default.target
