@@ -352,7 +352,7 @@ fn handle_key(
             reload_host_control_in_tui(app, refresh_rx);
         }
         KeyCode::Char('m') if app.tab == Tab::Host => {
-            toggle_wg_mode_in_tui(app);
+            toggle_wg_mode_in_tui(app, refresh_rx);
         }
         KeyCode::Char('e') if app.tab == Tab::Host => {
             edit_host_config_in_tui(app);
@@ -593,15 +593,15 @@ fn activate_host_control_in_tui(
             let (tx, rx) = mpsc::channel();
             *refresh_rx = Some(rx);
             thread::spawn(move || {
-                let ok = matches!(crate::wg::set_wg_inline(enable), Ok(true));
-                let msg = if ok {
-                    if enable {
-                        "WireGuard mesh: ON".to_string()
-                    } else {
-                        "WireGuard mesh: OFF (fallback active)".to_string()
+                let msg = match crate::wg::set_wg_inline(enable) {
+                    Ok(_) => {
+                        if enable {
+                            "WireGuard mesh: ON".to_string()
+                        } else {
+                            "WireGuard mesh: OFF (fallback active)".to_string()
+                        }
                     }
-                } else {
-                    "Failed to toggle wg.service (run `dotfiles host wg status`).".to_string()
+                    Err(err) => format!("Failed to toggle wg.service: {err:#}"),
                 };
                 let _ = tx.send((build_snapshot(), Some(msg)));
             });
@@ -676,11 +676,9 @@ fn reload_host_control_in_tui(
             let (tx, rx) = mpsc::channel();
             *refresh_rx = Some(rx);
             thread::spawn(move || {
-                let ok = matches!(crate::wg::restart_wg_inline(), Ok(true));
-                let msg = if ok {
-                    "Restarted wg.service.".to_string()
-                } else {
-                    "Failed to restart wg.service.".to_string()
+                let msg = match crate::wg::restart_wg_inline() {
+                    Ok(_) => "Restarted wg.service.".to_string(),
+                    Err(err) => format!("Failed to restart wg.service: {err:#}"),
                 };
                 let _ = tx.send((build_snapshot(), Some(msg)));
             });
@@ -704,7 +702,13 @@ fn reload_host_control_in_tui(
     }
 }
 
-fn toggle_wg_mode_in_tui(app: &mut App) {
+fn toggle_wg_mode_in_tui(
+    app: &mut App,
+    refresh_rx: &mut Option<mpsc::Receiver<(FullSnapshot, Option<String>)>>,
+) {
+    if app.refreshing {
+        return;
+    }
     if app.host_controls.get(app.host_idx) != Some(&HostControlKind::Wg) {
         return;
     }
@@ -712,21 +716,27 @@ fn toggle_wg_mode_in_tui(app: &mut App) {
         return;
     };
     if wg.role.as_deref() != Some("initiator") {
-        app.status_msg = Some("Canary/default mode switching applies on initiator hosts (laptop).".to_string());
+        app.status_msg = Some(
+            "Canary/default mode switching applies on initiator hosts (laptop).".to_string(),
+        );
         return;
     }
-    match crate::wg::toggle_wg_mode_inline() {
-        Ok((true, next_mode)) => {
-            refresh_host_inline(app);
-            app.status_msg = Some(format!("WireGuard routing mode: {next_mode}."));
-        }
-        _ => {
-            app.status_msg = Some(
-                "Mode switch failed (ensure host key pinned & tunnel healthy, or run `dotfiles host wg promote`)."
-                    .to_string(),
-            );
-        }
-    }
+    let promoting = wg.mode.as_deref() != Some("default");
+    app.refreshing = true;
+    app.status_msg = Some(if promoting {
+        "Verifying dual-path SSH & promoting WireGuard to default...".to_string()
+    } else {
+        "Switching WireGuard routing mode to canary...".to_string()
+    });
+    let (tx, rx) = mpsc::channel();
+    *refresh_rx = Some(rx);
+    thread::spawn(move || {
+        let msg = match crate::wg::toggle_wg_mode_inline() {
+            Ok(summary) => summary,
+            Err(err) => format!("Mode switch failed: {err:#}"),
+        };
+        let _ = tx.send((build_snapshot(), Some(msg)));
+    });
 }
 
 fn edit_host_config_in_tui(app: &mut App) {

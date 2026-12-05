@@ -15,6 +15,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +37,7 @@ const ENSURE_FRESH_SECS: u64 = 15;
 const CAMPUS_PROBE_TIMEOUT: Duration = Duration::from_millis(350);
 const WG_BANNER_TIMEOUT: Duration = Duration::from_millis(1200);
 const LISTENER_READY_TIMEOUT: Duration = Duration::from_secs(3);
+const SSH_VERIFY_TIMEOUT: Duration = Duration::from_secs(12);
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -1629,11 +1631,21 @@ fn known_hosts_has_alias(home: &Path, alias: &str) -> bool {
     rc == 0 && !out.is_empty()
 }
 
+fn ssh_verify_timeout() -> Duration {
+    env::var("DOTFILES_WG_SSH_VERIFY_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms >= 50)
+        .map(Duration::from_millis)
+        .unwrap_or(SSH_VERIFY_TIMEOUT)
+}
+
 fn verify_strict_ssh_alias(alias: &str) -> Result<()> {
     if which("ssh").is_none() {
         bail!("ssh binary not found");
     }
-    let out = Command::new("ssh")
+    let timeout = ssh_verify_timeout();
+    let mut child = Command::new("ssh")
         .args([
             "-o",
             "BatchMode=yes",
@@ -1645,14 +1657,59 @@ fn verify_strict_ssh_alias(alias: &str) -> Result<()> {
             "StrictHostKeyChecking=yes",
             "-o",
             "ConnectTimeout=5",
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=1",
             alias,
             "true",
         ])
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
         .with_context(|| format!("invoke ssh {alias}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = pipe.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let pgid = child.id() as libc::pid_t;
+            // SAFETY: `child` was spawned with `.process_group(0)`, so `-pgid` targets its process group.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+            let _ = child.wait();
+            if let Some(handle) = stderr_handle {
+                let _ = handle.join();
+            }
+            let dur_label = if timeout.as_millis() >= 1000 {
+                format!("{}s", timeout.as_secs())
+            } else {
+                format!("{}ms", timeout.as_millis())
+            };
+            bail!("strict SSH check over {alias:?} timed out after {dur_label}");
+        }
+        thread::sleep(Duration::from_millis(40));
+    };
+
+    let err = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !status.success() {
         bail!("fresh strict SSH check over {alias:?} failed: {err}");
     }
     Ok(())
@@ -2292,6 +2349,17 @@ fn cmd_bootstrap(
         return Ok(0);
     }
 
+    let has_existing_initiator = existing
+        .as_ref()
+        .is_some_and(|t| t.peers.values().any(|p| p.role == "initiator"));
+    if (machine == hub_name || machine == responder_name) && !has_existing_initiator {
+        uerr.print_err_stderr(
+            &format!("cannot bootstrap initial topology from {machine:?} (hub/responder)"),
+            Some("run `dotfiles host wg bootstrap` on an initiator host (e.g. laptop); use `dotfiles host wg init` here"),
+        );
+        return Ok(1);
+    }
+
     // 1. Local keypair
     let (local_pub, _) = generate_or_load_keypair(&paths)?;
     u.print_step(&format!("local ({machine})"), Some("public key ready"));
@@ -2417,6 +2485,18 @@ fn cmd_bootstrap(
         "encrypted source",
         Some("private_dot_config/dotfiles/private_wireguard/encrypted_private_topology.toml.age"),
     );
+
+    let units_script = paths.home.join(".chezmoiscripts/85-user-units.sh");
+    let (apply_rc, _, apply_err) =
+        run_capture("chezmoi", &["apply", &units_script.to_string_lossy()]);
+    if apply_rc == 0 {
+        u.print_step("user-units state", Some("reconciled 85-user-units.sh"));
+    } else {
+        uerr.print_warn_stderr(
+            "85-user-units.sh not yet reconciled (run `dotfiles sync`)",
+            (!apply_err.is_empty()).then_some(apply_err.as_str()),
+        );
+    }
 
     // 5. Atomically deploy topology.toml to remotes, reload/start wg.service, and pin host key
     if !local_only {
@@ -2686,98 +2766,126 @@ fn systemctl_user(args: &[&str]) -> Result<bool> {
     Ok(st.success())
 }
 
-fn cmd_on() -> Result<i32> {
-    let u = Ui::stdout();
-    let uerr = Ui::stderr();
-    let paths = WgPaths::from_env();
+#[derive(Debug)]
+struct WgOpError {
+    title: String,
+    detail: Option<String>,
+}
+
+impl std::fmt::Display for WgOpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.detail {
+            Some(d) if !d.is_empty() => write!(f, "{}: {d}", self.title),
+            _ => write!(f, "{}", self.title),
+        }
+    }
+}
+
+impl std::error::Error for WgOpError {}
+
+fn op_err(title: impl Into<String>, detail: Option<String>) -> anyhow::Error {
+    anyhow::Error::new(WgOpError {
+        title: title.into(),
+        detail,
+    })
+}
+
+fn run_cli_op(res: Result<(String, Option<String>)>) -> Result<i32> {
+    match res {
+        Ok((title, detail)) => {
+            Ui::stdout().print_ok(&title, detail.as_deref());
+            Ok(0)
+        }
+        Err(err) => {
+            if let Some(op) = err.downcast_ref::<WgOpError>() {
+                Ui::stderr().print_err_stderr(&op.title, op.detail.as_deref());
+                Ok(1)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn on_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
     let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
     let (machine, _) = current_machine_and_vpns();
     if !paths.private_key.is_file() {
-        uerr.print_err_stderr(
+        return Err(op_err(
             "WireGuard private key missing",
-            Some("run `dotfiles host wg init` or `dotfiles host wg bootstrap` first"),
-        );
-        return Ok(1);
+            Some("run `dotfiles host wg init` or `dotfiles host wg bootstrap` first".to_string()),
+        ));
     }
-    let topo = match load_topology(&paths) {
-        Ok(t) => t,
-        Err(err) => {
-            uerr.print_err_stderr("WireGuard topology unavailable", Some(&err.to_string()));
-            return Ok(1);
-        }
-    };
+    let topo = load_topology(paths)
+        .map_err(|err| op_err("WireGuard topology unavailable", Some(err.to_string())))?;
     let role = topo
         .peers
         .get(&machine)
         .map(|p| p.role.as_str())
         .unwrap_or("");
     if role.is_empty() {
-        uerr.print_err_stderr(
-            &format!("machine {machine:?} not found in topology.toml"),
+        return Err(op_err(
+            format!("machine {machine:?} not found in topology.toml"),
             None,
-        );
-        return Ok(1);
+        ));
     }
     let (sb_opt, sb_err) = find_sing_box_checked(&paths.home);
     if sb_opt.is_none() {
-        uerr.print_err_stderr(
-            "compatible sing-box 1.14+ binary missing",
-            sb_err.as_deref(),
-        );
-        return Ok(1);
+        return Err(op_err("compatible sing-box 1.14+ binary missing", sb_err));
     }
 
     if !systemctl_user(&["enable", "--now", WG_UNIT])? {
-        uerr.print_err_stderr("failed to enable/start wg.service", Some(WG_UNIT));
-        return Ok(1);
+        return Err(op_err(
+            "failed to enable/start wg.service",
+            Some(WG_UNIT.to_string()),
+        ));
     }
 
     if role == "initiator" {
         if !wait_for_wg_listener_ready(topo.local_ssh_port, LISTENER_READY_TIMEOUT) {
-            let _ = remove_ssh_dropin(&paths);
+            let _ = remove_ssh_dropin(paths);
             let _ = systemctl_user(&["disable", "--now", WG_UNIT]);
-            uerr.print_err_stderr(
-                &format!(
+            return Err(op_err(
+                format!(
                     "wg.service did not become ready on 127.0.0.1:{}",
                     topo.local_ssh_port
                 ),
-                Some("check `journalctl --user -u wg.service -n 30`; drop-in was not installed"),
-            );
-            return Ok(1);
+                Some("check `journalctl --user -u wg.service -n 30`; drop-in was not installed".to_string()),
+            ));
         }
-        let mode = read_routing_mode(&paths);
-        write_ssh_dropin(&paths, &topo, &mode)?;
-        u.print_ok(
-            &format!("wg on ({mode})"),
-            Some(&format!(
+        let mode = read_routing_mode(paths);
+        write_ssh_dropin(paths, &topo, &mode)?;
+        Ok((
+            format!("wg on ({mode})"),
+            Some(format!(
                 "{WG_UNIT} · 127.0.0.1:{} · {}",
                 topo.local_ssh_port,
                 paths.ssh_dropin.display()
             )),
-        );
+        ))
     } else {
         let (active, _, state) = unit_service_state();
         if !active {
-            uerr.print_err_stderr(
-                &format!("wg.service failed to stay active ({state})"),
-                Some("check `journalctl --user -u wg.service -n 30`"),
-            );
-            return Ok(1);
+            return Err(op_err(
+                format!("wg.service failed to stay active ({state})"),
+                Some("check `journalctl --user -u wg.service -n 30`".to_string()),
+            ));
         }
-        u.print_ok("wg on", Some(&format!("{WG_UNIT} ({role})")));
+        Ok(("wg on".to_string(), Some(format!("{WG_UNIT} ({role})"))))
     }
-    Ok(0)
 }
 
-fn cmd_off() -> Result<i32> {
-    let u = Ui::stdout();
-    let uerr = Ui::stderr();
+fn cmd_on() -> Result<i32> {
     let paths = WgPaths::from_env();
+    run_cli_op(on_inner(&paths))
+}
+
+fn off_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
     let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
     // Remove local SSH drop-in FIRST so concurrent SSH immediately falls back
     // to the reverse tunnel and `wg ensure` sees the unit is intentionally off.
     let dropin_removed = paths.ssh_dropin.exists();
-    remove_ssh_dropin(&paths)?;
+    remove_ssh_dropin(paths)?;
 
     let mut stop_ok = true;
     if which("systemctl").is_some() {
@@ -2803,12 +2911,18 @@ fn cmd_off() -> Result<i32> {
         } else {
             format!("{WG_UNIT} stopped")
         };
-        u.print_ok("wg off", Some(&detail));
-        Ok(0)
+        Ok(("wg off".to_string(), Some(detail)))
     } else {
-        uerr.print_err_stderr("failed to stop/disable wg.service", Some(WG_UNIT));
-        Ok(1)
+        Err(op_err(
+            "failed to stop/disable wg.service",
+            Some(WG_UNIT.to_string()),
+        ))
     }
+}
+
+fn cmd_off() -> Result<i32> {
+    let paths = WgPaths::from_env();
+    run_cli_op(off_inner(&paths))
 }
 
 fn cmd_toggle() -> Result<i32> {
@@ -2820,53 +2934,52 @@ fn cmd_toggle() -> Result<i32> {
     }
 }
 
-fn cmd_restart() -> Result<i32> {
-    let u = Ui::stdout();
-    let uerr = Ui::stderr();
-    let paths = WgPaths::from_env();
+fn restart_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
     let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
     let (machine, _) = current_machine_and_vpns();
     if !systemctl_user(&["restart", WG_UNIT])? {
-        uerr.print_err_stderr("failed to restart wg.service", Some(WG_UNIT));
-        return Ok(1);
+        return Err(op_err(
+            "failed to restart wg.service",
+            Some(WG_UNIT.to_string()),
+        ));
     }
-    if let Ok(topo) = load_topology(&paths)
+    if let Ok(topo) = load_topology(paths)
         && topo
             .peers
             .get(&machine)
             .is_some_and(|p| p.role == "initiator")
     {
         if !wait_for_wg_listener_ready(topo.local_ssh_port, LISTENER_READY_TIMEOUT) {
-            let _ = remove_ssh_dropin(&paths);
-            uerr.print_err_stderr(
-                &format!(
+            let _ = remove_ssh_dropin(paths);
+            return Err(op_err(
+                format!(
                     "wg.service restarted but 127.0.0.1:{} is not ready",
                     topo.local_ssh_port
                 ),
-                Some("removed 10-dotfiles-wg.conf to preserve fallback; check `journalctl --user -u wg.service`"),
-            );
-            return Ok(1);
+                Some("removed 10-dotfiles-wg.conf to preserve fallback; check `journalctl --user -u wg.service`".to_string()),
+            ));
         }
-        let mode = read_routing_mode(&paths);
-        write_ssh_dropin(&paths, &topo, &mode)?;
+        let mode = read_routing_mode(paths);
+        write_ssh_dropin(paths, &topo, &mode)?;
     }
-    u.print_ok("wg restarted", Some(WG_UNIT));
-    Ok(0)
+    Ok(("wg restarted".to_string(), Some(WG_UNIT.to_string())))
 }
 
-fn cmd_promote(force: bool) -> Result<i32> {
-    let u = Ui::stdout();
-    let uerr = Ui::stderr();
+fn cmd_restart() -> Result<i32> {
     let paths = WgPaths::from_env();
-    let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
+    run_cli_op(restart_inner(&paths))
+}
+
+fn promote_inner(paths: &WgPaths, force: bool) -> Result<(String, Option<String>)> {
     let (machine, _) = current_machine_and_vpns();
-    let topo = load_topology(&paths)?;
+    // Run read-only preflight and live SSH probes BEFORE acquiring `lifecycle_lock` so
+    // OpenSSH `Match host ... exec "dotfiles host wg ensure"` cannot self-deadlock on the lock.
+    let topo = load_topology(paths)?;
     if topo.peers.get(&machine).map(|p| p.role.as_str()) != Some("initiator") {
-        uerr.print_err_stderr(
+        return Err(op_err(
             "wg promote applies only on initiator hosts (e.g. laptop)",
             None,
-        );
-        return Ok(1);
+        ));
     }
     let responder = primary_responder_name(&topo)?;
     let wg_alias = format!("{responder}-wg");
@@ -2875,76 +2988,90 @@ fn cmd_promote(force: bool) -> Result<i32> {
     if !force {
         let (active, _, _) = unit_service_state();
         if !active || !paths.ssh_dropin.is_file() {
-            uerr.print_err_stderr(
+            return Err(op_err(
                 "wg.service must be active in canary mode before promoting",
-                Some("run `dotfiles host wg on` first, or pass `--force`"),
-            );
-            return Ok(1);
+                Some("run `dotfiles host wg on` first, or pass `--force`".to_string()),
+            ));
         }
         if !known_hosts_has_alias(&paths.home, &responder) {
-            uerr.print_err_stderr(
-                &format!("host key for {responder:?} is not pinned in ~/.ssh/known_hosts"),
-                Some(&format!(
+            return Err(op_err(
+                format!("host key for {responder:?} is not pinned in ~/.ssh/known_hosts"),
+                Some(format!(
                     "connect once via `ssh {wg_alias}` to pin it, or pass `--force`"
                 )),
-            );
-            return Ok(1);
+            ));
         }
         if let Err(err) = verify_strict_ssh_alias(&wg_alias) {
-            uerr.print_err_stderr("WireGuard path verification failed", Some(&err.to_string()));
-            return Ok(1);
+            return Err(op_err(
+                "WireGuard path verification failed",
+                Some(err.to_string()),
+            ));
         }
         if let Err(err) = verify_strict_ssh_alias(&fallback_alias) {
-            uerr.print_err_stderr(
+            return Err(op_err(
                 "fallback SSH path verification failed",
-                Some(&err.to_string()),
-            );
-            return Ok(1);
+                Some(err.to_string()),
+            ));
         }
     }
 
-    write_routing_mode(&paths, "default")?;
+    let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
+    let topo = load_topology(paths)?;
+    let responder = primary_responder_name(&topo)?;
+    let wg_alias = format!("{responder}-wg");
     let (active, enabled, _) = unit_service_state();
-    if active || enabled || paths.ssh_dropin.exists() {
-        write_ssh_dropin(&paths, &topo, "default")?;
+    if !force && (!active || !paths.ssh_dropin.is_file()) {
+        return Err(op_err(
+            "wg.service became inactive during verification",
+            Some("run `dotfiles host wg on` and retry".to_string()),
+        ));
     }
-    u.print_ok(
-        "wg promoted to default",
-        Some(&format!(
+
+    write_routing_mode(paths, "default")?;
+    if active || enabled || paths.ssh_dropin.exists() {
+        write_ssh_dropin(paths, &topo, "default")?;
+    }
+    Ok((
+        "wg promoted to default".to_string(),
+        Some(format!(
             "{wg_alias}, {responder}, and {responder}-bulk now route via 127.0.0.1:{}",
             topo.local_ssh_port
         )),
-    );
-    Ok(0)
+    ))
+}
+
+fn cmd_promote(force: bool) -> Result<i32> {
+    let paths = WgPaths::from_env();
+    run_cli_op(promote_inner(&paths, force))
+}
+
+fn demote_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
+    let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
+    let (machine, _) = current_machine_and_vpns();
+    let topo = load_topology(paths)?;
+    if topo.peers.get(&machine).map(|p| p.role.as_str()) != Some("initiator") {
+        return Err(op_err(
+            "wg demote applies only on initiator hosts (e.g. laptop)",
+            None,
+        ));
+    }
+    let responder = primary_responder_name(&topo)?;
+    write_routing_mode(paths, "canary")?;
+    let (active, enabled, _) = unit_service_state();
+    if active || enabled || paths.ssh_dropin.exists() {
+        write_ssh_dropin(paths, &topo, "canary")?;
+    }
+    Ok((
+        "wg demoted to canary".to_string(),
+        Some(format!(
+            "only {responder}-wg uses WireGuard; {responder} uses fallback"
+        )),
+    ))
 }
 
 fn cmd_demote() -> Result<i32> {
-    let u = Ui::stdout();
-    let uerr = Ui::stderr();
     let paths = WgPaths::from_env();
-    let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
-    let (machine, _) = current_machine_and_vpns();
-    let topo = load_topology(&paths)?;
-    if topo.peers.get(&machine).map(|p| p.role.as_str()) != Some("initiator") {
-        uerr.print_err_stderr(
-            "wg demote applies only on initiator hosts (e.g. laptop)",
-            None,
-        );
-        return Ok(1);
-    }
-    let responder = primary_responder_name(&topo)?;
-    write_routing_mode(&paths, "canary")?;
-    let (active, enabled, _) = unit_service_state();
-    if active || enabled || paths.ssh_dropin.exists() {
-        write_ssh_dropin(&paths, &topo, "canary")?;
-    }
-    u.print_ok(
-        "wg demoted to canary",
-        Some(&format!(
-            "only {responder}-wg uses WireGuard; {responder} uses fallback"
-        )),
-    );
-    Ok(0)
+    run_cli_op(demote_inner(&paths))
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -3039,25 +3166,32 @@ fn cmd_ensure() -> Result<i32> {
     Ok(0)
 }
 
-/// Public inline helpers for TUI actions (matching `host.rs` and `vpn.rs` patterns).
-pub fn set_wg_inline(enable: bool) -> Result<bool> {
-    let rc = if enable { cmd_on()? } else { cmd_off()? };
-    Ok(rc == 0)
+/// Public inline helpers for TUI actions (silent; never write to stdout/stderr in raw mode).
+pub fn set_wg_inline(enable: bool) -> Result<String> {
+    let paths = WgPaths::from_env();
+    let (title, _) = if enable {
+        on_inner(&paths)?
+    } else {
+        off_inner(&paths)?
+    };
+    Ok(title)
 }
 
-pub fn restart_wg_inline() -> Result<bool> {
-    Ok(cmd_restart()? == 0)
+pub fn restart_wg_inline() -> Result<String> {
+    let paths = WgPaths::from_env();
+    let (title, _) = restart_inner(&paths)?;
+    Ok(title)
 }
 
-pub fn toggle_wg_mode_inline() -> Result<(bool, String)> {
+pub fn toggle_wg_mode_inline() -> Result<String> {
     let paths = WgPaths::from_env();
     let current = read_routing_mode(&paths);
     if current == "default" {
-        let ok = cmd_demote()? == 0;
-        Ok((ok, "canary".to_string()))
+        demote_inner(&paths)?;
+        Ok("WireGuard routing mode: canary.".to_string())
     } else {
-        let ok = cmd_promote(false)? == 0;
-        Ok((ok, "default".to_string()))
+        promote_inner(&paths, false)?;
+        Ok("WireGuard routing mode: default.".to_string())
     }
 }
 
