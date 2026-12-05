@@ -2741,6 +2741,12 @@ fn run_remote_ssh_stdin(host: &str, remote_cmd: &str, stdin_bytes: &[u8]) -> Res
     Ok(())
 }
 
+const REMOTE_DEPLOY_TOPOLOGY_SH_TEMPLATE: &str = "set -eu; mkdir -p \"$HOME/.config/dotfiles\" && install -d -m 700 \"$HOME/.config/dotfiles/wireguard\" && umask 077 && tmp=$(mktemp \"$HOME/.config/dotfiles/wireguard/.topology.toml.XXXXXX\") && trap 'rm -f \"$tmp\"' EXIT && cat >\"$tmp\" && chmod 0600 \"$tmp\" && mv -f \"$tmp\" \"$HOME/.config/dotfiles/wireguard/topology.toml\" && trap - EXIT && if systemctl --user is-active --quiet wg.service; then __DOTFILES_PATH_PREFIX__ dotfiles host wg restart; else __DOTFILES_PATH_PREFIX__ dotfiles host wg on; fi";
+
+const REMOTE_FETCH_USER_PUBKEY_INNER_SH: &str = "found=0; for f in \"$HOME\"/.ssh/id_ed25519.pub \"$HOME\"/.ssh/id_ecdsa.pub \"$HOME\"/.ssh/id_rsa.pub; do if [ -f \"$f\" ]; then cat \"$f\"; found=1; break; fi; done; [ \"$found\" -eq 1 ]";
+
+const REMOTE_PIN_KNOWN_HOST_SH: &str = "set -eu; mkdir -p \"$HOME/.ssh\" && chmod 700 \"$HOME/.ssh\" && kh=\"$HOME/.ssh/known_hosts\" && if [ -L \"$kh\" ]; then echo 'refusing symlink known_hosts' >&2; exit 1; fi && touch \"$kh\" && line=$(cat) && alias=$(printf '%s' \"$line\" | awk '{print $1}') && kb=$(printf '%s' \"$line\" | awk '{print $3}') && existing=$(ssh-keygen -F \"$alias\" -f \"$kh\" 2>/dev/null || true) && if [ -n \"$existing\" ]; then if printf '%s\\n' \"$existing\" | grep -Fq -- \"$kb\"; then exit 0; else echo \"host key mismatch for $alias in remote known_hosts (run ssh-keygen -R $alias)\" >&2; exit 2; fi; else { if [ -s \"$kh\" ] && [ \"$(tail -c 1 \"$kh\" | wc -l)\" -eq 0 ]; then printf '\\n' >> \"$kh\"; fi; printf '%s\\n' \"$line\" >> \"$kh\"; }; fi";
+
 fn cmd_bootstrap(
     hub_arg: Option<&str>,
     responder_arg: Option<&str>,
@@ -2955,10 +2961,8 @@ fn cmd_bootstrap(
 
     // 5. Atomically deploy topology.toml to remotes, reload/start wg.service, and pin host key
     if !local_only {
-        let deploy_cmd = format!(
-            "set -eu; mkdir -p \"$HOME/.config/dotfiles\" && install -d -m 700 \"$HOME/.config/dotfiles/wireguard\" && umask 077 && tmp=$(mktemp \"$HOME/.config/dotfiles/wireguard/.topology.toml.XXXXXX\") && trap 'rm -f \"$tmp\"' EXIT && cat >\"$tmp\" && chmod 0600 \"$tmp\" && mv -f \"$tmp\" \"$HOME/.config/dotfiles/wireguard/topology.toml\" && trap - EXIT && if systemctl --user is-active --quiet wg.service; then {path} dotfiles host wg restart; else {path} dotfiles host wg on; fi",
-            path = ssh_remote_path_prefix()
-        );
+        let deploy_cmd = REMOTE_DEPLOY_TOPOLOGY_SH_TEMPLATE
+            .replace("__DOTFILES_PATH_PREFIX__", ssh_remote_path_prefix());
         for remote in [&hub_name, &responder_name] {
             if let Some(ssh_host) = active_ssh_host.get(remote) {
                 run_remote_ssh_stdin(ssh_host, &deploy_cmd, toml_text.as_bytes())?;
@@ -3000,9 +3004,10 @@ fn cmd_bootstrap(
         {
             // Select the single primary responder user public key (preferring ed25519),
             // explicitly failing if none exists rather than letting the loop exit 1 on missing rsa.
+            let fetch_pubkey_cmd = format!("sh -c '{REMOTE_FETCH_USER_PUBKEY_INNER_SH}'");
             let (_, resp_user_pub) = run_remote_ssh_capture(
                 std::slice::from_ref(resp_ssh),
-                "sh -c 'found=0; for f in \"$HOME\"/.ssh/id_ed25519.pub \"$HOME\"/.ssh/id_ecdsa.pub \"$HOME\"/.ssh/id_rsa.pub; do if [ -f \"$f\" ]; then cat \"$f\"; found=1; break; fi; done; [ \"$found\" -eq 1 ]'",
+                &fetch_pubkey_cmd,
             )
             .with_context(|| {
                 format!(
@@ -3053,8 +3058,7 @@ fn cmd_bootstrap(
                             );
                         };
                         let pin_line = format!("{machine} {kt} {kb}\n");
-                        let pin_cmd = "set -eu; mkdir -p \"$HOME/.ssh\" && chmod 700 \"$HOME/.ssh\" && kh=\"$HOME/.ssh/known_hosts\" && if [ -L \"$kh\" ]; then echo 'refusing symlink known_hosts' >&2; exit 1; fi && touch \"$kh\" && line=$(cat) && alias=$(printf '%s' \"$line\" | awk '{print $1}') && kb=$(printf '%s' \"$line\" | awk '{print $3}') && existing=$(ssh-keygen -F \"$alias\" -f \"$kh\" 2>/dev/null || true) && if [ -n \"$existing\" ]; then if printf '%s\\n' \"$existing\" | grep -Fq -- \"$kb\"; then exit 0; else echo \"host key mismatch for $alias in remote known_hosts (run ssh-keygen -R $alias)\" >&2; exit 2; fi; else if [ -s \"$kh\" ] && [ \"$(tail -c 1 \"$kh\" | wc -l)\" -eq 0 ]; then printf '\\n' >> \"$kh\"; fi; printf '%s\\n' \"$line\" >> \"$kh\"; fi";
-                        run_remote_ssh_stdin(resp_ssh, pin_cmd, pin_line.as_bytes()).with_context(
+                        run_remote_ssh_stdin(resp_ssh, REMOTE_PIN_KNOWN_HOST_SH, pin_line.as_bytes()).with_context(
                             || {
                                 format!(
                                     "failed to pin {machine} host key in {responder_name} ~/.ssh/known_hosts"

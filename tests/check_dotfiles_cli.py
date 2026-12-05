@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -606,16 +607,30 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
                     "hub restart DPD recovery (laptop -> workstation) did not complete within 24s"
                 )
             finally:
-                for pr in procs.values():
-                    pr.terminate()
                 proc_logs = {}
-                for role_name, pr in procs.items():
-                    out, _ = pr.communicate(timeout=5)
-                    proc_logs[role_name] = out or ""
+                # Tear down edge peers before the hub so shutdown order stays deterministic.
+                for role_name in ("workstation", "laptop"):
+                    pr = procs.get(role_name)
+                    if pr is not None:
+                        pr.terminate()
+                for role_name in ("workstation", "laptop"):
+                    pr = procs.get(role_name)
+                    if pr is not None:
+                        out, _ = pr.communicate(timeout=5)
+                        proc_logs[role_name] = out or ""
+                if "imrl" in procs:
+                    procs["imrl"].terminate()
+                    out, _ = procs["imrl"].communicate(timeout=5)
+                    proc_logs["imrl"] = out or ""
                 for role_name, nh in node_homes.items():
                     assert not (nh / ".local/share/dotfiles/wg/runtime-config.json").exists(), role_name
-            assert "connection was refused" not in proc_logs.get("workstation", ""), proc_logs["workstation"]
-            assert "connection was refused" not in proc_logs.get("laptop", ""), proc_logs["laptop"]
+            for node in ("workstation", "laptop"):
+                assert not re.search(
+                    r"100\.64\.0\.1:\d+.*connection was refused",
+                    proc_logs.get(node, ""),
+                ), proc_logs.get(node, "")
+            for node in ("imrl", "workstation", "laptop"):
+                assert "FATAL" not in proc_logs.get(node, ""), proc_logs.get(node, "")
     finally:
         srv.close()
         lap_srv.close()

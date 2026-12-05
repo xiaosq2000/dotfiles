@@ -235,11 +235,32 @@ setup_fzf() {
 }
 
 # `dotfiles` is an external binary, so it cannot change the environment of the
-# shell that ran it. Re-source `current-theme.zsh` after a theme switch or TUI
-# session so FZF_DEFAULT_OPTS updates in place; guarded on success so an error
-# or cancelled picker leaves the shell untouched.
+# shell that ran it:
+# 1. When PATH inherited a pinned `mise/installs/github-xiaosq2000-dotfiles/<ver>`
+#    directory from a mise-shimmed parent (herdr, tmux, nvim), redirect through the
+#    live `global` (or `latest`) symlink so `dotfiles sync --update && dotfiles ...`
+#    immediately invokes the newly installed binary in the same `&&` chain while
+#    preserving explicit PATH overrides outside `mise/installs`.
+# 2. Refresh zsh's command hash after `sync` or `upgrade`, and re-source
+#    `current-theme.zsh` after a theme switch or TUI session.
 dotfiles() {
-    command dotfiles "$@" || return
+    local _bin=${commands[dotfiles]:-}
+    local _mise_pkg="${XDG_DATA_HOME:-$HOME/.local/share}/mise/installs/github-xiaosq2000-dotfiles"
+    if [[ $_bin == "$_mise_pkg/"* ]]; then
+        if [[ -x "$_mise_pkg/global/dotfiles" ]]; then
+            _bin="$_mise_pkg/global/dotfiles"
+        elif [[ -x "$_mise_pkg/latest/dotfiles" ]]; then
+            _bin="$_mise_pkg/latest/dotfiles"
+        fi
+    fi
+    if [[ -n $_bin ]]; then
+        "$_bin" "$@" || return
+    else
+        command dotfiles "$@" || return
+    fi
+    if [[ ${1:-} == "sync" || ${1:-} == "upgrade" ]]; then
+        rehash
+    fi
     if [[ $# -eq 0 || ${1:-} == "theme" || ${1:-} == "tui" ]] &&
         [[ -r ${XDG_CONFIG_HOME:-$HOME/.config}/fzf/current-theme.zsh ]]; then
         source ${XDG_CONFIG_HOME:-$HOME/.config}/fzf/current-theme.zsh

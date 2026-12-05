@@ -180,12 +180,87 @@ def check_zshrc_invariants() -> None:
         assert lines[0].endswith("function"), f"expected ssh to be a function, got: {lines[0]!r}"
         assert lines[1] == "PLAIN_SSH:demo-host", f"non-TTY ssh must bypass kitten, got: {lines[1]!r}"
 
+    # 4. `dotfiles` wrapper self-upgrade resolution:
+    #    - When PATH inherited a pinned `mise/installs/github-xiaosq2000-dotfiles/<old>`
+    #      directory (e.g. from herdr/tmux/nvim shims), `dotfiles sync --update && dotfiles ...`
+    #      must immediately invoke the updated `global` binary in the same `&&` chain.
+    #    - Explicit PATH overrides outside `mise/installs/...` must still win.
+    df_start = text.index("\ndotfiles() {\n")
+    df_end = text.index("\n}\n", df_start) + 3
+    dotfiles_fn = text[df_start:df_end]
+
+    with tempfile.TemporaryDirectory(prefix="dotfiles-selfupgrade-") as tmp:
+        root = Path(tmp)
+        home = root / "home"
+        xdg_data = home / ".local/share"
+        pkg = xdg_data / "mise/installs/github-xiaosq2000-dotfiles"
+        old_dir = pkg / "0.7.2"
+        new_dir = pkg / "0.8.0"
+        dev_dir = root / "dev"
+        for d in (old_dir, new_dir, dev_dir):
+            d.mkdir(parents=True)
+
+        old_bin = old_dir / "dotfiles"
+        old_bin.write_text(
+            "#!/bin/sh\n"
+            'printf "0.7.2:%s\\n" "$*"\n'
+            'if [ "${1:-}" = "sync" ]; then\n'
+            f'    ln -sfn ./0.8.0 "{pkg}/global"\n'
+            "fi\n",
+            encoding="utf-8",
+        )
+        old_bin.chmod(0o755)
+
+        new_bin = new_dir / "dotfiles"
+        new_bin.write_text('#!/bin/sh\nprintf "0.8.0:%s\\n" "$*"\n', encoding="utf-8")
+        new_bin.chmod(0o755)
+
+        dev_bin = dev_dir / "dotfiles"
+        dev_bin.write_text('#!/bin/sh\nprintf "DEV:%s\\n" "$*"\n', encoding="utf-8")
+        dev_bin.chmod(0o755)
+
+        (pkg / "global").symlink_to("./0.7.2")
+
+        upgrade_env = {
+            "HOME": str(home),
+            "XDG_DATA_HOME": str(xdg_data),
+            "PATH": f"{old_dir}:/usr/bin:/bin",
+        }
+        chain_res = subprocess.run(
+            [zsh, "-o", "noglobalrcs", "-c", dotfiles_fn + "\ndotfiles sync --update && dotfiles host wg bootstrap\n"],
+            env=upgrade_env,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert chain_res.stdout.strip().splitlines() == [
+            "0.7.2:sync --update",
+            "0.8.0:host wg bootstrap",
+        ], f"same-chain self-upgrade stayed on stale binary: {chain_res.stdout!r}"
+
+        override_env = {
+            **upgrade_env,
+            "PATH": f"{dev_dir}:{old_dir}:/usr/bin:/bin",
+        }
+        override_res = subprocess.run(
+            [zsh, "-o", "noglobalrcs", "-c", dotfiles_fn + "\ndotfiles doctor\n"],
+            env=override_env,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert override_res.stdout.strip() == "DEV:doctor", (
+            f"explicit PATH override was shadowed by mise global link: {override_res.stdout!r}"
+        )
+
 
 def main() -> int:
     check_env_sh()
     check_zshenv_non_interactive_silent()
     check_zshrc_invariants()
-    print("Shell behavioral invariants (env.sh, zshenv, completions, kitty ssh) passed.")
+    print("Shell behavioral invariants (env.sh, zshenv, completions, kitty ssh, dotfiles wrapper) passed.")
     return 0
 
 
