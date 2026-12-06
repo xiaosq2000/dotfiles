@@ -38,8 +38,10 @@ const BROWSERS: &[&str] = &[
 
 const INTERACTIVE_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const HEADLESS_INITIAL_TIMEOUT: Duration = Duration::from_secs(15);
-const HEADLESS_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_HEADLESS_MFA_GRACE: Duration = Duration::from_millis(2500);
+const HEADLESS_FG_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+const HEADLESS_BG_TOTAL_TIMEOUT: Duration = Duration::from_secs(45);
+const DEFAULT_HEADLESS_FG_MFA_GRACE: Duration = Duration::from_secs(6);
+const DEFAULT_HEADLESS_BG_MFA_GRACE: Duration = Duration::from_secs(15);
 const BROWSER_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const PAGE_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
@@ -216,6 +218,14 @@ impl VpnProviderKind {
         matches!(self, Self::IvantiPulse | Self::IvantiNc)
     }
 
+    pub fn nm_protocol(self) -> &'static str {
+        match self {
+            Self::IvantiPulse => "pulse",
+            Self::IvantiNc => "nc",
+            Self::GlobalProtect => "gp",
+        }
+    }
+
     /// Format the `vpn.secrets.cookie` value passed to `nm-openconnect-service`.
     /// OpenConnect's `pulse` protocol sends `vpninfo->cookie` verbatim inside EAP
     /// AVP `0xd53` and prepends `DSID=` internally; `nc` expects `DSID=<val>`.
@@ -374,7 +384,7 @@ fn builtin_catalog() -> BTreeMap<String, VpnProfileSpec> {
         "um".to_string(),
         VpnProfileSpec {
             name: "University of Macau".to_string(),
-            provider: "ivanti-pulse".to_string(),
+            provider: "ivanti-nc".to_string(),
             portal: "https://sslvpn.um.edu.mo".to_string(),
             campus_ssh_host: "imrl".to_string(),
             description: "University of Macau SSL VPN".to_string(),
@@ -1341,19 +1351,48 @@ fn find_dsid(
 }
 
 // Read-only MFA observer executed in an isolated world with zero arguments / zero secrets.
+// Returns `[readyState, hasText, hrefPrefix, normalizedTextPrefix]` so the caller can detect
+// when an external MFA page is still progressing (e.g. Duo Remembered Device verification) vs
+// sitting visibly static on an interactive approval prompt.
 const OBSERVE_MFA_PAGE: &str = r#"function () {
     "use strict";
     const body = document.body;
-    const hasText = !!(body && body.innerText && body.innerText.trim().length > 0);
-    return [document.readyState, hasText];
+    const text = body && body.innerText ? body.innerText.replace(/\s+/g, " ").trim() : "";
+    const hasText = text.length > 0;
+    const href = typeof location !== "undefined" && location.href ? String(location.href) : "";
+    return [document.readyState, hasText, href.slice(0, 256), text.slice(0, 256)];
 }"#;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ExternalTabState {
     None,
     Loading,
-    MfaReady,
+    MfaReady(String),
     NetworkError,
+}
+
+#[derive(Debug, Default)]
+struct MfaStabilityTracker {
+    signature: Option<String>,
+    stable_since: Option<Instant>,
+}
+
+impl MfaStabilityTracker {
+    fn reset(&mut self) {
+        self.signature = None;
+        self.stable_since = None;
+    }
+
+    fn observe_static(&mut self, sig: String, now: Instant, grace: Duration) -> bool {
+        if self.signature.as_deref() == Some(sig.as_str()) {
+            self.stable_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= grace)
+        } else {
+            self.signature = Some(sig);
+            self.stable_since = Some(now);
+            grace.is_zero()
+        }
+    }
 }
 
 fn observe_external_targets(
@@ -1403,7 +1442,13 @@ fn observe_external_targets(
         let ready = arr.first().and_then(Value::as_str) == Some("complete");
         let has_text = arr.get(1).and_then(Value::as_bool) == Some(true);
         if ready && has_text {
-            return ExternalTabState::MfaReady;
+            let page_href = arr
+                .get(2)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw_url);
+            let page_text = arr.get(3).and_then(Value::as_str).unwrap_or("");
+            return ExternalTabState::MfaReady(format!("{page_href}\n{page_text}"));
         }
         saw_loading = true;
     }
@@ -1735,12 +1780,25 @@ enum AttemptResult {
     },
 }
 
-fn headless_mfa_grace() -> Duration {
+fn headless_mfa_grace(gui_available: bool) -> Duration {
     env::var("DOTFILES_VPN_HEADLESS_GRACE_MS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
         .map(Duration::from_millis)
-        .unwrap_or(DEFAULT_HEADLESS_MFA_GRACE)
+        .unwrap_or(if gui_available {
+            DEFAULT_HEADLESS_FG_MFA_GRACE
+        } else {
+            DEFAULT_HEADLESS_BG_MFA_GRACE
+        })
+}
+
+fn headless_total_timeout(gui_available: bool, mfa_grace: Duration) -> Duration {
+    let base = if gui_available {
+        HEADLESS_FG_TOTAL_TIMEOUT
+    } else {
+        HEADLESS_BG_TOTAL_TIMEOUT
+    };
+    base.max(HEADLESS_INITIAL_TIMEOUT + mfa_grace + Duration::from_secs(5))
 }
 
 fn has_graphical_display() -> bool {
@@ -1757,6 +1815,7 @@ struct BrowserAttempt<'a> {
     parsed_portal: &'a ParsedUrl,
     headless: bool,
     timeout: Duration,
+    mfa_grace: Duration,
     sign_in: Option<(String, String)>,
     clear_keyring_on_reject: bool,
 }
@@ -1774,6 +1833,7 @@ fn run_browser_attempt(
         parsed_portal,
         headless,
         timeout,
+        mfa_grace,
         sign_in,
         clear_keyring_on_reject,
     } = attempt;
@@ -1784,10 +1844,9 @@ fn run_browser_attempt(
     let mut form = AdfsSignIn::new(parsed_portal, sign_in);
     let allowed_domain = form.allowed_domain.clone();
     let mut noted_submit = false;
-    let mut mfa_ready_since: Option<Instant> = None;
+    let mut mfa_tracker = MfaStabilityTracker::default();
     let started = Instant::now();
     let deadline = started + timeout;
-    let mfa_grace = headless_mfa_grace();
 
     let outcome = (|| -> Result<AttemptResult, VpnError> {
         while Instant::now() < deadline {
@@ -1872,9 +1931,8 @@ fn run_browser_attempt(
                             "portal or MFA page failed to load (network error)".to_string(),
                         ));
                     }
-                    ExternalTabState::MfaReady => {
-                        let since = *mfa_ready_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() >= mfa_grace {
+                    ExternalTabState::MfaReady(sig) => {
+                        if mfa_tracker.observe_static(sig, Instant::now(), mfa_grace) {
                             return Ok(AttemptResult::EscalateToGui {
                                 reason: "Duo interactive approval required".to_string(),
                                 keep_credentials: true,
@@ -1882,7 +1940,7 @@ fn run_browser_attempt(
                         }
                     }
                     ExternalTabState::Loading | ExternalTabState::None => {
-                        mfa_ready_since = None;
+                        mfa_tracker.reset();
                     }
                 }
 
@@ -1974,10 +2032,9 @@ pub fn authenticate_portal(
     let gui_available = allow_gui && has_graphical_display();
 
     // 1. Silent `--headless=new` fast path whenever credentials exist (or when no GUI is allowed).
+    let mfa_grace = headless_mfa_grace(gui_available);
     let gui_sign_in = if let Some(creds) = sign_in.clone() {
-        let headless_timeout = HEADLESS_TOTAL_TIMEOUT.max(
-            HEADLESS_INITIAL_TIMEOUT + headless_mfa_grace() + Duration::from_secs(5),
-        );
+        let headless_timeout = headless_total_timeout(gui_available, mfa_grace);
         match run_browser_attempt(
             BrowserAttempt {
                 paths,
@@ -1988,6 +2045,7 @@ pub fn authenticate_portal(
                 parsed_portal: &parsed_portal,
                 headless: true,
                 timeout: headless_timeout,
+                mfa_grace,
                 sign_in: Some(creds.clone()),
                 clear_keyring_on_reject: true,
             },
@@ -2031,6 +2089,7 @@ pub fn authenticate_portal(
             parsed_portal: &parsed_portal,
             headless: false,
             timeout: interactive_timeout,
+            mfa_grace,
             sign_in: gui_sign_in,
             clear_keyring_on_reject: true,
         },
@@ -2139,11 +2198,7 @@ fn resolve_disable_udp(force_tcp: bool) -> bool {
 
 fn ensure_nm_connection(profile: &ResolvedVpnProfile, force_tcp: bool) -> Result<(), VpnError> {
     let parsed = parse_portal_url(&profile.portal)?;
-    let protocol = match profile.provider {
-        VpnProviderKind::IvantiPulse => "pulse",
-        VpnProviderKind::IvantiNc => "nc",
-        VpnProviderKind::GlobalProtect => "gp",
-    };
+    let protocol = profile.provider.nm_protocol();
     let disable_udp_val = if resolve_disable_udp(force_tcp) {
         "yes"
     } else {
@@ -2522,6 +2577,29 @@ fn nm_vpn_udp_disabled(conn_name: &str) -> bool {
         return false;
     }
     out.contains("disable_udp = yes") || out.contains("disable_udp=yes")
+}
+
+fn parse_nm_vpn_data_field(vpn_data: &str, key: &str) -> Option<String> {
+    for entry in vpn_data.split(',') {
+        if let Some((k, v)) = entry.split_once('=')
+            && k.trim() == key
+        {
+            let val = v.trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn nm_vpn_protocol(conn_name: &str) -> Option<String> {
+    which("nmcli")?;
+    let (rc, out, _) = run_capture("nmcli", &["-g", "vpn.data", "connection", "show", conn_name]);
+    if rc != 0 {
+        return None;
+    }
+    parse_nm_vpn_data_field(&out, "protocol")
 }
 
 /// Classify whether a process `(comm, /proc/<pid>/cmdline)` represents an active
@@ -3672,9 +3750,14 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
             let nm_active = nm_state.is_some();
             let want_tcp = resolve_disable_udp(tcp);
             let cur_tcp = nm_vpn_udp_disabled(&profile.name);
+            let want_proto = profile.provider.nm_protocol();
+            let proto_matches = nm_vpn_protocol(&profile.name)
+                .as_deref()
+                .is_none_or(|p| p == want_proto);
             let esp_ready = !profile.provider.uses_ivanti_esp() || want_tcp || detect_esp_udp_active();
             if nm_state.as_deref() == Some("activated")
                 && want_tcp == cur_tcp
+                && proto_matches
                 && esp_ready
                 && let Some(rtt) = probe_active_tunnel(&profile, Duration::from_millis(800))
             {
@@ -3715,7 +3798,7 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 return Ok(0);
             }
 
-            if nm_active && (want_tcp != cur_tcp || !esp_ready) {
+            if nm_active && (want_tcp != cur_tcp || !proto_matches || !esp_ready) {
                 let _connect_lock = acquire_connect_lock(&paths, &profile.id)?;
                 let _ = disconnect_nm(&profile.name);
             }
@@ -4202,6 +4285,7 @@ var Login = {
         dsid: String,
         error_on_load: String,
         require_duo_on_headless: bool,
+        duo_auto_transition: bool,
         hang_duo: bool,
         signed_in: bool,
         posts: Vec<(String, String)>,
@@ -4287,8 +4371,22 @@ var Login = {
                                     thread::sleep(Duration::from_secs(15));
                                     return;
                                 }
-                                // First visit (headless) stalls on Duo prompt; second visit (`--app` escalation) approves!
-                                if guard.duo_hits >= 2 {
+                                if guard.duo_auto_transition {
+                                    if first.contains("/complete") {
+                                        guard.signed_in = true;
+                                        format!(
+                                            "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.um.localhost:{port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        )
+                                    } else {
+                                        let html = "<!doctype html><title>Duo</title><p id='msg'>Checking your device...</p><script>setTimeout(function(){document.getElementById('msg').textContent='Success! Logging you in...';},700);setTimeout(function(){location.href='/complete';},1500);</script>";
+                                        format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                            html.len(),
+                                            html
+                                        )
+                                    }
+                                } else if guard.duo_hits >= 2 {
+                                    // First visit (headless) stalls on Duo prompt; second visit (`--app` escalation) approves!
                                     guard.signed_in = true;
                                     format!(
                                         "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.um.localhost:{port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -4410,6 +4508,8 @@ var Login = {
 
         let test_paths = VpnPaths::under_root(&tmp);
 
+        let test_grace = Duration::from_millis(1200);
+
         // 1. Happy path: silent headless sign-in fills UMPASS once and returns DSID.
         let secret_pw = "p a$s'\"\\wörd-canary";
         let state1 = Arc::new(Mutex::new(StandInState {
@@ -4418,6 +4518,7 @@ var Login = {
             dsid: "dsid-happy-123".to_string(),
             error_on_load: String::new(),
             require_duo_on_headless: false,
+            duo_auto_transition: false,
             hang_duo: false,
             signed_in: false,
             posts: Vec::new(),
@@ -4436,6 +4537,7 @@ var Login = {
                 parsed_portal: &parsed1,
                 headless: true,
                 timeout: Duration::from_secs(30),
+                mfa_grace: test_grace,
                 sign_in: Some(("s1234567".to_string(), secret_pw.to_string())),
                 clear_keyring_on_reject: false,
             },
@@ -4463,6 +4565,7 @@ var Login = {
             dsid: "dsid-never".to_string(),
             error_on_load: String::new(),
             require_duo_on_headless: false,
+            duo_auto_transition: false,
             hang_duo: false,
             signed_in: false,
             posts: Vec::new(),
@@ -4481,6 +4584,7 @@ var Login = {
                 parsed_portal: &parsed2,
                 headless: true,
                 timeout: Duration::from_secs(30),
+                mfa_grace: test_grace,
                 sign_in: Some(("s1234567".to_string(), "wrong-pw".to_string())),
                 clear_keyring_on_reject: false,
             },
@@ -4496,7 +4600,7 @@ var Login = {
             other => panic!("expected EscalateToGui(keep_credentials=false), got {other:?}"),
         }
 
-        // 3. Duo interactive prompt in headless escalates cleanly with keep_credentials=true,
+        // 3. Static Duo interactive prompt in headless escalates cleanly with keep_credentials=true,
         //    and Phase 2 (`--app=`) completes Duo and retrieves DSID.
         let state3 = Arc::new(Mutex::new(StandInState {
             expected_user: "s1234567@um.edu.mo".to_string(),
@@ -4504,6 +4608,7 @@ var Login = {
             dsid: "dsid-after-duo".to_string(),
             error_on_load: String::new(),
             require_duo_on_headless: true,
+            duo_auto_transition: false,
             hang_duo: false,
             signed_in: false,
             posts: Vec::new(),
@@ -4522,6 +4627,7 @@ var Login = {
                 parsed_portal: &parsed3,
                 headless: true,
                 timeout: Duration::from_secs(30),
+                mfa_grace: test_grace,
                 sign_in: Some(("s1234567".to_string(), "right-pw".to_string())),
                 clear_keyring_on_reject: false,
             },
@@ -4544,6 +4650,7 @@ var Login = {
                 parsed_portal: &parsed3,
                 headless: false,
                 timeout: Duration::from_secs(30),
+                mfa_grace: test_grace,
                 sign_in: Some(("s1234567".to_string(), "right-pw".to_string())),
                 clear_keyring_on_reject: false,
             },
@@ -4566,6 +4673,7 @@ var Login = {
             dsid: "dsid-never".to_string(),
             error_on_load: String::new(),
             require_duo_on_headless: true,
+            duo_auto_transition: false,
             hang_duo: true,
             signed_in: false,
             posts: Vec::new(),
@@ -4584,6 +4692,7 @@ var Login = {
                 parsed_portal: &parsed4,
                 headless: true,
                 timeout: Duration::from_secs(12),
+                mfa_grace: test_grace,
                 sign_in: Some(("s1234567".to_string(), "right-pw".to_string())),
                 clear_keyring_on_reject: false,
             },
@@ -4595,6 +4704,46 @@ var Login = {
             other => panic!(
                 "slow/stalled Duo navigation must return transient Err(Message), got {other:?}"
             ),
+        }
+
+        // 5. Transitioning Duo page (Remembered Device auto-pass) resets the stability timer
+        //    even when total Duo residence exceeds `mfa_grace`, completing silently without NeedsAuth.
+        let state5 = Arc::new(Mutex::new(StandInState {
+            expected_user: "s1234567@um.edu.mo".to_string(),
+            expected_pass: "right-pw".to_string(),
+            dsid: "dsid-remembered-device".to_string(),
+            error_on_load: String::new(),
+            require_duo_on_headless: true,
+            duo_auto_transition: true,
+            hang_duo: false,
+            signed_in: false,
+            posts: Vec::new(),
+            duo_hits: 0,
+        }));
+        let (port5, stop5) = spawn_stand_in_portal(Arc::clone(&state5));
+        let url5 = format!("http://sslvpn.um.localhost:{port5}/");
+        let parsed5 = parse_portal_url(&url5).unwrap();
+        let res5 = run_browser_attempt(
+            BrowserAttempt {
+                paths: &test_paths,
+                profile_id: "um",
+                browser: &browser_str,
+                profile_dir: &tmp.join("p5"),
+                portal_url: &url5,
+                parsed_portal: &parsed5,
+                headless: true,
+                timeout: Duration::from_secs(20),
+                mfa_grace: test_grace,
+                sign_in: Some(("s1234567".to_string(), "right-pw".to_string())),
+                clear_keyring_on_reject: false,
+            },
+            &uerr,
+        )
+        .expect("remembered device duo transition");
+        stop5.store(true, Ordering::Relaxed);
+        match res5 {
+            AttemptResult::Authenticated(dsid) => assert_eq!(dsid, "dsid-remembered-device"),
+            other => panic!("expected silent Authenticated for transitioning Duo, got {other:?}"),
         }
 
         let _ = fs::remove_dir_all(&tmp);
@@ -4691,6 +4840,73 @@ var Login = {
         assert_eq!(
             VpnProviderKind::IvantiNc.format_nm_cookie_secret("abc"),
             "DSID=abc"
+        );
+        assert_eq!(
+            parse_nm_vpn_data_field(
+                "cookie-flags = 2, disable_udp = no, gateway = sslvpn.um.edu.mo, protocol = pulse",
+                "protocol"
+            )
+            .as_deref(),
+            Some("pulse")
+        );
+        assert_eq!(
+            parse_nm_vpn_data_field("protocol=nc,disable_udp=no", "protocol").as_deref(),
+            Some("nc")
+        );
+    }
+
+    #[test]
+    fn mfa_stability_tracker_resets_on_transitions_and_splits_fg_bg_budgets() {
+        let t0 = Instant::now();
+        let grace = Duration::from_secs(15);
+        let mut tracker = MfaStabilityTracker::default();
+
+        assert!(!tracker.observe_static("https://duo/prompt\nChecking device".into(), t0, grace));
+        assert!(!tracker.observe_static(
+            "https://duo/prompt\nChecking device".into(),
+            t0 + Duration::from_secs(10),
+            grace
+        ));
+        // Page text transition resets the stability clock.
+        assert!(!tracker.observe_static(
+            "https://duo/prompt\nSuccess! Logging you in".into(),
+            t0 + Duration::from_secs(11),
+            grace
+        ));
+        assert!(!tracker.observe_static(
+            "https://duo/prompt\nSuccess! Logging you in".into(),
+            t0 + Duration::from_secs(20),
+            grace
+        ));
+        // Only after a full `grace` of visibly unchanged content does it escalate.
+        assert!(tracker.observe_static(
+            "https://duo/prompt\nSuccess! Logging you in".into(),
+            t0 + Duration::from_secs(26),
+            grace
+        ));
+
+        // Loading / navigation clears the tracker cleanly.
+        tracker.reset();
+        assert!(!tracker.observe_static(
+            "https://duo/prompt\nApprove push".into(),
+            t0 + Duration::from_secs(30),
+            grace
+        ));
+
+        // Background headless gets more runway than interactive foreground escalation.
+        assert_eq!(DEFAULT_HEADLESS_FG_MFA_GRACE, Duration::from_secs(6));
+        assert_eq!(DEFAULT_HEADLESS_BG_MFA_GRACE, Duration::from_secs(15));
+        assert_eq!(
+            headless_total_timeout(true, DEFAULT_HEADLESS_FG_MFA_GRACE),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            headless_total_timeout(false, DEFAULT_HEADLESS_BG_MFA_GRACE),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            headless_total_timeout(false, Duration::from_secs(30)),
+            Duration::from_secs(50)
         );
     }
 

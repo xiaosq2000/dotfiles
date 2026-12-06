@@ -88,9 +88,9 @@ __attribute__((visibility("default"))) int connect(
             sock_type == SOCK_STREAM) {
             int one = 1;
             int idle = 25;
-            int intvl = 10;
+            int intvl = 5;
             int cnt = 3;
-            int user_timeout_ms = 30000;
+            int user_timeout_ms = 40000;
             (void)setsockopt(sockfd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
             (void)setsockopt(sockfd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
             (void)setsockopt(sockfd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));

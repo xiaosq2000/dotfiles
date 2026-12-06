@@ -9,7 +9,7 @@
 
 [vpns.um]
 name = "University of Macau"
-provider = "ivanti-pulse"
+provider = "ivanti-nc"
 portal = "https://sslvpn.um.edu.mo"
 campus_ssh_host = "imrl"
-description = "University of Macau SSL VPN (UMPASS ADFS + Duo, OpenConnect pulse IF-T/ESP split tunnel)"
+description = "University of Macau SSL VPN (UMPASS ADFS + Duo, OpenConnect nc UDP ESP split tunnel)"
