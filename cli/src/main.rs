@@ -494,6 +494,40 @@ mod tests {
     }
 
     #[test]
+    fn tui_bootstrap_pending_render_is_quiet_across_all_tabs() {
+        use crate::tui::app::{App, Tab};
+        use crate::tui::ui;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::new(crate::doctor::build_bootstrap_snapshot());
+        app.refreshing = true;
+        app.initial_hydrating = true;
+        app.glyphs = crate::ui::Glyphs::for_nerd_font(false);
+        app.has_nerd_icons = false;
+
+        for tab in Tab::ALL {
+            app.set_tab(tab);
+            for (w, h) in [(120, 34), (80, 24), (40, 8), (10, 2)] {
+                let backend = TestBackend::new(w, h);
+                let mut terminal = Terminal::new(backend).expect("test terminal");
+                terminal
+                    .draw(|f| ui::render(f, &mut app))
+                    .expect("render bootstrap tab");
+                if tab == Tab::Overview && w == 120 && h == 34 {
+                    let row0: String = (0..w)
+                        .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+                        .collect();
+                    assert!(
+                        !row0.contains(app.glyphs.err),
+                        "bootstrap header must not flash error glyph: {row0}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn system_prune_allowlist_and_manifest_planning() {
         use crate::doctor::{
             format_expected_manifest, is_prune_path_allowed, parse_manifest_entries,

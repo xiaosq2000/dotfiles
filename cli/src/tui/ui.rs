@@ -118,6 +118,7 @@ impl RenderCtx {
             "ok" | "on" => self.p.ok,
             "warn" => self.p.warn,
             "error" => self.p.error,
+            "pending" | "off" => self.p.border,
             _ => self.p.fg,
         }
     }
@@ -399,6 +400,7 @@ fn render_header(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let status_dot = match app.snapshot.report.status.as_str() {
         "ok" => g.on,
         "warn" => g.warn,
+        "pending" => g.off,
         _ => g.err,
     };
     let status_col = ctx.status_color(&app.snapshot.report.status);
@@ -573,7 +575,7 @@ fn glyph_for_status<'a>(status: &str, app: &App) -> &'a str {
         "warn" => g.warn,
         "error" => g.err,
         "on" => g.on,
-        "off" => g.off,
+        "off" | "pending" => g.off,
         _ => g.info,
     }
 }
@@ -588,7 +590,9 @@ fn render_overview(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
         (
             "chezmoi",
             checks.chezmoi.status.as_str(),
-            if checks.chezmoi.drifted_count == 0 {
+            if checks.chezmoi.status == "pending" {
+                "checking...".to_string()
+            } else if checks.chezmoi.drifted_count == 0 {
                 "clean home".to_string()
             } else {
                 format!("{} drifted/pending", checks.chezmoi.drifted_count)
@@ -597,21 +601,27 @@ fn render_overview(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
         (
             "secrets",
             checks.secrets.status.as_str(),
-            format!(
-                "age {} · policy {}",
-                checks
-                    .secrets
-                    .age_identity_mode
-                    .as_deref()
-                    .map(clean_mode)
-                    .unwrap_or("absent"),
-                if checks.secrets.policy_json_valid { "valid" } else { "err" }
-            ),
+            if checks.secrets.status == "pending" {
+                "checking...".to_string()
+            } else {
+                format!(
+                    "age {} · policy {}",
+                    checks
+                        .secrets
+                        .age_identity_mode
+                        .as_deref()
+                        .map(clean_mode)
+                        .unwrap_or("absent"),
+                    if checks.secrets.policy_json_valid { "valid" } else { "err" }
+                )
+            },
         ),
         (
             "toolchain",
             checks.toolchain.status.as_str(),
-            if checks.toolchain.missing_mise_shims.is_empty() {
+            if checks.toolchain.status == "pending" {
+                "checking...".to_string()
+            } else if checks.toolchain.missing_mise_shims.is_empty() {
                 format!("{} mise tools", checks.toolchain.selected_mise_tools.len())
             } else {
                 format!(
@@ -624,35 +634,45 @@ fn render_overview(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
         (
             "shell & git",
             checks.shell_git.status.as_str(),
-            match &checks.shell_git.sbc_route {
-                Some(r) => format!(
-                    "diff {} · sbc {}",
-                    checks.shell_git.git_diff_algorithm.as_deref().unwrap_or("?"),
-                    clean_sbc_route(r)
-                ),
-                None => format!(
-                    "diff {} · zoxide {}",
-                    checks.shell_git.git_diff_algorithm.as_deref().unwrap_or("?"),
-                    if checks.shell_git.zoxide.is_some() { "on" } else { "off" }
-                ),
+            if checks.shell_git.status == "pending" {
+                "checking...".to_string()
+            } else {
+                match &checks.shell_git.sbc_route {
+                    Some(r) => format!(
+                        "diff {} · sbc {}",
+                        checks.shell_git.git_diff_algorithm.as_deref().unwrap_or("?"),
+                        clean_sbc_route(r)
+                    ),
+                    None => format!(
+                        "diff {} · zoxide {}",
+                        checks.shell_git.git_diff_algorithm.as_deref().unwrap_or("?"),
+                        if checks.shell_git.zoxide.is_some() { "on" } else { "off" }
+                    ),
+                }
             },
         ),
         (
             "agents & jail",
             checks.agents.status.as_str(),
-            format!(
-                "jail {}",
-                if checks.agents.agent_jail_backends.is_empty() {
-                    "none".to_string()
-                } else {
-                    checks.agents.agent_jail_backends.join(", ")
-                }
-            ),
+            if checks.agents.status == "pending" {
+                "checking...".to_string()
+            } else {
+                format!(
+                    "jail {}",
+                    if checks.agents.agent_jail_backends.is_empty() {
+                        "none".to_string()
+                    } else {
+                        checks.agents.agent_jail_backends.join(", ")
+                    }
+                )
+            },
         ),
         (
             "system",
             checks.system.status.as_str(),
-            if checks.system.skipped {
+            if checks.system.status == "pending" {
+                "checking...".to_string()
+            } else if checks.system.skipped {
                 format!(
                     "{} (skipped)",
                     checks.system.skip_reason.as_deref().unwrap_or("unmanaged")
@@ -678,12 +698,17 @@ fn render_overview(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
     ];
 
     let ok_count = sections.iter().filter(|(_, s, _)| *s == "ok").count();
+    let health_hint = if app.snapshot.report.status == "pending" {
+        "checking...".to_string()
+    } else {
+        format!("{ok_count}/{} ok", sections.len())
+    };
     render_pane_header(
         frame,
         ctx,
         lhdr,
         "HEALTH",
-        &format!("{ok_count}/{} ok", sections.len()),
+        &health_hint,
         true,
     );
 
@@ -692,6 +717,7 @@ fn render_overview(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
         .map(|(name, status, summary)| {
             let icon = glyph_for_status(status, app);
             let col = ctx.status_color(status);
+            let sub_col = if *status == "pending" { p.border } else { p.fg };
             ListItem::new(vec![
                 Line::from(vec![
                     Span::styled(format!(" {icon}  "), Style::default().fg(col)),
@@ -702,7 +728,7 @@ fn render_overview(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
                 ]),
                 Line::from(vec![
                     Span::raw("    "),
-                    Span::styled(summary.clone(), Style::default().fg(p.fg)),
+                    Span::styled(summary.clone(), Style::default().fg(sub_col)),
                 ]),
             ])
         })
@@ -737,7 +763,12 @@ fn render_overview(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
             )));
             lines.push(Line::raw(""));
             lines.push(section_heading("Drift", p));
-            if cz.drifted.is_empty() {
+            if cz.status == "pending" {
+                lines.push(Line::from(Span::styled(
+                    "Checking live state...",
+                    Style::default().fg(p.fg),
+                )));
+            } else if cz.drifted.is_empty() {
                 lines.push(Line::from(Span::styled(
                     format!("{}  All managed targets match source state.", app.glyphs.ok),
                     Style::default().fg(p.ok),
@@ -791,98 +822,124 @@ fn render_overview(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
         }
         2 => {
             let tc = &checks.toolchain;
-            lines.push(kv("pixi", tc.pixi.as_deref().unwrap_or("missing"), p));
-            lines.push(kv("mise", tc.mise.as_deref().unwrap_or("missing"), p));
-            lines.push(Line::raw(""));
-            lines.push(section_heading(
-                &format!("Selected mise Tools ({})", tc.selected_mise_tools.len()),
-                p,
-            ));
-            lines.push(Line::from(Span::styled(
-                tc.selected_mise_tools.join(" · "),
-                Style::default().fg(p.accent),
-            )));
-            if !tc.issues.is_empty() {
+            if tc.status == "pending" {
+                lines.push(Line::from(Span::styled(
+                    "Checking live state...",
+                    Style::default().fg(p.fg),
+                )));
+            } else {
+                lines.push(kv("pixi", tc.pixi.as_deref().unwrap_or("missing"), p));
+                lines.push(kv("mise", tc.mise.as_deref().unwrap_or("missing"), p));
                 lines.push(Line::raw(""));
-                lines.push(section_heading("Issues", p));
-                for issue in &tc.issues {
-                    lines.push(Line::from(Span::styled(
-                        format!("{}  {issue}", app.glyphs.warn),
-                        Style::default().fg(p.warn),
-                    )));
+                lines.push(section_heading(
+                    &format!("Selected mise Tools ({})", tc.selected_mise_tools.len()),
+                    p,
+                ));
+                lines.push(Line::from(Span::styled(
+                    tc.selected_mise_tools.join(" · "),
+                    Style::default().fg(p.accent),
+                )));
+                if !tc.issues.is_empty() {
+                    lines.push(Line::raw(""));
+                    lines.push(section_heading("Issues", p));
+                    for issue in &tc.issues {
+                        lines.push(Line::from(Span::styled(
+                            format!("{}  {issue}", app.glyphs.warn),
+                            Style::default().fg(p.warn),
+                        )));
+                    }
                 }
             }
             "TOOLCHAIN"
         }
         3 => {
             let sg = &checks.shell_git;
-            lines.push(kv("env.sh", if sg.env_sh { "deployed" } else { "missing" }, p));
-            lines.push(kv(
-                "XDG git/config",
-                if sg.git_xdg_config { "deployed" } else { "missing" },
-                p,
-            ));
-            lines.push(kv(
-                "diff.algorithm",
-                sg.git_diff_algorithm.as_deref().unwrap_or("-"),
-                p,
-            ));
-            lines.push(kv(
-                "diff.external",
-                sg.git_diff_external.as_deref().unwrap_or("(unset — native)"),
-                p,
-            ));
-            lines.push(kv("zoxide", sg.zoxide.as_deref().unwrap_or("not installed"), p));
-            let sbc_display = sg
-                .sbc_route
-                .as_deref()
-                .map(clean_sbc_route);
-            lines.push(kv("sbc route", sbc_display.as_deref().unwrap_or("-"), p));
+            if sg.status == "pending" {
+                lines.push(Line::from(Span::styled(
+                    "Checking live state...",
+                    Style::default().fg(p.fg),
+                )));
+            } else {
+                lines.push(kv("env.sh", if sg.env_sh { "deployed" } else { "missing" }, p));
+                lines.push(kv(
+                    "XDG git/config",
+                    if sg.git_xdg_config { "deployed" } else { "missing" },
+                    p,
+                ));
+                lines.push(kv(
+                    "diff.algorithm",
+                    sg.git_diff_algorithm.as_deref().unwrap_or("-"),
+                    p,
+                ));
+                lines.push(kv(
+                    "diff.external",
+                    sg.git_diff_external.as_deref().unwrap_or("(unset — native)"),
+                    p,
+                ));
+                lines.push(kv("zoxide", sg.zoxide.as_deref().unwrap_or("not installed"), p));
+                let sbc_display = sg
+                    .sbc_route
+                    .as_deref()
+                    .map(clean_sbc_route);
+                lines.push(kv("sbc route", sbc_display.as_deref().unwrap_or("-"), p));
+            }
             "SHELL & GIT"
         }
         4 => {
             let ag = &checks.agents;
-            lines.push(kv(
-                "dev bundle",
-                if ag.agent_tools_selected { "enabled" } else { "disabled" },
-                p,
-            ));
-            lines.push(kv("key-guard.py", if ag.key_guard { "ok" } else { "missing" }, p));
-            lines.push(kv("agent-notify.py", if ag.agent_notify { "ok" } else { "missing" }, p));
-            lines.push(kv(
-                "jail backends",
-                &if ag.agent_jail_backends.is_empty() {
-                    "none".to_string()
-                } else {
-                    ag.agent_jail_backends.join(", ")
-                },
-                p,
-            ));
-            lines.push(Line::raw(""));
-            lines.push(section_heading("Coding Agents", p));
-            for name in AGENT_NAMES {
-                if let Some(info) = ag.agents.get(name) {
-                    let installed = info.binary.is_some();
-                    let dot = if installed { app.glyphs.on } else { app.glyphs.off };
-                    let color = if installed { p.ok } else { p.fg };
-                    lines.push(Line::from(vec![
-                        Span::styled(format!("{dot} "), Style::default().fg(color)),
-                        Span::styled(
-                            format!("{name:<8} "),
-                            Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            if installed { "installed" } else { "not installed" }.to_string(),
-                            Style::default().fg(color),
-                        ),
-                    ]));
+            if ag.status == "pending" {
+                lines.push(Line::from(Span::styled(
+                    "Checking live state...",
+                    Style::default().fg(p.fg),
+                )));
+            } else {
+                lines.push(kv(
+                    "dev bundle",
+                    if ag.agent_tools_selected { "enabled" } else { "disabled" },
+                    p,
+                ));
+                lines.push(kv("key-guard.py", if ag.key_guard { "ok" } else { "missing" }, p));
+                lines.push(kv("agent-notify.py", if ag.agent_notify { "ok" } else { "missing" }, p));
+                lines.push(kv(
+                    "jail backends",
+                    &if ag.agent_jail_backends.is_empty() {
+                        "none".to_string()
+                    } else {
+                        ag.agent_jail_backends.join(", ")
+                    },
+                    p,
+                ));
+                lines.push(Line::raw(""));
+                lines.push(section_heading("Coding Agents", p));
+                for name in AGENT_NAMES {
+                    if let Some(info) = ag.agents.get(name) {
+                        let installed = info.binary.is_some();
+                        let dot = if installed { app.glyphs.on } else { app.glyphs.off };
+                        let color = if installed { p.ok } else { p.fg };
+                        lines.push(Line::from(vec![
+                            Span::styled(format!("{dot} "), Style::default().fg(color)),
+                            Span::styled(
+                                format!("{name:<8} "),
+                                Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                if installed { "installed" } else { "not installed" }.to_string(),
+                                Style::default().fg(color),
+                            ),
+                        ]));
+                    }
                 }
             }
             "AGENTS & JAIL"
         }
         _ => {
             let sys = &checks.system;
-            if sys.skipped {
+            if sys.status == "pending" {
+                lines.push(Line::from(Span::styled(
+                    "Checking live state...",
+                    Style::default().fg(p.fg),
+                )));
+            } else if sys.skipped {
                 lines.push(kv(
                     "Mode",
                     &format!("{} (skipped)", sys.skip_reason.as_deref().unwrap_or("unmanaged")),

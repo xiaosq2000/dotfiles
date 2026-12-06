@@ -150,6 +150,36 @@ pub fn collect_report() -> KeymapReport {
     }
 }
 
+/// Zero-subprocess keymap snapshot for instant TUI first paint.
+pub fn collect_bootstrap_report() -> KeymapReport {
+    let installed = keyd_installed();
+    let config_present = Path::new(KEYD_CONFIG_PATH).is_file();
+    let polkit_rule_present = Path::new(POLKIT_RULE_PATH).is_file();
+    let excluded_set = fs::read_to_string(KEYD_CONFIG_PATH)
+        .map(|text| parse_keyd_exclusions(&text))
+        .unwrap_or_default();
+    let keyboards = fs::read_to_string("/proc/bus/input/devices")
+        .map(|text| parse_input_keyboards(&text, &excluded_set, false))
+        .unwrap_or_default();
+
+    KeymapReport {
+        installed,
+        active: false,
+        enabled: None,
+        service_state: if installed {
+            "checking".to_string()
+        } else {
+            "not-installed".to_string()
+        },
+        config_path: KEYD_CONFIG_PATH.to_string(),
+        config_present,
+        polkit_rule_path: POLKIT_RULE_PATH.to_string(),
+        polkit_rule_present,
+        excluded_ids: excluded_set.into_iter().collect(),
+        keyboards,
+    }
+}
+
 fn cmd_status(json_out: bool) -> Result<i32> {
     let report = collect_report();
     if json_out {

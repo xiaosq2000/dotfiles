@@ -7,6 +7,7 @@ use serde::Serialize;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::thread;
 
 pub const DGPU_HELPER_PATH: &str = "/usr/local/libexec/dgpu-display";
 pub const BATTERY_CHARGE_TYPES_PATH: &str = "/sys/class/power_supply/BAT0/charge_types";
@@ -170,12 +171,22 @@ pub fn collect_report(bundles: &[String]) -> HostReport {
     let desktop_selected = bundles.iter().any(|b| b == "desktop");
     let laptop_selected = bundles.iter().any(|b| b == "laptop");
 
-    let keymap = keymap::collect_report();
-    let dgpu = collect_dgpu(laptop_selected);
-    let battery = collect_battery(laptop_selected);
-    let refresh = collect_refresh(laptop_selected);
-    let logid = collect_logid(desktop_selected);
-    let system = collect_host_summary();
+    let (keymap, dgpu, battery, refresh, logid, system) = thread::scope(|scope| {
+        let h_km = scope.spawn(keymap::collect_report);
+        let h_dgpu = scope.spawn(move || collect_dgpu(laptop_selected));
+        let h_bat = scope.spawn(move || collect_battery(laptop_selected));
+        let h_ref = scope.spawn(move || collect_refresh(laptop_selected));
+        let h_log = scope.spawn(move || collect_logid(desktop_selected));
+        let h_sys = scope.spawn(collect_host_summary);
+        (
+            h_km.join().unwrap_or_else(|_| keymap::collect_bootstrap_report()),
+            h_dgpu.join().ok().flatten(),
+            h_bat.join().ok().flatten(),
+            h_ref.join().ok().flatten(),
+            h_log.join().ok().flatten(),
+            h_sys.join().unwrap_or_else(|_| collect_host_summary()),
+        )
+    });
 
     HostReport {
         desktop_selected,
@@ -185,6 +196,100 @@ pub fn collect_report(bundles: &[String]) -> HostReport {
         refresh,
         logid,
         system,
+    }
+}
+
+/// Zero-subprocess host snapshot for instant TUI first paint.
+/// Uses pure file/sysfs/procfs reads; systemd/helper status hydrates asynchronously.
+pub fn collect_bootstrap_report(bundles: &[String]) -> HostReport {
+    let desktop_selected = bundles.iter().any(|b| b == "desktop");
+    let laptop_selected = bundles.iter().any(|b| b == "laptop");
+
+    let keymap = keymap::collect_bootstrap_report();
+    let dgpu = {
+        let helper_present = Path::new(DGPU_HELPER_PATH).is_file();
+        if helper_present || laptop_selected {
+            Some(DgpuStatus {
+                helper_present,
+                pci: None,
+                setting: if helper_present {
+                    "checking".to_string()
+                } else {
+                    "not-installed".to_string()
+                },
+                gnome: "checking".to_string(),
+                power: "-".to_string(),
+                open_by: "-".to_string(),
+                advice: Vec::new(),
+            })
+        } else {
+            None
+        }
+    };
+    let battery = {
+        let sysfs = Path::new(BATTERY_CHARGE_TYPES_PATH);
+        if sysfs.exists() || laptop_selected {
+            let persistent_mode = if Path::new(BATTERY_FULL_MARKER).exists() {
+                "full".to_string()
+            } else {
+                "limit".to_string()
+            };
+            let (live_mode, available_modes) = fs::read_to_string(sysfs)
+                .map(|text| parse_charge_types(&text))
+                .unwrap_or((None, Vec::new()));
+            Some(BatteryStatus {
+                available: sysfs.exists(),
+                persistent_mode,
+                live_mode,
+                available_modes,
+                service_enabled: None,
+            })
+        } else {
+            None
+        }
+    };
+    let refresh = {
+        let unit_file = crate::doctor::xdg_config_home(&crate::doctor::home_dir())
+            .join("systemd/user")
+            .join(REFRESH_USER_UNIT);
+        let unit_present = unit_file.is_file();
+        if unit_present || laptop_selected {
+            Some(RefreshStatus {
+                unit_present,
+                active: false,
+                service_state: "checking".to_string(),
+            })
+        } else {
+            None
+        }
+    };
+    let logid = {
+        let binary = find_logid_bin();
+        let config_present = Path::new(LOGID_CONFIG_PATH).is_file();
+        if binary.is_some() || config_present || desktop_selected {
+            Some(LogidStatus {
+                service_state: if binary.is_some() {
+                    "checking".to_string()
+                } else {
+                    "not-installed".to_string()
+                },
+                binary,
+                active: false,
+                config_present,
+            })
+        } else {
+            None
+        }
+    };
+
+    HostReport {
+        desktop_selected,
+        keymap,
+        dgpu,
+        battery,
+        refresh,
+        logid,
+        system: collect_host_summary(),
     }
 }
 
@@ -198,7 +303,11 @@ fn collect_host_summary() -> HostSummary {
         })
         .unwrap_or_else(|| "Linux".to_string());
 
-    let kernel = run_capture("uname", &["-r"]).1;
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".to_string());
     let uptime = fs::read_to_string("/proc/uptime")
         .ok()
         .and_then(|txt| txt.split_whitespace().next()?.parse::<f64>().ok())
@@ -207,7 +316,7 @@ fn collect_host_summary() -> HostSummary {
 
     HostSummary {
         os_pretty,
-        kernel: if kernel.is_empty() { "-".to_string() } else { kernel },
+        kernel,
         uptime,
     }
 }
