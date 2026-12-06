@@ -1,25 +1,57 @@
+{{- $needs_link := false -}}
 {{- if has "dev" (index .machines .machine).bundles -}}
+{{-   $xdg_config := env "XDG_CONFIG_HOME" | default (joinPath .chezmoi.homeDir ".config") -}}
+{{-   $registry := joinPath $xdg_config "herdr/plugins.json" -}}
+{{-   $plugin_dir := joinPath .chezmoi.homeDir ".local/libexec/dotfiles/herdr-nav-plugin" -}}
+{{-   $manifest_path := joinPath $plugin_dir "herdr-plugin.toml" -}}
+{{-   $manifest := include "dot_local/libexec/dotfiles/herdr-nav-plugin/herdr-plugin.toml" | fromToml -}}
+{{-   $linked := false -}}
+{{-   if stat $registry -}}
+{{-     $raw_reg := trim (include $registry) -}}
+{{-     if $raw_reg -}}
+{{-       $entries := $raw_reg | fromJson -}}
+{{-       if kindIs "slice" $entries -}}
+{{-         range $entry := $entries -}}
+{{-           if and (kindIs "map" $entry) (eq (get $entry "plugin_id" | default "") $manifest.id) (eq (get $entry "plugin_root" | default "") $plugin_dir) (eq (get $entry "manifest_path" | default "") $manifest_path) (eq (get $entry "version" | default "") $manifest.version) (eq (get $entry "enabled" | default false) true) -}}
+{{-             $got_actions := get $entry "actions" | default list -}}
+{{-             $all_match := eq (len $got_actions) (len $manifest.actions) -}}
+{{-             range $want := $manifest.actions -}}
+{{-               $found := false -}}
+{{-               range $got := $got_actions -}}
+{{-                 if and (eq (get $got "id" | default "") $want.id) (eq (toJson (get $got "contexts" | default list)) (toJson $want.contexts)) (eq (toJson (get $got "command" | default list)) (toJson $want.command)) -}}
+{{-                   $found = true -}}
+{{-                 end -}}
+{{-               end -}}
+{{-               if not $found -}}
+{{-                 $all_match = false -}}
+{{-               end -}}
+{{-             end -}}
+{{-             if $all_match -}}
+{{-               $linked = true -}}
+{{-             end -}}
+{{-           end -}}
+{{-         end -}}
+{{-       end -}}
+{{-     end -}}
+{{-   end -}}
+{{-   if not $linked -}}
+{{-     $needs_link = true -}}
+{{-   end -}}
+{{- end -}}
+{{- if $needs_link -}}
 #!/usr/bin/env bash
-# Ensure the dotfiles-managed local Herdr navigation plugin is linked so
-# Ctrl-hjkl runs via direct plugin_action execve instead of /bin/sh -lc.
-# Self-heals if ~/.config/herdr/plugins.json was reset or removed.
+# Link the dotfiles-managed local Herdr navigation plugin so Ctrl-hjkl runs via
+# direct plugin_action execve instead of /bin/sh -lc. Renders empty once
+# plugins.json already matches the manifest, keeping `chezmoi status`,
+# `chezmoi verify`, and `dotfiles doctor` clean while self-healing if removed.
 
 set -eu
 
 export PATH="$HOME/.local/share/mise/shims:$HOME/.local/opt/dotfiles/bin:$PATH"
 plugin_dir="$HOME/.local/libexec/dotfiles/herdr-nav-plugin"
 manifest="$plugin_dir/herdr-plugin.toml"
-registry="${XDG_CONFIG_HOME:-$HOME/.config}/herdr/plugins.json"
 
 if ! command -v herdr >/dev/null 2>&1 || [ ! -f "$manifest" ]; then
-    exit 0
-fi
-
-# Fast no-op when plugins.json already registers this exact plugin root and is
-# at least as new as the manifest.
-if [ -f "$registry" ] && [ ! "$manifest" -nt "$registry" ] &&
-    grep -Fq '"plugin_id": "dotfiles.herdr-nav"' "$registry" &&
-    grep -Fq "\"plugin_root\": \"$plugin_dir\"" "$registry"; then
     exit 0
 fi
 
