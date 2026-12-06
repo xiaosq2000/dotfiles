@@ -575,19 +575,21 @@ fn activate_network_item_in_tui(
                     .as_ref()
                     .map(|d| d.vpns.clone())
                     .unwrap_or_default();
+                let display = if vs.entries.len() == 1 && !vs.entries[0].name.is_empty() {
+                    vs.entries[0].name.clone()
+                } else {
+                    format!("campus VPN ({})", targets.join(", "))
+                };
                 app.refreshing = true;
-                app.status_msg = Some(format!(
-                    "Disconnecting campus VPN(s): {}...",
-                    targets.join(", ")
-                ));
+                app.status_msg = Some(format!("Disconnecting {display}..."));
                 let (tx, rx) = mpsc::channel();
                 *refresh_rx = Some(rx);
                 thread::spawn(move || {
                     let ok = crate::vpn::set_vpn_targets_off(&targets, &catalog);
                     let msg = if ok {
-                        format!("Campus VPN ({}): OFF", targets.join(", "))
+                        format!("{display}: OFF")
                     } else {
-                        format!("Failed to disconnect campus VPN: {}", targets.join(", "))
+                        format!("Failed to disconnect {display}")
                     };
                     let _ = tx.send((build_snapshot(), Some(msg)));
                 });
@@ -611,11 +613,11 @@ fn activate_network_item_in_tui(
             let Some(wg) = &app.snapshot.network.wg else {
                 return;
             };
+            let wg_name = crate::wg::WG_NM_CONN_NAME;
             if wg.state == "uninitialized" {
-                app.status_msg = Some(
-                    "WireGuard uninitialized: run `dotfiles network wg bootstrap` on laptop."
-                        .to_string(),
-                );
+                app.status_msg = Some(format!(
+                    "{wg_name} uninitialized: run `dotfiles network wg bootstrap` on laptop."
+                ));
                 return;
             }
             let enable = !(wg.active
@@ -623,9 +625,9 @@ fn activate_network_item_in_tui(
                 || matches!(wg.service_state.as_str(), "activating" | "reloading"));
             app.refreshing = true;
             app.status_msg = Some(if enable {
-                "Enabling WireGuard mesh...".to_string()
+                format!("Enabling {wg_name}...")
             } else {
-                "Disabling WireGuard mesh...".to_string()
+                format!("Disabling {wg_name}...")
             });
             let (tx, rx) = mpsc::channel();
             *refresh_rx = Some(rx);
@@ -633,14 +635,14 @@ fn activate_network_item_in_tui(
                 let msg = match crate::wg::set_wg_inline(enable) {
                     Ok(title) => {
                         if !enable {
-                            "WireGuard mesh: OFF (fallback active)".to_string()
+                            format!("{wg_name}: OFF (fallback active)")
                         } else if title.contains("standby") {
-                            "WireGuard mesh: STANDBY (armed for campus)".to_string()
+                            format!("{wg_name}: STANDBY (armed for campus)")
                         } else {
-                            "WireGuard mesh: ON".to_string()
+                            format!("{wg_name}: ON")
                         }
                     }
-                    Err(err) => format!("Failed to toggle WireGuard: {err:#}"),
+                    Err(err) => format!("Failed to toggle {wg_name}: {err:#}"),
                 };
                 let _ = tx.send((build_snapshot(), Some(msg)));
             });
@@ -690,14 +692,15 @@ fn restart_network_item_in_tui(
             if app.refreshing {
                 return;
             }
+            let wg_name = crate::wg::WG_NM_CONN_NAME;
             app.refreshing = true;
-            app.status_msg = Some("Restarting WireGuard mesh...".to_string());
+            app.status_msg = Some(format!("Restarting {wg_name}..."));
             let (tx, rx) = mpsc::channel();
             *refresh_rx = Some(rx);
             thread::spawn(move || {
                 let msg = match crate::wg::restart_wg_inline() {
-                    Ok(_) => "Restarted WireGuard mesh.".to_string(),
-                    Err(err) => format!("Failed to restart WireGuard: {err:#}"),
+                    Ok(_) => format!("Restarted {wg_name}."),
+                    Err(err) => format!("Failed to restart {wg_name}: {err:#}"),
                 };
                 let _ = tx.send((build_snapshot(), Some(msg)));
             });
@@ -1204,5 +1207,175 @@ mod tests {
             }
             other => panic!("expected vpn on action, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn network_tab_groups_connections_above_hosts_with_semantic_names_and_dynamic_footer() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let render_text = |app: &mut App, w: u16, h: u16| -> String {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            terminal.draw(|f| ui::render(f, app)).expect("render network tab");
+            let buf = terminal.backend().buffer();
+            (0..h)
+                .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        assert_eq!(network::semantic_route_label("wg0"), "imrl mesh");
+        assert_eq!(network::semantic_route_label("vpn0"), "um vpn");
+
+        let mut snap = build_bootstrap_snapshot();
+        snap.network.machine = "laptop".to_string();
+        snap.network.underlay.mode = "vpn".to_string();
+        snap.network.vpn = Some(crate::vpn::VpnStatusReport {
+            template_present: true,
+            openconnect_plugin: true,
+            browser: Some("/usr/bin/google-chrome".to_string()),
+            entries: vec![crate::vpn::VpnEntry {
+                id: "um".to_string(),
+                name: "University of Macau".to_string(),
+                provider: "ivanti-nc".to_string(),
+                portal: "https://sslvpn.um.edu.mo".to_string(),
+                unit: "vpn@um.service".to_string(),
+                state: "on".to_string(),
+                nm_state: Some("activated".to_string()),
+                service_state: "active".to_string(),
+                address: Some("161.64.28.123/32".to_string()),
+                rtt_ms: Some(12),
+                transport: Some("esp".to_string()),
+                credentials_hint: true,
+                detail: None,
+            }],
+        });
+        snap.network.wg = Some(crate::wg::WgStatusReport {
+            machine: "laptop".to_string(),
+            role: Some("initiator".to_string()),
+            backend: "nm-wireguard".to_string(),
+            state: "on".to_string(),
+            active: true,
+            enabled: true,
+            service_state: "active".to_string(),
+            unit_present: false,
+            sing_box: None,
+            key_present: true,
+            topology_present: true,
+            address: Some("100.64.0.3/32".to_string()),
+            mtu: Some(1280),
+            dropin_present: true,
+            dropin_stale: false,
+            route: Some("kernel wg0".to_string()),
+            hub_reachable: Some(true),
+            rtt_ms: Some(4),
+            linger: None,
+            detail: None,
+        });
+        snap.network.tunnel = None;
+        snap.network.peers = vec![
+            network::PeerStatus {
+                name: "workstation".to_string(),
+                alias: "workstation".to_string(),
+                hostname: "100.64.0.2".to_string(),
+                port: 22,
+                proxy_jump: None,
+                route_kind: "wg0".to_string(),
+                route_detail: "wg0 via imrl".to_string(),
+                fallback_alias: Some("workstation-imrl".to_string()),
+                wg_address: Some("100.64.0.2".to_string()),
+                probe_ip: Some("100.64.0.2".to_string()),
+                is_campus: true,
+                rtt_ms: Some(5.2),
+                control_path: Some("/tmp/cm-ws".to_string()),
+                mux_state: network::MuxState::Alive { pid: Some(4242) },
+                mosh_pids: Vec::new(),
+            },
+            network::PeerStatus {
+                name: "imrl".to_string(),
+                alias: "imrl".to_string(),
+                hostname: "10.0.0.1".to_string(),
+                port: 22,
+                proxy_jump: None,
+                route_kind: "vpn0".to_string(),
+                route_detail: "vpn0".to_string(),
+                fallback_alias: None,
+                wg_address: Some("100.64.0.1".to_string()),
+                probe_ip: Some("10.0.0.1".to_string()),
+                is_campus: true,
+                rtt_ms: Some(3.1),
+                control_path: None,
+                mux_state: network::MuxState::None,
+                mosh_pids: Vec::new(),
+            },
+        ];
+
+        let mut app = App::new(snap);
+        app.set_tab(Tab::Network);
+        assert_eq!(
+            app.network_items,
+            vec![
+                NetworkItemKind::Vpn,
+                NetworkItemKind::Wg,
+                NetworkItemKind::LocalHost,
+                NetworkItemKind::Peer("workstation".to_string()),
+                NetworkItemKind::Peer("imrl".to_string()),
+            ]
+        );
+        assert_eq!(app.network_idx, 0);
+
+        // Selected: Vpn (University of Macau)
+        let vpn_screen = render_text(&mut app, 110, 34);
+        let conn_pos = vpn_screen.find("CONNECTIONS").expect("CONNECTIONS header");
+        let um_pos = vpn_screen.find("University of Macau").expect("University of Macau row");
+        let mesh_pos = vpn_screen.find("IMRL Mesh").expect("IMRL Mesh row");
+        let hosts_pos = vpn_screen.find("HOSTS").expect("HOSTS header");
+        let local_pos = vpn_screen.find("this host").expect("local host row");
+        assert!(conn_pos < um_pos && um_pos < mesh_pos && mesh_pos < hosts_pos && hosts_pos < local_pos);
+        assert!(vpn_screen.contains("ssl vpn · connected"), "{vpn_screen}");
+        assert!(vpn_screen.contains("wireguard · active"), "{vpn_screen}");
+        assert!(vpn_screen.contains("imrl mesh"), "{vpn_screen}");
+        assert!(vpn_screen.contains("UNIVERSITY OF MACAU"), "{vpn_screen}");
+        let vpn_footer = vpn_screen.lines().last().unwrap_or("");
+        assert!(vpn_footer.contains("Space") && vpn_footer.contains("toggle"), "{vpn_footer}");
+        assert!(vpn_footer.contains("edit"), "{vpn_footer}");
+        assert!(!vpn_footer.contains("probe"), "{vpn_footer}");
+
+        // Selected: Wg (IMRL Mesh)
+        app.network_idx = 1;
+        let wg_screen = render_text(&mut app, 110, 34);
+        assert!(wg_screen.contains("IMRL MESH"), "{wg_screen}");
+        let wg_footer = wg_screen.lines().last().unwrap_or("");
+        assert!(wg_footer.contains("toggle") && wg_footer.contains("restart"), "{wg_footer}");
+
+        // Selected: LocalHost (laptop)
+        app.network_idx = 2;
+        let local_screen = render_text(&mut app, 110, 34);
+        assert!(local_screen.contains("LOCAL INTERFACES"), "{local_screen}");
+        let local_footer = local_screen.lines().last().unwrap_or("");
+        assert!(local_footer.contains("probe"), "{local_footer}");
+        assert!(!local_footer.contains("toggle"), "{local_footer}");
+
+        // Selected: Peer (workstation with active ssh mux)
+        app.network_idx = 3;
+        let peer_screen = render_text(&mut app, 110, 34);
+        assert!(peer_screen.contains("PEER TELEMETRY"), "{peer_screen}");
+        let peer_footer = peer_screen.lines().last().unwrap_or("");
+        assert!(peer_footer.contains("probe") && peer_footer.contains("reset ssh"), "{peer_footer}");
+
+        // Host with no connections omits empty CONNECTIONS section.
+        let mut host_only_snap = build_bootstrap_snapshot();
+        host_only_snap.network.machine = "vps".to_string();
+        host_only_snap.network.vpn = None;
+        host_only_snap.network.wg = None;
+        host_only_snap.network.tunnel = None;
+        host_only_snap.network.peers = Vec::new();
+        let mut host_only_app = App::new(host_only_snap);
+        host_only_app.set_tab(Tab::Network);
+        assert_eq!(host_only_app.network_items, vec![NetworkItemKind::LocalHost]);
+        let host_only_screen = render_text(&mut host_only_app, 110, 34);
+        assert!(host_only_screen.contains("HOSTS"), "{host_only_screen}");
+        assert!(!host_only_screen.contains("CONNECTIONS"), "{host_only_screen}");
     }
 }

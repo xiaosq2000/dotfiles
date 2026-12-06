@@ -1762,7 +1762,7 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
                 active_channels.push("campus lan");
             }
             if wg_active {
-                active_channels.push("wireguard");
+                active_channels.push("imrl mesh");
             }
             if tunnel_active {
                 active_channels.push("ssh tunnel");
@@ -1979,7 +1979,7 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
         render_box_top(w3, ws_bc, ws_b, false),
     ]));
 
-    // R1: laptop ── um vpn ──┳──▶ imrl ── wireguard ──▶ workstation
+    // R1: laptop ── um vpn ──┳──▶ imrl ── imrl mesh ──▶ workstation
     let vpn_ch = if vpn_edge_active { '━' } else { '╌' };
     let wg_ch = if wg_active { '━' } else { '╌' };
     let mut r1 = render_box_mid(w1, &lap_l, &lap_r, lap_bc, lap_tc, lap_b);
@@ -1987,7 +1987,7 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
     r1.push(Span::styled(campus_tee_top, campus_st));
     r1.extend(render_box_mid(w2, &imrl_l, &imrl_r, imrl_bc, imrl_tc, imrl_b));
     r1.push(Span::styled(
-        format!("{}▶", fill_labeled("wireguard", e2 - 1, wg_ch)),
+        format!("{}▶", fill_labeled("imrl mesh", e2 - 1, wg_ch)),
         wg_st,
     ));
     r1.extend(render_box_mid(w3, &ws_l, &ws_r, ws_bc, ws_tc, ws_b));
@@ -2269,185 +2269,276 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
         net.machine.as_str()
     };
 
-    let items: Vec<ListItem> = app
-        .network_items
-        .iter()
-        .map(|kind| {
-            let (icon, col, state_txt, title, sub) = match kind {
-                NetworkItemKind::LocalHost => {
-                    let rate_txt = net
-                        .underlay
-                        .default_iface
-                        .as_deref()
-                        .and_then(|d| app.iface_rates.get(d))
-                        .filter(|r| r.rx_bps >= 1.0 || r.tx_bps >= 1.0)
-                        .map(|r| format!("↓ {} · ↑ {}", format_rate(r.rx_bps), format_rate(r.tx_bps)))
-                        .unwrap_or_else(|| "local interfaces".to_string());
-                    let (st_lbl, c) = match net.underlay.mode.as_str() {
-                        "offline" => ("offline", p.warn),
-                        "campus-lan" => ("campus lan", p.ok),
-                        _ => ("online", p.ok),
-                    };
+    let row_w = (lbody.width as usize).saturating_sub(1);
+    let content_w = row_w.saturating_sub(1);
+    let has_connections = app.network_items.iter().any(NetworkItemKind::is_connection);
+    let has_hosts = app.network_items.iter().any(|k| !k.is_connection());
+    let hosts_top_gap = has_connections
+        && has_hosts
+        && app.network_items.len() * 2 + 3 <= lbody.height as usize;
+
+    let make_group_header = |label: &str, top_gap: bool| -> ListItem<'static> {
+        let prefix = format!(" {label} ");
+        let rule_len = row_w.saturating_sub(display_width(&prefix) + 1);
+        let hdr_line = Line::from(vec![
+            Span::styled(
+                prefix,
+                Style::default().fg(p.info).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("─".repeat(rule_len), Style::default().fg(p.border)),
+        ]);
+        if top_gap {
+            ListItem::new(vec![Line::raw(""), hdr_line])
+        } else {
+            ListItem::new(vec![hdr_line])
+        }
+    };
+
+    let mut items: Vec<ListItem> = Vec::with_capacity(app.network_items.len() + 2);
+    let mut selected_visual_idx: Option<usize> = None;
+    let mut emitted_connections = false;
+    let mut emitted_hosts = false;
+
+    for (idx, kind) in app.network_items.iter().enumerate() {
+        if kind.is_connection() && !emitted_connections {
+            items.push(make_group_header("CONNECTIONS", false));
+            emitted_connections = true;
+        } else if !kind.is_connection() && !emitted_hosts {
+            items.push(make_group_header("HOSTS", emitted_connections && hosts_top_gap));
+            emitted_hosts = true;
+        }
+        if idx == app.network_idx {
+            selected_visual_idx = Some(items.len());
+        }
+
+        let (icon, col, state_txt, title, sub) = match kind {
+            NetworkItemKind::LocalHost => {
+                let rate_txt = net
+                    .underlay
+                    .default_iface
+                    .as_deref()
+                    .and_then(|d| app.iface_rates.get(d))
+                    .filter(|r| r.rx_bps >= 1.0 || r.tx_bps >= 1.0)
+                    .map(|r| {
+                        format!(
+                            "this host · ↓{} ↑{}",
+                            format_rate(r.rx_bps),
+                            format_rate(r.tx_bps)
+                        )
+                    })
+                    .unwrap_or_else(|| "this host · local interfaces".to_string());
+                let (st_lbl, c) = match net.underlay.mode.as_str() {
+                    "offline" => ("offline", p.warn),
+                    "campus-lan" => ("campus lan", p.ok),
+                    _ => ("online", p.ok),
+                };
+                (
+                    app.glyphs.star,
+                    c,
+                    st_lbl.to_string(),
+                    machine.to_string(),
+                    rate_txt,
+                )
+            }
+            NetworkItemKind::Vpn => {
+                let v = net.vpn.as_ref().expect("vpn present");
+                let first = v.entries.first();
+                let title_name = first
+                    .map(|e| e.name.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("University of Macau")
+                    .to_string();
+                let st = first.map(|e| e.state.as_str()).unwrap_or("off");
+                let tr = first.and_then(|e| e.transport.as_deref());
+                let rtt = first.and_then(|e| e.rtt_ms);
+                let (ic, c, lbl, sub) = if !v.openconnect_plugin {
                     (
-                        app.glyphs.star,
-                        c,
-                        st_lbl.to_string(),
-                        machine.to_string(),
-                        rate_txt,
+                        app.glyphs.warn,
+                        p.warn,
+                        "missing".to_string(),
+                        "ssl vpn · plugin unavailable".to_string(),
                     )
-                }
-                NetworkItemKind::Vpn => {
-                    let v = net.vpn.as_ref().expect("vpn present");
-                    let first = v.entries.first();
-                    let st = first.map(|e| e.state.as_str()).unwrap_or("off");
-                    let tr = first.and_then(|e| e.transport.as_deref());
-                    let rtt = first.and_then(|e| e.rtt_ms);
-                    let (ic, c, lbl, sub) = if !v.openconnect_plugin {
-                        (app.glyphs.warn, p.warn, "missing".to_string(), "plugin unavailable".to_string())
-                    } else {
-                        match st {
-                            "on" => {
-                                let degraded = tr == Some("tls");
-                                let rtt_lbl = rtt
-                                    .map(|ms| format!("{ms}ms"))
-                                    .unwrap_or_else(|| "on".to_string());
-                                let sub_txt = if degraded {
-                                    "connected · degraded".to_string()
-                                } else {
-                                    "connected".to_string()
-                                };
-                                (
-                                    app.glyphs.on,
-                                    if degraded { p.warn } else { p.ok },
-                                    rtt_lbl,
-                                    sub_txt,
-                                )
-                            }
-                            "standby" => (
-                                app.glyphs.ok,
-                                p.info,
-                                "standby".to_string(),
-                                "on campus lan".to_string(),
-                            ),
-                            "connecting" | "needs-auth" | "stalled" => {
-                                (app.glyphs.warn, p.warn, st.to_string(), "university network".to_string())
-                            }
-                            _ => (app.glyphs.off, p.border, String::new(), "university network".to_string()),
-                        }
-                    };
-                    (ic, c, lbl, "UM VPN".to_string(), sub)
-                }
-                NetworkItemKind::Wg => {
-                    let w = net.wg.as_ref().expect("wg present");
-                    let (ic, c, lbl, sub) = match w.state.as_str() {
-                        "on" => (
-                            app.glyphs.on,
-                            p.ok,
-                            "on".to_string(),
-                            if w.role.as_deref() == Some("hub") {
-                                "mesh hub".to_string()
+                } else {
+                    match st {
+                        "on" => {
+                            let degraded = tr == Some("tls");
+                            let rtt_lbl = rtt
+                                .map(|ms| format!("{ms}ms"))
+                                .unwrap_or_else(|| "on".to_string());
+                            let sub_txt = if degraded {
+                                "ssl vpn · connected · tls".to_string()
                             } else {
-                                "mesh active".to_string()
-                            },
-                        ),
+                                "ssl vpn · connected".to_string()
+                            };
+                            (
+                                app.glyphs.on,
+                                if degraded { p.warn } else { p.ok },
+                                rtt_lbl,
+                                sub_txt,
+                            )
+                        }
                         "standby" => (
                             app.glyphs.ok,
                             p.info,
                             "standby".to_string(),
-                            "ready on campus".to_string(),
+                            "ssl vpn · on campus lan".to_string(),
                         ),
-                        "warn" => (app.glyphs.warn, p.warn, "degraded".to_string(), "mesh".to_string()),
-                        "uninitialized" => {
-                            (app.glyphs.off, p.border, "setup needed".to_string(), "mesh".to_string())
+                        "connecting" | "needs-auth" | "stalled" => {
+                            (app.glyphs.warn, p.warn, st.to_string(), "ssl vpn".to_string())
                         }
-                        _ => (app.glyphs.off, p.border, String::new(), "mesh".to_string()),
-                    };
-                    (ic, c, lbl, "WireGuard".to_string(), sub)
-                }
-                NetworkItemKind::Tunnel => {
-                    let t = net.tunnel.as_ref().expect("tunnel present");
-                    let all_active = !t.entries.is_empty() && t.entries.iter().all(|e| e.active);
-                    let any_running = t
-                        .entries
-                        .iter()
-                        .any(|e| tunnel_is_running_or_retrying(&e.service_state));
-                    let (ic, c, lbl) = if !t.template_present {
-                        (app.glyphs.warn, p.warn, "missing")
-                    } else if all_active {
-                        (app.glyphs.on, p.ok, "on")
-                    } else if any_running {
-                        (app.glyphs.warn, p.warn, "retrying")
-                    } else {
-                        (app.glyphs.off, p.border, "")
-                    };
-                    let targets = t
-                        .entries
-                        .iter()
-                        .map(|e| format!("via {}", e.target))
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    (ic, c, lbl.to_string(), "SSH Tunnel".to_string(), targets)
-                }
-                NetworkItemKind::Peer(name) => {
-                    if let Some(peer) = net.peers.iter().find(|pr| pr.name == *name) {
-                        let (st, rtt) = classify_peer_visual(app, peer);
-                        let (ic, col, state_s) = match st {
-                            PeerVisualState::Live => {
-                                (app.glyphs.on, p.ok, rtt.map(format_ms).unwrap_or_default())
-                            }
-                            PeerVisualState::Warn => {
-                                (app.glyphs.on, p.warn, rtt.map(format_ms).unwrap_or_default())
-                            }
-                            PeerVisualState::Unreachable => {
-                                (app.glyphs.warn, p.warn, "unreachable".to_string())
-                            }
-                            PeerVisualState::Unrouted | PeerVisualState::Pending => {
-                                (app.glyphs.off, p.border, String::new())
-                            }
-                        };
-                        let mut badges: Vec<String> = Vec::new();
-                        let route_lbl = semantic_route_label(&peer.route_kind);
-                        if !route_lbl.is_empty() {
-                            badges.push(route_lbl.to_string());
-                        }
-                        match peer.mux_state {
-                            MuxState::Alive { .. } => badges.push("ssh mux".to_string()),
-                            MuxState::Stale => badges.push("ssh mux!".to_string()),
-                            MuxState::None => {}
-                        }
-                        if !peer.mosh_pids.is_empty() {
-                            badges.push(if peer.mosh_pids.len() == 1 {
-                                "mosh".to_string()
-                            } else {
-                                format!("mosh×{}", peer.mosh_pids.len())
-                            });
-                        }
-                        (ic, col, state_s, peer.name.clone(), badges.join(" · "))
-                    } else {
-                        (app.glyphs.off, p.border, String::new(), name.clone(), String::new())
+                        _ => (app.glyphs.off, p.border, String::new(), "ssl vpn".to_string()),
                     }
-                }
-            };
-            ListItem::new(vec![
-                Line::from(vec![
-                    Span::styled(format!(" {icon}  "), Style::default().fg(col)),
-                    Span::styled(
-                        format!("{:<16}", truncate_to_width(&title, 16)),
-                        Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+                };
+                (ic, c, lbl, title_name, sub)
+            }
+            NetworkItemKind::Wg => {
+                let w = net.wg.as_ref().expect("wg present");
+                let (ic, c, lbl, sub) = match w.state.as_str() {
+                    "on" => (
+                        app.glyphs.on,
+                        p.ok,
+                        "on".to_string(),
+                        if w.role.as_deref() == Some("hub") {
+                            "wireguard · hub".to_string()
+                        } else {
+                            "wireguard · active".to_string()
+                        },
                     ),
-                    Span::styled(state_txt, Style::default().fg(col)),
-                ]),
-                Line::from(vec![
-                    Span::raw("    "),
-                    Span::styled(sub, Style::default().fg(p.fg)),
-                ]),
-            ])
-        })
-        .collect();
+                    "standby" => (
+                        app.glyphs.ok,
+                        p.info,
+                        "standby".to_string(),
+                        "wireguard · ready on campus".to_string(),
+                    ),
+                    "warn" => (
+                        app.glyphs.warn,
+                        p.warn,
+                        "degraded".to_string(),
+                        "wireguard · degraded".to_string(),
+                    ),
+                    "uninitialized" => (
+                        app.glyphs.off,
+                        p.border,
+                        "setup needed".to_string(),
+                        "wireguard · setup needed".to_string(),
+                    ),
+                    _ => (app.glyphs.off, p.border, String::new(), "wireguard".to_string()),
+                };
+                (ic, c, lbl, crate::wg::WG_NM_CONN_NAME.to_string(), sub)
+            }
+            NetworkItemKind::Tunnel => {
+                let t = net.tunnel.as_ref().expect("tunnel present");
+                let all_active = !t.entries.is_empty() && t.entries.iter().all(|e| e.active);
+                let any_running = t
+                    .entries
+                    .iter()
+                    .any(|e| tunnel_is_running_or_retrying(&e.service_state));
+                let (ic, c, lbl) = if !t.template_present {
+                    (app.glyphs.warn, p.warn, "missing")
+                } else if all_active {
+                    (app.glyphs.on, p.ok, "on")
+                } else if any_running {
+                    (app.glyphs.warn, p.warn, "retrying")
+                } else {
+                    (app.glyphs.off, p.border, "")
+                };
+                let targets = t
+                    .entries
+                    .iter()
+                    .map(|e| format!("via {}", e.target))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let sub = if targets.is_empty() {
+                    "reverse tunnel".to_string()
+                } else {
+                    format!("reverse · {targets}")
+                };
+                (ic, c, lbl.to_string(), "SSH Tunnel".to_string(), sub)
+            }
+            NetworkItemKind::Peer(name) => {
+                if let Some(peer) = net.peers.iter().find(|pr| pr.name == *name) {
+                    let (st, rtt) = classify_peer_visual(app, peer);
+                    let (ic, col, state_s) = match st {
+                        PeerVisualState::Live => {
+                            (app.glyphs.on, p.ok, rtt.map(format_ms).unwrap_or_default())
+                        }
+                        PeerVisualState::Warn => {
+                            (app.glyphs.on, p.warn, rtt.map(format_ms).unwrap_or_default())
+                        }
+                        PeerVisualState::Unreachable => {
+                            (app.glyphs.warn, p.warn, "unreachable".to_string())
+                        }
+                        PeerVisualState::Unrouted | PeerVisualState::Pending => {
+                            (app.glyphs.off, p.border, String::new())
+                        }
+                    };
+                    let mut badges: Vec<String> = Vec::new();
+                    let route_lbl = semantic_route_label(&peer.route_kind);
+                    if !route_lbl.is_empty() {
+                        badges.push(route_lbl.to_string());
+                    }
+                    match peer.mux_state {
+                        MuxState::Alive { .. } => badges.push("ssh mux".to_string()),
+                        MuxState::Stale => badges.push("ssh mux!".to_string()),
+                        MuxState::None => {}
+                    }
+                    if !peer.mosh_pids.is_empty() {
+                        badges.push(if peer.mosh_pids.len() == 1 {
+                            "mosh".to_string()
+                        } else {
+                            format!("mosh×{}", peer.mosh_pids.len())
+                        });
+                    }
+                    (ic, col, state_s, peer.name.clone(), badges.join(" · "))
+                } else {
+                    (app.glyphs.off, p.border, String::new(), name.clone(), String::new())
+                }
+            }
+        };
+
+        let prefix = format!(" {icon}  ");
+        let prefix_w = display_width(&prefix);
+        let state_w = display_width(&state_txt);
+        let max_title = if state_w == 0 {
+            content_w.saturating_sub(prefix_w)
+        } else {
+            content_w.saturating_sub(prefix_w + state_w + 1)
+        };
+        let title_disp = truncate_to_width(&title, max_title);
+        let title_w = display_width(&title_disp);
+        let mut line0 = vec![
+            Span::styled(prefix, Style::default().fg(col)),
+            Span::styled(
+                title_disp,
+                Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if !state_txt.is_empty() && content_w >= prefix_w + title_w + 1 + state_w {
+            let gap = content_w.saturating_sub(prefix_w + title_w + state_w);
+            line0.push(Span::raw(" ".repeat(gap)));
+            line0.push(Span::styled(state_txt, Style::default().fg(col)));
+        } else if !state_txt.is_empty() && content_w > prefix_w + title_w + 1 {
+            line0.push(Span::raw(" "));
+            let rem = content_w.saturating_sub(prefix_w + title_w + 1);
+            line0.push(Span::styled(
+                truncate_to_width(&state_txt, rem),
+                Style::default().fg(col),
+            ));
+        }
+
+        let sub_disp = truncate_to_width(&sub, content_w.saturating_sub(4));
+        items.push(ListItem::new(vec![
+            Line::from(line0),
+            Line::from(vec![
+                Span::raw("    "),
+                Span::styled(sub_disp, Style::default().fg(p.fg)),
+            ]),
+        ]));
+    }
 
     let mut list_state = ListState::default();
-    if !app.network_items.is_empty() {
-        list_state.select(Some(app.network_idx));
+    if let Some(vis_idx) = selected_visual_idx {
+        list_state.select(Some(vis_idx));
     }
     let list = List::new(items)
         .style(ctx.base_style())
@@ -2483,10 +2574,14 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                     );
                 }
             }
-            "LOCAL INTERFACES"
+            "LOCAL INTERFACES".to_string()
         }
         Some(NetworkItemKind::Vpn) => {
+            let mut vpn_title = "CAMPUS SSL VPN".to_string();
             if let Some(vs) = &net.vpn {
+                if vs.entries.len() == 1 && !vs.entries[0].name.is_empty() {
+                    vpn_title = vs.entries[0].name.to_ascii_uppercase();
+                }
                 lines.push(kv(
                     "Template",
                     if vs.template_present {
@@ -2560,7 +2655,7 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                     );
                 }
             }
-            "CAMPUS SSL VPN"
+            vpn_title
         }
         Some(NetworkItemKind::Wg) => {
             if let Some(wg) = &net.wg {
@@ -2596,12 +2691,17 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                         Style::default().fg(p.warn),
                     )));
                 }
-                let paused = (!wg.active).then_some("WireGuard inactive — press Space to enable");
+                let paused = (!wg.active).then(|| {
+                    format!(
+                        "{} inactive — press Space to enable",
+                        crate::wg::WG_NM_CONN_NAME
+                    )
+                });
                 push_latency_block(
                     &mut lines,
                     "Mesh Hub RTT (100.64.0.1)",
                     app.latency_history.get("wg-hub"),
-                    paused,
+                    paused.as_deref(),
                     p,
                 );
                 if let Some(wg_if) = net.underlay.interfaces.iter().find(|i| i.kind == "wg") {
@@ -2616,7 +2716,7 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                     );
                 }
             }
-            "WIREGUARD L3 MESH"
+            crate::wg::WG_NM_CONN_NAME.to_ascii_uppercase()
         }
         Some(NetworkItemKind::Tunnel) => {
             if let Some(ts) = &net.tunnel {
@@ -2646,7 +2746,7 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                     ));
                 }
             }
-            "REVERSE SSH TUNNEL"
+            "REVERSE SSH TUNNEL".to_string()
         }
         Some(NetworkItemKind::Peer(name)) => {
             if let Some(peer) = net.peers.iter().find(|pr| pr.name == *name) {
@@ -2711,12 +2811,12 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                 };
                 lines.push(kv("Mosh Clients", &mosh_str, p));
             }
-            "PEER TELEMETRY"
+            "PEER TELEMETRY".to_string()
         }
-        None => "NETWORK",
+        None => "NETWORK".to_string(),
     };
 
-    render_inspector_panel(frame, app, ctx, right, title, lines);
+    render_inspector_panel(frame, app, ctx, right, &title, lines);
 }
 
 fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
@@ -3042,13 +3142,22 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                 ("q", "quit"),
             ],
             Tab::Network => {
-                dynamic_pairs.extend_from_slice(&[
-                    ("j/k", "select"),
-                    ("Space", "toggle"),
-                    ("R", "restart"),
-                ]);
-                if app.selected_peer_has_mux() {
-                    dynamic_pairs.push(("x", "reset ssh"));
+                dynamic_pairs.push(("j/k", "select"));
+                match app.network_items.get(app.network_idx) {
+                    Some(NetworkItemKind::Vpn) => {
+                        dynamic_pairs.push(("Space", "toggle"));
+                        dynamic_pairs.push(("e", "edit"));
+                    }
+                    Some(NetworkItemKind::Wg | NetworkItemKind::Tunnel) => {
+                        dynamic_pairs.push(("Space", "toggle"));
+                        dynamic_pairs.push(("R", "restart"));
+                    }
+                    Some(NetworkItemKind::LocalHost | NetworkItemKind::Peer(_)) | None => {
+                        dynamic_pairs.push(("Space", "probe"));
+                        if app.selected_peer_has_mux() {
+                            dynamic_pairs.push(("x", "reset ssh"));
+                        }
+                    }
                 }
                 dynamic_pairs.extend_from_slice(&[
                     ("r", "refresh"),
@@ -3152,7 +3261,7 @@ fn render_help_modal(frame: &mut Frame, ctx: RenderCtx, area: Rect) {
         kv("/", "Toolchain: filter tools interactively", p),
         kv("r", "Async refresh doctor, host & network state", p),
         kv("s / u / d / c", "Overview: sync / update / chezmoi diff / mise check", p),
-        kv("Space / R / r", "Network: toggle / restart / refresh & probe", p),
+        kv("Space / R / r", "Network: toggle or probe / restart / refresh", p),
         kv("x / m / e", "Network: reset SSH mux / privacy mask / edit VPN", p),
         kv("Space / R / e / a", "Host: toggle / reload / edit config / dotfiles sync", p),
         kv("Enter / x / S", "Agents: jail dry-run / skills", p),
