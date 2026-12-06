@@ -76,11 +76,21 @@ class NotModified(Exception):
     """Raised when an HTTP conditional GET returns 304 Not Modified."""
 
 
+class _PreserveMethodRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Preserve HEAD across HTTP redirects on Python < 3.13."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and req.get_method() == "HEAD":
+            new_req.method = "HEAD"
+        return new_req
+
+
 def _http_opener():
     opener = getattr(_TLS, "opener", None)
     if opener is None:
         # Inherit standard proxy environment variables (http_proxy, https_proxy, no_proxy).
-        opener = urllib.request.build_opener()
+        opener = urllib.request.build_opener(_PreserveMethodRedirectHandler())
         _TLS.opener = opener
     return opener
 
