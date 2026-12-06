@@ -11,6 +11,7 @@ Enforces rules previously kept only in prose:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -176,6 +177,120 @@ def main() -> int:
             text=True,
         )
         assert render_wg_after.strip() == "", f"run_before_05 should converge to empty: {render_wg_after!r}"
+
+        # 5. Verify run_after_85-user-units.sh.tmpl refreshes existing 10-dotfiles-wg.conf
+        #    on daemonless initiators (laptop) and on CLI/SSH-config updates without
+        #    disrupting active wg.service on hub/responder.
+        user_units_tmpl = ROOT / ".chezmoiscripts/run_after_85-user-units.sh.tmpl"
+
+        def run_user_units_case(
+            case_name: str,
+            machine: str,
+            wg_service_active: bool,
+            has_dropin: bool,
+            seed_state: str,
+        ) -> tuple[list[str], list[str], str]:
+            case_home = Path(tmp) / f"uu-{case_name}"
+            case_home.mkdir()
+            stub_bin = case_home / "stub-bin"
+            stub_bin.mkdir()
+            sc_log = case_home / "systemctl.log"
+            df_log = case_home / "dotfiles.log"
+            (stub_bin / "systemctl").write_text(
+                "#!/bin/sh\n"
+                f'printf "%s\\n" "$*" >> "{sc_log}"\n'
+                'if [ "$1" = "--user" ] && [ "$2" = "show-environment" ]; then exit 0; fi\n'
+                'if [ "$1" = "--user" ] && [ "$2" = "list-units" ]; then exit 0; fi\n'
+                'if [ "$1" = "--user" ] && [ "$2" = "is-active" ] && [ "$3" = "--quiet" ] && [ "$4" = "wg.service" ]; then\n'
+                f'    exit {0 if wg_service_active else 3}\n'
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (stub_bin / "systemctl").chmod(0o755)
+            mise_shims = case_home / ".local/share/mise/shims"
+            mise_shims.mkdir(parents=True)
+            (mise_shims / "dotfiles").write_text(
+                "#!/bin/sh\n"
+                f'printf "%s\\n" "$*" >> "{df_log}"\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (mise_shims / "dotfiles").chmod(0o755)
+            (case_home / ".local/share/dotfiles/wg").mkdir(parents=True)
+            (case_home / ".local/share/dotfiles/vpn").mkdir(parents=True)
+            if has_dropin:
+                dropin_path = case_home / ".ssh/config.d/10-dotfiles-wg.conf"
+                dropin_path.parent.mkdir(parents=True)
+                dropin_path.write_text("# legacy dropin\n", encoding="utf-8")
+            state_file = case_home / ".local/state/dotfiles/user-units.state"
+            state_file.parent.mkdir(parents=True)
+            state_file.write_text(seed_state, encoding="utf-8")
+
+            case_cfg = Path(tmp) / f"chezmoi-{case_name}.toml"
+            case_env = {"HOME": str(case_home), "PATH": f"{stub_bin}:{os.environ['PATH']}"}
+            case_cmd = [
+                "chezmoi",
+                "--source",
+                str(ROOT),
+                "--destination",
+                str(case_home),
+                "--config",
+                str(case_cfg),
+                "--no-tty",
+            ]
+            subprocess.run(
+                case_cmd + ["init", "--promptString", f"machine={machine}", "--promptString", "theme=rose-pine"],
+                env=case_env,
+                check=True,
+            )
+            rendered = subprocess.check_output(
+                case_cmd + ["execute-template", "--file", str(user_units_tmpl)],
+                env=case_env,
+                text=True,
+            )
+            assert rendered.strip(), f"{case_name}: expected run_after_85-user-units.sh.tmpl to render"
+            subprocess.run(["sh", "-s"], input=rendered, env=case_env, text=True, check=True)
+            rerendered = subprocess.check_output(
+                case_cmd + ["execute-template", "--file", str(user_units_tmpl)],
+                env=case_env,
+                text=True,
+            )
+            assert rerendered.strip() == "", f"{case_name}: expected converged empty render, got {rerendered!r}"
+            sc_lines = sc_log.read_text(encoding="utf-8").splitlines() if sc_log.exists() else []
+            df_lines = df_log.read_text(encoding="utf-8").splitlines() if df_log.exists() else []
+            return sc_lines, df_lines, state_file.read_text(encoding="utf-8")
+
+        # Seed a pre-fix state (wg-unit + wg-topology present, wg-cli/wg-ssh-config absent).
+        def sha256_rel(rel: str) -> str:
+            return hashlib.sha256((ROOT / rel).read_bytes()).hexdigest()
+
+        wg_unit_sha = sha256_rel("private_dot_config/systemd/user/wg.service")
+        wg_topo_rel = "private_dot_config/dotfiles/private_wireguard/encrypted_private_topology.toml.age"
+        wg_topo_line = f"wg-topology={sha256_rel(wg_topo_rel)}\n" if (ROOT / wg_topo_rel).is_file() else ""
+        legacy_wg_state = f"# Managed by dotfiles (user systemd units)\nwg-unit={wg_unit_sha}\n{wg_topo_line}wg=1\n"
+
+        # 5a. Daemonless initiator (laptop) with existing drop-in refreshes via `dotfiles network wg on`.
+        sc_lap, df_lap, st_lap = run_user_units_case("lap-dropin", "laptop", False, True, legacy_wg_state)
+        assert not any("restart --no-block wg.service" in line for line in sc_lap), sc_lap
+        assert "network wg on" in df_lap, df_lap
+        assert "wg-cli=" in st_lap and "wg-ssh-config=" in st_lap, st_lap
+
+        # 5b. Hub (imrl) with active wg.service and no drop-in does NOT restart wg.service on dropin-only drift.
+        sc_hub, df_hub, _ = run_user_units_case("hub-cli", "imrl", True, False, legacy_wg_state)
+        assert not any("restart --no-block wg.service" in line for line in sc_hub), sc_hub
+        assert "network wg on" not in df_hub, df_hub
+
+        # 5c. Responder (workstation) with changed wg-unit restarts wg.service without redundantly calling wg on.
+        stale_unit_state = "# Managed by dotfiles (user systemd units)\nwg-unit=stale\nwg=1\n"
+        sc_ws_u, df_ws_u, _ = run_user_units_case("ws-unit", "workstation", True, True, stale_unit_state)
+        assert any("restart --no-block wg.service" in line for line in sc_ws_u), sc_ws_u
+        assert "network wg on" not in df_ws_u, df_ws_u
+
+        # 5d. Responder (workstation) with dropin-only drift refreshes drop-in without restarting wg.service.
+        sc_ws_d, df_ws_d, _ = run_user_units_case("ws-dropin", "workstation", True, True, legacy_wg_state)
+        assert not any("restart --no-block wg.service" in line for line in sc_ws_d), sc_ws_d
+        assert "network wg on" in df_ws_d, df_ws_d
 
     print("Chezmoi behavioral invariants (config encryption placement, keyless managed, age-identity fail-open) passed.")
     return 0

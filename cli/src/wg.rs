@@ -204,6 +204,8 @@ pub struct WgStatusReport {
     pub address: Option<String>,
     pub mtu: Option<u16>,
     pub dropin_present: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dropin_stale: bool,
     pub route: Option<String>,
     pub hub_reachable: Option<bool>,
     pub rtt_ms: Option<u64>,
@@ -1746,6 +1748,67 @@ fn write_responder_ssh_dropin(paths: &WgPaths, topo: &WgTopology, initiator: &st
     write_ssh_dropin_file(paths, &content)
 }
 
+fn strip_ssh_user_lines(content: &str) -> String {
+    content
+        .lines()
+        .filter(|line| !line.starts_with("    User "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn expected_ssh_dropin_skeleton(machine: &str, topo: &WgTopology) -> Option<String> {
+    let role = topo.peers.get(machine)?.role.as_str();
+    let hub_peer = topo.peers.get(&topo.hub)?;
+    let hub_target = SshPeerTarget {
+        alias: &topo.hub,
+        ip: hub_peer.ipv4().ok()?,
+        port: hub_peer.ssh_port,
+        user: None,
+    };
+    match role {
+        "initiator" => {
+            let responder = primary_responder_name(topo).ok()?;
+            let resp_peer = topo.peers.get(&responder)?;
+            Some(render_ssh_dropin(
+                SshPeerTarget {
+                    alias: &responder,
+                    ip: resp_peer.ipv4().ok()?,
+                    port: resp_peer.ssh_port,
+                    user: None,
+                },
+                hub_target,
+            ))
+        }
+        "responder" => {
+            let initiator = primary_initiator_name(topo)?;
+            let init_peer = topo.peers.get(&initiator)?;
+            Some(render_responder_ssh_dropin(
+                SshPeerTarget {
+                    alias: &initiator,
+                    ip: init_peer.ipv4().ok()?,
+                    port: init_peer.ssh_port,
+                    user: None,
+                },
+                hub_target,
+            ))
+        }
+        _ => None,
+    }
+}
+
+pub fn is_ssh_dropin_stale(
+    dropin_content: &str,
+    machine: &str,
+    topo: Option<&WgTopology>,
+) -> bool {
+    if let Some(t) = topo
+        && let Some(expected) = expected_ssh_dropin_skeleton(machine, t)
+    {
+        return strip_ssh_user_lines(dropin_content) != strip_ssh_user_lines(&expected);
+    }
+    !dropin_content.contains("dotfiles network wg ensure")
+}
+
 fn remove_ssh_dropin(paths: &WgPaths) -> Result<()> {
     if paths.ssh_dropin.exists() || fs::symlink_metadata(&paths.ssh_dropin).is_ok() {
         fs::remove_file(&paths.ssh_dropin)
@@ -2129,6 +2192,11 @@ pub fn collect_wg(
     };
 
     let dropin_present = paths.ssh_dropin.is_file();
+    let dropin_stale = (is_initiator || is_responder)
+        && dropin_present
+        && fs::read_to_string(&paths.ssh_dropin)
+            .ok()
+            .is_some_and(|txt| is_ssh_dropin_stale(&txt, machine, topo.as_ref()));
     let linger = if is_hub || is_responder {
         check_linger()
     } else {
@@ -2279,6 +2347,13 @@ pub fn collect_wg(
         });
     }
 
+    if dropin_stale {
+        detail.get_or_insert_with(|| {
+            "~/.ssh/config.d/10-dotfiles-wg.conf is out of date (run `dotfiles network wg on`)"
+                .to_string()
+        });
+    }
+
     let state = if !topology_present || !key_present {
         if active || enabled {
             detail.get_or_insert_with(|| {
@@ -2299,7 +2374,7 @@ pub fn collect_wg(
         "warn".to_string()
     } else if is_initiator && enabled && !active {
         if has_vpn_profile && !campus_vpn_active {
-            "standby".to_string()
+            if dropin_stale { "warn" } else { "standby" }.to_string()
         } else {
             detail.get_or_insert_with(|| {
                 "wg enabled on initiator but kernel wg0 is down (run `dotfiles network wg on`)"
@@ -2316,7 +2391,7 @@ pub fn collect_wg(
                 Some("off-campus (vpn off)") | Some("standby (vpn off)")
             )
         {
-            "standby".to_string()
+            if dropin_stale { "warn" } else { "standby" }.to_string()
         } else if detail.is_some() || (is_responder && hub_reachable == Some(false)) {
             "warn".to_string()
         } else {
@@ -2346,6 +2421,7 @@ pub fn collect_wg(
         address,
         mtu,
         dropin_present,
+        dropin_stale,
         route,
         hub_reachable,
         rtt_ms,
@@ -2379,12 +2455,18 @@ pub(crate) fn collect_wg_bootstrap(
     let is_hub = role.as_deref() == Some("hub");
     let is_initiator = role.as_deref() == Some("initiator")
         || (role.is_none() && !vpns.is_empty());
+    let is_responder = role.as_deref() == Some("responder");
     let backend = if is_hub {
         "sing-box".to_string()
     } else {
         "nm-wireguard".to_string()
     };
     let dropin_present = paths.ssh_dropin.is_file();
+    let dropin_stale = (is_initiator || is_responder)
+        && dropin_present
+        && fs::read_to_string(&paths.ssh_dropin)
+            .ok()
+            .is_some_and(|txt| is_ssh_dropin_stale(&txt, machine, topo.as_ref()));
     let iface_up = wg0_iface_up();
     let enabled = paths.enabled_file.is_file() || dropin_present;
     let active = if is_hub { false } else { iface_up };
@@ -2421,6 +2503,8 @@ pub(crate) fn collect_wg_bootstrap(
         } else {
             "uninitialized".to_string()
         }
+    } else if dropin_stale {
+        "warn".to_string()
     } else if active {
         "on".to_string()
     } else if enabled {
@@ -2444,11 +2528,15 @@ pub(crate) fn collect_wg_bootstrap(
         address,
         mtu,
         dropin_present,
+        dropin_stale,
         route,
         hub_reachable: None,
         rtt_ms: None,
         linger: None,
-        detail: None,
+        detail: dropin_stale.then(|| {
+            "~/.ssh/config.d/10-dotfiles-wg.conf is out of date (run `dotfiles network wg on`)"
+                .to_string()
+        }),
     })
 }
 
@@ -2506,6 +2594,13 @@ pub fn evaluate_wg_doctor(report: &WgStatusReport) -> WgDoctorCheck {
             report.linger.as_deref().unwrap_or("unknown"),
             report.machine
         ));
+        status = "warn".to_string();
+    }
+    if report.dropin_stale {
+        issues.push(
+            "~/.ssh/config.d/10-dotfiles-wg.conf is out of date (run `dotfiles network wg on`)"
+                .to_string(),
+        );
         status = "warn".to_string();
     }
     if report.state == "standby" {
@@ -2603,6 +2698,7 @@ fn cmd_status(json_out: bool) -> Result<i32> {
         address: None,
         mtu: None,
         dropin_present: false,
+        dropin_stale: false,
         route: None,
         hub_reachable: None,
         rtt_ms: None,
@@ -4002,6 +4098,7 @@ mod tests {
             address: Some("100.64.0.3/32".to_string()),
             mtu: Some(1280),
             dropin_present: true,
+            dropin_stale: false,
             route: Some("off-campus (vpn off)".to_string()),
             hub_reachable: Some(false),
             rtt_ms: None,
@@ -4027,6 +4124,7 @@ mod tests {
             address: Some("100.64.0.2/32".to_string()),
             mtu: Some(1280),
             dropin_present: false,
+            dropin_stale: false,
             route: Some("campus LAN (eno1)".to_string()),
             hub_reachable: Some(false),
             rtt_ms: None,
@@ -4053,6 +4151,7 @@ mod tests {
             address: Some("100.64.0.2/32".to_string()),
             mtu: Some(1280),
             dropin_present: true,
+            dropin_stale: false,
             route: Some("campus LAN (eno1)".to_string()),
             hub_reachable: Some(true),
             rtt_ms: None,
@@ -4061,5 +4160,90 @@ mod tests {
         };
         let doc_ok = evaluate_wg_doctor(&responder_ok);
         assert_eq!(doc_ok.status, "ok", "{:?}", doc_ok.issues);
+
+        let standby_stale = WgStatusReport {
+            dropin_stale: true,
+            ..standby
+        };
+        let doc_stale = evaluate_wg_doctor(&standby_stale);
+        assert_eq!(doc_stale.status, "warn");
+        assert!(
+            doc_stale
+                .issues
+                .iter()
+                .any(|i| i.contains("10-dotfiles-wg.conf") && i.contains("dotfiles network wg on")),
+            "{:?}",
+            doc_stale.issues
+        );
+    }
+
+    #[test]
+    fn dropin_stale_detection_catches_legacy_cli_and_topology_drift() {
+        let topo = sample_topology();
+        let fresh_init = render_ssh_dropin(
+            SshPeerTarget {
+                alias: "workstation",
+                ip: Ipv4Addr::new(100, 64, 0, 2),
+                port: 22,
+                user: Some("alice"),
+            },
+            SshPeerTarget {
+                alias: "imrl",
+                ip: Ipv4Addr::new(100, 64, 0, 1),
+                port: 22,
+                user: Some("bob"),
+            },
+        );
+        assert!(!is_ssh_dropin_stale(&fresh_init, "laptop", Some(&topo)));
+
+        let fresh_init_no_user = render_ssh_dropin(
+            SshPeerTarget {
+                alias: "workstation",
+                ip: Ipv4Addr::new(100, 64, 0, 2),
+                port: 22,
+                user: None,
+            },
+            SshPeerTarget {
+                alias: "imrl",
+                ip: Ipv4Addr::new(100, 64, 0, 1),
+                port: 22,
+                user: None,
+            },
+        );
+        assert!(!is_ssh_dropin_stale(
+            &fresh_init_no_user,
+            "laptop",
+            Some(&topo)
+        ));
+
+        let legacy_init = fresh_init.replace("dotfiles network wg", "dotfiles host wg");
+        assert!(is_ssh_dropin_stale(&legacy_init, "laptop", Some(&topo)));
+        assert!(is_ssh_dropin_stale(&legacy_init, "laptop", None));
+        assert!(!is_ssh_dropin_stale(&fresh_init, "laptop", None));
+
+        let drifted_ip = fresh_init.replace("100.64.0.2", "100.64.0.99");
+        assert!(is_ssh_dropin_stale(&drifted_ip, "laptop", Some(&topo)));
+
+        let fresh_resp = render_responder_ssh_dropin(
+            SshPeerTarget {
+                alias: "laptop",
+                ip: Ipv4Addr::new(100, 64, 0, 3),
+                port: 22,
+                user: Some("alice"),
+            },
+            SshPeerTarget {
+                alias: "imrl",
+                ip: Ipv4Addr::new(100, 64, 0, 1),
+                port: 22,
+                user: Some("bob"),
+            },
+        );
+        assert!(!is_ssh_dropin_stale(&fresh_resp, "workstation", Some(&topo)));
+        let legacy_resp = fresh_resp.replace("dotfiles network wg", "dotfiles host wg");
+        assert!(is_ssh_dropin_stale(
+            &legacy_resp,
+            "workstation",
+            Some(&topo)
+        ));
     }
 }

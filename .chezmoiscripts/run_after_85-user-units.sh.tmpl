@@ -1,14 +1,19 @@
 {{- /*
 Reconcile user-level systemd units (laptop refresh-rate service, reverse SSH
-tunnels declared under `machines.<host>.tunnels`, and campus SSL VPN supervisors
-declared under `machines.<host>.vpns` in `.chezmoidata/machines.toml`):
+tunnels declared under `machines.<host>.tunnels`, campus SSL VPN supervisors
+declared under `machines.<host>.vpns`, and WireGuard mesh service/drop-in under
+`machines.<host>.wg` in `.chezmoidata/machines.toml`):
   - Tracks converged inputs (unit template digests, encrypted SSH config digest,
-    and declared tunnel / VPN target lists) in ~/.local/state/dotfiles/user-units.state.
+    WireGuard CLI version/topology digests, and declared tunnel / VPN target
+    lists) in ~/.local/state/dotfiles/user-units.state.
   - Verifies that every desired ~/.config/systemd/user/default.target.wants/ssh-tunnel@<target>.service
     is a symlink whose readlink target is `../ssh-tunnel@.service`, repairing
     missing or mismatched entries on every apply without deleting directories.
   - Reloads `vpn@<id>.service` without auto-enabling it at boot (VPN connects on
     demand or explicit `on`, restarting only already-active supervisors).
+  - Refreshes an existing `~/.ssh/config.d/10-dotfiles-wg.conf` via
+    `dotfiles network wg on` when WireGuard CLI/SSH/topology inputs change and
+    `wg.service` was not restarted (e.g., daemonless initiator peers).
   - Marks the state file pending before mutating on-disk links (preserving prior
     `tunnel=` and `vpn=` entries) and writes the converged state only after live
     user systemd commands (`list-units`, `stop`, `daemon-reload`, `start`/`restart`)
@@ -51,6 +56,7 @@ declared under `machines.<host>.vpns` in `.chezmoidata/machines.toml`):
 {{- $expectedTunnelLines := list -}}
 {{- $expectedVpnLines := list -}}
 {{- $expectedWgLines := list -}}
+{{- $expectedWgDropinLines := list -}}
 {{- if $hasLaptop -}}
 {{-   $expectedRefreshLines = append $expectedRefreshLines (printf "refresh-unit=%s" (include "private_dot_config/systemd/user/refresh-rate-on-power.service" | sha256sum)) -}}
 {{-   $expectedRefreshLines = append $expectedRefreshLines (printf "refresh-helper=%s" (include "dot_local/libexec/dotfiles/executable_refresh-rate-on-power" | sha256sum)) -}}
@@ -78,7 +84,9 @@ declared under `machines.<host>.vpns` in `.chezmoidata/machines.toml`):
 {{-     $expectedWgLines = append $expectedWgLines (printf "wg-topology=%s" (include $wgTopologySrc | sha256sum)) -}}
 {{-   end -}}
 {{-   $expectedWgLines = append $expectedWgLines "wg=1" -}}
-{{-   $expectedLines = concat $expectedLines $expectedWgLines -}}
+{{-   $expectedWgDropinLines = append $expectedWgDropinLines (printf "wg-cli=%s" (index .mise "dotfiles-cli").version) -}}
+{{-   $expectedWgDropinLines = append $expectedWgDropinLines (printf "wg-ssh-config=%s" (include "private_dot_ssh/encrypted_private_config.age" | sha256sum)) -}}
+{{-   $expectedLines = concat $expectedLines $expectedWgLines $expectedWgDropinLines -}}
 {{- end -}}
 {{- $expectedState := printf "%s\n" (join "\n" $expectedLines) -}}
 {{- $stateStat := stat $statePath -}}
@@ -88,6 +96,7 @@ declared under `machines.<host>.vpns` in `.chezmoidata/machines.toml`):
 {{- $tunnelChanged := false -}}
 {{- $vpnChanged := false -}}
 {{- $wgChanged := false -}}
+{{- $wgDropinChanged := false -}}
 {{- $prevTunnels := list -}}
 {{- $prevVpns := list -}}
 {{- $prevWg := false -}}
@@ -95,6 +104,7 @@ declared under `machines.<host>.vpns` in `.chezmoidata/machines.toml`):
 {{- $curTunnelLines := list -}}
 {{- $curVpnLines := list -}}
 {{- $curWgLines := list -}}
+{{- $curWgDropinLines := list -}}
 {{- if and $stateStat (not $stateStat.isDir) -}}
 {{-   $curState := include $statePath -}}
 {{-   range $rawLine := splitList "\n" $curState -}}
@@ -122,6 +132,8 @@ declared under `machines.<host>.vpns` in `.chezmoidata/machines.toml`):
 {{-       if eq $line "wg=1" -}}
 {{-         $prevWg = true -}}
 {{-       end -}}
+{{-     else if or (hasPrefix "wg-cli=" $line) (hasPrefix "wg-ssh-config=" $line) -}}
+{{-       $curWgDropinLines = append $curWgDropinLines $line -}}
 {{-     end -}}
 {{-   end -}}
 {{-   if or $hasLaptop $tunnels $vpns $hasWg -}}
@@ -140,6 +152,9 @@ declared under `machines.<host>.vpns` in `.chezmoidata/machines.toml`):
 {{-     if and $hasWg (ne (join "\n" $curWgLines) (join "\n" $expectedWgLines)) -}}
 {{-       $wgChanged = true -}}
 {{-     end -}}
+{{-     if and $hasWg (or $wgChanged (ne (join "\n" $curWgDropinLines) (join "\n" $expectedWgDropinLines))) -}}
+{{-       $wgDropinChanged = true -}}
+{{-     end -}}
 {{-   else -}}
 {{-     $stateNeedsRemove = true -}}
 {{-   end -}}
@@ -149,6 +164,7 @@ declared under `machines.<host>.vpns` in `.chezmoidata/machines.toml`):
 {{-   $tunnelChanged = not (empty $tunnels) -}}
 {{-   $vpnChanged = not (empty $vpns) -}}
 {{-   $wgChanged = $hasWg -}}
+{{-   $wgDropinChanged = $hasWg -}}
 {{- end -}}
 {{- $missingLinks := list -}}
 {{- range $t := $tunnels -}}
@@ -447,10 +463,28 @@ if systemctl --user is-active --quiet "vpn@{{ $v }}.service"; then
 fi
 {{-   end }}
 {{- end }}
-{{- if and $hasWg $wgChanged }}
+{{- if and $hasWg (or $wgChanged $wgDropinChanged) }}
+wg_restarted=0
+{{-   if $wgChanged }}
 if systemctl --user is-active --quiet wg.service; then
     systemctl --user restart --no-block wg.service
+    wg_restarted=1
 fi
+{{-   end }}
+{{-   if $wgDropinChanged }}
+wg_dropin={{ joinPath .chezmoi.homeDir ".ssh/config.d/10-dotfiles-wg.conf" | squote }}
+if [ "$wg_restarted" -eq 0 ] && [ -f "$wg_dropin" ]; then
+    dotfiles_wg_path={{ joinPath .chezmoi.homeDir ".local/share/mise/shims" | squote }}:{{ joinPath .chezmoi.homeDir ".local/opt/dotfiles/bin" | squote }}:"$PATH"
+    dotfiles_wg_bin="$(PATH="$dotfiles_wg_path" command -v dotfiles 2>/dev/null || true)"
+    if [ -n "$dotfiles_wg_bin" ]; then
+        if ! "$dotfiles_wg_bin" network wg on >/dev/null 2>&1; then
+            echo "user-units: failed to refresh $wg_dropin; run 'dotfiles network wg on'" >&2
+        fi
+    else
+        echo "user-units: dotfiles CLI not found; run 'dotfiles network wg on' to refresh $wg_dropin" >&2
+    fi
+fi
+{{-   end }}
 {{- end }}
 {{- if and (not $hasLaptop) (not $tunnels) (not $vpns) (not $hasWg) }}
 
