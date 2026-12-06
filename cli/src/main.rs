@@ -215,7 +215,14 @@ _dotfiles_dynamic_fetch() {
         'update:Update unpinned downloads to latest'
     )
     case "${words[1]:-}" in
-        status|sync|outdated|update)
+        outdated)
+            local -a opts
+            opts=('--json:Emit machine-readable JSON')
+            if [[ "${words[CURRENT]:-}" == -* ]]; then
+                _describe -t options 'outdated option' opts
+            fi
+            ;;
+        status|sync|update)
             items=("${(@f)$(command dotfiles __complete downloads 2>/dev/null)}")
             (( ${#items[@]} > 0 )) && [[ -n "${items[1]}" ]] && _describe -t downloads 'download id' items
             ;;
@@ -255,6 +262,9 @@ _dotfiles_dynamic_upgrade() {
         '--dry-run:Check upstream versions without modifying anything'
         '--now:Bypass mise 24h release-age cooldown for same-day releases'
         '--only:Limit to specific layer(s) (mise,pixi,fetch,sheldon,pi)'
+        '-v:Stream raw tool output and full dotfiles doctor report'
+        '--verbose:Stream raw tool output and full dotfiles doctor report'
+        '--no-doctor:Skip trailing dotfiles doctor verification'
     )
     layers=(
         'mise:CLIs, runtimes, LSPs, and agents in .chezmoidata/mise.toml'
@@ -426,6 +436,9 @@ mod tests {
         assert!(script.contains("'*::args:_dotfiles_dynamic_fetch'"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_jail'"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_upgrade'"));
+        assert!(script.contains("'--verbose:"));
+        assert!(script.contains("'--no-doctor:"));
+        assert!(script.contains("'--json:"));
     }
 
     #[test]

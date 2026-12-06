@@ -27,6 +27,7 @@ GITHUB_TOKEN or GH_TOKEN, or a logged-in `gh`, raises GitHub's API allowance.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
 import fcntl
 import fnmatch
@@ -35,11 +36,14 @@ import http.client
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -52,15 +56,33 @@ BIN = STORE / "bin"
 FONTS = HOME / ".local/share/fonts/dotfiles"
 LOCK = HOME / ".local/state/dotfiles/downloads.lock.json"
 # Overridable so tests/check_fetch.py can serve releases from local files.
-API = os.environ.get("DOTFILES_FETCH_GITHUB_API", "https://api.github.com")
-RAW = os.environ.get("DOTFILES_FETCH_GITHUB_RAW", "https://raw.githubusercontent.com")
-# Inherit standard proxy environment variables (http_proxy, https_proxy, no_proxy).
-HTTP = urllib.request.build_opener()
+API = os.environ.get("DOTFILES_FETCH_GITHUB_API", "https://api.github.com").rstrip("/")
+RAW = os.environ.get("DOTFILES_FETCH_GITHUB_RAW", "https://raw.githubusercontent.com").rstrip("/")
+CODELOAD = os.environ.get("DOTFILES_FETCH_GITHUB_CODELOAD", "https://codeload.github.com").rstrip("/")
 SOURCE_KEYS = ("github", "asset", "file", "url")
+MAX_CHECK_WORKERS = 6
+URL_VERSION_RE = re.compile(
+    r"(?:^|[-_/])(v?\d+\.\d+(?:\.\d+){0,2}(?:-(?:alpha|beta|rc)\d*)?)(?=[-_.]|$)",
+    re.IGNORECASE,
+)
+_TLS = threading.local()
 
 
 class Failure(Exception):
     """A download that could not be installed. Others still proceed."""
+
+
+class NotModified(Exception):
+    """Raised when an HTTP conditional GET returns 304 Not Modified."""
+
+
+def _http_opener():
+    opener = getattr(_TLS, "opener", None)
+    if opener is None:
+        # Inherit standard proxy environment variables (http_proxy, https_proxy, no_proxy).
+        opener = urllib.request.build_opener()
+        _TLS.opener = opener
+    return opener
 
 
 def _color_enabled(stream):
@@ -123,17 +145,150 @@ def _glyphs(stream=sys.stdout):
     return {"brand": "*", "ok": "ok", "warn": "!", "off": "-", "info": "i", "arrow": "->"}
 
 
+def _format_duration(seconds):
+    if seconds < 0.1:
+        return f"{int(seconds * 1000)}ms"
+    return f"{seconds:.1f}s"
+
+
+def _format_bytes(num_bytes):
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
+
+
+class ProgressReporter:
+    """Transient stderr spinner for standalone runs, or FD event emitter for parent callers."""
+
+    FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+    ASCII_FRAMES = ("-", "\\", "|", "/")
+
+    def __init__(self, allow_tty=True):
+        self._lock = threading.Lock()
+        self._message = ""
+        self._stop = threading.Event()
+        self._thread = None
+        self._pipe = None
+        self._line_active = False
+
+        raw_fd = os.environ.get("DOTFILES_FETCH_PROGRESS_FD", "").strip()
+        if raw_fd:
+            try:
+                fd = int(raw_fd)
+                self._pipe = os.fdopen(os.dup(fd), "w", buffering=1, encoding="utf-8")
+            except OSError:
+                self._pipe = None
+
+        self._interactive = (
+            allow_tty
+            and self._pipe is None
+            and sys.stderr.isatty()
+            and not os.environ.get("CI")
+            and not os.environ.get("NO_COLOR")
+            and os.environ.get("TERM") not in ("", "dumb")
+        )
+        self._color = _color_enabled(sys.stderr)
+        self._frames = self.FRAMES if _can_encode(sys.stderr, "".join(self.FRAMES)) else self.ASCII_FRAMES
+
+    def _emit_pipe(self, message):
+        if self._pipe is None:
+            return
+        try:
+            self._pipe.write(json.dumps({"message": message}) + "\n")
+            self._pipe.flush()
+        except OSError:
+            pass
+
+    def _clear_line_locked(self):
+        if self._interactive and self._line_active:
+            sys.stderr.write("\r\033[2K")
+            sys.stderr.flush()
+            self._line_active = False
+
+    def _spin_loop(self):
+        idx = 0
+        while not self._stop.is_set():
+            with self._lock:
+                msg = self._message
+                if msg:
+                    frame = self._frames[idx % len(self._frames)]
+                    if self._color:
+                        rendered = f"\r\033[2K  \033[36m{frame}\033[0m \033[1mfetch\033[0m  \033[2m{msg}\033[0m"
+                    else:
+                        rendered = f"\r\033[2K  {frame} fetch  {msg}"
+                    sys.stderr.write(rendered)
+                    sys.stderr.flush()
+                    self._line_active = True
+            idx += 1
+            self._stop.wait(0.08)
+
+    def start(self, message=""):
+        with self._lock:
+            self._message = message
+        if message:
+            self._emit_pipe(message)
+        if self._interactive and self._thread is None:
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._spin_loop, daemon=True)
+            self._thread.start()
+
+    def update(self, message):
+        with self._lock:
+            if self._message == message:
+                return
+            self._message = message
+        self._emit_pipe(message)
+
+    @contextlib.contextmanager
+    def paused(self):
+        """Temporarily clear the spinner line while printing permanent output."""
+        with self._lock:
+            saved = self._message
+            self._message = ""
+            self._clear_line_locked()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._message = saved
+
+    def finish(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        with self._lock:
+            self._message = ""
+            self._clear_line_locked()
+        if self._pipe is not None:
+            with contextlib.suppress(OSError):
+                self._pipe.close()
+            self._pipe = None
+
+
+_PROGRESS = None
+
+
+def _print_clean(text, stream=sys.stdout):
+    if _PROGRESS is not None:
+        with _PROGRESS.paused():
+            print(text, file=stream, flush=True)
+    else:
+        print(text, file=stream, flush=True)
+
+
 def log(message):
     g = _glyphs(sys.stdout)
-    print(f"  {_paint('32', g['ok'])} {_paint('1', 'fetch')}  {message}", flush=True)
+    _print_clean(f"  {_paint('32', g['ok'])} {_paint('1', 'fetch')}  {message}", stream=sys.stdout)
 
 
 def warn(message):
     g = _glyphs(sys.stderr)
-    print(
+    _print_clean(
         f"  {_paint('33', g['warn'], sys.stderr)} {_paint('33', f'fetch: {message}', sys.stderr)}",
-        file=sys.stderr,
-        flush=True,
+        stream=sys.stderr,
     )
 
 
@@ -174,6 +329,44 @@ def safe_version_name(version):
     if not name or name in (".", "..", "current") or name.startswith(".") or "\\" in name:
         raise Failure(f"unsafe version name {version!r}")
     return name
+
+
+def infer_version_from_url(url):
+    """Extract a readable version token from a redirected release URL path when present."""
+    if not url:
+        return None
+    path = urllib.parse.unquote(urllib.parse.urlsplit(url).path)
+    parts = [p for p in PurePosixPath(path).parts if p not in ("", "/")]
+    candidates = []
+    if parts:
+        candidates.append(parts[-1])
+        if len(parts) >= 2:
+            candidates.append(parts[-2])
+    for candidate in candidates:
+        match = URL_VERSION_RE.search(candidate)
+        if not match:
+            continue
+        ver = match.group(1)
+        try:
+            safe_version_name(ver)
+            return ver
+        except Failure:
+            continue
+    return None
+
+
+def parse_codeload_branch(url):
+    """Parse a GitHub codeload branch archive URL into (owner, repo, branch) or None."""
+    if not url or not CODELOAD:
+        return None
+    prefix = CODELOAD + "/"
+    if not url.startswith(prefix):
+        return None
+    rest = urllib.parse.urlsplit(url[len(prefix):]).path
+    match = re.match(r"^([^/]+)/([^/]+)/(?:zip|tar\.gz)/refs/heads/(.+)$", rest)
+    if not match:
+        return None
+    return match.group(1), match.group(2), match.group(3)
 
 
 def bin_entries(spec):
@@ -231,28 +424,42 @@ def replace_link(path, target):
 
 
 _token = None
+_token_lock = threading.Lock()
 
 
 def github_token():
     global _token
-    if _token is None:
-        _token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
-        if not _token and shutil.which("gh"):
-            result = subprocess.run(["gh", "auth", "token"], capture_output=True,
-                                    text=True, timeout=10, check=False)
-            _token = result.stdout.strip() if result.returncode == 0 else ""
-    return _token
+    if _token is not None:
+        return _token
+    with _token_lock:
+        if _token is None:
+            _token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+            if not _token and shutil.which("gh"):
+                result = subprocess.run(
+                    ["gh", "auth", "token"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                _token = result.stdout.strip() if result.returncode == 0 else ""
+        return _token
 
 
-def fetch(url):
-    request = urllib.request.Request(url, headers={"User-Agent": "dotfiles-fetch"})
+def fetch(url, method=None, extra_headers=None, timeout=60):
+    headers = {"User-Agent": "dotfiles-fetch"}
+    if extra_headers:
+        headers.update(extra_headers)
+    request = urllib.request.Request(url, headers=headers, method=method)
     if url.startswith(API + "/"):
         request.add_header("Accept", "application/vnd.github+json")
         if github_token():
             request.add_header("Authorization", f"Bearer {github_token()}")
     try:
-        return HTTP.open(request, timeout=60)
+        return _http_opener().open(request, timeout=timeout)
     except urllib.error.HTTPError as error:
+        if error.code == 304:
+            raise NotModified() from None
         hint = ""
         if error.code in (403, 429) and url.startswith(API + "/"):
             hint = "; set GITHUB_TOKEN or run `gh auth login` for a larger allowance"
@@ -272,20 +479,114 @@ def source(spec, platform):
     raise Failure("no asset, file, url or manifest")
 
 
-def resolve(spec, platform, latest=False):
+def _probe_direct_url(url, entry=None):
+    """Probe an HTTP(S) direct URL via HEAD + conditional headers without downloading its body."""
+    scheme = urllib.parse.urlsplit(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        return {"url": url, "version": None, "sha256": None, "probed": False}
+
+    headers = {}
+    if entry:
+        if entry.get("etag"):
+            headers["If-None-Match"] = entry["etag"]
+        if entry.get("last_modified"):
+            headers["If-Modified-Since"] = entry["last_modified"]
+
+    try:
+        with fetch(url, method="HEAD", extra_headers=headers, timeout=30) as response:
+            final_url = response.geturl()
+            etag = response.headers.get("ETag")
+            last_modified = response.headers.get("Last-Modified")
+    except NotModified:
+        return {
+            "url": url,
+            "version": entry.get("version") if entry else None,
+            "sha256": None,
+            "final_url": entry.get("final_url") if entry else None,
+            "etag": entry.get("etag") if entry else None,
+            "last_modified": entry.get("last_modified") if entry else None,
+            "probed": True,
+            "not_modified": True,
+        }
+    except Failure as error:
+        # Some servers reject HEAD (405/501/403); fall back to conditional GET during download().
+        text = str(error)
+        if any(code in text for code in ("HTTP 405", "HTTP 501", "HTTP 403", "HTTP 400")):
+            return {"url": url, "version": None, "sha256": None, "probed": False}
+        raise
+
+    version = infer_version_from_url(final_url)
+    not_modified = False
+    changed = False
+    if entry:
+        recorded_final = entry.get("final_url")
+        if recorded_final is not None and recorded_final != final_url:
+            changed = True
+        elif recorded_final is not None and recorded_final == final_url:
+            if etag and entry.get("etag"):
+                if entry["etag"] == etag:
+                    not_modified = True
+                else:
+                    changed = True
+            elif last_modified and entry.get("last_modified"):
+                if entry["last_modified"] == last_modified:
+                    not_modified = True
+                else:
+                    changed = True
+            elif version and final_url != url:
+                # Redirected to an immutable versioned release URL (e.g. Zotero).
+                not_modified = True
+
+    return {
+        "url": url,
+        "version": version,
+        "sha256": None,
+        "final_url": final_url,
+        "etag": etag,
+        "last_modified": last_modified,
+        "probed": True,
+        "not_modified": not_modified,
+        "changed": changed,
+    }
+
+
+def resolve(spec, platform, latest=False, entry=None):
     """Resolve the catalog tag, or latest release for an unpinned download.
     `latest` ignores the pin only to report newer upstream releases."""
     kind, value = source(spec, platform)
     if kind == "url":
-        return {"url": value, "version": None, "sha256": None}
+        branch_info = parse_codeload_branch(value)
+        if branch_info is not None:
+            owner, repo, branch = branch_info
+            quoted_branch = urllib.parse.quote(branch, safe="")
+            with fetch(f"{API}/repos/{owner}/{repo}/commits/{quoted_branch}", timeout=30) as response:
+                commit_data = json.load(response)
+            sha = commit_data.get("sha")
+            if not isinstance(sha, str) or not sha:
+                raise Failure(f"{owner}/{repo}@{branch}: commit lookup returned no sha")
+            short_sha = sha[:7]
+            not_modified = bool(entry and entry.get("commit") == sha)
+            return {
+                "url": value,
+                "version": short_sha,
+                "sha256": None,
+                "commit": sha,
+                "final_url": value,
+                "not_modified": not_modified,
+            }
+        return _probe_direct_url(value, entry=entry)
     if kind == "manifest":
         with fetch(value) as response:
             manifest = json.load(response)
         url = manifest.get("url")
         if not isinstance(url, str) or not url:
             raise Failure(f"{value}: manifest has no url")
-        return {"url": url, "version": manifest.get("version"),
-                "sha256": manifest.get("sha256"), "sha512": manifest.get("sha512")}
+        return {
+            "url": url,
+            "version": manifest.get("version"),
+            "sha256": manifest.get("sha256"),
+            "sha512": manifest.get("sha512"),
+        }
     repo = spec["github"]
     pin = spec.get("tag") if not latest else None
     endpoint = f"tags/{urllib.parse.quote(pin, safe='')}" if pin else "latest"
@@ -300,24 +601,58 @@ def resolve(spec, platform, latest=False):
     if len(assets) != 1:
         raise Failure(f"{len(assets)} assets of {repo} {tag} match {value!r}")
     published = assets[0].get("digest") or ""
-    return {"url": assets[0]["browser_download_url"], "version": tag,
-            "sha256": published[7:] if published.startswith("sha256:") else None}
+    return {
+        "url": assets[0]["browser_download_url"],
+        "version": tag,
+        "sha256": published[7:] if published.startswith("sha256:") else None,
+    }
 
 
-def download(url, directory):
-    """Stream url into directory. Returns the file, its sha256, and a file
-    name for it: the requested URL's, which for a GitHub asset is the asset's
-    name, or else the redirected one's, as for Zotero's download link."""
-    descriptor, name = tempfile.mkstemp(dir=directory, prefix="download-")
-    hasher = hashlib.sha256()
-    with os.fdopen(descriptor, "wb") as output, fetch(url) as response:
+def download(url, directory, conditional_entry=None, on_progress=None):
+    """Stream url into directory. Returns (path, sha256, basename, http_meta).
+    Raises NotModified if conditional headers match the server's current resource."""
+    is_http = urllib.parse.urlsplit(url).scheme.lower() in ("http", "https")
+    headers = {}
+    if conditional_entry and is_http:
+        if conditional_entry.get("etag"):
+            headers["If-None-Match"] = conditional_entry["etag"]
+        if conditional_entry.get("last_modified"):
+            headers["If-Modified-Since"] = conditional_entry["last_modified"]
+
+    with fetch(url, extra_headers=headers) as response:
         final = response.geturl()
-        for chunk in iter(lambda: response.read(1 << 20), b""):
-            hasher.update(chunk)
-            output.write(chunk)
+        http_meta = (
+            {
+                "final_url": final,
+                "etag": response.headers.get("ETag"),
+                "last_modified": response.headers.get("Last-Modified"),
+            }
+            if is_http
+            else {}
+        )
+        raw_total = response.headers.get("Content-Length")
+        total = int(raw_total) if raw_total and raw_total.isdigit() else None
+        descriptor, name = tempfile.mkstemp(dir=directory, prefix="download-")
+        hasher = hashlib.sha256()
+        downloaded = 0
+        last_report = 0.0
+        try:
+            with os.fdopen(descriptor, "wb") as output:
+                for chunk in iter(lambda: response.read(256 * 1024), b""):
+                    hasher.update(chunk)
+                    output.write(chunk)
+                    downloaded += len(chunk)
+                    if on_progress is not None:
+                        now = time.monotonic()
+                        if now - last_report >= 0.1 or (total and downloaded >= total):
+                            on_progress(downloaded, total)
+                            last_report = now
+        except BaseException:
+            Path(name).unlink(missing_ok=True)
+            raise
     names = [PurePosixPath(urllib.parse.urlsplit(u).path).name for u in (url, final)]
     basename = next((n for n in names if "." in n), names[0] or "download")
-    return Path(name), hasher.hexdigest(), urllib.parse.unquote(basename)
+    return Path(name), hasher.hexdigest(), urllib.parse.unquote(basename), http_meta
 
 
 # --------------------------------------------------------------------------
@@ -405,35 +740,102 @@ def installed(identifier, spec, entry):
     return all((BIN / name).exists() for name, _ in bin_entries(spec))
 
 
-def install(identifier, spec, entry, target, scratch, platform=None):
-    """Download target["url"] and make it the installed version. Returns the
-    new lock entry, or None when the download is what is already installed.
-    Nothing visible changes until every check has passed."""
+def _validator_fields(target, http_meta=None):
+    """Collect optional upstream validation metadata for lockfile storage."""
+    meta = {}
+    for key in ("commit", "final_url", "etag", "last_modified"):
+        val = (http_meta or {}).get(key) or target.get(key)
+        if val:
+            meta[key] = val
+    return meta
+
+
+def install(identifier, spec, entry, target, scratch, platform=None, progress=None):
+    """Download target["url"] and make it the installed version. Returns
+    (new_entry, changed_payload). When bytes match what is already installed,
+    returns (backfilled_entry_or_None, False). Nothing visible changes until
+    every check has passed."""
     if spec.get("extract") is False and not spec.get("filename"):
         raise Failure("filename is required when extract is false")
-    archive, sha256, basename = download(target["url"], scratch)
+
+    def report_dl(done_bytes, total_bytes):
+        if progress is None:
+            return
+        if total_bytes and total_bytes > 0:
+            pct = min(100, int(done_bytes * 100 / total_bytes))
+            progress.update(
+                f"downloading {identifier} {_format_bytes(done_bytes)} / {_format_bytes(total_bytes)} ({pct}%)"
+            )
+        else:
+            progress.update(f"downloading {identifier} {_format_bytes(done_bytes)}")
+
+    if progress is not None:
+        progress.update(f"downloading {identifier}...")
+
+    use_conditional = (
+        entry
+        and entry.get("spec") == fingerprint(spec)
+        and installed(identifier, spec, entry)
+        and not spec.get("github")
+        and not spec.get("manifest")
+    )
+    try:
+        archive, sha256, basename, http_meta = download(
+            target["url"],
+            scratch,
+            conditional_entry=entry if use_conditional else None,
+            on_progress=report_dl,
+        )
+    except NotModified:
+        return None, False
+
+    validators = _validator_fields(target, http_meta)
     pinned_sha256 = spec_sha256(spec, platform)
     expected = target.get("sha256")
     expected_sha512 = target.get("sha512")
     if pinned_sha256 and sha256 != pinned_sha256:
+        archive.unlink(missing_ok=True)
         raise Failure(f"{target['url']}: sha256 {sha256}, expected catalog {pinned_sha256}")
     if expected and sha256 != expected:
+        archive.unlink(missing_ok=True)
         raise Failure(f"{target['url']}: sha256 {sha256}, expected {expected}")
     if expected_sha512:
         actual_sha512 = digest(archive, "sha512")
         if actual_sha512 != expected_sha512:
+            archive.unlink(missing_ok=True)
             raise Failure(f"{target['url']}: sha512 {actual_sha512}, expected {expected_sha512}")
     if spec.get("tag") and not (pinned_sha256 or expected or expected_sha512):
+        archive.unlink(missing_ok=True)
         raise Failure(f"{target['url']}: pinned release has no digest to verify")
-    if (entry and sha256 == entry["sha256"] and entry["spec"] == fingerprint(spec)
-            and installed(identifier, spec, entry)):
+    if (
+        entry
+        and sha256 == entry["sha256"]
+        and entry["spec"] == fingerprint(spec)
+        and installed(identifier, spec, entry)
+    ):
         archive.unlink()
-        return None
-    version = target.get("version") or f"sha256-{sha256[:12]}"
+        # Backfill upstream validators onto existing locks so future updates skip downloading.
+        updated_meta = {k: v for k, v in validators.items() if entry.get(k) != v}
+        if updated_meta:
+            backfilled = dict(entry)
+            backfilled.update(updated_meta)
+            return backfilled, False
+        return None, False
+
+    inferred = target.get("version") or infer_version_from_url(http_meta.get("final_url"))
+    version = inferred or f"sha256-{sha256[:12]}"
+    if progress is not None:
+        progress.update(f"installing {identifier} {version}...")
     staging = Path(tempfile.mkdtemp(dir=scratch, prefix=identifier + "-"))
     unpacked = staging / "payload"
-    unpack(archive, basename, unpacked, spec.get("strip", 0), spec.get("filename"),
-           spec.get("extract", True))
+    unpack(
+        archive,
+        basename,
+        unpacked,
+        spec.get("strip", 0),
+        spec.get("filename"),
+        spec.get("extract", True),
+    )
     archive.unlink()
 
     bins = bin_entries(spec)
@@ -451,12 +853,18 @@ def install(identifier, spec, entry, target, scratch, platform=None):
     else:
         install_payload(identifier, spec, unpacked, version, entry)
 
-    new = {"source": source_fingerprint(spec),
-           "spec": fingerprint(spec), "url": target["url"], "version": version,
-           "sha256": sha256, "bin": [name for name, _ in bins]}
+    new = {
+        "source": source_fingerprint(spec),
+        "spec": fingerprint(spec),
+        "url": target["url"],
+        "version": version,
+        "sha256": sha256,
+        "bin": [name for name, _ in bins],
+    }
+    new.update(validators)
     new["copies"] = sync_copies(identifier, spec, (entry or {}).get("copies", {}))
     shutil.rmtree(staging)
-    return new
+    return new, True
 
 
 def install_fonts(identifier, globs, unpacked):
@@ -614,108 +1022,293 @@ def tidy():
         rmtree(path)
 
 
+def _target_matches_installed(identifier, spec, entry, target, same_source):
+    if not (same_source and entry and entry.get("spec") == fingerprint(spec) and installed(identifier, spec, entry)):
+        return False
+    if target.get("not_modified"):
+        return True
+    if target.get("commit") and entry.get("commit") == target["commit"]:
+        return True
+    if target.get("version") and target["url"] == entry.get("url") and (spec.get("github") or spec.get("manifest")):
+        return True
+    return False
+
+
 def sync(manifest, lock, update=()):
     """Bring the machine to the manifest. Catalog tags always take priority.
     `update` moves unpinned downloads to latest; others keep their lock."""
+    global _PROGRESS
+    started = time.monotonic()
     tidy()
     wanted = selected(manifest)
     resources = lock.setdefault("resources", {})
     failed = []
     changed = fonts_changed = False
-    for identifier in sorted(set(resources) - set(wanted)):
-        fonts_changed |= (FONTS / identifier).exists()
-        remove(identifier, resources.pop(identifier))
-        save(lock)
-        changed = True
-        log(f"removed {identifier}")
-    with contextlib.ExitStack() as stack:
-        scratch = None
-        for identifier, spec in wanted.items():
-            entry = resources.get(identifier)
-            try:
-                same_source = entry and entry["source"] == source_fingerprint(spec)
-                if identifier in update or not same_source:
-                    target = resolve(spec, manifest["platform"])
-                    if (same_source and target["version"] and target["url"] == entry["url"]
-                            and entry["spec"] == fingerprint(spec) and installed(identifier, spec, entry)):
-                        continue
-                elif entry["spec"] == fingerprint(spec) and installed(identifier, spec, entry):
-                    # Installed as selected. Only a copy someone deleted
-                    # needs putting back.
-                    copies = sync_copies(identifier, spec, entry.get("copies", {}))
-                    if copies != entry.get("copies", {}):
-                        entry["copies"] = copies
-                        save(lock)
-                    continue
-                else:
-                    # A release asset is immutable, so a re-download must
-                    # match. A branch or rolling URL may have moved on.
-                    target = {"url": entry["url"], "version": None, "sha256": None}
-                    if spec.get("github") or spec.get("manifest"):
-                        target.update(version=entry["version"], sha256=entry["sha256"])
-                if scratch is None:
-                    STORE.mkdir(parents=True, exist_ok=True)
-                    scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=STORE, prefix=".scratch-")))
-                new = install(identifier, spec, entry, target, scratch, manifest["platform"])
-            except (Failure, OSError, http.client.HTTPException, tarfile.TarError,
-                    zipfile.BadZipFile, KeyError, ValueError) as error:
-                warn(f"{identifier}: {error}")
-                failed.append(identifier)
-                continue
-            if new is None:
-                continue
-            resources[identifier] = new
+    is_update = bool(update)
+
+    progress = ProgressReporter()
+    _PROGRESS = progress
+    try:
+        for identifier in sorted(set(resources) - set(wanted)):
+            fonts_changed |= (FONTS / identifier).exists()
+            remove(identifier, resources.pop(identifier))
             save(lock)
             changed = True
-            fonts_changed |= "fonts" in spec
-            if not entry:
-                log(f"installed {identifier} {new['version']}")
-            elif entry["version"] == new["version"]:
-                log(f"reinstalled {identifier} {new['version']}")
+            log(f"removed {identifier}")
+
+        to_resolve = []
+        to_install = {}
+        platform = manifest["platform"]
+        for identifier, spec in wanted.items():
+            entry = resources.get(identifier)
+            same_source = bool(entry and entry.get("source") == source_fingerprint(spec))
+            if identifier in update or not same_source:
+                to_resolve.append((identifier, spec, entry, same_source))
+            elif entry["spec"] == fingerprint(spec) and installed(identifier, spec, entry):
+                # Installed as selected. Only a copy someone deleted needs putting back.
+                copies = sync_copies(identifier, spec, entry.get("copies", {}))
+                if copies != entry.get("copies", {}):
+                    entry["copies"] = copies
+                    save(lock)
             else:
-                log(f"updated {identifier} {entry['version']} -> {new['version']}")
-    if changed:
-        refresh_caches(fonts_changed)
+                # A release asset is immutable, so a re-download must match.
+                # A branch or rolling URL may have moved on.
+                target = {"url": entry["url"], "version": None, "sha256": None}
+                if spec.get("github") or spec.get("manifest"):
+                    target.update(version=entry["version"], sha256=entry["sha256"])
+                to_install[identifier] = (spec, entry, target)
+
+        if to_resolve:
+            total_checks = len(to_resolve)
+            progress.start(f"checking 0/{total_checks}...")
+            completed_checks = 0
+            workers = min(MAX_CHECK_WORKERS, total_checks)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                future_map = {
+                    pool.submit(
+                        resolve,
+                        spec,
+                        platform,
+                        False,
+                        entry if same_source else None,
+                    ): (identifier, spec, entry, same_source)
+                    for identifier, spec, entry, same_source in to_resolve
+                }
+                for future in as_completed(future_map):
+                    identifier, spec, entry, same_source = future_map[future]
+                    completed_checks += 1
+                    progress.update(f"checking {completed_checks}/{total_checks} ({identifier})...")
+                    try:
+                        target = future.result()
+                    except (Failure, OSError, http.client.HTTPException, KeyError, ValueError) as error:
+                        warn(f"{identifier}: {error}")
+                        failed.append(identifier)
+                        continue
+                    if _target_matches_installed(identifier, spec, entry, target, same_source):
+                        continue
+                    to_install[identifier] = (spec, entry, target)
+
+        if to_install:
+            if not to_resolve:
+                progress.start("downloading...")
+            with contextlib.ExitStack() as stack:
+                STORE.mkdir(parents=True, exist_ok=True)
+                scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=STORE, prefix=".scratch-")))
+                for identifier in sorted(to_install):
+                    spec, entry, target = to_install[identifier]
+                    try:
+                        new, payload_changed = install(
+                            identifier,
+                            spec,
+                            entry,
+                            target,
+                            scratch,
+                            platform,
+                            progress=progress,
+                        )
+                    except (
+                        Failure,
+                        OSError,
+                        http.client.HTTPException,
+                        tarfile.TarError,
+                        zipfile.BadZipFile,
+                        KeyError,
+                        ValueError,
+                    ) as error:
+                        warn(f"{identifier}: {error}")
+                        failed.append(identifier)
+                        continue
+                    if new is None:
+                        continue
+                    resources[identifier] = new
+                    save(lock)
+                    if not payload_changed:
+                        continue
+                    changed = True
+                    fonts_changed |= "fonts" in spec
+                    if not entry:
+                        log(f"installed {identifier} {new['version']}")
+                    elif entry["version"] == new["version"]:
+                        log(f"reinstalled {identifier} {new['version']}")
+                    else:
+                        log(f"updated {identifier} {entry['version']} -> {new['version']}")
+
+        if changed:
+            progress.update("refreshing caches...")
+            refresh_caches(fonts_changed)
+    finally:
+        progress.finish()
+        _PROGRESS = None
+
     if failed:
-        warn(f"not installed: {', '.join(failed)}; the next sync retries")
+        warn(f"not installed: {', '.join(sorted(set(failed)))}; the next sync retries")
         return 1
+    if is_update and not changed:
+        elapsed = _format_duration(time.monotonic() - started)
+        count = len(update & set(wanted))
+        log(_paint("2", f"{count} up to date ({elapsed})"))
     return 0
 
 
-def outdated(manifest, lock):
+def _check_outdated_one(identifier, spec, entry, platform):
+    """Evaluate a single resource for upstream updates without downloading its payload."""
+    is_direct_url = not spec.get("github") and not spec.get("manifest")
+    try:
+        target = resolve(spec, platform, latest=True, entry=entry)
+    except (Failure, OSError, http.client.HTTPException, KeyError, ValueError) as error:
+        return {"id": identifier, "status": "error", "error": str(error)}
+
+    cur = entry["version"] if entry else "-"
+    if is_direct_url:
+        if entry and target.get("not_modified"):
+            return {"id": identifier, "current": cur, "latest": cur, "pinned": None, "status": "up-to-date"}
+        if target.get("commit"):
+            if entry and entry.get("commit") == target["commit"]:
+                return {"id": identifier, "current": cur, "latest": cur, "pinned": None, "status": "up-to-date"}
+            if not entry or entry.get("commit"):
+                return {
+                    "id": identifier,
+                    "current": cur,
+                    "latest": target["version"],
+                    "pinned": None,
+                    "status": "outdated",
+                }
+            return {
+                "id": identifier,
+                "current": cur,
+                "latest": target["version"],
+                "pinned": None,
+                "status": "untracked",
+                "note": "follows a URL; `dotfiles fetch update` checks it",
+            }
+        if entry and target.get("probed") and target.get("changed"):
+            latest = target.get("version") or "updated"
+            return {
+                "id": identifier,
+                "current": cur,
+                "latest": latest,
+                "pinned": None,
+                "status": "outdated",
+            }
+        if not entry and target.get("version"):
+            return {
+                "id": identifier,
+                "current": cur,
+                "latest": target["version"],
+                "pinned": None,
+                "status": "outdated",
+            }
+        return {
+            "id": identifier,
+            "current": cur,
+            "latest": target.get("version"),
+            "pinned": None,
+            "status": "untracked",
+            "note": "follows a URL; `dotfiles fetch update` checks it",
+        }
+
+    if not entry or target["url"] != entry["url"]:
+        nxt = target["version"] or "-"
+        tag = spec.get("tag")
+        return {
+            "id": identifier,
+            "current": cur,
+            "latest": nxt,
+            "pinned": tag,
+            "status": "pinned" if tag else "outdated",
+        }
+    return {"id": identifier, "current": cur, "latest": cur, "pinned": spec.get("tag"), "status": "up-to-date"}
+
+
+def outdated(manifest, lock, json_out=False):
+    global _PROGRESS
     g = _glyphs(sys.stdout)
     resources = lock.get("resources", {})
-    rows = []
+    wanted = selected(manifest)
+    platform = manifest["platform"]
+    results = {}
     failed = 0
-    for identifier, spec in selected(manifest).items():
-        entry = resources.get(identifier)
-        if not spec.get("github") and not spec.get("manifest"):
-            cur = entry["version"] if entry else "-"
+
+    progress = ProgressReporter(allow_tty=not json_out)
+    _PROGRESS = progress
+    try:
+        total = len(wanted)
+        if total:
+            progress.start(f"checking 0/{total}...")
+        completed = 0
+        workers = min(MAX_CHECK_WORKERS, max(1, total))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {
+                pool.submit(_check_outdated_one, identifier, spec, resources.get(identifier), platform): identifier
+                for identifier, spec in wanted.items()
+            }
+            for future in as_completed(future_map):
+                identifier = future_map[future]
+                completed += 1
+                progress.update(f"checking {completed}/{total} ({identifier})...")
+                res = future.result()
+                results[identifier] = res
+                if res["status"] == "error":
+                    warn(f"{identifier}: {res['error']}")
+                    failed += 1
+    finally:
+        progress.finish()
+        _PROGRESS = None
+
+    ordered_items = [
+        results[identifier]
+        for identifier in sorted(results)
+        if results[identifier]["status"] in ("outdated", "pinned", "untracked")
+    ]
+
+    if json_out:
+        payload_out = {
+            "checked": len(wanted),
+            "failed": failed,
+            "items": ordered_items,
+        }
+        print(json.dumps(payload_out, indent=2))
+        return 1 if failed else 0
+
+    rows = []
+    for item in ordered_items:
+        identifier = item["id"]
+        cur = item["current"]
+        if item["status"] == "untracked":
+            note = item.get("note") or "follows a URL; `dotfiles fetch update` checks it"
             rows.append(
                 f"  {_paint('34', g['info'])}  {_paint('1', f'{identifier:<22}')} "
-                f"{_paint('2', f'{cur:<18}')} "
-                f"{_paint('2', 'follows a URL; `dotfiles fetch update` checks it')}"
+                f"{_paint('2', f'{cur:<18}')} {_paint('2', note)}"
             )
             continue
-        try:
-            target = resolve(spec, manifest["platform"], latest=True)
-        except Failure as error:
-            warn(f"{identifier}: {error}")
-            failed += 1
-            continue
-        if not entry or target["url"] != entry["url"]:
-            cur = entry["version"] if entry else "-"
-            nxt = target["version"] or "-"
-            tag = spec.get("tag")
-            pin = (
-                f" {_paint('2', f'(catalog pin: {tag}; change it to upgrade)')}"
-                if tag
-                else ""
-            )
-            rows.append(
-                f"  {_paint('33', g['warn'])}  {_paint('1', f'{identifier:<22}')} "
-                f"{_paint('2', f'{cur:<18}')} {_paint('2', g['arrow'])} {_paint('36', nxt)}{pin}"
-            )
+        nxt = item["latest"] or "-"
+        tag = item.get("pinned")
+        pin = f" {_paint('2', f'(catalog pin: {tag}; change it to upgrade)')}" if tag else ""
+        rows.append(
+            f"  {_paint('33', g['warn'])}  {_paint('1', f'{identifier:<22}')} "
+            f"{_paint('2', f'{cur:<18}')} {_paint('2', g['arrow'])} {_paint('36', nxt)}{pin}"
+        )
+
     if rows:
         print(f"  {_paint('36', g['brand'])} {_paint('1', 'fetch outdated')}\n")
         for row in rows:
@@ -763,7 +1356,8 @@ def main():
     commands.add_parser("sync")
     updating = commands.add_parser("update")
     updating.add_argument("ids", nargs="*")
-    commands.add_parser("outdated")
+    outdated_cmd = commands.add_parser("outdated")
+    outdated_cmd.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     commands.add_parser("status")
     arguments = parser.parse_args()
     command = arguments.command or "sync"
@@ -779,7 +1373,7 @@ def main():
         if command == "status":
             return status(manifest, lock)
         if command == "outdated":
-            return outdated(manifest, lock)
+            return outdated(manifest, lock, json_out=getattr(arguments, "json", False))
         update = ()
         if command == "update":
             update = set(arguments.ids or manifest["resources"])
