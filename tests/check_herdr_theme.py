@@ -278,7 +278,9 @@ printf 'TMPFILE:%s\\n' "$HERDR_SCROLLBACK_FILE" >> "$HELPER_LOG"
         subprocess.run([nav_script, "right"], env={**plugin_env, "STUB_PROCESS_INFO": fg_json}, check=True)
         assert helper_log.read_text().splitlines() == ["HERDR:pane focus --pane w1:p2 --direction right"], fg_json
 
-    # Validate the real herdr-plugin.toml manifest via `herdr plugin link` in an isolated HOME.
+    # Validate the real herdr-plugin.toml manifest via `herdr plugin link` in an isolated HOME,
+    # and confirm run_after_93-herdr-plugins.sh.tmpl renders empty once linked so `chezmoi verify`
+    # and `dotfiles doctor` report zero drift.
     if herdr_check_bin:
         plug_home = base / "plug-home"
         plug_dir = plug_home / ".local/libexec/dotfiles/herdr-nav-plugin"
@@ -287,8 +289,40 @@ printf 'TMPFILE:%s\\n' "$HERDR_SCROLLBACK_FILE" >> "$HELPER_LOG"
         shutil.copyfile(ROOT / "dot_local/libexec/dotfiles/herdr-nav-plugin/executable_nav.sh", plug_dir / "nav.sh")
         (plug_dir / "nav.sh").chmod(0o755)
         iso_env = {"HOME": str(plug_home), "XDG_CONFIG_HOME": str(plug_home / ".config"), "PATH": os.environ["PATH"]}
+        plug_cfg = base / "plug-chezmoi.toml"
+        plug_cfg.write_text('[data]\nmachine = "workstation"\ntheme = "rose-pine"\n')
+        plug_cz = ["chezmoi", "--source", str(ROOT), "--destination", str(plug_home),
+                   "--config", str(plug_cfg), "--persistent-state", str(base / "plug-state.boltdb")]
+        hook_tmpl = str(ROOT / ".chezmoiscripts/run_after_93-herdr-plugins.sh.tmpl")
+
+        # Before linking: template renders the link script.
+        before_render = subprocess.check_output(
+            plug_cz + ["execute-template", "--file", hook_tmpl], env=iso_env, text=True
+        )
+        assert "herdr plugin link" in before_render, before_render
+
         subprocess.run([herdr_check_bin, "plugin", "link", str(plug_dir)], env=iso_env, check=True, capture_output=True)
         subprocess.run([herdr_check_bin, "plugin", "link", str(plug_dir)], env=iso_env, check=True, capture_output=True)
+
+        # After linking: template renders empty, and chezmoi status reports no pending 93-herdr-plugins.sh.
+        after_render = subprocess.check_output(
+            plug_cz + ["execute-template", "--file", hook_tmpl], env=iso_env, text=True
+        )
+        assert after_render.strip() == "", f"expected empty script once linked, got:\n{after_render}"
+        status_out = subprocess.check_output(
+            plug_cz + ["status", "--include", "scripts"], env=iso_env, text=True
+        )
+        assert "93-herdr-plugins.sh" not in status_out, status_out
+
+        # Stale registry (e.g. disabled or outdated contexts) re-arms self-healing.
+        reg_path = plug_home / ".config/herdr/plugins.json"
+        reg_data = json.loads(reg_path.read_text())
+        reg_data[0]["enabled"] = False
+        reg_path.write_text(json.dumps(reg_data))
+        stale_render = subprocess.check_output(
+            plug_cz + ["execute-template", "--file", hook_tmpl], env=iso_env, text=True
+        )
+        assert "herdr plugin link" in stale_render, stale_render
 
     # Scrollback pager passes unwrapped ANSI output to `nvim -n -i NONE` and cleans up its temp file.
     helper_log.write_text("")
