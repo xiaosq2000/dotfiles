@@ -1,12 +1,14 @@
 --- Lightweight pane-scoped scrollback pager for Herdr popups.
 --- Renders unwrapped ANSI output onto a normal read-only scratch buffer using
---- extmarks so truecolor/256-color styling survives while Shift-V copies intact
---- logical lines without terminal-width truncation.
+--- extmarks so truecolor/256-color styling survives while visual yanks copy
+--- intact logical lines without terminal-width truncation.
 local env = require("core.env")
 
 local M = {}
 
 local NS = vim.api.nvim_create_namespace("user.herdr_scrollback")
+local MAX_HL_GROUPS = 1024
+M.MAX_HL_GROUPS = MAX_HL_GROUPS
 
 local FALLBACK_16 = {
 	[0] = "#1f1d2e",
@@ -30,13 +32,60 @@ local FALLBACK_16 = {
 local CUBE_STEPS = { 0, 95, 135, 175, 215, 255 }
 
 local HINTS_PATTERN = table.concat({
-	[=[https\?://[^[:space:]"'<>)\]]\+]=],
-	[=[file://[^[:space:]"'<>)\]]\+]=],
-	[=[\%(\~/\|/\|\.\./\|\./\|[[:alnum:]_-]\+/\)[[:alnum:]._/@:+-]\+]=],
+	[=[https\?://[^[:space:]"'<>]\+]=],
+	[=[file://[^[:space:]"'<>]\+]=],
+	[=[\%(\~/\|/\|\.\./\|\./\|[[:alnum:]_-]\+/\)[^[:space:]"'<>)\]]\+]=],
 	[=[\<[0-9a-f]\{7,40\}\>]=],
 	[=[\<\d\{1,3\}\.\d\{1,3\}\.\d\{1,3\}\.\d\{1,3\}\(:\d\+\)\?\>]=],
 }, [[\|]])
 M.HINTS_PATTERN = HINTS_PATTERN
+
+local CJK_TRAILING_PUNCT = { "。", "，", "；", "：", "！", "？", "）", "】", "》", "」", "』" }
+
+function M.clean_hint_text(text)
+	if not text or text == "" then
+		return ""
+	end
+	local s = text
+	while #s > 0 do
+		local trimmed = s:gsub("[.,;!?]+$", "")
+		if trimmed ~= s then
+			s = trimmed
+		elseif s:sub(-1) == ":" then
+			s = s:sub(1, -2)
+		elseif s:sub(-1) == ")" then
+			local _, opens = s:gsub("%(", "")
+			local _, closes = s:gsub("%)", "")
+			if closes > opens then
+				s = s:sub(1, -2)
+			else
+				break
+			end
+		elseif s:sub(-1) == "]" then
+			local _, opens = s:gsub("%[", "")
+			local _, closes = s:gsub("%]", "")
+			if closes > opens then
+				s = s:sub(1, -2)
+			else
+				break
+			end
+		else
+			local cjk_trimmed = s
+			for _, punct in ipairs(CJK_TRAILING_PUNCT) do
+				if cjk_trimmed:sub(-#punct) == punct then
+					cjk_trimmed = cjk_trimmed:sub(1, -(#punct + 1))
+					break
+				end
+			end
+			if cjk_trimmed ~= s then
+				s = cjk_trimmed
+			else
+				break
+			end
+		end
+	end
+	return s
+end
 
 local function color_from_16(idx)
 	return vim.g["terminal_color_" .. idx] or FALLBACK_16[idx]
@@ -239,6 +288,12 @@ local function hl_group_for(state, dim_fallback)
 		return existing
 	end
 
+	-- Cap dynamically created highlight groups so dense truecolor captures never
+	-- exhaust Neovim's global highlight table (E849).
+	if hl_counter >= MAX_HL_GROUPS then
+		return nil
+	end
+
 	hl_counter = hl_counter + 1
 	local name = "HerdrScrollbackHl" .. hl_counter
 	local spec = {}
@@ -350,36 +405,191 @@ function M.parse_ansi_lines(raw_lines)
 	return plain_lines, all_spans
 end
 
+local function is_remote_clipboard()
+	return vim.env.HERDR_SCROLLBACK_OSC52 == "1"
+		or vim.env.SSH_CONNECTION ~= nil
+		or vim.env.SSH_TTY ~= nil
+		or (vim.env.WAYLAND_DISPLAY == nil and vim.env.DISPLAY == nil)
+end
+
 local function emit_osc52(lines)
 	local ok, osc52 = pcall(require, "vim.ui.clipboard.osc52")
 	if not ok or not osc52 or not osc52.copy then
-		return
+		return false
 	end
-	pcall(osc52.copy("+"), lines)
+	return pcall(osc52.copy("+"), lines)
 end
 
-local function copy_text(text)
+--- Copy text to one clipboard transport (falling back to the other on failure).
+---@param text string
+---@return boolean ok, boolean used_osc52
+function M.copy_text(text)
 	local lines = vim.split(text, "\n", { plain = true })
 	pcall(vim.fn.setreg, '"', text, "v")
-	pcall(vim.fn.setreg, "+", text, "v")
-	emit_osc52(lines)
+
+	if is_remote_clipboard() then
+		local sent = emit_osc52(lines)
+		return sent, sent
+	end
+
+	if vim.fn.has("clipboard") == 1 then
+		local ok_call, ret = pcall(vim.fn.setreg, "+", text, "v")
+		if ok_call and ret == 0 then
+			return true, false
+		end
+	end
+
+	local sent = emit_osc52(lines)
+	return sent, sent
 end
 
-local function quit_after_flush()
-	-- Give OSC 52 bytes a brief tick to flush through Herdr before closing the popup.
-	vim.defer_fn(function()
+local function close_after_copy(used_osc52)
+	if used_osc52 then
+		-- Give OSC 52 bytes a brief tick to flush through Herdr before closing the popup.
+		vim.defer_fn(function()
+			vim.cmd("qa!")
+		end, 20)
+	else
 		vim.cmd("qa!")
-	end, 20)
+	end
 end
 
-local function send_to_active_pane(text)
+local function has_unsafe_pty_chars(text)
+	-- Reject CR, LF, NUL, C0 controls (except TAB \t), and DEL so raw PTY writes
+	-- cannot auto-execute shell commands or inject terminal escape sequences.
+	return text:find("[%z\1-\8\10-\31\127]") ~= nil
+end
+
+local function send_via_socket(sock_path, pane_id, text)
+	local pipe = vim.uv.new_pipe(false)
+	if not pipe then
+		return false, "failed to create Unix socket pipe"
+	end
+
+	local done = false
+	local ok_resp = false
+	local err_msg = "Herdr socket timeout"
+	local buf = ""
+
+	local function finish(success, msg)
+		if done then
+			return
+		end
+		done = true
+		ok_resp = success
+		err_msg = msg or ""
+		if not pipe:is_closing() then
+			pcall(pipe.read_stop, pipe)
+			pcall(pipe.close, pipe)
+		end
+	end
+
+	pipe:connect(sock_path, function(conn_err)
+		if conn_err then
+			finish(false, tostring(conn_err))
+			return
+		end
+		pipe:read_start(function(read_err, chunk)
+			if read_err then
+				finish(false, tostring(read_err))
+				return
+			end
+			if not chunk then
+				finish(false, "socket closed before response")
+				return
+			end
+			buf = buf .. chunk
+			local nl = buf:find("\n", 1, true)
+			if not nl then
+				return
+			end
+			local line = buf:sub(1, nl - 1)
+			local decoded_ok, decoded = pcall(vim.json.decode, line)
+			if not decoded_ok or type(decoded) ~= "table" then
+				finish(false, "invalid socket JSON response")
+				return
+			end
+			if decoded.error then
+				local msg = type(decoded.error) == "table" and (decoded.error.message or decoded.error.code)
+					or tostring(decoded.error)
+				finish(false, tostring(msg))
+				return
+			end
+			finish(true, "")
+		end)
+
+		local payload = vim.json.encode({
+			id = "herdr_scrollback_paste",
+			method = "pane.send_text",
+			params = { pane_id = pane_id, text = text },
+		}) .. "\n"
+		pipe:write(payload, function(write_err)
+			if write_err then
+				finish(false, tostring(write_err))
+			end
+		end)
+	end)
+
+	vim.wait(3000, function()
+		return done
+	end, 5)
+	if not done then
+		finish(false, "Herdr socket timeout")
+	end
+	return ok_resp, err_msg
+end
+
+--- Safely send single-line text to the active Herdr pane via Unix socket JSON-RPC.
+--- Multiline or control-containing text is routed to the clipboard instead so raw
+--- PTY bytes cannot execute commands at a shell prompt.
+---@param text string
+---@return boolean sent
+function M.send_to_active_pane(text)
+	if text == "" then
+		return false
+	end
+
+	if has_unsafe_pty_chars(text) then
+		local copied = M.copy_text(text)
+		if copied then
+			vim.notify(
+				"Multiline/control text copied to clipboard instead of raw PTY paste (use Ctrl+Shift+V to paste safely)",
+				vim.log.levels.WARN
+			)
+		else
+			vim.notify(
+				"Refused raw PTY paste for multiline/control text, and clipboard copy failed",
+				vim.log.levels.ERROR
+			)
+		end
+		return false
+	end
+
 	local pane_id = vim.env.HERDR_SCROLLBACK_PANE_ID or vim.env.HERDR_ACTIVE_PANE_ID
 	if not pane_id or pane_id == "" then
 		vim.notify("Herdr scrollback: missing target pane id", vim.log.levels.ERROR)
 		return false
 	end
+
+	local sock_path = vim.env.HERDR_SOCKET_PATH
+	if sock_path and sock_path ~= "" then
+		local ok, err = send_via_socket(sock_path, pane_id, text)
+		if not ok then
+			vim.notify("Herdr socket paste failed: " .. err, vim.log.levels.ERROR)
+		end
+		return ok
+	end
+
+	-- Fallback when HERDR_SOCKET_PATH is unavailable: avoid argv corruption if
+	-- text starts with `-` (Herdr joins args[1..] without stripping `--`).
+	if text:sub(1, 1) == "-" then
+		M.copy_text(text)
+		vim.notify("HERDR_SOCKET_PATH unavailable for flag-like text; copied to clipboard instead", vim.log.levels.WARN)
+		return false
+	end
+
 	local herdr_bin = vim.env.HERDR_SCROLLBACK_BIN or vim.env.HERDR_BIN_PATH or "herdr"
-	local res = vim.system({ herdr_bin, "pane", "send-text", pane_id, "--", text }):wait(3000)
+	local res = vim.system({ herdr_bin, "pane", "send-text", pane_id, text }):wait(3000)
 	if res.code ~= 0 then
 		vim.notify("Herdr send-text failed: " .. vim.trim(res.stderr or ""), vim.log.levels.ERROR)
 		return false
@@ -411,7 +621,16 @@ local function extract_flash_match(buf, match)
 	local ch_len = math.max(1, vim.fn.strlen(vim.fn.strcharpart(end_line:sub(ecol + 1), 0, 1)))
 	local ecol_excl = math.min(#end_line, ecol + ch_len)
 	local pieces = vim.api.nvim_buf_get_text(buf, srow, scol, erow, ecol_excl, {})
-	return table.concat(pieces, "\n")
+	return M.clean_hint_text(table.concat(pieces, "\n"))
+end
+
+local function copy_and_close(text)
+	local ok, used_osc52 = M.copy_text(text)
+	if ok then
+		close_after_copy(used_osc52)
+	else
+		vim.notify("Failed to copy selection to clipboard", vim.log.levels.ERROR)
+	end
 end
 
 local function hints_pick(buf, action_kind)
@@ -437,12 +656,11 @@ local function hints_pick(buf, action_kind)
 				return
 			end
 			if action_kind == "paste" then
-				if send_to_active_pane(text) then
+				if M.send_to_active_pane(text) then
 					vim.cmd("qa!")
 				end
 			else
-				copy_text(text)
-				quit_after_flush()
+				copy_and_close(text)
 			end
 		end,
 	})
@@ -534,30 +752,26 @@ function M.open()
 	end
 
 	bmap("x", "y", function()
-		copy_text(visual_selection_text())
-		quit_after_flush()
+		copy_and_close(visual_selection_text())
 	end, "Copy selection and close pager")
 
 	bmap("x", "<CR>", function()
-		copy_text(visual_selection_text())
-		quit_after_flush()
+		copy_and_close(visual_selection_text())
 	end, "Copy selection and close pager")
 
 	bmap("x", "p", function()
 		local text = visual_selection_text()
-		if text ~= "" and send_to_active_pane(text) then
+		if text ~= "" and M.send_to_active_pane(text) then
 			vim.cmd("qa!")
 		end
-	end, "Paste selection into active Herdr pane and close")
+	end, "Paste single-line selection into active Herdr pane and close")
 
 	bmap("n", "yy", function()
-		copy_text(vim.api.nvim_get_current_line())
-		quit_after_flush()
+		copy_and_close(vim.api.nvim_get_current_line())
 	end, "Copy current line and close pager")
 
 	bmap("n", "Y", function()
-		copy_text(vim.api.nvim_get_current_line())
-		quit_after_flush()
+		copy_and_close(vim.api.nvim_get_current_line())
 	end, "Copy current line and close pager")
 
 	bmap("n", "q", "<cmd>qa!<cr>", "Close scrollback pager")
@@ -592,8 +806,8 @@ function M.setup()
 	end
 
 	-- Route clipboard through OSC 52 automatically when running over SSH or
-	-- headless so remote Herdr popups copy straight back to the host terminal.
-	if vim.env.SSH_CONNECTION or vim.env.SSH_TTY or (not vim.env.WAYLAND_DISPLAY and not vim.env.DISPLAY) then
+	-- headless so manual `+` yanks also reach the host terminal.
+	if is_remote_clipboard() then
 		local ok, osc52 = pcall(require, "vim.ui.clipboard.osc52")
 		if ok and osc52 then
 			vim.g.clipboard = {

@@ -72,4 +72,4 @@ HERDR_SCROLLBACK_PANE_ID="$pane_id" \
 HERDR_SCROLLBACK_BIN="$herdr_bin" \
 HERDR_SCROLLBACK_SEARCH="$search" \
 HERDR_SCROLLBACK_LINES="$lines" \
-    nvim -n
+    nvim -n -i NONE

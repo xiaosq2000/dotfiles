@@ -22,7 +22,9 @@ fi
 
 info=$("$herdr_bin" pane process-info --pane "$pane_id" 2>/dev/null || true)
 case "$info" in
-    *'"name":"nvim"'*|*'"name":"vim"'*|*'"name":"vimdiff"'*|*'"name":"view"'*|*'"name":"gvim"'*)
+    # Forward only to apps with matching navigation handlers (Neovim via
+    # core.herdr_nav, and nested tmux clients owning their own splits).
+    *'"name":"nvim"'*|*'"name":"tmux"'*)
         exec "$herdr_bin" pane send-keys "$pane_id" "$key"
         ;;
 esac

@@ -195,15 +195,18 @@ def check_zshrc_invariants() -> None:
             f"HERDR_ENV=1 must keep native edit-command-line on ^X^E: {herdr_res.stdout!r}"
         )
 
-        # Case D: herdr() wrapper leaves non-TTY and CLI subcommands untouched with zero OSC noise.
+        # Case D: herdr() wrapper leaves non-TTY and CLI subcommands untouched with zero OSC noise,
+        # supports `--option=value` attach forms, and includes outer precmd cleanup for stale IN_HERDR.
         herdr_stub = stub_bin / "herdr"
         herdr_stub.write_text('#!/bin/sh\nprintf "HERDR_CLI:%s\\n" "$*"\n', encoding="utf-8")
         herdr_stub.chmod(0o755)
+        assert "--session=*" in text and "--remote=*" in text, "herdr() must recognize --option=value attach forms"
+        assert "_dotfiles_clear_stale_herdr_var" in text, "dot_zshrc must clear stale IN_HERDR at outer prompt"
         h_start = text.index("if has herdr; then")
         h_end = text.index("\nif [ \"$TERM\" = \"xterm-kitty\" ]", h_start)
         herdr_block = text[h_start:h_end]
         herdr_wrap_res = subprocess.run(
-            [zsh, "-o", "noglobalrcs", "-c", 'has() { command -v "$1" >/dev/null 2>&1; }\n' + herdr_block + "\nwhence -w herdr; herdr status"],
+            [zsh, "-o", "noglobalrcs", "-c", 'has() { command -v "$1" >/dev/null 2>&1; }\n' + herdr_block + "\nwhence -w herdr; herdr status; herdr --session=work"],
             env=local_env,
             stdin=subprocess.DEVNULL,
             text=True,
@@ -213,6 +216,7 @@ def check_zshrc_invariants() -> None:
         h_lines = herdr_wrap_res.stdout.strip().splitlines()
         assert h_lines[0].endswith("function"), f"expected herdr to be a function, got: {h_lines[0]!r}"
         assert h_lines[1] == "HERDR_CLI:status", f"unexpected herdr wrapper output: {h_lines[1]!r}"
+        assert h_lines[2] == "HERDR_CLI:--session=work", f"unexpected herdr wrapper output: {h_lines[2]!r}"
         assert "\x1b]" not in herdr_wrap_res.stdout, "herdr CLI subcommand leaked OSC sequence"
 
     # 4. `dotfiles` wrapper self-upgrade resolution:

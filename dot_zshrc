@@ -132,15 +132,26 @@ zle -N edit-command-line
 bindkey '^x^e' edit-command-line
 
 # Tag interactive Herdr TUI attaches with a Kitty user variable via OSC 1337
-# so kitty.conf's --when-focus-on rules still match when Herdr is launched
-# inside an SSH session (where Kitty's local cmdline is ssh, not herdr).
+# so kitty.conf's --when-focus-on rules match when Herdr is launched from a
+# shell (Kitty's cmdline matcher only inspects the window's root command) or
+# inside an SSH session. Also clear stale IN_HERDR at the outer prompt in case
+# a remote SSH session drops mid-attach.
+if [[ -o interactive && "${HERDR_ENV:-}" != "1" ]] && \
+   [[ "${TERM:-}" == "xterm-kitty" || -n "${KITTY_WINDOW_ID:-}" ]]; then
+    _dotfiles_clear_stale_herdr_var() {
+        [[ -t 1 ]] && printf '\033]1337;SetUserVar=IN_HERDR\007' >/dev/tty 2>/dev/null || true
+    }
+    autoload -Uz add-zsh-hook
+    add-zsh-hook precmd _dotfiles_clear_stale_herdr_var
+fi
+
 if has herdr; then
     herdr() {
         local interactive_tui=0
         if [[ -t 0 && -t 1 && "${HERDR_ENV:-}" != "1" ]] && \
            [[ "${TERM:-}" == "xterm-kitty" || -n "${KITTY_WINDOW_ID:-}" ]]; then
             case "${1:-}" in
-                ""|--remote|--session|--handoff|--remote-keybindings)
+                ""|--remote|--remote=*|--session|--session=*|--handoff|--remote-keybindings|--remote-keybindings=*)
                     interactive_tui=1
                     ;;
                 session)

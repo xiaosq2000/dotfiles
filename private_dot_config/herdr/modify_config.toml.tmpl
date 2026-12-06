@@ -35,12 +35,12 @@ except ImportError:
 
 MANAGED_PREFIX = "dotfiles: "
 WANT_THEME = {"name": {{ $t.herdr | quote }}, "auto_switch": False}
-WANT_KEYS = {
+WANT_KEYS_BASE = {
     "copy_mode": ["prefix+[", "prefix+esc"],
     "clear_pane": "prefix+ctrl+l",
     "edit_scrollback": "",
 }
-WANT_COMMANDS = [
+WANT_COMMANDS_BASE = [
     {
         "key": ["ctrl+shift+h", "prefix+e"],
         "type": "popup",
@@ -84,71 +84,196 @@ WANT_COMMANDS = [
 ]
 
 HEADER = re.compile(r"^\s*(\[\[?)\s*([^\]]+?)\s*\]\]?\s*(#.*)?$")
-ASSIGN = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=(.*)$")
+ASSIGN = re.compile(r'^\s*(?:([A-Za-z0-9_-]+)|"((?:[^"\\]|\\.)+)"|\'([^\']+)\')\s*=(.*)$')
+TOP_KEYS_ASSIGN = re.compile(r'^\s*(?:keys|"keys"|\'keys\')\s*(?:\.|=)(.*)$')
+TOP_KEYS_HAS_CMD = re.compile(r'^\s*(?:keys|"keys"|\'keys\')\s*(?:=|\.\s*(?:command|"command"|\'command\')\s*=)')
+
+
+def toml_key(name):
+    if re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        return name
+    return json.dumps(name)
 
 
 def toml_value(value):
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
     if isinstance(value, str):
         return json.dumps(value)
     if isinstance(value, list):
         return "[" + ", ".join(toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f"{toml_key(k)} = {toml_value(v)}" for k, v in value.items()) + " }"
     raise TypeError(f"unsupported TOML value: {value!r}")
 
 
-def bracket_delta(text):
+def scan_line_state(line, ml_quote, start=0):
+    """Advance multiline string state and return (new_ml_quote, container_delta)."""
     depth = 0
-    quote = None
-    escaped = False
-    for ch in text:
-        if quote is not None:
-            if escaped:
-                escaped = False
-            elif quote == '"' and ch == "\\":
-                escaped = True
-            elif ch == quote:
-                quote = None
-        else:
-            if ch == "#":
-                break
-            if ch in ('"', "'"):
-                quote = ch
-            elif ch == "[":
-                depth += 1
-            elif ch == "]":
-                depth -= 1
-    return depth
+    i = start
+    n = len(line)
+    in_single = None
+    while i < n:
+        if ml_quote is not None:
+            if ml_quote == '"""' and line[i] == "\\":
+                i += 2
+                continue
+            if line.startswith(ml_quote, i):
+                i += 3
+                # Handle up to 2 trailing quotes adjacent to a closing triple quote.
+                while i < n and line[i] == ml_quote[0] and not line.startswith(ml_quote, i):
+                    i += 1
+                ml_quote = None
+                continue
+            i += 1
+            continue
+
+        if in_single is not None:
+            if in_single == '"' and line[i] == "\\":
+                i += 2
+                continue
+            if line[i] == in_single:
+                in_single = None
+            i += 1
+            continue
+
+        ch = line[i]
+        if ch == "#":
+            break
+        if line.startswith('"""', i):
+            ml_quote = '"""'
+            i += 3
+            continue
+        if line.startswith("'''", i):
+            ml_quote = "'''"
+            i += 3
+            continue
+        if ch in ('"', "'"):
+            in_single = ch
+            i += 1
+            continue
+        if ch in ("[", "{"):
+            depth += 1
+        elif ch in ("]", "}"):
+            depth -= 1
+        i += 1
+    return ml_quote, depth
 
 
 def is_managed_command(entry):
     return isinstance(entry, dict) and str(entry.get("description", "")).startswith(MANAGED_PREFIX)
 
 
+def norm_chord(chord):
+    return chord.strip().lower()
+
+
+def chord_list(value):
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if isinstance(value, list):
+        return [v for v in value if isinstance(v, str) and v.strip()]
+    return []
+
+
+def collect_user_chords(keys_table):
+    used = set()
+    if not isinstance(keys_table, dict):
+        return used
+    for k, v in keys_table.items():
+        if k in ("prefix", "extra_prefixes", "command", "indexed") or k in WANT_KEYS_BASE:
+            continue
+        for c in chord_list(v):
+            used.add(norm_chord(c))
+    for cmd in keys_table.get("command", []):
+        if isinstance(cmd, dict) and not is_managed_command(cmd):
+            for c in chord_list(cmd.get("key")):
+                used.add(norm_chord(c))
+    return used
+
+
+def resolve_managed_bindings(before_keys):
+    user_chords = collect_user_chords(before_keys)
+    skipped = []
+
+    want_keys = {}
+    for k, val in WANT_KEYS_BASE.items():
+        if isinstance(val, list):
+            kept_chords = []
+            for c in val:
+                if norm_chord(c) in user_chords:
+                    skipped.append((c, f"keys.{k}"))
+                else:
+                    kept_chords.append(c)
+            if kept_chords:
+                want_keys[k] = kept_chords if len(kept_chords) > 1 else kept_chords[0]
+            else:
+                want_keys[k] = ""
+        elif isinstance(val, str) and val:
+            if norm_chord(val) in user_chords:
+                skipped.append((val, f"keys.{k}"))
+            else:
+                want_keys[k] = val
+        else:
+            want_keys[k] = val
+
+    want_commands = []
+    for entry in WANT_COMMANDS_BASE:
+        chords = chord_list(entry["key"])
+        kept_chords = []
+        for c in chords:
+            if norm_chord(c) in user_chords:
+                skipped.append((c, entry["description"]))
+            else:
+                kept_chords.append(c)
+        if not kept_chords:
+            continue
+        resolved = dict(entry)
+        if isinstance(entry["key"], list) and len(kept_chords) > 1:
+            resolved["key"] = kept_chords
+        else:
+            resolved["key"] = kept_chords[0]
+        want_commands.append(resolved)
+
+    for chord, target in skipped:
+        sys.stderr.write(
+            f"herdr config: skipped managed shortcut {chord!r} ({target}) due to existing user binding\n"
+        )
+    return want_keys, want_commands
+
+
 def format_command(entry):
     lines = ["[[keys.command]]"]
-    for field in ("key", "type", "command", "description", "width", "height"):
+    ordered = ["key", "type", "command", "description", "width", "height"]
+    for field in ordered:
         if field in entry:
-            lines.append(f"{field} = {toml_value(entry[field])}")
+            lines.append(f"{toml_key(field)} = {toml_value(entry[field])}")
+    for field, val in entry.items():
+        if field not in ordered:
+            lines.append(f"{toml_key(field)} = {toml_value(val)}")
     return "\n".join(lines)
 
 
-def format_key_lines():
-    return [f"{k} = {toml_value(v)}" for k, v in WANT_KEYS.items()]
+def format_key_lines(mapping):
+    return [f"{toml_key(k)} = {toml_value(v)}" for k, v in mapping.items()]
 
 
 raw = sys.stdin.read()
 try:
     before = tomllib.loads(raw)
+    before_keys = before.get("keys") if isinstance(before.get("keys"), dict) else {}
+    want_keys, want_commands = resolve_managed_bindings(before_keys)
 
     expected = copy.deepcopy(before)
     expected["theme"] = WANT_THEME
-    expected_keys = dict(expected.get("keys") or {})
-    expected_keys.update(WANT_KEYS)
+    expected_keys = dict(before_keys)
+    expected_keys.update(want_keys)
     user_commands = [
         cmd for cmd in expected_keys.get("command", []) if not is_managed_command(cmd)
     ]
-    expected_keys["command"] = user_commands + WANT_COMMANDS
+    expected_keys["command"] = user_commands + want_commands
     expected["keys"] = expected_keys
 
     if before == expected:
@@ -158,8 +283,15 @@ try:
     kept = []
     section = ""
     has_keys_table = False
+    has_indexed_table = False
+    reemit_user_keys = False
+    reemit_user_commands = False
     cmd_block = None
+    ml_quote = None
     skip_depth = 0
+    skip_ml = None
+    theme_pending_comments = []
+    theme_saw_blank = False
 
     def flush_cmd_block():
         global cmd_block
@@ -177,14 +309,29 @@ try:
         trailing = []
         while kept and kept[-1].strip() == "":
             trailing.append(kept.pop())
-        kept.extend(format_key_lines())
+        kept.extend(format_key_lines(want_keys))
         kept.extend(reversed(trailing))
 
     for line in raw.splitlines():
-        header = HEADER.match(line)
-        if header and skip_depth == 0:
+        if skip_depth > 0 or skip_ml is not None:
+            skip_ml, delta = scan_line_state(line, skip_ml)
+            skip_depth = max(0, skip_depth + delta)
+            ml_quote = skip_ml
+            continue
+
+        if ml_quote is None:
+            header = HEADER.match(line)
+        else:
+            header = None
+
+        if header:
             flush_cmd_block()
             flush_keys_end()
+            if section == "theme" and theme_pending_comments:
+                kept.extend(theme_pending_comments)
+            theme_pending_comments = []
+            theme_saw_blank = False
+
             brackets = header.group(1)
             table = re.sub(r"[\s\"']", "", header.group(2))
             if table == "theme" or table.startswith("theme."):
@@ -199,27 +346,66 @@ try:
                 has_keys_table = True
                 kept.append(line)
                 continue
+            if brackets == "[" and table == "keys.indexed":
+                section = table
+                has_indexed_table = True
+                kept.append(line)
+                continue
             section = table
             kept.append(line)
             continue
 
+        next_ml, _ = scan_line_state(line, ml_quote)
+
         if section == "theme":
-            continue
-        if section == "keys.command":
-            cmd_block.append(line)
-            continue
-        if section == "keys":
-            if skip_depth > 0:
-                skip_depth = max(0, skip_depth + bracket_delta(line))
-                continue
-            assign = ASSIGN.match(line)
-            if assign and assign.group(1) in WANT_KEYS:
-                skip_depth = max(0, bracket_delta(assign.group(2)))
-                continue
-            kept.append(line)
+            if ml_quote is None and line.strip() == "":
+                theme_saw_blank = True
+                theme_pending_comments.append(line)
+            elif ml_quote is None and theme_saw_blank and line.lstrip().startswith("#"):
+                theme_pending_comments.append(line)
+            else:
+                theme_pending_comments = []
+                theme_saw_blank = False
+            ml_quote = next_ml
             continue
 
+        if section == "keys.command":
+            cmd_block.append(line)
+            ml_quote = next_ml
+            continue
+
+        if section == "" and ml_quote is None:
+            top_k = TOP_KEYS_ASSIGN.match(line)
+            if top_k:
+                reemit_user_keys = True
+                if TOP_KEYS_HAS_CMD.match(line) and "command" in before_keys:
+                    reemit_user_commands = True
+                rhs_ml, rhs_delta = scan_line_state(top_k.group(1), None)
+                skip_ml = rhs_ml
+                skip_depth = max(0, rhs_delta)
+                ml_quote = rhs_ml
+                continue
+
+        if section == "keys" and ml_quote is None:
+            assign = ASSIGN.match(line)
+            if assign:
+                key_name = assign.group(1) or assign.group(2) or assign.group(3)
+                if key_name in want_keys:
+                    rhs_ml, rhs_delta = scan_line_state(assign.group(4), None)
+                    skip_ml = rhs_ml
+                    skip_depth = max(0, rhs_delta)
+                    ml_quote = rhs_ml
+                    continue
+                if key_name == "command":
+                    reemit_user_commands = True
+                    rhs_ml, rhs_delta = scan_line_state(assign.group(4), None)
+                    skip_ml = rhs_ml
+                    skip_depth = max(0, rhs_delta)
+                    ml_quote = rhs_ml
+                    continue
+
         kept.append(line)
+        ml_quote = next_ml
 
     flush_cmd_block()
     flush_keys_end()
@@ -239,9 +425,21 @@ try:
     parts.append(theme_block)
 
     if not has_keys_table:
-        parts.append("\n".join(["[keys]", *format_key_lines()]))
+        keys_out = {}
+        if reemit_user_keys:
+            for k, v in before_keys.items():
+                if k not in ("command", "indexed") and k not in want_keys:
+                    keys_out[k] = v
+        keys_out.update(want_keys)
+        parts.append("\n".join(["[keys]", *format_key_lines(keys_out)]))
+        if reemit_user_keys and not has_indexed_table and isinstance(before_keys.get("indexed"), dict):
+            parts.append("\n".join(["[keys.indexed]", *format_key_lines(before_keys["indexed"])]))
 
-    for entry in WANT_COMMANDS:
+    if reemit_user_commands:
+        for entry in user_commands:
+            parts.append(format_command(entry))
+
+    for entry in want_commands:
         parts.append(format_command(entry))
 
     out = "\n\n".join(parts) + "\n"
