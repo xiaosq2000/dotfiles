@@ -1,6 +1,6 @@
 return {
 	"rmagatti/auto-session",
-	cond = not require("core.env").kitty_scrollback,
+	cond = not require("core.env").scrollback_pager,
 	lazy = false,
 	---enables autocomplete for opts
 	---@module "auto-session"

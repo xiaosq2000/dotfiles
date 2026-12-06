@@ -16,8 +16,8 @@ local servers = {
 }
 
 -- `cond`, not `enabled`: these are installed and managed as usual, just not
--- loaded when nvim is standing in as kitty's scrollback pager.
-local cond = not require("core.env").kitty_scrollback
+-- loaded when nvim is standing in as a terminal scrollback pager.
+local cond = not require("core.env").scrollback_pager
 
 return {
 	{

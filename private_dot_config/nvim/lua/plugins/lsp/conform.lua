@@ -4,7 +4,7 @@ local prettierd_config = vim.fn.stdpath("config") .. "/prettierd.json"
 
 return {
 	"stevearc/conform.nvim",
-	cond = not require("core.env").kitty_scrollback,
+	cond = not require("core.env").scrollback_pager,
 	event = "BufWritePre",
 	cmd = "ConformInfo",
 	keys = {

@@ -1,5 +1,5 @@
--- Nvim as kitty's scrollback pager. Plugins that would get in the way are
--- switched off via `cond` on `core.env.kitty_scrollback`.
+-- Nvim as kitty's scrollback pager (outside Herdr). Heavy plugins are
+-- switched off via `cond` on `core.env.scrollback_pager`.
 return {
 	"mikesmithgh/kitty-scrollback.nvim",
 	lazy = true,

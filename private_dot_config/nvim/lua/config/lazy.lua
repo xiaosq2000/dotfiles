@@ -31,8 +31,8 @@ require("lazy").setup({
 		{ import = "plugins.lang" },
 		{ import = "plugins.tools" },
 	},
-	-- automatically check for plugin updates
-	checker = { enabled = true, notify = false },
+	-- automatically check for plugin updates (skip inside transient scrollback pagers)
+	checker = { enabled = not require("core.env").scrollback_pager, notify = false },
 	rocks = { enabled = false },
 	performance = {
 		rtp = {

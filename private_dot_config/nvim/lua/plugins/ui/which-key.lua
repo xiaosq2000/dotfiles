@@ -1,6 +1,6 @@
 return {
 	"folke/which-key.nvim",
-	cond = not require("core.env").kitty_scrollback,
+	cond = not require("core.env").scrollback_pager,
 	event = "VeryLazy",
 	dependencies = {
 		"nvim-tree/nvim-web-devicons",

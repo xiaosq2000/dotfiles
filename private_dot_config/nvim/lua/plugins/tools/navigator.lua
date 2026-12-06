@@ -1,6 +1,7 @@
 -- Seamless <C-hjkl> movement between nvim splits and the surrounding
 -- multiplexer's panes. Exactly one navigator may own those keys, so the
--- multiplexer actually in use is detected at startup.
+-- multiplexer actually in use is detected at startup (Herdr uses core.herdr_nav
+-- so it needs no external plugin).
 --
 -- The kitty side additionally needs these lines in kitty.conf, without which
 -- kitty swallows <C-hjkl> and nvim never sees them:
@@ -13,7 +14,7 @@ local env = require("core.env")
 return {
 	{
 		"christoomey/vim-tmux-navigator",
-		cond = env.in_tmux,
+		cond = env.in_tmux and not env.scrollback_pager,
 		cmd = {
 			"TmuxNavigateLeft",
 			"TmuxNavigateDown",
@@ -35,7 +36,7 @@ return {
 	},
 	{
 		"knubie/vim-kitty-navigator",
-		cond = env.in_kitty,
+		cond = env.in_kitty and not env.scrollback_pager,
 		-- Cannot be lazy-loaded on `keys`: kitty only forwards <C-hjkl> once the
 		-- plugin has set IS_VIM=true, so the trigger would never fire. VeryLazy
 		-- keeps its blocking `kitten @` call (~17ms) off the startup path while

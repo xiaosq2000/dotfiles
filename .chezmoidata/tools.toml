@@ -123,6 +123,8 @@ config = [
     ".gemini",
     ".pi",
     ".config/herdr/config.toml",
+    ".local/libexec/dotfiles/herdr-nav-plugin",
+    ".local/libexec/dotfiles/herdr-scrollback-pager",
     ".config/tex-fmt",
     ".latexmkrc",
 ]

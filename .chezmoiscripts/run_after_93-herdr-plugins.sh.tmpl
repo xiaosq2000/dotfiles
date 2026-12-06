@@ -1,0 +1,27 @@
+{{- if has "dev" (index .machines .machine).bundles -}}
+#!/usr/bin/env bash
+# Ensure the dotfiles-managed local Herdr navigation plugin is linked so
+# Ctrl-hjkl runs via direct plugin_action execve instead of /bin/sh -lc.
+# Self-heals if ~/.config/herdr/plugins.json was reset or removed.
+
+set -eu
+
+export PATH="$HOME/.local/share/mise/shims:$HOME/.local/opt/dotfiles/bin:$PATH"
+plugin_dir="$HOME/.local/libexec/dotfiles/herdr-nav-plugin"
+manifest="$plugin_dir/herdr-plugin.toml"
+registry="${XDG_CONFIG_HOME:-$HOME/.config}/herdr/plugins.json"
+
+if ! command -v herdr >/dev/null 2>&1 || [ ! -f "$manifest" ]; then
+    exit 0
+fi
+
+# Fast no-op when plugins.json already registers this exact plugin root and is
+# at least as new as the manifest.
+if [ -f "$registry" ] && [ ! "$manifest" -nt "$registry" ] &&
+    grep -Fq '"plugin_id": "dotfiles.herdr-nav"' "$registry" &&
+    grep -Fq "\"plugin_root\": \"$plugin_dir\"" "$registry"; then
+    exit 0
+fi
+
+herdr plugin link "$plugin_dir" >/dev/null
+{{ end -}}
