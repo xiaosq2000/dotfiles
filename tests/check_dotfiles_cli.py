@@ -375,7 +375,9 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     )
     stub_sc.chmod(0o755)
     nm_conn_created = home / "nm-conn-exists"
+    nm_conn_name_file = home / "nm-conn-name"
     nm_conn_type_file = home / "nm-conn-type"
+    nm_conn_iface_file = home / "nm-conn-iface"
     stub_gdbus = wg_stub_dir / "gdbus"
     stub_gdbus.write_text(
         f'#!/bin/sh\n'
@@ -384,9 +386,14 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         f'  *GetConnectionByUuid*)\n'
         f'    echo "(\x27/org/freedesktop/NetworkManager/Settings/42\x27,)"\n'
         f'    ;;\n'
-        f'  *AddConnection*)\n'
+        f'  *AddConnection*|*Settings.Connection.Update*)\n'
         f'    touch "{nm_conn_created}"\n'
+        f'    case "$*" in\n'
+        f'      *"\x27id\x27: <\x27IMRL Mesh\x27>"*) printf "IMRL Mesh\\n" > "{nm_conn_name_file}" ;;\n'
+        f'      *"\x27id\x27: <\x27wg0\x27>"*) printf "wg0\\n" > "{nm_conn_name_file}" ;;\n'
+        f'    esac\n'
         f'    echo wireguard > "{nm_conn_type_file}"\n'
+        f'    echo wg0 > "{nm_conn_iface_file}"\n'
         f'    echo "(\x27/org/freedesktop/NetworkManager/Settings/42\x27,)"\n'
         f'    ;;\n'
         f'esac\n'
@@ -397,10 +404,14 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     stub_nmcli.write_text(
         f'#!/bin/sh\n'
         f'case "$*" in\n'
-        f'  *"connection show wg0"*)\n'
-        f'    if [ -f "{nm_conn_created}" ]; then\n'
+        f'  *"connection show id "*)\n'
+        f'    req_id=""\n'
+        f'    for a in "$@"; do req_id="$a"; done\n'
+        f'    cur_id=$(cat "{nm_conn_name_file}" 2>/dev/null || true)\n'
+        f'    if [ -f "{nm_conn_created}" ] && [ "$req_id" = "$cur_id" ]; then\n'
         f'      ctype=$(cat "{nm_conn_type_file}" 2>/dev/null || echo wireguard)\n'
-        f'      printf "connection.uuid:11111111-2222-3333-4444-555555555555\\nconnection.type:%s\\nconnection.permissions:user:%s\\n" "$ctype" "${{USER:-testuser}}"\n'
+        f'      ciface=$(cat "{nm_conn_iface_file}" 2>/dev/null || echo wg0)\n'
+        f'      printf "connection.uuid:11111111-2222-3333-4444-555555555555\\nconnection.type:%s\\nconnection.interface-name:%s\\nconnection.permissions:user:%s\\n" "$ctype" "$ciface" "${{USER:-testuser}}"\n'
         f'      exit 0\n'
         f'    else\n'
         f'      exit 10\n'
@@ -505,11 +516,28 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     assert (nm_sys_net / "wg0").is_dir(), "wg on must activate kernel wg0 via nmcli"
     assert gen_priv not in nm_up_argv.read_text(), "private key must never appear in nmcli argv"
     assert nm_up_secret.read_text() == f"wireguard.private-key:{gen_priv}\n"
-    assert "AddConnection" in gdbus_log.read_text()
+    gdbus_txt = gdbus_log.read_text()
+    assert "AddConnection" in gdbus_txt
+    assert "'id': <'IMRL Mesh'>" in gdbus_txt and "'interface-name': <'wg0'>" in gdbus_txt
+    assert nm_conn_name_file.read_text().strip() == "IMRL Mesh"
 
     subprocess.run([*CMD, "network", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
     assert not dropin.exists(), "wg off must remove 10-dotfiles-wg.conf"
     assert not (nm_sys_net / "wg0").exists(), "wg off must bring wg0 down"
+
+    # Legacy user-owned `wg0` NM profile is renamed in-place to `IMRL Mesh` preserving its UUID.
+    gdbus_log.write_text("", encoding="utf-8")
+    nm_conn_created.touch()
+    nm_conn_name_file.write_text("wg0\n", encoding="utf-8")
+    nm_conn_type_file.write_text("wireguard\n", encoding="utf-8")
+    nm_conn_iface_file.write_text("wg0\n", encoding="utf-8")
+    subprocess.run([*CMD, "network", "wg", "on"], env=wg_env, text=True, capture_output=True, check=True)
+    mig_log = gdbus_log.read_text()
+    assert "AddConnection" not in mig_log, f"legacy wg0 should update in-place, not add duplicate: {mig_log}"
+    assert "GetConnectionByUuid" in mig_log and "Settings.Connection.Update" in mig_log
+    assert "'id': <'IMRL Mesh'>" in mig_log and "'interface-name': <'wg0'>" in mig_log
+    assert nm_conn_name_file.read_text().strip() == "IMRL Mesh"
+    subprocess.run([*CMD, "network", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
 
     # Responder (`workstation`) `wg on` installs `Host laptop laptop-wg` (100.64.0.3) + `Host imrl-wg`.
     ws_wg_env = {**wg_env, "DOTFILES_MACHINE": "workstation"}
@@ -523,13 +551,23 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     subprocess.run([*CMD, "network", "wg", "off"], env=ws_wg_env, text=True, capture_output=True, check=True)
     assert not dropin.exists(), "responder wg off must remove 10-dotfiles-wg.conf"
 
-    # Unrelated NM profile named `wg0` must be refused instead of overwritten.
+    # Unrelated NM profile named `IMRL Mesh` must be refused instead of overwritten.
     nm_conn_created.touch()
+    nm_conn_name_file.write_text("IMRL Mesh\n", encoding="utf-8")
     nm_conn_type_file.write_text("802-3-ethernet\n", encoding="utf-8")
     collide_res = subprocess.run([*CMD, "network", "wg", "on"], env=wg_env, text=True, capture_output=True, check=False)
     assert collide_res.returncode != 0, collide_res
     assert "unrelated NetworkManager profile" in collide_res.stderr, collide_res.stderr
+
+    # Unrelated legacy NM profile named `wg0` (wrong interface) must also be refused.
+    nm_conn_name_file.write_text("wg0\n", encoding="utf-8")
     nm_conn_type_file.write_text("wireguard\n", encoding="utf-8")
+    nm_conn_iface_file.write_text("wg1\n", encoding="utf-8")
+    legacy_collide = subprocess.run([*CMD, "network", "wg", "on"], env=wg_env, text=True, capture_output=True, check=False)
+    assert legacy_collide.returncode != 0, legacy_collide
+    assert "unrelated NetworkManager profile" in legacy_collide.stderr, legacy_collide.stderr
+    nm_conn_name_file.write_text("IMRL Mesh\n", encoding="utf-8")
+    nm_conn_iface_file.write_text("wg0\n", encoding="utf-8")
 
 # 4. Live 3-node loopback test of the 2-rule `imrl` sing-box subnet hub (`dotfiles network wg run`)
 #    verifying bidirectional TCP + UDP peer relay (SSH + Mosh), hub SSH self-ingress (100.64.0.1),

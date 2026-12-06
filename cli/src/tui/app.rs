@@ -136,6 +136,12 @@ pub enum NetworkItemKind {
     Peer(String),
 }
 
+impl NetworkItemKind {
+    pub fn is_connection(&self) -> bool {
+        matches!(self, Self::Vpn | Self::Wg | Self::Tunnel)
+    }
+}
+
 pub struct App {
     pub snapshot: FullSnapshot,
     pub tab: Tab,
@@ -383,8 +389,9 @@ impl App {
             self.host_idx = 0;
         }
 
+        let prev_net_item = self.network_items.get(self.network_idx).cloned();
         let net = &self.snapshot.network;
-        let mut net_items = vec![NetworkItemKind::LocalHost];
+        let mut net_items = Vec::new();
         if net.vpn.is_some() {
             net_items.push(NetworkItemKind::Vpn);
         }
@@ -394,14 +401,22 @@ impl App {
         if net.tunnel.is_some() {
             net_items.push(NetworkItemKind::Tunnel);
         }
+        net_items.push(NetworkItemKind::LocalHost);
         for p in &net.peers {
             net_items.push(NetworkItemKind::Peer(p.name.clone()));
         }
         self.network_items = net_items;
-        if !self.network_items.is_empty() {
-            self.network_idx = self.network_idx.min(self.network_items.len() - 1);
-        } else {
+        if self.network_items.is_empty() {
             self.network_idx = 0;
+        } else if self.user_interacted
+            && let Some(prev) = prev_net_item
+            && let Some(pos) = self.network_items.iter().position(|k| k == &prev)
+        {
+            self.network_idx = pos;
+        } else if !self.user_interacted {
+            self.network_idx = 0;
+        } else {
+            self.network_idx = self.network_idx.min(self.network_items.len() - 1);
         }
 
         let now = Instant::now();

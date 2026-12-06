@@ -23,6 +23,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const WG_UNIT: &str = "wg.service";
 pub const WG_IFACE: &str = "wg0";
+/// Human-readable NetworkManager connection profile name shown in desktop VPN trays.
+/// Decoupled from `WG_IFACE` (`wg0`), which remains the Linux kernel interface name.
+pub const WG_NM_CONN_NAME: &str = "IMRL Mesh";
 pub const WG_SUBNET_CIDR: &str = "100.64.0.0/24";
 pub const WG_SUBNET_PREFIX: u8 = 24;
 pub const DEFAULT_HUB: &str = "imrl";
@@ -1238,7 +1241,8 @@ fn is_safe_gvariant_token(s: &str) -> bool {
             .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\'' | '"' | '\\'))
 }
 
-/// Build the exact NetworkManager `a{sa{sv}}` GVariant string for user-scoped kernel `wg0`.
+/// Build the exact NetworkManager `a{sa{sv}}` GVariant string for user-scoped kernel `wg0`
+/// (displayed in desktop VPN trays as `WG_NM_CONN_NAME`).
 /// Uses `private-key-flags = 2` (`NOT_SAVED`) so the private key is never stored under `/etc`.
 pub fn format_nm_wg_gvariant(
     user: &str,
@@ -1269,7 +1273,7 @@ pub fn format_nm_wg_gvariant(
     };
     let pub_trimmed = hub_pubkey.trim();
     Ok(format!(
-        "{{'connection': {{{uuid_part}'id': <'{WG_IFACE}'>, 'type': <'wireguard'>, 'interface-name': <'{WG_IFACE}'>, 'autoconnect': <false>, 'permissions': <['user:{user}:']>}}, 'wireguard': {{'mtu': <uint32 {mtu}>, 'private-key-flags': <uint32 2>, 'peers': <[{{'public-key': <'{pub_trimmed}'>, 'endpoint': <'{hub_endpoint}'>, 'persistent-keepalive': <uint32 {keepalive}>, 'allowed-ips': <['{WG_SUBNET_CIDR}']>}}]>}}, 'ipv4': {{'method': <'manual'>, 'address-data': <[{{'address': <'{self_ip}'>, 'prefix': <uint32 {WG_SUBNET_PREFIX}>}}]>, 'never-default': <true>}}, 'ipv6': {{'method': <'disabled'>}}}}"
+        "{{'connection': {{{uuid_part}'id': <'{WG_NM_CONN_NAME}'>, 'type': <'wireguard'>, 'interface-name': <'{WG_IFACE}'>, 'autoconnect': <false>, 'permissions': <['user:{user}:']>}}, 'wireguard': {{'mtu': <uint32 {mtu}>, 'private-key-flags': <uint32 2>, 'peers': <[{{'public-key': <'{pub_trimmed}'>, 'endpoint': <'{hub_endpoint}'>, 'persistent-keepalive': <uint32 {keepalive}>, 'allowed-ips': <['{WG_SUBNET_CIDR}']>}}]>}}, 'ipv4': {{'method': <'manual'>, 'address-data': <[{{'address': <'{self_ip}'>, 'prefix': <uint32 {WG_SUBNET_PREFIX}>}}]>, 'never-default': <true>}}, 'ipv6': {{'method': <'disabled'>}}}}"
     ))
 }
 
@@ -1284,10 +1288,82 @@ fn nm_permissions_owned_by(perms: &str, user: &str) -> bool {
     entries.len() == 1 && (entries[0] == expected || entries[0] == expected_colon)
 }
 
-/// Inspect NetworkManager for an existing `wg0` connection owned exclusively by `user`
-/// with type `wireguard`. Returns `Err` on collision with an unrelated/system profile so
-/// we never overwrite or disconnect another connection.
-fn nm_wg_existing_managed_uuid(user: &str) -> Result<Option<String>> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NmProfileMeta {
+    uuid: String,
+    conn_type: String,
+    iface: String,
+    perms: String,
+}
+
+fn parse_nm_profile_meta(output: &str) -> Vec<NmProfileMeta> {
+    let mut profiles = Vec::new();
+    let mut current: Option<NmProfileMeta> = None;
+    for line in output.lines() {
+        if let Some(v) = line.strip_prefix("connection.uuid:") {
+            if let Some(prev) = current.take()
+                && !prev.uuid.is_empty()
+            {
+                profiles.push(prev);
+            }
+            current = Some(NmProfileMeta {
+                uuid: v.trim().to_string(),
+                conn_type: String::new(),
+                iface: String::new(),
+                perms: String::new(),
+            });
+        } else if let Some(v) = line.strip_prefix("connection.type:")
+            && let Some(cur) = current.as_mut()
+        {
+            cur.conn_type = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("connection.interface-name:")
+            && let Some(cur) = current.as_mut()
+        {
+            cur.iface = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("connection.permissions:")
+            && let Some(cur) = current.as_mut()
+        {
+            cur.perms = v.trim().to_string();
+        }
+    }
+    if let Some(prev) = current
+        && !prev.uuid.is_empty()
+    {
+        profiles.push(prev);
+    }
+    profiles
+}
+
+fn validate_nm_wg_profile(
+    conn_id: &str,
+    profiles: &[NmProfileMeta],
+    user: &str,
+) -> Result<Option<String>> {
+    if profiles.is_empty() {
+        return Ok(None);
+    }
+    if profiles.len() > 1 {
+        bail!(
+            "refusing to modify ambiguous NetworkManager profile '{conn_id}' ({} connections share this name)",
+            profiles.len()
+        );
+    }
+    let p = &profiles[0];
+    if p.conn_type != "wireguard"
+        || p.iface != WG_IFACE
+        || !nm_permissions_owned_by(&p.perms, user)
+    {
+        bail!(
+            "refusing to modify unrelated NetworkManager profile '{conn_id}' (type={:?}, interface={:?}, permissions={:?}); expected user-owned wireguard profile on '{WG_IFACE}' for {user:?}",
+            p.conn_type,
+            p.iface,
+            p.perms
+        );
+    }
+    Ok(Some(p.uuid.clone()))
+}
+
+fn nm_wg_lookup_managed_uuid_by_id(conn_id: &str, user: &str) -> Result<Option<String>> {
     if which("nmcli").is_none() {
         return Ok(None);
     }
@@ -1296,36 +1372,32 @@ fn nm_wg_existing_managed_uuid(user: &str) -> Result<Option<String>> {
         &[
             "-t",
             "-f",
-            "connection.uuid,connection.type,connection.permissions",
+            "connection.uuid,connection.type,connection.interface-name,connection.permissions",
             "connection",
             "show",
-            WG_IFACE,
+            "id",
+            conn_id,
         ],
     );
     if rc != 0 {
         return Ok(None);
     }
-    let mut uuid = String::new();
-    let mut conn_type = String::new();
-    let mut perms = String::new();
-    for line in out.lines() {
-        if let Some(v) = line.strip_prefix("connection.uuid:") {
-            uuid = v.trim().to_string();
-        } else if let Some(v) = line.strip_prefix("connection.type:") {
-            conn_type = v.trim().to_string();
-        } else if let Some(v) = line.strip_prefix("connection.permissions:") {
-            perms = v.trim().to_string();
-        }
+    let profiles = parse_nm_profile_meta(&out);
+    validate_nm_wg_profile(conn_id, &profiles, user)
+}
+
+/// Inspect NetworkManager for an existing managed WireGuard connection (`WG_NM_CONN_NAME`,
+/// falling back to legacy `WG_IFACE` for seamless in-place rename) owned exclusively by `user`
+/// with type `wireguard` and interface `wg0`. Returns `Err` on collision with an
+/// unrelated/system profile so we never overwrite or disconnect another connection.
+fn nm_wg_existing_managed_uuid(user: &str) -> Result<Option<String>> {
+    if let Some(uuid) = nm_wg_lookup_managed_uuid_by_id(WG_NM_CONN_NAME, user)? {
+        return Ok(Some(uuid));
     }
-    if uuid.is_empty() {
-        return Ok(None);
+    if WG_NM_CONN_NAME != WG_IFACE {
+        return nm_wg_lookup_managed_uuid_by_id(WG_IFACE, user);
     }
-    if conn_type != "wireguard" || !nm_permissions_owned_by(&perms, user) {
-        bail!(
-            "refusing to modify unrelated NetworkManager profile '{WG_IFACE}' (type={conn_type:?}, permissions={perms:?}); expected user-owned wireguard profile for {user:?}"
-        );
-    }
-    Ok(Some(uuid))
+    Ok(None)
 }
 
 fn format_udp_host_port(host: &str, port: u16) -> String {
@@ -1412,7 +1484,7 @@ fn ensure_nm_wg_connection(
             ],
         );
         if u_rc != 0 {
-            bail!("NetworkManager Update({WG_IFACE}) failed: {u_err}");
+            bail!("NetworkManager Update('{WG_NM_CONN_NAME}') failed: {u_err}");
         }
         Ok(uuid)
     } else {
@@ -1431,10 +1503,10 @@ fn ensure_nm_wg_connection(
             ],
         );
         if a_rc != 0 {
-            bail!("NetworkManager AddConnection({WG_IFACE}) failed: {a_err}");
+            bail!("NetworkManager AddConnection('{WG_NM_CONN_NAME}') failed: {a_err}");
         }
-        nm_wg_existing_managed_uuid(&user)?
-            .ok_or_else(|| anyhow!("NetworkManager created {WG_IFACE} but UUID lookup failed"))
+        nm_wg_lookup_managed_uuid_by_id(WG_NM_CONN_NAME, &user)?
+            .ok_or_else(|| anyhow!("NetworkManager created '{WG_NM_CONN_NAME}' but UUID lookup failed"))
     }
 }
 
@@ -1484,7 +1556,10 @@ fn activate_nm_wg0_with_bin(nmcli_bin: &Path, conn_target: &str, private_key: &s
 
     if !out.status.success() {
         let stderr = redact_private_key(&String::from_utf8_lossy(&out.stderr), Some(trimmed));
-        bail!("nmcli connection up {WG_IFACE} failed: {}", stderr.trim());
+        bail!(
+            "nmcli connection up '{WG_NM_CONN_NAME}' ({WG_IFACE}) failed: {}",
+            stderr.trim()
+        );
     }
     Ok(())
 }
@@ -1507,7 +1582,10 @@ fn deactivate_nm_wg0() -> Result<()> {
     }
     let (rc, _, err) = run_capture("nmcli", &["connection", "down", "uuid", &uuid]);
     if rc != 0 && wg0_iface_up() {
-        bail!("nmcli connection down {WG_IFACE} ({uuid}) failed: {}", err.trim());
+        bail!(
+            "nmcli connection down '{WG_NM_CONN_NAME}' ({uuid}) failed: {}",
+            err.trim()
+        );
     }
     Ok(())
 }
@@ -3896,12 +3974,43 @@ mod tests {
             None,
         )
         .unwrap();
+        assert!(gv.contains("'id': <'IMRL Mesh'>"));
+        assert!(gv.contains("'interface-name': <'wg0'>"));
         assert!(gv.contains("'permissions': <['user:alice:']>"));
         assert!(gv.contains("'private-key-flags': <uint32 2>"));
         assert!(gv.contains("'allowed-ips': <['100.64.0.0/24']>"));
         assert!(gv.contains("'address': <'100.64.0.3'>"));
         assert!(gv.contains("'never-default': <true>"));
         assert!(!gv.contains("'uuid':"));
+
+        let valid_out = "connection.uuid:11111111-2222-3333-4444-555555555555\nconnection.type:wireguard\nconnection.interface-name:wg0\nconnection.permissions:user:alice\n";
+        let parsed = parse_nm_profile_meta(valid_out);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            validate_nm_wg_profile(WG_NM_CONN_NAME, &parsed, "alice").unwrap().as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert!(validate_nm_wg_profile(WG_NM_CONN_NAME, &[], "alice").unwrap().is_none());
+        assert!(validate_nm_wg_profile(WG_NM_CONN_NAME, &parsed, "bob").is_err());
+
+        let wrong_iface = parse_nm_profile_meta(
+            "connection.uuid:11111111-2222-3333-4444-555555555555\nconnection.type:wireguard\nconnection.interface-name:wg1\nconnection.permissions:user:alice\n",
+        );
+        assert!(validate_nm_wg_profile(WG_IFACE, &wrong_iface, "alice").is_err());
+
+        let wrong_type = parse_nm_profile_meta(
+            "connection.uuid:11111111-2222-3333-4444-555555555555\nconnection.type:802-3-ethernet\nconnection.interface-name:wg0\nconnection.permissions:user:alice\n",
+        );
+        assert!(validate_nm_wg_profile(WG_NM_CONN_NAME, &wrong_type, "alice").is_err());
+
+        let duplicate = parse_nm_profile_meta(&format!("{valid_out}{valid_out}"));
+        assert_eq!(duplicate.len(), 2);
+        assert!(
+            validate_nm_wg_profile(WG_NM_CONN_NAME, &duplicate, "alice")
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous NetworkManager profile")
+        );
 
         assert_eq!(format_udp_host_port("198.51.100.1", 28518), "198.51.100.1:28518");
         assert_eq!(format_udp_host_port("2001:db8::1", 28518), "[2001:db8::1]:28518");

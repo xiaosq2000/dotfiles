@@ -543,7 +543,7 @@ pub fn format_ms(ms: f64) -> String {
 
 pub fn semantic_route_label(route_kind: &str) -> &'static str {
     match route_kind {
-        "wg0" => "wireguard",
+        "wg0" => "imrl mesh",
         "ssh-tunnel" => "ssh tunnel",
         "vpn0" => "um vpn",
         "campus-lan" => "campus lan",
