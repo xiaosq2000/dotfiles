@@ -1,13 +1,9 @@
 use crate::doctor::{load_chezmoi_data, run_capture, which};
 use crate::keymap::{self, KeymapAction, KeymapReport};
-use crate::model::VpnProfileSpec;
 use crate::ui::Ui;
-use crate::vpn::{self, VpnAction, VpnStatusReport};
-use crate::wg::{self, WgAction, WgStatusReport};
 use anyhow::Result;
 use clap::Subcommand;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -17,26 +13,8 @@ pub const BATTERY_CHARGE_TYPES_PATH: &str = "/sys/class/power_supply/BAT0/charge
 pub const BATTERY_FULL_MARKER: &str = "/var/lib/dotfiles/battery-full";
 pub const BATTERY_LIMIT_UNIT: &str = "battery-charge-limit.service";
 pub const REFRESH_USER_UNIT: &str = "refresh-rate-on-power.service";
-pub const TUNNEL_TEMPLATE_UNIT: &str = "ssh-tunnel@.service";
 pub const LOGID_UNIT: &str = "logid.service";
 pub const LOGID_CONFIG_PATH: &str = "/etc/logid.cfg";
-
-pub fn tunnel_unit_name(target: &str) -> String {
-    format!("ssh-tunnel@{target}.service")
-}
-
-pub fn tunnel_state_label(service_state: &str) -> &'static str {
-    match service_state {
-        "active" => "on",
-        "activating" | "reloading" => "retrying",
-        "unknown" | "unavailable" => "unknown",
-        _ => "off",
-    }
-}
-
-pub fn tunnel_is_running_or_retrying(service_state: &str) -> bool {
-    matches!(service_state, "active" | "activating" | "reloading")
-}
 
 #[derive(Subcommand, Debug)]
 pub enum HostAction {
@@ -65,21 +43,6 @@ pub enum HostAction {
     Refresh {
         #[command(subcommand)]
         action: Option<RefreshAction>,
-    },
-    /// Control reverse SSH tunnel user services (ssh-tunnel@<target>.service)
-    Tunnel {
-        #[command(subcommand)]
-        action: Option<TunnelAction>,
-    },
-    /// Connect, supervise, or inspect campus SSL VPN profiles (vpn@<id>.service)
-    Vpn {
-        #[command(subcommand)]
-        action: Option<VpnAction>,
-    },
-    /// Manage WireGuard L3 mesh (kernel wg0 via NetworkManager on peers; sing-box hub on imrl)
-    Wg {
-        #[command(subcommand)]
-        action: Option<WgAction>,
     },
     /// Inspect or restart the Logitech HID++ daemon (logid)
     Logid {
@@ -121,32 +84,6 @@ pub enum RefreshAction {
 }
 
 #[derive(Subcommand, Debug)]
-pub enum TunnelAction {
-    /// Show status of configured ssh-tunnel@<target>.service user units (default)
-    Status,
-    /// Start ssh-tunnel@<target>.service (all configured targets if omitted)
-    On {
-        /// Specific tunnel target name (e.g. `imrl`)
-        target: Option<String>,
-    },
-    /// Stop ssh-tunnel@<target>.service (all configured targets if omitted)
-    Off {
-        /// Specific tunnel target name (e.g. `imrl`)
-        target: Option<String>,
-    },
-    /// Restart ssh-tunnel@<target>.service (all configured targets if omitted)
-    Restart {
-        /// Specific tunnel target name (e.g. `imrl`)
-        target: Option<String>,
-    },
-    /// Toggle ssh-tunnel@<target>.service on/off (all configured targets if omitted)
-    Toggle {
-        /// Specific tunnel target name (e.g. `imrl`)
-        target: Option<String>,
-    },
-}
-
-#[derive(Subcommand, Debug)]
 pub enum LogidAction {
     /// Show logid.service and /etc/logid.cfg status (default)
     Status,
@@ -182,21 +119,6 @@ pub struct RefreshStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct TunnelEntry {
-    pub target: String,
-    pub unit: String,
-    pub active: bool,
-    pub service_state: String,
-    pub enabled: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct TunnelStatus {
-    pub template_present: bool,
-    pub entries: Vec<TunnelEntry>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LogidStatus {
     pub binary: Option<String>,
     pub active: bool,
@@ -222,12 +144,6 @@ pub struct HostReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh: Option<RefreshStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tunnel: Option<TunnelStatus>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub vpn: Option<VpnStatusReport>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wg: Option<WgStatusReport>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub logid: Option<LogidStatus>,
     pub system: HostSummary,
 }
@@ -239,58 +155,18 @@ pub fn cmd_host(action: Option<HostAction>) -> Result<i32> {
         HostAction::Dgpu { action } => cmd_dgpu(action.unwrap_or(DgpuAction::Status)),
         HostAction::Battery { action } => cmd_battery(action.unwrap_or(BatteryAction::Status)),
         HostAction::Refresh { action } => cmd_refresh(action.unwrap_or(RefreshAction::Status)),
-        HostAction::Tunnel { action } => cmd_tunnel(action.unwrap_or(TunnelAction::Status)),
-        HostAction::Vpn { action } => vpn::cmd_vpn(action),
-        HostAction::Wg { action } => wg::cmd_wg(action),
         HostAction::Logid { action } => cmd_logid(action.unwrap_or(LogidAction::Status)),
     }
 }
 
-struct HostInputs {
-    machine: String,
-    bundles: Vec<String>,
-    tunnels: Vec<String>,
-    vpns: Vec<String>,
-    wg: bool,
-    vpn_catalog: BTreeMap<String, VpnProfileSpec>,
-}
-
-fn current_host_inputs() -> HostInputs {
+fn current_host_bundles() -> Vec<String> {
     load_chezmoi_data()
         .ok()
-        .map(|d| {
-            let (bundles, tunnels, vpns, wg) = d
-                .machines
-                .get(&d.machine)
-                .map(|m| (m.bundles.clone(), m.tunnels.clone(), m.vpns.clone(), m.wg))
-                .unwrap_or_default();
-            HostInputs {
-                machine: d.machine,
-                bundles,
-                tunnels,
-                vpns,
-                wg,
-                vpn_catalog: d.vpns,
-            }
-        })
-        .unwrap_or(HostInputs {
-            machine: String::new(),
-            bundles: Vec::new(),
-            tunnels: Vec::new(),
-            vpns: Vec::new(),
-            wg: false,
-            vpn_catalog: BTreeMap::new(),
-        })
+        .and_then(|d| d.machines.get(&d.machine).map(|m| m.bundles.clone()))
+        .unwrap_or_default()
 }
 
-pub fn collect_report(
-    machine: &str,
-    bundles: &[String],
-    tunnels: &[String],
-    vpns: &[String],
-    wg_enabled: bool,
-    vpn_catalog: &BTreeMap<String, VpnProfileSpec>,
-) -> HostReport {
+pub fn collect_report(bundles: &[String]) -> HostReport {
     let desktop_selected = bundles.iter().any(|b| b == "desktop");
     let laptop_selected = bundles.iter().any(|b| b == "laptop");
 
@@ -298,9 +174,6 @@ pub fn collect_report(
     let dgpu = collect_dgpu(laptop_selected);
     let battery = collect_battery(laptop_selected);
     let refresh = collect_refresh(laptop_selected);
-    let tunnel = collect_tunnel(tunnels);
-    let vpn = vpn::collect_vpn(vpns, vpn_catalog, false);
-    let wg = wg::collect_wg(machine, wg_enabled, vpns, false);
     let logid = collect_logid(desktop_selected);
     let system = collect_host_summary();
 
@@ -310,9 +183,6 @@ pub fn collect_report(
         dgpu,
         battery,
         refresh,
-        tunnel,
-        vpn,
-        wg,
         logid,
         system,
     }
@@ -356,7 +226,7 @@ fn format_uptime(secs: f64) -> String {
     }
 }
 
-fn unit_is_active(unit: &str, user: bool) -> (bool, String) {
+pub(crate) fn unit_is_active(unit: &str, user: bool) -> (bool, String) {
     if which("systemctl").is_none() {
         return (false, "unavailable".to_string());
     }
@@ -516,47 +386,6 @@ fn collect_refresh(laptop_selected: bool) -> Option<RefreshStatus> {
     })
 }
 
-#[cfg(test)]
-pub fn parse_tunnel_instance_name(file_name: &str) -> Option<String> {
-    file_name
-        .strip_prefix("ssh-tunnel@")
-        .and_then(|s| s.strip_suffix(".service"))
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-}
-
-fn collect_tunnel(configured_tunnels: &[String]) -> Option<TunnelStatus> {
-    let user_systemd = crate::doctor::home_dir().join(".config/systemd/user");
-    let template_present = user_systemd.join(TUNNEL_TEMPLATE_UNIT).is_file();
-    let wants_dir = user_systemd.join("default.target.wants");
-
-    let targets: BTreeSet<String> = configured_tunnels.iter().cloned().collect();
-    if !template_present && targets.is_empty() {
-        return None;
-    }
-
-    let entries = targets
-        .into_iter()
-        .map(|target| {
-            let unit = tunnel_unit_name(&target);
-            let enabled = fs::symlink_metadata(wants_dir.join(&unit)).is_ok();
-            let (active, service_state) = unit_is_active(&unit, true);
-            TunnelEntry {
-                target,
-                unit,
-                active,
-                service_state,
-                enabled,
-            }
-        })
-        .collect();
-
-    Some(TunnelStatus {
-        template_present,
-        entries,
-    })
-}
-
 fn find_logid_bin() -> Option<String> {
     for candidate in ["/usr/local/bin/logid", "/usr/bin/logid"] {
         if Path::new(candidate).is_file() {
@@ -586,15 +415,8 @@ fn collect_logid(desktop_selected: bool) -> Option<LogidStatus> {
 }
 
 fn cmd_status(json_out: bool) -> Result<i32> {
-    let inputs = current_host_inputs();
-    let report = collect_report(
-        &inputs.machine,
-        &inputs.bundles,
-        &inputs.tunnels,
-        &inputs.vpns,
-        inputs.wg,
-        &inputs.vpn_catalog,
-    );
+    let bundles = current_host_bundles();
+    let report = collect_report(&bundles);
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(0);
@@ -665,108 +487,6 @@ fn cmd_status(json_out: bool) -> Result<i32> {
             u.dim(&format!("({})", rf.service_state))
         );
         u.print_status_row(st, "refresh", &summary);
-    }
-    if let Some(ts) = &report.tunnel {
-        any = true;
-        if ts.entries.is_empty() {
-            u.print_status_row("off", "tunnel", &u.dim("no targets configured"));
-        } else {
-            let all_on = ts.entries.iter().all(|e| e.active);
-            let any_run = ts
-                .entries
-                .iter()
-                .any(|e| tunnel_is_running_or_retrying(&e.service_state));
-            let st = if all_on {
-                "on"
-            } else if any_run {
-                "warn"
-            } else {
-                "off"
-            };
-            let parts: Vec<String> = ts
-                .entries
-                .iter()
-                .map(|e| {
-                    let lbl = tunnel_state_label(&e.service_state);
-                    let styled = match lbl {
-                        "on" => u.green(lbl),
-                        "retrying" => u.yellow(lbl),
-                        _ => u.dim(lbl),
-                    };
-                    if e.active {
-                        format!("{} {styled}", e.target)
-                    } else {
-                        format!("{} {styled} {}", e.target, u.dim(&format!("({})", e.service_state)))
-                    }
-                })
-                .collect();
-            u.print_status_row(st, "tunnel", &parts.join(&sep));
-        }
-    }
-    if let Some(vs) = &report.vpn {
-        any = true;
-        if vs.entries.is_empty() {
-            u.print_status_row("off", "vpn", &u.dim("no profiles configured"));
-        } else {
-            let all_on = vs.entries.iter().all(|e| e.state == "on" || e.state == "standby");
-            let any_warn = vs.entries.iter().any(|e| {
-                matches!(e.state.as_str(), "connecting" | "needs-auth" | "stalled")
-            });
-            let st = if !vs.openconnect_plugin || any_warn {
-                "warn"
-            } else if all_on {
-                "on"
-            } else {
-                "off"
-            };
-            let parts: Vec<String> = vs
-                .entries
-                .iter()
-                .map(|e| {
-                    let styled = match e.state.as_str() {
-                        "on" => u.green("on"),
-                        "standby" => u.cyan("standby"),
-                        "connecting" | "needs-auth" | "stalled" => u.yellow(&e.state),
-                        _ => u.dim("off"),
-                    };
-                    let mut seg = format!("{} {styled}", e.id);
-                    if let Some(addr) = &e.address {
-                        seg.push_str(&format!(" {}", u.dim(addr)));
-                    }
-                    if let Some(tr) = &e.transport {
-                        if tr == "esp" {
-                            seg.push_str(&format!(" {}", u.green("esp")));
-                        } else {
-                            seg.push_str(&format!(" {}", u.yellow(tr)));
-                        }
-                    }
-                    if let Some(rtt) = e.rtt_ms {
-                        seg.push_str(&format!(" {}", u.green(&format!("{rtt}ms"))));
-                    }
-                    seg
-                })
-                .collect();
-            u.print_status_row(st, "vpn", &parts.join(&sep));
-        }
-    }
-    if let Some(wg) = &report.wg {
-        any = true;
-        let (st, styled) = match wg.state.as_str() {
-            "on" => ("on", u.green("on")),
-            "standby" => ("ok", u.cyan("standby")),
-            "uninitialized" => ("off", u.dim("uninitialized")),
-            "warn" => ("warn", u.yellow("warn")),
-            _ => ("off", u.dim("off")),
-        };
-        let mut parts = vec![styled];
-        if let Some(role) = &wg.role {
-            parts.push(u.dim(role));
-        }
-        parts.push(u.dim(&wg.backend));
-        if let Some(route) = &wg.route {
-            parts.push(u.dim(route));
-        }
-        u.print_status_row(st, "wg", &parts.join(&sep));
     }
     if let Some(lg) = &report.logid {
         any = true;
@@ -959,168 +679,6 @@ fn cmd_refresh(action: RefreshAction) -> Result<i32> {
     }
 }
 
-fn resolve_tunnel_targets(explicit: Option<&str>) -> Vec<String> {
-    if let Some(t) = explicit {
-        return vec![t.to_string()];
-    }
-    current_host_inputs().tunnels
-}
-
-pub fn set_tunnel_targets(targets: &[String], enable: bool) -> Result<bool> {
-    if which("systemctl").is_none() || targets.is_empty() {
-        return Ok(false);
-    }
-    let verb = if enable { "start" } else { "stop" };
-    let mut all_ok = true;
-    for t in targets {
-        let unit = tunnel_unit_name(t);
-        let st = Command::new("systemctl")
-            .args(["--user", verb, &unit])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        if !st.success() {
-            all_ok = false;
-        }
-    }
-    Ok(all_ok)
-}
-
-pub fn restart_tunnel_targets(targets: &[String]) -> Result<bool> {
-    if which("systemctl").is_none() || targets.is_empty() {
-        return Ok(false);
-    }
-    let mut all_ok = true;
-    for t in targets {
-        let unit = tunnel_unit_name(t);
-        let st = Command::new("systemctl")
-            .args(["--user", "restart", &unit])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        if !st.success() {
-            all_ok = false;
-        }
-    }
-    Ok(all_ok)
-}
-
-fn cmd_tunnel(action: TunnelAction) -> Result<i32> {
-    let u = Ui::stdout();
-    let uerr = Ui::stderr();
-    let sep = u.sep();
-    match action {
-        TunnelAction::Status => {
-            let configured = current_host_inputs().tunnels;
-            let Some(ts) = collect_tunnel(&configured) else {
-                u.print_status_row("off", "tunnel", &u.dim("no reverse SSH tunnels configured"));
-                return Ok(0);
-            };
-            if ts.entries.is_empty() {
-                u.print_status_row(
-                    "off",
-                    "tunnel",
-                    &u.dim(&format!(
-                        "template {} · no active targets",
-                        if ts.template_present { "present" } else { "missing" }
-                    )),
-                );
-                return Ok(0);
-            }
-            for e in &ts.entries {
-                let lbl = tunnel_state_label(&e.service_state);
-                let st = match lbl {
-                    "on" => "on",
-                    "retrying" => "warn",
-                    _ => "off",
-                };
-                let styled_lbl = match lbl {
-                    "on" => u.green(lbl),
-                    "retrying" => u.yellow(lbl),
-                    _ => u.dim(lbl),
-                };
-                u.print_status_row(
-                    st,
-                    &e.target,
-                    &format!(
-                        "{styled_lbl} {}{sep}{}{sep}{} {}",
-                        u.dim(&format!("({})", e.service_state)),
-                        u.dim(&e.unit),
-                        u.dim("boot"),
-                        if e.enabled { "enabled" } else { "disabled" }
-                    ),
-                );
-            }
-            Ok(0)
-        }
-        TunnelAction::On { target } => {
-            let targets = resolve_tunnel_targets(target.as_deref());
-            if targets.is_empty() {
-                uerr.print_err_stderr("no tunnel targets configured on this host", None);
-                return Ok(1);
-            }
-            let joined = targets.join(", ");
-            if set_tunnel_targets(&targets, true)? {
-                u.print_ok("tunnel on", Some(&joined));
-                Ok(0)
-            } else {
-                uerr.print_err_stderr("failed to start tunnel unit(s)", Some(&joined));
-                Ok(1)
-            }
-        }
-        TunnelAction::Off { target } => {
-            let targets = resolve_tunnel_targets(target.as_deref());
-            if targets.is_empty() {
-                uerr.print_err_stderr("no tunnel targets configured on this host", None);
-                return Ok(1);
-            }
-            let joined = targets.join(", ");
-            if set_tunnel_targets(&targets, false)? {
-                u.print_ok("tunnel off", Some(&joined));
-                Ok(0)
-            } else {
-                uerr.print_err_stderr("failed to stop tunnel unit(s)", Some(&joined));
-                Ok(1)
-            }
-        }
-        TunnelAction::Restart { target } => {
-            let targets = resolve_tunnel_targets(target.as_deref());
-            if targets.is_empty() {
-                uerr.print_err_stderr("no tunnel targets configured on this host", None);
-                return Ok(1);
-            }
-            let joined = targets.join(", ");
-            if restart_tunnel_targets(&targets)? {
-                u.print_ok("tunnel restarted", Some(&joined));
-                Ok(0)
-            } else {
-                uerr.print_err_stderr("failed to restart tunnel unit(s)", Some(&joined));
-                Ok(1)
-            }
-        }
-        TunnelAction::Toggle { target } => {
-            let targets = resolve_tunnel_targets(target.as_deref());
-            if targets.is_empty() {
-                uerr.print_err_stderr("no tunnel targets configured on this host", None);
-                return Ok(1);
-            }
-            let any_running = targets.iter().any(|t| {
-                let (_, state) = unit_is_active(&tunnel_unit_name(t), true);
-                tunnel_is_running_or_retrying(&state)
-            });
-            let enable = !any_running;
-            let joined = targets.join(", ");
-            if set_tunnel_targets(&targets, enable)? {
-                u.print_ok(if enable { "tunnel on" } else { "tunnel off" }, Some(&joined));
-                Ok(0)
-            } else {
-                uerr.print_err_stderr("failed to toggle tunnel unit(s)", Some(&joined));
-                Ok(1)
-            }
-        }
-    }
-}
-
 fn cmd_logid(action: LogidAction) -> Result<i32> {
     let u = Ui::stdout();
     let sep = u.sep();
@@ -1204,24 +762,5 @@ Log out and back in to apply.
         let (active2, modes2) = parse_charge_types("Fast [Standard] Long_Life");
         assert_eq!(active2.as_deref(), Some("Standard"));
         assert_eq!(modes2, vec!["Fast", "Standard", "Long_Life"]);
-    }
-
-    #[test]
-    fn parses_tunnel_instance_names() {
-        assert_eq!(
-            parse_tunnel_instance_name("ssh-tunnel@imrl.service").as_deref(),
-            Some("imrl")
-        );
-        assert_eq!(parse_tunnel_instance_name("ssh-tunnel@.service"), None);
-        assert_eq!(parse_tunnel_instance_name("refresh-rate-on-power.service"), None);
-        assert_eq!(tunnel_unit_name("imrl"), "ssh-tunnel@imrl.service");
-        assert_eq!(tunnel_state_label("active"), "on");
-        assert_eq!(tunnel_state_label("activating"), "retrying");
-        assert_eq!(tunnel_state_label("unknown"), "unknown");
-        assert_eq!(tunnel_state_label("inactive"), "off");
-        assert!(tunnel_is_running_or_retrying("active"));
-        assert!(tunnel_is_running_or_retrying("activating"));
-        assert!(!tunnel_is_running_or_retrying("inactive"));
-        assert!(!tunnel_is_running_or_retrying("unknown"));
     }
 }

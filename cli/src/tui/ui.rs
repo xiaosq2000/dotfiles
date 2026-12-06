@@ -1,4 +1,9 @@
-use crate::tui::app::{AGENT_NAMES, App, HostControlKind, Tab};
+use crate::network::{
+    InterfaceInfo, InterfaceRateState, LatencySeries, MuxState, PeerStatus, SparkSampleKind,
+    format_bytes, format_ms, format_rate, mask_sensitive_addr, semantic_route_label,
+    tunnel_is_running_or_retrying, tunnel_state_label,
+};
+use crate::tui::app::{AGENT_NAMES, App, HostControlKind, NetworkItemKind, Tab};
 use crate::tui::theme::{TuiTheme, parse_hex};
 use crate::ui::{clean_mode, clean_sbc_route};
 use ratatui::Frame;
@@ -129,6 +134,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     app.visible_tab_bounds.clear();
     app.inspector_rect = Rect::default();
+    app.topology_rect = Rect::default();
     if area.width == 0 || area.height == 0 {
         app.inspector_max_scroll = 0;
         app.inspector_scroll = 0;
@@ -153,11 +159,12 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     if chunks[1].width > 0 && chunks[1].height > 0 {
         match app.tab {
             Tab::Overview => render_overview(frame, app, ctx, chunks[1]),
-            Tab::Themes => render_themes(frame, app, ctx, chunks[1]),
+            Tab::Network => render_network(frame, app, ctx, chunks[1]),
+            Tab::Host => render_host(frame, app, ctx, chunks[1]),
             Tab::Agents => render_agents(frame, app, ctx, chunks[1]),
             Tab::Toolchain => render_toolchain(frame, app, ctx, chunks[1]),
+            Tab::Themes => render_themes(frame, app, ctx, chunks[1]),
             Tab::Machines => render_machines(frame, app, ctx, chunks[1]),
-            Tab::Host => render_host(frame, app, ctx, chunks[1]),
         }
     }
 
@@ -1502,6 +1509,1157 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
     render_inspector_panel(frame, app, ctx, right, &title, lines);
 }
 
+fn truncate_to_width(s: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if display_width(s) <= max_cols {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let mut buf = [0u8; 4];
+        let w = display_width(ch.encode_utf8(&mut buf));
+        if used + w > max_cols.saturating_sub(1) {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out
+}
+
+fn pad_to_width(s: &str, target: usize) -> String {
+    let trimmed = truncate_to_width(s, target);
+    let w = display_width(&trimmed);
+    if w >= target {
+        trimmed
+    } else {
+        format!("{trimmed}{}", " ".repeat(target - w))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PeerVisualState {
+    Live,
+    Warn,
+    Unrouted,
+    Unreachable,
+    Pending,
+}
+
+fn classify_peer_visual(app: &App, peer: &PeerStatus) -> (PeerVisualState, Option<f64>) {
+    let latest = app
+        .latency_history
+        .get(&peer.name)
+        .and_then(|s| s.stats().latest_ms)
+        .or(peer.rtt_ms);
+    if let Some(ms) = latest {
+        let st = if ms >= 180.0 {
+            PeerVisualState::Warn
+        } else {
+            PeerVisualState::Live
+        };
+        return (st, Some(ms));
+    }
+    let net = &app.snapshot.network;
+    let unrouted = (peer.is_campus && net.underlay.mode == "off-campus")
+        || (peer.route_kind == "wg0" && !net.wg.as_ref().is_some_and(|w| w.active))
+        || (peer.probe_ip.is_none() && peer.route_kind != "ssh-tunnel");
+    if unrouted {
+        return (PeerVisualState::Unrouted, None);
+    }
+    if peer.route_kind == "ssh-tunnel" {
+        let campus_up = net.underlay.mode != "off-campus" && net.underlay.mode != "offline";
+        return (
+            if campus_up {
+                PeerVisualState::Live
+            } else {
+                PeerVisualState::Unrouted
+            },
+            None,
+        );
+    }
+    let has_samples = app
+        .latency_history
+        .get(&peer.name)
+        .is_some_and(|s| !s.samples.is_empty());
+    if has_samples {
+        (PeerVisualState::Unreachable, None)
+    } else {
+        (PeerVisualState::Pending, None)
+    }
+}
+
+fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
+    app.topology_rect = area;
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let p = ctx.p;
+    let g = app.glyphs;
+    let net = &app.snapshot.network;
+    let inner = inset_horizontal(area, 1, 1);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let (hdr, body) = split_pane_header(inner);
+    let title = if app.mask_ips {
+        "NETWORK TOPOLOGY · MASKED"
+    } else {
+        "NETWORK TOPOLOGY"
+    };
+    let right_hint = if app.probe_in_flight {
+        format!("{} probing", SPINNER[app.tick % SPINNER.len()])
+    } else {
+        String::new()
+    };
+    render_pane_header(frame, ctx, hdr, title, &right_hint, true);
+
+    if body.width < 12 || body.height == 0 {
+        return;
+    }
+
+    let selected = app.network_items.get(app.network_idx);
+    let sel_local = matches!(selected, Some(NetworkItemKind::LocalHost));
+    let sel_vpn = matches!(selected, Some(NetworkItemKind::Vpn));
+    let sel_wg = matches!(selected, Some(NetworkItemKind::Wg));
+    let sel_tunnel = matches!(selected, Some(NetworkItemKind::Tunnel));
+    let sel_peer = |name: &str| matches!(selected, Some(NetworkItemKind::Peer(n)) if n == name);
+
+    let machine = if net.machine.is_empty() {
+        app.snapshot
+            .report
+            .checks
+            .chezmoi
+            .machine
+            .as_deref()
+            .unwrap_or("host")
+    } else {
+        net.machine.as_str()
+    };
+
+    let vpn_entry = net.vpn.as_ref().and_then(|v| v.entries.first());
+    let vpn_state = vpn_entry.map(|e| e.state.as_str()).unwrap_or("off");
+    let vpn_degraded = vpn_entry.is_some_and(|e| {
+        e.state == "on" && e.transport.as_deref() == Some("tls")
+            || matches!(e.state.as_str(), "stalled" | "needs-auth")
+    });
+    let wg_active = net.wg.as_ref().is_some_and(|w| w.active);
+    let tunnel_active = net
+        .tunnel
+        .as_ref()
+        .is_some_and(|t| t.entries.iter().any(|e| e.active))
+        || (machine == "laptop"
+            && net
+                .peers
+                .iter()
+                .any(|pr| pr.name == "workstation" && pr.route_kind == "ssh-tunnel")
+            && matches!(vpn_state, "on" | "standby"));
+
+    let on_campus_host = matches!(machine, "workstation" | "imrl" | "sicc");
+    let vpn_active = machine == "laptop" && vpn_state == "on";
+    let laptop_on_campus = machine == "laptop" && vpn_state == "standby";
+    let campus_active = on_campus_host || vpn_active || laptop_on_campus;
+
+    let find_peer = |name: &str| net.peers.iter().find(|pr| pr.name == name);
+
+    // Compact summary fallback for narrow (<78 inner cols) or short (<7 body rows) panes.
+    if body.width < 78 || body.height < 7 {
+        let mut row0: Vec<Span<'static>> = vec![Span::styled(
+            format!("{} {machine}", g.star),
+            Style::default()
+                .fg(if sel_local { p.primary } else { p.fg_bright })
+                .add_modifier(Modifier::BOLD),
+        )];
+        for peer in net.peers.iter().take(4) {
+            let (st, rtt) = classify_peer_visual(app, peer);
+            let is_s = sel_peer(&peer.name);
+            let (dot, col) = match st {
+                PeerVisualState::Live => (g.on, p.ok),
+                PeerVisualState::Warn => (g.on, p.warn),
+                PeerVisualState::Unreachable => (g.warn, p.warn),
+                PeerVisualState::Unrouted | PeerVisualState::Pending => (g.off, p.border),
+            };
+            row0.push(Span::styled("  ", Style::default().fg(p.border)));
+            let label = match rtt {
+                Some(ms) => format!("{dot} {} {}", peer.name, format_ms(ms)),
+                None => format!("{dot} {}", peer.name),
+            };
+            row0.push(Span::styled(
+                label,
+                Style::default()
+                    .fg(if is_s { p.primary } else { col })
+                    .add_modifier(if is_s { Modifier::BOLD } else { Modifier::empty() }),
+            ));
+        }
+        let mut compact = vec![Line::from(row0)];
+        if body.height >= 2 {
+            let mut active_channels: Vec<&str> = Vec::new();
+            if vpn_active {
+                active_channels.push("um vpn");
+            } else if campus_active {
+                active_channels.push("campus lan");
+            }
+            if wg_active {
+                active_channels.push("wireguard");
+            }
+            if tunnel_active {
+                active_channels.push("ssh tunnel");
+            }
+            if !active_channels.is_empty() {
+                compact.push(Line::from(Span::styled(
+                    format!("  {}", active_channels.join(" · ")),
+                    Style::default().fg(p.fg),
+                )));
+            }
+        }
+        frame.render_widget(Paragraph::new(compact).style(ctx.base_style()), body);
+        return;
+    }
+
+    // Global 5-Machine Big-Picture Map (`laptop`, `imrl`, `workstation`, `sicc`, `vps`), 7 rows tall.
+    let wide = body.width >= 96;
+    let (w1, e1, w2, e2, w3): (usize, usize, usize, usize, usize) = if wide {
+        (18, 20, 18, 18, 22)
+    } else {
+        (14, 16, 14, 14, 20)
+    };
+    let stem1 = w1 / 2;
+    let tee_off = e1 - 4;
+    let tee_col = w1 + tee_off;
+    let stem2 = w1 + e1 + w2 / 2;
+    let stem3 = w1 + e1 + w2 + e2 + w3 / 2;
+
+    let node_visual = |name: &str| -> (String, String, Color, Color, bool) {
+        let is_cur = name == machine;
+        let is_sel = (is_cur && sel_local) || sel_peer(name);
+        if is_cur {
+            let bcol = if is_sel { p.primary } else { p.accent };
+            return (
+                format!("{} {name}", g.star),
+                String::new(),
+                bcol,
+                p.fg_bright,
+                is_sel,
+            );
+        }
+        if let Some(peer) = find_peer(name) {
+            let (st, rtt) = classify_peer_visual(app, peer);
+            let (dot, col, rtt_str) = match st {
+                PeerVisualState::Live => (g.on, p.ok, rtt.map(format_ms).unwrap_or_default()),
+                PeerVisualState::Warn => (g.on, p.warn, rtt.map(format_ms).unwrap_or_default()),
+                PeerVisualState::Unreachable => (g.warn, p.warn, String::new()),
+                PeerVisualState::Unrouted | PeerVisualState::Pending => {
+                    (g.off, p.border, String::new())
+                }
+            };
+            let bcol = if is_sel { p.primary } else { col };
+            let tcol = if is_sel {
+                p.primary
+            } else if matches!(st, PeerVisualState::Unrouted | PeerVisualState::Pending) {
+                p.fg
+            } else {
+                p.fg_bright
+            };
+            (format!("{dot} {name}"), rtt_str, bcol, tcol, is_sel)
+        } else {
+            let bcol = if is_sel { p.primary } else { p.border };
+            (format!("{} {name}", g.off), String::new(), bcol, p.fg, is_sel)
+        }
+    };
+
+    let render_box_top = |w: usize, col: Color, bold: bool, top_conn: bool| -> Span<'static> {
+        let inner_w = w.saturating_sub(2);
+        let st = Style::default()
+            .fg(col)
+            .add_modifier(if bold { Modifier::BOLD } else { Modifier::empty() });
+        if top_conn {
+            let l = inner_w / 2;
+            let r = inner_w.saturating_sub(l + 1);
+            Span::styled(format!("╭{}┴{}╮", "─".repeat(l), "─".repeat(r)), st)
+        } else {
+            Span::styled(format!("╭{}╮", "─".repeat(inner_w)), st)
+        }
+    };
+    let render_box_bot = |w: usize, col: Color, bold: bool, bot_conn: bool| -> Span<'static> {
+        let inner_w = w.saturating_sub(2);
+        let st = Style::default()
+            .fg(col)
+            .add_modifier(if bold { Modifier::BOLD } else { Modifier::empty() });
+        if bot_conn {
+            let l = inner_w / 2;
+            let r = inner_w.saturating_sub(l + 1);
+            Span::styled(format!("╰{}┬{}╯", "─".repeat(l), "─".repeat(r)), st)
+        } else {
+            Span::styled(format!("╰{}╯", "─".repeat(inner_w)), st)
+        }
+    };
+    let render_box_mid = |w: usize, left_lbl: &str, right_lbl: &str, bcol: Color, tcol: Color, bold: bool| -> Vec<Span<'static>> {
+        let inner_w = w.saturating_sub(2);
+        let pad_sides = usize::from(wide);
+        let avail = inner_w.saturating_sub(pad_sides * 2);
+        let lw = display_width(left_lbl);
+        let rw = display_width(right_lbl);
+        let bst = Style::default()
+            .fg(bcol)
+            .add_modifier(if bold { Modifier::BOLD } else { Modifier::empty() });
+        let tst = Style::default()
+            .fg(tcol)
+            .add_modifier(if bold || left_lbl.starts_with(g.star) {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            });
+        let rtt_st = Style::default().fg(bcol);
+        let side = " ".repeat(pad_sides);
+
+        let mut spans = vec![Span::styled("│", bst), Span::raw(side.clone())];
+        if !right_lbl.is_empty() && lw + 1 + rw <= avail {
+            let gap = avail - lw - rw;
+            spans.push(Span::styled(left_lbl.to_string(), tst));
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(Span::styled(right_lbl.to_string(), rtt_st));
+        } else {
+            let body_txt = pad_to_width(left_lbl, avail);
+            spans.push(Span::styled(body_txt, tst));
+        }
+        spans.push(Span::raw(side));
+        spans.push(Span::styled("│", bst));
+        spans
+    };
+
+    let fill_labeled = |label: &str, width: usize, ch: char| -> String {
+        let trimmed = truncate_to_width(label, width.saturating_sub(2));
+        let lw = display_width(&trimmed);
+        if lw + 2 <= width {
+            let rem = width - lw - 2;
+            let l = rem / 2;
+            let r = rem - l;
+            format!(
+                "{} {trimmed} {}",
+                ch.to_string().repeat(l),
+                ch.to_string().repeat(r)
+            )
+        } else {
+            ch.to_string().repeat(width)
+        }
+    };
+
+    let (lap_l, lap_r, lap_bc, lap_tc, lap_b) = node_visual("laptop");
+    let (imrl_l, imrl_r, imrl_bc, imrl_tc, imrl_b) = node_visual("imrl");
+    let (ws_l, ws_r, ws_bc, ws_tc, ws_b) = node_visual("workstation");
+    let (sicc_l, sicc_r, sicc_bc, sicc_tc, sicc_b) = node_visual("sicc");
+    let (vps_l, vps_r, vps_bc, vps_tc, vps_b) = node_visual("vps");
+
+    // Channel styles (active solid vs quiet dim dashed, highlighted when selected).
+    let vpn_edge_active = vpn_active || laptop_on_campus;
+    let vpn_label = if laptop_on_campus { "campus lan" } else { "um vpn" };
+    let vpn_col = if sel_vpn {
+        p.primary
+    } else if vpn_degraded {
+        p.warn
+    } else if vpn_edge_active {
+        p.ok
+    } else {
+        p.border
+    };
+    let vpn_st = Style::default()
+        .fg(vpn_col)
+        .add_modifier(if sel_vpn { Modifier::BOLD } else { Modifier::empty() });
+
+    let campus_col = if campus_active { p.ok } else { p.border };
+    let campus_st = Style::default().fg(campus_col);
+    let campus_v = if campus_active { "┃" } else { "╎" };
+    let campus_tee_top = if campus_active { "┳━━▶" } else { "┬╌╌▶" };
+    let campus_tee_bot = if campus_active { "┗━━▶" } else { "└╌╌▶" };
+
+    let wg_col = if sel_wg {
+        p.primary
+    } else if wg_active {
+        p.ok
+    } else {
+        p.border
+    };
+    let wg_st = Style::default()
+        .fg(wg_col)
+        .add_modifier(if sel_wg { Modifier::BOLD } else { Modifier::empty() });
+
+    let tun_col = if sel_tunnel {
+        p.primary
+    } else if tunnel_active {
+        p.info
+    } else {
+        p.border
+    };
+    let tun_st = Style::default()
+        .fg(tun_col)
+        .add_modifier(if sel_tunnel { Modifier::BOLD } else { Modifier::empty() });
+
+    let vps_live = find_peer("vps")
+        .is_some_and(|pr| matches!(classify_peer_visual(app, pr).0, PeerVisualState::Live | PeerVisualState::Warn));
+    let direct_col = if vps_b {
+        p.primary
+    } else if vps_live || machine == "vps" {
+        p.ok
+    } else {
+        p.border
+    };
+    let direct_st = Style::default().fg(direct_col);
+    let is_laptop = machine == "laptop";
+
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(7);
+
+    // R0: top borders of laptop, imrl, workstation
+    lines.push(Line::from(vec![
+        render_box_top(w1, lap_bc, lap_b, false),
+        Span::raw(" ".repeat(e1)),
+        render_box_top(w2, imrl_bc, imrl_b, false),
+        Span::raw(" ".repeat(e2)),
+        render_box_top(w3, ws_bc, ws_b, false),
+    ]));
+
+    // R1: laptop ── um vpn ──┳──▶ imrl ── wireguard ──▶ workstation
+    let vpn_ch = if vpn_edge_active { '━' } else { '╌' };
+    let wg_ch = if wg_active { '━' } else { '╌' };
+    let mut r1 = render_box_mid(w1, &lap_l, &lap_r, lap_bc, lap_tc, lap_b);
+    r1.push(Span::styled(fill_labeled(vpn_label, tee_off, vpn_ch), vpn_st));
+    r1.push(Span::styled(campus_tee_top, campus_st));
+    r1.extend(render_box_mid(w2, &imrl_l, &imrl_r, imrl_bc, imrl_tc, imrl_b));
+    r1.push(Span::styled(
+        format!("{}▶", fill_labeled("wireguard", e2 - 1, wg_ch)),
+        wg_st,
+    ));
+    r1.extend(render_box_mid(w3, &ws_l, &ws_r, ws_bc, ws_tc, ws_b));
+    lines.push(Line::from(r1));
+
+    // R2: bottom borders of laptop, imrl, workstation + campus vertical pipe
+    lines.push(Line::from(vec![
+        render_box_bot(w1, lap_bc, lap_b, is_laptop),
+        Span::raw(" ".repeat(tee_off)),
+        Span::styled(campus_v, campus_st),
+        Span::raw("   "),
+        render_box_bot(w2, imrl_bc, imrl_b, true),
+        Span::raw(" ".repeat(e2)),
+        render_box_bot(w3, ws_bc, ws_b, true),
+    ]));
+
+    // R3: direct link (left) + campus pipe + converging `ssh tunnel` loop between imrl and workstation
+    let mut r3: Vec<Span<'static>> = Vec::new();
+    let cur_col = if is_laptop {
+        let lbl = "│ direct";
+        r3.push(Span::raw(" ".repeat(stem1)));
+        r3.push(Span::styled(lbl, direct_st));
+        stem1 + display_width(lbl)
+    } else if machine != "vps" {
+        let lbl = "direct ▼";
+        let start = stem1.saturating_sub(3);
+        r3.push(Span::raw(" ".repeat(start)));
+        r3.push(Span::styled(lbl, direct_st));
+        start + display_width(lbl)
+    } else {
+        0
+    };
+    if tee_col > cur_col {
+        r3.push(Span::raw(" ".repeat(tee_col - cur_col)));
+    }
+    r3.push(Span::styled(campus_v, campus_st));
+    if stem2 > tee_col + 1 {
+        r3.push(Span::raw(" ".repeat(stem2 - (tee_col + 1))));
+    }
+    let tun_mid_w = stem3.saturating_sub(stem2 + 1);
+    let tun_ch = if tunnel_active { '─' } else { '╌' };
+    r3.push(Span::styled(
+        format!("└{}╯", fill_labeled("ssh tunnel", tun_mid_w, tun_ch)),
+        tun_st,
+    ));
+    lines.push(Line::from(r3));
+
+    // R4: top borders of vps (left) and sicc (center) + quiet `campus lan` label along pipe
+    let campus_lbl = "campus lan ";
+    let campus_lbl_w = display_width(campus_lbl);
+    let pre_campus = tee_off.saturating_sub(campus_lbl_w);
+    let mut r4 = vec![render_box_top(w1, vps_bc, vps_b, is_laptop)];
+    if pre_campus > 0 {
+        r4.push(Span::raw(" ".repeat(pre_campus)));
+    }
+    r4.push(Span::styled(
+        truncate_to_width(campus_lbl, tee_off),
+        Style::default().fg(if campus_active { p.fg } else { p.border }),
+    ));
+    r4.push(Span::styled(campus_v, campus_st));
+    r4.push(Span::raw("   "));
+    r4.push(render_box_top(w2, sicc_bc, sicc_b, false));
+    lines.push(Line::from(r4));
+
+    // R5: vps (left) + campus elbow into sicc (center)
+    let mut r5 = render_box_mid(w1, &vps_l, &vps_r, vps_bc, vps_tc, vps_b);
+    r5.push(Span::raw(" ".repeat(tee_off)));
+    r5.push(Span::styled(campus_tee_bot, campus_st));
+    r5.extend(render_box_mid(w2, &sicc_l, &sicc_r, sicc_bc, sicc_tc, sicc_b));
+    lines.push(Line::from(r5));
+
+    // R6: bottom borders of vps and sicc
+    lines.push(Line::from(vec![
+        render_box_bot(w1, vps_bc, vps_b, false),
+        Span::raw(" ".repeat(e1)),
+        render_box_bot(w2, sicc_bc, sicc_b, false),
+    ]));
+
+    frame.render_widget(Paragraph::new(lines).style(ctx.base_style()), body);
+}
+
+fn push_latency_block(
+    lines: &mut Vec<Line<'static>>,
+    title: &str,
+    series: Option<&LatencySeries>,
+    paused_note: Option<&str>,
+    p: TuiTheme,
+) {
+    lines.push(Line::raw(""));
+    lines.push(section_heading(title, p));
+    if let Some(note) = paused_note {
+        lines.push(Line::from(Span::styled(
+            format!("  {note}"),
+            Style::default().fg(p.fg),
+        )));
+        return;
+    }
+    let Some(s) = series.filter(|ser| !ser.samples.is_empty()) else {
+        lines.push(Line::from(Span::styled(
+            "  collecting live samples...",
+            Style::default().fg(p.fg),
+        )));
+        return;
+    };
+    let st = s.stats();
+    let spark = s.sparkline(34);
+    let mut spark_spans = vec![Span::raw("  ")];
+    for (ch, kind) in spark {
+        let col = match kind {
+            SparkSampleKind::Ok => p.ok,
+            SparkSampleKind::Warn => p.warn,
+            SparkSampleKind::Loss => p.error,
+        };
+        spark_spans.push(Span::styled(ch.to_string(), Style::default().fg(col)));
+    }
+    let latest_str = match st.latest_ms {
+        Some(ms) => format!("  {}", format_ms(ms)),
+        None => "  timeout".to_string(),
+    };
+    let latest_col = match st.latest_ms {
+        Some(ms) if ms >= 180.0 => p.warn,
+        Some(_) => p.ok,
+        None => p.error,
+    };
+    spark_spans.push(Span::styled(
+        latest_str,
+        Style::default().fg(latest_col).add_modifier(Modifier::BOLD),
+    ));
+    lines.push(Line::from(spark_spans));
+
+    let fmt_opt = |v: Option<f64>| v.map(format_ms).unwrap_or_else(|| "-".to_string());
+    let jitter_str = st
+        .jitter_ms
+        .map(|j| format!("±{}", format_ms(j)))
+        .unwrap_or_else(|| "-".to_string());
+    lines.push(kv(
+        "Min / Avg / Max",
+        &format!(
+            "{} / {} / {}",
+            fmt_opt(st.min_ms),
+            fmt_opt(st.avg_ms),
+            fmt_opt(st.max_ms)
+        ),
+        p,
+    ));
+    lines.push(kv(
+        "Jitter / Loss",
+        &format!(
+            "{jitter_str} · {:.1}% ({}/{} ok)",
+            st.loss_pct, st.received, st.total
+        ),
+        p,
+    ));
+}
+
+fn push_interface_block(
+    lines: &mut Vec<Line<'static>>,
+    iface: &InterfaceInfo,
+    rate: Option<&InterfaceRateState>,
+    mask_ips: bool,
+    p: TuiTheme,
+) {
+    let ip_str = iface
+        .ipv4
+        .as_deref()
+        .map(|ip| mask_sensitive_addr(ip, mask_ips))
+        .unwrap_or_else(|| "no ipv4".to_string());
+    let mtu_str = iface.mtu.map(|m| format!(" · MTU {m}")).unwrap_or_default();
+    let st_col = if iface.up { p.ok } else { p.border };
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!("{} ", if iface.up { "●" } else { "○" }),
+            Style::default().fg(st_col),
+        ),
+        Span::styled(
+            iface.name.clone(),
+            Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" ({})  {ip_str}{mtu_str}", iface.kind),
+            Style::default().fg(p.fg),
+        ),
+    ]));
+    let (rx_rate, tx_rate, rx_spark, tx_spark) = match rate {
+        Some(r) => (
+            format_rate(r.rx_bps),
+            format_rate(r.tx_bps),
+            InterfaceRateState::sparkline_bytes(&r.rx_history, 16),
+            InterfaceRateState::sparkline_bytes(&r.tx_history, 16),
+        ),
+        None => (
+            "0 B/s".to_string(),
+            "0 B/s".to_string(),
+            String::new(),
+            String::new(),
+        ),
+    };
+    lines.push(Line::from(vec![
+        Span::styled("  RX ", Style::default().fg(p.ok)),
+        Span::styled(format!("{rx_rate:<12} "), Style::default().fg(p.fg_bright)),
+        Span::styled(format!("{rx_spark:<16} "), Style::default().fg(p.ok)),
+        Span::styled(format!("total {}", format_bytes(iface.rx_bytes)), Style::default().fg(p.fg)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("  TX ", Style::default().fg(p.info)),
+        Span::styled(format!("{tx_rate:<12} "), Style::default().fg(p.fg_bright)),
+        Span::styled(format!("{tx_spark:<16} "), Style::default().fg(p.info)),
+        Span::styled(format!("total {}", format_bytes(iface.tx_bytes)), Style::default().fg(p.fg)),
+    ]));
+}
+
+fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let p = ctx.p;
+
+    let bottom_area = if area.height >= 19 && area.width >= 80 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(9),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .split(area);
+        render_topology_canvas(frame, app, ctx, rows[0]);
+        let rule = "─".repeat(rows[1].width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(rule, Style::default().fg(p.border))))
+                .style(ctx.base_style()),
+            rows[1],
+        );
+        rows[2]
+    } else if area.height >= 12 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(4),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .split(area);
+        render_topology_canvas(frame, app, ctx, rows[0]);
+        let rule = "─".repeat(rows[1].width as usize);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(rule, Style::default().fg(p.border))))
+                .style(ctx.base_style()),
+            rows[1],
+        );
+        rows[2]
+    } else {
+        area
+    };
+
+    let (left, right) = split_workspace(frame, ctx, bottom_area, 42);
+    let (lhdr, lbody) = split_pane_header(left);
+
+    let net = &app.snapshot.network;
+    let live_rate_hint = net
+        .underlay
+        .default_iface
+        .as_deref()
+        .and_then(|d| app.iface_rates.get(d))
+        .filter(|r| r.rx_bps >= 1.0 || r.tx_bps >= 1.0)
+        .map(|r| format!("↓{} ↑{}", format_rate(r.rx_bps), format_rate(r.tx_bps)))
+        .unwrap_or_default();
+    render_pane_header(frame, ctx, lhdr, "NETWORK", &live_rate_hint, true);
+
+    let machine = if net.machine.is_empty() {
+        app.snapshot
+            .report
+            .checks
+            .chezmoi
+            .machine
+            .as_deref()
+            .unwrap_or("host")
+    } else {
+        net.machine.as_str()
+    };
+
+    let items: Vec<ListItem> = app
+        .network_items
+        .iter()
+        .map(|kind| {
+            let (icon, col, state_txt, title, sub) = match kind {
+                NetworkItemKind::LocalHost => {
+                    let rate_txt = net
+                        .underlay
+                        .default_iface
+                        .as_deref()
+                        .and_then(|d| app.iface_rates.get(d))
+                        .filter(|r| r.rx_bps >= 1.0 || r.tx_bps >= 1.0)
+                        .map(|r| format!("↓ {} · ↑ {}", format_rate(r.rx_bps), format_rate(r.tx_bps)))
+                        .unwrap_or_else(|| "local interfaces".to_string());
+                    let (st_lbl, c) = match net.underlay.mode.as_str() {
+                        "offline" => ("offline", p.warn),
+                        "campus-lan" => ("campus lan", p.ok),
+                        _ => ("online", p.ok),
+                    };
+                    (
+                        app.glyphs.star,
+                        c,
+                        st_lbl.to_string(),
+                        machine.to_string(),
+                        rate_txt,
+                    )
+                }
+                NetworkItemKind::Vpn => {
+                    let v = net.vpn.as_ref().expect("vpn present");
+                    let first = v.entries.first();
+                    let st = first.map(|e| e.state.as_str()).unwrap_or("off");
+                    let tr = first.and_then(|e| e.transport.as_deref());
+                    let rtt = first.and_then(|e| e.rtt_ms);
+                    let (ic, c, lbl, sub) = if !v.openconnect_plugin {
+                        (app.glyphs.warn, p.warn, "missing".to_string(), "plugin unavailable".to_string())
+                    } else {
+                        match st {
+                            "on" => {
+                                let degraded = tr == Some("tls");
+                                let rtt_lbl = rtt
+                                    .map(|ms| format!("{ms}ms"))
+                                    .unwrap_or_else(|| "on".to_string());
+                                let sub_txt = if degraded {
+                                    "connected · degraded".to_string()
+                                } else {
+                                    "connected".to_string()
+                                };
+                                (
+                                    app.glyphs.on,
+                                    if degraded { p.warn } else { p.ok },
+                                    rtt_lbl,
+                                    sub_txt,
+                                )
+                            }
+                            "standby" => (
+                                app.glyphs.ok,
+                                p.info,
+                                "standby".to_string(),
+                                "on campus lan".to_string(),
+                            ),
+                            "connecting" | "needs-auth" | "stalled" => {
+                                (app.glyphs.warn, p.warn, st.to_string(), "university network".to_string())
+                            }
+                            _ => (app.glyphs.off, p.border, String::new(), "university network".to_string()),
+                        }
+                    };
+                    (ic, c, lbl, "UM VPN".to_string(), sub)
+                }
+                NetworkItemKind::Wg => {
+                    let w = net.wg.as_ref().expect("wg present");
+                    let (ic, c, lbl, sub) = match w.state.as_str() {
+                        "on" => (
+                            app.glyphs.on,
+                            p.ok,
+                            "on".to_string(),
+                            if w.role.as_deref() == Some("hub") {
+                                "mesh hub".to_string()
+                            } else {
+                                "mesh active".to_string()
+                            },
+                        ),
+                        "standby" => (
+                            app.glyphs.ok,
+                            p.info,
+                            "standby".to_string(),
+                            "ready on campus".to_string(),
+                        ),
+                        "warn" => (app.glyphs.warn, p.warn, "degraded".to_string(), "mesh".to_string()),
+                        "uninitialized" => {
+                            (app.glyphs.off, p.border, "setup needed".to_string(), "mesh".to_string())
+                        }
+                        _ => (app.glyphs.off, p.border, String::new(), "mesh".to_string()),
+                    };
+                    (ic, c, lbl, "WireGuard".to_string(), sub)
+                }
+                NetworkItemKind::Tunnel => {
+                    let t = net.tunnel.as_ref().expect("tunnel present");
+                    let all_active = !t.entries.is_empty() && t.entries.iter().all(|e| e.active);
+                    let any_running = t
+                        .entries
+                        .iter()
+                        .any(|e| tunnel_is_running_or_retrying(&e.service_state));
+                    let (ic, c, lbl) = if !t.template_present {
+                        (app.glyphs.warn, p.warn, "missing")
+                    } else if all_active {
+                        (app.glyphs.on, p.ok, "on")
+                    } else if any_running {
+                        (app.glyphs.warn, p.warn, "retrying")
+                    } else {
+                        (app.glyphs.off, p.border, "")
+                    };
+                    let targets = t
+                        .entries
+                        .iter()
+                        .map(|e| format!("via {}", e.target))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    (ic, c, lbl.to_string(), "SSH Tunnel".to_string(), targets)
+                }
+                NetworkItemKind::Peer(name) => {
+                    if let Some(peer) = net.peers.iter().find(|pr| pr.name == *name) {
+                        let (st, rtt) = classify_peer_visual(app, peer);
+                        let (ic, col, state_s) = match st {
+                            PeerVisualState::Live => {
+                                (app.glyphs.on, p.ok, rtt.map(format_ms).unwrap_or_default())
+                            }
+                            PeerVisualState::Warn => {
+                                (app.glyphs.on, p.warn, rtt.map(format_ms).unwrap_or_default())
+                            }
+                            PeerVisualState::Unreachable => {
+                                (app.glyphs.warn, p.warn, "unreachable".to_string())
+                            }
+                            PeerVisualState::Unrouted | PeerVisualState::Pending => {
+                                (app.glyphs.off, p.border, String::new())
+                            }
+                        };
+                        let mut badges: Vec<String> = Vec::new();
+                        let route_lbl = semantic_route_label(&peer.route_kind);
+                        if !route_lbl.is_empty() {
+                            badges.push(route_lbl.to_string());
+                        }
+                        match peer.mux_state {
+                            MuxState::Alive { .. } => badges.push("ssh mux".to_string()),
+                            MuxState::Stale => badges.push("ssh mux!".to_string()),
+                            MuxState::None => {}
+                        }
+                        if !peer.mosh_pids.is_empty() {
+                            badges.push(if peer.mosh_pids.len() == 1 {
+                                "mosh".to_string()
+                            } else {
+                                format!("mosh×{}", peer.mosh_pids.len())
+                            });
+                        }
+                        (ic, col, state_s, peer.name.clone(), badges.join(" · "))
+                    } else {
+                        (app.glyphs.off, p.border, String::new(), name.clone(), String::new())
+                    }
+                }
+            };
+            ListItem::new(vec![
+                Line::from(vec![
+                    Span::styled(format!(" {icon}  "), Style::default().fg(col)),
+                    Span::styled(
+                        format!("{:<16}", truncate_to_width(&title, 16)),
+                        Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(state_txt, Style::default().fg(col)),
+                ]),
+                Line::from(vec![
+                    Span::raw("    "),
+                    Span::styled(sub, Style::default().fg(p.fg)),
+                ]),
+            ])
+        })
+        .collect();
+
+    let mut list_state = ListState::default();
+    if !app.network_items.is_empty() {
+        list_state.select(Some(app.network_idx));
+    }
+    let list = List::new(items)
+        .style(ctx.base_style())
+        .highlight_style(Style::default().fg(p.primary).bg(p.surface))
+        .highlight_symbol("▎");
+    frame.render_stateful_widget(list, lbody, &mut list_state);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let title = match app.network_items.get(app.network_idx) {
+        Some(NetworkItemKind::LocalHost) => {
+            lines.push(kv("Host", machine, p));
+            lines.push(kv("Access Mode", &net.underlay.mode, p));
+            lines.push(kv(
+                "Default Route",
+                net.underlay.default_iface.as_deref().unwrap_or("none"),
+                p,
+            ));
+            lines.push(Line::raw(""));
+            lines.push(section_heading("Interfaces & Live Throughput (/proc/net/dev)", p));
+            if net.underlay.interfaces.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  No active network interfaces detected.",
+                    Style::default().fg(p.fg),
+                )));
+            } else {
+                for iface in &net.underlay.interfaces {
+                    push_interface_block(
+                        &mut lines,
+                        iface,
+                        app.iface_rates.get(&iface.name),
+                        app.mask_ips,
+                        p,
+                    );
+                }
+            }
+            "LOCAL INTERFACES"
+        }
+        Some(NetworkItemKind::Vpn) => {
+            if let Some(vs) = &net.vpn {
+                lines.push(kv(
+                    "Template",
+                    if vs.template_present {
+                        "~/.config/systemd/user/vpn@.service"
+                    } else {
+                        "missing (run `dotfiles sync`)"
+                    },
+                    p,
+                ));
+                lines.push(kv(
+                    "NM Plugin",
+                    if vs.openconnect_plugin {
+                        "network-manager-openconnect (present)"
+                    } else {
+                        "missing (run `dotfiles sync`)"
+                    },
+                    p,
+                ));
+                lines.push(kv(
+                    "Browser",
+                    vs.browser.as_deref().unwrap_or("missing (install Google Chrome)"),
+                    p,
+                ));
+                lines.push(Line::raw(""));
+                lines.push(section_heading("Configured Profiles", p));
+                for e in &vs.entries {
+                    let mut detail = format!("{} · {} · unit {}", e.state, e.provider, e.service_state);
+                    if let Some(addr) = &e.address {
+                        detail.push_str(&format!(" · {}", mask_sensitive_addr(addr, app.mask_ips)));
+                    }
+                    if let Some(tr) = &e.transport {
+                        detail.push_str(&format!(" · {tr}"));
+                    }
+                    if let Some(ms) = e.rtt_ms {
+                        detail.push_str(&format!(" · {ms}ms"));
+                    }
+                    lines.push(kv(&format!("{} ({})", e.id, e.name), &detail, p));
+                    lines.push(kv(
+                        "  Portal",
+                        &mask_sensitive_addr(&e.portal, app.mask_ips),
+                        p,
+                    ));
+                    if let Some(note) = &e.detail {
+                        lines.push(Line::from(Span::styled(
+                            format!("  {}  {note}", app.glyphs.warn),
+                            Style::default().fg(p.warn),
+                        )));
+                    }
+                }
+                let vpn_paused = vs
+                    .entries
+                    .first()
+                    .filter(|e| e.state != "on")
+                    .map(|e| format!("VPN {} — press Space to connect", e.state));
+                push_latency_block(
+                    &mut lines,
+                    "Campus DNS RTT",
+                    app.latency_history.get("vpn"),
+                    vpn_paused.as_deref(),
+                    p,
+                );
+                if let Some(vpn_if) = net.underlay.interfaces.iter().find(|i| i.kind == "vpn") {
+                    lines.push(Line::raw(""));
+                    lines.push(section_heading("Tunnel Interface", p));
+                    push_interface_block(
+                        &mut lines,
+                        vpn_if,
+                        app.iface_rates.get(&vpn_if.name),
+                        app.mask_ips,
+                        p,
+                    );
+                }
+            }
+            "CAMPUS SSL VPN"
+        }
+        Some(NetworkItemKind::Wg) => {
+            if let Some(wg) = &net.wg {
+                lines.push(kv("Backend", &wg.backend, p));
+                lines.push(kv("State", &format!("{} ({})", wg.state, wg.service_state), p));
+                lines.push(kv("Role", wg.role.as_deref().unwrap_or("uninitialized"), p));
+                if let Some(addr) = &wg.address {
+                    let mtu_str = wg.mtu.map(|m| format!(" · MTU {m}")).unwrap_or_default();
+                    lines.push(kv("Peer IP", &format!("{addr}{mtu_str}"), p));
+                }
+                if let Some(route) = &wg.route {
+                    lines.push(kv("Route", route, p));
+                }
+                if let Some(linger) = &wg.linger {
+                    lines.push(kv("Linger", linger, p));
+                }
+                if matches!(wg.role.as_deref(), Some("initiator") | Some("responder")) {
+                    lines.push(kv(
+                        "SSH Drop-In",
+                        if wg.dropin_present {
+                            "~/.ssh/config.d/10-dotfiles-wg.conf (active)"
+                        } else {
+                            "absent (fallback active)"
+                        },
+                        p,
+                    ));
+                }
+                if let Some(note) = &wg.detail {
+                    lines.push(Line::from(Span::styled(
+                        format!("{}  {note}", app.glyphs.warn),
+                        Style::default().fg(p.warn),
+                    )));
+                }
+                let paused = (!wg.active).then_some("WireGuard inactive — press Space to enable");
+                push_latency_block(
+                    &mut lines,
+                    "Mesh Hub RTT (100.64.0.1)",
+                    app.latency_history.get("wg-hub"),
+                    paused,
+                    p,
+                );
+                if let Some(wg_if) = net.underlay.interfaces.iter().find(|i| i.kind == "wg") {
+                    lines.push(Line::raw(""));
+                    lines.push(section_heading("WireGuard Interface", p));
+                    push_interface_block(
+                        &mut lines,
+                        wg_if,
+                        app.iface_rates.get(&wg_if.name),
+                        app.mask_ips,
+                        p,
+                    );
+                }
+            }
+            "WIREGUARD L3 MESH"
+        }
+        Some(NetworkItemKind::Tunnel) => {
+            if let Some(ts) = &net.tunnel {
+                lines.push(kv(
+                    "Template",
+                    if ts.template_present {
+                        "~/.config/systemd/user/ssh-tunnel@.service"
+                    } else {
+                        "missing (run `dotfiles sync`)"
+                    },
+                    p,
+                ));
+                lines.push(kv("Supervision", "Type=forking · 1s → 64s (×2 backoff)", p));
+                lines.push(Line::raw(""));
+                lines.push(section_heading("Configured Targets", p));
+                for e in &ts.entries {
+                    lines.push(kv(
+                        &e.target,
+                        &format!(
+                            "{} ({}) · Host tunnel-{} · boot {}",
+                            tunnel_state_label(&e.service_state),
+                            e.service_state,
+                            e.target,
+                            if e.enabled { "enabled" } else { "disabled" }
+                        ),
+                        p,
+                    ));
+                }
+            }
+            "REVERSE SSH TUNNEL"
+        }
+        Some(NetworkItemKind::Peer(name)) => {
+            if let Some(peer) = net.peers.iter().find(|pr| pr.name == *name) {
+                lines.push(kv("SSH Alias", &peer.alias, p));
+                lines.push(kv(
+                    "Endpoint",
+                    &format!(
+                        "{}:{}",
+                        mask_sensitive_addr(&peer.hostname, app.mask_ips),
+                        peer.port
+                    ),
+                    p,
+                ));
+                lines.push(kv("Active Route", &peer.route_detail, p));
+                if let Some(wg_ip) = &peer.wg_address {
+                    lines.push(kv("Mesh Address", wg_ip, p));
+                }
+                if let Some(jump) = &peer.proxy_jump {
+                    lines.push(kv("ProxyJump", jump, p));
+                }
+                if let Some(fb) = &peer.fallback_alias {
+                    lines.push(kv("Fallback Alias", fb, p));
+                }
+
+                let paused_note = if peer.is_campus && net.underlay.mode == "off-campus" {
+                    Some("campus host unreachable while VPN is off")
+                } else if peer.probe_ip.is_none() {
+                    Some("indirect route (no direct L3 ICMP probe IP)")
+                } else {
+                    None
+                };
+                push_latency_block(
+                    &mut lines,
+                    "Live ICMP Latency",
+                    app.latency_history.get(&peer.name),
+                    paused_note,
+                    p,
+                );
+
+                lines.push(Line::raw(""));
+                lines.push(section_heading("Active Sessions (SSH Mux & Mosh)", p));
+                let mux_str = match &peer.mux_state {
+                    MuxState::Alive { pid: Some(pid) } => format!("active (pid {pid}) — press 'x' to close"),
+                    MuxState::Alive { pid: None } => "active — press 'x' to close".to_string(),
+                    MuxState::Stale => "stale socket detected — press 'x' to clean".to_string(),
+                    MuxState::None => "none".to_string(),
+                };
+                lines.push(kv("ControlMaster", &mux_str, p));
+                if let Some(cp) = &peer.control_path {
+                    lines.push(kv("ControlPath", cp, p));
+                }
+                let mosh_str = if peer.mosh_pids.is_empty() {
+                    "none".to_string()
+                } else {
+                    let pids = peer
+                        .mosh_pids
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{} active (pid {pids})", peer.mosh_pids.len())
+                };
+                lines.push(kv("Mosh Clients", &mosh_str, p));
+            }
+            "PEER TELEMETRY"
+        }
+        None => "NETWORK",
+    };
+
+    render_inspector_panel(frame, app, ctx, right, title, lines);
+}
+
 fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let p = ctx.p;
     let (left, right) = split_workspace(frame, ctx, area, 40);
@@ -1566,93 +2724,6 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                             (app.glyphs.off, p.fg, "off")
                         };
                         (ic, c, lbl, "Refresh Rate", format!("60 Hz on battery ({})", r.service_state))
-                    }
-                    HostControlKind::Tunnel => {
-                        let t = h.tunnel.as_ref().expect("tunnel present");
-                        let all_active = !t.entries.is_empty() && t.entries.iter().all(|e| e.active);
-                        let any_running = t
-                            .entries
-                            .iter()
-                            .any(|e| crate::host::tunnel_is_running_or_retrying(&e.service_state));
-                        let all_unknown = !t.entries.is_empty()
-                            && t.entries
-                                .iter()
-                                .all(|e| crate::host::tunnel_state_label(&e.service_state) == "unknown");
-                        let (ic, c, lbl) = if !t.template_present {
-                            (app.glyphs.warn, p.warn, "missing")
-                        } else if all_active {
-                            (app.glyphs.on, p.ok, "on")
-                        } else if any_running {
-                            (app.glyphs.warn, p.warn, "partial")
-                        } else if all_unknown {
-                            (app.glyphs.off, p.border, "unknown")
-                        } else {
-                            (app.glyphs.off, p.fg, "off")
-                        };
-                        let summary = if t.entries.is_empty() {
-                            "no targets".to_string()
-                        } else {
-                            t.entries
-                                .iter()
-                                .map(|e| format!("{} ({})", e.target, e.service_state))
-                                .collect::<Vec<_>>()
-                                .join(" · ")
-                        };
-                        (ic, c, lbl, "Reverse Tunnel", summary)
-                    }
-                    HostControlKind::Vpn => {
-                        let v = h.vpn.as_ref().expect("vpn present");
-                        let all_on = !v.entries.is_empty() && v.entries.iter().all(|e| e.state == "on");
-                        let any_standby = v.entries.iter().any(|e| e.state == "standby");
-                        let any_warn = v.entries.iter().any(|e| {
-                            matches!(e.state.as_str(), "connecting" | "needs-auth" | "stalled")
-                        });
-                        let (ic, c, lbl) = if !v.openconnect_plugin || any_warn {
-                            (app.glyphs.warn, p.warn, "warn")
-                        } else if all_on {
-                            (app.glyphs.on, p.ok, "on")
-                        } else if any_standby {
-                            (app.glyphs.ok, p.info, "standby")
-                        } else {
-                            (app.glyphs.off, p.fg, "off")
-                        };
-                        let summary = if v.entries.is_empty() {
-                            "no profiles".to_string()
-                        } else {
-                            v.entries
-                                .iter()
-                                .map(|e| match (&e.address, e.rtt_ms) {
-                                    (Some(addr), Some(ms)) => format!("{} ({addr} · {ms}ms)", e.id),
-                                    _ => format!("{} ({})", e.id, e.state),
-                                })
-                                .collect::<Vec<_>>()
-                                .join(" · ")
-                        };
-                        (ic, c, lbl, "Campus VPN", summary)
-                    }
-                    HostControlKind::Wg => {
-                        let w = h.wg.as_ref().expect("wg present");
-                        let (ic, c, lbl) = match w.state.as_str() {
-                            "on" => (app.glyphs.on, p.ok, "on"),
-                            "standby" => (app.glyphs.ok, p.info, "standby"),
-                            "uninitialized" => (app.glyphs.off, p.border, "uninit"),
-                            "warn" => (app.glyphs.warn, p.warn, "warn"),
-                            _ => (app.glyphs.off, p.fg, "off"),
-                        };
-                        let mut parts = Vec::new();
-                        if let Some(role) = &w.role {
-                            parts.push(role.clone());
-                        }
-                        parts.push(w.backend.clone());
-                        if let Some(route) = &w.route {
-                            parts.push(route.clone());
-                        }
-                        let summary = if parts.is_empty() {
-                            w.service_state.clone()
-                        } else {
-                            parts.join(" · ")
-                        };
-                        (ic, c, lbl, "WireGuard Mesh", summary)
                     }
                     HostControlKind::Logid => {
                         let l = h.logid.as_ref().expect("logid present");
@@ -1823,153 +2894,6 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             }
             "REFRESH RATE"
         }
-        Some(HostControlKind::Tunnel) => {
-            if let Some(ts) = &h.tunnel {
-                lines.push(kv(
-                    "Template",
-                    if ts.template_present {
-                        "~/.config/systemd/user/ssh-tunnel@.service"
-                    } else {
-                        "missing (press 'a' to sync)"
-                    },
-                    p,
-                ));
-                lines.push(kv("Supervision", "Type=forking · 1s → 64s (×2 backoff)", p));
-                lines.push(Line::raw(""));
-                lines.push(section_heading("Configured Targets", p));
-                for e in &ts.entries {
-                    lines.push(kv(
-                        &e.target,
-                        &format!(
-                            "{} ({}) · Host tunnel-{} · boot {}",
-                            crate::host::tunnel_state_label(&e.service_state),
-                            e.service_state,
-                            e.target,
-                            if e.enabled { "enabled" } else { "disabled" }
-                        ),
-                        p,
-                    ));
-                }
-            }
-            "REVERSE SSH TUNNEL"
-        }
-        Some(HostControlKind::Vpn) => {
-            if let Some(vs) = &h.vpn {
-                lines.push(kv(
-                    "Template",
-                    if vs.template_present {
-                        "~/.config/systemd/user/vpn@.service"
-                    } else {
-                        "missing (press 'a' to sync)"
-                    },
-                    p,
-                ));
-                lines.push(kv(
-                    "NM Plugin",
-                    if vs.openconnect_plugin {
-                        "network-manager-openconnect (present)"
-                    } else {
-                        "missing (press 'a' to sync)"
-                    },
-                    p,
-                ));
-                lines.push(kv(
-                    "Browser",
-                    vs.browser.as_deref().unwrap_or("missing (install Google Chrome)"),
-                    p,
-                ));
-                lines.push(kv(
-                    "Mode",
-                    "headless CDP fast-path → --app MFA fallback · 45s DNS RTT probe",
-                    p,
-                ));
-                lines.push(Line::raw(""));
-                lines.push(section_heading("Configured Profiles", p));
-                for e in &vs.entries {
-                    let mut detail = format!("{} · {} · unit {}", e.state, e.provider, e.service_state);
-                    if let Some(addr) = &e.address {
-                        detail.push_str(&format!(" · {addr}"));
-                    }
-                    if let Some(tr) = &e.transport {
-                        detail.push_str(&format!(" · {tr}"));
-                    }
-                    if let Some(ms) = e.rtt_ms {
-                        detail.push_str(&format!(" · {ms} ms"));
-                    }
-                    lines.push(kv(&format!("{} ({})", e.id, e.name), &detail, p));
-                    lines.push(kv("  Portal", &e.portal, p));
-                    if let Some(note) = &e.detail {
-                        lines.push(Line::from(Span::styled(
-                            format!("  {}  {note}", app.glyphs.warn),
-                            Style::default().fg(p.warn),
-                        )));
-                    }
-                }
-            }
-            "CAMPUS SSL VPN"
-        }
-        Some(HostControlKind::Wg) => {
-            if let Some(wg) = &h.wg {
-                lines.push(kv("Backend", &wg.backend, p));
-                lines.push(kv(
-                    "State",
-                    &format!("{} ({})", wg.state, wg.service_state),
-                    p,
-                ));
-                lines.push(kv(
-                    "Role",
-                    wg.role.as_deref().unwrap_or("uninitialized"),
-                    p,
-                ));
-                if let Some(bin) = &wg.sing_box {
-                    lines.push(kv("Binary", bin, p));
-                }
-                if let Some(addr) = &wg.address {
-                    let mtu_str = wg.mtu.map(|m| format!(" · MTU {m}")).unwrap_or_default();
-                    lines.push(kv("Peer IP", &format!("{addr}{mtu_str}"), p));
-                }
-                if let Some(route) = &wg.route {
-                    lines.push(kv("Route", route, p));
-                }
-                if let Some(linger) = &wg.linger {
-                    lines.push(kv("Linger", linger, p));
-                }
-                if matches!(wg.role.as_deref(), Some("initiator") | Some("responder")) {
-                    let aliases = if wg.role.as_deref() == Some("initiator") {
-                        "workstation, workstation-wg, workstation-bulk, imrl-wg"
-                    } else {
-                        "laptop, laptop-wg, laptop-bulk, imrl-wg"
-                    };
-                    lines.push(kv("SSH Routing", aliases, p));
-                    lines.push(kv(
-                        "Drop-In",
-                        if wg.dropin_present {
-                            "~/.ssh/config.d/10-dotfiles-wg.conf (active)"
-                        } else {
-                            "absent (fallback active)"
-                        },
-                        p,
-                    ));
-                }
-                lines.push(kv(
-                    "Topology",
-                    if wg.topology_present {
-                        "~/.config/dotfiles/wireguard/topology.toml (present)"
-                    } else {
-                        "missing (run `dotfiles host wg bootstrap` on laptop)"
-                    },
-                    p,
-                ));
-                if let Some(note) = &wg.detail {
-                    lines.push(Line::raw(""));
-                    lines.push(Line::from(Span::styled(
-                        format!("{}  {note}", app.glyphs.warn),
-                        Style::default().fg(p.warn),
-                    )));
-                }
-            }
-            "WIREGUARD L3 MESH"
-        }
         Some(HostControlKind::Logid) => {
             if let Some(lg) = &h.logid {
                 lines.push(kv("Service", &format!("logid.service ({})", lg.service_state), p));
@@ -2043,6 +2967,7 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
     }
 
     // Row 1: modern keycap hints adapting cleanly to width.
+    let mut dynamic_pairs: Vec<(&str, &str)> = Vec::new();
     let pairs: &[(&str, &str)] = if app.filter_active {
         &[("Enter", "keep filter"), ("Esc", "clear"), ("↑/↓", "select")]
     } else {
@@ -2056,10 +2981,28 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                 ("?", "help"),
                 ("q", "quit"),
             ],
-            Tab::Themes => &[
-                ("j/k", "preview"),
-                ("Enter", "apply"),
-                ("p", "dry-run"),
+            Tab::Network => {
+                dynamic_pairs.extend_from_slice(&[
+                    ("j/k", "select"),
+                    ("Space", "toggle"),
+                    ("R", "restart"),
+                ]);
+                if app.selected_peer_has_mux() {
+                    dynamic_pairs.push(("x", "reset ssh"));
+                }
+                dynamic_pairs.extend_from_slice(&[
+                    ("r", "refresh"),
+                    ("?", "help"),
+                    ("q", "quit"),
+                ]);
+                &dynamic_pairs
+            }
+            Tab::Host => &[
+                ("Space", "toggle"),
+                ("R", "reload"),
+                ("e", "edit"),
+                ("a", "sync"),
+                ("r", "refresh"),
                 ("?", "help"),
                 ("q", "quit"),
             ],
@@ -2080,18 +3023,16 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                 ("?", "help"),
                 ("q", "quit"),
             ],
-            Tab::Machines => &[
-                ("j/k", "select"),
-                ("1-6", "tabs"),
-                ("r", "refresh"),
+            Tab::Themes => &[
+                ("j/k", "preview"),
+                ("Enter", "apply"),
+                ("p", "dry-run"),
                 ("?", "help"),
                 ("q", "quit"),
             ],
-            Tab::Host => &[
-                ("Space", "toggle"),
-                ("R", "reload"),
-                ("e", "edit"),
-                ("a", "sync"),
+            Tab::Machines => &[
+                ("j/k", "select"),
+                ("1-7", "tabs"),
                 ("r", "refresh"),
                 ("?", "help"),
                 ("q", "quit"),
@@ -2135,7 +3076,7 @@ fn render_help_modal(frame: &mut Frame, ctx: RenderCtx, area: Rect) {
     }
     let p = ctx.p;
     let width = area.width.min(68);
-    let height = area.height.min(20);
+    let height = area.height.min(22);
     let rect = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
         y: area.y + area.height.saturating_sub(height) / 2,
@@ -2145,16 +3086,18 @@ fn render_help_modal(frame: &mut Frame, ctx: RenderCtx, area: Rect) {
     frame.render_widget(Clear, rect);
     let lines = vec![
         Line::raw(""),
-        kv("1-6 / Tab / h,l", "Switch tabs", p),
-        kv("j / k / ↑ / ↓", "Move selection (live-previews themes on Tab 2)", p),
+        kv("1-7 / Tab / h,l", "Switch tabs", p),
+        kv("j / k / ↑ / ↓", "Move selection (live-previews themes on Tab 6)", p),
         kv("J / K / PgUp,Dn", "Scroll right inspector panel", p),
         kv("/", "Toolchain: filter tools interactively", p),
-        kv("r", "Async refresh doctor & host state", p),
+        kv("r", "Async refresh doctor, host & network state", p),
         kv("s / d / c", "Overview: sync dotfiles / chezmoi diff / mise check", p),
-        kv("Enter / p", "Themes: apply selected theme / dry-run diff", p),
+        kv("Space / R / r", "Network: toggle / restart / refresh & probe", p),
+        kv("x / m / e", "Network: reset SSH mux / privacy mask / edit VPN", p),
+        kv("Space / R / e / a", "Host: toggle / reload / edit config / dotfiles sync", p),
         kv("Enter / x / S", "Agents: jail dry-run / skills", p),
         kv("U / u / f", "Toolchain: upgrade dry-run / fetch outdated / fetch sync", p),
-        kv("Space / R / e / a", "Host: toggle / reload / edit config / dotfiles sync", p),
+        kv("Enter / p", "Themes: apply selected theme / dry-run diff", p),
         kv("? / Esc / q", "Close help / Clear filter / Quit", p),
     ];
     let modal = Paragraph::new(lines)

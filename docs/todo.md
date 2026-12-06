@@ -5,7 +5,7 @@ working. Delete an entry once it is done; git keeps the history.
 
 ## Remote Wayland PDF preview over WireGuard (`waypipe` + Zathura)
 
-Checked on 2026-12-06. The L3 WireGuard mesh (`dotfiles host wg`, kernel `wg0` on `laptop` and `workstation` via `imrl` hub) is active with `workstation` targeting `100.64.0.2` directly. Layer remote LaTeX PDF preview on top:
+Checked on 2026-12-06. The L3 WireGuard mesh (`dotfiles network wg`, kernel `wg0` on `laptop` and `workstation` via `imrl` hub) is active with `workstation` targeting `100.64.0.2` directly. Layer remote LaTeX PDF preview on top:
 
 - **Display transport (`waypipe` + SSH)**: Keep interactive `ssh` delegating to
   `kitten ssh` (preserving remote-CWD splits, `kitty-scrollback.nvim`, and Kitty

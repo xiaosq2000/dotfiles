@@ -1,69 +1,78 @@
 use crate::model::{FullSnapshot, ThemeSpec};
+use crate::network::{InterfaceRateState, LatencySeries, ProbeUpdate, read_proc_net_dev};
 use crate::tui::theme::TuiTheme;
 use crate::ui::Glyphs;
 use ratatui::layout::Rect;
+use std::collections::BTreeMap;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Overview,
-    Themes,
+    Network,
+    Host,
     Agents,
     Toolchain,
+    Themes,
     Machines,
-    Host,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Overview,
-        Tab::Themes,
+        Tab::Network,
+        Tab::Host,
         Tab::Agents,
         Tab::Toolchain,
+        Tab::Themes,
         Tab::Machines,
-        Tab::Host,
     ];
 
     pub fn number(self) -> &'static str {
         match self {
             Tab::Overview => "1",
-            Tab::Themes => "2",
-            Tab::Agents => "3",
-            Tab::Toolchain => "4",
-            Tab::Machines => "5",
-            Tab::Host => "6",
+            Tab::Network => "2",
+            Tab::Host => "3",
+            Tab::Agents => "4",
+            Tab::Toolchain => "5",
+            Tab::Themes => "6",
+            Tab::Machines => "7",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Overview => "Overview",
-            Tab::Themes => "Themes",
+            Tab::Network => "Network",
+            Tab::Host => "Host",
             Tab::Agents => "Agents",
             Tab::Toolchain => "Toolchain",
+            Tab::Themes => "Themes",
             Tab::Machines => "Machines",
-            Tab::Host => "Host",
         }
     }
 
     pub fn icon(self, g: Glyphs) -> &'static str {
         match self {
             Tab::Overview => g.tab_overview,
-            Tab::Themes => g.tab_themes,
+            Tab::Network => g.tab_network,
+            Tab::Host => g.tab_host,
             Tab::Agents => g.tab_agents,
             Tab::Toolchain => g.tab_toolchain,
+            Tab::Themes => g.tab_themes,
             Tab::Machines => g.tab_machines,
-            Tab::Host => g.tab_host,
         }
     }
 
     pub fn index(self) -> usize {
         match self {
             Tab::Overview => 0,
-            Tab::Themes => 1,
-            Tab::Agents => 2,
-            Tab::Toolchain => 3,
-            Tab::Machines => 4,
-            Tab::Host => 5,
+            Tab::Network => 1,
+            Tab::Host => 2,
+            Tab::Agents => 3,
+            Tab::Toolchain => 4,
+            Tab::Themes => 5,
+            Tab::Machines => 6,
         }
     }
 
@@ -108,16 +117,23 @@ pub enum HostControlKind {
     Dgpu,
     Battery,
     Refresh,
-    Tunnel,
+    Logid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkItemKind {
+    LocalHost,
     Vpn,
     Wg,
-    Logid,
+    Tunnel,
+    Peer(String),
 }
 
 pub struct App {
     pub snapshot: FullSnapshot,
     pub tab: Tab,
     pub overview_idx: usize,
+    pub network_idx: usize,
     pub theme_idx: usize,
     pub agent_idx: usize,
     pub toolchain_idx: usize,
@@ -127,12 +143,20 @@ pub struct App {
     pub inspector_max_scroll: u16,
     pub visible_tab_bounds: Vec<(Tab, u16, u16)>,
     pub inspector_rect: Rect,
+    pub topology_rect: Rect,
     pub toolchain_filter: String,
     pub filter_active: bool,
     pub themes: Vec<ThemeListItem>,
     pub toolchain_rows: Vec<ToolchainRow>,
     pub machine_names: Vec<String>,
     pub host_controls: Vec<HostControlKind>,
+    pub network_items: Vec<NetworkItemKind>,
+    pub latency_history: BTreeMap<String, LatencySeries>,
+    pub iface_rates: BTreeMap<String, InterfaceRateState>,
+    pub mask_ips: bool,
+    pub probe_in_flight: bool,
+    pub last_probe_at: Option<Instant>,
+    pub last_rate_at: Option<Instant>,
     pub glyphs: Glyphs,
     pub has_nerd_icons: bool,
     pub refreshing: bool,
@@ -153,6 +177,7 @@ impl App {
             snapshot,
             tab: Tab::Overview,
             overview_idx: 0,
+            network_idx: 0,
             theme_idx: 0,
             agent_idx: 0,
             toolchain_idx: 0,
@@ -162,12 +187,20 @@ impl App {
             inspector_max_scroll: 0,
             visible_tab_bounds: Vec::new(),
             inspector_rect: Rect::default(),
+            topology_rect: Rect::default(),
             toolchain_filter: String::new(),
             filter_active: false,
             themes: Vec::new(),
             toolchain_rows: Vec::new(),
             machine_names: Vec::new(),
             host_controls: Vec::new(),
+            network_items: Vec::new(),
+            latency_history: BTreeMap::new(),
+            iface_rates: BTreeMap::new(),
+            mask_ips: false,
+            probe_in_flight: false,
+            last_probe_at: None,
+            last_rate_at: None,
             glyphs,
             has_nerd_icons,
             refreshing: false,
@@ -321,15 +354,6 @@ impl App {
         if h.refresh.is_some() {
             controls.push(HostControlKind::Refresh);
         }
-        if h.tunnel.is_some() {
-            controls.push(HostControlKind::Tunnel);
-        }
-        if h.vpn.is_some() {
-            controls.push(HostControlKind::Vpn);
-        }
-        if h.wg.is_some() {
-            controls.push(HostControlKind::Wg);
-        }
         if h.logid.is_some() {
             controls.push(HostControlKind::Logid);
         }
@@ -338,6 +362,114 @@ impl App {
             self.host_idx = self.host_idx.min(self.host_controls.len() - 1);
         } else {
             self.host_idx = 0;
+        }
+
+        let net = &self.snapshot.network;
+        let mut net_items = vec![NetworkItemKind::LocalHost];
+        if net.vpn.is_some() {
+            net_items.push(NetworkItemKind::Vpn);
+        }
+        if net.wg.is_some() {
+            net_items.push(NetworkItemKind::Wg);
+        }
+        if net.tunnel.is_some() {
+            net_items.push(NetworkItemKind::Tunnel);
+        }
+        for p in &net.peers {
+            net_items.push(NetworkItemKind::Peer(p.name.clone()));
+        }
+        self.network_items = net_items;
+        if !self.network_items.is_empty() {
+            self.network_idx = self.network_idx.min(self.network_items.len() - 1);
+        } else {
+            self.network_idx = 0;
+        }
+
+        let now = Instant::now();
+        for iface in &net.underlay.interfaces {
+            self.iface_rates
+                .entry(iface.name.clone())
+                .or_insert_with(|| InterfaceRateState::new(iface.rx_bytes, iface.tx_bytes, now));
+        }
+        if let Some(vs) = &net.vpn
+            && let Some(e) = vs.entries.first()
+            && let Some(ms) = e.rtt_ms
+        {
+            let series = self.latency_history.entry("vpn".to_string()).or_default();
+            if series.samples.is_empty() {
+                series.push(Some(ms as f64));
+            }
+        }
+        for p in &net.peers {
+            if let Some(ms) = p.rtt_ms {
+                let series = self.latency_history.entry(p.name.clone()).or_default();
+                if series.samples.is_empty() {
+                    series.push(Some(ms));
+                }
+            }
+        }
+    }
+
+    pub fn sample_interface_rates(&mut self) {
+        let now = Instant::now();
+        let counters = read_proc_net_dev();
+        for iface in &mut self.snapshot.network.underlay.interfaces {
+            if let Some(c) = counters.get(&iface.name) {
+                iface.rx_bytes = c.rx_bytes;
+                iface.tx_bytes = c.tx_bytes;
+                self.iface_rates
+                    .entry(iface.name.clone())
+                    .and_modify(|st| st.update(c.rx_bytes, c.tx_bytes, now))
+                    .or_insert_with(|| InterfaceRateState::new(c.rx_bytes, c.tx_bytes, now));
+            }
+        }
+        self.last_rate_at = Some(now);
+    }
+
+    pub fn apply_probe_update(&mut self, upd: ProbeUpdate) {
+        self.probe_in_flight = false;
+        self.last_probe_at = Some(Instant::now());
+        for (key, rtt) in upd.rtts {
+            self.latency_history.entry(key.clone()).or_default().push(rtt);
+            if let Some(peer) = self
+                .snapshot
+                .network
+                .peers
+                .iter_mut()
+                .find(|p| p.name == key)
+            {
+                peer.rtt_ms = rtt;
+            }
+        }
+        for peer in &mut self.snapshot.network.peers {
+            if let Some(mux) = upd.mux_states.get(&peer.name) {
+                peer.mux_state = mux.clone();
+            }
+            if let Some(pids) = upd.mosh_by_peer.get(&peer.name) {
+                peer.mosh_pids = pids.clone();
+            }
+        }
+        if let Some(vs) = &mut self.snapshot.network.vpn
+            && let Some(e) = vs.entries.first_mut()
+        {
+            if let Some(st) = upd.vpn_state {
+                e.state = st;
+            }
+            if upd.vpn_transport.is_some() {
+                e.transport = upd.vpn_transport;
+            }
+            if let Some(ms) = upd.vpn_rtt_ms {
+                e.rtt_ms = Some(ms);
+                self.latency_history
+                    .entry("vpn".to_string())
+                    .or_default()
+                    .push(Some(ms as f64));
+            }
+        }
+        if let Some(active) = upd.wg_active
+            && let Some(wg) = &mut self.snapshot.network.wg
+        {
+            wg.active = active;
         }
     }
 
@@ -421,6 +553,9 @@ impl App {
         self.inspector_scroll = 0;
         match self.tab {
             Tab::Overview => self.overview_idx = (self.overview_idx + 1) % 6,
+            Tab::Network if !self.network_items.is_empty() => {
+                self.network_idx = (self.network_idx + 1) % self.network_items.len();
+            }
             Tab::Themes if !self.themes.is_empty() => {
                 self.theme_idx = (self.theme_idx + 1) % self.themes.len();
             }
@@ -445,6 +580,10 @@ impl App {
         self.inspector_scroll = 0;
         match self.tab {
             Tab::Overview => self.overview_idx = (self.overview_idx + 5) % 6,
+            Tab::Network if !self.network_items.is_empty() => {
+                let n = self.network_items.len();
+                self.network_idx = (self.network_idx + n - 1) % n;
+            }
             Tab::Themes if !self.themes.is_empty() => {
                 self.theme_idx = (self.theme_idx + self.themes.len() - 1) % self.themes.len();
             }
@@ -474,6 +613,18 @@ impl App {
             .iter()
             .find(|&&(_, start, end)| col >= start && col < end)
             .map(|&(tab, _, _)| tab)
+    }
+
+    pub fn selected_peer_has_mux(&self) -> bool {
+        let Some(NetworkItemKind::Peer(name)) = self.network_items.get(self.network_idx) else {
+            return false;
+        };
+        self.snapshot
+            .network
+            .peers
+            .iter()
+            .find(|p| p.name == *name)
+            .is_some_and(|p| p.mux_state != crate::network::MuxState::None)
     }
 
     pub fn scroll_inspector_down(&mut self, lines: u16) {

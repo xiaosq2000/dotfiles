@@ -7,7 +7,7 @@
 # encrypted machines skill. Filesystem paths below are the deliberate exception
 # deliberate exception: cache locations must work before an age key exists.
 #
-# Checked on 2026-11-29.
+# Checked on 2026-12-06.
 
 ################################################################################
 # Fields
@@ -26,11 +26,10 @@
 #                          `ssh-tunnel@<target>.service` (connecting to
 #                          `Host tunnel-<target>` in `~/.ssh/config`)
 #   vpns                   campus SSL VPN profile ids from `.chezmoidata/vpns.toml`
-#                          available on this host via `dotfiles host vpn` and
+#                          available on this host via `dotfiles network vpn` and
 #                          supervised when active by `vpn@<id>.service`
-#   wg                     whether this host participates in the userspace
-#                          sing-box WireGuard mesh via `wg.service` and
-#                          `dotfiles host wg`
+#   wg                     whether this host participates in the L3 WireGuard
+#                          mesh via `wg.service` and `dotfiles network wg`
 #   virtual                true for non-host fallback/CI profiles (`generic`,
 #                          `container`); grouped separately in the dotfiles TUI
 #   docs                   the machine's page, relative to $HOME; present only
