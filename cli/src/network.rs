@@ -795,6 +795,22 @@ fn expand_tilde(path: &str) -> String {
     }
 }
 
+fn run_ssh_passive(args: &[&str]) -> (i32, String, String) {
+    match Command::new("ssh")
+        .args(args)
+        .env("DOTFILES_VPN_AUTO", "0")
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(out) => (
+            out.status.code().unwrap_or(1),
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ),
+        Err(err) => (127, String::new(), err.to_string()),
+    }
+}
+
 fn resolve_ssh_config(alias: &str) -> Option<SshHostConfig> {
     which("ssh")?;
     let cfg_path = home_dir().join(".ssh/config");
@@ -802,7 +818,7 @@ fn resolve_ssh_config(alias: &str) -> Option<SshHostConfig> {
         return None;
     }
     let cfg_str = cfg_path.to_string_lossy().into_owned();
-    let (rc, out, _) = run_capture("ssh", &["-F", &cfg_str, "-G", alias]);
+    let (rc, out, _) = run_ssh_passive(&["-F", &cfg_str, "-G", alias]);
     if rc != 0 || out.is_empty() {
         return None;
     }
@@ -836,13 +852,13 @@ fn is_private_or_mesh_ipv4(ip: Ipv4Addr) -> bool {
         || o[0] == 127
 }
 
-fn run_command_with_timeout(
-    prog: &str,
+fn run_ssh_passive_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Option<(i32, String, String)> {
-    let mut child = Command::new(prog)
+    let mut child = Command::new("ssh")
         .args(args)
+        .env("DOTFILES_VPN_AUTO", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -893,8 +909,7 @@ pub fn inspect_control_socket(alias: &str, control_path: &str) -> MuxState {
         return MuxState::None;
     }
     let cp_opt = format!("ControlPath={control_path}");
-    match run_command_with_timeout(
-        "ssh",
+    match run_ssh_passive_with_timeout(
         &["-o", "BatchMode=yes", "-o", &cp_opt, "-O", "check", alias],
         MUX_CHECK_TIMEOUT,
     ) {
@@ -912,8 +927,7 @@ pub fn clean_mux_socket(alias: &str, control_path: &str, force_alive: bool) -> M
         MuxState::Alive { .. } if !force_alive => MuxCleanResult::SkippedAlive,
         MuxState::Alive { .. } => {
             let cp_opt = format!("ControlPath={control_path}");
-            let _ = run_command_with_timeout(
-                "ssh",
+            let _ = run_ssh_passive_with_timeout(
                 &["-o", "BatchMode=yes", "-o", &cp_opt, "-O", "exit", alias],
                 MUX_EXIT_TIMEOUT,
             );
@@ -1141,6 +1155,131 @@ pub fn collect_tunnel(configured_tunnels: &[String]) -> Option<TunnelStatus> {
     })
 }
 
+fn collect_peer_one(
+    name: &str,
+    wg_topo: Option<&WgTopologySummary>,
+    wg_active: bool,
+    hub_name: &str,
+    vpn_on: bool,
+    mosh_sessions: &[MoshSession],
+) -> Option<PeerStatus> {
+    let ssh_cfg = resolve_ssh_config(name);
+    let wg_ip = wg_topo.and_then(|t| t.peers.get(name)).map(|p| p.ip.clone());
+
+    let Some(cfg) = ssh_cfg else {
+        // In containers or hosts without SSH config, include WG peer only if topology is loaded.
+        let ip = wg_ip?;
+        let mut peer = PeerStatus {
+            name: name.to_string(),
+            alias: name.to_string(),
+            hostname: ip.clone(),
+            port: 22,
+            proxy_jump: None,
+            route_kind: if wg_active {
+                "wg0".to_string()
+            } else {
+                "unknown".to_string()
+            },
+            route_detail: if wg_active {
+                format!("wg0 ({ip})")
+            } else {
+                "wg0 off".to_string()
+            },
+            fallback_alias: None,
+            wg_address: Some(ip.clone()),
+            probe_ip: wg_active.then_some(ip),
+            is_campus: true,
+            rtt_ms: None,
+            control_path: None,
+            mux_state: MuxState::None,
+            mosh_pids: Vec::new(),
+        };
+        peer.mosh_pids = match_mosh_pids(&peer, mosh_sessions);
+        return Some(peer);
+    };
+
+    let parsed_ip = cfg.hostname.parse::<Ipv4Addr>().ok();
+    let is_wg_target = wg_ip
+        .as_deref()
+        .is_some_and(|wip| wip == cfg.hostname)
+        || parsed_ip.is_some_and(|ip| ip.octets()[0] == 100 && ip.octets()[1] == 64);
+
+    let (route_kind, route_detail, probe_ip, is_campus) = if let Some(jump) = &cfg.proxy_jump {
+        (
+            "ssh-tunnel".to_string(),
+            format!("via {jump} (:{})", cfg.port),
+            None,
+            true,
+        )
+    } else if is_wg_target {
+        let detail = if wg_active {
+            if name == hub_name {
+                "wg0 hub".to_string()
+            } else {
+                format!("wg0 via {hub_name}")
+            }
+        } else {
+            "wg0 down".to_string()
+        };
+        (
+            "wg0".to_string(),
+            detail,
+            wg_active.then(|| cfg.hostname.clone()),
+            true,
+        )
+    } else if let Some(ip) = parsed_ip {
+        let campus = is_private_or_mesh_ipv4(ip);
+        let dev = ip_route_dev(&cfg.hostname);
+        let (kind, detail) = match dev.as_deref() {
+            Some(d) if d.starts_with("vpn") || d.starts_with("tun") => {
+                ("vpn0".to_string(), format!("{d} tunnel"))
+            }
+            Some(d) if d.starts_with("wg") => ("wg0".to_string(), format!("{d} mesh")),
+            Some(d) if campus => ("campus-lan".to_string(), format!("campus LAN ({d})")),
+            Some(d) => ("wan".to_string(), format!("WAN ({d})")),
+            None if campus && vpn_on => ("vpn0".to_string(), "vpn0".to_string()),
+            None if campus => ("campus-lan".to_string(), "campus".to_string()),
+            None => ("wan".to_string(), "WAN".to_string()),
+        };
+        (kind, detail, Some(cfg.hostname.clone()), campus)
+    } else {
+        ("unknown".to_string(), cfg.hostname.clone(), None, false)
+    };
+
+    let fallback_alias = if name != hub_name && is_campus {
+        let fb = format!("{name}-{hub_name}");
+        resolve_ssh_config(&fb).map(|_| fb)
+    } else {
+        None
+    };
+
+    let mux_state = cfg
+        .control_path
+        .as_deref()
+        .map(|cp| inspect_control_socket(name, cp))
+        .unwrap_or(MuxState::None);
+
+    let mut peer = PeerStatus {
+        name: name.to_string(),
+        alias: name.to_string(),
+        hostname: cfg.hostname,
+        port: cfg.port,
+        proxy_jump: cfg.proxy_jump,
+        route_kind,
+        route_detail,
+        fallback_alias,
+        wg_address: wg_ip,
+        probe_ip,
+        is_campus,
+        rtt_ms: None,
+        control_path: cfg.control_path,
+        mux_state,
+        mosh_pids: Vec::new(),
+    };
+    peer.mosh_pids = match_mosh_pids(&peer, mosh_sessions);
+    Some(peer)
+}
+
 fn collect_peers(
     candidates: &[String],
     wg_topo: Option<&WgTopologySummary>,
@@ -1152,127 +1291,20 @@ fn collect_peers(
     let hub_name = wg_topo.map(|t| t.hub.as_str()).unwrap_or(wg::DEFAULT_HUB);
     let vpn_on = vpn_report.is_some_and(|v| v.entries.iter().any(|e| e.state == "on"));
 
-    let mut peers = Vec::new();
-    for name in candidates {
-        let ssh_cfg = resolve_ssh_config(name);
-        let wg_ip = wg_topo
-            .and_then(|t| t.peers.get(name))
-            .map(|p| p.ip.clone());
-
-        let Some(cfg) = ssh_cfg else {
-            // In containers or hosts without SSH config, include WG peer only if topology is loaded.
-            if let Some(ip) = wg_ip {
-                let mut peer = PeerStatus {
-                    name: name.clone(),
-                    alias: name.clone(),
-                    hostname: ip.clone(),
-                    port: 22,
-                    proxy_jump: None,
-                    route_kind: if wg_active {
-                        "wg0".to_string()
-                    } else {
-                        "unknown".to_string()
-                    },
-                    route_detail: if wg_active {
-                        format!("wg0 ({ip})")
-                    } else {
-                        "wg0 off".to_string()
-                    },
-                    fallback_alias: None,
-                    wg_address: Some(ip.clone()),
-                    probe_ip: wg_active.then_some(ip),
-                    is_campus: true,
-                    rtt_ms: None,
-                    control_path: None,
-                    mux_state: MuxState::None,
-                    mosh_pids: Vec::new(),
-                };
-                peer.mosh_pids = match_mosh_pids(&peer, mosh_sessions);
-                peers.push(peer);
-            }
-            continue;
-        };
-
-        let fallback_alias = {
-            let fb = format!("{name}-{hub_name}");
-            resolve_ssh_config(&fb).map(|_| fb)
-        };
-
-        let parsed_ip = cfg.hostname.parse::<Ipv4Addr>().ok();
-        let is_wg_target = wg_ip
-            .as_deref()
-            .is_some_and(|wip| wip == cfg.hostname)
-            || parsed_ip.is_some_and(|ip| ip.octets()[0] == 100 && ip.octets()[1] == 64);
-
-        let (route_kind, route_detail, probe_ip, is_campus) = if let Some(jump) = &cfg.proxy_jump {
-            (
-                "ssh-tunnel".to_string(),
-                format!("via {jump} (:{})", cfg.port),
-                None,
-                true,
-            )
-        } else if is_wg_target {
-            let detail = if wg_active {
-                if name == hub_name {
-                    "wg0 hub".to_string()
-                } else {
-                    format!("wg0 via {hub_name}")
-                }
-            } else {
-                "wg0 down".to_string()
-            };
-            (
-                "wg0".to_string(),
-                detail,
-                wg_active.then(|| cfg.hostname.clone()),
-                true,
-            )
-        } else if let Some(ip) = parsed_ip {
-            let campus = is_private_or_mesh_ipv4(ip);
-            let dev = ip_route_dev(&cfg.hostname);
-            let (kind, detail) = match dev.as_deref() {
-                Some(d) if d.starts_with("vpn") || d.starts_with("tun") => {
-                    ("vpn0".to_string(), format!("{d} tunnel"))
-                }
-                Some(d) if d.starts_with("wg") => ("wg0".to_string(), format!("{d} mesh")),
-                Some(d) if campus => ("campus-lan".to_string(), format!("campus LAN ({d})")),
-                Some(d) => ("wan".to_string(), format!("WAN ({d})")),
-                None if campus && vpn_on => ("vpn0".to_string(), "vpn0".to_string()),
-                None if campus => ("campus-lan".to_string(), "campus".to_string()),
-                None => ("wan".to_string(), "WAN".to_string()),
-            };
-            (kind, detail, Some(cfg.hostname.clone()), campus)
-        } else {
-            ("unknown".to_string(), cfg.hostname.clone(), None, false)
-        };
-
-        let mux_state = cfg
-            .control_path
-            .as_deref()
-            .map(|cp| inspect_control_socket(name, cp))
-            .unwrap_or(MuxState::None);
-
-        let mut peer = PeerStatus {
-            name: name.clone(),
-            alias: name.clone(),
-            hostname: cfg.hostname,
-            port: cfg.port,
-            proxy_jump: cfg.proxy_jump,
-            route_kind,
-            route_detail,
-            fallback_alias,
-            wg_address: wg_ip,
-            probe_ip,
-            is_campus,
-            rtt_ms: None,
-            control_path: cfg.control_path,
-            mux_state,
-            mosh_pids: Vec::new(),
-        };
-        peer.mosh_pids = match_mosh_pids(&peer, mosh_sessions);
-        peers.push(peer);
-    }
-    peers
+    thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .iter()
+            .map(|name| {
+                scope.spawn(move || {
+                    collect_peer_one(name, wg_topo, wg_active, hub_name, vpn_on, mosh_sessions)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    })
 }
 
 pub fn collect_report(
@@ -1284,19 +1316,34 @@ pub fn collect_report(
     peer_candidates: &[String],
     live_probe: bool,
 ) -> NetworkReport {
-    let tunnel = collect_tunnel(tunnels);
-    let vpn = vpn::collect_vpn(vpns, vpn_catalog, live_probe);
-    let wg = wg::collect_wg(machine, wg_enabled, vpns, live_probe);
-    let wg_topology = load_wg_topology_summary();
-    let underlay = collect_underlay(vpn.as_ref());
-    let mosh_sessions = scan_mosh_clients();
-    let mut peers = collect_peers(
-        peer_candidates,
-        wg_topology.as_ref(),
-        wg.as_ref(),
-        vpn.as_ref(),
-        &mosh_sessions,
-    );
+    let (tunnel, vpn, wg, wg_topology, mosh_sessions) = thread::scope(|scope| {
+        let h_tun = scope.spawn(|| collect_tunnel(tunnels));
+        let h_vpn = scope.spawn(|| vpn::collect_vpn(vpns, vpn_catalog, live_probe));
+        let h_wg = scope.spawn(|| wg::collect_wg(machine, wg_enabled, vpns, live_probe));
+        let h_topo = scope.spawn(load_wg_topology_summary);
+        let h_mosh = scope.spawn(scan_mosh_clients);
+        (
+            h_tun.join().ok().flatten(),
+            h_vpn.join().ok().flatten(),
+            h_wg.join().ok().flatten(),
+            h_topo.join().ok().flatten(),
+            h_mosh.join().unwrap_or_default(),
+        )
+    });
+    let (underlay, mut peers) = thread::scope(|scope| {
+        let vpn_ref = vpn.as_ref();
+        let wg_ref = wg.as_ref();
+        let topo_ref = wg_topology.as_ref();
+        let mosh_ref = &mosh_sessions;
+        let h_underlay = scope.spawn(move || collect_underlay(vpn_ref));
+        let h_peers = scope.spawn(move || {
+            collect_peers(peer_candidates, topo_ref, wg_ref, vpn_ref, mosh_ref)
+        });
+        (
+            h_underlay.join().unwrap_or_default(),
+            h_peers.join().unwrap_or_default(),
+        )
+    });
 
     if live_probe {
         let skip_campus = underlay.mode == "off-campus";
@@ -1319,6 +1366,179 @@ pub fn collect_report(
 
     NetworkReport {
         machine: machine.to_string(),
+        underlay,
+        vpn,
+        wg,
+        wg_topology,
+        tunnel,
+        peers,
+    }
+}
+
+fn collect_underlay_bootstrap(vpn: Option<&VpnStatusReport>) -> UnderlayStatus {
+    let counters = read_proc_net_dev();
+    let default_iface = fs::read_to_string("/proc/net/route")
+        .ok()
+        .and_then(|txt| parse_default_physical_iface(&txt));
+
+    let mut chosen: Vec<(String, &'static str)> = Vec::new();
+    if let Some(def) = &default_iface {
+        chosen.push((def.clone(), "physical"));
+    }
+    for name in counters.keys() {
+        if (name.starts_with("vpn") || name.starts_with("tun"))
+            && read_iface_up(name)
+            && !chosen.iter().any(|(n, _)| n == name)
+        {
+            chosen.push((name.clone(), "vpn"));
+        }
+    }
+    for name in counters.keys() {
+        if name.starts_with("wg")
+            && read_iface_up(name)
+            && !chosen.iter().any(|(n, _)| n == name)
+        {
+            chosen.push((name.clone(), "wg"));
+        }
+    }
+
+    let interfaces: Vec<InterfaceInfo> = chosen
+        .into_iter()
+        .map(|(name, kind)| {
+            let bytes = counters.get(&name).copied().unwrap_or_default();
+            InterfaceInfo {
+                ipv4: None,
+                mtu: read_iface_mtu(&name),
+                up: read_iface_up(&name),
+                rx_bytes: bytes.rx_bytes,
+                tx_bytes: bytes.tx_bytes,
+                name,
+                kind: kind.to_string(),
+            }
+        })
+        .collect();
+
+    let vpn_on = vpn.is_some_and(|v| v.entries.iter().any(|e| e.state == "on"));
+    let vpn_standby = vpn.is_some_and(|v| v.entries.iter().any(|e| e.state == "standby"));
+    let mode = if default_iface.is_none() && interfaces.is_empty() {
+        "offline"
+    } else if vpn_on {
+        "vpn"
+    } else if vpn_standby {
+        "campus-lan"
+    } else if vpn.is_some() {
+        "off-campus"
+    } else if default_iface.is_some() {
+        "direct"
+    } else {
+        "unknown"
+    }
+    .to_string();
+
+    UnderlayStatus {
+        mode,
+        default_iface,
+        interfaces,
+    }
+}
+
+fn collect_tunnel_bootstrap(configured_tunnels: &[String]) -> Option<TunnelStatus> {
+    let user_systemd = home_dir().join(".config/systemd/user");
+    let template_present = user_systemd.join(TUNNEL_TEMPLATE_UNIT).is_file();
+    let wants_dir = user_systemd.join("default.target.wants");
+    let targets: BTreeSet<String> = configured_tunnels.iter().cloned().collect();
+    if !template_present && targets.is_empty() {
+        return None;
+    }
+    let entries = targets
+        .into_iter()
+        .map(|target| {
+            let unit = tunnel_unit_name(&target);
+            let enabled = fs::symlink_metadata(wants_dir.join(&unit)).is_ok();
+            TunnelEntry {
+                target,
+                unit,
+                active: false,
+                service_state: "checking".to_string(),
+                enabled,
+            }
+        })
+        .collect();
+    Some(TunnelStatus {
+        template_present,
+        entries,
+    })
+}
+
+/// Zero-subprocess bootstrap network report for instant TUI first paint (<2 ms).
+/// Uses only `/proc`, `/sys`, local unit/topology files, and runtime JSON state.
+pub fn collect_bootstrap_report(data: Option<&ChezmoiData>) -> NetworkReport {
+    let Some(d) = data else {
+        return NetworkReport::default();
+    };
+    let inputs = inputs_from_data(d);
+    let vpn = vpn::collect_vpn_bootstrap(&inputs.vpns, &inputs.vpn_catalog);
+    let vpn_on = vpn
+        .as_ref()
+        .is_some_and(|v| v.entries.iter().any(|e| e.state == "on"));
+    let wg = wg::collect_wg_bootstrap(&inputs.machine, inputs.wg, &inputs.vpns, vpn_on);
+    let wg_topology = load_wg_topology_summary();
+    let tunnel = collect_tunnel_bootstrap(&inputs.tunnels);
+    let underlay = collect_underlay_bootstrap(vpn.as_ref());
+    let wg_active = wg.as_ref().is_some_and(|w| w.active);
+    let hub_name = wg_topology
+        .as_ref()
+        .map(|t| t.hub.as_str())
+        .unwrap_or(wg::DEFAULT_HUB);
+    let ssh_present = home_dir().join(".ssh/config").is_file();
+
+    let mut peers = Vec::new();
+    for name in &inputs.peer_candidates {
+        let wg_ip = wg_topology
+            .as_ref()
+            .and_then(|t| t.peers.get(name))
+            .map(|p| p.ip.clone());
+        if !ssh_present && wg_ip.is_none() {
+            continue;
+        }
+        let is_campus = name != "vps";
+        let (route_kind, route_detail) = if wg_ip.is_some() && name != hub_name {
+            (
+                "wg0".to_string(),
+                if wg_active {
+                    format!("wg0 via {hub_name}")
+                } else {
+                    "wg0 down".to_string()
+                },
+            )
+        } else if !is_campus {
+            ("wan".to_string(), "WAN".to_string())
+        } else if vpn_on {
+            ("vpn0".to_string(), "vpn0".to_string())
+        } else {
+            ("campus-lan".to_string(), "campus".to_string())
+        };
+        peers.push(PeerStatus {
+            name: name.clone(),
+            alias: name.clone(),
+            hostname: wg_ip.clone().unwrap_or_default(),
+            port: 22,
+            proxy_jump: None,
+            route_kind,
+            route_detail,
+            fallback_alias: None,
+            wg_address: wg_ip,
+            probe_ip: None,
+            is_campus,
+            rtt_ms: None,
+            control_path: None,
+            mux_state: MuxState::None,
+            mosh_pids: Vec::new(),
+        });
+    }
+
+    NetworkReport {
+        machine: inputs.machine,
         underlay,
         vpn,
         wg,

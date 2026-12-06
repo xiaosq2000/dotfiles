@@ -3366,6 +3366,122 @@ pub fn collect_vpn(
     })
 }
 
+fn vpn_sysfs_iface_up() -> bool {
+    let Ok(entries) = fs::read_dir("/sys/class/net") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("vpn") || name.starts_with("tun")) {
+            continue;
+        }
+        let dir = entry.path();
+        if let Ok(st) = fs::read_to_string(dir.join("operstate"))
+            && st.trim() == "up"
+        {
+            return true;
+        }
+        if let Ok(flags) = fs::read_to_string(dir.join("flags"))
+            && let Ok(val) =
+                u32::from_str_radix(flags.trim().trim_start_matches("0x").trim_start_matches("0X"), 16)
+            && (val & 0x1) != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Zero-subprocess bootstrap VPN status for instant TUI first paint.
+/// Reads only local unit presence, `/sys/class/net`, `/proc/net/udp`, and the
+/// supervisor runtime JSON; live NetworkManager / systemd state hydrates asynchronously.
+pub(crate) fn collect_vpn_bootstrap(
+    configured_vpns: &[String],
+    catalog: &BTreeMap<String, VpnProfileSpec>,
+) -> Option<VpnStatusReport> {
+    let home = home_dir();
+    let paths = VpnPaths::from_env();
+    let template_present = home
+        .join(".config/systemd/user")
+        .join(VPN_TEMPLATE_UNIT)
+        .is_file();
+    if !template_present && configured_vpns.is_empty() {
+        return None;
+    }
+
+    let mut merged_catalog = builtin_catalog();
+    for (k, v) in catalog {
+        merged_catalog.insert(k.clone(), v.clone());
+    }
+
+    let openconnect_plugin = openconnect_plugin_present();
+    let iface_up = vpn_sysfs_iface_up();
+    let now = now_epoch();
+
+    let entries = configured_vpns
+        .iter()
+        .map(|id| {
+            let resolved = resolve_profile(id, &merged_catalog).unwrap_or(ResolvedVpnProfile {
+                id: id.clone(),
+                name: id.clone(),
+                provider: VpnProviderKind::IvantiPulse,
+                portal: String::new(),
+                campus_ssh_host: String::new(),
+                allow_stored_credentials: false,
+            });
+            let rt = read_runtime_state(&paths, id);
+            let rt_fresh = now.saturating_sub(rt.updated_epoch) <= RUNTIME_FRESH_SECS;
+            let state = if iface_up {
+                "on".to_string()
+            } else if rt_fresh && rt.phase == "standby" {
+                "standby".to_string()
+            } else if rt_fresh && matches!(rt.phase.as_str(), "retrying" | "waiting-network") {
+                "connecting".to_string()
+            } else if rt.phase == "needs-auth" {
+                "needs-auth".to_string()
+            } else {
+                "off".to_string()
+            };
+            let transport = if state == "on" {
+                Some(if detect_esp_udp_active() { "esp" } else { "tls" }.to_string())
+            } else {
+                None
+            };
+            let rtt_ms = if state == "on" && rt_fresh {
+                rt.rtt_ms
+            } else {
+                None
+            };
+            let credentials_hint = rt.credentials_stored.unwrap_or_else(|| {
+                paths.chrome_profile_dir(id).exists() || paths.legacy_um_profile_dir().exists()
+            });
+            VpnEntry {
+                id: id.clone(),
+                name: resolved.name,
+                provider: resolved.provider.as_str().to_string(),
+                portal: resolved.portal,
+                unit: vpn_unit_name(id),
+                state,
+                nm_state: iface_up.then(|| "activated".to_string()),
+                service_state: "checking".to_string(),
+                address: None,
+                rtt_ms,
+                transport,
+                credentials_hint,
+                detail: None,
+            }
+        })
+        .collect();
+
+    Some(VpnStatusReport {
+        template_present,
+        openconnect_plugin,
+        browser: None,
+        entries,
+    })
+}
+
 fn select_single_target(
     explicit: Option<&str>,
     configured: &[String],

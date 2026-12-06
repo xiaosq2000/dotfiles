@@ -1,7 +1,8 @@
 use crate::model::{
     AgentEntry, AgentsCheck, ChezmoiCheck, ChezmoiData, DEFAULT_SYSTEM_MANIFEST_PATH,
-    DoctorChecks, DoctorReport, FetchItemStatus, FullSnapshot, LooseKey, PolicyFile,
-    SecretsCheck, ShellGitCheck, SystemCheck, SystemPolicy, ToolchainCheck,
+    DoctorChecks, DoctorReport, FetchItemStatus, FullSnapshot, LooseKey, MachineSpec, PolicyFile,
+    SchemeSpec, SecretsCheck, ShellGitCheck, SystemCheck, SystemPolicy, ThemeSpec, ToolchainCheck,
+    VpnProfileSpec,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -9,6 +10,7 @@ use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 
 pub fn home_dir() -> PathBuf {
     env::var_os("HOME")
@@ -136,92 +138,6 @@ pub fn find_nested_chezmoidata(source_root: &Path) -> Vec<String> {
     walk(source_root, source_root, 0, &mut found);
     found.sort();
     found
-}
-
-fn check_chezmoi() -> (ChezmoiCheck, Option<ChezmoiData>) {
-    match load_chezmoi_data() {
-        Err(detail) => (
-            ChezmoiCheck {
-                status: "error".to_string(),
-                detail: Some(detail),
-                machine: None,
-                description: None,
-                theme: None,
-                bundles: Vec::new(),
-                sudo: false,
-                manage_system: false,
-                source_path: None,
-                drifted_count: 0,
-                drifted: Vec::new(),
-                nested_chezmoidata: Vec::new(),
-            },
-            None,
-        ),
-        Ok(data) => {
-            let m_info = data.machines.get(&data.machine);
-            let bundles = m_info.map(|m| m.bundles.clone()).unwrap_or_default();
-            let description = m_info.map(|m| m.description.clone()).unwrap_or_default();
-            let sudo = m_info.map(|m| m.sudo).unwrap_or(false);
-            let manage_system = m_info.map(|m| m.manage_system).unwrap_or(false);
-
-            let (src_rc, src_out, _) = run_capture("chezmoi", &["source-path"]);
-            let source_path = (src_rc == 0 && !src_out.is_empty()).then_some(src_out);
-            let nested_chezmoidata = source_path
-                .as_deref()
-                .map(|p| find_nested_chezmoidata(Path::new(p)))
-                .unwrap_or_default();
-            let (st_rc, st_out, _) =
-                run_capture("chezmoi", &["status", "--exclude", "externals"]);
-            let drifted: Vec<String> = if st_rc == 0 {
-                st_out
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(ToString::to_string)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let drifted_count = drifted.len();
-            let (status, detail) = if !nested_chezmoidata.is_empty() {
-                (
-                    "error".to_string(),
-                    Some(format!(
-                        "nested .chezmoidata inside source tree ({}) — move worktrees beside repo",
-                        nested_chezmoidata.join(", ")
-                    )),
-                )
-            } else if drifted_count == 0 {
-                ("ok".to_string(), None)
-            } else {
-                ("warn".to_string(), None)
-            };
-
-            let check = ChezmoiCheck {
-                status,
-                detail,
-                machine: Some(if data.machine.is_empty() {
-                    "unknown".to_string()
-                } else {
-                    data.machine.clone()
-                }),
-                description: Some(description),
-                theme: Some(if data.theme.is_empty() {
-                    "unknown".to_string()
-                } else {
-                    data.theme.clone()
-                }),
-                bundles,
-                sudo,
-                manage_system,
-                source_path,
-                drifted_count,
-                drifted: drifted.into_iter().take(20).collect(),
-                nested_chezmoidata,
-            };
-            (check, Some(data))
-        }
-    }
 }
 
 fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Option<PolicyFile>) {
@@ -1081,6 +997,584 @@ pub fn inspect_system_plan() -> Result<(SystemCheck, Option<String>, Option<Stri
     Ok((check_system(&chezmoi, Some(&data)), machine, theme))
 }
 
+fn strip_toml_inline_comment(raw: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return raw[..idx].trim(),
+            _ => {}
+        }
+    }
+    raw.trim()
+}
+
+fn parse_toml_string_val(raw: &str) -> Option<String> {
+    let v = strip_toml_inline_comment(raw);
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        let inner = &v[1..v.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return Some(out);
+    }
+    if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
+        return Some(v[1..v.len() - 1].to_string());
+    }
+    None
+}
+
+fn parse_toml_bool_val(raw: &str) -> Option<bool> {
+    match strip_toml_inline_comment(raw) {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
+    let v = strip_toml_inline_comment(raw);
+    let inner = v.strip_prefix('[')?.strip_suffix(']')?.trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            cur.push(ch);
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            cur.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_double = true;
+                cur.push(ch);
+            }
+            '\'' => {
+                in_single = true;
+                cur.push(ch);
+            }
+            ',' => {
+                if let Some(s) = parse_toml_string_val(cur.trim()) {
+                    out.push(s);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty()
+        && let Some(s) = parse_toml_string_val(cur.trim())
+    {
+        out.push(s);
+    }
+    Some(out)
+}
+
+fn parse_chezmoi_config_data(text: &str) -> (String, String) {
+    let mut section = String::new();
+    let mut machine = String::new();
+    let mut theme = String::new();
+    for raw in text.lines() {
+        let line = strip_toml_inline_comment(raw);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = sec.trim().to_string();
+            continue;
+        }
+        if section != "data" {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "machine" => {
+                if let Some(s) = parse_toml_string_val(v) {
+                    machine = s;
+                }
+            }
+            "theme" => {
+                if let Some(s) = parse_toml_string_val(v) {
+                    theme = s;
+                }
+            }
+            _ => {}
+        }
+    }
+    (machine, theme)
+}
+
+fn parse_machines_toml(text: &str) -> BTreeMap<String, MachineSpec> {
+    let mut machines: BTreeMap<String, MachineSpec> = BTreeMap::new();
+    let mut cur_host: Option<String> = None;
+    let mut in_pixi = false;
+    for raw in text.lines() {
+        let line = strip_toml_inline_comment(raw);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let sec = sec.trim();
+            if let Some(rest) = sec.strip_prefix("machines.") {
+                if let Some(host) = rest.strip_suffix(".pixi") {
+                    cur_host = Some(host.to_string());
+                    in_pixi = true;
+                } else if !rest.contains('.') {
+                    cur_host = Some(rest.to_string());
+                    in_pixi = false;
+                    machines.entry(rest.to_string()).or_default();
+                } else {
+                    cur_host = None;
+                    in_pixi = false;
+                }
+            } else {
+                cur_host = None;
+                in_pixi = false;
+            }
+            continue;
+        }
+        let Some(host) = cur_host.as_ref() else {
+            continue;
+        };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let spec = machines.entry(host.clone()).or_default();
+        if in_pixi {
+            match k.trim() {
+                "cacheDir" => {
+                    if let Some(s) = parse_toml_string_val(v) {
+                        spec.pixi.cache_dir = s;
+                    }
+                }
+                "detachedEnvironments" => {
+                    if let Some(s) = parse_toml_string_val(v) {
+                        spec.pixi.detached_environments = s;
+                    }
+                }
+                "repodataDir" => {
+                    if let Some(s) = parse_toml_string_val(v) {
+                        spec.pixi.repodata_dir = s;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match k.trim() {
+            "description" => {
+                if let Some(s) = parse_toml_string_val(v) {
+                    spec.description = s;
+                }
+            }
+            "bundles" => {
+                if let Some(arr) = parse_toml_string_array(v) {
+                    spec.bundles = arr;
+                }
+            }
+            "sudo" => {
+                if let Some(b) = parse_toml_bool_val(v) {
+                    spec.sudo = b;
+                }
+            }
+            "manageSystem" => {
+                if let Some(b) = parse_toml_bool_val(v) {
+                    spec.manage_system = b;
+                }
+            }
+            "tunnels" => {
+                if let Some(arr) = parse_toml_string_array(v) {
+                    spec.tunnels = arr;
+                }
+            }
+            "vpns" => {
+                if let Some(arr) = parse_toml_string_array(v) {
+                    spec.vpns = arr;
+                }
+            }
+            "wg" => {
+                if let Some(b) = parse_toml_bool_val(v) {
+                    spec.wg = b;
+                }
+            }
+            "virtual" => {
+                if let Some(b) = parse_toml_bool_val(v) {
+                    spec.is_virtual = b;
+                }
+            }
+            "docs" => {
+                if let Some(s) = parse_toml_string_val(v) {
+                    spec.docs = s;
+                }
+            }
+            _ => {}
+        }
+    }
+    machines
+}
+
+fn parse_vpns_toml(text: &str) -> BTreeMap<String, VpnProfileSpec> {
+    let mut vpns: BTreeMap<String, VpnProfileSpec> = BTreeMap::new();
+    let mut cur_id: Option<String> = None;
+    for raw in text.lines() {
+        let line = strip_toml_inline_comment(raw);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let sec = sec.trim();
+            if let Some(id) = sec.strip_prefix("vpns.")
+                && !id.contains('.')
+            {
+                cur_id = Some(id.to_string());
+                vpns.entry(id.to_string()).or_default();
+            } else {
+                cur_id = None;
+            }
+            continue;
+        }
+        let Some(id) = cur_id.as_ref() else {
+            continue;
+        };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let Some(val) = parse_toml_string_val(v) else {
+            continue;
+        };
+        let spec = vpns.entry(id.clone()).or_default();
+        match k.trim() {
+            "name" => spec.name = val,
+            "provider" => spec.provider = val,
+            "portal" => spec.portal = val,
+            "campus_ssh_host" => spec.campus_ssh_host = val,
+            "description" => spec.description = val,
+            _ => {}
+        }
+    }
+    vpns
+}
+
+fn parse_themes_toml(
+    text: &str,
+    schemes: &mut BTreeMap<String, SchemeSpec>,
+    themes: &mut BTreeMap<String, ThemeSpec>,
+) {
+    enum Section {
+        None,
+        Scheme(String),
+        Theme(String),
+        Starship(String),
+        Fzf(String),
+    }
+    let mut sec = Section::None;
+    for raw in text.lines() {
+        let line = strip_toml_inline_comment(raw);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(hdr) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let hdr = hdr.trim();
+            if let Some(name) = hdr.strip_prefix("schemes.")
+                && !name.contains('.')
+            {
+                schemes.entry(name.to_string()).or_default();
+                sec = Section::Scheme(name.to_string());
+            } else if let Some(rest) = hdr.strip_prefix("themes.") {
+                if let Some(slug) = rest.strip_suffix(".starship") {
+                    themes.entry(slug.to_string()).or_default();
+                    sec = Section::Starship(slug.to_string());
+                } else if let Some(slug) = rest.strip_suffix(".fzf") {
+                    themes.entry(slug.to_string()).or_default();
+                    sec = Section::Fzf(slug.to_string());
+                } else if !rest.contains('.') {
+                    themes.entry(rest.to_string()).or_default();
+                    sec = Section::Theme(rest.to_string());
+                } else {
+                    sec = Section::None;
+                }
+            } else {
+                sec = Section::None;
+            }
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let Some(val) = parse_toml_string_val(v) else {
+            continue;
+        };
+        let key = k.trim();
+        match &sec {
+            Section::Scheme(name) => {
+                if key == "description" {
+                    schemes.entry(name.clone()).or_default().description = val;
+                }
+            }
+            Section::Theme(slug) => {
+                let spec = themes.entry(slug.clone()).or_default();
+                match key {
+                    "scheme" => spec.scheme = val,
+                    "description" => spec.description = val,
+                    "appearance" => spec.appearance = val,
+                    _ => {}
+                }
+            }
+            Section::Starship(slug) => {
+                let sp = &mut themes.entry(slug.clone()).or_default().starship;
+                match key {
+                    "surface" => sp.surface = val,
+                    "error" => sp.error = val,
+                    "warn" => sp.warn = val,
+                    "accent" => sp.accent = val,
+                    "lang" => sp.lang = val,
+                    "vcs" => sp.vcs = val,
+                    "primary" => sp.primary = val,
+                    _ => {}
+                }
+            }
+            Section::Fzf(slug) => {
+                let fp = &mut themes.entry(slug.clone()).or_default().fzf;
+                match key {
+                    "fg" => fp.fg = val,
+                    "bg" => fp.bg = val,
+                    "hl" => fp.hl = val,
+                    "fgPlus" => fp.fg_plus = val,
+                    "bgPlus" => fp.bg_plus = val,
+                    "border" => fp.border = val,
+                    "header" => fp.header = val,
+                    "spinner" => fp.spinner = val,
+                    "info" => fp.info = val,
+                    "pointer" => fp.pointer = val,
+                    "marker" => fp.marker = val,
+                    "prompt" => fp.prompt = val,
+                    _ => {}
+                }
+            }
+            Section::None => {}
+        }
+    }
+}
+
+fn load_fast_chezmoi_bootstrap(home: &Path) -> (ChezmoiCheck, Option<ChezmoiData>) {
+    let cfg_path = xdg_config_home(home).join("chezmoi/chezmoi.toml");
+    let (machine, theme) = fs::read_to_string(&cfg_path)
+        .map(|txt| parse_chezmoi_config_data(&txt))
+        .unwrap_or_default();
+
+    let source_dir = xdg_data_home(home).join("chezmoi");
+    let source_path = source_dir
+        .is_dir()
+        .then(|| source_dir.to_string_lossy().into_owned());
+    let data_dir = source_dir.join(".chezmoidata");
+
+    let mut data = ChezmoiData {
+        machine: machine.clone(),
+        theme: theme.clone(),
+        ..Default::default()
+    };
+
+    if data_dir.is_dir() {
+        if let Ok(txt) = fs::read_to_string(data_dir.join("machines.toml")) {
+            data.machines = parse_machines_toml(&txt);
+        }
+        if let Ok(txt) = fs::read_to_string(data_dir.join("vpns.toml")) {
+            data.vpns = parse_vpns_toml(&txt);
+        }
+        if let Ok(entries) = fs::read_dir(&data_dir) {
+            let mut theme_files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("themes-") && n.ends_with(".toml"))
+                })
+                .collect();
+            theme_files.sort();
+            for path in theme_files {
+                if let Ok(txt) = fs::read_to_string(&path) {
+                    parse_themes_toml(&txt, &mut data.schemes, &mut data.themes);
+                }
+            }
+        }
+    }
+
+    let m_info = data.machines.get(&machine);
+    let bundles = m_info.map(|m| m.bundles.clone()).unwrap_or_default();
+    let description = m_info.map(|m| m.description.clone()).unwrap_or_default();
+    let sudo = m_info.map(|m| m.sudo).unwrap_or(false);
+    let manage_system = m_info.map(|m| m.manage_system).unwrap_or(false);
+
+    let has_any = !machine.is_empty() || !theme.is_empty() || !data.machines.is_empty();
+    let check = ChezmoiCheck {
+        status: "pending".to_string(),
+        detail: None,
+        machine: (!machine.is_empty()).then_some(machine),
+        description: (!description.is_empty()).then_some(description),
+        theme: (!theme.is_empty()).then_some(theme),
+        bundles,
+        sudo,
+        manage_system,
+        source_path,
+        drifted_count: 0,
+        drifted: Vec::new(),
+        nested_chezmoidata: Vec::new(),
+    };
+
+    (check, has_any.then_some(data))
+}
+
+/// Zero-subprocess bootstrap snapshot for instant TUI first paint (<5 ms).
+/// Populates active theme palette, machine catalog, secrets metadata, host sysfs,
+/// and `/proc`+`/sys` network skeleton without spawning any external processes.
+pub fn build_bootstrap_snapshot() -> FullSnapshot {
+    let home = home_dir();
+    let (chezmoi, data) = load_fast_chezmoi_bootstrap(&home);
+    let bundles = chezmoi.bundles.clone();
+    let (secrets, policy) = check_secrets(&home, data.as_ref());
+    let host = crate::host::collect_bootstrap_report(&bundles);
+    let network = crate::network::collect_bootstrap_report(data.as_ref());
+
+    let active_jail = if env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1") {
+        env::var("DOTFILES_AGENT_JAIL_BACKEND")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| Some("active".to_string()))
+    } else {
+        None
+    };
+
+    let toolchain = ToolchainCheck {
+        status: "pending".to_string(),
+        pixi: None,
+        mise: None,
+        selected_mise_tools: Vec::new(),
+        missing_mise_shims: Vec::new(),
+        pending_markers: Vec::new(),
+        shadow_dotfiles_bin: None,
+        issues: Vec::new(),
+    };
+    let shell_git = ShellGitCheck {
+        status: "pending".to_string(),
+        env_sh: false,
+        git_xdg_config: false,
+        git_diff_algorithm: None,
+        git_diff_external: None,
+        zoxide: None,
+        sbc_route: None,
+        issues: Vec::new(),
+    };
+    let agents = AgentsCheck {
+        status: "pending".to_string(),
+        agent_tools_selected: bundles.iter().any(|b| b == "dev"),
+        key_guard: false,
+        agent_notify: false,
+        agent_jail_backends: Vec::new(),
+        active_jail,
+        agents: BTreeMap::new(),
+        issues: Vec::new(),
+    };
+    let system = SystemCheck {
+        status: "pending".to_string(),
+        skipped: !chezmoi.sudo || !chezmoi.manage_system,
+        skip_reason: None,
+        managed_files: 0,
+        drifted_files: Vec::new(),
+        selected_system_packages: Vec::new(),
+        missing_packages: Vec::new(),
+        stale_sbin_files: Vec::new(),
+        stale_system_files: Vec::new(),
+        prune_files: Vec::new(),
+        manifest_path: DEFAULT_SYSTEM_MANIFEST_PATH.to_string(),
+        manifest_needs_update: false,
+        needs_initramfs: false,
+        issues: Vec::new(),
+    };
+
+    let report = DoctorReport {
+        status: "pending".to_string(),
+        checks: DoctorChecks {
+            chezmoi,
+            secrets,
+            toolchain,
+            shell_git,
+            agents,
+            system,
+            wg: None,
+        },
+    };
+
+    FullSnapshot {
+        data,
+        policy,
+        report,
+        fetch_items: Vec::new(),
+        host,
+        network,
+    }
+}
+
 pub fn build_snapshot() -> FullSnapshot {
     build_snapshot_inner(false)
 }
@@ -1089,16 +1583,128 @@ pub fn build_doctor_snapshot() -> FullSnapshot {
     build_snapshot_inner(true)
 }
 
-fn build_snapshot_inner(live_wg_probe: bool) -> FullSnapshot {
+fn finish_chezmoi_check(
+    data_res: Result<ChezmoiData, String>,
+    src_out_res: (i32, String, String),
+    st_out_res: (i32, String, String),
+) -> (ChezmoiCheck, Option<ChezmoiData>) {
+    match data_res {
+        Err(detail) => (
+            ChezmoiCheck {
+                status: "error".to_string(),
+                detail: Some(detail),
+                machine: None,
+                description: None,
+                theme: None,
+                bundles: Vec::new(),
+                sudo: false,
+                manage_system: false,
+                source_path: None,
+                drifted_count: 0,
+                drifted: Vec::new(),
+                nested_chezmoidata: Vec::new(),
+            },
+            None,
+        ),
+        Ok(data) => {
+            let m_info = data.machines.get(&data.machine);
+            let bundles = m_info.map(|m| m.bundles.clone()).unwrap_or_default();
+            let description = m_info.map(|m| m.description.clone()).unwrap_or_default();
+            let sudo = m_info.map(|m| m.sudo).unwrap_or(false);
+            let manage_system = m_info.map(|m| m.manage_system).unwrap_or(false);
+
+            let (src_rc, src_out, _) = src_out_res;
+            let source_path = (src_rc == 0 && !src_out.is_empty()).then_some(src_out);
+            let nested_chezmoidata = source_path
+                .as_deref()
+                .map(|p| find_nested_chezmoidata(Path::new(p)))
+                .unwrap_or_default();
+            let (st_rc, st_out, _) = st_out_res;
+            let drifted: Vec<String> = if st_rc == 0 {
+                st_out
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let drifted_count = drifted.len();
+            let (status, detail) = if !nested_chezmoidata.is_empty() {
+                (
+                    "error".to_string(),
+                    Some(format!(
+                        "nested .chezmoidata inside source tree ({}) — move worktrees beside repo",
+                        nested_chezmoidata.join(", ")
+                    )),
+                )
+            } else if drifted_count == 0 {
+                ("ok".to_string(), None)
+            } else {
+                ("warn".to_string(), None)
+            };
+
+            let check = ChezmoiCheck {
+                status,
+                detail,
+                machine: Some(if data.machine.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    data.machine.clone()
+                }),
+                description: Some(description),
+                theme: Some(if data.theme.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    data.theme.clone()
+                }),
+                bundles,
+                sudo,
+                manage_system,
+                source_path,
+                drifted_count,
+                drifted: drifted.into_iter().take(20).collect(),
+                nested_chezmoidata,
+            };
+            (check, Some(data))
+        }
+    }
+}
+
+fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
     let home = home_dir();
-    let (chezmoi, data) = check_chezmoi();
+
+    // Phase 1: run independent chezmoi queries and shell/git probe concurrently.
+    let (data_res, src_res, st_res, shell_git) = thread::scope(|scope| {
+        let h_data = scope.spawn(load_chezmoi_data);
+        let h_src = scope.spawn(|| {
+            if which("chezmoi").is_some() {
+                run_capture("chezmoi", &["source-path"])
+            } else {
+                (127, String::new(), String::new())
+            }
+        });
+        let h_st = scope.spawn(|| {
+            if which("chezmoi").is_some() {
+                run_capture("chezmoi", &["status", "--exclude", "externals"])
+            } else {
+                (127, String::new(), String::new())
+            }
+        });
+        let h_sg = scope.spawn(|| check_shell_and_git(&home));
+        (
+            h_data
+                .join()
+                .unwrap_or_else(|_| Err("chezmoi data thread panicked".to_string())),
+            h_src.join().unwrap_or((127, String::new(), String::new())),
+            h_st.join().unwrap_or((127, String::new(), String::new())),
+            h_sg.join().unwrap_or_else(|_| check_shell_and_git(&home)),
+        )
+    });
+
+    let (chezmoi, data) = finish_chezmoi_check(data_res, src_res, st_res);
     let bundles = chezmoi.bundles.clone();
-    let (secrets, policy) = check_secrets(&home, data.as_ref());
-    let toolchain = check_toolchain(&home, &bundles, data.as_ref());
-    let shell_git = check_shell_and_git(&home);
-    let agents = check_agents(&home, &bundles);
-    let system = check_system(&chezmoi, data.as_ref());
-    let fetch_items = load_fetch_items(&home, &bundles, data.as_ref());
     let (machine_name, vpns, wg_enabled) = data
         .as_ref()
         .map(|d| {
@@ -1110,13 +1716,71 @@ fn build_snapshot_inner(live_wg_probe: bool) -> FullSnapshot {
             (d.machine.clone(), v, w)
         })
         .unwrap_or_default();
-    let host = crate::host::collect_report(&bundles);
-    let network = crate::network::collect_report_from_data(data.as_ref(), false);
-    let wg = if live_wg_probe {
-        crate::wg::check_wg_doctor(&machine_name, wg_enabled, &vpns, true)
-    } else {
-        network.wg.as_ref().map(crate::wg::evaluate_wg_doctor)
-    };
+
+    // Phase 2: fan out all remaining checks across threads.
+    // `dotfiles doctor` skips host controls, fetch catalog, and full SSH peer discovery.
+    let (
+        (secrets, policy),
+        toolchain,
+        fetch_items,
+        agents,
+        system,
+        host,
+        network,
+        wg,
+    ) = thread::scope(|scope| {
+        let home_ref = &home;
+        let bundles_ref = &bundles;
+        let chezmoi_ref = &chezmoi;
+        let data_ref = data.as_ref();
+        let machine_ref = machine_name.as_str();
+        let vpns_ref = &vpns;
+
+        let h_sec_tc = scope.spawn(move || {
+            let sec_pol = check_secrets(home_ref, data_ref);
+            let tc = check_toolchain(home_ref, bundles_ref, data_ref);
+            let fetch = if for_doctor_cli {
+                Vec::new()
+            } else {
+                load_fetch_items(home_ref, bundles_ref, data_ref)
+            };
+            (sec_pol, tc, fetch)
+        });
+        let h_agents = scope.spawn(move || check_agents(home_ref, bundles_ref));
+        let h_system = scope.spawn(move || check_system(chezmoi_ref, data_ref));
+
+        if for_doctor_cli {
+            let h_wg = scope.spawn(move || {
+                crate::wg::check_wg_doctor(machine_ref, wg_enabled, vpns_ref, true)
+            });
+            let (sec_pol, tc, fetch) = h_sec_tc.join().expect("secrets/toolchain thread");
+            let ag = h_agents.join().expect("agents thread");
+            let sys = h_system.join().expect("system thread");
+            let wg_check = h_wg.join().ok().flatten();
+            (
+                sec_pol,
+                tc,
+                fetch,
+                ag,
+                sys,
+                crate::host::collect_bootstrap_report(bundles_ref),
+                crate::network::NetworkReport::default(),
+                wg_check,
+            )
+        } else {
+            let h_host = scope.spawn(move || crate::host::collect_report(bundles_ref));
+            let h_net = scope.spawn(move || {
+                crate::network::collect_report_from_data(data_ref, false)
+            });
+            let (sec_pol, tc, fetch) = h_sec_tc.join().expect("secrets/toolchain thread");
+            let ag = h_agents.join().expect("agents thread");
+            let sys = h_system.join().expect("system thread");
+            let host_rep = h_host.join().expect("host thread");
+            let net_rep = h_net.join().expect("network thread");
+            let wg_check = net_rep.wg.as_ref().map(crate::wg::evaluate_wg_doctor);
+            (sec_pol, tc, fetch, ag, sys, host_rep, net_rep, wg_check)
+        }
+    });
 
     let mut statuses = vec![
         chezmoi.status.as_str(),
@@ -1562,5 +2226,82 @@ mod tests {
         let found = find_nested_chezmoidata(&base);
         let _ = fs::remove_dir_all(&base);
         assert_eq!(found, vec![".worktrees/old/.chezmoidata".to_string()]);
+    }
+
+    #[test]
+    fn bootstrap_toml_parsers_match_real_chezmoidata_and_stay_fast() {
+        use super::{
+            build_bootstrap_snapshot, parse_chezmoi_config_data, parse_machines_toml,
+            parse_themes_toml, parse_vpns_toml,
+        };
+        use std::path::Path;
+        use std::time::Instant;
+
+        let sample_cfg = r#"
+umask = 0o022
+[age]
+    identity = "/tmp/fake-key.txt"
+[data]
+    machine = "laptop" # host selector
+    theme = "rose-pine-moon"
+"#;
+        let (m, t) = parse_chezmoi_config_data(sample_cfg);
+        assert_eq!(m, "laptop");
+        assert_eq!(t, "rose-pine-moon");
+
+        let data_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.chezmoidata");
+        let machines = parse_machines_toml(
+            &fs::read_to_string(data_dir.join("machines.toml")).expect("machines.toml"),
+        );
+        let laptop = machines.get("laptop").expect("laptop machine");
+        assert!(laptop.wg);
+        assert_eq!(laptop.vpns, vec!["um".to_string()]);
+        assert!(laptop.bundles.iter().any(|b| b == "laptop"));
+        assert!(machines.get("container").is_some_and(|c| c.is_virtual));
+
+        let vpns = parse_vpns_toml(
+            &fs::read_to_string(data_dir.join("vpns.toml")).expect("vpns.toml"),
+        );
+        let um = vpns.get("um").expect("um vpn");
+        assert_eq!(um.provider, "ivanti-pulse");
+        assert_eq!(um.campus_ssh_host, "imrl");
+
+        let mut schemes = BTreeMap::new();
+        let mut themes = BTreeMap::new();
+        for file in ["themes-rose-pine.toml", "themes-catppuccin.toml"] {
+            parse_themes_toml(
+                &fs::read_to_string(data_dir.join(file)).expect(file),
+                &mut schemes,
+                &mut themes,
+            );
+        }
+        assert!(schemes.contains_key("rose-pine"));
+        assert!(schemes.contains_key("catppuccin"));
+        for slug in [
+            "rose-pine",
+            "rose-pine-moon",
+            "rose-pine-dawn",
+            "catppuccin-mocha",
+            "catppuccin-macchiato",
+            "catppuccin-frappe",
+            "catppuccin-latte",
+        ] {
+            let spec = themes.get(slug).unwrap_or_else(|| panic!("missing theme {slug}"));
+            assert!(spec.fzf.bg.starts_with('#'), "{slug} fzf.bg missing");
+            assert!(spec.starship.primary.starts_with('#'), "{slug} primary missing");
+        }
+        let moon = themes.get("rose-pine-moon").expect("rose-pine-moon");
+        assert_eq!(moon.fzf.bg, "#232136");
+        assert_eq!(moon.starship.primary, "#c4a7e7");
+
+        let t0 = Instant::now();
+        let snap = build_bootstrap_snapshot();
+        let elapsed = t0.elapsed();
+        assert_eq!(snap.report.status, "pending");
+        assert!(
+            elapsed.as_millis() < 50,
+            "build_bootstrap_snapshot() took {}ms (expected <50ms)",
+            elapsed.as_millis()
+        );
     }
 }

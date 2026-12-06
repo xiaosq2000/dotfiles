@@ -160,6 +160,8 @@ pub struct App {
     pub glyphs: Glyphs,
     pub has_nerd_icons: bool,
     pub refreshing: bool,
+    pub initial_hydrating: bool,
+    pub user_interacted: bool,
     pub tick: usize,
     pub status_msg: Option<String>,
     pub should_quit: bool,
@@ -204,6 +206,8 @@ impl App {
             glyphs,
             has_nerd_icons,
             refreshing: false,
+            initial_hydrating: false,
+            user_interacted: false,
             tick: 0,
             status_msg: None,
             should_quit: false,
@@ -217,7 +221,15 @@ impl App {
     pub fn update_snapshot(&mut self, snapshot: FullSnapshot) {
         self.snapshot = snapshot;
         self.refreshing = false;
+        self.initial_hydrating = false;
         self.rebuild_derived(false);
+    }
+
+    pub fn update_snapshot_initial(&mut self, snapshot: FullSnapshot) {
+        self.snapshot = snapshot;
+        self.refreshing = false;
+        self.initial_hydrating = false;
+        self.rebuild_derived(!self.user_interacted);
     }
 
     fn rebuild_derived(&mut self, select_defaults: bool) {

@@ -2,7 +2,7 @@ pub mod app;
 pub mod theme;
 pub mod ui;
 
-use crate::doctor::{build_snapshot, home_dir};
+use crate::doctor::{build_bootstrap_snapshot, build_snapshot, home_dir};
 use crate::host;
 use crate::keymap;
 use crate::model::FullSnapshot;
@@ -68,6 +68,14 @@ fn current_dotfiles_exe() -> String {
 fn spawn_refresh() -> mpsc::Receiver<(FullSnapshot, Option<String>)> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
+        let _ = tx.send((build_snapshot(), Some("Refreshed host state.".to_string())));
+    });
+    rx
+}
+
+fn spawn_initial_hydration() -> mpsc::Receiver<(FullSnapshot, Option<String>)> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
         let _ = tx.send((build_snapshot(), None));
     });
     rx
@@ -129,19 +137,30 @@ pub fn run() -> Result<i32> {
 }
 
 pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
-    let initial = build_snapshot();
+    let initial = build_bootstrap_snapshot();
     let mut app = App::new(initial);
     app.set_tab(initial_tab);
+    app.refreshing = true;
+    app.initial_hydrating = true;
     let mut guard = TerminalGuard::enter()?;
-    let mut refresh_rx: Option<mpsc::Receiver<(FullSnapshot, Option<String>)>> = None;
+    // Render Frame 1 immediately from pure local bootstrap (<5 ms) before spawning hydration.
+    guard.terminal_mut().draw(|f| ui::render(f, &mut app))?;
+    let mut refresh_rx: Option<mpsc::Receiver<(FullSnapshot, Option<String>)>> =
+        Some(spawn_initial_hydration());
     let mut probe_rx: Option<mpsc::Receiver<ProbeUpdate>> = None;
 
     let result = loop {
         if let Some(rx) = &refresh_rx
             && let Ok((snap, custom_msg)) = rx.try_recv()
         {
-            app.update_snapshot(snap);
-            app.status_msg = Some(custom_msg.unwrap_or_else(|| "Refreshed host state.".to_string()));
+            if app.initial_hydrating {
+                app.update_snapshot_initial(snap);
+            } else {
+                app.update_snapshot(snap);
+            }
+            if let Some(msg) = custom_msg {
+                app.status_msg = Some(msg);
+            }
             refresh_rx = None;
             if app.tab == Tab::Network {
                 app.last_probe_at = None;
@@ -192,21 +211,25 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
         if event::poll(Duration::from_millis(80))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    app.user_interacted = true;
                     handle_key(&mut app, key.code, key.modifiers, &mut refresh_rx, &mut probe_rx);
                 }
                 Event::Mouse(mouse) => {
                     let pos = Position::new(mouse.column, mouse.row);
                     if mouse.kind == MouseEventKind::Down(MouseButton::Left) && mouse.row <= 1 {
                         if let Some(tab) = app.tab_at_column(mouse.column) {
+                            app.user_interacted = true;
                             app.set_tab(tab);
                         }
                     } else if mouse.kind == MouseEventKind::ScrollDown {
+                        app.user_interacted = true;
                         if app.inspector_rect.contains(pos) {
                             app.scroll_inspector_down(2);
                         } else {
                             app.move_down();
                         }
                     } else if mouse.kind == MouseEventKind::ScrollUp {
+                        app.user_interacted = true;
                         if app.inspector_rect.contains(pos) {
                             app.scroll_inspector_up(2);
                         } else {

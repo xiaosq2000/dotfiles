@@ -2354,6 +2354,104 @@ pub fn collect_wg(
     })
 }
 
+/// Zero-subprocess bootstrap WireGuard status for instant TUI first paint.
+/// Reads only local `topology.toml`, `/sys/class/net/wg0`, and state marker files.
+pub(crate) fn collect_wg_bootstrap(
+    machine: &str,
+    wg_enabled_on_machine: bool,
+    vpns: &[String],
+    campus_vpn_active: bool,
+) -> Option<WgStatusReport> {
+    let paths = WgPaths::from_env();
+    let unit_present = paths.unit_file.is_file();
+    let topo = load_topology(&paths).ok();
+    let topology_present = paths.topology.is_file();
+    let key_present = paths.private_key.is_file();
+    let self_peer = topo.as_ref().and_then(|t| t.peers.get(machine));
+    let role = self_peer.map(|p| p.role.clone());
+    let address = self_peer.map(|p| p.address.clone());
+    let mtu = topo.as_ref().map(|t| t.mtu);
+
+    if !wg_enabled_on_machine && !unit_present && !topology_present {
+        return None;
+    }
+
+    let is_hub = role.as_deref() == Some("hub");
+    let is_initiator = role.as_deref() == Some("initiator")
+        || (role.is_none() && !vpns.is_empty());
+    let backend = if is_hub {
+        "sing-box".to_string()
+    } else {
+        "nm-wireguard".to_string()
+    };
+    let dropin_present = paths.ssh_dropin.is_file();
+    let iface_up = wg0_iface_up();
+    let enabled = paths.enabled_file.is_file() || dropin_present;
+    let active = if is_hub { false } else { iface_up };
+    let service_state = if active {
+        "active".to_string()
+    } else if enabled {
+        "standby".to_string()
+    } else {
+        "checking".to_string()
+    };
+    let route = if is_initiator {
+        if campus_vpn_active {
+            Some("vpn0".to_string())
+        } else if iface_up {
+            Some(format!("kernel {WG_IFACE}"))
+        } else {
+            None
+        }
+    } else if is_hub {
+        Some(format!(
+            "UDP :{}",
+            topo.as_ref()
+                .map(|t| t.listen_port)
+                .unwrap_or(DEFAULT_LISTEN_PORT)
+        ))
+    } else if iface_up {
+        Some(format!("kernel {WG_IFACE}"))
+    } else {
+        None
+    };
+    let state = if !topology_present || !key_present {
+        if active || enabled {
+            "warn".to_string()
+        } else {
+            "uninitialized".to_string()
+        }
+    } else if active {
+        "on".to_string()
+    } else if enabled {
+        "standby".to_string()
+    } else {
+        "off".to_string()
+    };
+
+    Some(WgStatusReport {
+        machine: machine.to_string(),
+        role,
+        backend,
+        state,
+        active,
+        enabled,
+        service_state,
+        unit_present,
+        sing_box: None,
+        key_present,
+        topology_present,
+        address,
+        mtu,
+        dropin_present,
+        route,
+        hub_reachable: None,
+        rtt_ms: None,
+        linger: None,
+        detail: None,
+    })
+}
+
 /// Evaluate scene-aware `dotfiles doctor` WireGuard check.
 pub fn check_wg_doctor(
     machine: &str,

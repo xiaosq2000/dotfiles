@@ -743,6 +743,35 @@ def check_markdown_links(tracked: list[tuple[str, str]]) -> None:
                     fail(f"{rel}:{lineno}: broken relative markdown link {raw_target!r}")
 
 
+def check_rust_passive_ssh_calls() -> None:
+    cli_src = ROOT / "cli/src"
+    if not cli_src.is_dir():
+        return
+    forbidden_re = re.compile(r'\b(?:run_capture|run_command_with_timeout)\(\s*"ssh"')
+    cmd_re = re.compile(r'Command::new\(\s*"ssh"\s*\)')
+    for path in sorted(cli_src.rglob("*.rs")):
+        rel = path.relative_to(ROOT)
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for idx, line in enumerate(lines):
+            if forbidden_re.search(line):
+                fail(
+                    f"{rel}:{idx + 1}: generic helper used for ssh (must set DOTFILES_VPN_AUTO=0 via passive helper)"
+                )
+            if not cmd_re.search(line):
+                continue
+            window = "\n".join(lines[idx : min(len(lines), idx + 14)])
+            header_ctx = "\n".join(lines[max(0, idx - 8) : idx + 1])
+            is_passive = (
+                '"-G"' in window
+                or '"-O"' in window
+                or "fn run_ssh_passive" in header_ctx
+            )
+            if is_passive and '.env("DOTFILES_VPN_AUTO", "0")' not in window:
+                fail(
+                    f"{rel}:{idx + 1}: passive ssh -G/-O call missing .env(\"DOTFILES_VPN_AUTO\", \"0\")"
+                )
+
+
 def main() -> int:
     tracked = tracked_files_with_modes()
     policy = tomllib.loads((ROOT / ".chezmoidata/policy.toml").read_text(encoding="utf-8"))["policy"]
@@ -758,6 +787,7 @@ def main() -> int:
     check_systemd_unit_compatibility(tracked, machines)
     check_laptop_sshd_loopback_policy()
     check_rust_remote_shell_snippets()
+    check_rust_passive_ssh_calls()
     check_dot_local_scripts(tracked)
     check_chezmoidata_invariants(machines, tools, downloads, vpns)
     check_skills_and_agent_links()
