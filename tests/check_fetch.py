@@ -34,9 +34,50 @@ FETCH = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-fetch"
 
 class Releases(http.server.BaseHTTPRequestHandler):
     """Serves release assets the way GitHub does: /download/<path> redirects
-    to an object URL whose name has nothing to do with the asset's."""
+    to an object URL whose name has nothing to do with the asset's. Also serves
+    /smart/ endpoints with HEAD, ETag/304, versioned redirects, and /codeload/
+    branch archives for smart-skip regression tests."""
+
+    def _serve_smart(self, head_only):
+        routes = self.server.smart
+        if self.path in routes:
+            spec = routes[self.path]
+            if "redirect" in spec:
+                self.send_response(302)
+                self.send_header("Location", spec["redirect"])
+                self.end_headers()
+                return
+            etag = spec.get("etag")
+            if etag and self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.end_headers()
+                return
+            data = spec["path"].read_bytes()
+            if not head_only:
+                self.server.get_counts[self.path] = self.server.get_counts.get(self.path, 0) + 1
+            self.send_response(200)
+            if etag:
+                self.send_header("ETag", etag)
+            if spec.get("last_modified"):
+                self.send_header("Last-Modified", spec["last_modified"])
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(data)
+            return
+        self.send_error(404)
+
+    def do_HEAD(self):
+        if self.path.startswith(("/smart/", "/codeload/")):
+            self._serve_smart(head_only=True)
+            return
+        self.send_error(405)
 
     def do_GET(self):
+        if self.path.startswith(("/smart/", "/codeload/")):
+            self._serve_smart(head_only=False)
+            return
         root = self.server.root
         if self.path.startswith("/download/"):
             name = hashlib.sha256(self.path.encode()).hexdigest()
@@ -67,6 +108,7 @@ class Sandbox:
         self.stubs = base / "stubs"
         self.stubs.mkdir()
         self.env = dict(os.environ, HOME=str(self.home), GITHUB_TOKEN=os.environ.get("GITHUB_TOKEN", "fixture"))
+        self.server = None
         if not live:
             self.env["DOTFILES_FETCH_GITHUB_API"] = (base / "api").as_uri()
             self.env["DOTFILES_FETCH_GITHUB_RAW"] = (base / "raw").as_uri()
@@ -78,9 +120,12 @@ class Sandbox:
             self.env["PATH"] = f"{self.stubs}{os.pathsep}{os.environ['PATH']}"
             self.env["NO_PROXY"] = self.env["no_proxy"] = "127.0.0.1"
             server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Releases)
-            server.root, server.objects = base, {}
+            server.root, server.objects, server.smart, server.get_counts = base, {}, {}, {}
             threading.Thread(target=server.serve_forever, daemon=True).start()
-            self.releases = f"http://127.0.0.1:{server.server_address[1]}/download"
+            self.server = server
+            self.base_url = f"http://127.0.0.1:{server.server_address[1]}"
+            self.releases = f"{self.base_url}/download"
+            self.env["DOTFILES_FETCH_GITHUB_CODELOAD"] = f"{self.base_url}/codeload"
 
     def fetch(self, *arguments, manifest=None, check=True):
         if manifest is not None:
@@ -439,6 +484,115 @@ def fixtures(box, catalog):
         manifest_path.write_text(json.dumps(manifest_data))
         result = box.fetch("sync", manifest=dict(core, resources={"agy": evil}), check=False)
         assert result.returncode == 1 and "unsafe version name" in result.stderr, bad_version
+
+    # Smart direct-URL validation: Zotero versioned redirect + ETag/304 + codeload commit SHA
+    # + legacy lock backfill + outdated --json + progress pipe FD.
+    smart_dir = box.base / "smart-assets"
+    z29 = payload("zotero", catalog["zotero"], "7.0.29", smart_dir / "z29")
+    z30 = payload("zotero", catalog["zotero"], "7.0.30", smart_dir / "z30")
+    pg1 = payload("tex-gyre-pagella", catalog["tex-gyre-pagella"], "1", smart_dir / "pg1")
+    pg2 = payload("tex-gyre-pagella", catalog["tex-gyre-pagella"], "2", smart_dir / "pg2")
+    fira1 = payload("fira", catalog["fira"], "1", smart_dir / "fira1")
+    fira2 = payload("fira", catalog["fira"], "2", smart_dir / "fira2")
+
+    box.server.smart["/smart/zotero/dl"] = {"redirect": "/smart/client/release/7.0.29/Zotero-7.0.29_linux-x86_64.tar.xz"}
+    box.server.smart["/smart/client/release/7.0.29/Zotero-7.0.29_linux-x86_64.tar.xz"] = {"path": z29, "etag": '"z-29"'}
+    box.server.smart["/smart/client/release/7.0.30/Zotero-7.0.30_linux-x86_64.tar.xz"] = {"path": z30, "etag": '"z-30"'}
+    box.server.smart["/smart/pagella/qpl2_501otf.zip"] = {"path": pg1, "etag": '"pg-1"'}
+    box.server.smart["/codeload/mozilla/Fira/zip/refs/heads/master"] = {"path": fira1}
+
+    commit_file = box.base / "api/repos/mozilla/Fira/commits/master"
+    commit_file.parent.mkdir(parents=True, exist_ok=True)
+    sha1 = "1111111" + "a" * 33
+    sha2 = "2222222" + "b" * 33
+    commit_file.write_text(json.dumps({"sha": sha1}))
+
+    smart_manifest = {
+        "platform": "linux-amd64",
+        "resources": {
+            "zotero": dict(catalog["zotero"], url=f"{box.base_url}/smart/zotero/dl"),
+            "tex-gyre-pagella": dict(catalog["tex-gyre-pagella"], url=f"{box.base_url}/smart/pagella/qpl2_501otf.zip"),
+            "fira": dict(catalog["fira"], url=f"{box.base_url}/codeload/mozilla/Fira/zip/refs/heads/master"),
+        },
+    }
+    box.fetch("sync", manifest=smart_manifest)
+    lock = box.lock()
+    assert lock["zotero"]["version"] == "7.0.29", lock["zotero"]
+    assert lock["zotero"]["etag"] == '"z-29"', lock["zotero"]
+    assert lock["zotero"]["final_url"].endswith("Zotero-7.0.29_linux-x86_64.tar.xz"), lock["zotero"]
+    assert lock["tex-gyre-pagella"]["etag"] == '"pg-1"', lock["tex-gyre-pagella"]
+    assert lock["fira"]["version"] == "1111111", lock["fira"]
+    assert lock["fira"]["commit"] == sha1, lock["fira"]
+    assert box.server.get_counts == {
+        "/smart/client/release/7.0.29/Zotero-7.0.29_linux-x86_64.tar.xz": 1,
+        "/smart/pagella/qpl2_501otf.zip": 1,
+        "/codeload/mozilla/Fira/zip/refs/heads/master": 1,
+    }, box.server.get_counts
+
+    # Unchanged update skips ALL 3 downloads (0 extra GETs) and reports up to date.
+    up_noop = box.fetch("update")
+    assert "3 up to date" in up_noop.stdout, up_noop.stdout
+    assert box.server.get_counts == {
+        "/smart/client/release/7.0.29/Zotero-7.0.29_linux-x86_64.tar.xz": 1,
+        "/smart/pagella/qpl2_501otf.zip": 1,
+        "/codeload/mozilla/Fira/zip/refs/heads/master": 1,
+    }, box.server.get_counts
+    out_clean = json.loads(box.fetch("outdated", "--json").stdout)
+    assert out_clean["checked"] == 3 and out_clean["failed"] == 0 and out_clean["items"] == [], out_clean
+
+    # Legacy lock missing etag/final_url downloads once, skips reinstall, and backfills validators.
+    lock_path = box.home / ".local/state/dotfiles/downloads.lock.json"
+    raw_lock = json.loads(lock_path.read_text())
+    for k in ("etag", "last_modified", "final_url"):
+        raw_lock["resources"]["tex-gyre-pagella"].pop(k, None)
+    lock_path.write_text(json.dumps(raw_lock, indent=2))
+    box.refreshes()
+    box.fetch("update", "tex-gyre-pagella")
+    assert box.refreshes() == [], "unchanged backfill must not trigger fc-cache"
+    assert box.lock()["tex-gyre-pagella"]["etag"] == '"pg-1"'
+    assert box.server.get_counts["/smart/pagella/qpl2_501otf.zip"] == 2
+    box.fetch("update", "tex-gyre-pagella")
+    assert box.server.get_counts["/smart/pagella/qpl2_501otf.zip"] == 2, "subsequent update should hit 304"
+
+    # Advance all 3 upstreams -> outdated --json detects all 3 with 0 body downloads.
+    box.server.smart["/smart/zotero/dl"] = {"redirect": "/smart/client/release/7.0.30/Zotero-7.0.30_linux-x86_64.tar.xz"}
+    box.server.smart["/smart/pagella/qpl2_501otf.zip"] = {"path": pg2, "etag": '"pg-2"'}
+    box.server.smart["/codeload/mozilla/Fira/zip/refs/heads/master"] = {"path": fira2}
+    commit_file.write_text(json.dumps({"sha": sha2}))
+
+    out_changed = json.loads(box.fetch("outdated", "--json").stdout)
+    by_id = {item["id"]: item for item in out_changed["items"]}
+    assert by_id["zotero"]["current"] == "7.0.29" and by_id["zotero"]["latest"] == "7.0.30" and by_id["zotero"]["status"] == "outdated", by_id
+    assert by_id["fira"]["current"] == "1111111" and by_id["fira"]["latest"] == "2222222" and by_id["fira"]["status"] == "outdated", by_id
+    assert by_id["tex-gyre-pagella"]["status"] == "outdated", by_id
+    assert box.server.get_counts.get("/smart/client/release/7.0.30/Zotero-7.0.30_linux-x86_64.tar.xz", 0) == 0
+
+    # Progress FD emits structured checking/downloading events without polluting stdout/stderr.
+    r_fd, w_fd = os.pipe()
+    progress_env = {**box.env, "DOTFILES_FETCH_PROGRESS_FD": str(w_fd)}
+    proc = subprocess.Popen(
+        [sys.executable, str(FETCH), "update"],
+        env=progress_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        pass_fds=(w_fd,),
+    )
+    os.close(w_fd)
+    events = []
+    with os.fdopen(r_fd, "r", encoding="utf-8") as stream:
+        for line in stream:
+            if line.strip():
+                events.append(json.loads(line)["message"])
+    up_out, up_err = proc.communicate(timeout=60)
+    assert proc.returncode == 0, up_err
+    assert any("checking" in msg for msg in events), events
+    assert any("downloading" in msg for msg in events), events
+    assert "updated zotero 7.0.29 -> 7.0.30" in up_out, up_out
+    assert "updated fira 1111111 -> 2222222" in up_out, up_out
+    assert "\x1b[" not in up_err, up_err
+    assert box.lock()["zotero"]["version"] == "7.0.30"
+    assert box.lock()["fira"]["version"] == "2222222"
 
 
 def live(box, catalog):
