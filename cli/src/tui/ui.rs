@@ -2580,7 +2580,9 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                 if matches!(wg.role.as_deref(), Some("initiator") | Some("responder")) {
                     lines.push(kv(
                         "SSH Drop-In",
-                        if wg.dropin_present {
+                        if wg.dropin_stale {
+                            "~/.ssh/config.d/10-dotfiles-wg.conf (stale — press r to refresh)"
+                        } else if wg.dropin_present {
                             "~/.ssh/config.d/10-dotfiles-wg.conf (active)"
                         } else {
                             "absent (fallback active)"
