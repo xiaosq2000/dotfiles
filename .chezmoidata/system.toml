@@ -2,7 +2,7 @@
 # Read by both .chezmoiscripts/run_after_80-system-files.sh.tmpl and
 # cli/src/doctor.rs (via `chezmoi data --format json`) so apply, sync, and
 # doctor share a single source of truth.
-# Checked on 2026-12-02.
+# Checked on 2026-12-06.
 
 [system_policy]
 manifest_path = "/var/lib/dotfiles/managed-system-files"
@@ -28,6 +28,8 @@ allowed_prune_prefixes = [
     "/usr/local/libexec/",
     "/usr/local/sbin/",
     "/usr/local/bin/",
+    "/usr/bin/openconnect",
+    "/usr/share/dotfiles/",
 ]
 
 # Historical files removed from system/ before the managed-file manifest

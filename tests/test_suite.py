@@ -270,6 +270,7 @@ class ChezmoiChecks(unittest.TestCase):
                     "manifest_path": str(root / "empty-laptop-manifest"),
                     "allowed_prune_prefixes": [],
                     "superseded_files": [],
+                    "test_root_prefix": str(root),
                 },
             }
             laptop_rendered = subprocess.check_output(

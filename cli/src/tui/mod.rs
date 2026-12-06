@@ -351,9 +351,6 @@ fn handle_key(
         KeyCode::Char('R') if app.tab == Tab::Host => {
             reload_host_control_in_tui(app, refresh_rx);
         }
-        KeyCode::Char('m') if app.tab == Tab::Host => {
-            toggle_wg_mode_in_tui(app, refresh_rx);
-        }
         KeyCode::Char('e') if app.tab == Tab::Host => {
             edit_host_config_in_tui(app);
         }
@@ -583,25 +580,27 @@ fn activate_host_control_in_tui(
                 );
                 return;
             }
-            let enable = !(wg.active || matches!(wg.service_state.as_str(), "activating" | "reloading"));
+            let enable = !(wg.active || wg.enabled || matches!(wg.service_state.as_str(), "activating" | "reloading"));
             app.refreshing = true;
             app.status_msg = Some(if enable {
-                "Enabling WireGuard mesh (wg.service)...".to_string()
+                "Enabling WireGuard mesh...".to_string()
             } else {
-                "Disabling WireGuard mesh (wg.service)...".to_string()
+                "Disabling WireGuard mesh...".to_string()
             });
             let (tx, rx) = mpsc::channel();
             *refresh_rx = Some(rx);
             thread::spawn(move || {
                 let msg = match crate::wg::set_wg_inline(enable) {
-                    Ok(_) => {
-                        if enable {
-                            "WireGuard mesh: ON".to_string()
-                        } else {
+                    Ok(title) => {
+                        if !enable {
                             "WireGuard mesh: OFF (fallback active)".to_string()
+                        } else if title.contains("standby") {
+                            "WireGuard mesh: STANDBY (armed for campus)".to_string()
+                        } else {
+                            "WireGuard mesh: ON".to_string()
                         }
                     }
-                    Err(err) => format!("Failed to toggle wg.service: {err:#}"),
+                    Err(err) => format!("Failed to toggle WireGuard: {err:#}"),
                 };
                 let _ = tx.send((build_snapshot(), Some(msg)));
             });
@@ -672,13 +671,13 @@ fn reload_host_control_in_tui(
                 return;
             }
             app.refreshing = true;
-            app.status_msg = Some("Restarting WireGuard mesh (wg.service)...".to_string());
+            app.status_msg = Some("Restarting WireGuard mesh...".to_string());
             let (tx, rx) = mpsc::channel();
             *refresh_rx = Some(rx);
             thread::spawn(move || {
                 let msg = match crate::wg::restart_wg_inline() {
-                    Ok(_) => "Restarted wg.service.".to_string(),
-                    Err(err) => format!("Failed to restart wg.service: {err:#}"),
+                    Ok(_) => "Restarted WireGuard mesh.".to_string(),
+                    Err(err) => format!("Failed to restart WireGuard: {err:#}"),
                 };
                 let _ = tx.send((build_snapshot(), Some(msg)));
             });
@@ -700,43 +699,6 @@ fn reload_host_control_in_tui(
             app.status_msg = Some("Refreshed host hardware telemetry.".to_string());
         }
     }
-}
-
-fn toggle_wg_mode_in_tui(
-    app: &mut App,
-    refresh_rx: &mut Option<mpsc::Receiver<(FullSnapshot, Option<String>)>>,
-) {
-    if app.refreshing {
-        return;
-    }
-    if app.host_controls.get(app.host_idx) != Some(&HostControlKind::Wg) {
-        return;
-    }
-    let Some(wg) = &app.snapshot.host.wg else {
-        return;
-    };
-    if wg.role.as_deref() != Some("initiator") {
-        app.status_msg = Some(
-            "Canary/default mode switching applies on initiator hosts (laptop).".to_string(),
-        );
-        return;
-    }
-    let promoting = wg.mode.as_deref() != Some("default");
-    app.refreshing = true;
-    app.status_msg = Some(if promoting {
-        "Verifying dual-path SSH & promoting WireGuard to default...".to_string()
-    } else {
-        "Switching WireGuard routing mode to canary...".to_string()
-    });
-    let (tx, rx) = mpsc::channel();
-    *refresh_rx = Some(rx);
-    thread::spawn(move || {
-        let msg = match crate::wg::toggle_wg_mode_inline() {
-            Ok(summary) => summary,
-            Err(err) => format!("Mode switch failed: {err:#}"),
-        };
-        let _ = tx.send((build_snapshot(), Some(msg)));
-    });
 }
 
 fn edit_host_config_in_tui(app: &mut App) {

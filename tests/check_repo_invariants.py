@@ -454,7 +454,7 @@ def check_laptop_sshd_loopback_policy() -> None:
             if len(parts) == 2:
                 effective.setdefault(parts[0].lower(), []).append(parts[1])
         expected = {
-            "listenaddress": ["127.0.0.1:22"],
+            "listenaddress": ["127.0.0.1:22", "100.64.0.3:22"],
             "port": ["22"],
             "addressfamily": ["inet"],
             "pubkeyauthentication": ["yes"],
@@ -464,6 +464,7 @@ def check_laptop_sshd_loopback_policy() -> None:
             "gssapiauthentication": ["no"],
             "hostbasedauthentication": ["no"],
             "permitrootlogin": ["no"],
+            "allowusers": ["*@127.0.0.1", "*@100.64.0.0/24"],
         }
         for key, want in expected.items():
             got = effective.get(key)

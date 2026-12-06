@@ -6,8 +6,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 assert shutil.which("chezmoi"), "chezmoi is required"
@@ -52,7 +55,7 @@ for sub in ("status", "on", "off", "toggle", "remember", "forget", "logs"):
     assert sub in vpn_help.stdout, vpn_help.stdout
 
 wg_help = subprocess.run([*CMD, "host", "wg", "--help"], text=True, capture_output=True, check=True)
-for sub in ("status", "init", "bootstrap", "run", "on", "off", "toggle", "restart", "promote", "demote"):
+for sub in ("status", "init", "bootstrap", "run", "on", "off", "toggle", "restart"):
     assert sub in wg_help.stdout, wg_help.stdout
 
 # 2. Unknown subcommand exits 2.
@@ -239,29 +242,21 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     assert sync_dry.returncode == 0, sync_dry.stderr
 
     # WireGuard CLI tests: wg init (canonical path even under non-default XDG_DATA_HOME),
-    # loose private.key detection in doctor, readiness gating on wg on, promote/demote/off lifecycle.
-    import socket, threading, time
-
-    def free_port(kind=socket.SOCK_STREAM):
-        with socket.socket(socket.AF_INET, kind) as s:
-            s.bind(("127.0.0.1", 0))
-            return s.getsockname()[1]
-
+    # loose private.key detection in doctor, NM kernel wg0 on/off lifecycle for initiator & responder.
     wg_stub_dir = home / "wg-stubs"
     wg_stub_dir.mkdir()
-    sample_priv = "+MY09NzXzzA4eiiw6vxb6A67jfY2hh/GWzxbzwj/IUo="
-    sample_pub = "DCOyqJI2iEt7S/jFHow2QvzQozaWxF6rlbr0fkiAnlI="
+    nm_sys_net = home / "mock-sys-net"
+    nm_sys_net.mkdir()
+    nm_up_argv = home / "nm-up-argv.txt"
+    nm_up_secret = home / "nm-up-secret.txt"
+    gdbus_log = home / "gdbus-calls.txt"
     stub_sb = wg_stub_dir / "sing-box"
     stub_sb.write_text(
-        f'#!/bin/sh\n'
-        f'if [ "$1" = "version" ]; then\n'
-        f'  printf "sing-box version 1.14.3\\n\\nTags: with_gvisor,with_wireguard\\n"\n'
-        f'  exit 0\n'
-        f'fi\n'
-        f'if [ "$1" = "generate" ] && [ "$2" = "wg-keypair" ]; then\n'
-        f'  printf "PrivateKey: {sample_priv}\\nPublicKey: {sample_pub}\\n"\n'
-        f'  exit 0\n'
-        f'fi\nexit 0\n'
+        '#!/bin/sh\n'
+        'if [ "$1" = "version" ]; then\n'
+        '  printf "sing-box version 1.14.3\\n\\nTags: with_gvisor,with_wireguard\\n"\n'
+        '  exit 0\n'
+        'fi\nexit 0\n'
     )
     stub_sb.chmod(0o755)
     sc_state = home / "wg-stub-active"
@@ -278,39 +273,55 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         f'esac\n'
     )
     stub_sc.chmod(0o755)
-    stub_ssh_keygen = wg_stub_dir / "ssh-keygen"
-    stub_ssh_keygen.write_text(
-        '#!/bin/sh\n'
-        'if [ "${MOCK_WG_SSH_MODE:-}" = "ok" ] || [ "${MOCK_WG_SSH_MODE:-}" = "hang" ]; then\n'
-        '  printf "workstation ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey\\n"\n'
-        '  exit 0\n'
-        'fi\n'
-        'exit 1\n'
-    )
-    stub_ssh_keygen.chmod(0o755)
-    stub_ssh = wg_stub_dir / "ssh"
-    stub_ssh.write_text(
+    nm_conn_created = home / "nm-conn-exists"
+    nm_conn_type_file = home / "nm-conn-type"
+    stub_gdbus = wg_stub_dir / "gdbus"
+    stub_gdbus.write_text(
         f'#!/bin/sh\n'
-        f'case "${{MOCK_WG_SSH_MODE:-}}" in\n'
-        f'  ok)\n'
-        f'    case " $* " in\n'
-        f'      *" workstation-wg "*)\n'
-        f'        DOTFILES_AGENT_JAIL=0 DOTFILES_VPN_AUTO=1 "{RUST_CLI}" host wg ensure || exit 1\n'
-        f'        ;;\n'
-        f'    esac\n'
-        f'    exit 0\n'
+        f'printf "%s\\n" "$*" >> "{gdbus_log}"\n'
+        f'case "$*" in\n'
+        f'  *GetConnectionByUuid*)\n'
+        f'    echo "(\x27/org/freedesktop/NetworkManager/Settings/42\x27,)"\n'
         f'    ;;\n'
-        f'  hang)\n'
-        f'    sleep 10\n'
-        f'    exit 0\n'
-        f'    ;;\n'
-        f'  *)\n'
-        f'    echo "mock ssh refused" >&2\n'
-        f'    exit 255\n'
+        f'  *AddConnection*)\n'
+        f'    touch "{nm_conn_created}"\n'
+        f'    echo wireguard > "{nm_conn_type_file}"\n'
+        f'    echo "(\x27/org/freedesktop/NetworkManager/Settings/42\x27,)"\n'
         f'    ;;\n'
         f'esac\n'
+        f'exit 0\n'
     )
-    stub_ssh.chmod(0o755)
+    stub_gdbus.chmod(0o755)
+    stub_nmcli = wg_stub_dir / "nmcli"
+    stub_nmcli.write_text(
+        f'#!/bin/sh\n'
+        f'case "$*" in\n'
+        f'  *"connection show wg0"*)\n'
+        f'    if [ -f "{nm_conn_created}" ]; then\n'
+        f'      ctype=$(cat "{nm_conn_type_file}" 2>/dev/null || echo wireguard)\n'
+        f'      printf "connection.uuid:11111111-2222-3333-4444-555555555555\\nconnection.type:%s\\nconnection.permissions:user:%s\\n" "$ctype" "${{USER:-testuser}}"\n'
+        f'      exit 0\n'
+        f'    else\n'
+        f'      exit 10\n'
+        f'    fi\n'
+        f'    ;;\n'
+        f'  *"connection up uuid 11111111-2222-3333-4444-555555555555"*)\n'
+        f'    printf "%s\\n" "$@" > "{nm_up_argv}"\n'
+        f'    last=""\n'
+        f'    for a in "$@"; do last="$a"; done\n'
+        f'    cat "$last" > "{nm_up_secret}"\n'
+        f'    mkdir -p "{nm_sys_net}/wg0"\n'
+        f'    echo 0x91 > "{nm_sys_net}/wg0/flags"\n'
+        f'    exit 0\n'
+        f'    ;;\n'
+        f'  *"connection down uuid 11111111-2222-3333-4444-555555555555"*)\n'
+        f'    rm -rf "{nm_sys_net}/wg0"\n'
+        f'    exit 0\n'
+        f'    ;;\n'
+        f'esac\n'
+        f'exit 1\n'
+    )
+    stub_nmcli.chmod(0o755)
     alt_xdg_data = home / "alt-xdg-data"
     wg_env = {
         **test_env,
@@ -319,6 +330,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         "DOTFILES_MACHINE": "laptop",
         "DOTFILES_SING_BOX_BIN": str(stub_sb),
         "DOTFILES_WG_SSH_USER": "testuser",
+        "DOTFILES_WG_SYS_NET": str(nm_sys_net),
     }
 
     init_res = subprocess.run(
@@ -328,11 +340,13 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         capture_output=True,
         check=True,
     )
-    assert init_res.stdout.strip() == sample_pub, init_res.stdout
-    assert sample_priv not in init_res.stdout and sample_priv not in init_res.stderr
+    gen_pub = init_res.stdout.strip()
+    assert len(gen_pub) == 44 and gen_pub.endswith("="), init_res.stdout
     # Must land in canonical ~/.local/share/dotfiles/wg even when XDG_DATA_HOME is overridden.
     wg_dir = home / ".local/share/dotfiles/wg"
     wg_pk = wg_dir / "private.key"
+    gen_priv = wg_pk.read_text().strip()
+    assert gen_priv not in init_res.stdout and gen_priv not in init_res.stderr
     assert not (alt_xdg_data / "dotfiles/wg/private.key").exists()
     assert (wg_dir.stat().st_mode & 0o777) == 0o700
     assert (wg_pk.stat().st_mode & 0o777) == 0o600
@@ -362,12 +376,11 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     assert "hub/responder" in hub_boot.stderr, hub_boot.stderr
     assert not (home / ".config/dotfiles/wireguard/topology.toml").exists()
 
-    # Write synthetic topology.toml with an ephemeral local port.
-    mock_wg_port = free_port(socket.SOCK_STREAM)
+    # Write synthetic topology.toml with loopback hub endpoint (triggers immediate activation in test).
     topo_path = home / ".config/dotfiles/wireguard/topology.toml"
     topo_path.parent.mkdir(parents=True, exist_ok=True)
     topo_path.write_text(
-        f'hub = "imrl"\nlisten_port = 28518\nmtu = 1280\nlocal_ssh_port = {mock_wg_port}\n\n'
+        'hub = "imrl"\nlisten_port = 28518\nmtu = 1280\n\n'
         '[peers.imrl]\nrole = "hub"\naddress = "100.64.0.1/32"\n'
         'public_key = "ECPyqJI2iEt7S/jFHow2QvzQozaWxF6rlbr0fkiAnlI="\n'
         'endpoint = "127.0.0.1:28518"\n\n'
@@ -375,111 +388,58 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         'public_key = "FCPyqJI2iEt7S/jFHow2QvzQozaWxF6rlbr0fkiAnlI="\n'
         'ssh_port = 22\npersistent_keepalive = 25\n\n'
         '[peers.laptop]\nrole = "initiator"\naddress = "100.64.0.3/32"\n'
-        f'public_key = "{sample_pub}"\n'
+        f'public_key = "{gen_pub}"\n'
     )
     topo_path.chmod(0o600)
 
     dropin = home / ".ssh/config.d/10-dotfiles-wg.conf"
-    # Without a live listener on mock_wg_port, `wg on` must fail and NOT publish drop-in.
-    on_not_ready = subprocess.run([*CMD, "host", "wg", "on"], env=wg_env, text=True, capture_output=True, check=False)
-    assert on_not_ready.returncode == 1, on_not_ready
-    assert not dropin.exists(), "wg on must not leave dead 10-dotfiles-wg.conf when listener is not ready"
+    subprocess.run([*CMD, "host", "wg", "on"], env=wg_env, text=True, capture_output=True, check=True)
+    assert dropin.is_file(), "wg on must write L3 10-dotfiles-wg.conf"
+    lap_txt = dropin.read_text()
+    assert "Host workstation workstation-wg\n" in lap_txt
+    assert "HostName 100.64.0.2\n" in lap_txt
+    assert "Host workstation-bulk\n" in lap_txt
+    assert "Host imrl-wg\n" in lap_txt and "HostName 100.64.0.1\n" in lap_txt
+    assert (nm_sys_net / "wg0").is_dir(), "wg on must activate kernel wg0 via nmcli"
+    assert gen_priv not in nm_up_argv.read_text(), "private key must never appear in nmcli argv"
+    assert nm_up_secret.read_text() == f"wireguard.private-key:{gen_priv}\n"
+    assert "AddConnection" in gdbus_log.read_text()
 
-    # Bind mock listener on mock_wg_port to exercise ready on -> promote -> off -> on -> demote -> off.
-    mock_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    mock_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    mock_listener.bind(("127.0.0.1", mock_wg_port))
-    mock_listener.listen(8)
-    try:
-        subprocess.run([*CMD, "host", "wg", "on"], env=wg_env, text=True, capture_output=True, check=True)
-        assert dropin.is_file(), "wg on must write 10-dotfiles-wg.conf once listener is ready"
-        canary_txt = dropin.read_text()
-        assert "Host workstation-wg\n" in canary_txt and "Host workstation-bulk" not in canary_txt
+    subprocess.run([*CMD, "host", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
+    assert not dropin.exists(), "wg off must remove 10-dotfiles-wg.conf"
+    assert not (nm_sys_net / "wg0").exists(), "wg off must bring wg0 down"
 
-        # Promote without pinned known_hosts and live SSH must refuse.
-        promo_fail = subprocess.run([*CMD, "host", "wg", "promote"], env=wg_env, text=True, capture_output=True, check=False)
-        assert promo_fail.returncode == 1, promo_fail
+    # Responder (`workstation`) `wg on` installs `Host laptop laptop-wg` (100.64.0.3) + `Host imrl-wg`.
+    ws_wg_env = {**wg_env, "DOTFILES_MACHINE": "workstation"}
+    subprocess.run([*CMD, "host", "wg", "on"], env=ws_wg_env, text=True, capture_output=True, check=True)
+    ws_dropin_txt = dropin.read_text()
+    assert "Host laptop laptop-wg\n" in ws_dropin_txt and "Host laptop-bulk\n" in ws_dropin_txt
+    assert "HostName 100.64.0.3\n" in ws_dropin_txt
+    assert "ConnectTimeout 4\n" in ws_dropin_txt
+    assert "Host imrl-wg\n" in ws_dropin_txt
+    subprocess.run([*CMD, "host", "wg", "off"], env=ws_wg_env, text=True, capture_output=True, check=True)
+    assert not dropin.exists(), "responder wg off must remove 10-dotfiles-wg.conf"
 
-        # Non-force promote with live SSH triggering `Match exec ... dotfiles host wg ensure`
-        # (and stale/absent runtime state) must NOT self-deadlock on lifecycle.lock.
-        kh_path = home / ".ssh/known_hosts"
-        kh_path.parent.mkdir(parents=True, exist_ok=True)
-        kh_path.write_text("workstation ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey\n")
-        wg_runtime_state = home / ".local/state/dotfiles/wg/runtime.json"
-        wg_runtime_state.unlink(missing_ok=True)
-        promo_live = subprocess.run(
-            [*CMD, "host", "wg", "promote"],
-            env={**wg_env, "MOCK_WG_SSH_MODE": "ok"},
-            text=True,
-            capture_output=True,
-            timeout=5,
-            check=True,
-        )
-        assert "wg promoted to default" in promo_live.stdout, promo_live.stdout
-        assert wg_runtime_state.is_file(), "mock ssh Match exec must have exercised locked wg ensure"
-        default_txt = dropin.read_text()
-        assert "Host workstation-wg workstation\n" in default_txt and "Host workstation-bulk\n" in default_txt
-        subprocess.run([*CMD, "host", "wg", "demote"], env=wg_env, text=True, capture_output=True, check=True)
-        assert "Host workstation-bulk" not in dropin.read_text()
+    # Unrelated NM profile named `wg0` must be refused instead of overwritten.
+    nm_conn_created.touch()
+    nm_conn_type_file.write_text("802-3-ethernet\n", encoding="utf-8")
+    collide_res = subprocess.run([*CMD, "host", "wg", "on"], env=wg_env, text=True, capture_output=True, check=False)
+    assert collide_res.returncode != 0, collide_res
+    assert "unrelated NetworkManager profile" in collide_res.stderr, collide_res.stderr
+    nm_conn_type_file.write_text("wireguard\n", encoding="utf-8")
 
-        # A hung SSH verification child must be killed within the configured timeout.
-        promo_hang = subprocess.run(
-            [*CMD, "host", "wg", "promote"],
-            env={
-                **wg_env,
-                "MOCK_WG_SSH_MODE": "hang",
-                "DOTFILES_WG_SSH_VERIFY_TIMEOUT_MS": "250",
-            },
-            text=True,
-            capture_output=True,
-            timeout=3,
-            check=False,
-        )
-        assert promo_hang.returncode == 1, promo_hang
-        assert "timed out" in promo_hang.stderr, promo_hang.stderr
-
-        # Promote with --force succeeds and persists default mode across off -> on.
-        subprocess.run([*CMD, "host", "wg", "promote", "--force"], env=wg_env, text=True, capture_output=True, check=True)
-        default_txt = dropin.read_text()
-        assert "Host workstation-wg workstation\n" in default_txt and "Host workstation-bulk\n" in default_txt
-        subprocess.run([*CMD, "host", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
-        assert not dropin.exists(), "wg off must remove 10-dotfiles-wg.conf"
-        subprocess.run([*CMD, "host", "wg", "on"], env=wg_env, text=True, capture_output=True, check=True)
-        assert "Host workstation-bulk\n" in dropin.read_text(), "promoted mode must persist across off/on"
-        subprocess.run([*CMD, "host", "wg", "demote"], env=wg_env, text=True, capture_output=True, check=True)
-        assert "Host workstation-bulk" not in dropin.read_text()
-        subprocess.run([*CMD, "host", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
-
-        # Responder (`workstation`) `wg on` installs `Host laptop laptop-wg` + `Host laptop-bulk` drop-in.
-        topo_path.write_text(
-            topo_path.read_text().replace(
-                f"local_ssh_port = {mock_wg_port}\n",
-                f"local_ssh_port = {mock_wg_port}\nresponder_local_ssh_port = {mock_wg_port}\n",
-            )
-        )
-        ws_wg_env = {**wg_env, "DOTFILES_MACHINE": "workstation"}
-        subprocess.run([*CMD, "host", "wg", "on"], env=ws_wg_env, text=True, capture_output=True, check=True)
-        ws_dropin_txt = dropin.read_text()
-        assert "Host laptop laptop-wg\n" in ws_dropin_txt and "Host laptop-bulk\n" in ws_dropin_txt
-        assert "ConnectTimeout 4\n" in ws_dropin_txt
-        subprocess.run([*CMD, "host", "wg", "off"], env=ws_wg_env, text=True, capture_output=True, check=True)
-        assert not dropin.exists(), "responder wg off must remove 10-dotfiles-wg.conf"
-    finally:
-        mock_listener.close()
-
-# 4. Live 3-node loopback bidirectional `dotfiles host wg run` integration
-#    (workstation -> laptop AND laptop -> workstation + supervisor lock + hub restart DPD recovery)
-#    when sing-box 1.14+ is present locally.
+# 4. Live 3-node loopback test of the 2-rule `imrl` sing-box subnet hub (`dotfiles host wg run`)
+#    verifying bidirectional TCP + UDP peer relay (SSH + Mosh), hub SSH self-ingress (100.64.0.1),
+#    and rejection of unrelated loopback ports on the hub when sing-box 1.14+ is present locally.
 real_sb = Path.home() / ".local/share/sbc/bin/sing-box"
 if real_sb.is_file() and os.access(real_sb, os.X_OK):
-    import socket, threading, time
 
     def free_port_lb(kind=socket.SOCK_STREAM):
         with socket.socket(socket.AF_INET, kind) as s:
             s.bind(("127.0.0.1", 0))
             return s.getsockname()[1]
 
-    def start_mock_sshd(banner_bytes):
+    def start_mock_tcp(banner_bytes):
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind(("127.0.0.1", 0))
@@ -501,17 +461,39 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
         threading.Thread(target=loop, daemon=True).start()
         return s, port
 
-    srv, target_port = start_mock_sshd(b"SSH-2.0-MockDotfilesWg\r\n")
-    lap_srv, lap_target_port = start_mock_sshd(b"SSH-2.0-MockLaptopWg\r\n")
+    def start_mock_udp(reply_prefix):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+        def loop():
+            while True:
+                try:
+                    data, addr = s.recvfrom(256)
+                    s.sendto(reply_prefix + data, addr)
+                except OSError:
+                    break
+
+        threading.Thread(target=loop, daemon=True).start()
+        return s, port
+
+    ws_tcp_srv, ws_tcp_port = start_mock_tcp(b"SSH-2.0-MockWs\r\n")
+    hub_tcp_srv, hub_tcp_port = start_mock_tcp(b"SSH-2.0-MockHub\r\n")
+    hub_blocked_srv, hub_blocked_port = start_mock_tcp(b"SECRET-LOOPBACK\r\n")
+    ws_udp_srv, ws_udp_port = start_mock_udp(b"MOSH:")
     try:
-        with tempfile.TemporaryDirectory(prefix="dotfiles-wg-loopback-") as lb_tmp:
+        with tempfile.TemporaryDirectory(prefix="dotfiles-wg-hub-subnet-") as lb_tmp:
             lb_root = Path(lb_tmp)
             hub_udp = free_port_lb(socket.SOCK_DGRAM)
-            lap_tcp = free_port_lb(socket.SOCK_STREAM)
-            ws_tcp = free_port_lb(socket.SOCK_STREAM)
+            lap_tcp_in = free_port_lb(socket.SOCK_STREAM)
+            lap_hub_in = free_port_lb(socket.SOCK_STREAM)
+            lap_hub_blocked_in = free_port_lb(socket.SOCK_STREAM)
+            lap_udp_in = free_port_lb(socket.SOCK_DGRAM)
+
             node_homes = {}
-            node_envs = {}
+            node_privs = {}
             node_pubs = {}
+            hub_env = None
             for role_name in ("imrl", "workstation", "laptop"):
                 nh = lb_root / role_name
                 nh.mkdir()
@@ -525,114 +507,246 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
                     "DOTFILES_MACHINE": role_name,
                     "DOTFILES_SING_BOX_BIN": str(real_sb),
                 }
-                node_envs[role_name] = nenv
+                if role_name == "imrl":
+                    hub_env = nenv
                 r = subprocess.run([*CMD, "host", "wg", "init", "--quiet"], env=nenv, text=True, capture_output=True, check=True)
                 node_pubs[role_name] = r.stdout.strip()
+                node_privs[role_name] = (nh / ".local/share/dotfiles/wg/private.key").read_text().strip()
 
             topo_text = (
-                f'hub = "imrl"\nlisten_port = {hub_udp}\nmtu = 1280\n'
-                f'local_ssh_port = {lap_tcp}\nresponder_local_ssh_port = {ws_tcp}\n\n'
+                f'hub = "imrl"\nlisten_port = {hub_udp}\nmtu = 1280\n\n'
                 f'[peers.imrl]\nrole = "hub"\naddress = "100.64.0.1/32"\npublic_key = "{node_pubs["imrl"]}"\n'
-                f'endpoint = "127.0.0.1:{hub_udp}"\n\n'
+                f'ssh_port = {hub_tcp_port}\nendpoint = "127.0.0.1:{hub_udp}"\n\n'
                 f'[peers.workstation]\nrole = "responder"\naddress = "100.64.0.2/32"\npublic_key = "{node_pubs["workstation"]}"\n'
-                f'ssh_port = 22\ntarget_ssh_port = {target_port}\npersistent_keepalive = 25\n\n'
+                f'persistent_keepalive = 5\n\n'
                 f'[peers.laptop]\nrole = "initiator"\naddress = "100.64.0.3/32"\npublic_key = "{node_pubs["laptop"]}"\n'
-                f'ssh_port = 22\ntarget_ssh_port = {lap_target_port}\npersistent_keepalive = 25\n'
+                f'persistent_keepalive = 5\n'
             )
-            procs = {}
-            try:
-                for role_name in ("imrl", "workstation", "laptop"):
-                    nh = node_homes[role_name]
-                    tp = nh / ".config/dotfiles/wireguard/topology.toml"
-                    tp.parent.mkdir(parents=True, exist_ok=True)
-                    tp.write_text(topo_text)
-                    tp.chmod(0o600)
-                    procs[role_name] = subprocess.Popen(
-                        [*CMD, "host", "wg", "run"],
-                        env=node_envs[role_name],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                    )
+            hub_topo = node_homes["imrl"] / ".config/dotfiles/wireguard/topology.toml"
+            hub_topo.parent.mkdir(parents=True, exist_ok=True)
+            hub_topo.write_text(topo_text)
+            hub_topo.chmod(0o600)
 
-                def wait_banner(port, expected_banner, timeout_s, payload):
-                    deadline = time.monotonic() + timeout_s
+            ws_peer_cfg = {
+                "log": {"level": "error"},
+                "endpoints": [{
+                    "type": "wireguard", "tag": "wg", "system": False, "mtu": 1280,
+                    "address": ["100.64.0.2/32"], "private_key": node_privs["workstation"],
+                    "peers": [{"address": "127.0.0.1", "port": hub_udp, "public_key": node_pubs["imrl"], "allowed_ips": ["100.64.0.0/24"], "persistent_keepalive_interval": 5}],
+                }],
+                "outbounds": [{"type": "direct", "tag": "direct"}],
+                "route": {"auto_detect_interface": False, "final": "direct", "rules": [
+                    {"inbound": ["wg"], "ip_cidr": ["127.0.0.1/32"], "action": "route", "outbound": "direct", "override_address": "127.0.0.1"},
+                ]},
+            }
+            lap_peer_cfg = {
+                "log": {"level": "error"},
+                "inbounds": [
+                    {"type": "direct", "tag": "ws-tcp", "listen": "127.0.0.1", "listen_port": lap_tcp_in, "network": "tcp", "override_address": "100.64.0.2", "override_port": ws_tcp_port},
+                    {"type": "direct", "tag": "ws-udp", "listen": "127.0.0.1", "listen_port": lap_udp_in, "network": "udp", "override_address": "100.64.0.2", "override_port": ws_udp_port},
+                    {"type": "direct", "tag": "hub-tcp", "listen": "127.0.0.1", "listen_port": lap_hub_in, "network": "tcp", "override_address": "100.64.0.1", "override_port": hub_tcp_port},
+                    {"type": "direct", "tag": "hub-blocked", "listen": "127.0.0.1", "listen_port": lap_hub_blocked_in, "network": "tcp", "override_address": "100.64.0.1", "override_port": hub_blocked_port},
+                ],
+                "endpoints": [{
+                    "type": "wireguard", "tag": "wg", "system": False, "mtu": 1280,
+                    "address": ["100.64.0.3/32"], "private_key": node_privs["laptop"],
+                    "peers": [{"address": "127.0.0.1", "port": hub_udp, "public_key": node_pubs["imrl"], "allowed_ips": ["100.64.0.0/24"], "persistent_keepalive_interval": 5}],
+                }],
+                "outbounds": [{"type": "direct", "tag": "direct"}],
+                "route": {"auto_detect_interface": False, "final": "direct", "rules": [
+                    {"inbound": ["ws-tcp", "ws-udp", "hub-tcp", "hub-blocked"], "action": "route", "outbound": "wg"},
+                ]},
+            }
+            ws_cfg_p = lb_root / "ws.json"
+            lap_cfg_p = lb_root / "lap.json"
+            ws_cfg_p.write_text(json.dumps(ws_peer_cfg))
+            lap_cfg_p.write_text(json.dumps(lap_peer_cfg))
+
+            hub_proc = subprocess.Popen([*CMD, "host", "wg", "run"], env=hub_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            ws_proc = subprocess.Popen([str(real_sb), "run", "-c", str(ws_cfg_p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            lap_proc = subprocess.Popen([str(real_sb), "run", "-c", str(lap_cfg_p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                def wait_tcp(port, expected_banner, payload):
+                    deadline = time.monotonic() + 8.0
                     while time.monotonic() < deadline:
                         try:
                             with socket.create_connection(("127.0.0.1", port), timeout=0.6) as conn:
                                 conn.settimeout(0.8)
-                                banner = conn.recv(64)
-                                if expected_banner in banner:
+                                if expected_banner in conn.recv(64):
                                     conn.sendall(payload)
-                                    reply = conn.recv(64)
-                                    if reply == b"OK:" + payload:
+                                    if conn.recv(64) == b"OK:" + payload:
                                         return True
                         except OSError:
-                            time.sleep(0.3)
+                            time.sleep(0.25)
                     return False
 
-                # Exercise workstation -> laptop FIRST (proves laptop's startup DPD registers it on hub).
-                assert wait_banner(ws_tcp, b"SSH-2.0-MockLaptopWg", 8.0, b"FROM_WS\n"), (
-                    "initial workstation -> laptop bidirectional wg relay failed"
-                )
-                assert wait_banner(lap_tcp, b"SSH-2.0-MockDotfilesWg", 8.0, b"HELLO\n"), (
-                    "initial laptop -> workstation wg relay failed"
-                )
+                assert wait_tcp(lap_tcp_in, b"SSH-2.0-MockWs", b"TCP_OK\n"), "hub TCP peer relay failed"
+                assert wait_tcp(lap_hub_in, b"SSH-2.0-MockHub", b"HUB_OK\n"), "hub self-ingress failed"
 
-                # A second concurrent `wg run` on laptop must fail cleanly without unlinking live state.
-                dup_run = subprocess.run(
-                    [*CMD, "host", "wg", "run"],
-                    env=node_envs["laptop"],
-                    text=True,
-                    capture_output=True,
-                    check=False,
-                )
+                # Unrelated loopback TCP service on the hub must be rejected.
+                blocked_reached = False
+                try:
+                    with socket.create_connection(("127.0.0.1", lap_hub_blocked_in), timeout=1.0) as conn:
+                        conn.settimeout(1.0)
+                        if b"SECRET-LOOPBACK" in conn.recv(64):
+                            blocked_reached = True
+                except OSError:
+                    blocked_reached = False
+                assert not blocked_reached, "hub must reject non-SSH loopback TCP ports"
+
+                udp_ok = False
+                deadline = time.monotonic() + 6.0
+                while time.monotonic() < deadline:
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as cli:
+                        cli.settimeout(0.6)
+                        cli.sendto(b"UDP_MOSH", ("127.0.0.1", lap_udp_in))
+                        try:
+                            if cli.recvfrom(64)[0] == b"MOSH:UDP_MOSH":
+                                udp_ok = True
+                                break
+                        except OSError:
+                            time.sleep(0.25)
+                assert udp_ok, "hub UDP peer relay (Mosh) failed"
+
+                # Duplicate `wg run` on hub must fail cleanly without unlinking live config.
+                dup_run = subprocess.run([*CMD, "host", "wg", "run"], env=hub_env, text=True, capture_output=True, check=False)
                 assert dup_run.returncode != 0, dup_run
-                assert (node_homes["laptop"] / ".local/share/dotfiles/wg/runtime-config.json").is_file()
-
-                # Restart ONLY hub (`imrl`) and verify automatic DPD recovery (~15s) in BOTH directions.
-                procs["imrl"].terminate()
-                procs["imrl"].communicate(timeout=5)
-                procs["imrl"] = subprocess.Popen(
-                    [*CMD, "host", "wg", "run"],
-                    env=node_envs["imrl"],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                )
-                assert wait_banner(ws_tcp, b"SSH-2.0-MockLaptopWg", 24.0, b"RECOVERED_WS\n"), (
-                    "hub restart DPD recovery (workstation -> laptop) did not complete within 24s"
-                )
-                assert wait_banner(lap_tcp, b"SSH-2.0-MockDotfilesWg", 24.0, b"RECOVERED\n"), (
-                    "hub restart DPD recovery (laptop -> workstation) did not complete within 24s"
-                )
+                assert (node_homes["imrl"] / ".local/share/dotfiles/wg/runtime-config.json").is_file()
             finally:
-                proc_logs = {}
-                # Tear down edge peers before the hub so shutdown order stays deterministic.
-                for role_name in ("workstation", "laptop"):
-                    pr = procs.get(role_name)
-                    if pr is not None:
-                        pr.terminate()
-                for role_name in ("workstation", "laptop"):
-                    pr = procs.get(role_name)
-                    if pr is not None:
-                        out, _ = pr.communicate(timeout=5)
-                        proc_logs[role_name] = out or ""
-                if "imrl" in procs:
-                    procs["imrl"].terminate()
-                    out, _ = procs["imrl"].communicate(timeout=5)
-                    proc_logs["imrl"] = out or ""
-                for role_name, nh in node_homes.items():
-                    assert not (nh / ".local/share/dotfiles/wg/runtime-config.json").exists(), role_name
-            for node in ("workstation", "laptop"):
-                assert not re.search(
-                    r"100\.64\.0\.1:\d+.*connection was refused",
-                    proc_logs.get(node, ""),
-                ), proc_logs.get(node, "")
-            for node in ("imrl", "workstation", "laptop"):
-                assert "FATAL" not in proc_logs.get(node, ""), proc_logs.get(node, "")
+                for p in (lap_proc, ws_proc, hub_proc):
+                    p.terminate()
+                lap_proc.wait(timeout=5)
+                ws_proc.wait(timeout=5)
+                hub_out, _ = hub_proc.communicate(timeout=5)
+            assert not (node_homes["imrl"] / ".local/share/dotfiles/wg/runtime-config.json").exists()
+            assert "FATAL" not in (hub_out or ""), hub_out
     finally:
-        srv.close()
-        lap_srv.close()
+        ws_tcp_srv.close()
+        hub_tcp_srv.close()
+        hub_blocked_srv.close()
+        ws_udp_srv.close()
 
-print(f"ok       Rust dotfiles CLI ({RUST_CLI}): help, doctor --json, loose-key detection, agent status, wg mesh, and completion pass")
+# 10. Managed `/usr/bin/openconnect` wrapper injects `clientCapabilities={}` only for
+#     unpatched `pulse` invocations, loads keepalive preload strictly for Ivanti (`pulse`/`nc`),
+#     refuses self-recursion, and never honors env overrides in production.
+oc_wrapper = ROOT / "system/laptop/usr/bin/openconnect"
+assert oc_wrapper.is_file() and os.access(oc_wrapper, os.X_OK), f"missing executable wrapper: {oc_wrapper}"
+oc_wrapper_src = oc_wrapper.read_text(encoding="utf-8")
+assert "DOTFILES_OPENCONNECT_" not in oc_wrapper_src, "production wrapper must not honor env path overrides"
+with tempfile.TemporaryDirectory(prefix="dotfiles-oc-wrap-") as oc_tmp_str:
+    oc_tmp = Path(oc_tmp_str)
+    fake_real = oc_tmp / "fake-openconnect"
+    fake_real.write_text("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n", encoding="utf-8")
+    fake_real.chmod(0o755)
+    unpatched_so = oc_tmp / "libopenconnect-old.so.5"
+    unpatched_so.write_bytes(b"\x7fELFclientHostName=%s\x00clientIp=%s\x00")
+    patched_so = oc_tmp / "libopenconnect-new.so.5"
+    patched_so.write_bytes(b"\x7fELFclientHostName=%s\x00 clientCapabilities={}\x00")
+
+    def make_fixture_wrapper(name, real_bin, lib_so, keepalive_so):
+        dst = oc_tmp / name
+        txt = (
+            oc_wrapper_src
+            .replace('REAL_BIN="/usr/sbin/openconnect"', f'REAL_BIN="{real_bin}"')
+            .replace('LIB_SO="/usr/lib/x86_64-linux-gnu/libopenconnect.so.5"', f'LIB_SO="{lib_so}"')
+            .replace('KEEPALIVE_SO="/usr/lib/dotfiles/libopenconnect-keepalive.so"', f'KEEPALIVE_SO="{keepalive_so}"')
+        )
+        dst.write_text(txt, encoding="utf-8")
+        dst.chmod(0o755)
+        return dst
+
+    def run_oc(lib_path, args):
+        w = make_fixture_wrapper(f"wrap-{lib_path.name}", fake_real, lib_path, oc_tmp / "absent-keepalive.so")
+        res = subprocess.run([str(w), *args], text=True, capture_output=True, check=True)
+        return res.stdout.splitlines()
+
+    pulse_split = run_oc(unpatched_so, ["--protocol", "pulse", "--cookie-on-stdin", "sslvpn.example"])
+    assert len(pulse_split) == 5, pulse_split
+    assert pulse_split[0].startswith("--local-hostname=") and pulse_split[0].endswith(" clientCapabilities={}"), pulse_split
+    assert pulse_split[1:] == ["--protocol", "pulse", "--cookie-on-stdin", "sslvpn.example"], pulse_split
+
+    pulse_eq = run_oc(unpatched_so, ["--protocol=pulse", "sslvpn.example"])
+    assert len(pulse_eq) == 3 and pulse_eq[0].endswith(" clientCapabilities={}"), pulse_eq
+    assert pulse_eq[1:] == ["--protocol=pulse", "sslvpn.example"], pulse_eq
+
+    pulse_patched = run_oc(patched_so, ["--protocol", "pulse", "sslvpn.example"])
+    assert pulse_patched == ["--protocol", "pulse", "sslvpn.example"], pulse_patched
+
+    nc_args = run_oc(unpatched_so, ["--protocol", "nc", "sslvpn.example"])
+    assert nc_args == ["--protocol", "nc", "sslvpn.example"], nc_args
+
+    custom_lh = run_oc(unpatched_so, ["--protocol", "pulse", "--local-hostname=myhost", "sslvpn.example"])
+    assert custom_lh == ["--protocol", "pulse", "--local-hostname=myhost", "sslvpn.example"], custom_lh
+
+    # Self-exec recursion guard refuses to exec itself if /usr/bin and /usr/sbin ever merge.
+    self_wrap = oc_tmp / "self-wrap"
+    make_fixture_wrapper("self-wrap", self_wrap, patched_so, oc_tmp / "absent-keepalive.so")
+    rec_res = subprocess.run([str(self_wrap), "--protocol", "pulse", "sslvpn.example"], text=True, capture_output=True, check=False)
+    assert rec_res.returncode == 126 and "recursive exec" in rec_res.stderr, rec_res
+
+    # Compile openconnect-keepalive.c and verify live TCP socket options, protocol scoping, + LD_PRELOAD stripping.
+    ka_src = ROOT / "system/laptop/usr/share/dotfiles/openconnect-keepalive.c"
+    assert ka_src.is_file(), f"missing keepalive shim source: {ka_src}"
+    if shutil.which("cc"):
+        ka_so = oc_tmp / "libopenconnect-keepalive.so"
+        subprocess.run(
+            ["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", str(ka_src), "-o", str(ka_so), "-ldl"],
+            check=True,
+        )
+        probe_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe_srv.bind(("127.0.0.1", 0))
+        probe_srv.listen(4)
+        probe_port = probe_srv.getsockname()[1]
+        probe_bin = oc_tmp / "fake-oc-tcp"
+        py_bin = shutil.which("python3") or "/usr/bin/python3"
+        probe_bin.write_text(
+            f"#!{py_bin}\n"
+            "import json, os, socket, subprocess, sys\n"
+            f"s = socket.create_connection(('127.0.0.1', {probe_port}), timeout=3)\n"
+            "TCP_USER_TIMEOUT = getattr(socket, 'TCP_USER_TIMEOUT', 18)\n"
+            "child_ld = subprocess.check_output(['/bin/sh', '-c', 'printf \"%s\" \"${LD_PRELOAD:-}\"'], text=True)\n"
+            "print(json.dumps({\n"
+            "    'keepalive': s.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE),\n"
+            "    'keepidle': s.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE),\n"
+            "    'keepintvl': s.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL),\n"
+            "    'keepcnt': s.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT),\n"
+            "    'user_timeout': s.getsockopt(socket.IPPROTO_TCP, TCP_USER_TIMEOUT),\n"
+            "    'child_ld_preload': child_ld,\n"
+            "}))\n"
+            "s.close()\n",
+            encoding="utf-8",
+        )
+        probe_bin.chmod(0o755)
+        ka_wrap = make_fixture_wrapper("ka-wrap", probe_bin, patched_so, ka_so)
+        try:
+            ka_env = dict(os.environ)
+            ka_env.pop("LD_PRELOAD", None)
+            ka_res = subprocess.run(
+                [str(ka_wrap), "--protocol", "pulse", "sslvpn.example"],
+                env=ka_env,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            ka_data = json.loads(ka_res.stdout)
+            assert ka_data["keepalive"] != 0, ka_data
+            assert ka_data["keepidle"] == 25, ka_data
+            assert ka_data["keepintvl"] == 10, ka_data
+            assert ka_data["keepcnt"] == 3, ka_data
+            assert ka_data["user_timeout"] == 30000, ka_data
+            assert ka_data["child_ld_preload"] == "", ka_data
+
+            # Non-Ivanti protocols (e.g. GlobalProtect) must not load the keepalive shim.
+            gp_res = subprocess.run(
+                [str(ka_wrap), "--protocol", "gp", "vpn.example"],
+                env=ka_env,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            gp_data = json.loads(gp_res.stdout)
+            assert gp_data["keepalive"] == 0, gp_data
+        finally:
+            probe_srv.close()
+
+print(f"ok       Rust dotfiles CLI ({RUST_CLI}): help, doctor --json, loose-key detection, agent status, wg mesh, openconnect wrapper, and completion pass")

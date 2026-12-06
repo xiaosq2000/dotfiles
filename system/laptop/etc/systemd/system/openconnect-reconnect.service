@@ -1,6 +1,0 @@
-[Unit]
-Description=Trigger in-place OpenConnect transport reconnect (SIGUSR2) and retune keepalive
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/libexec/openconnect-ctl reconnect

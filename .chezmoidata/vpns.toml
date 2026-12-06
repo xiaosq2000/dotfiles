@@ -5,11 +5,11 @@
 # `campus_ssh_host` names an alias from encrypted ~/.ssh/config and resolves
 # locally via `ssh -G` at runtime to detect direct campus LAN reachability.
 #
-# Checked on 2026-12-01.
+# Checked on 2026-12-06.
 
 [vpns.um]
 name = "University of Macau"
-provider = "ivanti-nc"
+provider = "ivanti-pulse"
 portal = "https://sslvpn.um.edu.mo"
 campus_ssh_host = "imrl"
-description = "University of Macau SSL VPN (UMPASS ADFS + Duo, OpenConnect nc split tunnel)"
+description = "University of Macau SSL VPN (UMPASS ADFS + Duo, OpenConnect pulse IF-T/ESP split tunnel)"

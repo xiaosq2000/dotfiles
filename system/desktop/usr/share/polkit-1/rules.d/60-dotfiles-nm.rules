@@ -1,0 +1,18 @@
+// Installed by chezmoi from system/desktop/ in the dotfiles repository.
+//
+// Allow members of the sudo group to manage their own user-scoped
+// NetworkManager connections (such as kernel WireGuard `wg0` and campus VPN)
+// without a password prompt from SSH sessions and `systemd --user` linger
+// services outside an active graphical logind seat.
+//
+// Lives in /usr/share/polkit-1/rules.d/ so unprivileged `chezmoi apply`
+// comparisons can read it.
+//
+// Checked on 2026-12-05.
+polkit.addRule(function(action, subject) {
+    if ((action.id === "org.freedesktop.NetworkManager.network-control" ||
+         action.id === "org.freedesktop.NetworkManager.settings.modify.own") &&
+        subject.isInGroup("sudo")) {
+        return polkit.Result.YES;
+    }
+});

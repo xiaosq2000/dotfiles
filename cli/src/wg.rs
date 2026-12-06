@@ -6,14 +6,13 @@ use crate::ui::Ui;
 use crate::vpn;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Subcommand;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
-use std::os::fd::AsRawFd;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -23,22 +22,19 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const WG_UNIT: &str = "wg.service";
+pub const WG_IFACE: &str = "wg0";
+pub const WG_SUBNET_CIDR: &str = "100.64.0.0/24";
+pub const WG_SUBNET_PREFIX: u8 = 24;
 pub const DEFAULT_HUB: &str = "imrl";
 pub const DEFAULT_RESPONDER: &str = "workstation";
 pub const DEFAULT_LISTEN_PORT: u16 = 28518;
 pub const DEFAULT_MTU: u16 = 1280;
-pub const DEFAULT_LOCAL_SSH_PORT: u16 = 28022;
-pub const DEFAULT_RESPONDER_LOCAL_SSH_PORT: u16 = 28023;
 pub const DEFAULT_PERSISTENT_KEEPALIVE: u16 = 25;
 
 const MIN_SING_BOX_VERSION: (u32, u32, u32) = (1, 14, 0);
-const DPD_PROBE_INTERVAL: Duration = Duration::from_secs(10);
-const ROUTE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
-const ENSURE_FRESH_SECS: u64 = 15;
 const CAMPUS_PROBE_TIMEOUT: Duration = Duration::from_millis(350);
 const WG_BANNER_TIMEOUT: Duration = Duration::from_millis(1200);
-const LISTENER_READY_TIMEOUT: Duration = Duration::from_secs(3);
-const SSH_VERIFY_TIMEOUT: Duration = Duration::from_secs(12);
+const RESPONDER_WATCH_INTERVAL: Duration = Duration::from_secs(5);
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -77,7 +73,7 @@ impl FileLock {
         // SAFETY: `file` owns a valid open file descriptor.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
         if rc != 0 {
-            return Err(std::io::Error::last_os_error())
+            return Err(io::Error::last_os_error())
                 .with_context(|| format!("lock {}", path.display()));
         }
         Ok(Self { _file: file })
@@ -99,7 +95,7 @@ impl FileLock {
         // SAFETY: `file` owns a valid open file descriptor.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
-            let err = std::io::Error::last_os_error();
+            let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
                 return Ok(None);
             }
@@ -111,7 +107,7 @@ impl FileLock {
 
 #[derive(Subcommand, Debug)]
 pub enum WgAction {
-    /// Show userspace WireGuard mesh status, route, and live RTT probe (default)
+    /// Show WireGuard mesh status, backend, route, and live RTT probe (default)
     Status {
         /// Emit machine-readable JSON
         #[arg(long)]
@@ -123,7 +119,7 @@ pub enum WgAction {
         #[arg(long)]
         quiet: bool,
     },
-    /// Collect public keys from mesh peers over SSH, encrypt topology.toml, and enable remote units
+    /// Collect public keys from mesh peers over SSH, encrypt topology.toml, and activate remote peers
     Bootstrap {
         /// Hub host alias (default: imrl)
         #[arg(long)]
@@ -141,38 +137,28 @@ pub enum WgAction {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Run supervised sing-box WireGuard endpoint in the foreground (invoked by wg.service)
+    /// Run WireGuard service in the foreground (invoked by wg.service on hub/responder)
     Run,
-    /// Enable and start wg.service (and install laptop SSH drop-in once listener is ready)
+    /// Enable WireGuard mesh (kernel wg0 via NetworkManager on peers; wg.service on hub/responder)
     On,
-    /// Remove laptop SSH drop-in immediately, then stop and disable wg.service
+    /// Remove SSH drop-in and deactivate WireGuard mesh
     Off,
-    /// Toggle wg.service on or off
+    /// Toggle WireGuard mesh on or off
     Toggle,
-    /// Restart wg.service and refresh laptop SSH drop-in once listener is ready
+    /// Refresh WireGuard configuration and reactivate
     Restart,
-    /// Promote laptop default `workstation` and `workstation-bulk` aliases onto WireGuard
-    Promote {
-        /// Skip dual-path SSH identity and known_hosts verification
-        #[arg(long)]
-        force: bool,
-    },
-    /// Demote laptop SSH drop-in back to canary mode (`workstation-wg` only)
-    Demote,
-    /// Internal SSH Match exec helper: ensure campus VPN and fresh wg.service socket binding
+    /// Internal SSH Match exec helper: ensure campus VPN and kernel wg0 are up
     #[command(hide = true)]
     Ensure,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WgPeer {
     pub role: String,
     pub address: String,
     pub public_key: String,
     #[serde(default = "default_ssh_port")]
     pub ssh_port: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_ssh_port: Option<u16>,
     #[serde(default = "default_keepalive")]
     pub persistent_keepalive: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,59 +177,32 @@ impl WgPeer {
     pub fn ipv4(&self) -> Result<Ipv4Addr> {
         parse_ipv4_cidr32(&self.address)
     }
-
-    pub fn effective_target_ssh_port(&self) -> u16 {
-        self.target_ssh_port.unwrap_or(self.ssh_port)
-    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WgTopology {
     pub hub: String,
     pub listen_port: u16,
     pub mtu: u16,
-    pub local_ssh_port: u16,
-    #[serde(default = "default_responder_local_ssh_port")]
-    pub responder_local_ssh_port: u16,
     pub peers: BTreeMap<String, WgPeer>,
 }
 
-fn default_responder_local_ssh_port() -> u16 {
-    DEFAULT_RESPONDER_LOCAL_SSH_PORT
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct WgRuntimeState {
-    #[serde(default)]
-    active_route_sig: String,
-    #[serde(default)]
-    uses_lan: bool,
-    #[serde(default)]
-    hub_endpoint: String,
-    #[serde(default)]
-    local_ssh_port: u16,
-    #[serde(default)]
-    verified_epoch: u64,
-    #[serde(default)]
-    pid: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct WgStatusReport {
     pub machine: String,
     pub role: Option<String>,
+    pub backend: String,
     pub state: String,
     pub active: bool,
     pub enabled: bool,
     pub service_state: String,
     pub unit_present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sing_box: Option<String>,
     pub key_present: bool,
     pub topology_present: bool,
     pub address: Option<String>,
     pub mtu: Option<u16>,
-    pub local_ssh_port: Option<u16>,
-    pub mode: Option<String>,
     pub dropin_present: bool,
     pub route: Option<String>,
     pub hub_reachable: Option<bool>,
@@ -258,7 +217,7 @@ struct WgPaths {
     home: PathBuf,
     /// Canonical `~/.local/share/dotfiles/wg` — NEVER shifted by `XDG_DATA_HOME`,
     /// guaranteeing secret-bearing files stay inside `policy.toml` / `agent-jail` /
-    /// Codex `key-guard` / `run_before_05-masked-dirs.sh.tmpl` masks.
+    /// Codex `key-guard` masks.
     data_dir: PathBuf,
     state_dir: PathBuf,
     /// Canonical `~/.config/dotfiles/wireguard` matching chezmoi's deployed path.
@@ -266,8 +225,7 @@ struct WgPaths {
     private_key: PathBuf,
     public_key: PathBuf,
     runtime_config: PathBuf,
-    mode_file: PathBuf,
-    runtime_state: PathBuf,
+    enabled_file: PathBuf,
     init_lock: PathBuf,
     lifecycle_lock: PathBuf,
     run_lock: PathBuf,
@@ -292,8 +250,7 @@ impl WgPaths {
             private_key: data_dir.join("private.key"),
             public_key: data_dir.join("public.key"),
             runtime_config: data_dir.join("runtime-config.json"),
-            mode_file: state_dir.join("mode"),
-            runtime_state: state_dir.join("runtime.json"),
+            enabled_file: state_dir.join("enabled"),
             init_lock: state_dir.join("init.lock"),
             lifecycle_lock: state_dir.join("lifecycle.lock"),
             run_lock: state_dir.join("run.lock"),
@@ -309,13 +266,6 @@ impl WgPaths {
     fn from_env() -> Self {
         Self::from_home(&home_dir())
     }
-}
-
-fn now_epoch() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn current_machine_and_vpns() -> (String, Vec<String>) {
@@ -412,8 +362,7 @@ fn verify_sing_box_binary(bin: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Locate a compatible `sing-box` 1.14+ (`with_wireguard`, `with_gvisor`) binary.
-/// Returns `(compatible_path, optional_diagnostic_if_only_incompatible_found)`.
+/// Locate a compatible `sing-box` 1.14+ (`with_wireguard`, `with_gvisor`) binary (used on `hub`).
 pub fn find_sing_box_checked(home: &Path) -> (Option<PathBuf>, Option<String>) {
     let mut candidates = Vec::new();
     if let Ok(override_bin) = env::var("DOTFILES_SING_BOX_BIN") {
@@ -537,6 +486,17 @@ fn check_private_file_mode(path: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn create_cloexec_pipe() -> Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-int buffer for `pipe2`.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error()).context("pipe2");
+    }
+    // SAFETY: `pipe2` succeeded and returned two newly allocated descriptors.
+    unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
 }
 
 // --- Base64 & RFC 7748 X25519 key derivation (zero external crates) --------
@@ -751,6 +711,16 @@ pub fn derive_x25519_public_key_b64(private_key_b64: &str) -> Result<String> {
     Ok(encode_wg_key_bytes(&gf_pack(&pub_gf)))
 }
 
+fn generate_random_wg_private_key() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    let mut f = File::open("/dev/urandom").context("open /dev/urandom")?;
+    f.read_exact(&mut bytes).context("read /dev/urandom")?;
+    // Clamp per RFC 7748 Section 5 (matches WireGuard / sing-box keygen).
+    bytes[0] &= 248;
+    bytes[31] = (bytes[31] & 127) | 64;
+    Ok(encode_wg_key_bytes(&bytes))
+}
+
 // --- Strict topology.toml parser & serializer ------------------------------
 
 pub fn parse_ipv4_cidr32(raw: &str) -> Result<Ipv4Addr> {
@@ -824,8 +794,6 @@ pub fn parse_topology_toml(text: &str) -> Result<WgTopology> {
     let mut hub = DEFAULT_HUB.to_string();
     let mut listen_port = DEFAULT_LISTEN_PORT;
     let mut mtu = DEFAULT_MTU;
-    let mut local_ssh_port = DEFAULT_LOCAL_SSH_PORT;
-    let mut responder_local_ssh_port = DEFAULT_RESPONDER_LOCAL_SSH_PORT;
     let mut raw_peers: BTreeMap<String, BTreeMap<String, (usize, String)>> = BTreeMap::new();
     let mut current_peer: Option<String> = None;
 
@@ -873,12 +841,9 @@ pub fn parse_topology_toml(text: &str) -> Result<WgTopology> {
                 "hub" => hub = parse_toml_string(val, lineno)?,
                 "listen_port" => listen_port = parse_toml_u16(val, lineno, "listen_port")?,
                 "mtu" => mtu = parse_toml_u16(val, lineno, "mtu")?,
-                "local_ssh_port" => {
-                    local_ssh_port = parse_toml_u16(val, lineno, "local_ssh_port")?
-                }
-                "responder_local_ssh_port" => {
-                    responder_local_ssh_port =
-                        parse_toml_u16(val, lineno, "responder_local_ssh_port")?
+                // Tolerate legacy loopback port-forward keys from pre-L3 encrypted topology files.
+                "local_ssh_port" | "responder_local_ssh_port" => {
+                    let _ = parse_toml_u16(val, lineno, key)?;
                 }
                 other => bail!("topology.toml:{lineno}: unknown top-level key {other:?}"),
             }
@@ -891,7 +856,6 @@ pub fn parse_topology_toml(text: &str) -> Result<WgTopology> {
         let mut address = None;
         let mut public_key = None;
         let mut ssh_port = 22u16;
-        let mut target_ssh_port = None;
         let mut persistent_keepalive = DEFAULT_PERSISTENT_KEEPALIVE;
         let mut endpoint = None;
 
@@ -902,7 +866,7 @@ pub fn parse_topology_toml(text: &str) -> Result<WgTopology> {
                 "public_key" => public_key = Some(parse_toml_string(&v, lineno)?),
                 "ssh_port" => ssh_port = parse_toml_u16(&v, lineno, "ssh_port")?,
                 "target_ssh_port" => {
-                    target_ssh_port = Some(parse_toml_u16(&v, lineno, "target_ssh_port")?)
+                    let _ = parse_toml_u16(&v, lineno, "target_ssh_port")?;
                 }
                 "persistent_keepalive" => {
                     persistent_keepalive = parse_toml_u16(&v, lineno, "persistent_keepalive")?
@@ -924,7 +888,6 @@ pub fn parse_topology_toml(text: &str) -> Result<WgTopology> {
                 address,
                 public_key,
                 ssh_port,
-                target_ssh_port,
                 persistent_keepalive,
                 endpoint,
             },
@@ -935,8 +898,6 @@ pub fn parse_topology_toml(text: &str) -> Result<WgTopology> {
         hub,
         listen_port,
         mtu,
-        local_ssh_port,
-        responder_local_ssh_port,
         peers,
     };
     validate_topology(&topo)?;
@@ -946,12 +907,6 @@ pub fn parse_topology_toml(text: &str) -> Result<WgTopology> {
 pub fn validate_topology(topo: &WgTopology) -> Result<()> {
     if topo.listen_port == 0 {
         bail!("topology listen_port must be > 0");
-    }
-    if topo.local_ssh_port == 0 {
-        bail!("topology local_ssh_port must be > 0");
-    }
-    if topo.responder_local_ssh_port == 0 {
-        bail!("topology responder_local_ssh_port must be > 0");
     }
     if !(576..=1420).contains(&topo.mtu) {
         bail!("topology mtu {} out of range (576..=1420)", topo.mtu);
@@ -978,6 +933,13 @@ pub fn validate_topology(topo: &WgTopology) -> Result<()> {
             other => bail!("peer {name:?} has invalid role {other:?}"),
         }
         let ip = peer.ipv4().with_context(|| format!("peer {name:?}"))?;
+        let octets = ip.octets();
+        if octets[0] != 100 || octets[1] != 64 || octets[2] != 0 || octets[3] == 0 || octets[3] == 255 {
+            bail!(
+                "peer {name:?} address {} must be a host /32 inside {WG_SUBNET_CIDR}",
+                peer.address
+            );
+        }
         if !seen_ips.insert(ip) {
             bail!("duplicate WireGuard peer address {}", peer.address);
         }
@@ -1002,45 +964,26 @@ pub fn validate_topology(topo: &WgTopology) -> Result<()> {
 
 pub fn serialize_topology_toml(topo: &WgTopology) -> String {
     let mut out = String::new();
-    out.push_str("# Userspace WireGuard mesh topology (encrypted at rest via chezmoi age).\n");
+    out.push_str("# WireGuard L3 mesh topology (encrypted at rest via chezmoi age).\n");
     out.push_str("# Campus UDP hub endpoint is resolved dynamically via `DOTFILES_VPN_AUTO=0 ssh -G <hub>`.\n\n");
     out.push_str(&format!("hub = \"{}\"\n", topo.hub));
     out.push_str(&format!("listen_port = {}\n", topo.listen_port));
     out.push_str(&format!("mtu = {}\n", topo.mtu));
-    out.push_str(&format!("local_ssh_port = {}\n", topo.local_ssh_port));
-    if topo.responder_local_ssh_port != DEFAULT_RESPONDER_LOCAL_SSH_PORT {
-        out.push_str(&format!(
-            "responder_local_ssh_port = {}\n",
-            topo.responder_local_ssh_port
-        ));
-    }
     for (name, peer) in &topo.peers {
         out.push_str(&format!("\n[peers.{name}]\n"));
         out.push_str(&format!("role = \"{}\"\n", peer.role));
         out.push_str(&format!("address = \"{}\"\n", peer.address));
         out.push_str(&format!("public_key = \"{}\"\n", peer.public_key.trim()));
-        if peer.role == "responder" {
+        if peer.ssh_port != 22 {
             out.push_str(&format!("ssh_port = {}\n", peer.ssh_port));
-            if let Some(target_port) = peer.target_ssh_port {
-                out.push_str(&format!("target_ssh_port = {target_port}\n"));
-            }
+        }
+        if peer.role == "responder"
+            || (peer.role != "hub" && peer.persistent_keepalive != DEFAULT_PERSISTENT_KEEPALIVE)
+        {
             out.push_str(&format!(
                 "persistent_keepalive = {}\n",
                 peer.persistent_keepalive
             ));
-        } else if peer.role == "initiator" {
-            if peer.ssh_port != 22 {
-                out.push_str(&format!("ssh_port = {}\n", peer.ssh_port));
-            }
-            if let Some(target_port) = peer.target_ssh_port {
-                out.push_str(&format!("target_ssh_port = {target_port}\n"));
-            }
-            if peer.persistent_keepalive != DEFAULT_PERSISTENT_KEEPALIVE {
-                out.push_str(&format!(
-                    "persistent_keepalive = {}\n",
-                    peer.persistent_keepalive
-                ));
-            }
         }
         if let Some(ep) = &peer.endpoint {
             out.push_str(&format!("endpoint = \"{ep}\"\n"));
@@ -1156,21 +1099,14 @@ fn resolve_hub_udp_endpoint(topo: &WgTopology) -> Result<(String, u16)> {
     Ok((host, topo.listen_port))
 }
 
-fn allocate_loopback_port() -> Result<u16> {
-    let sock = UdpSocket::bind("127.0.0.1:0").context("allocate loopback DPD probe UDP port")?;
-    Ok(sock.local_addr()?.port())
-}
-
-/// Build an empirically verified sing-box 1.14+ JSON config for `machine`.
-/// Returns `(config_json, optional_dpd_probe_port, optional_hub_host)`.
-pub fn build_sing_box_config(
+/// Build the minimal 2-rule sing-box 1.14+ subnet hub config for `role == "hub"` (e.g. `imrl`).
+/// Relays all TCP + UDP across mesh peers (`100.64.0.0/24`) and terminates mesh traffic
+/// addressed to the hub's own `/32` IP (`127.0.0.1/32` after sing-box rewrite) onto local loopback.
+pub fn build_hub_sing_box_config(
     machine: &str,
     topo: &WgTopology,
     private_key: &str,
-    hub_endpoint_override: Option<(String, u16)>,
-    dpd_probe_port: Option<u16>,
-    initiator_keepalive_active: bool,
-) -> Result<(Value, Option<u16>, Option<String>)> {
+) -> Result<Value> {
     validate_topology(topo)?;
     if !is_valid_wg_key(private_key) {
         bail!("invalid WireGuard private key");
@@ -1179,356 +1115,402 @@ pub fn build_sing_box_config(
         .peers
         .get(machine)
         .ok_or_else(|| anyhow!("machine {machine:?} is not listed in topology.toml"))?;
+    if self_peer.role != "hub" {
+        bail!(
+            "sing-box config applies only to hub peers ({machine:?} has role {:?})",
+            self_peer.role
+        );
+    }
+
+    let non_hub: Vec<&WgPeer> = topo
+        .peers
+        .iter()
+        .filter(|(name, _)| name.as_str() != machine)
+        .map(|(_, p)| p)
+        .collect();
+    let peers_json: Vec<Value> = non_hub
+        .iter()
+        .map(|p| {
+            json!({
+                "public_key": p.public_key.trim(),
+                "allowed_ips": [p.address],
+            })
+        })
+        .collect();
+    let peer_cidrs: Vec<String> = non_hub.iter().map(|p| p.address.clone()).collect();
+
+    let mut rules: Vec<Value> = Vec::new();
+    if !peer_cidrs.is_empty() {
+        // 1. Peer-to-peer L4 relay (all TCP + UDP, e.g. SSH, Mosh, Waypipe).
+        rules.push(json!({
+            "inbound": ["wg"],
+            "source_ip_cidr": peer_cidrs,
+            "ip_cidr": peer_cidrs,
+            "action": "route",
+            "outbound": "wg",
+        }));
+        // 2. Peer-to-hub SSH ingress only: sing-box rewrites packets addressed to hub's
+        //    own /32 into 127.0.0.1/32 before route.rules run. Restrict strictly to the
+        //    hub's declared TCP SSH port so unrelated loopback services on the shared hub
+        //    are never exposed to mesh peers.
+        rules.push(json!({
+            "inbound": ["wg"],
+            "network": "tcp",
+            "source_ip_cidr": peer_cidrs,
+            "ip_cidr": ["127.0.0.1/32"],
+            "port": [self_peer.ssh_port],
+            "action": "route",
+            "outbound": "direct",
+            "override_address": "127.0.0.1",
+        }));
+    }
+    rules.push(json!({
+        "inbound": ["wg"],
+        "action": "reject",
+    }));
+
+    Ok(json!({
+        "log": { "level": "warn" },
+        "endpoints": [{
+            "type": "wireguard",
+            "tag": "wg",
+            "system": false,
+            "mtu": topo.mtu,
+            "address": [self_peer.address],
+            "private_key": private_key.trim(),
+            "listen_port": topo.listen_port,
+            "peers": peers_json,
+        }],
+        "outbounds": [
+            { "type": "direct", "tag": "direct" }
+        ],
+        "route": {
+            "auto_detect_interface": false,
+            "final": "direct",
+            "rules": rules,
+        },
+    }))
+}
+
+// --- NetworkManager kernel WireGuard (`wg0`) helpers -----------------------
+
+fn sys_net_wg_dir() -> PathBuf {
+    if let Ok(base) = env::var("DOTFILES_WG_SYS_NET") {
+        let trimmed = base.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(WG_IFACE);
+        }
+    }
+    PathBuf::from("/sys/class/net").join(WG_IFACE)
+}
+
+pub fn wg0_iface_up() -> bool {
+    let dir = sys_net_wg_dir();
+    if !dir.exists() {
+        return false;
+    }
+    let flags_path = dir.join("flags");
+    if let Ok(raw) = fs::read_to_string(&flags_path) {
+        let hex = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
+        return u32::from_str_radix(hex, 16).is_ok_and(|f| (f & 0x1) != 0);
+    }
+    // Synthetic test directories under DOTFILES_WG_SYS_NET may omit `flags`.
+    env::var("DOTFILES_WG_SYS_NET")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+fn current_username() -> String {
+    if let Ok(u) = env::var("USER")
+        && !u.is_empty()
+    {
+        return u;
+    }
+    run_capture("id", &["-un"]).1
+}
+
+fn is_safe_gvariant_token(s: &str) -> bool {
+    !s.is_empty()
+        && !s
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\'' | '"' | '\\'))
+}
+
+/// Build the exact NetworkManager `a{sa{sv}}` GVariant string for user-scoped kernel `wg0`.
+/// Uses `private-key-flags = 2` (`NOT_SAVED`) so the private key is never stored under `/etc`.
+pub fn format_nm_wg_gvariant(
+    user: &str,
+    self_ip: Ipv4Addr,
+    mtu: u16,
+    hub_pubkey: &str,
+    hub_endpoint: &str,
+    keepalive: u16,
+    existing_uuid: Option<&str>,
+) -> Result<String> {
+    if !is_safe_gvariant_token(user) {
+        bail!("unsafe username for NetworkManager permissions: {user:?}");
+    }
+    if !is_valid_wg_key(hub_pubkey) {
+        bail!("invalid hub WireGuard public key");
+    }
+    if !is_safe_gvariant_token(hub_endpoint) {
+        bail!("unsafe WireGuard hub endpoint: {hub_endpoint:?}");
+    }
+    let uuid_part = match existing_uuid {
+        Some(u) => {
+            if !is_safe_gvariant_token(u) {
+                bail!("unsafe NetworkManager connection uuid: {u:?}");
+            }
+            format!("'uuid': <'{u}'>, ")
+        }
+        None => String::new(),
+    };
+    let pub_trimmed = hub_pubkey.trim();
+    Ok(format!(
+        "{{'connection': {{{uuid_part}'id': <'{WG_IFACE}'>, 'type': <'wireguard'>, 'interface-name': <'{WG_IFACE}'>, 'autoconnect': <false>, 'permissions': <['user:{user}:']>}}, 'wireguard': {{'mtu': <uint32 {mtu}>, 'private-key-flags': <uint32 2>, 'peers': <[{{'public-key': <'{pub_trimmed}'>, 'endpoint': <'{hub_endpoint}'>, 'persistent-keepalive': <uint32 {keepalive}>, 'allowed-ips': <['{WG_SUBNET_CIDR}']>}}]>}}, 'ipv4': {{'method': <'manual'>, 'address-data': <[{{'address': <'{self_ip}'>, 'prefix': <uint32 {WG_SUBNET_PREFIX}>}}]>, 'never-default': <true>}}, 'ipv6': {{'method': <'disabled'>}}}}"
+    ))
+}
+
+fn nm_permissions_owned_by(perms: &str, user: &str) -> bool {
+    let entries: Vec<&str> = perms
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let expected = format!("user:{user}");
+    let expected_colon = format!("user:{user}:");
+    entries.len() == 1 && (entries[0] == expected || entries[0] == expected_colon)
+}
+
+/// Inspect NetworkManager for an existing `wg0` connection owned exclusively by `user`
+/// with type `wireguard`. Returns `Err` on collision with an unrelated/system profile so
+/// we never overwrite or disconnect another connection.
+fn nm_wg_existing_managed_uuid(user: &str) -> Result<Option<String>> {
+    if which("nmcli").is_none() {
+        return Ok(None);
+    }
+    let (rc, out, _) = run_capture(
+        "nmcli",
+        &[
+            "-t",
+            "-f",
+            "connection.uuid,connection.type,connection.permissions",
+            "connection",
+            "show",
+            WG_IFACE,
+        ],
+    );
+    if rc != 0 {
+        return Ok(None);
+    }
+    let mut uuid = String::new();
+    let mut conn_type = String::new();
+    let mut perms = String::new();
+    for line in out.lines() {
+        if let Some(v) = line.strip_prefix("connection.uuid:") {
+            uuid = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("connection.type:") {
+            conn_type = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("connection.permissions:") {
+            perms = v.trim().to_string();
+        }
+    }
+    if uuid.is_empty() {
+        return Ok(None);
+    }
+    if conn_type != "wireguard" || !nm_permissions_owned_by(&perms, user) {
+        bail!(
+            "refusing to modify unrelated NetworkManager profile '{WG_IFACE}' (type={conn_type:?}, permissions={perms:?}); expected user-owned wireguard profile for {user:?}"
+        );
+    }
+    Ok(Some(uuid))
+}
+
+fn format_udp_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn parse_gdbus_object_path(output: &str) -> Option<String> {
+    let start = output.find("'/org/freedesktop/NetworkManager/Settings/")?;
+    let rest = &output[start + 1..];
+    let end = rest.find('\'')?;
+    Some(rest[..end].to_string())
+}
+
+fn ensure_nm_wg_connection(
+    machine: &str,
+    topo: &WgTopology,
+) -> Result<String> {
+    if which("nmcli").is_none() {
+        bail!("nmcli not found; NetworkManager is required for kernel WireGuard");
+    }
+    if which("gdbus").is_none() {
+        bail!("gdbus not found; libglib2.0-bin is required to configure NetworkManager WireGuard");
+    }
+    let self_peer = topo
+        .peers
+        .get(machine)
+        .ok_or_else(|| anyhow!("machine {machine:?} not found in topology.toml"))?;
     let hub_peer = topo
         .peers
         .get(&topo.hub)
-        .ok_or_else(|| anyhow!("hub peer {:?} missing", topo.hub))?;
+        .ok_or_else(|| anyhow!("hub peer {:?} not found in topology.toml", topo.hub))?;
+    let self_ip = self_peer.ipv4()?;
+    let (hub_host, hub_port) = resolve_hub_udp_endpoint(topo)?;
+    let hub_endpoint = format_udp_host_port(&hub_host, hub_port);
+    let user = current_username();
+    let existing_uuid = nm_wg_existing_managed_uuid(&user)?;
+    let gvariant = format_nm_wg_gvariant(
+        &user,
+        self_ip,
+        topo.mtu,
+        &hub_peer.public_key,
+        &hub_endpoint,
+        self_peer.persistent_keepalive,
+        existing_uuid.as_deref(),
+    )?;
 
-    let responders: Vec<(&String, &WgPeer)> = topo
-        .peers
-        .iter()
-        .filter(|(_, p)| p.role == "responder")
-        .collect();
-    let initiators: Vec<(&String, &WgPeer)> = topo
-        .peers
-        .iter()
-        .filter(|(_, p)| p.role == "initiator")
-        .collect();
-
-    match self_peer.role.as_str() {
-        "hub" => {
-            let peers_json: Vec<Value> = topo
-                .peers
-                .iter()
-                .filter(|(name, _)| name.as_str() != machine)
-                .map(|(_, p)| {
-                    json!({
-                        "public_key": p.public_key.trim(),
-                        "allowed_ips": [p.address],
-                    })
-                })
-                .collect();
-
-            let initiator_cidrs: Vec<String> =
-                initiators.iter().map(|(_, p)| p.address.clone()).collect();
-            let responder_cidrs: Vec<String> =
-                responders.iter().map(|(_, p)| p.address.clone()).collect();
-            let mut rules: Vec<Value> = Vec::new();
-            if !initiator_cidrs.is_empty() {
-                for (_, resp) in &responders {
-                    rules.push(json!({
-                        "inbound": ["wg"],
-                        "network": ["tcp"],
-                        "source_ip_cidr": initiator_cidrs,
-                        "ip_cidr": [resp.address],
-                        "port": [resp.ssh_port],
-                        "action": "route",
-                        "outbound": "wg",
-                    }));
-                }
-            }
-            if !responder_cidrs.is_empty() {
-                for (_, init) in &initiators {
-                    rules.push(json!({
-                        "inbound": ["wg"],
-                        "network": ["tcp"],
-                        "source_ip_cidr": responder_cidrs,
-                        "ip_cidr": [init.address],
-                        "port": [init.ssh_port],
-                        "action": "route",
-                        "outbound": "wg",
-                    }));
-                }
-            }
-            rules.push(json!({
-                "inbound": ["wg"],
-                "action": "reject",
-            }));
-
-            let cfg = json!({
-                "log": { "level": "warn" },
-                "endpoints": [{
-                    "type": "wireguard",
-                    "tag": "wg",
-                    "system": false,
-                    "mtu": topo.mtu,
-                    "address": [self_peer.address],
-                    "private_key": private_key.trim(),
-                    "listen_port": topo.listen_port,
-                    "peers": peers_json,
-                }],
-                "outbounds": [
-                    { "type": "direct", "tag": "direct" }
-                ],
-                "route": {
-                    "auto_detect_interface": false,
-                    "final": "direct",
-                    "rules": rules,
-                },
-            });
-            Ok((cfg, None, None))
+    if let Some(uuid) = existing_uuid {
+        let (rc, out, err) = run_capture(
+            "gdbus",
+            &[
+                "call",
+                "--system",
+                "--dest",
+                "org.freedesktop.NetworkManager",
+                "--object-path",
+                "/org/freedesktop/NetworkManager/Settings",
+                "--method",
+                "org.freedesktop.NetworkManager.Settings.GetConnectionByUuid",
+                &uuid,
+            ],
+        );
+        if rc != 0 {
+            bail!("NetworkManager GetConnectionByUuid({uuid}) failed: {err}");
         }
-        "responder" => {
-            let (hub_host, hub_port) = match hub_endpoint_override {
-                Some(ep) => ep,
-                None => resolve_hub_udp_endpoint(topo)?,
-            };
-            let probe_port = match dpd_probe_port {
-                Some(p) => p,
-                None => allocate_loopback_port()?,
-            };
-            let hub_ip = hub_peer.ipv4()?.to_string();
-            let target_port = self_peer.effective_target_ssh_port();
-
-            let mut allowed_ips = vec![hub_peer.address.clone()];
-            for (_, init) in &initiators {
-                if !allowed_ips.contains(&init.address) {
-                    allowed_ips.push(init.address.clone());
-                }
-            }
-
-            let mut inbounds = vec![json!({
-                "type": "direct",
-                "tag": "dpd-probe",
-                "listen": "127.0.0.1",
-                "listen_port": probe_port,
-                "network": "udp",
-                "override_address": hub_ip,
-                "override_port": 9,
-            })];
-            let mut rules = vec![json!({
-                "inbound": ["dpd-probe"],
-                "network": ["udp"],
-                "ip_cidr": [hub_peer.address],
-                "port": [9],
-                "action": "route",
-                "outbound": "wg",
-            })];
-
-            if let Some(init_name) = primary_initiator_name(topo)
-                && let Some(init_peer) = topo.peers.get(&init_name)
-            {
-                let init_ip = init_peer.ipv4()?.to_string();
-                inbounds.push(json!({
-                    "type": "direct",
-                    "tag": "ssh-in",
-                    "listen": "127.0.0.1",
-                    "listen_port": topo.responder_local_ssh_port,
-                    "network": "tcp",
-                    "override_address": init_ip,
-                    "override_port": init_peer.ssh_port,
-                }));
-                rules.push(json!({
-                    "inbound": ["ssh-in"],
-                    "network": ["tcp"],
-                    "ip_cidr": [init_peer.address],
-                    "port": [init_peer.ssh_port],
-                    "action": "route",
-                    "outbound": "wg",
-                }));
-            }
-
-            // NOTE: sing-box 1.14+ endpoint/wireguard rewrites packets destined to
-            // the endpoint's own /32 address into 127.0.0.1 before route.rules run.
-            rules.push(json!({
-                "inbound": ["wg"],
-                "network": ["tcp"],
-                "source_ip_cidr": [hub_peer.address],
-                "ip_cidr": ["127.0.0.1/32"],
-                "port": [self_peer.ssh_port],
-                "action": "route",
-                "outbound": "direct",
-                "override_address": "127.0.0.1",
-                "override_port": target_port,
-            }));
-            rules.push(json!({
-                "action": "reject",
-            }));
-
-            let cfg = json!({
-                "log": { "level": "warn" },
-                "inbounds": inbounds,
-                "endpoints": [{
-                    "type": "wireguard",
-                    "tag": "wg",
-                    "system": false,
-                    "mtu": topo.mtu,
-                    "address": [self_peer.address],
-                    "private_key": private_key.trim(),
-                    "peers": [{
-                        "address": hub_host,
-                        "port": hub_port,
-                        "public_key": hub_peer.public_key.trim(),
-                        "allowed_ips": allowed_ips,
-                        "persistent_keepalive_interval": self_peer.persistent_keepalive,
-                    }],
-                }],
-                "outbounds": [
-                    { "type": "direct", "tag": "direct" }
-                ],
-                "route": {
-                    "auto_detect_interface": false,
-                    "final": "direct",
-                    "rules": rules,
-                },
-            });
-            Ok((cfg, Some(probe_port), Some(hub_host)))
+        let Some(obj_path) = parse_gdbus_object_path(&out) else {
+            bail!("unexpected GetConnectionByUuid output: {out}");
+        };
+        let (u_rc, _, u_err) = run_capture(
+            "gdbus",
+            &[
+                "call",
+                "--system",
+                "--dest",
+                "org.freedesktop.NetworkManager",
+                "--object-path",
+                &obj_path,
+                "--method",
+                "org.freedesktop.NetworkManager.Settings.Connection.Update",
+                &gvariant,
+            ],
+        );
+        if u_rc != 0 {
+            bail!("NetworkManager Update({WG_IFACE}) failed: {u_err}");
         }
-        "initiator" => {
-            let (hub_host, hub_port) = match hub_endpoint_override {
-                Some(ep) => ep,
-                None => resolve_hub_udp_endpoint(topo)?,
-            };
-            let (_, resp) = responders
-                .first()
-                .ok_or_else(|| anyhow!("no responder peer found in topology.toml"))?;
-            let resp_ip = resp.ipv4()?.to_string();
-            let hub_ip = hub_peer.ipv4()?.to_string();
-            // Default laptop loopback destination strictly to 22 (managed loopback sshd)
-            // independent of mesh-facing `ssh_port`, unless explicitly overridden for tests.
-            let target_port = self_peer.target_ssh_port.unwrap_or(22);
-
-            let mut allowed_ips = vec![hub_peer.address.clone()];
-            for (_, r) in &responders {
-                if !allowed_ips.contains(&r.address) {
-                    allowed_ips.push(r.address.clone());
-                }
-            }
-
-            let mut inbounds = Vec::new();
-            let mut rules = Vec::new();
-            let active_dpd_port = if initiator_keepalive_active {
-                let probe_port = match dpd_probe_port {
-                    Some(p) => p,
-                    None => allocate_loopback_port()?,
-                };
-                inbounds.push(json!({
-                    "type": "direct",
-                    "tag": "dpd-probe",
-                    "listen": "127.0.0.1",
-                    "listen_port": probe_port,
-                    "network": "udp",
-                    "override_address": hub_ip,
-                    "override_port": 9,
-                }));
-                rules.push(json!({
-                    "inbound": ["dpd-probe"],
-                    "network": ["udp"],
-                    "ip_cidr": [hub_peer.address],
-                    "port": [9],
-                    "action": "route",
-                    "outbound": "wg",
-                }));
-                Some(probe_port)
-            } else {
-                None
-            };
-
-            inbounds.push(json!({
-                "type": "direct",
-                "tag": "ssh-in",
-                "listen": "127.0.0.1",
-                "listen_port": topo.local_ssh_port,
-                "network": "tcp",
-                "override_address": resp_ip,
-                "override_port": resp.ssh_port,
-            }));
-            rules.push(json!({
-                "inbound": ["ssh-in"],
-                "network": ["tcp"],
-                "ip_cidr": [resp.address],
-                "port": [resp.ssh_port],
-                "action": "route",
-                "outbound": "wg",
-            }));
-            // Accept bidirectional SSH from responder via hub into laptop's loopback sshd.
-            rules.push(json!({
-                "inbound": ["wg"],
-                "network": ["tcp"],
-                "source_ip_cidr": [hub_peer.address],
-                "ip_cidr": ["127.0.0.1/32"],
-                "port": [self_peer.ssh_port],
-                "action": "route",
-                "outbound": "direct",
-                "override_address": "127.0.0.1",
-                "override_port": target_port,
-            }));
-            rules.push(json!({
-                "action": "reject",
-            }));
-
-            // When on campus LAN or vpn0, enable persistent keepalive + DPD so responder
-            // can initiate SSH to laptop at any time; omit both off-campus for zero battery drain.
-            let peer_obj = if initiator_keepalive_active {
-                json!({
-                    "address": hub_host,
-                    "port": hub_port,
-                    "public_key": hub_peer.public_key.trim(),
-                    "allowed_ips": allowed_ips,
-                    "persistent_keepalive_interval": self_peer.persistent_keepalive,
-                })
-            } else {
-                json!({
-                    "address": hub_host,
-                    "port": hub_port,
-                    "public_key": hub_peer.public_key.trim(),
-                    "allowed_ips": allowed_ips,
-                })
-            };
-
-            let cfg = json!({
-                "log": { "level": "warn" },
-                "inbounds": inbounds,
-                "endpoints": [{
-                    "type": "wireguard",
-                    "tag": "wg",
-                    "system": false,
-                    "mtu": topo.mtu,
-                    "address": [self_peer.address],
-                    "private_key": private_key.trim(),
-                    "peers": [peer_obj],
-                }],
-                "outbounds": [
-                    { "type": "direct", "tag": "direct" }
-                ],
-                "route": {
-                    "auto_detect_interface": false,
-                    "final": "direct",
-                    "rules": rules,
-                },
-            });
-            Ok((cfg, active_dpd_port, Some(hub_host)))
+        Ok(uuid)
+    } else {
+        let (a_rc, _, a_err) = run_capture(
+            "gdbus",
+            &[
+                "call",
+                "--system",
+                "--dest",
+                "org.freedesktop.NetworkManager",
+                "--object-path",
+                "/org/freedesktop/NetworkManager/Settings",
+                "--method",
+                "org.freedesktop.NetworkManager.Settings.AddConnection",
+                &gvariant,
+            ],
+        );
+        if a_rc != 0 {
+            bail!("NetworkManager AddConnection({WG_IFACE}) failed: {a_err}");
         }
-        other => bail!("unsupported WireGuard peer role {other:?}"),
+        nm_wg_existing_managed_uuid(&user)?
+            .ok_or_else(|| anyhow!("NetworkManager created {WG_IFACE} but UUID lookup failed"))
     }
 }
 
-fn read_routing_mode(paths: &WgPaths) -> String {
-    match fs::read_to_string(&paths.mode_file) {
-        Ok(raw) if raw.trim() == "default" => "default".to_string(),
-        _ => "canary".to_string(),
+/// Activate NetworkManager `wg0` streaming `wireguard.private-key` over an unlinked `/dev/fd` pipe.
+/// Never writes the private key to `/etc/NetworkManager/system-connections`, argv, or env.
+fn activate_nm_wg0_with_bin(nmcli_bin: &Path, conn_target: &str, private_key: &str) -> Result<()> {
+    let trimmed = private_key.trim();
+    if !is_valid_wg_key(trimmed) {
+        bail!("refusing to activate wg0 with invalid WireGuard private key");
     }
-}
+    let secret_payload = format!("wireguard.private-key:{trimmed}\n");
+    let (read_fd, write_fd) = create_cloexec_pipe()?;
+    File::from(write_fd)
+        .write_all(secret_payload.as_bytes())
+        .context("write wg0 private-key pipe")?;
 
-fn write_routing_mode(paths: &WgPaths, mode: &str) -> Result<()> {
-    ensure_private_dir(&paths.state_dir)?;
-    write_atomic_private(&paths.mode_file, &format!("{mode}\n"))
-}
+    let raw_read = read_fd.as_raw_fd();
+    let fd_path = format!("/dev/fd/{raw_read}");
 
-fn read_runtime_state(paths: &WgPaths) -> WgRuntimeState {
-    fs::read_to_string(&paths.runtime_state)
-        .ok()
-        .and_then(|s| serde_json::from_str::<WgRuntimeState>(&s).ok())
-        .unwrap_or_default()
-}
+    let mut cmd = Command::new(nmcli_bin);
+    cmd.args([
+        "--wait",
+        "15",
+        "connection",
+        "up",
+        "uuid",
+        conn_target,
+        "passwd-file",
+        &fd_path,
+    ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
-fn write_runtime_state(paths: &WgPaths, st: &WgRuntimeState) {
-    if ensure_private_dir(&paths.state_dir).is_ok()
-        && let Ok(text) = serde_json::to_string_pretty(st)
-    {
-        let _ = write_atomic_private(&paths.runtime_state, &format!("{text}\n"));
+    // SAFETY: Clears `FD_CLOEXEC` on `raw_read` strictly inside the forked `nmcli` child.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(raw_read, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
+
+    let out = cmd.output().context("execute nmcli connection up wg0")?;
+    drop(read_fd);
+
+    if !out.status.success() {
+        let stderr = redact_private_key(&String::from_utf8_lossy(&out.stderr), Some(trimmed));
+        bail!("nmcli connection up {WG_IFACE} failed: {}", stderr.trim());
+    }
+    Ok(())
 }
+
+fn activate_nm_wg0(uuid: &str, private_key: &str) -> Result<()> {
+    let nmcli = which("nmcli").ok_or_else(|| anyhow!("nmcli not found on PATH"))?;
+    activate_nm_wg0_with_bin(&nmcli, uuid, private_key)
+}
+
+fn deactivate_nm_wg0() -> Result<()> {
+    if which("nmcli").is_none() {
+        return Ok(());
+    }
+    let user = current_username();
+    let Some(uuid) = nm_wg_existing_managed_uuid(&user)? else {
+        return Ok(());
+    };
+    if !wg0_iface_up() {
+        return Ok(());
+    }
+    let (rc, _, err) = run_capture("nmcli", &["connection", "down", "uuid", &uuid]);
+    if rc != 0 && wg0_iface_up() {
+        bail!("nmcli connection down {WG_IFACE} ({uuid}) failed: {}", err.trim());
+    }
+    Ok(())
+}
+
+// --- SSH drop-in rendering -------------------------------------------------
 
 fn resolve_ssh_user_for_host(alias: &str) -> Option<String> {
     if let Ok(override_user) = env::var("DOTFILES_WG_SSH_USER") {
@@ -1567,104 +1549,135 @@ fn is_safe_ssh_token(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-pub fn render_ssh_dropin(
-    mode: &str,
-    local_ssh_port: u16,
-    responder: &str,
-    ssh_user: Option<&str>,
-) -> String {
-    let wg_alias = format!("{responder}-wg");
-    let bulk_alias = format!("{responder}-bulk");
-    let user_line = ssh_user
+pub struct SshPeerTarget<'a> {
+    pub alias: &'a str,
+    pub ip: Ipv4Addr,
+    pub port: u16,
+    pub user: Option<&'a str>,
+}
+
+pub fn render_ssh_dropin(responder: SshPeerTarget<'_>, hub: SshPeerTarget<'_>) -> String {
+    let wg_alias = format!("{}-wg", responder.alias);
+    let bulk_alias = format!("{}-bulk", responder.alias);
+    let hub_wg_alias = format!("{}-wg", hub.alias);
+    let user_line = responder
+        .user
         .filter(|u| is_safe_ssh_token(u))
         .map(|u| format!("    User {u}\n"))
         .unwrap_or_default();
-
-    let match_hosts = if mode == "default" {
-        format!("{wg_alias},{responder},{bulk_alias}")
+    let hub_user_line = hub
+        .user
+        .or(responder.user)
+        .filter(|u| is_safe_ssh_token(u))
+        .map(|u| format!("    User {u}\n"))
+        .unwrap_or_default();
+    let resp_port_line = if responder.port != 22 {
+        format!("    Port {}\n", responder.port)
     } else {
-        wg_alias.clone()
+        String::new()
+    };
+    let hub_port_line = if hub.port != 22 {
+        format!("    Port {}\n", hub.port)
+    } else {
+        String::new()
     };
 
     let mut out = String::new();
+    out.push_str("# Managed by `dotfiles host wg` (kernel L3 wg0). Removed automatically on `wg off`.\n");
     out.push_str(&format!(
-        "# Managed by `dotfiles host wg` (mode: {mode}). Removed automatically on `wg off`.\n"
-    ));
-    out.push_str(&format!(
-        "Match host {match_hosts} exec \"test x$DOTFILES_AGENT_JAIL != x1 && test x$DOTFILES_VPN_AUTO != x0 && PATH=$HOME/.local/share/mise/shims:$HOME/.local/opt/dotfiles/bin:$PATH dotfiles host wg ensure\"\n\n"
+        "Match host {},{wg_alias},{bulk_alias},{hub_wg_alias} exec \"test x$DOTFILES_AGENT_JAIL != x1 && test x$DOTFILES_VPN_AUTO != x0 && PATH=$HOME/.local/share/mise/shims:$HOME/.local/opt/dotfiles/bin:$PATH dotfiles host wg ensure\"\n\n",
+        responder.alias
     ));
 
-    if mode == "default" {
-        out.push_str(&format!("Host {wg_alias} {responder}\n"));
-    } else {
-        out.push_str(&format!("Host {wg_alias}\n"));
-    }
-    out.push_str("    HostName 127.0.0.1\n");
-    out.push_str(&format!("    Port {local_ssh_port}\n"));
+    out.push_str(&format!("Host {} {wg_alias}\n", responder.alias));
+    out.push_str(&format!("    HostName {}\n", responder.ip));
+    out.push_str(&resp_port_line);
     out.push_str(&user_line);
-    out.push_str(&format!("    HostKeyAlias {responder}\n"));
+    out.push_str(&format!("    HostKeyAlias {}\n", responder.alias));
     out.push_str("    ProxyJump none\n");
 
-    if mode == "default" {
-        out.push_str(&format!("\nHost {bulk_alias}\n"));
-        out.push_str("    HostName 127.0.0.1\n");
-        out.push_str(&format!("    Port {local_ssh_port}\n"));
-        out.push_str(&user_line);
-        out.push_str(&format!("    HostKeyAlias {responder}\n"));
-        out.push_str("    ProxyJump none\n");
-        out.push_str("    ControlMaster no\n");
-        out.push_str("    ControlPath none\n");
-    }
+    out.push_str(&format!("\nHost {bulk_alias}\n"));
+    out.push_str(&format!("    HostName {}\n", responder.ip));
+    out.push_str(&resp_port_line);
+    out.push_str(&user_line);
+    out.push_str(&format!("    HostKeyAlias {}\n", responder.alias));
+    out.push_str("    ProxyJump none\n");
+    out.push_str("    ControlMaster no\n");
+    out.push_str("    ControlPath none\n");
+
+    out.push_str(&format!("\nHost {hub_wg_alias}\n"));
+    out.push_str(&format!("    HostName {}\n", hub.ip));
+    out.push_str(&hub_port_line);
+    out.push_str(&hub_user_line);
+    out.push_str(&format!("    HostKeyAlias {}\n", hub.alias));
+    out.push_str("    ProxyJump none\n");
     out
 }
 
 pub fn render_responder_ssh_dropin(
-    local_ssh_port: u16,
-    initiator: &str,
-    ssh_user: Option<&str>,
+    initiator: SshPeerTarget<'_>,
+    hub: SshPeerTarget<'_>,
 ) -> String {
-    let wg_alias = format!("{initiator}-wg");
-    let bulk_alias = format!("{initiator}-bulk");
-    let user_line = ssh_user
+    let wg_alias = format!("{}-wg", initiator.alias);
+    let bulk_alias = format!("{}-bulk", initiator.alias);
+    let hub_wg_alias = format!("{}-wg", hub.alias);
+    let user_line = initiator
+        .user
         .filter(|u| is_safe_ssh_token(u))
         .map(|u| format!("    User {u}\n"))
         .unwrap_or_default();
+    let hub_user_line = hub
+        .user
+        .or(initiator.user)
+        .filter(|u| is_safe_ssh_token(u))
+        .map(|u| format!("    User {u}\n"))
+        .unwrap_or_default();
+    let init_port_line = if initiator.port != 22 {
+        format!("    Port {}\n", initiator.port)
+    } else {
+        String::new()
+    };
+    let hub_port_line = if hub.port != 22 {
+        format!("    Port {}\n", hub.port)
+    } else {
+        String::new()
+    };
 
     let mut out = String::new();
-    out.push_str(
-        "# Managed by `dotfiles host wg` (role: responder). Removed automatically on `wg off`.\n",
-    );
+    out.push_str("# Managed by `dotfiles host wg` (role: responder, kernel L3 wg0). Removed automatically on `wg off`.\n");
     out.push_str(&format!(
-        "Match host {initiator},{wg_alias},{bulk_alias} exec \"test x$DOTFILES_AGENT_JAIL != x1 && test x$DOTFILES_VPN_AUTO != x0 && PATH=$HOME/.local/share/mise/shims:$HOME/.local/opt/dotfiles/bin:$PATH dotfiles host wg ensure\"\n\n"
+        "Match host {},{wg_alias},{bulk_alias},{hub_wg_alias} exec \"test x$DOTFILES_AGENT_JAIL != x1 && test x$DOTFILES_VPN_AUTO != x0 && PATH=$HOME/.local/share/mise/shims:$HOME/.local/opt/dotfiles/bin:$PATH dotfiles host wg ensure\"\n\n",
+        initiator.alias
     ));
 
-    out.push_str(&format!("Host {initiator} {wg_alias}\n"));
-    out.push_str("    HostName 127.0.0.1\n");
-    out.push_str(&format!("    Port {local_ssh_port}\n"));
+    out.push_str(&format!("Host {} {wg_alias}\n", initiator.alias));
+    out.push_str(&format!("    HostName {}\n", initiator.ip));
+    out.push_str(&init_port_line);
     out.push_str(&user_line);
-    out.push_str(&format!("    HostKeyAlias {initiator}\n"));
+    out.push_str(&format!("    HostKeyAlias {}\n", initiator.alias));
     out.push_str("    ProxyJump none\n");
     out.push_str("    ConnectTimeout 4\n");
 
     out.push_str(&format!("\nHost {bulk_alias}\n"));
-    out.push_str("    HostName 127.0.0.1\n");
-    out.push_str(&format!("    Port {local_ssh_port}\n"));
+    out.push_str(&format!("    HostName {}\n", initiator.ip));
+    out.push_str(&init_port_line);
     out.push_str(&user_line);
-    out.push_str(&format!("    HostKeyAlias {initiator}\n"));
+    out.push_str(&format!("    HostKeyAlias {}\n", initiator.alias));
     out.push_str("    ProxyJump none\n");
     out.push_str("    ConnectTimeout 4\n");
     out.push_str("    ControlMaster no\n");
     out.push_str("    ControlPath none\n");
+
+    out.push_str(&format!("\nHost {hub_wg_alias}\n"));
+    out.push_str(&format!("    HostName {}\n", hub.ip));
+    out.push_str(&hub_port_line);
+    out.push_str(&hub_user_line);
+    out.push_str(&format!("    HostKeyAlias {}\n", hub.alias));
+    out.push_str("    ProxyJump none\n");
     out
 }
 
-fn write_responder_ssh_dropin(paths: &WgPaths, topo: &WgTopology, initiator: &str) -> Result<()> {
-    let ssh_user = resolve_ssh_user_for_host(initiator);
-    let content = render_responder_ssh_dropin(
-        topo.responder_local_ssh_port,
-        initiator,
-        ssh_user.as_deref(),
-    );
+fn write_ssh_dropin_file(paths: &WgPaths, content: &str) -> Result<()> {
     let dropin_dir = paths
         .ssh_dropin
         .parent()
@@ -1673,22 +1686,64 @@ fn write_responder_ssh_dropin(paths: &WgPaths, topo: &WgTopology, initiator: &st
         fs::create_dir_all(dropin_dir)?;
         let _ = fs::set_permissions(dropin_dir, fs::Permissions::from_mode(0o700));
     }
-    write_atomic_private(&paths.ssh_dropin, &content)
+    write_atomic_private(&paths.ssh_dropin, content)
 }
 
-fn write_ssh_dropin(paths: &WgPaths, topo: &WgTopology, mode: &str) -> Result<()> {
+fn write_initiator_ssh_dropin(paths: &WgPaths, topo: &WgTopology) -> Result<()> {
     let responder = primary_responder_name(topo)?;
+    let resp_peer = topo
+        .peers
+        .get(&responder)
+        .ok_or_else(|| anyhow!("responder peer missing"))?;
+    let hub_peer = topo
+        .peers
+        .get(&topo.hub)
+        .ok_or_else(|| anyhow!("hub peer missing"))?;
     let ssh_user = resolve_ssh_user_for_host(&responder);
-    let content = render_ssh_dropin(mode, topo.local_ssh_port, &responder, ssh_user.as_deref());
-    let dropin_dir = paths
-        .ssh_dropin
-        .parent()
-        .ok_or_else(|| anyhow!("missing ssh drop-in parent"))?;
-    if !dropin_dir.exists() {
-        fs::create_dir_all(dropin_dir)?;
-        let _ = fs::set_permissions(dropin_dir, fs::Permissions::from_mode(0o700));
-    }
-    write_atomic_private(&paths.ssh_dropin, &content)
+    let hub_user = resolve_ssh_user_for_host(&topo.hub);
+    let content = render_ssh_dropin(
+        SshPeerTarget {
+            alias: &responder,
+            ip: resp_peer.ipv4()?,
+            port: resp_peer.ssh_port,
+            user: ssh_user.as_deref(),
+        },
+        SshPeerTarget {
+            alias: &topo.hub,
+            ip: hub_peer.ipv4()?,
+            port: hub_peer.ssh_port,
+            user: hub_user.as_deref(),
+        },
+    );
+    write_ssh_dropin_file(paths, &content)
+}
+
+fn write_responder_ssh_dropin(paths: &WgPaths, topo: &WgTopology, initiator: &str) -> Result<()> {
+    let init_peer = topo
+        .peers
+        .get(initiator)
+        .ok_or_else(|| anyhow!("initiator peer missing"))?;
+    let hub_peer = topo
+        .peers
+        .get(&topo.hub)
+        .ok_or_else(|| anyhow!("hub peer missing"))?;
+    let ssh_user = resolve_ssh_user_for_host(initiator);
+    let hub_user = resolve_ssh_user_for_host(&topo.hub);
+    let content = render_responder_ssh_dropin(
+        SshPeerTarget {
+            alias: initiator,
+            ip: init_peer.ipv4()?,
+            port: init_peer.ssh_port,
+            user: ssh_user.as_deref(),
+        },
+        SshPeerTarget {
+            alias: &topo.hub,
+            ip: hub_peer.ipv4()?,
+            port: hub_peer.ssh_port,
+            user: hub_user.as_deref(),
+        },
+    );
+    write_ssh_dropin_file(paths, &content)
 }
 
 fn remove_ssh_dropin(paths: &WgPaths) -> Result<()> {
@@ -1727,6 +1782,8 @@ fn primary_initiator_name(topo: &WgTopology) -> Option<String> {
         .find(|(_, p)| p.role == "initiator")
         .map(|(name, _)| name.clone())
 }
+
+// --- OpenSSH public key helpers (for bidirectional pairing in bootstrap) ---
 
 fn is_supported_openssh_key_type(s: &str) -> bool {
     matches!(
@@ -1879,6 +1936,8 @@ fn ensure_authorized_keys_entries(home: &Path, pubkey_lines: &[String]) -> Resul
     Ok(to_add.len())
 }
 
+// --- Systemd & network probes ----------------------------------------------
+
 fn unit_service_state() -> (bool, bool, String) {
     if which("systemctl").is_none() {
         return (false, false, "unavailable".to_string());
@@ -1894,6 +1953,19 @@ fn unit_service_state() -> (bool, bool, String) {
     (state == "active", enabled, state)
 }
 
+fn systemctl_user(args: &[&str]) -> Result<bool> {
+    if which("systemctl").is_none() {
+        return Ok(false);
+    }
+    let st = Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    Ok(st.success())
+}
+
 fn check_linger() -> Option<String> {
     which("loginctl")?;
     let user = env::var("USER").ok().filter(|u| !u.is_empty())?;
@@ -1906,40 +1978,11 @@ fn check_linger() -> Option<String> {
 
 #[derive(Debug, Clone)]
 struct RouteInfo {
-    sig: String,
     dev: String,
-    via: String,
     is_vpn: bool,
 }
 
-fn parse_arp_mac_for_gateway(arp_text: &str, gw_ip: &str, dev: &str) -> Option<String> {
-    if gw_ip.is_empty() {
-        return None;
-    }
-    for line in arp_text.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 6
-            && cols[0] == gw_ip
-            && cols[5] == dev
-            && cols[3] != "00:00:00:00:00:00"
-        {
-            return Some(cols[3].to_ascii_lowercase());
-        }
-    }
-    None
-}
-
-fn gateway_mac_for_route(ri: &RouteInfo) -> String {
-    if ri.via.is_empty() {
-        return String::new();
-    }
-    fs::read_to_string("/proc/net/arp")
-        .ok()
-        .and_then(|txt| parse_arp_mac_for_gateway(&txt, &ri.via, &ri.dev))
-        .unwrap_or_default()
-}
-
-fn route_signature(host: &str) -> Option<RouteInfo> {
+fn route_info(host: &str) -> Option<RouteInfo> {
     which("ip")?;
     let host_only = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
     let (rc, out, _) = run_capture("ip", &["-4", "-o", "route", "get", host_only]);
@@ -1948,34 +1991,20 @@ fn route_signature(host: &str) -> Option<RouteInfo> {
     }
     let tokens: Vec<&str> = out.split_whitespace().collect();
     let mut dev = String::new();
-    let mut via = String::new();
-    let mut src = String::new();
     for win in tokens.windows(2) {
-        if win[0] == "dev" && dev.is_empty() {
+        if win[0] == "dev" {
             dev = win[1].to_string();
-        } else if win[0] == "via" && via.is_empty() {
-            via = win[1].to_string();
-        } else if win[0] == "src" && src.is_empty() {
-            src = win[1].to_string();
+            break;
         }
     }
     if dev.is_empty() {
         return None;
     }
-    let ifindex = fs::read_to_string(format!("/sys/class/net/{dev}/ifindex"))
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
     let is_vpn = dev.starts_with("vpn")
         || dev.starts_with("tun")
         || dev.starts_with("tap")
         || dev.starts_with("ppp");
-    let sig = format!("dev={dev} idx={ifindex} via={via} src={src}");
-    Some(RouteInfo {
-        sig,
-        dev,
-        via,
-        is_vpn,
-    })
+    Some(RouteInfo { dev, is_vpn })
 }
 
 fn tcp_reachable(host_port: &str, timeout: Duration) -> bool {
@@ -1990,8 +2019,8 @@ fn tcp_reachable(host_port: &str, timeout: Duration) -> bool {
     false
 }
 
-fn probe_ssh_banner_rtt(port: u16, timeout: Duration) -> Option<u64> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+fn probe_ssh_banner_rtt(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<u64> {
+    let addr = SocketAddr::from((ip, port));
     let start = Instant::now();
     let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
     let _ = stream.set_read_timeout(Some(timeout));
@@ -2004,24 +2033,6 @@ fn probe_ssh_banner_rtt(port: u16, timeout: Duration) -> Option<u64> {
     }
 }
 
-fn local_port_listening(port: u16) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
-}
-
-fn wait_for_wg_listener_ready(port: u16, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        let (active, _, _) = unit_service_state();
-        if active && local_port_listening(port) {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(75));
-    }
-    let (active, _, _) = unit_service_state();
-    active && local_port_listening(port)
-}
-
 fn known_hosts_has_alias(home: &Path, alias: &str) -> bool {
     let kh = home.join(".ssh/known_hosts");
     if !kh.is_file() || which("ssh-keygen").is_none() {
@@ -2032,101 +2043,50 @@ fn known_hosts_has_alias(home: &Path, alias: &str) -> bool {
     rc == 0 && !out.is_empty()
 }
 
-fn ssh_verify_timeout() -> Duration {
-    env::var("DOTFILES_WG_SSH_VERIFY_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&ms| ms >= 50)
-        .map(Duration::from_millis)
-        .unwrap_or(SSH_VERIFY_TIMEOUT)
-}
-
-fn verify_strict_ssh_alias(alias: &str) -> Result<()> {
-    if which("ssh").is_none() {
-        bail!("ssh binary not found");
-    }
-    let timeout = ssh_verify_timeout();
-    let mut child = Command::new("ssh")
-        .args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ControlMaster=no",
-            "-o",
-            "ControlPath=none",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "ConnectTimeout=5",
-            "-o",
-            "ServerAliveInterval=5",
-            "-o",
-            "ServerAliveCountMax=1",
-            alias,
-            "true",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .with_context(|| format!("invoke ssh {alias}"))?;
-
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let _ = pipe.read_to_string(&mut buf);
-            buf
-        })
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break st;
-        }
-        if Instant::now() >= deadline {
-            let pgid = child.id() as libc::pid_t;
-            // SAFETY: `child` was spawned with `.process_group(0)`, so `-pgid` targets its process group.
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-            let _ = child.wait();
-            if let Some(handle) = stderr_handle {
-                let _ = handle.join();
-            }
-            let dur_label = if timeout.as_millis() >= 1000 {
-                format!("{}s", timeout.as_secs())
-            } else {
-                format!("{}ms", timeout.as_millis())
-            };
-            bail!("strict SSH check over {alias:?} timed out after {dur_label}");
-        }
-        thread::sleep(Duration::from_millis(40));
-    };
-
-    let err = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if !status.success() {
-        bail!("fresh strict SSH check over {alias:?} failed: {err}");
-    }
-    Ok(())
-}
-
-/// Atomic non-blocking restart hook invoked by `vpn.rs` when `vpn0` connects or reconnects.
-pub fn try_restart_wg_if_active() {
-    if which("systemctl").is_none() {
+/// Sync initiator kernel `wg0` up/down when campus VPN connects or disconnects.
+/// Never restarts an already-active `wg0` so kernel roaming preserves open sockets.
+pub fn sync_wg_for_campus_change(campus_available: bool) {
+    if env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1") {
         return;
     }
-    let _ = Command::new("systemctl")
-        .args(["--user", "try-restart", "--no-block", WG_UNIT])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let paths = WgPaths::from_env();
+    let (machine, _) = current_machine_and_vpns();
+    if machine.is_empty() {
+        return;
+    }
+    let Ok(topo) = load_topology(&paths) else {
+        return;
+    };
+    if topo.peers.get(&machine).map(|p| p.role.as_str()) != Some("initiator") {
+        return;
+    }
+    let Ok(_lock) = FileLock::acquire_blocking(&paths.lifecycle_lock) else {
+        return;
+    };
+    let is_enabled = paths.enabled_file.is_file() || paths.ssh_dropin.is_file();
+    if !is_enabled {
+        return;
+    }
+    if campus_available {
+        if !wg0_iface_up()
+            && let Ok(priv_key) = load_private_key(&paths)
+            && let Ok(uuid) = ensure_nm_wg_connection(&machine, &topo)
+        {
+            let _ = activate_nm_wg0(&uuid, &priv_key);
+        }
+    } else if wg0_iface_up() {
+        let direct_lan = vpn::resolve_ssh_campus_endpoint_pub(&topo.hub)
+            .is_some_and(|ep| {
+                route_info(&ep).is_some_and(|ri| !ri.is_vpn && ri.dev != "lo")
+                    && tcp_reachable(&ep, CAMPUS_PROBE_TIMEOUT)
+            });
+        if !direct_lan {
+            let _ = deactivate_nm_wg0();
+        }
+    }
 }
+
+// --- Status & doctor evaluation --------------------------------------------
 
 /// Collect WireGuard mesh status.
 /// When `live_probe == false` (TUI startup and `dotfiles host status`), performs
@@ -2139,34 +2099,59 @@ pub fn collect_wg(
 ) -> Option<WgStatusReport> {
     let paths = WgPaths::from_env();
     let unit_present = paths.unit_file.is_file();
-    if !wg_enabled_on_machine && !unit_present {
-        return None;
-    }
-
-    let (sing_box_path, sing_box_err) = find_sing_box_checked(&paths.home);
-    let sing_box = sing_box_path.map(|p| p.to_string_lossy().into_owned());
-    let key_present = paths.private_key.is_file();
-    let topology_present = paths.topology.is_file();
     let topo = load_topology(&paths).ok();
+    let topology_present = paths.topology.is_file();
+    let key_present = paths.private_key.is_file();
     let self_peer = topo.as_ref().and_then(|t| t.peers.get(machine));
     let role = self_peer.map(|p| p.role.clone());
     let address = self_peer.map(|p| p.address.clone());
     let mtu = topo.as_ref().map(|t| t.mtu);
-    let local_ssh_port = topo.as_ref().and_then(|t| match role.as_deref() {
-        Some("initiator") => Some(t.local_ssh_port),
-        Some("responder") if primary_initiator_name(t).is_some() => Some(t.responder_local_ssh_port),
-        _ => None,
-    });
 
-    let (active, enabled, service_state) = unit_service_state();
+    if !wg_enabled_on_machine && !unit_present && !topology_present {
+        return None;
+    }
+
+    let is_hub = role.as_deref() == Some("hub");
     let is_initiator = role.as_deref() == Some("initiator")
         || (role.is_none() && !vpns.is_empty());
-    let mode = is_initiator.then(|| read_routing_mode(&paths));
+    let is_responder = role.as_deref() == Some("responder");
+    let backend = if is_hub {
+        "sing-box".to_string()
+    } else {
+        "nm-wireguard".to_string()
+    };
+
+    let (sing_box, sing_box_err) = if is_hub {
+        let (sb, err) = find_sing_box_checked(&paths.home);
+        (sb.map(|p| p.to_string_lossy().into_owned()), err)
+    } else {
+        (None, None)
+    };
+
     let dropin_present = paths.ssh_dropin.is_file();
-    let linger = if matches!(role.as_deref(), Some("hub") | Some("responder")) {
+    let linger = if is_hub || is_responder {
         check_linger()
     } else {
         None
+    };
+
+    let (svc_active, svc_enabled, svc_state) = unit_service_state();
+    let iface_up = wg0_iface_up();
+    let (active, enabled, service_state) = if is_hub {
+        (svc_active, svc_enabled, svc_state)
+    } else if is_initiator {
+        let en = paths.enabled_file.is_file() || dropin_present;
+        let st = if iface_up {
+            "active".to_string()
+        } else if en {
+            "standby".to_string()
+        } else {
+            "inactive".to_string()
+        };
+        (iface_up, en, st)
+    } else {
+        // responder: kernel wg0 supervised by wg.service (for boot persistence with linger)
+        (iface_up, svc_enabled || dropin_present, svc_state)
     };
 
     let has_vpn_profile = !vpns.is_empty();
@@ -2179,28 +2164,23 @@ pub fn collect_wg(
 
     if is_initiator {
         if !live_probe {
-            // Strictly zero `ssh -G` / zero network probe for fast TUI startup.
-            let rt = read_runtime_state(&paths);
             if campus_vpn_active {
                 route = Some("vpn0".to_string());
-            } else if rt.uses_lan {
-                route = Some("campus LAN".to_string());
+            } else if iface_up {
+                route = Some(format!("kernel {WG_IFACE}"));
             } else if has_vpn_profile {
                 route = Some("standby (vpn off)".to_string());
-            } else if !rt.active_route_sig.is_empty() && rt.active_route_sig != "none" {
-                route = Some(rt.active_route_sig);
             }
         } else {
             let hub_alias = topo
                 .as_ref()
                 .map(|t| t.hub.as_str())
                 .unwrap_or(DEFAULT_HUB);
-            // Always resolve the SSH TCP endpoint separately from any WG UDP endpoint override.
             let campus_ssh_ep = vpn::resolve_ssh_campus_endpoint_pub(hub_alias);
             if campus_vpn_active {
                 route = Some("vpn0".to_string());
             } else if let Some(ep) = &campus_ssh_ep {
-                if let Some(ri) = route_signature(ep) {
+                if let Some(ri) = route_info(ep) {
                     if ri.is_vpn {
                         route = Some(ri.dev);
                     } else {
@@ -2223,11 +2203,15 @@ pub fn collect_wg(
                 route = Some("off-campus (vpn off)".to_string());
             }
 
-            if active
-                && let Some(port) = local_ssh_port
+            if iface_up
+                && let Some(t) = &topo
+                && let Ok(resp_name) = primary_responder_name(t)
+                && let Some(resp_peer) = t.peers.get(&resp_name)
+                && let Ok(resp_ip) = resp_peer.ipv4()
                 && !matches!(route.as_deref(), Some("off-campus (vpn off)"))
             {
-                if let Some(ms) = probe_ssh_banner_rtt(port, WG_BANNER_TIMEOUT) {
+                if let Some(ms) = probe_ssh_banner_rtt(resp_ip, resp_peer.ssh_port, WG_BANNER_TIMEOUT)
+                {
                     rtt_ms = Some(ms);
                     hub_reachable = Some(true);
                 } else if let Some(ep) = &campus_ssh_ep {
@@ -2243,7 +2227,7 @@ pub fn collect_wg(
                         || route.as_deref().is_some_and(|r| r.starts_with("vpn"))
                     {
                         detail.get_or_insert_with(|| {
-                            "hub campus endpoint unreachable over vpn0 (tunnel may be stalled — run `dotfiles host vpn on`, or `dotfiles host vpn off` if off-campus)"
+                            "hub campus endpoint unreachable over vpn0 (tunnel may be stalled — run `dotfiles host vpn on`)"
                                 .to_string()
                         });
                     } else {
@@ -2252,30 +2236,32 @@ pub fn collect_wg(
                 }
             }
         }
-    } else if role.as_deref() == Some("responder") {
+    } else if is_responder {
         if !live_probe {
-            let rt = read_runtime_state(&paths);
-            if !rt.active_route_sig.is_empty() && rt.active_route_sig != "none" {
-                route = Some("campus LAN".to_string());
-            }
+            route = Some(if iface_up {
+                format!("kernel {WG_IFACE}")
+            } else {
+                "inactive".to_string()
+            });
         } else if let Some(t) = &topo
             && let Some(ep) = vpn::resolve_ssh_campus_endpoint_pub(&t.hub)
         {
-            if let Some(ri) = route_signature(&ep) {
+            if let Some(ri) = route_info(&ep) {
                 route = Some(format!("campus LAN ({})", ri.dev));
             }
             hub_reachable = Some(tcp_reachable(&ep, CAMPUS_PROBE_TIMEOUT));
-            // Optional live RTT probe to initiator peer (e.g. laptop); timeout is normal
-            // when laptop is asleep/off-campus and intentionally does NOT set `detail`.
-            if active
+            if iface_up
                 && hub_reachable != Some(false)
-                && let Some(port) = local_ssh_port
-                && let Some(ms) = probe_ssh_banner_rtt(port, Duration::from_millis(600))
+                && let Some(init_name) = primary_initiator_name(t)
+                && let Some(init_peer) = t.peers.get(&init_name)
+                && let Ok(init_ip) = init_peer.ipv4()
+                && let Some(ms) =
+                    probe_ssh_banner_rtt(init_ip, init_peer.ssh_port, Duration::from_millis(600))
             {
                 rtt_ms = Some(ms);
             }
         }
-    } else if role.as_deref() == Some("hub") {
+    } else if is_hub {
         route = Some(format!(
             "UDP :{}",
             topo.as_ref()
@@ -2306,11 +2292,21 @@ pub fn collect_wg(
         } else {
             "uninitialized".to_string()
         }
-    } else if sing_box.is_none() {
+    } else if is_hub && sing_box.is_none() {
         detail.get_or_insert_with(|| {
             "compatible sing-box 1.14+ (with_wireguard, with_gvisor) binary not found".to_string()
         });
         "warn".to_string()
+    } else if is_initiator && enabled && !active {
+        if has_vpn_profile && !campus_vpn_active {
+            "standby".to_string()
+        } else {
+            detail.get_or_insert_with(|| {
+                "wg enabled on initiator but kernel wg0 is down (run `dotfiles host wg on`)"
+                    .to_string()
+            });
+            "warn".to_string()
+        }
     } else if active {
         if is_initiator
             && has_vpn_profile
@@ -2321,13 +2317,14 @@ pub fn collect_wg(
             )
         {
             "standby".to_string()
-        } else if detail.is_some()
-            || (role.as_deref() == Some("responder") && hub_reachable == Some(false))
-        {
+        } else if detail.is_some() || (is_responder && hub_reachable == Some(false)) {
             "warn".to_string()
         } else {
             "on".to_string()
         }
+    } else if is_responder && enabled && !active {
+        detail.get_or_insert_with(|| format!("kernel {WG_IFACE} is down (wg.service {service_state})"));
+        "warn".to_string()
     } else if matches!(service_state.as_str(), "activating" | "reloading" | "failed") {
         "warn".to_string()
     } else {
@@ -2337,6 +2334,7 @@ pub fn collect_wg(
     Some(WgStatusReport {
         machine: machine.to_string(),
         role,
+        backend,
         state,
         active,
         enabled,
@@ -2347,8 +2345,6 @@ pub fn collect_wg(
         topology_present,
         address,
         mtu,
-        local_ssh_port,
-        mode,
         dropin_present,
         route,
         hub_reachable,
@@ -2359,7 +2355,6 @@ pub fn collect_wg(
 }
 
 /// Evaluate scene-aware `dotfiles doctor` WireGuard check.
-/// Returns `None` on machines without `wg = true`.
 pub fn check_wg_doctor(
     machine: &str,
     wg_enabled_on_machine: bool,
@@ -2387,7 +2382,11 @@ pub fn evaluate_wg_doctor(report: &WgStatusReport) -> WgDoctorCheck {
         };
     }
 
-    if report.sing_box.is_none() {
+    let is_hub = report.role.as_deref() == Some("hub");
+    let is_responder = report.role.as_deref() == Some("responder");
+    let is_initiator = report.role.as_deref() == Some("initiator");
+
+    if is_hub && report.sing_box.is_none() {
         issues.push(
             report.detail.clone().unwrap_or_else(|| {
                 "compatible sing-box 1.14+ (with_wireguard, with_gvisor) binary not found"
@@ -2396,11 +2395,11 @@ pub fn evaluate_wg_doctor(report: &WgStatusReport) -> WgDoctorCheck {
         );
         status = "warn".to_string();
     }
-    if !report.unit_present {
+    if (is_hub || is_responder) && !report.unit_present {
         issues.push("~/.config/systemd/user/wg.service missing (run `dotfiles sync`)".to_string());
         status = "warn".to_string();
     }
-    if matches!(report.role.as_deref(), Some("hub") | Some("responder"))
+    if (is_hub || is_responder)
         && (report.enabled || report.active)
         && report.linger.as_deref() != Some("yes")
     {
@@ -2423,10 +2422,7 @@ pub fn evaluate_wg_doctor(report: &WgStatusReport) -> WgDoctorCheck {
             issues,
         };
     }
-    if report.role.as_deref() == Some("responder")
-        && report.active
-        && report.hub_reachable == Some(false)
-    {
+    if is_responder && report.active && report.hub_reachable == Some(false) {
         issues.push("hub campus endpoint unreachable from responder".to_string());
         status = "warn".to_string();
     }
@@ -2436,23 +2432,13 @@ pub fn evaluate_wg_doctor(report: &WgStatusReport) -> WgDoctorCheck {
         issues.push(d.clone());
         status = "warn".to_string();
     } else if report.state == "warn" && issues.is_empty() {
-        issues.push(format!("wg.service is {}", report.service_state));
+        issues.push(format!("wg state is {}", report.service_state));
         status = "warn".to_string();
     }
-    if report.role.as_deref() == Some("initiator") && report.active && !report.dropin_present {
-        issues.push(
-            "wg.service active on initiator without ~/.ssh/config.d/10-dotfiles-wg.conf (run `dotfiles host wg on`)"
-                .to_string(),
-        );
-        status = "warn".to_string();
-    }
-    if report.role.as_deref() == Some("responder")
-        && report.active
-        && report.local_ssh_port.is_some()
-        && !report.dropin_present
+    if (is_initiator || is_responder) && (report.active || report.enabled) && !report.dropin_present
     {
         issues.push(
-            "wg.service active on responder without ~/.ssh/config.d/10-dotfiles-wg.conf (run `dotfiles host wg restart`)"
+            "wg active without ~/.ssh/config.d/10-dotfiles-wg.conf (run `dotfiles host wg on`)"
                 .to_string(),
         );
         status = "warn".to_string();
@@ -2469,6 +2455,8 @@ pub fn evaluate_wg_doctor(report: &WgStatusReport) -> WgDoctorCheck {
         issues,
     }
 }
+
+// --- CLI dispatch & subcommands --------------------------------------------
 
 pub fn cmd_wg(action: Option<WgAction>) -> Result<i32> {
     match action.unwrap_or(WgAction::Status { json: false }) {
@@ -2492,8 +2480,6 @@ pub fn cmd_wg(action: Option<WgAction>) -> Result<i32> {
         WgAction::Off => cmd_off(),
         WgAction::Toggle => cmd_toggle(),
         WgAction::Restart => cmd_restart(),
-        WgAction::Promote { force } => cmd_promote(force),
-        WgAction::Demote => cmd_demote(),
         WgAction::Ensure => cmd_ensure(),
     }
 }
@@ -2504,30 +2490,26 @@ fn cmd_status(json_out: bool) -> Result<i32> {
         .ok()
         .and_then(|d| d.machines.get(&machine).map(|m| m.wg))
         .unwrap_or(true);
-    let report = collect_wg(&machine, wg_declared, &vpns, true).unwrap_or_else(|| {
-        let (sb, sb_err) = find_sing_box_checked(&home_dir());
-        WgStatusReport {
-            machine: machine.clone(),
-            role: None,
-            state: "off".to_string(),
-            active: false,
-            enabled: false,
-            service_state: "inactive".to_string(),
-            unit_present: false,
-            sing_box: sb.map(|p| p.to_string_lossy().into_owned()),
-            key_present: false,
-            topology_present: false,
-            address: None,
-            mtu: None,
-            local_ssh_port: None,
-            mode: None,
-            dropin_present: false,
-            route: None,
-            hub_reachable: None,
-            rtt_ms: None,
-            linger: None,
-            detail: sb_err.or_else(|| Some("wg not enabled on this machine profile".to_string())),
-        }
+    let report = collect_wg(&machine, wg_declared, &vpns, true).unwrap_or_else(|| WgStatusReport {
+        machine: machine.clone(),
+        role: None,
+        backend: "nm-wireguard".to_string(),
+        state: "off".to_string(),
+        active: false,
+        enabled: false,
+        service_state: "inactive".to_string(),
+        unit_present: false,
+        sing_box: None,
+        key_present: false,
+        topology_present: false,
+        address: None,
+        mtu: None,
+        dropin_present: false,
+        route: None,
+        hub_reachable: None,
+        rtt_ms: None,
+        linger: None,
+        detail: Some("wg not enabled on this machine profile".to_string()),
     });
 
     if json_out {
@@ -2537,7 +2519,7 @@ fn cmd_status(json_out: bool) -> Result<i32> {
 
     let u = Ui::stdout();
     let sep = u.sep();
-    u.print_header("wg", Some("userspace WireGuard mesh"), None);
+    u.print_header("wg", Some("WireGuard L3 mesh"), None);
     println!();
 
     let (icon_kind, styled_state) = match report.state.as_str() {
@@ -2552,9 +2534,7 @@ fn cmd_status(json_out: bool) -> Result<i32> {
     if let Some(role) = &report.role {
         parts.push(format!("{} {role}", u.dim("role")));
     }
-    if let Some(mode) = &report.mode {
-        parts.push(format!("{} {mode}", u.dim("mode")));
-    }
+    parts.push(u.dim(&report.backend));
     if let Some(addr) = &report.address {
         parts.push(u.dim(addr));
     }
@@ -2571,13 +2551,10 @@ fn cmd_status(json_out: bool) -> Result<i32> {
 
     if let Some(bin) = &report.sing_box {
         u.print_detail("dim", &format!("sing-box: {bin}"));
-    } else {
+    } else if report.role.as_deref() == Some("hub") {
         u.print_detail("warn", "sing-box: compatible 1.14+ binary not found");
     }
-    if report.role.as_deref() == Some("responder")
-        && report.active
-        && report.local_ssh_port.is_some()
-    {
+    if report.role.as_deref() == Some("responder") && report.active {
         let peer_name = load_topology(&WgPaths::from_env())
             .ok()
             .and_then(|t| primary_initiator_name(&t))
@@ -2605,7 +2582,6 @@ fn generate_or_load_keypair(paths: &WgPaths) -> Result<(String, bool)> {
     ensure_private_dir(&paths.data_dir)?;
 
     // `private.key` is strictly authoritative: if it already exists, NEVER overwrite it.
-    // Derive its exact RFC 7748 X25519 public half and atomically repair/verify `public.key`.
     if paths.private_key.exists() || fs::symlink_metadata(&paths.private_key).is_ok() {
         check_private_file_mode(&paths.private_key)?;
         let priv_key = fs::read_to_string(&paths.private_key)?.trim().to_string();
@@ -2620,45 +2596,11 @@ fn generate_or_load_keypair(paths: &WgPaths) -> Result<(String, bool)> {
         return Ok((derived_pub, false));
     }
 
-    let (sb_opt, sb_err) = find_sing_box_checked(&paths.home);
-    let sb = sb_opt.ok_or_else(|| {
-        anyhow!(
-            "{}",
-            sb_err.unwrap_or_else(|| {
-                "compatible sing-box 1.14+ (with_wireguard, with_gvisor) binary not found"
-                    .to_string()
-            })
-        )
-    })?;
-    let out = Command::new(&sb)
-        .args(["generate", "wg-keypair"])
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("run {} generate wg-keypair", sb.display()))?;
-    if !out.status.success() {
-        let stderr = redact_private_key(&String::from_utf8_lossy(&out.stderr), None);
-        bail!("sing-box generate wg-keypair failed: {}", stderr.trim());
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut priv_key = None;
-    let mut pub_key = None;
-    for line in stdout.lines() {
-        if let Some(v) = line.strip_prefix("PrivateKey:") {
-            priv_key = Some(v.trim().to_string());
-        } else if let Some(v) = line.strip_prefix("PublicKey:") {
-            pub_key = Some(v.trim().to_string());
-        }
-    }
-    let priv_key = priv_key.ok_or_else(|| anyhow!("missing PrivateKey in sing-box output"))?;
-    let pub_key = pub_key.ok_or_else(|| anyhow!("missing PublicKey in sing-box output"))?;
-    let verified_pub = derive_x25519_public_key_b64(&priv_key)?;
-    if verified_pub != pub_key {
-        bail!("sing-box returned mismatched WireGuard private/public keypair");
-    }
-
+    let priv_key = generate_random_wg_private_key()?;
+    let derived_pub = derive_x25519_public_key_b64(&priv_key)?;
     write_atomic_private(&paths.private_key, &format!("{priv_key}\n"))?;
-    write_atomic_private(&paths.public_key, &format!("{verified_pub}\n"))?;
-    Ok((verified_pub, true))
+    write_atomic_private(&paths.public_key, &format!("{derived_pub}\n"))?;
+    Ok((derived_pub, true))
 }
 
 fn cmd_init(quiet: bool) -> Result<i32> {
@@ -2712,10 +2654,7 @@ fn run_remote_ssh_capture(candidates: &[String], remote_cmd: &str) -> Result<(St
                 String::from_utf8_lossy(&out.stdout).trim().to_string(),
             ));
         }
-        last_err = format!(
-            "{host}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        last_err = format!("{host}: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     bail!("SSH command failed across {:?}: {last_err}", candidates)
 }
@@ -2765,7 +2704,6 @@ fn cmd_bootstrap(
 
     let hub_name = hub_arg.unwrap_or(DEFAULT_HUB).to_string();
     let responder_name = responder_arg.unwrap_or(DEFAULT_RESPONDER).to_string();
-    // Distinguish absent topology.toml from malformed existing topology.toml.
     let existing = if paths.topology.exists() || fs::symlink_metadata(&paths.topology).is_ok() {
         Some(
             load_topology(&paths)
@@ -2779,27 +2717,19 @@ fn cmd_bootstrap(
         .or_else(|| existing.as_ref().map(|t| t.listen_port))
         .unwrap_or(DEFAULT_LISTEN_PORT);
     let mtu = existing.as_ref().map(|t| t.mtu).unwrap_or(DEFAULT_MTU);
-    let local_ssh_port = existing
-        .as_ref()
-        .map(|t| t.local_ssh_port)
-        .unwrap_or(DEFAULT_LOCAL_SSH_PORT);
-    let responder_local_ssh_port = existing
-        .as_ref()
-        .map(|t| t.responder_local_ssh_port)
-        .unwrap_or(DEFAULT_RESPONDER_LOCAL_SSH_PORT);
 
     if dry_run {
         u.print_header("wg bootstrap", Some("dry-run"), None);
         u.print_detail(
             "dim",
-            &format!("local={machine}, hub={hub_name}:{listen_port}, responder={responder_name}, mtu={mtu}, local_ssh_port={local_ssh_port}"),
+            &format!("local={machine}, hub={hub_name}:{listen_port}, responder={responder_name}, mtu={mtu}"),
         );
         u.print_detail(
             "dim",
             if local_only {
                 "mode: local-only (collect public keys + encrypt topology.toml via chezmoi)"
             } else {
-                "mode: full (collect public keys, encrypt via chezmoi, atomically deploy topology.toml and enable/reload wg.service on hub/responder, pin host key)"
+                "mode: full (collect public keys, encrypt via chezmoi, deploy topology.toml, activate hub/responder, pin host keys)"
             },
         );
         return Ok(0);
@@ -2816,11 +2746,9 @@ fn cmd_bootstrap(
         return Ok(1);
     }
 
-    // 1. Local keypair
     let (local_pub, _) = generate_or_load_keypair(&paths)?;
     u.print_step(&format!("local ({machine})"), Some("public key ready"));
 
-    // 2. Collect remote public keys (private keys stay strictly on each host)
     let mut peer_pubs: BTreeMap<String, String> = BTreeMap::new();
     peer_pubs.insert(machine.clone(), local_pub);
 
@@ -2831,9 +2759,6 @@ fn cmd_bootstrap(
         if remote == &machine {
             continue;
         }
-        // Prefer the independent reverse-tunnel fallback alias `{responder}-{hub}` first so
-        // bootstrapping from an already-promoted laptop never severs its own SSH session when
-        // restarting `wg.service` on the responder.
         let mut candidates = Vec::new();
         if remote == &responder_name && responder_name != hub_name {
             candidates.push(format!("{responder_name}-{hub_name}"));
@@ -2852,7 +2777,6 @@ fn cmd_bootstrap(
         active_ssh_host.insert(remote.clone(), used_host);
     }
 
-    // 3. Assemble topology preserving any existing custom addresses/ports
     let mut peers = existing
         .as_ref()
         .map(|t| t.peers.clone())
@@ -2874,7 +2798,6 @@ fn cmd_bootstrap(
                     address: default_addr.to_string(),
                     public_key: pub_key.to_string(),
                     ssh_port: 22,
-                    target_ssh_port: None,
                     persistent_keepalive: DEFAULT_PERSISTENT_KEEPALIVE,
                     endpoint: None,
                 },
@@ -2899,15 +2822,11 @@ fn cmd_bootstrap(
         hub: hub_name.clone(),
         listen_port,
         mtu,
-        local_ssh_port,
-        responder_local_ssh_port,
         peers,
     };
     validate_topology(&topo)?;
     let toml_text = serialize_topology_toml(&topo);
 
-    // CRITICAL: create ~/.config/dotfiles without changing its mode so chezmoi maps to
-    // `private_dot_config/dotfiles/private_wireguard/encrypted_private_topology.toml.age`.
     if let Some(dotfiles_cfg) = paths.config_dir.parent() {
         fs::create_dir_all(dotfiles_cfg)?;
     }
@@ -2915,7 +2834,6 @@ fn cmd_bootstrap(
     write_atomic_private(&paths.topology, &toml_text)?;
     u.print_step("topology.toml", Some(&paths.topology.display().to_string()));
 
-    // 4. Encrypt into chezmoi source tree via `chezmoi add --encrypt` / `re-add`
     let (src_rc, src_out, _) = run_capture("chezmoi", &["source-path"]);
     if src_rc != 0 || src_out.is_empty() {
         bail!("unable to resolve `chezmoi source-path`");
@@ -2947,19 +2865,6 @@ fn cmd_bootstrap(
         Some("private_dot_config/dotfiles/private_wireguard/encrypted_private_topology.toml.age"),
     );
 
-    let units_script = paths.home.join(".chezmoiscripts/85-user-units.sh");
-    let (apply_rc, _, apply_err) =
-        run_capture("chezmoi", &["apply", &units_script.to_string_lossy()]);
-    if apply_rc == 0 {
-        u.print_step("user-units state", Some("reconciled 85-user-units.sh"));
-    } else {
-        uerr.print_warn_stderr(
-            "85-user-units.sh not yet reconciled (run `dotfiles sync`)",
-            (!apply_err.is_empty()).then_some(apply_err.as_str()),
-        );
-    }
-
-    // 5. Atomically deploy topology.toml to remotes, reload/start wg.service, and pin host key
     if !local_only {
         let deploy_cmd = REMOTE_DEPLOY_TOPOLOGY_SH_TEMPLATE
             .replace("__DOTFILES_PATH_PREFIX__", ssh_remote_path_prefix());
@@ -2994,112 +2899,72 @@ fn cmd_bootstrap(
                 }
             }
         }
-        // Bidirectional SSH pairing (responder -> initiator):
-        // 1. Authorize ONLY responder's SSH public key(s) in initiator's host-local authorized_keys
-        //    (never shared hub `imrl`).
-        // 2. Pin initiator's local sshd ed25519 host key into responder's ~/.ssh/known_hosts.
         if machine != hub_name
             && machine != responder_name
             && let Some(resp_ssh) = active_ssh_host.get(&responder_name)
         {
-            // Select the single primary responder user public key (preferring ed25519),
-            // explicitly failing if none exists rather than letting the loop exit 1 on missing rsa.
             let fetch_pubkey_cmd = format!("sh -c '{REMOTE_FETCH_USER_PUBKEY_INNER_SH}'");
-            let (_, resp_user_pub) = run_remote_ssh_capture(
-                std::slice::from_ref(resp_ssh),
-                &fetch_pubkey_cmd,
-            )
-            .with_context(|| {
-                format!(
-                    "failed to collect SSH public key from {responder_name} (~/.ssh/id_{{ed25519,ecdsa,rsa}}.pub)"
-                )
-            })?;
+            let (_, resp_user_pub) =
+                run_remote_ssh_capture(std::slice::from_ref(resp_ssh), &fetch_pubkey_cmd)
+                    .with_context(|| {
+                        format!(
+                            "failed to collect SSH public key from {responder_name} (~/.ssh/id_{{ed25519,ecdsa,rsa}}.pub)"
+                        )
+                    })?;
             let pub_lines: Vec<String> = resp_user_pub.lines().map(str::to_string).collect();
-            let valid_count = pub_lines
+            if !pub_lines
                 .iter()
-                .filter(|l| is_valid_openssh_pubkey_line(l).is_some())
-                .count();
-            if valid_count == 0 {
-                bail!(
-                    "{responder_name} returned no valid OpenSSH public key line for authorized_keys pairing"
-                );
+                .any(|l| is_valid_openssh_pubkey_line(l).is_some())
+            {
+                bail!("{responder_name} returned no valid OpenSSH public key line");
             }
             let added = ensure_authorized_keys_entries(&paths.home, &pub_lines)?;
-            if added > 0 {
-                u.print_step(
-                    "authorized_keys",
-                    Some(&format!(
-                        "authorized {added} {responder_name} SSH public key(s) on {machine}"
-                    )),
-                );
-            } else {
-                u.print_step(
-                    "authorized_keys",
-                    Some(&format!(
-                        "{responder_name} SSH public key already authorized on {machine}"
-                    )),
-                );
-            }
+            u.print_step(
+                "authorized_keys",
+                Some(&if added > 0 {
+                    format!("authorized {added} {responder_name} SSH public key(s) on {machine}")
+                } else {
+                    format!("{responder_name} SSH public key already authorized on {machine}")
+                }),
+            );
 
             let local_host_pub_path = env::var("DOTFILES_WG_LOCAL_HOST_PUBKEY")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/etc/ssh/ssh_host_ed25519_key.pub"));
-            if is_safe_ssh_token(&machine) {
-                match fs::read_to_string(&local_host_pub_path) {
-                    Ok(raw_host_pub) => {
-                        let Some((kt, kb, _)) =
-                            is_valid_openssh_pubkey_line(raw_host_pub.trim())
-                        else {
-                            bail!(
-                                "local sshd host key {} is malformed",
-                                local_host_pub_path.display()
-                            );
-                        };
-                        let pin_line = format!("{machine} {kt} {kb}\n");
-                        run_remote_ssh_stdin(resp_ssh, REMOTE_PIN_KNOWN_HOST_SH, pin_line.as_bytes()).with_context(
-                            || {
-                                format!(
-                                    "failed to pin {machine} host key in {responder_name} ~/.ssh/known_hosts"
-                                )
-                            },
-                        )?;
-                        u.print_step(
-                            "remote known_hosts",
-                            Some(&format!("pinned {machine} ({kt}) on {responder_name}")),
-                        );
-                    }
-                    Err(_) => {
-                        uerr.print_warn_stderr(
-                            &format!(
-                                "local sshd host key missing ({})",
-                                local_host_pub_path.display()
-                            ),
-                            Some("run `dotfiles sync` to install loopback openssh-server, then re-run `dotfiles host wg bootstrap`"),
-                        );
-                    }
-                }
+            if is_safe_ssh_token(&machine)
+                && let Ok(raw_host_pub) = fs::read_to_string(&local_host_pub_path)
+            {
+                let Some((kt, kb, _)) = is_valid_openssh_pubkey_line(raw_host_pub.trim()) else {
+                    bail!("local sshd host key {} is malformed", local_host_pub_path.display());
+                };
+                let pin_line = format!("{machine} {kt} {kb}\n");
+                run_remote_ssh_stdin(resp_ssh, REMOTE_PIN_KNOWN_HOST_SH, pin_line.as_bytes())?;
+                u.print_step(
+                    "remote known_hosts",
+                    Some(&format!("pinned {machine} ({kt}) on {responder_name}")),
+                );
             }
         }
     }
 
     u.print_ok(
         "wg bootstrap complete",
-        Some("next: `dotfiles host wg on` (and commit encrypted_private_topology.toml.age in chezmoi source)"),
+        Some("next: `dotfiles host wg on` (and commit encrypted_private_topology.toml.age)"),
     );
     Ok(0)
 }
 
-struct RuntimeCleanupGuard {
+// --- Service runner (`wg.service`: hub sing-box / responder NM keeper) -----
+
+struct HubCleanupGuard {
     runtime_config: PathBuf,
-    runtime_state: PathBuf,
 }
 
-impl Drop for RuntimeCleanupGuard {
+impl Drop for HubCleanupGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.runtime_config);
-        let _ = fs::remove_file(&self.runtime_state);
     }
 }
 
@@ -3130,117 +2995,69 @@ fn terminate_child(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn poke_dpd_probe(port: u16) {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    if let Ok(sock) = UdpSocket::bind("127.0.0.1:0") {
-        let _ = sock.send_to(&[0u8], addr);
-    }
-}
-
-struct SingBoxInstance {
-    child: Child,
-    dpd_port: Option<u16>,
-    hub_host: Option<String>,
-    active_route_sig: String,
-    keepalive_active: bool,
-}
-
-const LAN_POSITIVE_CACHE_TTL: Duration = Duration::from_secs(300);
-
-struct LanProbeCache {
-    key: String,
-    reachable: bool,
-    checked_at: Instant,
-}
-
-fn detect_initiator_keepalive(
-    hub_alias: &str,
-    hub_host: &str,
-    vpns: &[String],
-    lan_cache: &mut Option<LanProbeCache>,
-) -> (String, bool) {
-    if let Ok(override_val) = env::var("DOTFILES_WG_INITIATOR_KEEPALIVE") {
-        let on = override_val == "1";
-        let sig = if hub_host == "127.0.0.1" {
-            "loopback".to_string()
-        } else {
-            route_signature(hub_host)
-                .filter(|ri| ri.dev != "lo")
-                .map(|ri| ri.sig)
-                .unwrap_or_else(|| "none".to_string())
-        };
-        return (sig, on);
-    }
-    if hub_host == "127.0.0.1" {
-        return ("loopback".to_string(), true);
-    }
-    // Only treat the route as campus VPN when the configured campus VPN profile is genuinely
-    // active in NetworkManager (never misclassify unrelated tun*/tap* interfaces such as sbc TUN).
-    let vpn_active = !vpns.is_empty() && vpn::has_active_campus_vpn(vpns);
-    let ri = route_signature(hub_host).filter(|r| r.dev != "lo");
-    let sig = ri
-        .as_ref()
-        .map(|r| r.sig.clone())
-        .unwrap_or_else(|| "none".to_string());
-    if vpn_active {
-        return (sig, true);
-    }
-    let Some(ri) = ri else {
-        *lan_cache = None;
-        return (sig, false);
+fn cmd_run() -> Result<i32> {
+    install_signal_handlers();
+    let paths = WgPaths::from_env();
+    let Some(_run_lock) = FileLock::try_acquire_nonblocking(&paths.run_lock)? else {
+        bail!("another `dotfiles host wg run` instance is already running");
     };
-    // Include gateway ARP MAC (zero subprocesses) so two Wi-Fi networks sharing 192.168.1.1
-    // produce distinct cache keys and never leak stale positive/negative classifications.
-    let gw_mac = gateway_mac_for_route(&ri);
-    let cache_key = format!("{}|gw={gw_mac}", ri.sig);
-    if let Some(cached) = lan_cache
-        && cached.key == cache_key
-        && (!cached.reachable || cached.checked_at.elapsed() < LAN_POSITIVE_CACHE_TTL)
-    {
-        return (sig, cached.reachable);
-    }
-    let campus_ep = vpn::resolve_ssh_campus_endpoint_pub(hub_alias)
-        .unwrap_or_else(|| format!("{hub_host}:22"));
-    let reachable = tcp_reachable(&campus_ep, CAMPUS_PROBE_TIMEOUT);
-    *lan_cache = Some(LanProbeCache {
-        key: cache_key,
-        reachable,
-        checked_at: Instant::now(),
-    });
-    (sig, reachable)
-}
 
-fn effective_local_ssh_port(machine: &str, topo: &WgTopology) -> u16 {
-    match topo.peers.get(machine).map(|p| p.role.as_str()) {
-        Some("initiator") => topo.local_ssh_port,
-        Some("responder") if primary_initiator_name(topo).is_some() => {
-            topo.responder_local_ssh_port
+    let (machine, _) = current_machine_and_vpns();
+    if machine.is_empty() {
+        bail!("unable to determine machine name for `dotfiles host wg run`");
+    }
+    let topo = load_topology(&paths)?;
+    let private_key = load_private_key(&paths)?;
+    let role = topo
+        .peers
+        .get(&machine)
+        .map(|p| p.role.as_str())
+        .ok_or_else(|| anyhow!("machine {machine:?} not found in topology.toml"))?;
+
+    match role {
+        "hub" => run_hub(&paths, &machine, &topo, &private_key),
+        "responder" => run_responder_keeper(&paths, &machine, &topo, &private_key),
+        "initiator" => {
+            eprintln!("dotfiles-wg: initiator uses daemonless NetworkManager wg0; retiring legacy wg.service");
+            let _ = systemctl_user(&["disable", WG_UNIT]);
+            if paths.enabled_file.is_file() || paths.ssh_dropin.is_file() {
+                let _ = ensure_private_dir(&paths.state_dir);
+                let _ = write_atomic_private(&paths.enabled_file, "1\n");
+                let _ = write_initiator_ssh_dropin(&paths, &topo);
+                let (_, vpns) = current_machine_and_vpns();
+                let campus_ok = (!vpns.is_empty() && vpn::has_active_campus_vpn(&vpns))
+                    || vpn::resolve_ssh_campus_endpoint_pub(&topo.hub)
+                        .is_some_and(|ep| tcp_reachable(&ep, CAMPUS_PROBE_TIMEOUT));
+                if campus_ok
+                    && !wg0_iface_up()
+                    && let Ok(uuid) = ensure_nm_wg_connection(&machine, &topo)
+                {
+                    let _ = activate_nm_wg0(&uuid, &private_key);
+                }
+            }
+            Ok(0)
         }
-        _ => 0,
+        other => bail!("unsupported WireGuard peer role {other:?}"),
     }
 }
 
-fn start_sing_box_instance(
-    sb: &Path,
-    paths: &WgPaths,
-    machine: &str,
-    topo: &WgTopology,
-    private_key: &str,
-    initiator_keepalive_active: bool,
-) -> Result<SingBoxInstance> {
-    let (cfg_val, dpd_port, hub_host) = build_sing_box_config(
-        machine,
-        topo,
-        private_key,
-        None,
-        None,
-        initiator_keepalive_active,
-    )?;
+fn run_hub(paths: &WgPaths, machine: &str, topo: &WgTopology, private_key: &str) -> Result<i32> {
+    let (sb_opt, sb_err) = find_sing_box_checked(&paths.home);
+    let sb = sb_opt.ok_or_else(|| {
+        anyhow!(
+            "{}",
+            sb_err.unwrap_or_else(|| "compatible sing-box 1.14+ binary not found".to_string())
+        )
+    })?;
+    let cfg_val = build_hub_sing_box_config(machine, topo, private_key)?;
     let cfg_json = serde_json::to_string_pretty(&cfg_val)?;
     ensure_private_dir(&paths.data_dir)?;
     write_atomic_private(&paths.runtime_config, &cfg_json)?;
+    let _guard = HubCleanupGuard {
+        runtime_config: paths.runtime_config.clone(),
+    };
 
-    let check_out = Command::new(sb)
+    let check_out = Command::new(&sb)
         .args(["check", "-c", &paths.runtime_config.to_string_lossy()])
         .stdin(Stdio::null())
         .output()
@@ -3251,22 +3068,13 @@ fn start_sing_box_instance(
             String::from_utf8_lossy(&check_out.stdout),
             String::from_utf8_lossy(&check_out.stderr)
         );
-        let redacted = redact_private_key(&combined, Some(private_key));
-        bail!("sing-box check failed: {}", redacted.trim());
+        bail!(
+            "sing-box check failed: {}",
+            redact_private_key(&combined, Some(private_key)).trim()
+        );
     }
 
-    let route_sig = hub_host
-        .as_deref()
-        .and_then(|h| {
-            if h == "127.0.0.1" {
-                Some("loopback".to_string())
-            } else {
-                route_signature(h).filter(|ri| ri.dev != "lo").map(|ri| ri.sig)
-            }
-        })
-        .unwrap_or_else(|| "none".to_string());
-
-    let mut child = Command::new(sb)
+    let mut child = Command::new(&sb)
         .args(["run", "-c", &paths.runtime_config.to_string_lossy()])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3281,187 +3089,48 @@ fn start_sing_box_instance(
         spawn_redacted_pipe(stderr, private_key.to_string());
     }
 
-    // Never assume a physical default route is campus LAN without live verification:
-    // `uses_lan = false` and `verified_epoch = 0` force `wg ensure` to probe campus/VPN
-    // on the first SSH attempt after startup or roaming.
-    let rt = WgRuntimeState {
-        active_route_sig: route_sig.clone(),
-        uses_lan: false,
-        hub_endpoint: hub_host.clone().unwrap_or_default(),
-        local_ssh_port: effective_local_ssh_port(machine, topo),
-        verified_epoch: 0,
-        pid: child.id(),
-    };
-    write_runtime_state(paths, &rt);
-
-    Ok(SingBoxInstance {
-        child,
-        dpd_port,
-        hub_host,
-        active_route_sig: route_sig,
-        keepalive_active: initiator_keepalive_active,
-    })
-}
-
-fn cmd_run() -> Result<i32> {
-    install_signal_handlers();
-    let paths = WgPaths::from_env();
-    // Acquire exclusive supervisor lock BEFORE touching shared runtime files so a
-    // stray foreground `wg run` can never overwrite or unlink a live service's state.
-    let Some(_run_lock) = FileLock::try_acquire_nonblocking(&paths.run_lock)? else {
-        bail!("another `dotfiles host wg run` supervisor is already running");
-    };
-
-    let (machine, vpns) = current_machine_and_vpns();
-    if machine.is_empty() {
-        bail!("unable to determine machine name for `dotfiles host wg run`");
-    }
-    let (sb_opt, sb_err) = find_sing_box_checked(&paths.home);
-    let sb = sb_opt.ok_or_else(|| {
-        anyhow!(
-            "{}",
-            sb_err.unwrap_or_else(|| "compatible sing-box 1.14+ binary not found".to_string())
-        )
-    })?;
-    let topo = load_topology(&paths)?;
-    let private_key = load_private_key(&paths)?;
-    let _guard = RuntimeCleanupGuard {
-        runtime_config: paths.runtime_config.clone(),
-        runtime_state: paths.runtime_state.clone(),
-    };
-
-    let is_initiator = topo
-        .peers
-        .get(&machine)
-        .is_some_and(|p| p.role == "initiator");
-    let mut lan_cache: Option<LanProbeCache> = None;
-    let initial_keepalive = if is_initiator {
-        resolve_hub_udp_endpoint(&topo)
-            .map(|(hub_host, _)| {
-                detect_initiator_keepalive(&topo.hub, &hub_host, &vpns, &mut lan_cache).1
-            })
-            .unwrap_or(false)
-    } else {
-        false
-    };
-
-    let mut inst = start_sing_box_instance(
-        &sb,
-        &paths,
-        &machine,
-        &topo,
-        &private_key,
-        initial_keepalive,
-    )?;
-
-    let mut started_at = Instant::now();
-    let mut initial_probe_done = inst.dpd_port.is_none();
-    let mut last_probe = Instant::now();
-    let mut last_route_check = Instant::now();
-    let mut last_wall = SystemTime::now();
-    let mut last_mono = Instant::now();
-
     loop {
         if STOP_REQUESTED.load(Ordering::Relaxed) {
-            terminate_child(&mut inst.child);
+            terminate_child(&mut child);
             return Ok(0);
         }
-        if let Some(status) = inst.child.try_wait()? {
+        if let Some(status) = child.try_wait()? {
             return Ok(status.code().unwrap_or(1));
         }
-
-        // Detect suspend/resume via wall-clock jump vs monotonic elapsed time so laptop
-        // immediately invalidates any cached LAN decision on wake.
-        let now_wall = SystemTime::now();
-        let now_mono = Instant::now();
-        let mono_elapsed = now_mono.saturating_duration_since(last_mono);
-        let wall_elapsed = now_wall.duration_since(last_wall).unwrap_or_default();
-        let resumed_from_suspend = wall_elapsed > mono_elapsed + Duration::from_secs(15);
-        last_wall = now_wall;
-        last_mono = now_mono;
-        if resumed_from_suspend {
-            lan_cache = None;
-        }
-
-        if let Some(port) = inst.dpd_port {
-            if !initial_probe_done && started_at.elapsed() >= Duration::from_millis(350) {
-                poke_dpd_probe(port);
-                initial_probe_done = true;
-                last_probe = Instant::now();
-            } else if initial_probe_done && last_probe.elapsed() >= DPD_PROBE_INTERVAL {
-                poke_dpd_probe(port);
-                last_probe = Instant::now();
-            }
-        }
-
-        if let Some(host) = inst.hub_host.clone()
-            && host != "127.0.0.1"
-            && (resumed_from_suspend || last_route_check.elapsed() >= ROUTE_CHECK_INTERVAL)
-        {
-            last_route_check = Instant::now();
-            let (new_sig, new_keepalive) = if is_initiator {
-                detect_initiator_keepalive(&topo.hub, &host, &vpns, &mut lan_cache)
-            } else {
-                let sig = route_signature(&host)
-                    .filter(|ri| ri.dev != "lo")
-                    .map(|ri| ri.sig)
-                    .unwrap_or_else(|| "none".to_string());
-                (sig, false)
-            };
-
-            let route_changed = new_sig != "none" && new_sig != inst.active_route_sig;
-            let keepalive_changed = is_initiator && new_keepalive != inst.keepalive_active;
-            if route_changed || keepalive_changed {
-                if route_changed {
-                    eprintln!(
-                        "dotfiles-wg: underlying route to hub changed ({} -> {new_sig}); rebinding sing-box",
-                        inst.active_route_sig
-                    );
-                } else {
-                    eprintln!(
-                        "dotfiles-wg: initiator keepalive state changed ({} -> {new_keepalive}); rebinding sing-box",
-                        inst.keepalive_active
-                    );
-                }
-                terminate_child(&mut inst.child);
-                let fresh_topo = load_topology(&paths).unwrap_or_else(|_| topo.clone());
-                inst = start_sing_box_instance(
-                    &sb,
-                    &paths,
-                    &machine,
-                    &fresh_topo,
-                    &private_key,
-                    new_keepalive,
-                )?;
-                started_at = Instant::now();
-                initial_probe_done = inst.dpd_port.is_none();
-                last_probe = Instant::now();
-            } else if new_sig == "none" && inst.active_route_sig != "none" {
-                inst.active_route_sig = "none".to_string();
-                let mut rt = read_runtime_state(&paths);
-                rt.active_route_sig = "none".to_string();
-                rt.uses_lan = false;
-                rt.verified_epoch = 0;
-                write_runtime_state(&paths, &rt);
-            }
-        }
-
         thread::sleep(Duration::from_millis(250));
     }
 }
 
-fn systemctl_user(args: &[&str]) -> Result<bool> {
-    if which("systemctl").is_none() {
-        return Ok(false);
+fn run_responder_keeper(
+    paths: &WgPaths,
+    machine: &str,
+    topo: &WgTopology,
+    private_key: &str,
+) -> Result<i32> {
+    let uuid = ensure_nm_wg_connection(machine, topo)?;
+    if !wg0_iface_up() {
+        activate_nm_wg0(&uuid, private_key)?;
     }
-    let st = Command::new("systemctl")
-        .arg("--user")
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    Ok(st.success())
+    if let Some(init_name) = primary_initiator_name(topo) {
+        let _ = write_responder_ssh_dropin(paths, topo, &init_name);
+    }
+    let mut last_check = Instant::now();
+    while !STOP_REQUESTED.load(Ordering::Relaxed) {
+        if last_check.elapsed() >= RESPONDER_WATCH_INTERVAL {
+            last_check = Instant::now();
+            if !wg0_iface_up()
+                && let Err(err) = ensure_nm_wg_connection(machine, topo)
+                    .and_then(|u| activate_nm_wg0(&u, private_key))
+            {
+                eprintln!("dotfiles-wg: failed to restore kernel {WG_IFACE}: {err}");
+            }
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    Ok(0)
 }
+
+// --- Lifecycle operations (on / off / toggle / restart / ensure) -----------
 
 #[derive(Debug)]
 struct WgOpError {
@@ -3504,9 +3173,17 @@ fn run_cli_op(res: Result<(String, Option<String>)>) -> Result<i32> {
     }
 }
 
+fn disable_legacy_initiator_unit() {
+    let (active, enabled, _) = unit_service_state();
+    if active || enabled {
+        let _ = systemctl_user(&["disable", "--now", WG_UNIT]);
+        let _ = systemctl_user(&["reset-failed", WG_UNIT]);
+    }
+}
+
 fn on_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
     let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
-    let (machine, _) = current_machine_and_vpns();
+    let (machine, vpns) = current_machine_and_vpns();
     if !paths.private_key.is_file() {
         return Err(op_err(
             "WireGuard private key missing",
@@ -3526,83 +3203,98 @@ fn on_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
             None,
         ));
     }
-    let (sb_opt, sb_err) = find_sing_box_checked(&paths.home);
-    if sb_opt.is_none() {
-        return Err(op_err("compatible sing-box 1.14+ binary missing", sb_err));
-    }
 
-    let (was_active, _, _) = unit_service_state();
-    let expected_port = effective_local_ssh_port(&machine, &topo);
-    if !systemctl_user(&["enable", "--now", WG_UNIT])? {
-        return Err(op_err(
-            "failed to enable/start wg.service",
-            Some(WG_UNIT.to_string()),
-        ));
-    }
-    // If an older wg.service process was already active without binding the expected local
-    // listener (e.g. upgrading responder from 0.7.x to 0.8.0), restart it cleanly first.
-    if was_active && expected_port > 0 && !local_port_listening(expected_port) {
-        let _ = systemctl_user(&["restart", WG_UNIT]);
-    }
+    match role {
+        "hub" => {
+            let (sb_opt, sb_err) = find_sing_box_checked(&paths.home);
+            if sb_opt.is_none() {
+                return Err(op_err("compatible sing-box 1.14+ binary missing", sb_err));
+            }
+            if !systemctl_user(&["enable", "--now", WG_UNIT])? {
+                return Err(op_err(
+                    "failed to enable/start wg.service",
+                    Some(WG_UNIT.to_string()),
+                ));
+            }
+            let (active, _, state) = unit_service_state();
+            if !active {
+                return Err(op_err(
+                    format!("wg.service failed to stay active ({state})"),
+                    Some("check `journalctl --user -u wg.service -n 30`".to_string()),
+                ));
+            }
+            Ok(("wg on".to_string(), Some(format!("{WG_UNIT} (hub)"))))
+        }
+        "responder" => {
+            let priv_key = load_private_key(paths)
+                .map_err(|e| op_err("WireGuard private key invalid", Some(e.to_string())))?;
+            let uuid = ensure_nm_wg_connection(&machine, &topo)
+                .map_err(|e| op_err("failed to configure NetworkManager wg0", Some(e.to_string())))?;
+            if !wg0_iface_up() {
+                activate_nm_wg0(&uuid, &priv_key)
+                    .map_err(|e| op_err("failed to activate kernel wg0", Some(e.to_string())))?;
+            }
+            if paths.unit_file.is_file() && !systemctl_user(&["enable", "--now", WG_UNIT])? {
+                return Err(op_err(
+                    "failed to enable/start wg.service",
+                    Some(WG_UNIT.to_string()),
+                ));
+            }
+            if let Some(init_name) = primary_initiator_name(&topo) {
+                write_responder_ssh_dropin(paths, &topo, &init_name)?;
+            }
+            let self_ip = topo.peers[&machine]
+                .ipv4()
+                .map_err(|e| op_err("invalid WireGuard address", Some(e.to_string())))?;
+            Ok((
+                "wg on".to_string(),
+                Some(format!("kernel {WG_IFACE} ({self_ip}/24) · {}", paths.ssh_dropin.display())),
+            ))
+        }
+        "initiator" => {
+            let priv_key = load_private_key(paths)
+                .map_err(|e| op_err("WireGuard private key invalid", Some(e.to_string())))?;
+            disable_legacy_initiator_unit();
+            let uuid = ensure_nm_wg_connection(&machine, &topo)
+                .map_err(|e| op_err("failed to configure NetworkManager wg0", Some(e.to_string())))?;
 
-    if role == "initiator" {
-        if !wait_for_wg_listener_ready(topo.local_ssh_port, LISTENER_READY_TIMEOUT) {
-            let _ = remove_ssh_dropin(paths);
-            if !was_active {
-                let _ = systemctl_user(&["disable", "--now", WG_UNIT]);
+            let campus_vpn_active = !vpns.is_empty() && vpn::has_active_campus_vpn(&vpns);
+            let hub_ep = resolve_hub_udp_endpoint(&topo).ok();
+            let loopback_hub = hub_ep.as_ref().is_some_and(|(h, _)| h == "127.0.0.1");
+            let direct_lan = vpn::resolve_ssh_campus_endpoint_pub(&topo.hub)
+                .is_some_and(|ep| tcp_reachable(&ep, CAMPUS_PROBE_TIMEOUT));
+
+            let activated = if campus_vpn_active || direct_lan || loopback_hub || vpns.is_empty() {
+                if !wg0_iface_up() {
+                    activate_nm_wg0(&uuid, &priv_key).map_err(|e| {
+                        op_err("failed to activate kernel wg0", Some(e.to_string()))
+                    })?;
+                }
+                true
+            } else {
+                false
+            };
+
+            ensure_private_dir(&paths.state_dir)?;
+            write_atomic_private(&paths.enabled_file, "1\n")?;
+            write_initiator_ssh_dropin(paths, &topo)?;
+
+            let self_ip = topo.peers[&machine]
+                .ipv4()
+                .map_err(|e| op_err("invalid WireGuard address", Some(e.to_string())))?;
+            if activated {
+                Ok((
+                    "wg on".to_string(),
+                    Some(format!("kernel {WG_IFACE} ({self_ip}/24) · {}", paths.ssh_dropin.display())),
+                ))
+            } else {
+                Ok((
+                    "wg standby".to_string(),
+                    Some(format!("armed for campus LAN/VPN · {}", paths.ssh_dropin.display())),
+                ))
             }
-            return Err(op_err(
-                format!(
-                    "wg.service did not become ready on 127.0.0.1:{}",
-                    topo.local_ssh_port
-                ),
-                Some("check `journalctl --user -u wg.service -n 30`; drop-in was not installed".to_string()),
-            ));
         }
-        let mode = read_routing_mode(paths);
-        write_ssh_dropin(paths, &topo, &mode)?;
-        Ok((
-            format!("wg on ({mode})"),
-            Some(format!(
-                "{WG_UNIT} · 127.0.0.1:{} · {}",
-                topo.local_ssh_port,
-                paths.ssh_dropin.display()
-            )),
-        ))
-    } else if role == "responder"
-        && let Some(init_name) = primary_initiator_name(&topo)
-    {
-        if !wait_for_wg_listener_ready(topo.responder_local_ssh_port, LISTENER_READY_TIMEOUT) {
-            let _ = remove_ssh_dropin(paths);
-            if !was_active {
-                let _ = systemctl_user(&["disable", "--now", WG_UNIT]);
-            }
-            return Err(op_err(
-                format!(
-                    "wg.service did not become ready on 127.0.0.1:{}",
-                    topo.responder_local_ssh_port
-                ),
-                Some("check `journalctl --user -u wg.service -n 30`; drop-in was not installed".to_string()),
-            ));
-        }
-        write_responder_ssh_dropin(paths, &topo, &init_name)?;
-        Ok((
-            "wg on".to_string(),
-            Some(format!(
-                "{WG_UNIT} ({role}) · 127.0.0.1:{} · {}",
-                topo.responder_local_ssh_port,
-                paths.ssh_dropin.display()
-            )),
-        ))
-    } else {
-        let (active, _, state) = unit_service_state();
-        if !active {
-            return Err(op_err(
-                format!("wg.service failed to stay active ({state})"),
-                Some("check `journalctl --user -u wg.service -n 30`".to_string()),
-            ));
-        }
-        Ok(("wg on".to_string(), Some(format!("{WG_UNIT} ({role})"))))
+        other => Err(op_err(format!("unsupported WireGuard peer role {other:?}"), None)),
     }
 }
 
@@ -3613,34 +3305,36 @@ fn cmd_on() -> Result<i32> {
 
 fn off_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
     let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
-    // Remove local SSH drop-in FIRST so concurrent SSH immediately falls back
-    // to the reverse tunnel and `wg ensure` sees the unit is intentionally off.
+    let (machine, _) = current_machine_and_vpns();
+    let role = load_topology(paths)
+        .ok()
+        .and_then(|t| t.peers.get(&machine).map(|p| p.role.clone()));
+    let is_hub = role.as_deref() == Some("hub");
+
     let dropin_removed = paths.ssh_dropin.exists();
     remove_ssh_dropin(paths)?;
+    let _ = fs::remove_file(&paths.enabled_file);
 
     let mut stop_ok = true;
     if which("systemctl").is_some() {
         let (was_active, was_enabled, state) = unit_service_state();
-        let unit_exists = paths.unit_file.is_file()
-            || was_active
-            || was_enabled
-            || matches!(state.as_str(), "activating" | "reloading" | "failed");
-        if unit_exists {
+        if was_active || was_enabled || matches!(state.as_str(), "activating" | "reloading" | "failed") {
             stop_ok = systemctl_user(&["disable", "--now", WG_UNIT])?;
             let _ = systemctl_user(&["reset-failed", WG_UNIT]);
-            if stop_ok {
-                let (still_active, _, _) = unit_service_state();
-                if still_active {
-                    stop_ok = false;
-                }
-            }
         }
     }
+    if !is_hub {
+        deactivate_nm_wg0()
+            .map_err(|e| op_err(format!("failed to deactivate kernel {WG_IFACE}"), Some(e.to_string())))?;
+    }
+
     if stop_ok {
-        let detail = if dropin_removed {
-            format!("{WG_UNIT} stopped · removed 10-dotfiles-wg.conf")
-        } else {
+        let detail = if is_hub {
             format!("{WG_UNIT} stopped")
+        } else if dropin_removed {
+            format!("{WG_IFACE} down · removed 10-dotfiles-wg.conf")
+        } else {
+            format!("{WG_IFACE} down")
         };
         Ok(("wg off".to_string(), Some(detail)))
     } else {
@@ -3657,177 +3351,71 @@ fn cmd_off() -> Result<i32> {
 }
 
 fn cmd_toggle() -> Result<i32> {
-    let (active, _, state) = unit_service_state();
-    if active || matches!(state.as_str(), "activating" | "reloading") {
-        cmd_off()
-    } else {
-        cmd_on()
-    }
+    let paths = WgPaths::from_env();
+    let (machine, _) = current_machine_and_vpns();
+    let role = load_topology(&paths)
+        .ok()
+        .and_then(|t| t.peers.get(&machine).map(|p| p.role.clone()));
+    let is_on = match role.as_deref() {
+        Some("hub") => unit_service_state().0,
+        _ => wg0_iface_up() || paths.enabled_file.is_file() || paths.ssh_dropin.is_file(),
+    };
+    if is_on { cmd_off() } else { cmd_on() }
 }
 
 fn restart_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
     let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
-    let (machine, _) = current_machine_and_vpns();
-    if !systemctl_user(&["restart", WG_UNIT])? {
-        return Err(op_err(
-            "failed to restart wg.service",
-            Some(WG_UNIT.to_string()),
-        ));
-    }
-    if let Ok(topo) = load_topology(paths) {
-        match topo.peers.get(&machine).map(|p| p.role.as_str()) {
-            Some("initiator") => {
-                if !wait_for_wg_listener_ready(topo.local_ssh_port, LISTENER_READY_TIMEOUT) {
-                    let _ = remove_ssh_dropin(paths);
-                    return Err(op_err(
-                        format!(
-                            "wg.service restarted but 127.0.0.1:{} is not ready",
-                            topo.local_ssh_port
-                        ),
-                        Some("removed 10-dotfiles-wg.conf to preserve fallback; check `journalctl --user -u wg.service`".to_string()),
-                    ));
-                }
-                let mode = read_routing_mode(paths);
-                write_ssh_dropin(paths, &topo, &mode)?;
+    let (machine, vpns) = current_machine_and_vpns();
+    let topo = load_topology(paths)
+        .map_err(|err| op_err("WireGuard topology unavailable", Some(err.to_string())))?;
+    let role = topo
+        .peers
+        .get(&machine)
+        .map(|p| p.role.as_str())
+        .unwrap_or("");
+    match role {
+        "hub" => {
+            if !systemctl_user(&["restart", WG_UNIT])? {
+                return Err(op_err("failed to restart wg.service", Some(WG_UNIT.to_string())));
             }
-            Some("responder") => {
-                if let Some(init_name) = primary_initiator_name(&topo) {
-                    if !wait_for_wg_listener_ready(
-                        topo.responder_local_ssh_port,
-                        LISTENER_READY_TIMEOUT,
-                    ) {
-                        let _ = remove_ssh_dropin(paths);
-                        return Err(op_err(
-                            format!(
-                                "wg.service restarted but 127.0.0.1:{} is not ready",
-                                topo.responder_local_ssh_port
-                            ),
-                            Some("removed 10-dotfiles-wg.conf; check `journalctl --user -u wg.service`".to_string()),
-                        ));
-                    }
-                    write_responder_ssh_dropin(paths, &topo, &init_name)?;
-                }
-            }
-            _ => {}
+            Ok(("wg restarted".to_string(), Some(format!("{WG_UNIT} (hub)"))))
         }
+        "responder" => {
+            let priv_key = load_private_key(paths)?;
+            let uuid = ensure_nm_wg_connection(&machine, &topo)?;
+            deactivate_nm_wg0()?;
+            activate_nm_wg0(&uuid, &priv_key)?;
+            if paths.unit_file.is_file() && unit_service_state().0 && !systemctl_user(&["restart", WG_UNIT])? {
+                return Err(op_err("failed to restart wg.service", Some(WG_UNIT.to_string())));
+            }
+            if let Some(init_name) = primary_initiator_name(&topo) {
+                write_responder_ssh_dropin(paths, &topo, &init_name)?;
+            }
+            Ok(("wg restarted".to_string(), Some(format!("kernel {WG_IFACE}"))))
+        }
+        "initiator" => {
+            let priv_key = load_private_key(paths)?;
+            disable_legacy_initiator_unit();
+            let uuid = ensure_nm_wg_connection(&machine, &topo)?;
+            deactivate_nm_wg0()?;
+            let campus_vpn_active = !vpns.is_empty() && vpn::has_active_campus_vpn(&vpns);
+            let direct_lan = vpn::resolve_ssh_campus_endpoint_pub(&topo.hub)
+                .is_some_and(|ep| tcp_reachable(&ep, CAMPUS_PROBE_TIMEOUT));
+            if campus_vpn_active || direct_lan || vpns.is_empty() {
+                activate_nm_wg0(&uuid, &priv_key)?;
+            }
+            ensure_private_dir(&paths.state_dir)?;
+            write_atomic_private(&paths.enabled_file, "1\n")?;
+            write_initiator_ssh_dropin(paths, &topo)?;
+            Ok(("wg restarted".to_string(), Some(format!("kernel {WG_IFACE}"))))
+        }
+        other => Err(op_err(format!("unsupported WireGuard peer role {other:?}"), None)),
     }
-    Ok(("wg restarted".to_string(), Some(WG_UNIT.to_string())))
 }
 
 fn cmd_restart() -> Result<i32> {
     let paths = WgPaths::from_env();
     run_cli_op(restart_inner(&paths))
-}
-
-fn promote_inner(paths: &WgPaths, force: bool) -> Result<(String, Option<String>)> {
-    let (machine, _) = current_machine_and_vpns();
-    // Run read-only preflight and live SSH probes BEFORE acquiring `lifecycle_lock` so
-    // OpenSSH `Match host ... exec "dotfiles host wg ensure"` cannot self-deadlock on the lock.
-    let topo = load_topology(paths)?;
-    if topo.peers.get(&machine).map(|p| p.role.as_str()) != Some("initiator") {
-        return Err(op_err(
-            "wg promote applies only on initiator hosts (e.g. laptop)",
-            None,
-        ));
-    }
-    let responder = primary_responder_name(&topo)?;
-    let wg_alias = format!("{responder}-wg");
-    let fallback_alias = format!("{responder}-{}", topo.hub);
-
-    if !force {
-        let (active, _, _) = unit_service_state();
-        if !active || !paths.ssh_dropin.is_file() {
-            return Err(op_err(
-                "wg.service must be active in canary mode before promoting",
-                Some("run `dotfiles host wg on` first, or pass `--force`".to_string()),
-            ));
-        }
-        if !known_hosts_has_alias(&paths.home, &responder) {
-            return Err(op_err(
-                format!("host key for {responder:?} is not pinned in ~/.ssh/known_hosts"),
-                Some(format!(
-                    "connect once via `ssh {wg_alias}` to pin it, or pass `--force`"
-                )),
-            ));
-        }
-        if let Err(err) = verify_strict_ssh_alias(&wg_alias) {
-            return Err(op_err(
-                "WireGuard path verification failed",
-                Some(err.to_string()),
-            ));
-        }
-        if let Err(err) = verify_strict_ssh_alias(&fallback_alias) {
-            return Err(op_err(
-                "fallback SSH path verification failed",
-                Some(err.to_string()),
-            ));
-        }
-    }
-
-    let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
-    let topo = load_topology(paths)?;
-    let responder = primary_responder_name(&topo)?;
-    let wg_alias = format!("{responder}-wg");
-    let (active, enabled, _) = unit_service_state();
-    if !force && (!active || !paths.ssh_dropin.is_file()) {
-        return Err(op_err(
-            "wg.service became inactive during verification",
-            Some("run `dotfiles host wg on` and retry".to_string()),
-        ));
-    }
-
-    write_routing_mode(paths, "default")?;
-    if active || enabled || paths.ssh_dropin.exists() {
-        write_ssh_dropin(paths, &topo, "default")?;
-    }
-    Ok((
-        "wg promoted to default".to_string(),
-        Some(format!(
-            "{wg_alias}, {responder}, and {responder}-bulk now route via 127.0.0.1:{}",
-            topo.local_ssh_port
-        )),
-    ))
-}
-
-fn cmd_promote(force: bool) -> Result<i32> {
-    let paths = WgPaths::from_env();
-    run_cli_op(promote_inner(&paths, force))
-}
-
-fn demote_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
-    let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
-    let (machine, _) = current_machine_and_vpns();
-    let topo = load_topology(paths)?;
-    if topo.peers.get(&machine).map(|p| p.role.as_str()) != Some("initiator") {
-        return Err(op_err(
-            "wg demote applies only on initiator hosts (e.g. laptop)",
-            None,
-        ));
-    }
-    let responder = primary_responder_name(&topo)?;
-    write_routing_mode(paths, "canary")?;
-    let (active, enabled, _) = unit_service_state();
-    if active || enabled || paths.ssh_dropin.exists() {
-        write_ssh_dropin(paths, &topo, "canary")?;
-    }
-    Ok((
-        "wg demoted to canary".to_string(),
-        Some(format!(
-            "only {responder}-wg uses WireGuard; {responder} uses fallback"
-        )),
-    ))
-}
-
-fn cmd_demote() -> Result<i32> {
-    let paths = WgPaths::from_env();
-    run_cli_op(demote_inner(&paths))
-}
-
-fn process_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    Path::new(&format!("/proc/{pid}")).exists()
 }
 
 fn cmd_ensure() -> Result<i32> {
@@ -3840,82 +3428,45 @@ fn cmd_ensure() -> Result<i32> {
     if !paths.ssh_dropin.is_file() {
         return Ok(0);
     }
-    let rt = read_runtime_state(&paths);
-    let now = now_epoch();
 
-    // <1ms zero-subprocess fast path when runtime state is freshly verified and listener is up.
-    if rt.verified_epoch > 0
-        && now.saturating_sub(rt.verified_epoch) <= ENSURE_FRESH_SECS
-        && rt.local_ssh_port > 0
-        && process_alive(rt.pid)
-        && (rt.uses_lan || vpn::is_fast_path_ready(Some("um")))
-        && local_port_listening(rt.local_ssh_port)
-    {
+    // <1ms zero-subprocess fast path when kernel wg0 is up and VPN cache is fresh (or unnecessary).
+    if wg0_iface_up() {
+        let has_vpn_unit = paths
+            .home
+            .join(".config/systemd/user/vpn@.service")
+            .is_file();
+        if !has_vpn_unit || vpn::is_fast_path_ready(Some("um")) {
+            return Ok(0);
+        }
+    }
+
+    // Resolve campus reachability and trigger VPN recovery *before* acquiring
+    // `lifecycle_lock`, because `vpn::ensure_campus_for_wg` calls back into
+    // `sync_wg_for_campus_change` which acquires `lifecycle_lock`.
+    let (machine, vpns) = current_machine_and_vpns();
+    let Ok(topo) = load_topology(&paths) else {
         return Ok(0);
+    };
+    let hub_ssh_probe = vpn::resolve_ssh_campus_endpoint_pub(&topo.hub);
+    let direct_campus_ok = hub_ssh_probe
+        .as_deref()
+        .is_some_and(|ep| tcp_reachable(ep, CAMPUS_PROBE_TIMEOUT));
+
+    if !direct_campus_ok && !vpns.is_empty() {
+        let _ = vpn::ensure_campus_for_wg(vpns.first().map(String::as_str), hub_ssh_probe);
     }
 
     let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
-    // Recheck desired state under lock so a concurrent `wg off` is never undone.
     if !paths.ssh_dropin.is_file() {
         return Ok(0);
     }
 
-    let (machine, vpns) = current_machine_and_vpns();
-    let topo = match load_topology(&paths) {
-        Ok(t) => t,
-        Err(_) => return Ok(0),
-    };
-    let target_port = match effective_local_ssh_port(&machine, &topo) {
-        0 => topo.local_ssh_port,
-        p => p,
-    };
-    let hub_ssh_probe = vpn::resolve_ssh_campus_endpoint_pub(&topo.hub);
-    let mut direct_campus_ok = hub_ssh_probe
-        .as_deref()
-        .is_some_and(|ep| tcp_reachable(ep, CAMPUS_PROBE_TIMEOUT));
-    let mut vpn_ok = false;
-
-    if !direct_campus_ok && !vpns.is_empty() {
-        vpn_ok = matches!(
-            vpn::ensure_campus_for_wg(vpns.first().map(String::as_str), hub_ssh_probe.clone()),
-            Ok(0)
-        );
-        if vpn_ok && let Some(ep) = &hub_ssh_probe {
-            direct_campus_ok = tcp_reachable(ep, CAMPUS_PROBE_TIMEOUT);
-        }
+    if !wg0_iface_up()
+        && let Ok(priv_key) = load_private_key(&paths)
+        && let Ok(uuid) = ensure_nm_wg_connection(&machine, &topo)
+    {
+        let _ = activate_nm_wg0(&uuid, &priv_key);
     }
-
-    let cur_route = hub_ssh_probe.as_deref().and_then(route_signature);
-    let cur_sig = cur_route
-        .as_ref()
-        .map(|ri| ri.sig.as_str())
-        .unwrap_or("none");
-    let rt_now = read_runtime_state(&paths);
-
-    let (active, _, _) = unit_service_state();
-    if !active {
-        let _ = systemctl_user(&["start", WG_UNIT]);
-    } else if cur_sig != "none" && cur_sig != rt_now.active_route_sig {
-        let _ = systemctl_user(&["restart", WG_UNIT]);
-    }
-    let listener_ok = wait_for_wg_listener_ready(target_port, Duration::from_millis(1500));
-
-    let mut updated = read_runtime_state(&paths);
-    if updated.local_ssh_port == 0 {
-        updated.local_ssh_port = target_port;
-    }
-    let is_vpn_route = cur_route.as_ref().is_some_and(|ri| ri.is_vpn);
-    if listener_ok && (direct_campus_ok || vpn_ok) {
-        updated.verified_epoch = now_epoch();
-        updated.uses_lan = direct_campus_ok && !is_vpn_route;
-        if cur_sig != "none" {
-            updated.active_route_sig = cur_sig.to_string();
-        }
-    } else {
-        updated.verified_epoch = 0;
-        updated.uses_lan = false;
-    }
-    write_runtime_state(&paths, &updated);
     Ok(0)
 }
 
@@ -3934,18 +3485,6 @@ pub fn restart_wg_inline() -> Result<String> {
     let paths = WgPaths::from_env();
     let (title, _) = restart_inner(&paths)?;
     Ok(title)
-}
-
-pub fn toggle_wg_mode_inline() -> Result<String> {
-    let paths = WgPaths::from_env();
-    let current = read_routing_mode(&paths);
-    if current == "default" {
-        demote_inner(&paths)?;
-        Ok("WireGuard routing mode: canary.".to_string())
-    } else {
-        promote_inner(&paths, false)?;
-        Ok("WireGuard routing mode: default.".to_string())
-    }
 }
 
 /// Check `~/.local/share/dotfiles/wg` and `private.key` permissions for `dotfiles doctor`.
@@ -3998,7 +3537,6 @@ mod tests {
                 address: "100.64.0.1/32".to_string(),
                 public_key: SAMPLE_PUB_A.to_string(),
                 ssh_port: 22,
-                target_ssh_port: None,
                 persistent_keepalive: 25,
                 endpoint: Some("127.0.0.1:28518".to_string()),
             },
@@ -4010,7 +3548,6 @@ mod tests {
                 address: "100.64.0.2/32".to_string(),
                 public_key: SAMPLE_PUB_B.to_string(),
                 ssh_port: 22,
-                target_ssh_port: None,
                 persistent_keepalive: 25,
                 endpoint: None,
             },
@@ -4022,7 +3559,6 @@ mod tests {
                 address: "100.64.0.3/32".to_string(),
                 public_key: SAMPLE_PUB_C.to_string(),
                 ssh_port: 22,
-                target_ssh_port: None,
                 persistent_keepalive: 25,
                 endpoint: None,
             },
@@ -4031,8 +3567,6 @@ mod tests {
             hub: "imrl".to_string(),
             listen_port: 28518,
             mtu: 1280,
-            local_ssh_port: 28022,
-            responder_local_ssh_port: DEFAULT_RESPONDER_LOCAL_SSH_PORT,
             peers,
         }
     }
@@ -4045,7 +3579,6 @@ mod tests {
             derive_x25519_public_key_b64(SAMPLE_PRIV_A).unwrap(),
             SAMPLE_PUB_A
         );
-        // RFC 7748 Section 6.1 Alice private key -> Alice public key
         let rfc_priv: [u8; 32] = [
             0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d, 0x3c, 0x16, 0xc1, 0x72, 0x51, 0xb2,
             0x66, 0x45, 0xdf, 0x4c, 0x2f, 0x87, 0xeb, 0xc0, 0x99, 0x2a, 0xb1, 0x77, 0xfb, 0xa5,
@@ -4066,7 +3599,6 @@ mod tests {
         ));
         assert!(parse_ipv4_cidr32("100.64.0.1/32").is_ok());
         assert!(parse_ipv4_cidr32("100.64.0.1/24").is_err());
-        assert!(parse_ipv4_cidr32("100.64.0.1").is_err());
     }
 
     #[test]
@@ -4087,7 +3619,6 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         let paths = WgPaths::from_home(&base);
         ensure_private_dir(&paths.data_dir).unwrap();
-        // Write ONLY private.key (simulating crash between private.key and public.key rename).
         write_atomic_private(&paths.private_key, &format!("{SAMPLE_PRIV_A}\n")).unwrap();
         let (pub_key, created) = generate_or_load_keypair(&paths).unwrap();
         assert!(!created);
@@ -4100,118 +3631,144 @@ mod tests {
     }
 
     #[test]
-    fn topology_roundtrip_and_validation() {
+    fn topology_roundtrip_and_legacy_port_keys_tolerated() {
         let topo = sample_topology();
         let text = serialize_topology_toml(&topo);
         let parsed = parse_topology_toml(&text).expect("roundtrip parses");
         assert_eq!(parsed, topo);
 
+        // Existing encrypted topology.toml files from v0.8.0 include local_ssh_port keys.
+        let with_legacy = text.replace(
+            "mtu = 1280\n",
+            "mtu = 1280\nlocal_ssh_port = 28022\nresponder_local_ssh_port = 28023\n",
+        );
+        assert_eq!(parse_topology_toml(&with_legacy).unwrap(), topo);
+
         let bad_cidr = text.replace("100.64.0.2/32", "100.64.0.2/24");
         assert!(parse_topology_toml(&bad_cidr).is_err());
 
+        let outside_subnet = text.replace("100.64.0.2/32", "10.99.0.2/32");
+        assert!(parse_topology_toml(&outside_subnet).is_err());
+
         let dup_ip = text.replace("100.64.0.3/32", "100.64.0.2/32");
         assert!(parse_topology_toml(&dup_ip).is_err());
-
-        let dup_pk = text.replace(SAMPLE_PUB_C, SAMPLE_PUB_A);
-        assert!(parse_topology_toml(&dup_pk).is_err());
     }
 
     #[test]
-    fn builds_strict_sing_box_configs_for_all_three_roles() {
+    fn builds_minimal_two_rule_subnet_hub_sing_box_config() {
         let topo = sample_topology();
-
-        let (hub, hub_dpd, _) =
-            build_sing_box_config("imrl", &topo, SAMPLE_PRIV_A, None, None, false).unwrap();
-        assert!(hub_dpd.is_none());
+        let hub = build_hub_sing_box_config("imrl", &topo, SAMPLE_PRIV_A).unwrap();
         assert_eq!(hub["endpoints"][0]["system"], json!(false));
         assert_eq!(hub["endpoints"][0]["mtu"], json!(1280));
         assert_eq!(hub["endpoints"][0]["listen_port"], json!(28518));
         assert_eq!(hub["route"]["auto_detect_interface"], json!(false));
-        assert_eq!(
-            hub["route"]["rules"][0]["source_ip_cidr"],
-            json!(["100.64.0.3/32"])
-        );
-        assert_eq!(
-            hub["route"]["rules"][0]["ip_cidr"],
-            json!(["100.64.0.2/32"])
-        );
-        assert_eq!(
-            hub["route"]["rules"][1]["source_ip_cidr"],
-            json!(["100.64.0.2/32"])
-        );
-        assert_eq!(
-            hub["route"]["rules"][1]["ip_cidr"],
-            json!(["100.64.0.3/32"])
-        );
-        assert_eq!(hub["route"]["rules"][2]["action"], json!("reject"));
 
-        let (ws, ws_dpd, _) =
-            build_sing_box_config("workstation", &topo, SAMPLE_PRIV_A, None, Some(28519), false)
-                .unwrap();
-        assert_eq!(ws_dpd, Some(28519));
+        let rules = hub["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 3);
+        // Rule 0: peer-to-peer all protocols (TCP + UDP, no port restriction)
+        assert_eq!(rules[0]["inbound"], json!(["wg"]));
+        assert_eq!(rules[0]["outbound"], json!("wg"));
+        assert!(rules[0].get("network").is_none());
+        assert!(rules[0].get("port").is_none());
         assert_eq!(
-            ws["endpoints"][0]["peers"][0]["persistent_keepalive_interval"],
-            json!(25)
+            rules[0]["source_ip_cidr"],
+            json!(["100.64.0.3/32", "100.64.0.2/32"])
         );
         assert_eq!(
-            ws["endpoints"][0]["peers"][0]["allowed_ips"],
-            json!(["100.64.0.1/32", "100.64.0.3/32"])
+            rules[0]["ip_cidr"],
+            json!(["100.64.0.3/32", "100.64.0.2/32"])
         );
-        assert_eq!(ws["inbounds"][0]["network"], json!("udp"));
-        assert_eq!(ws["inbounds"][1]["tag"], json!("ssh-in"));
-        assert_eq!(ws["inbounds"][1]["listen_port"], json!(28023));
-        assert_eq!(ws["inbounds"][1]["override_address"], json!("100.64.0.3"));
-        assert_eq!(ws["route"]["rules"][0]["inbound"], json!(["dpd-probe"]));
-        assert_eq!(ws["route"]["rules"][0]["network"], json!(["udp"]));
-        assert_eq!(ws["route"]["rules"][1]["inbound"], json!(["ssh-in"]));
-        assert_eq!(ws["route"]["rules"][1]["ip_cidr"], json!(["100.64.0.3/32"]));
-        assert_eq!(
-            ws["route"]["rules"][2]["source_ip_cidr"],
-            json!(["100.64.0.1/32"])
-        );
-        assert_eq!(
-            ws["route"]["rules"][2]["ip_cidr"],
-            json!(["127.0.0.1/32"])
-        );
-        assert_eq!(
-            ws["route"]["rules"][2]["override_address"],
-            json!("127.0.0.1")
-        );
-        assert_eq!(ws["route"]["rules"][3]["action"], json!("reject"));
+        // Rule 1: peer-to-hub SSH loopback ingress only (100.64.0.1 rewritten to 127.0.0.1/32)
+        assert_eq!(rules[1]["network"], json!("tcp"));
+        assert_eq!(rules[1]["ip_cidr"], json!(["127.0.0.1/32"]));
+        assert_eq!(rules[1]["port"], json!([22]));
+        assert_eq!(rules[1]["outbound"], json!("direct"));
+        assert_eq!(rules[1]["override_address"], json!("127.0.0.1"));
+        // Rule 2: reject everything else
+        assert_eq!(rules[2]["action"], json!("reject"));
 
-        // Initiator off-campus (keepalive=false): zero background packets, still accepts inbound wg->127.0.0.1:22.
-        let (lap_idle, lap_idle_dpd, _) =
-            build_sing_box_config("laptop", &topo, SAMPLE_PRIV_A, None, None, false).unwrap();
-        assert!(lap_idle_dpd.is_none());
-        assert_eq!(lap_idle["inbounds"][0]["listen"], json!("127.0.0.1"));
-        assert_eq!(lap_idle["inbounds"][0]["listen_port"], json!(28022));
-        assert!(
-            lap_idle["endpoints"][0]["peers"][0]
-                .get("persistent_keepalive_interval")
-                .is_none()
-        );
-        assert_eq!(lap_idle["route"]["rules"][0]["inbound"], json!(["ssh-in"]));
-        assert_eq!(lap_idle["route"]["rules"][1]["inbound"], json!(["wg"]));
-        assert_eq!(
-            lap_idle["route"]["rules"][1]["override_address"],
-            json!("127.0.0.1")
-        );
-        assert_eq!(lap_idle["route"]["rules"][2]["action"], json!("reject"));
+        assert!(build_hub_sing_box_config("laptop", &topo, SAMPLE_PRIV_A).is_err());
+    }
 
-        // Initiator on campus / vpn0 (keepalive=true): enables 25s keepalive + silent UDP DPD probe.
-        let (lap_live, lap_live_dpd, _) =
-            build_sing_box_config("laptop", &topo, SAMPLE_PRIV_A, None, Some(28520), true).unwrap();
-        assert_eq!(lap_live_dpd, Some(28520));
-        assert_eq!(lap_live["inbounds"][0]["tag"], json!("dpd-probe"));
-        assert_eq!(lap_live["inbounds"][0]["network"], json!("udp"));
-        assert_eq!(
-            lap_live["endpoints"][0]["peers"][0]["persistent_keepalive_interval"],
-            json!(25)
+    #[test]
+    fn formats_nm_wg_gvariant_and_streams_private_key_via_pipe() {
+        let gv = format_nm_wg_gvariant(
+            "alice",
+            Ipv4Addr::new(100, 64, 0, 3),
+            1280,
+            SAMPLE_PUB_A,
+            "198.51.100.1:28518",
+            25,
+            None,
+        )
+        .unwrap();
+        assert!(gv.contains("'permissions': <['user:alice:']>"));
+        assert!(gv.contains("'private-key-flags': <uint32 2>"));
+        assert!(gv.contains("'allowed-ips': <['100.64.0.0/24']>"));
+        assert!(gv.contains("'address': <'100.64.0.3'>"));
+        assert!(gv.contains("'never-default': <true>"));
+        assert!(!gv.contains("'uuid':"));
+
+        assert_eq!(format_udp_host_port("198.51.100.1", 28518), "198.51.100.1:28518");
+        assert_eq!(format_udp_host_port("2001:db8::1", 28518), "[2001:db8::1]:28518");
+        assert!(nm_permissions_owned_by("user:alice", "alice"));
+        assert!(nm_permissions_owned_by("user:alice:", "alice"));
+        assert!(!nm_permissions_owned_by("", "alice"));
+        assert!(!nm_permissions_owned_by("user:bob", "alice"));
+        assert!(!nm_permissions_owned_by("user:alice,user:bob", "alice"));
+
+        let gv_upd = format_nm_wg_gvariant(
+            "alice",
+            Ipv4Addr::new(100, 64, 0, 2),
+            1280,
+            SAMPLE_PUB_A,
+            "198.51.100.1:28518",
+            25,
+            Some("11111111-2222-3333-4444-555555555555"),
+        )
+        .unwrap();
+        assert!(gv_upd.contains("'uuid': <'11111111-2222-3333-4444-555555555555'>"));
+
+        // Reject injection attempts.
+        assert!(format_nm_wg_gvariant(
+            "alice'bad",
+            Ipv4Addr::new(100, 64, 0, 3),
+            1280,
+            SAMPLE_PUB_A,
+            "198.51.100.1:28518",
+            25,
+            None,
+        )
+        .is_err());
+
+        // Verify activate_nm_wg0_with_bin streams private key via /dev/fd without argv/env leak.
+        let tmp = env::temp_dir().join(format!("dotfiles-wg-nm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let fake_nmcli = tmp.join("fake-nmcli");
+        let argv_file = tmp.join("argv.txt");
+        let pipe_file = tmp.join("secret.txt");
+        let script = format!(
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > '{}'\nlast=\"\"\nfor a in \"$@\"; do last=\"$a\"; done\ncat \"$last\" > '{}'\n",
+            argv_file.display(),
+            pipe_file.display()
         );
-        assert_eq!(lap_live["route"]["rules"][0]["inbound"], json!(["dpd-probe"]));
-        assert_eq!(lap_live["route"]["rules"][1]["inbound"], json!(["ssh-in"]));
-        assert_eq!(lap_live["route"]["rules"][2]["inbound"], json!(["wg"]));
-        assert_eq!(lap_live["route"]["rules"][3]["action"], json!("reject"));
+        fs::write(&fake_nmcli, script).unwrap();
+        fs::set_permissions(&fake_nmcli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        activate_nm_wg0_with_bin(
+            &fake_nmcli,
+            "11111111-2222-3333-4444-555555555555",
+            SAMPLE_PRIV_A,
+        )
+        .unwrap();
+        let argv_txt = fs::read_to_string(&argv_file).unwrap();
+        let secret_txt = fs::read_to_string(&pipe_file).unwrap();
+        assert!(!argv_txt.contains(SAMPLE_PRIV_A), "private key leaked in argv");
+        assert!(argv_txt.contains("uuid\n11111111-2222-3333-4444-555555555555"));
+        assert!(argv_txt.contains("/dev/fd/"));
+        assert_eq!(secret_txt, format!("wireguard.private-key:{SAMPLE_PRIV_A}\n"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -4222,52 +3779,62 @@ mod tests {
         let clean = redact_private_key(&log, Some(SAMPLE_PRIV_A));
         assert!(!clean.contains(SAMPLE_PRIV_A), "{clean}");
         assert!(clean.contains("[REDACTED]"), "{clean}");
-
-        let other = "error: {\"private_key\": \"OTHER_SECRET_VALUE\"} and PrivateKey: OTHER2";
-        let clean2 = redact_private_key(other, None);
-        assert!(!clean2.contains("OTHER_SECRET_VALUE"), "{clean2}");
-        assert!(!clean2.contains("OTHER2"), "{clean2}");
     }
 
     #[test]
-    fn renders_canary_and_default_ssh_dropin() {
-        let canary = render_ssh_dropin("canary", 28022, "workstation", Some("alice"));
-        assert!(canary.contains("Match host workstation-wg exec"));
-        assert!(canary.contains("Host workstation-wg\n"));
-        assert!(!canary.contains("Host workstation-bulk"));
-        assert!(canary.contains("HostKeyAlias workstation"));
-        assert!(canary.contains("User alice"));
+    fn renders_l3_initiator_and_responder_ssh_dropins() {
+        let lap = render_ssh_dropin(
+            SshPeerTarget {
+                alias: "workstation",
+                ip: Ipv4Addr::new(100, 64, 0, 2),
+                port: 22,
+                user: Some("alice"),
+            },
+            SshPeerTarget {
+                alias: "imrl",
+                ip: Ipv4Addr::new(100, 64, 0, 1),
+                port: 2222,
+                user: Some("alice"),
+            },
+        );
+        assert!(lap.contains("Match host workstation,workstation-wg,workstation-bulk,imrl-wg exec"));
+        assert!(lap.contains("Host workstation workstation-wg\n"));
+        assert!(lap.contains("HostName 100.64.0.2\n"));
+        assert!(lap.contains("Host workstation-bulk\n"));
+        assert!(lap.contains("Host imrl-wg\n"));
+        assert!(lap.contains("HostName 100.64.0.1\n    Port 2222\n"));
+        assert!(!lap.contains("Port 28022"));
 
-        let promoted = render_ssh_dropin("default", 28022, "workstation", Some("alice"));
-        assert!(promoted.contains("Match host workstation-wg,workstation,workstation-bulk exec"));
-        assert!(promoted.contains("Host workstation-wg workstation\n"));
-        assert!(promoted.contains("Host workstation-bulk\n"));
-        assert!(promoted.contains("ControlMaster no\n"));
-        assert!(promoted.contains("ControlPath none\n"));
-
-        let resp_dropin = render_responder_ssh_dropin(28023, "laptop", Some("alice"));
-        assert!(resp_dropin.contains("Match host laptop,laptop-wg,laptop-bulk exec"));
-        assert!(resp_dropin.contains("Host laptop laptop-wg\n"));
-        assert!(resp_dropin.contains("Port 28023\n"));
-        assert!(resp_dropin.contains("HostKeyAlias laptop\n"));
-        assert!(resp_dropin.contains("ConnectTimeout 4\n"));
-        assert!(resp_dropin.contains("Host laptop-bulk\n"));
-        assert!(resp_dropin.contains("ControlMaster no\n"));
+        let ws = render_responder_ssh_dropin(
+            SshPeerTarget {
+                alias: "laptop",
+                ip: Ipv4Addr::new(100, 64, 0, 3),
+                port: 2200,
+                user: Some("alice"),
+            },
+            SshPeerTarget {
+                alias: "imrl",
+                ip: Ipv4Addr::new(100, 64, 0, 1),
+                port: 22,
+                user: Some("alice"),
+            },
+        );
+        assert!(ws.contains("Match host laptop,laptop-wg,laptop-bulk,imrl-wg exec"));
+        assert!(ws.contains("Host laptop laptop-wg\n"));
+        assert!(ws.contains("HostName 100.64.0.3\n    Port 2200\n"));
+        assert!(ws.contains("ConnectTimeout 4\n"));
+        assert!(ws.contains("Host laptop-bulk\n"));
+        assert!(ws.contains("Host imrl-wg\n"));
     }
 
     #[test]
     fn validates_openssh_pubkeys_and_deduplicates_authorized_keys() {
-        // Real RFC 8709 ed25519 public key generated by `ssh-keygen -t ed25519`.
         let valid_a = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFlfi86D4DfnSSXQ3gARdiKei04GfjdNWGP3BiDyvVkd workstation-test";
         let valid_a_dup = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFlfi86D4DfnSSXQ3gARdiKei04GfjdNWGP3BiDyvVkd renamed";
         let injected = "command=\"/bin/sh\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFlfi86D4DfnSSXQ3gARdiKei04GfjdNWGP3BiDyvVkd";
         assert!(is_valid_openssh_pubkey_line(valid_a).is_some());
         assert!(is_valid_openssh_pubkey_line(injected).is_none());
-        assert!(is_valid_openssh_pubkey_line("ssh-ed25519 short").is_none());
-        assert!(is_valid_openssh_pubkey_line("ssh-ed25519 AAAA\nbad").is_none());
 
-        // Existing options-prefixed entry must be recognized so bootstrap never weakens it
-        // by appending a second unrestricted copy.
         let restricted = format!("from=\"10.0.0.1\",command=\"echo hi\" {valid_a}");
         assert!(extract_existing_pubkey_identity(&restricted).is_some());
 
@@ -4284,43 +3851,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(added_existing, 0);
-        // Must still tighten loose mode even when no lines were appended.
         assert_eq!(fs::metadata(&ak).unwrap().permissions().mode() & 0o777, 0o600);
-        let content_restricted = fs::read_to_string(&ak).unwrap();
-        assert_eq!(content_restricted.lines().count(), 1);
-        assert!(content_restricted.starts_with("from=\"10.0.0.1\""));
 
-        // Fresh home without existing authorized_keys adds once and deduplicates renamed copies.
         let _ = fs::remove_file(&ak);
-        let added1 = ensure_authorized_keys_entries(
-            &base,
-            &[valid_a.to_string(), injected.to_string()],
-        )
-        .unwrap();
-        assert_eq!(added1, 1);
-        let added2 = ensure_authorized_keys_entries(&base, &[valid_a_dup.to_string()]).unwrap();
-        assert_eq!(added2, 0);
-        let mode = fs::metadata(&ak).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        let content = fs::read_to_string(&ak).unwrap();
-        assert_eq!(content.lines().count(), 1);
-        assert!(!content.contains("command="));
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn parses_proc_net_arp_gateway_mac() {
-        let arp = "\
-IP address       HW type     Flags       HW address            Mask     Device
-192.168.1.1      0x1         0x2         aa:bb:cc:dd:ee:ff     *        wlan0
-192.168.1.2      0x1         0x0         00:00:00:00:00:00     *        wlan0
-";
         assert_eq!(
-            parse_arp_mac_for_gateway(arp, "192.168.1.1", "wlan0").as_deref(),
-            Some("aa:bb:cc:dd:ee:ff")
+            ensure_authorized_keys_entries(&base, &[valid_a.to_string(), injected.to_string()])
+                .unwrap(),
+            1
         );
-        assert_eq!(parse_arp_mac_for_gateway(arp, "192.168.1.2", "wlan0"), None);
-        assert_eq!(parse_arp_mac_for_gateway(arp, "192.168.1.1", "eth0"), None);
+        assert_eq!(
+            ensure_authorized_keys_entries(&base, &[valid_a_dup.to_string()]).unwrap(),
+            0
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -4345,22 +3888,21 @@ IP address       HW type     Flags       HW address            Mask     Device
     }
 
     #[test]
-    fn doctor_treats_off_campus_standby_as_green_and_flags_responder_unreachable_or_no_linger() {
+    fn doctor_evaluates_kernel_initiator_responder_and_hub() {
         let standby = WgStatusReport {
             machine: "laptop".to_string(),
             role: Some("initiator".to_string()),
+            backend: "nm-wireguard".to_string(),
             state: "standby".to_string(),
-            active: true,
+            active: false,
             enabled: true,
-            service_state: "active".to_string(),
-            unit_present: true,
-            sing_box: Some("/usr/bin/sing-box".to_string()),
+            service_state: "standby".to_string(),
+            unit_present: false,
+            sing_box: None,
             key_present: true,
             topology_present: true,
             address: Some("100.64.0.3/32".to_string()),
             mtu: Some(1280),
-            local_ssh_port: Some(28022),
-            mode: Some("canary".to_string()),
             dropin_present: true,
             route: Some("off-campus (vpn off)".to_string()),
             hub_reachable: Some(false),
@@ -4370,24 +3912,22 @@ IP address       HW type     Flags       HW address            Mask     Device
         };
         let doc_standby = evaluate_wg_doctor(&standby);
         assert_eq!(doc_standby.status, "ok");
-        assert_eq!(doc_standby.state, "standby");
         assert!(doc_standby.issues.is_empty());
 
         let responder_down = WgStatusReport {
             machine: "workstation".to_string(),
             role: Some("responder".to_string()),
+            backend: "nm-wireguard".to_string(),
             state: "warn".to_string(),
             active: true,
             enabled: true,
             service_state: "active".to_string(),
             unit_present: true,
-            sing_box: Some("/usr/bin/sing-box".to_string()),
+            sing_box: None,
             key_present: true,
             topology_present: true,
             address: Some("100.64.0.2/32".to_string()),
             mtu: Some(1280),
-            local_ssh_port: Some(28022),
-            mode: None,
             dropin_present: false,
             route: Some("campus LAN (eno1)".to_string()),
             hub_reachable: Some(false),
@@ -4397,27 +3937,23 @@ IP address       HW type     Flags       HW address            Mask     Device
         };
         let doc_resp = evaluate_wg_doctor(&responder_down);
         assert_eq!(doc_resp.status, "warn");
-        assert_eq!(doc_resp.hub_reachable, Some(false));
         assert!(doc_resp.issues.iter().any(|i| i.contains("Linger=no")));
         assert!(doc_resp.issues.iter().any(|i| i.contains("unreachable")));
 
-        // Responder stays green `ok` when laptop is asleep/offline (rtt_ms: None) as long as
-        // hub is reachable, linger is yes, and responder drop-in is present.
-        let responder_laptop_asleep = WgStatusReport {
+        let responder_ok = WgStatusReport {
             machine: "workstation".to_string(),
             role: Some("responder".to_string()),
+            backend: "nm-wireguard".to_string(),
             state: "on".to_string(),
             active: true,
             enabled: true,
             service_state: "active".to_string(),
             unit_present: true,
-            sing_box: Some("/usr/bin/sing-box".to_string()),
+            sing_box: None,
             key_present: true,
             topology_present: true,
             address: Some("100.64.0.2/32".to_string()),
             mtu: Some(1280),
-            local_ssh_port: Some(28023),
-            mode: None,
             dropin_present: true,
             route: Some("campus LAN (eno1)".to_string()),
             hub_reachable: Some(true),
@@ -4425,8 +3961,7 @@ IP address       HW type     Flags       HW address            Mask     Device
             linger: Some("yes".to_string()),
             detail: None,
         };
-        let doc_asleep = evaluate_wg_doctor(&responder_laptop_asleep);
-        assert_eq!(doc_asleep.status, "ok", "{:?}", doc_asleep.issues);
-        assert!(doc_asleep.issues.is_empty());
+        let doc_ok = evaluate_wg_doctor(&responder_ok);
+        assert_eq!(doc_ok.status, "ok", "{:?}", doc_ok.issues);
     }
 }

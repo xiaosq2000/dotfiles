@@ -1,6 +1,0 @@
-[Unit]
-Description=Ensure TCP keepalive on active OpenConnect control sockets
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/libexec/openconnect-ctl tune

@@ -942,6 +942,24 @@ fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemChe
             drifted_files.push(dst.clone());
         }
     }
+    if merged.contains_key("/usr/share/dotfiles/openconnect-keepalive.c")
+        && !drifted_files
+            .iter()
+            .any(|p| p == "/usr/share/dotfiles/openconnect-keepalive.c")
+    {
+        let so_path = Path::new("/usr/lib/dotfiles/libopenconnect-keepalive.so");
+        let src_path = Path::new("/usr/share/dotfiles/openconnect-keepalive.c");
+        let so_stale = match (fs::metadata(so_path), fs::metadata(src_path)) {
+            (Ok(so_m), Ok(src_m)) => match (so_m.modified(), src_m.modified()) {
+                (Ok(so_t), Ok(src_t)) => so_t < src_t,
+                _ => false,
+            },
+            _ => true,
+        };
+        if so_stale {
+            drifted_files.push("/usr/lib/dotfiles/libopenconnect-keepalive.so".to_string());
+        }
+    }
 
     let mut selected_set = BTreeSet::new();
     if let Some(d) = data {

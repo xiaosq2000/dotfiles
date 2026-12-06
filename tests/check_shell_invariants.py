@@ -256,11 +256,77 @@ def check_zshrc_invariants() -> None:
         )
 
 
+def check_mosh_wrapper_invariants() -> None:
+    zsh = shutil.which("zsh")
+    if not zsh:
+        return
+    with tempfile.TemporaryDirectory(prefix="dotfiles-mosh-wrap-") as td:
+        bin_dir = Path(td) / "bin"
+        bin_dir.mkdir()
+        stub_mosh = bin_dir / "mosh"
+        stub_mosh.write_text(
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n",
+            encoding="utf-8",
+        )
+        stub_mosh.chmod(0o755)
+        zshrc_text = (ROOT / "dot_zshrc").read_text(encoding="utf-8")
+        m_start = zshrc_text.index("if has mosh; then")
+        m_end = zshrc_text.index("\nfi\n", m_start) + 4
+        snippet = zshrc_text[m_start:m_end]
+
+        def run_mosh(cmd: str, extra_env: dict[str, str] | None = None) -> list[str]:
+            env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+            if extra_env:
+                env.update(extra_env)
+            res = subprocess.run(
+                [zsh, "-fc", f"has() {{ (( $+commands[$1] )); }}\n{snippet}\n{cmd}"],
+                env=env,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            return res.stdout.splitlines()
+
+        ws = run_mosh("mosh workstation")
+        assert ws == [
+            "--ssh=ssh -o ControlMaster=no -o ControlPath=none",
+            "--server=env MOSH_SERVER_NETWORK_TMOUT=259200 mosh-server",
+            "workstation",
+        ], ws
+
+        sicc_port = run_mosh("mosh -p 60001 sicc")
+        assert sicc_port == [
+            "--ssh=ssh -o ControlMaster=no -o ControlPath=none",
+            "--server=env MOSH_SERVER_NETWORK_TMOUT=259200 $HOME/.pixi/bin/mosh-server",
+            "-p",
+            "60001",
+            "sicc",
+            "--",
+            "zsh",
+            "-l",
+        ], sicc_port
+
+        sicc_ssh = run_mosh("mosh --ssh ssh sicc")
+        assert sicc_ssh == [
+            "--server=env MOSH_SERVER_NETWORK_TMOUT=259200 $HOME/.pixi/bin/mosh-server",
+            "--ssh",
+            "ssh",
+            "sicc",
+            "--",
+            "zsh",
+            "-l",
+        ], sicc_ssh
+
+        injected = run_mosh("mosh workstation", {"MOSH_SERVER_NETWORK_TMOUT": "10; id"})
+        assert "--server=env MOSH_SERVER_NETWORK_TMOUT=259200 mosh-server" in injected, injected
+
+
 def main() -> int:
     check_env_sh()
     check_zshenv_non_interactive_silent()
     check_zshrc_invariants()
-    print("Shell behavioral invariants (env.sh, zshenv, completions, kitty ssh, dotfiles wrapper) passed.")
+    check_mosh_wrapper_invariants()
+    print("Shell behavioral invariants (env.sh, zshenv, completions, kitty ssh, mosh wrapper, dotfiles wrapper) passed.")
     return 0
 
 

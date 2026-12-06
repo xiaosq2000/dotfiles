@@ -76,7 +76,7 @@ pub enum HostAction {
         #[command(subcommand)]
         action: Option<VpnAction>,
     },
-    /// Manage userspace sing-box WireGuard mesh (wg.service and laptop SSH drop-in)
+    /// Manage WireGuard L3 mesh (kernel wg0 via NetworkManager on peers; sing-box hub on imrl)
     Wg {
         #[command(subcommand)]
         action: Option<WgAction>,
@@ -733,6 +733,13 @@ fn cmd_status(json_out: bool) -> Result<i32> {
                     if let Some(addr) = &e.address {
                         seg.push_str(&format!(" {}", u.dim(addr)));
                     }
+                    if let Some(tr) = &e.transport {
+                        if tr == "esp" {
+                            seg.push_str(&format!(" {}", u.green("esp")));
+                        } else {
+                            seg.push_str(&format!(" {}", u.yellow(tr)));
+                        }
+                    }
                     if let Some(rtt) = e.rtt_ms {
                         seg.push_str(&format!(" {}", u.green(&format!("{rtt}ms"))));
                     }
@@ -755,9 +762,7 @@ fn cmd_status(json_out: bool) -> Result<i32> {
         if let Some(role) = &wg.role {
             parts.push(u.dim(role));
         }
-        if let Some(mode) = &wg.mode {
-            parts.push(u.dim(mode));
-        }
+        parts.push(u.dim(&wg.backend));
         if let Some(route) = &wg.route {
             parts.push(u.dim(route));
         }

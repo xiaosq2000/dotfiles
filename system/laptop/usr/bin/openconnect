@@ -1,0 +1,72 @@
+#!/bin/sh
+# Managed by dotfiles (system/laptop/usr/bin/openconnect).
+# NetworkManager's nm-openconnect-service probes /usr/bin/openconnect before
+# /usr/sbin/openconnect. Ubuntu 26.04's libopenconnect5 (9.12) predates
+# upstream MR !606 (ac6bb9b3) and omits `clientCapabilities={}` in Pulse
+# IF-T/TLS pre-auth, which Ivanti >= 22.7R2.8 rejects post-CVE-2025-0282.
+# Inject it via `--local-hostname` (`pulse.c` formats `clientHostName=%s`)
+# until the distro library natively includes `clientCapabilities=`, and preload
+# libopenconnect-keepalive.so exclusively for Ivanti (`pulse`/`nc`) sessions.
+set -eu
+
+REAL_BIN="/usr/sbin/openconnect"
+LIB_SO="/usr/lib/x86_64-linux-gnu/libopenconnect.so.5"
+KEEPALIVE_SO="/usr/lib/dotfiles/libopenconnect-keepalive.so"
+
+self_real=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
+bin_real=$(readlink -f "$REAL_BIN" 2>/dev/null || printf '%s' "$REAL_BIN")
+if [ "$self_real" = "$bin_real" ]; then
+    echo "openconnect wrapper refused recursive exec ($REAL_BIN)" >&2
+    exit 126
+fi
+
+is_pulse=0
+is_ivanti=0
+has_local_host=0
+prev_proto=0
+for arg in "$@"; do
+    if [ "$prev_proto" -eq 1 ]; then
+        case "$arg" in
+            pulse) is_pulse=1; is_ivanti=1 ;;
+            nc) is_ivanti=1 ;;
+        esac
+        prev_proto=0
+        continue
+    fi
+    case "$arg" in
+        --protocol) prev_proto=1 ;;
+        --protocol=pulse|--prot=pulse) is_pulse=1; is_ivanti=1 ;;
+        --protocol=nc|--prot=nc|--juniper) is_ivanti=1 ;;
+        --local-hostname|--local-hostname=*) has_local_host=1 ;;
+    esac
+done
+
+already_patched=0
+if [ -r "$LIB_SO" ] && grep -aq 'clientCapabilities=' "$LIB_SO" 2>/dev/null; then
+    already_patched=1
+fi
+
+if [ "$is_ivanti" -eq 1 ] && [ -r "$KEEPALIVE_SO" ]; then
+    if [ -n "${LD_PRELOAD:-}" ]; then
+        LD_PRELOAD="$KEEPALIVE_SO:$LD_PRELOAD"
+    else
+        LD_PRELOAD="$KEEPALIVE_SO"
+    fi
+    export LD_PRELOAD
+fi
+
+if [ "$is_pulse" -eq 1 ] && [ "$has_local_host" -eq 0 ] && [ "$already_patched" -eq 0 ]; then
+    host=""
+    if [ -r /proc/sys/kernel/hostname ]; then
+        IFS= read -r host < /proc/sys/kernel/hostname || host=""
+    else
+        host=$(uname -n 2>/dev/null || true)
+    fi
+    host=${host%%.*}
+    if [ -z "$host" ]; then
+        host="localhost"
+    fi
+    exec "$REAL_BIN" --local-hostname="$host clientCapabilities={}" "$@"
+fi
+
+exec "$REAL_BIN" "$@"
