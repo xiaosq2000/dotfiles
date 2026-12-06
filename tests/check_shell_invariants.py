@@ -227,7 +227,7 @@ def check_zshrc_invariants() -> None:
             "PATH": f"{old_dir}:/usr/bin:/bin",
         }
         chain_res = subprocess.run(
-            [zsh, "-o", "noglobalrcs", "-c", dotfiles_fn + "\ndotfiles sync --update && dotfiles host wg bootstrap\n"],
+            [zsh, "-o", "noglobalrcs", "-c", dotfiles_fn + "\ndotfiles sync --update && dotfiles network wg bootstrap\n"],
             env=upgrade_env,
             stdin=subprocess.DEVNULL,
             text=True,
@@ -236,7 +236,7 @@ def check_zshrc_invariants() -> None:
         )
         assert chain_res.stdout.strip().splitlines() == [
             "0.7.2:sync --update",
-            "0.8.0:host wg bootstrap",
+            "0.8.0:network wg bootstrap",
         ], f"same-chain self-upgrade stayed on stale binary: {chain_res.stdout!r}"
 
         override_env = {

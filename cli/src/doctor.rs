@@ -1099,29 +1099,23 @@ fn build_snapshot_inner(live_wg_probe: bool) -> FullSnapshot {
     let agents = check_agents(&home, &bundles);
     let system = check_system(&chezmoi, data.as_ref());
     let fetch_items = load_fetch_items(&home, &bundles, data.as_ref());
-    let (machine_name, tunnels, vpns, wg_enabled, vpn_catalog) = data
+    let (machine_name, vpns, wg_enabled) = data
         .as_ref()
         .map(|d| {
-            let (t, v, w) = d
+            let (v, w) = d
                 .machines
                 .get(&d.machine)
-                .map(|m| (m.tunnels.clone(), m.vpns.clone(), m.wg))
+                .map(|m| (m.vpns.clone(), m.wg))
                 .unwrap_or_default();
-            (d.machine.clone(), t, v, w, d.vpns.clone())
+            (d.machine.clone(), v, w)
         })
         .unwrap_or_default();
-    let host = crate::host::collect_report(
-        &machine_name,
-        &bundles,
-        &tunnels,
-        &vpns,
-        wg_enabled,
-        &vpn_catalog,
-    );
+    let host = crate::host::collect_report(&bundles);
+    let network = crate::network::collect_report_from_data(data.as_ref(), false);
     let wg = if live_wg_probe {
         crate::wg::check_wg_doctor(&machine_name, wg_enabled, &vpns, true)
     } else {
-        host.wg.as_ref().map(crate::wg::evaluate_wg_doctor)
+        network.wg.as_ref().map(crate::wg::evaluate_wg_doctor)
     };
 
     let mut statuses = vec![
@@ -1163,6 +1157,7 @@ fn build_snapshot_inner(live_wg_probe: bool) -> FullSnapshot {
         report,
         fetch_items,
         host,
+        network,
     }
 }
 
@@ -1523,7 +1518,7 @@ mod tests {
             linger: None,
             rtt_ms: None,
             issues: vec![
-                "hub campus endpoint unreachable over vpn0 (tunnel may be stalled — run `dotfiles host vpn on`, or `dotfiles host vpn off` if off-campus)"
+                "hub campus endpoint unreachable over vpn0 (tunnel may be stalled — run `dotfiles network vpn on`, or `dotfiles network vpn off` if off-campus)"
                     .to_string(),
             ],
         });

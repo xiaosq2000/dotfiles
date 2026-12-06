@@ -6,7 +6,8 @@ use crate::doctor::{build_snapshot, home_dir};
 use crate::host;
 use crate::keymap;
 use crate::model::FullSnapshot;
-use crate::tui::app::{AGENT_NAMES, App, HostControlKind, PendingAction, Tab};
+use crate::network::{self, MuxCleanResult, ProbeUpdate};
+use crate::tui::app::{AGENT_NAMES, App, HostControlKind, NetworkItemKind, PendingAction, Tab};
 use anyhow::Result;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
@@ -26,6 +27,36 @@ use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+
+const NET_PROBE_INTERVAL: Duration = Duration::from_millis(2500);
+const NET_RATE_INTERVAL: Duration = Duration::from_secs(1);
+
+fn spawn_network_probe(app: &mut App, probe_rx: &mut Option<mpsc::Receiver<ProbeUpdate>>) {
+    if app.probe_in_flight {
+        return;
+    }
+    let report = app.snapshot.network.clone();
+    let (vpns, vpn_catalog) = app
+        .snapshot
+        .data
+        .as_ref()
+        .map(|d| {
+            let v = d
+                .machines
+                .get(&d.machine)
+                .map(|m| m.vpns.clone())
+                .unwrap_or_default();
+            (v, d.vpns.clone())
+        })
+        .unwrap_or_default();
+    app.probe_in_flight = true;
+    let (tx, rx) = mpsc::channel();
+    *probe_rx = Some(rx);
+    thread::spawn(move || {
+        let upd = network::run_tui_probe_cycle(&report, &vpns, &vpn_catalog);
+        let _ = tx.send(upd);
+    });
+}
 
 fn current_dotfiles_exe() -> String {
     env::current_exe()
@@ -94,10 +125,16 @@ impl Drop for TerminalGuard {
 }
 
 pub fn run() -> Result<i32> {
+    run_with_tab(Tab::Overview)
+}
+
+pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
     let initial = build_snapshot();
     let mut app = App::new(initial);
+    app.set_tab(initial_tab);
     let mut guard = TerminalGuard::enter()?;
     let mut refresh_rx: Option<mpsc::Receiver<(FullSnapshot, Option<String>)>> = None;
+    let mut probe_rx: Option<mpsc::Receiver<ProbeUpdate>> = None;
 
     let result = loop {
         if let Some(rx) = &refresh_rx
@@ -106,6 +143,32 @@ pub fn run() -> Result<i32> {
             app.update_snapshot(snap);
             app.status_msg = Some(custom_msg.unwrap_or_else(|| "Refreshed host state.".to_string()));
             refresh_rx = None;
+            if app.tab == Tab::Network {
+                app.last_probe_at = None;
+            }
+        }
+
+        if let Some(rx) = &probe_rx
+            && let Ok(upd) = rx.try_recv()
+        {
+            app.apply_probe_update(upd);
+            probe_rx = None;
+        }
+
+        if app.tab == Tab::Network && !app.refreshing {
+            if app
+                .last_rate_at
+                .is_none_or(|t| t.elapsed() >= NET_RATE_INTERVAL)
+            {
+                app.sample_interface_rates();
+            }
+            if !app.probe_in_flight
+                && app
+                    .last_probe_at
+                    .is_none_or(|t| t.elapsed() >= NET_PROBE_INTERVAL)
+            {
+                spawn_network_probe(&mut app, &mut probe_rx);
+            }
         }
 
         if let Err(err) = guard.terminal_mut().draw(|f| ui::render(f, &mut app)) {
@@ -129,7 +192,7 @@ pub fn run() -> Result<i32> {
         if event::poll(Duration::from_millis(80))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    handle_key(&mut app, key.code, key.modifiers, &mut refresh_rx);
+                    handle_key(&mut app, key.code, key.modifiers, &mut refresh_rx, &mut probe_rx);
                 }
                 Event::Mouse(mouse) => {
                     let pos = Position::new(mouse.column, mouse.row);
@@ -167,6 +230,7 @@ fn handle_key(
     code: KeyCode,
     mods: KeyModifiers,
     refresh_rx: &mut Option<mpsc::Receiver<(FullSnapshot, Option<String>)>>,
+    probe_rx: &mut Option<mpsc::Receiver<ProbeUpdate>>,
 ) {
     if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
         app.should_quit = true;
@@ -227,11 +291,12 @@ fn handle_key(
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Char('?') => app.show_help = true,
         KeyCode::Char('1') => app.set_tab(Tab::Overview),
-        KeyCode::Char('2') => app.set_tab(Tab::Themes),
-        KeyCode::Char('3') => app.set_tab(Tab::Agents),
-        KeyCode::Char('4') => app.set_tab(Tab::Toolchain),
-        KeyCode::Char('5') => app.set_tab(Tab::Machines),
-        KeyCode::Char('6') => app.set_tab(Tab::Host),
+        KeyCode::Char('2') => app.set_tab(Tab::Network),
+        KeyCode::Char('3') => app.set_tab(Tab::Host),
+        KeyCode::Char('4') => app.set_tab(Tab::Agents),
+        KeyCode::Char('5') => app.set_tab(Tab::Toolchain),
+        KeyCode::Char('6') => app.set_tab(Tab::Themes),
+        KeyCode::Char('7') => app.set_tab(Tab::Machines),
         KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => app.set_tab(app.tab.next()),
         KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => app.set_tab(app.tab.prev()),
         KeyCode::Down | KeyCode::Char('j') => app.move_down(),
@@ -244,7 +309,11 @@ fn handle_key(
         KeyCode::Char('r') => {
             if !app.refreshing {
                 app.refreshing = true;
-                app.status_msg = Some("Refreshing host state...".to_string());
+                if app.tab == Tab::Network {
+                    app.sample_interface_rates();
+                    app.last_probe_at = None;
+                }
+                app.status_msg = Some("Refreshing state...".to_string());
                 *refresh_rx = Some(spawn_refresh());
             }
         }
@@ -345,11 +414,35 @@ fn handle_key(
                 pause: true,
             });
         }
+        KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Char('t') if app.tab == Tab::Network => {
+            activate_network_item_in_tui(app, refresh_rx, probe_rx);
+        }
+        KeyCode::Char('R') if app.tab == Tab::Network => {
+            restart_network_item_in_tui(app, refresh_rx, probe_rx);
+        }
+        KeyCode::Char('p') if app.tab == Tab::Network => {
+            app.status_msg = Some("Probing network peers...".to_string());
+            spawn_network_probe(app, probe_rx);
+        }
+        KeyCode::Char('x') if app.tab == Tab::Network => {
+            clean_mux_in_tui(app);
+        }
+        KeyCode::Char('m') if app.tab == Tab::Network => {
+            app.mask_ips = !app.mask_ips;
+            app.status_msg = Some(if app.mask_ips {
+                "IP privacy mask: ON".to_string()
+            } else {
+                "IP privacy mask: OFF".to_string()
+            });
+        }
+        KeyCode::Char('e') if app.tab == Tab::Network => {
+            edit_network_config_in_tui(app);
+        }
         KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Char('t') if app.tab == Tab::Host => {
-            activate_host_control_in_tui(app, refresh_rx);
+            activate_host_control_in_tui(app);
         }
         KeyCode::Char('R') if app.tab == Tab::Host => {
-            reload_host_control_in_tui(app, refresh_rx);
+            reload_host_control_in_tui(app);
         }
         KeyCode::Char('e') if app.tab == Tab::Host => {
             edit_host_config_in_tui(app);
@@ -368,27 +461,302 @@ fn handle_key(
 
 fn refresh_host_inline(app: &mut App) {
     let bundles = app.snapshot.report.checks.chezmoi.bundles.clone();
-    let (machine, tunnels, vpns, wg_enabled, vpn_catalog) = app
-        .snapshot
-        .data
-        .as_ref()
-        .map(|d| {
-            let (t, v, w) = d
-                .machines
-                .get(&d.machine)
-                .map(|m| (m.tunnels.clone(), m.vpns.clone(), m.wg))
-                .unwrap_or_default();
-            (d.machine.clone(), t, v, w, d.vpns.clone())
-        })
-        .unwrap_or_default();
-    app.snapshot.host =
-        host::collect_report(&machine, &bundles, &tunnels, &vpns, wg_enabled, &vpn_catalog);
+    app.snapshot.host = host::collect_report(&bundles);
 }
 
-fn activate_host_control_in_tui(
+fn activate_network_item_in_tui(
     app: &mut App,
     refresh_rx: &mut Option<mpsc::Receiver<(FullSnapshot, Option<String>)>>,
+    probe_rx: &mut Option<mpsc::Receiver<ProbeUpdate>>,
 ) {
+    let Some(item) = app.network_items.get(app.network_idx).cloned() else {
+        return;
+    };
+    match item {
+        NetworkItemKind::LocalHost | NetworkItemKind::Peer(_) => {
+            app.status_msg = Some("Probing network peers...".to_string());
+            spawn_network_probe(app, probe_rx);
+        }
+        NetworkItemKind::Tunnel => {
+            if app.refreshing {
+                return;
+            }
+            let Some(ts) = &app.snapshot.network.tunnel else {
+                return;
+            };
+            let targets: Vec<String> = ts.entries.iter().map(|e| e.target.clone()).collect();
+            if targets.is_empty() {
+                app.status_msg = Some("No reverse SSH tunnel targets configured.".to_string());
+                return;
+            }
+            let any_running = ts
+                .entries
+                .iter()
+                .any(|e| network::tunnel_is_running_or_retrying(&e.service_state));
+            let enable = !any_running;
+            app.refreshing = true;
+            app.status_msg = Some(if enable {
+                format!("Starting reverse SSH tunnel(s): {}...", targets.join(", "))
+            } else {
+                format!("Stopping reverse SSH tunnel(s): {}...", targets.join(", "))
+            });
+            let (tx, rx) = mpsc::channel();
+            *refresh_rx = Some(rx);
+            thread::spawn(move || {
+                let ok = matches!(network::set_tunnel_targets(&targets, enable), Ok(true));
+                let msg = if ok {
+                    format!(
+                        "Reverse SSH tunnel(s) ({}): {}",
+                        targets.join(", "),
+                        if enable { "ON" } else { "OFF" }
+                    )
+                } else {
+                    format!(
+                        "Failed to {} reverse SSH tunnel(s): {}",
+                        if enable { "start" } else { "stop" },
+                        targets.join(", ")
+                    )
+                };
+                let _ = tx.send((build_snapshot(), Some(msg)));
+            });
+        }
+        NetworkItemKind::Vpn => {
+            if app.refreshing {
+                return;
+            }
+            let Some(vs) = &app.snapshot.network.vpn else {
+                return;
+            };
+            let targets: Vec<String> = vs.entries.iter().map(|e| e.id.clone()).collect();
+            if targets.is_empty() {
+                app.status_msg = Some("No campus VPN profiles configured.".to_string());
+                return;
+            }
+            let any_active = vs.entries.iter().any(|e| {
+                matches!(e.state.as_str(), "on" | "standby" | "connecting" | "stalled")
+            });
+            if any_active {
+                let catalog = app
+                    .snapshot
+                    .data
+                    .as_ref()
+                    .map(|d| d.vpns.clone())
+                    .unwrap_or_default();
+                app.refreshing = true;
+                app.status_msg = Some(format!(
+                    "Disconnecting campus VPN(s): {}...",
+                    targets.join(", ")
+                ));
+                let (tx, rx) = mpsc::channel();
+                *refresh_rx = Some(rx);
+                thread::spawn(move || {
+                    let ok = crate::vpn::set_vpn_targets_off(&targets, &catalog);
+                    let msg = if ok {
+                        format!("Campus VPN ({}): OFF", targets.join(", "))
+                    } else {
+                        format!("Failed to disconnect campus VPN: {}", targets.join(", "))
+                    };
+                    let _ = tx.send((build_snapshot(), Some(msg)));
+                });
+            } else {
+                let exe = current_dotfiles_exe();
+                let mut args = vec!["network".to_string(), "vpn".to_string(), "on".to_string()];
+                let target_id = targets[0].clone();
+                args.push(target_id.clone());
+                app.pending_action = Some(PendingAction::RunCommand {
+                    label: format!("dotfiles network vpn on {target_id}"),
+                    prog: exe,
+                    args,
+                    pause: true,
+                });
+            }
+        }
+        NetworkItemKind::Wg => {
+            if app.refreshing {
+                return;
+            }
+            let Some(wg) = &app.snapshot.network.wg else {
+                return;
+            };
+            if wg.state == "uninitialized" {
+                app.status_msg = Some(
+                    "WireGuard uninitialized: run `dotfiles network wg bootstrap` on laptop."
+                        .to_string(),
+                );
+                return;
+            }
+            let enable = !(wg.active
+                || wg.enabled
+                || matches!(wg.service_state.as_str(), "activating" | "reloading"));
+            app.refreshing = true;
+            app.status_msg = Some(if enable {
+                "Enabling WireGuard mesh...".to_string()
+            } else {
+                "Disabling WireGuard mesh...".to_string()
+            });
+            let (tx, rx) = mpsc::channel();
+            *refresh_rx = Some(rx);
+            thread::spawn(move || {
+                let msg = match crate::wg::set_wg_inline(enable) {
+                    Ok(title) => {
+                        if !enable {
+                            "WireGuard mesh: OFF (fallback active)".to_string()
+                        } else if title.contains("standby") {
+                            "WireGuard mesh: STANDBY (armed for campus)".to_string()
+                        } else {
+                            "WireGuard mesh: ON".to_string()
+                        }
+                    }
+                    Err(err) => format!("Failed to toggle WireGuard: {err:#}"),
+                };
+                let _ = tx.send((build_snapshot(), Some(msg)));
+            });
+        }
+    }
+}
+
+fn restart_network_item_in_tui(
+    app: &mut App,
+    refresh_rx: &mut Option<mpsc::Receiver<(FullSnapshot, Option<String>)>>,
+    probe_rx: &mut Option<mpsc::Receiver<ProbeUpdate>>,
+) {
+    let Some(item) = app.network_items.get(app.network_idx).cloned() else {
+        return;
+    };
+    match item {
+        NetworkItemKind::Tunnel => {
+            if app.refreshing {
+                return;
+            }
+            let Some(ts) = &app.snapshot.network.tunnel else {
+                return;
+            };
+            let targets: Vec<String> = ts.entries.iter().map(|e| e.target.clone()).collect();
+            if targets.is_empty() {
+                app.status_msg = Some("No reverse SSH tunnel targets configured.".to_string());
+                return;
+            }
+            app.refreshing = true;
+            app.status_msg = Some(format!(
+                "Restarting reverse SSH tunnel(s): {}...",
+                targets.join(", ")
+            ));
+            let (tx, rx) = mpsc::channel();
+            *refresh_rx = Some(rx);
+            thread::spawn(move || {
+                let ok = matches!(network::restart_tunnel_targets(&targets), Ok(true));
+                let msg = if ok {
+                    format!("Restarted reverse SSH tunnel(s): {}.", targets.join(", "))
+                } else {
+                    format!("Failed to restart reverse SSH tunnel(s): {}.", targets.join(", "))
+                };
+                let _ = tx.send((build_snapshot(), Some(msg)));
+            });
+        }
+        NetworkItemKind::Wg => {
+            if app.refreshing {
+                return;
+            }
+            app.refreshing = true;
+            app.status_msg = Some("Restarting WireGuard mesh...".to_string());
+            let (tx, rx) = mpsc::channel();
+            *refresh_rx = Some(rx);
+            thread::spawn(move || {
+                let msg = match crate::wg::restart_wg_inline() {
+                    Ok(_) => "Restarted WireGuard mesh.".to_string(),
+                    Err(err) => format!("Failed to restart WireGuard: {err:#}"),
+                };
+                let _ = tx.send((build_snapshot(), Some(msg)));
+            });
+        }
+        NetworkItemKind::LocalHost | NetworkItemKind::Vpn | NetworkItemKind::Peer(_) => {
+            app.sample_interface_rates();
+            spawn_network_probe(app, probe_rx);
+            app.status_msg = Some("Refreshed network telemetry.".to_string());
+        }
+    }
+}
+
+fn clean_mux_in_tui(app: &mut App) {
+    match app.network_items.get(app.network_idx).cloned() {
+        Some(NetworkItemKind::Peer(name)) => {
+            let Some(peer) = app
+                .snapshot
+                .network
+                .peers
+                .iter_mut()
+                .find(|p| p.name == name)
+            else {
+                return;
+            };
+            let Some(cp) = peer.control_path.clone() else {
+                app.status_msg = Some(format!("No SSH ControlPath configured for {name}."));
+                return;
+            };
+            let res = network::clean_mux_socket(&peer.alias, &cp, true);
+            peer.mux_state = network::inspect_control_socket(&peer.alias, &cp);
+            app.status_msg = Some(match res {
+                MuxCleanResult::Closed => format!("Closed SSH mux master for {name}."),
+                MuxCleanResult::RemovedStale => format!("Removed stale SSH mux socket for {name}."),
+                MuxCleanResult::NotPresent => format!("No SSH mux socket present for {name}."),
+                MuxCleanResult::SkippedAlive => format!("Kept active SSH mux for {name}."),
+                MuxCleanResult::Failed => format!("Failed to clean SSH mux socket for {name}."),
+            });
+        }
+        _ => {
+            let mut cleaned = Vec::new();
+            for peer in &mut app.snapshot.network.peers {
+                if let Some(cp) = &peer.control_path {
+                    let res = network::clean_mux_socket(&peer.alias, cp, false);
+                    if res == MuxCleanResult::RemovedStale {
+                        cleaned.push(peer.name.clone());
+                    }
+                    peer.mux_state = network::inspect_control_socket(&peer.alias, cp);
+                }
+            }
+            app.status_msg = Some(if cleaned.is_empty() {
+                "No stale SSH mux sockets found.".to_string()
+            } else {
+                format!("Removed stale SSH mux socket(s): {}.", cleaned.join(", "))
+            });
+        }
+    }
+}
+
+fn edit_network_config_in_tui(app: &mut App) {
+    let Some(item) = app.network_items.get(app.network_idx) else {
+        return;
+    };
+    let rel = match item {
+        NetworkItemKind::Vpn => ".chezmoidata/vpns.toml",
+        _ => {
+            app.status_msg = Some("No editable plaintext config file for this network item.".to_string());
+            return;
+        }
+    };
+    let source_root = app
+        .snapshot
+        .report
+        .checks
+        .chezmoi
+        .source_path
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".local/share/chezmoi"));
+    let cfg_src = source_root.join(rel);
+    let editor = env::var("EDITOR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "vi".to_string());
+    app.pending_action = Some(PendingAction::RunCommand {
+        label: format!("{editor} {}", cfg_src.display()),
+        prog: editor,
+        args: vec![cfg_src.to_string_lossy().into_owned()],
+        pause: false,
+    });
+}
+
+fn activate_host_control_in_tui(app: &mut App) {
     let Some(&kind) = app.host_controls.get(app.host_idx) else {
         app.status_msg = Some("No host hardware controls on this profile.".to_string());
         return;
@@ -464,147 +832,6 @@ fn activate_host_control_in_tui(
                 app.status_msg = Some("Failed to toggle refresh-rate-on-power.service.".to_string());
             }
         }
-        HostControlKind::Tunnel => {
-            if app.refreshing {
-                return;
-            }
-            let Some(ts) = &app.snapshot.host.tunnel else {
-                return;
-            };
-            let targets: Vec<String> = ts.entries.iter().map(|e| e.target.clone()).collect();
-            if targets.is_empty() {
-                app.status_msg = Some("No reverse SSH tunnel targets configured.".to_string());
-                return;
-            }
-            let any_running = ts
-                .entries
-                .iter()
-                .any(|e| host::tunnel_is_running_or_retrying(&e.service_state));
-            let enable = !any_running;
-            app.refreshing = true;
-            app.status_msg = Some(if enable {
-                format!("Starting reverse SSH tunnel(s): {}...", targets.join(", "))
-            } else {
-                format!("Stopping reverse SSH tunnel(s): {}...", targets.join(", "))
-            });
-            let (tx, rx) = mpsc::channel();
-            *refresh_rx = Some(rx);
-            thread::spawn(move || {
-                let ok = matches!(host::set_tunnel_targets(&targets, enable), Ok(true));
-                let msg = if ok {
-                    format!(
-                        "Reverse SSH tunnel(s) ({}): {}",
-                        targets.join(", "),
-                        if enable { "ON" } else { "OFF" }
-                    )
-                } else {
-                    format!(
-                        "Failed to {} reverse SSH tunnel(s): {}",
-                        if enable { "start" } else { "stop" },
-                        targets.join(", ")
-                    )
-                };
-                let _ = tx.send((build_snapshot(), Some(msg)));
-            });
-        }
-        HostControlKind::Vpn => {
-            if app.refreshing {
-                return;
-            }
-            let Some(vs) = &app.snapshot.host.vpn else {
-                return;
-            };
-            let targets: Vec<String> = vs.entries.iter().map(|e| e.id.clone()).collect();
-            if targets.is_empty() {
-                app.status_msg = Some("No campus VPN profiles configured.".to_string());
-                return;
-            }
-            let any_active = vs.entries.iter().any(|e| {
-                matches!(e.state.as_str(), "on" | "standby" | "connecting" | "stalled")
-            });
-            if any_active {
-                let catalog = app
-                    .snapshot
-                    .data
-                    .as_ref()
-                    .map(|d| d.vpns.clone())
-                    .unwrap_or_default();
-                app.refreshing = true;
-                app.status_msg = Some(format!(
-                    "Disconnecting campus VPN(s): {}...",
-                    targets.join(", ")
-                ));
-                let (tx, rx) = mpsc::channel();
-                *refresh_rx = Some(rx);
-                thread::spawn(move || {
-                    let ok = crate::vpn::set_vpn_targets_off(&targets, &catalog);
-                    let msg = if ok {
-                        format!("Campus VPN ({}): OFF", targets.join(", "))
-                    } else {
-                        format!("Failed to disconnect campus VPN: {}", targets.join(", "))
-                    };
-                    let _ = tx.send((build_snapshot(), Some(msg)));
-                });
-            } else {
-                let exe = std::env::current_exe()
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "dotfiles".to_string());
-                let mut args = vec!["host".to_string(), "vpn".to_string(), "on".to_string()];
-                let label = if let [only] = targets.as_slice() {
-                    args.push(only.clone());
-                    format!("dotfiles host vpn on {only}")
-                } else {
-                    args.push(targets[0].clone());
-                    format!("dotfiles host vpn on {}", targets[0])
-                };
-                app.pending_action = Some(PendingAction::RunCommand {
-                    label,
-                    prog: exe,
-                    args,
-                    pause: true,
-                });
-            }
-        }
-        HostControlKind::Wg => {
-            if app.refreshing {
-                return;
-            }
-            let Some(wg) = &app.snapshot.host.wg else {
-                return;
-            };
-            if wg.state == "uninitialized" {
-                app.status_msg = Some(
-                    "WireGuard uninitialized: run `dotfiles host wg bootstrap` on laptop."
-                        .to_string(),
-                );
-                return;
-            }
-            let enable = !(wg.active || wg.enabled || matches!(wg.service_state.as_str(), "activating" | "reloading"));
-            app.refreshing = true;
-            app.status_msg = Some(if enable {
-                "Enabling WireGuard mesh...".to_string()
-            } else {
-                "Disabling WireGuard mesh...".to_string()
-            });
-            let (tx, rx) = mpsc::channel();
-            *refresh_rx = Some(rx);
-            thread::spawn(move || {
-                let msg = match crate::wg::set_wg_inline(enable) {
-                    Ok(title) => {
-                        if !enable {
-                            "WireGuard mesh: OFF (fallback active)".to_string()
-                        } else if title.contains("standby") {
-                            "WireGuard mesh: STANDBY (armed for campus)".to_string()
-                        } else {
-                            "WireGuard mesh: ON".to_string()
-                        }
-                    }
-                    Err(err) => format!("Failed to toggle WireGuard: {err:#}"),
-                };
-                let _ = tx.send((build_snapshot(), Some(msg)));
-            });
-        }
         HostControlKind::Logid => {
             app.pending_action = Some(PendingAction::RunCommand {
                 label: format!("sudo systemctl restart {}", host::LOGID_UNIT),
@@ -620,10 +847,7 @@ fn activate_host_control_in_tui(
     }
 }
 
-fn reload_host_control_in_tui(
-    app: &mut App,
-    refresh_rx: &mut Option<mpsc::Receiver<(FullSnapshot, Option<String>)>>,
-) {
+fn reload_host_control_in_tui(app: &mut App) {
     let Some(&kind) = app.host_controls.get(app.host_idx) else {
         return;
     };
@@ -637,51 +861,6 @@ fn reload_host_control_in_tui(
                 app.status_msg = Some("Failed to restart refresh-rate-on-power.service.".to_string());
             }
         }
-        HostControlKind::Tunnel => {
-            if app.refreshing {
-                return;
-            }
-            let Some(ts) = &app.snapshot.host.tunnel else {
-                return;
-            };
-            let targets: Vec<String> = ts.entries.iter().map(|e| e.target.clone()).collect();
-            if targets.is_empty() {
-                app.status_msg = Some("No reverse SSH tunnel targets configured.".to_string());
-                return;
-            }
-            app.refreshing = true;
-            app.status_msg = Some(format!(
-                "Restarting reverse SSH tunnel(s): {}...",
-                targets.join(", ")
-            ));
-            let (tx, rx) = mpsc::channel();
-            *refresh_rx = Some(rx);
-            thread::spawn(move || {
-                let ok = matches!(host::restart_tunnel_targets(&targets), Ok(true));
-                let msg = if ok {
-                    format!("Restarted reverse SSH tunnel(s): {}.", targets.join(", "))
-                } else {
-                    format!("Failed to restart reverse SSH tunnel(s): {}.", targets.join(", "))
-                };
-                let _ = tx.send((build_snapshot(), Some(msg)));
-            });
-        }
-        HostControlKind::Wg => {
-            if app.refreshing {
-                return;
-            }
-            app.refreshing = true;
-            app.status_msg = Some("Restarting WireGuard mesh...".to_string());
-            let (tx, rx) = mpsc::channel();
-            *refresh_rx = Some(rx);
-            thread::spawn(move || {
-                let msg = match crate::wg::restart_wg_inline() {
-                    Ok(_) => "Restarted WireGuard mesh.".to_string(),
-                    Err(err) => format!("Failed to restart WireGuard: {err:#}"),
-                };
-                let _ = tx.send((build_snapshot(), Some(msg)));
-            });
-        }
         HostControlKind::Logid => {
             app.pending_action = Some(PendingAction::RunCommand {
                 label: format!("sudo systemctl restart {}", host::LOGID_UNIT),
@@ -694,7 +873,7 @@ fn reload_host_control_in_tui(
                 pause: false,
             });
         }
-        HostControlKind::Dgpu | HostControlKind::Battery | HostControlKind::Vpn => {
+        HostControlKind::Dgpu | HostControlKind::Battery => {
             refresh_host_inline(app);
             app.status_msg = Some("Refreshed host hardware telemetry.".to_string());
         }
@@ -707,7 +886,6 @@ fn edit_host_config_in_tui(app: &mut App) {
     };
     let rel = match kind {
         HostControlKind::Keymap => "system/desktop/etc/keyd/default.conf",
-        HostControlKind::Vpn => ".chezmoidata/vpns.toml",
         HostControlKind::Logid => "system/desktop/etc/logid.cfg",
         _ => {
             app.status_msg = Some("No editable config file for this control.".to_string());

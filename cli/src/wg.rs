@@ -1583,9 +1583,9 @@ pub fn render_ssh_dropin(responder: SshPeerTarget<'_>, hub: SshPeerTarget<'_>) -
     };
 
     let mut out = String::new();
-    out.push_str("# Managed by `dotfiles host wg` (kernel L3 wg0). Removed automatically on `wg off`.\n");
+    out.push_str("# Managed by `dotfiles network wg` (kernel L3 wg0). Removed automatically on `wg off`.\n");
     out.push_str(&format!(
-        "Match host {},{wg_alias},{bulk_alias},{hub_wg_alias} exec \"test x$DOTFILES_AGENT_JAIL != x1 && test x$DOTFILES_VPN_AUTO != x0 && PATH=$HOME/.local/share/mise/shims:$HOME/.local/opt/dotfiles/bin:$PATH dotfiles host wg ensure\"\n\n",
+        "Match host {},{wg_alias},{bulk_alias},{hub_wg_alias} exec \"test x$DOTFILES_AGENT_JAIL != x1 && test x$DOTFILES_VPN_AUTO != x0 && PATH=$HOME/.local/share/mise/shims:$HOME/.local/opt/dotfiles/bin:$PATH dotfiles network wg ensure\"\n\n",
         responder.alias
     ));
 
@@ -1644,9 +1644,9 @@ pub fn render_responder_ssh_dropin(
     };
 
     let mut out = String::new();
-    out.push_str("# Managed by `dotfiles host wg` (role: responder, kernel L3 wg0). Removed automatically on `wg off`.\n");
+    out.push_str("# Managed by `dotfiles network wg` (role: responder, kernel L3 wg0). Removed automatically on `wg off`.\n");
     out.push_str(&format!(
-        "Match host {},{wg_alias},{bulk_alias},{hub_wg_alias} exec \"test x$DOTFILES_AGENT_JAIL != x1 && test x$DOTFILES_VPN_AUTO != x0 && PATH=$HOME/.local/share/mise/shims:$HOME/.local/opt/dotfiles/bin:$PATH dotfiles host wg ensure\"\n\n",
+        "Match host {},{wg_alias},{bulk_alias},{hub_wg_alias} exec \"test x$DOTFILES_AGENT_JAIL != x1 && test x$DOTFILES_VPN_AUTO != x0 && PATH=$HOME/.local/share/mise/shims:$HOME/.local/opt/dotfiles/bin:$PATH dotfiles network wg ensure\"\n\n",
         initiator.alias
     ));
 
@@ -2227,7 +2227,7 @@ pub fn collect_wg(
                         || route.as_deref().is_some_and(|r| r.starts_with("vpn"))
                     {
                         detail.get_or_insert_with(|| {
-                            "hub campus endpoint unreachable over vpn0 (tunnel may be stalled — run `dotfiles host vpn on`)"
+                            "hub campus endpoint unreachable over vpn0 (tunnel may be stalled — run `dotfiles network vpn on`)"
                                 .to_string()
                         });
                     } else {
@@ -2283,9 +2283,9 @@ pub fn collect_wg(
         if active || enabled {
             detail.get_or_insert_with(|| {
                 if !key_present {
-                    "private.key missing — run `dotfiles host wg init`".to_string()
+                    "private.key missing — run `dotfiles network wg init`".to_string()
                 } else {
-                    "topology.toml missing — run `dotfiles host wg bootstrap`".to_string()
+                    "topology.toml missing — run `dotfiles network wg bootstrap`".to_string()
                 }
             });
             "warn".to_string()
@@ -2302,7 +2302,7 @@ pub fn collect_wg(
             "standby".to_string()
         } else {
             detail.get_or_insert_with(|| {
-                "wg enabled on initiator but kernel wg0 is down (run `dotfiles host wg on`)"
+                "wg enabled on initiator but kernel wg0 is down (run `dotfiles network wg on`)"
                     .to_string()
             });
             "warn".to_string()
@@ -2438,7 +2438,7 @@ pub fn evaluate_wg_doctor(report: &WgStatusReport) -> WgDoctorCheck {
     if (is_initiator || is_responder) && (report.active || report.enabled) && !report.dropin_present
     {
         issues.push(
-            "wg active without ~/.ssh/config.d/10-dotfiles-wg.conf (run `dotfiles host wg on`)"
+            "wg active without ~/.ssh/config.d/10-dotfiles-wg.conf (run `dotfiles network wg on`)"
                 .to_string(),
         );
         status = "warn".to_string();
@@ -2568,7 +2568,7 @@ fn cmd_status(json_out: bool) -> Result<i32> {
     if report.state == "uninitialized" {
         u.print_detail(
             "dim",
-            "run `dotfiles host wg bootstrap` on laptop (or `dotfiles host wg init` locally)",
+            "run `dotfiles network wg bootstrap` on laptop (or `dotfiles network wg init` locally)",
         );
     }
     if let Some(detail) = &report.detail {
@@ -2680,7 +2680,7 @@ fn run_remote_ssh_stdin(host: &str, remote_cmd: &str, stdin_bytes: &[u8]) -> Res
     Ok(())
 }
 
-const REMOTE_DEPLOY_TOPOLOGY_SH_TEMPLATE: &str = "set -eu; mkdir -p \"$HOME/.config/dotfiles\" && install -d -m 700 \"$HOME/.config/dotfiles/wireguard\" && umask 077 && tmp=$(mktemp \"$HOME/.config/dotfiles/wireguard/.topology.toml.XXXXXX\") && trap 'rm -f \"$tmp\"' EXIT && cat >\"$tmp\" && chmod 0600 \"$tmp\" && mv -f \"$tmp\" \"$HOME/.config/dotfiles/wireguard/topology.toml\" && trap - EXIT && if systemctl --user is-active --quiet wg.service; then __DOTFILES_PATH_PREFIX__ dotfiles host wg restart; else __DOTFILES_PATH_PREFIX__ dotfiles host wg on; fi";
+const REMOTE_DEPLOY_TOPOLOGY_SH_TEMPLATE: &str = "set -eu; mkdir -p \"$HOME/.config/dotfiles\" && install -d -m 700 \"$HOME/.config/dotfiles/wireguard\" && umask 077 && tmp=$(mktemp \"$HOME/.config/dotfiles/wireguard/.topology.toml.XXXXXX\") && trap 'rm -f \"$tmp\"' EXIT && cat >\"$tmp\" && chmod 0600 \"$tmp\" && mv -f \"$tmp\" \"$HOME/.config/dotfiles/wireguard/topology.toml\" && trap - EXIT && if systemctl --user is-active --quiet wg.service; then __DOTFILES_PATH_PREFIX__ dotfiles network wg restart; else __DOTFILES_PATH_PREFIX__ dotfiles network wg on; fi";
 
 const REMOTE_FETCH_USER_PUBKEY_INNER_SH: &str = "found=0; for f in \"$HOME\"/.ssh/id_ed25519.pub \"$HOME\"/.ssh/id_ecdsa.pub \"$HOME\"/.ssh/id_rsa.pub; do if [ -f \"$f\" ]; then cat \"$f\"; found=1; break; fi; done; [ \"$found\" -eq 1 ]";
 
@@ -2741,7 +2741,7 @@ fn cmd_bootstrap(
     if (machine == hub_name || machine == responder_name) && !has_existing_initiator {
         uerr.print_err_stderr(
             &format!("cannot bootstrap initial topology from {machine:?} (hub/responder)"),
-            Some("run `dotfiles host wg bootstrap` on an initiator host (e.g. laptop); use `dotfiles host wg init` here"),
+            Some("run `dotfiles network wg bootstrap` on an initiator host (e.g. laptop); use `dotfiles network wg init` here"),
         );
         return Ok(1);
     }
@@ -2753,7 +2753,7 @@ fn cmd_bootstrap(
     peer_pubs.insert(machine.clone(), local_pub);
 
     let mut active_ssh_host: BTreeMap<String, String> = BTreeMap::new();
-    let remote_init_cmd = format!("{} dotfiles host wg init --quiet", ssh_remote_path_prefix());
+    let remote_init_cmd = format!("{} dotfiles network wg init --quiet", ssh_remote_path_prefix());
 
     for remote in [&hub_name, &responder_name] {
         if remote == &machine {
@@ -2951,7 +2951,7 @@ fn cmd_bootstrap(
 
     u.print_ok(
         "wg bootstrap complete",
-        Some("next: `dotfiles host wg on` (and commit encrypted_private_topology.toml.age)"),
+        Some("next: `dotfiles network wg on` (and commit encrypted_private_topology.toml.age)"),
     );
     Ok(0)
 }
@@ -2999,12 +2999,12 @@ fn cmd_run() -> Result<i32> {
     install_signal_handlers();
     let paths = WgPaths::from_env();
     let Some(_run_lock) = FileLock::try_acquire_nonblocking(&paths.run_lock)? else {
-        bail!("another `dotfiles host wg run` instance is already running");
+        bail!("another `dotfiles network wg run` instance is already running");
     };
 
     let (machine, _) = current_machine_and_vpns();
     if machine.is_empty() {
-        bail!("unable to determine machine name for `dotfiles host wg run`");
+        bail!("unable to determine machine name for `dotfiles network wg run`");
     }
     let topo = load_topology(&paths)?;
     let private_key = load_private_key(&paths)?;
@@ -3187,7 +3187,7 @@ fn on_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
     if !paths.private_key.is_file() {
         return Err(op_err(
             "WireGuard private key missing",
-            Some("run `dotfiles host wg init` or `dotfiles host wg bootstrap` first".to_string()),
+            Some("run `dotfiles network wg init` or `dotfiles network wg bootstrap` first".to_string()),
         ));
     }
     let topo = load_topology(paths)

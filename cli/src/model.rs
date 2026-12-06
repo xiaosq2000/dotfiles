@@ -441,4 +441,5 @@ pub struct FullSnapshot {
     pub report: DoctorReport,
     pub fetch_items: Vec<FetchItemStatus>,
     pub host: crate::host::HostReport,
+    pub network: crate::network::NetworkReport,
 }

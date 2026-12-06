@@ -3,6 +3,7 @@ mod doctor;
 mod host;
 mod keymap;
 mod model;
+mod network;
 mod tui;
 mod ui;
 mod vpn;
@@ -68,10 +69,17 @@ enum Commands {
         action: AgentAction,
     },
 
-    /// Manage personal host hardware & system controls (keymap, dgpu, battery, refresh, tunnel, vpn, wg, logid)
+    /// Manage personal host hardware & system controls (keymap, dgpu, battery, refresh, logid)
     Host {
         #[command(subcommand)]
         action: Option<host::HostAction>,
+    },
+
+    /// Manage network topology, VPN, WireGuard mesh, reverse tunnels, and SSH sessions
+    #[command(visible_alias = "net")]
+    Network {
+        #[command(subcommand)]
+        action: Option<network::NetworkAction>,
     },
 
     /// Apply or update dotfiles via chezmoi, reconciling / via internal sudo when needed
@@ -291,6 +299,7 @@ fn run() -> anyhow::Result<i32> {
             AgentAction::Status { json } => commands::cmd_agent_status(json),
         },
         Some(Commands::Host { action }) => host::cmd_host(action),
+        Some(Commands::Network { action }) => network::cmd_network(action),
         Some(Commands::Sync {
             update,
             dry_run,
@@ -408,32 +417,43 @@ mod tests {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
-        assert_eq!(Tab::Overview.prev(), Tab::Host);
-        assert_eq!(Tab::Host.next(), Tab::Overview);
+        assert_eq!(Tab::Overview.prev(), Tab::Machines);
+        assert_eq!(Tab::Machines.next(), Tab::Overview);
+        assert_eq!(Tab::Overview.next(), Tab::Network);
+        assert_eq!(Tab::Network.next(), Tab::Host);
 
         let mut app = App::new(build_snapshot());
         for (tab, ov_idx) in [
             (Tab::Overview, 5),
-            (Tab::Themes, 0),
+            (Tab::Network, 0),
+            (Tab::Host, 0),
             (Tab::Agents, 0),
             (Tab::Toolchain, 0),
+            (Tab::Themes, 0),
             (Tab::Machines, 0),
-            (Tab::Host, 0),
         ] {
             app.set_tab(tab);
             app.overview_idx = ov_idx;
-            for agent_idx in 0..crate::tui::app::AGENT_NAMES.len() {
-                app.agent_idx = agent_idx;
+            let iterations = match tab {
+                Tab::Agents => crate::tui::app::AGENT_NAMES.len(),
+                Tab::Network => app.network_items.len().max(1),
+                _ => 1,
+            };
+            for idx in 0..iterations {
+                if tab == Tab::Agents {
+                    app.agent_idx = idx;
+                } else if tab == Tab::Network {
+                    app.network_idx = idx;
+                    app.mask_ips = idx % 2 == 1;
+                }
                 for (w, h) in [(120, 34), (80, 24), (60, 24), (40, 8), (40, 5), (10, 2)] {
                     let backend = TestBackend::new(w, h);
                     let mut terminal = Terminal::new(backend).expect("test terminal");
                     terminal.draw(|f| ui::render(f, &mut app)).expect("render tab");
                 }
-                if tab != Tab::Agents {
-                    break;
-                }
             }
         }
+        app.mask_ips = false;
 
         // Verify mouse hit-testing matches actual rendered cells and never hits hidden tabs.
         app.set_tab(Tab::Overview);

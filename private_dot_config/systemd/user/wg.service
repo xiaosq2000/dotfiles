@@ -6,7 +6,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 Environment="PATH=%h/.local/share/mise/shims:%h/.local/opt/dotfiles/bin:%h/.pixi/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart=/usr/bin/env dotfiles host wg run
+ExecStart=/usr/bin/env dotfiles network wg run
 Restart=on-failure
 RestartSec=3s
 

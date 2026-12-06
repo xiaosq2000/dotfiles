@@ -1839,7 +1839,7 @@ fn run_browser_attempt(
                     }
                     uerr.print_warn_stderr(
                         msg,
-                        Some("finish signing in, then run `dotfiles host vpn remember`"),
+                        Some("finish signing in, then run `dotfiles network vpn remember`"),
                     );
                     form.state = SignInProgress::Disabled;
                 }
@@ -2010,12 +2010,12 @@ pub fn authenticate_portal(
         }
     } else if !gui_available {
         return Err(VpnError::NeedsAuth(
-            "no stored sign-in; run `dotfiles host vpn remember`".to_string(),
+            "no stored sign-in; run `dotfiles network vpn remember`".to_string(),
         ));
     } else {
         uerr.print_note_stderr(
             "opening portal in Chrome",
-            Some("sign in and approve Duo (run `dotfiles host vpn remember` to automate)"),
+            Some("sign in and approve Duo (run `dotfiles network vpn remember` to automate)"),
         );
         None
     };
@@ -3221,7 +3221,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                         });
                         maybe_notify(
                             &format!("{} VPN", profile.name),
-                            &format!("{reason} — run `dotfiles host vpn on`"),
+                            &format!("{reason} — run `dotfiles network vpn on`"),
                         );
                         // Exit 0 so systemd `Restart=on-failure` does not loop on expired MFA.
                         return Ok(0);
@@ -3422,7 +3422,7 @@ pub fn set_vpn_targets_off(targets: &[String], catalog: &BTreeMap<String, VpnPro
     all_ok
 }
 
-/// Zero-subprocess `<1ms` fast-path for SSH `Match ... exec "dotfiles host vpn ensure ..."`.
+/// Zero-subprocess `<1ms` fast-path for SSH `Match ... exec "dotfiles network vpn ensure ..."`.
 /// Runs before `load_catalog_and_configured()` (which spawns `chezmoi data`) and `nmcli`.
 fn try_ensure_fast_path(target: Option<&str>) -> bool {
     if env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1")

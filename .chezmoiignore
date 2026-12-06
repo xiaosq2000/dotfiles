@@ -45,7 +45,7 @@ tests
 # are harmless, so they stay addable.
 .ssh/id_*
 !.ssh/id_*.pub
-# Laptop-local WireGuard SSH drop-in managed by `dotfiles host wg`.
+# WireGuard SSH drop-in managed by `dotfiles network wg`.
 .ssh/config.d/10-dotfiles-wg.conf
 
 # .secrets is a separate, local-only repository that happens to live in $HOME.

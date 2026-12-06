@@ -43,18 +43,25 @@ assert (
     and "jail" in help_res.stdout
     and "upgrade" in help_res.stdout
     and "host" in help_res.stdout
+    and "network" in help_res.stdout
 ), help_res.stdout
 
 host_help = subprocess.run([*CMD, "host", "--help"], text=True, capture_output=True, check=True)
-for sub in ("keymap", "dgpu", "battery", "refresh", "tunnel", "vpn", "wg", "logid"):
+for sub in ("keymap", "dgpu", "battery", "refresh", "logid"):
     assert sub in host_help.stdout, host_help.stdout
-assert "fans" not in host_help.stdout, host_help.stdout
+for removed in ("fans", "tunnel", "vpn", "wg"):
+    assert removed not in host_help.stdout, host_help.stdout
 
-vpn_help = subprocess.run([*CMD, "host", "vpn", "--help"], text=True, capture_output=True, check=True)
+for net_cmd in ("network", "net"):
+    net_help = subprocess.run([*CMD, net_cmd, "--help"], text=True, capture_output=True, check=True)
+    for sub in ("status", "tui", "vpn", "wg", "tunnel", "mux"):
+        assert sub in net_help.stdout, net_help.stdout
+
+vpn_help = subprocess.run([*CMD, "network", "vpn", "--help"], text=True, capture_output=True, check=True)
 for sub in ("status", "on", "off", "toggle", "remember", "forget", "logs"):
     assert sub in vpn_help.stdout, vpn_help.stdout
 
-wg_help = subprocess.run([*CMD, "host", "wg", "--help"], text=True, capture_output=True, check=True)
+wg_help = subprocess.run([*CMD, "network", "wg", "--help"], text=True, capture_output=True, check=True)
 for sub in ("status", "init", "bootstrap", "run", "on", "off", "toggle", "restart"):
     assert sub in wg_help.stdout, wg_help.stdout
 
@@ -201,6 +208,44 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     )
     host_report = json.loads(host_res.stdout)
     assert "keymap" in host_report and "system" in host_report, host_report
+    assert "vpn" not in host_report and "wg" not in host_report and "tunnel" not in host_report, host_report
+
+    # `dotfiles network status --json` and `dotfiles network mux` succeed cleanly.
+    net_res = subprocess.run(
+        [*CMD, "network", "status", "--json"],
+        env=test_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    net_report = json.loads(net_res.stdout)
+    assert net_report["machine"] == "container" and "underlay" in net_report and "peers" in net_report, net_report
+
+    mux_sock = home / ".ssh/mux-demo.sock"
+    mux_sock.parent.mkdir(parents=True, exist_ok=True)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+        srv.bind(str(mux_sock))
+    (home / ".ssh/config").write_text(
+        f"Host demo-peer\n  HostName 127.0.0.1\n  ControlPath {mux_sock}\n",
+        encoding="utf-8",
+    )
+    mux_json = subprocess.run(
+        [*CMD, "network", "mux", "status", "--json"],
+        env=test_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert isinstance(json.loads(mux_json.stdout), list)
+    mux_clean = subprocess.run(
+        [*CMD, "network", "mux", "clean", "demo-peer"],
+        env=test_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert mux_clean.returncode == 0 and not mux_sock.exists(), mux_clean.stdout + mux_clean.stderr
+    (home / ".ssh/config").unlink()
 
     km_res = subprocess.run(
         [*CMD, "host", "keymap", "status", "--json"],
@@ -225,7 +270,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     (vpn_stub_dir / "systemctl").write_text("#!/bin/sh\necho inactive\nexit 3\n")
     (vpn_stub_dir / "systemctl").chmod(0o755)
     vpn_env = {**test_env, "PATH": f"{vpn_stub_dir}{os.pathsep}{test_env['PATH']}"}
-    vpn_json = subprocess.run([*CMD, "host", "vpn", "status", "--json"], env=vpn_env, text=True, capture_output=True, check=True)
+    vpn_json = subprocess.run([*CMD, "network", "vpn", "status", "--json"], env=vpn_env, text=True, capture_output=True, check=True)
     vpn_rep = json.loads(vpn_json.stdout)
     assert vpn_rep["entries"][0]["id"] == "um" and vpn_rep["entries"][0]["state"] == "off", vpn_rep
 
@@ -334,7 +379,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     }
 
     init_res = subprocess.run(
-        [*CMD, "host", "wg", "init", "--quiet"],
+        [*CMD, "network", "wg", "init", "--quiet"],
         env=wg_env,
         text=True,
         capture_output=True,
@@ -366,7 +411,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
 
     # Bootstrapping initial topology from hub/responder must refuse without writing topology.toml.
     hub_boot = subprocess.run(
-        [*CMD, "host", "wg", "bootstrap"],
+        [*CMD, "network", "wg", "bootstrap"],
         env={**wg_env, "DOTFILES_MACHINE": "imrl"},
         text=True,
         capture_output=True,
@@ -393,9 +438,10 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     topo_path.chmod(0o600)
 
     dropin = home / ".ssh/config.d/10-dotfiles-wg.conf"
-    subprocess.run([*CMD, "host", "wg", "on"], env=wg_env, text=True, capture_output=True, check=True)
+    subprocess.run([*CMD, "network", "wg", "on"], env=wg_env, text=True, capture_output=True, check=True)
     assert dropin.is_file(), "wg on must write L3 10-dotfiles-wg.conf"
     lap_txt = dropin.read_text()
+    assert "dotfiles network wg ensure" in lap_txt
     assert "Host workstation workstation-wg\n" in lap_txt
     assert "HostName 100.64.0.2\n" in lap_txt
     assert "Host workstation-bulk\n" in lap_txt
@@ -405,30 +451,31 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     assert nm_up_secret.read_text() == f"wireguard.private-key:{gen_priv}\n"
     assert "AddConnection" in gdbus_log.read_text()
 
-    subprocess.run([*CMD, "host", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
+    subprocess.run([*CMD, "network", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
     assert not dropin.exists(), "wg off must remove 10-dotfiles-wg.conf"
     assert not (nm_sys_net / "wg0").exists(), "wg off must bring wg0 down"
 
     # Responder (`workstation`) `wg on` installs `Host laptop laptop-wg` (100.64.0.3) + `Host imrl-wg`.
     ws_wg_env = {**wg_env, "DOTFILES_MACHINE": "workstation"}
-    subprocess.run([*CMD, "host", "wg", "on"], env=ws_wg_env, text=True, capture_output=True, check=True)
+    subprocess.run([*CMD, "network", "wg", "on"], env=ws_wg_env, text=True, capture_output=True, check=True)
     ws_dropin_txt = dropin.read_text()
+    assert "dotfiles network wg ensure" in ws_dropin_txt
     assert "Host laptop laptop-wg\n" in ws_dropin_txt and "Host laptop-bulk\n" in ws_dropin_txt
     assert "HostName 100.64.0.3\n" in ws_dropin_txt
     assert "ConnectTimeout 4\n" in ws_dropin_txt
     assert "Host imrl-wg\n" in ws_dropin_txt
-    subprocess.run([*CMD, "host", "wg", "off"], env=ws_wg_env, text=True, capture_output=True, check=True)
+    subprocess.run([*CMD, "network", "wg", "off"], env=ws_wg_env, text=True, capture_output=True, check=True)
     assert not dropin.exists(), "responder wg off must remove 10-dotfiles-wg.conf"
 
     # Unrelated NM profile named `wg0` must be refused instead of overwritten.
     nm_conn_created.touch()
     nm_conn_type_file.write_text("802-3-ethernet\n", encoding="utf-8")
-    collide_res = subprocess.run([*CMD, "host", "wg", "on"], env=wg_env, text=True, capture_output=True, check=False)
+    collide_res = subprocess.run([*CMD, "network", "wg", "on"], env=wg_env, text=True, capture_output=True, check=False)
     assert collide_res.returncode != 0, collide_res
     assert "unrelated NetworkManager profile" in collide_res.stderr, collide_res.stderr
     nm_conn_type_file.write_text("wireguard\n", encoding="utf-8")
 
-# 4. Live 3-node loopback test of the 2-rule `imrl` sing-box subnet hub (`dotfiles host wg run`)
+# 4. Live 3-node loopback test of the 2-rule `imrl` sing-box subnet hub (`dotfiles network wg run`)
 #    verifying bidirectional TCP + UDP peer relay (SSH + Mosh), hub SSH self-ingress (100.64.0.1),
 #    and rejection of unrelated loopback ports on the hub when sing-box 1.14+ is present locally.
 real_sb = Path.home() / ".local/share/sbc/bin/sing-box"
@@ -509,7 +556,7 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
                 }
                 if role_name == "imrl":
                     hub_env = nenv
-                r = subprocess.run([*CMD, "host", "wg", "init", "--quiet"], env=nenv, text=True, capture_output=True, check=True)
+                r = subprocess.run([*CMD, "network", "wg", "init", "--quiet"], env=nenv, text=True, capture_output=True, check=True)
                 node_pubs[role_name] = r.stdout.strip()
                 node_privs[role_name] = (nh / ".local/share/dotfiles/wg/private.key").read_text().strip()
 
@@ -562,7 +609,7 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
             ws_cfg_p.write_text(json.dumps(ws_peer_cfg))
             lap_cfg_p.write_text(json.dumps(lap_peer_cfg))
 
-            hub_proc = subprocess.Popen([*CMD, "host", "wg", "run"], env=hub_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            hub_proc = subprocess.Popen([*CMD, "network", "wg", "run"], env=hub_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             ws_proc = subprocess.Popen([str(real_sb), "run", "-c", str(ws_cfg_p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             lap_proc = subprocess.Popen([str(real_sb), "run", "-c", str(lap_cfg_p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
@@ -609,7 +656,7 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
                 assert udp_ok, "hub UDP peer relay (Mosh) failed"
 
                 # Duplicate `wg run` on hub must fail cleanly without unlinking live config.
-                dup_run = subprocess.run([*CMD, "host", "wg", "run"], env=hub_env, text=True, capture_output=True, check=False)
+                dup_run = subprocess.run([*CMD, "network", "wg", "run"], env=hub_env, text=True, capture_output=True, check=False)
                 assert dup_run.returncode != 0, dup_run
                 assert (node_homes["imrl"] / ".local/share/dotfiles/wg/runtime-config.json").is_file()
             finally:
