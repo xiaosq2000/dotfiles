@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Check Herdr theme switches in a disposable chezmoi destination."""
+"""Check Herdr config merge, theme switches, helper scripts, and Neovim pager."""
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -17,7 +18,20 @@ MAPPING = {
     "catppuccin-mocha": "catppuccin",
     "catppuccin-latte": "catppuccin-latte",
 }
-FIXTURE = '''# Herdr settings must survive a theme switch.
+EXPECTED_MANAGED_KEYS = {
+    "copy_mode": ["prefix+[", "prefix+esc"],
+    "clear_pane": "prefix+ctrl+l",
+    "edit_scrollback": "",
+}
+EXPECTED_MANAGED_DESCRIPTIONS = [
+    "dotfiles: scrollback pager",
+    "dotfiles: scrollback search",
+    "dotfiles: focus pane or nvim left",
+    "dotfiles: focus pane or nvim down",
+    "dotfiles: focus pane or nvim up",
+    "dotfiles: focus pane or nvim right",
+]
+FIXTURE = '''# Herdr settings must survive a theme switch and keybinding merge.
 onboarding = false
 [theme]
 name = "dracula"
@@ -30,12 +44,24 @@ status_indicators = "symbols"
 delivery = "system"
 [keys]
 prefix = "ctrl+a"
+copy_mode = [
+    "prefix+[",
+]
 [[keys.command]]
 key = "prefix+t"
 type = "popup"
 command = "pwd"
+[[keys.command]]
+key = "ctrl+shift+h"
+type = "popup"
+command = "stale-managed-command"
+description = "dotfiles: scrollback pager"
 '''
-OTHER = {k: v for k, v in tomllib.loads(FIXTURE).items() if k != "theme"}
+BEFORE = tomllib.loads(FIXTURE)
+OTHER_TOP_LEVEL = {k: v for k, v in BEFORE.items() if k not in ("theme", "keys")}
+USER_COMMAND = {"key": "prefix+t", "type": "popup", "command": "pwd"}
+
+herdr_check_bin = os.environ.get("HERDR_TEST_BIN") or shutil.which("herdr")
 
 with tempfile.TemporaryDirectory(prefix="herdr-theme-") as temporary:
     base = Path(temporary)
@@ -53,20 +79,48 @@ with tempfile.TemporaryDirectory(prefix="herdr-theme-") as temporary:
         first = target.read_text()
         settings = tomllib.loads(first)
         assert settings["theme"] == {"name": palette, "auto_switch": False}, variant
-        assert {k: v for k, v in settings.items() if k != "theme"} == OTHER, variant
+        assert {k: v for k, v in settings.items() if k not in ("theme", "keys")} == OTHER_TOP_LEVEL, variant
+        keys = settings["keys"]
+        assert keys["prefix"] == "ctrl+a", variant
+        for key_name, key_val in EXPECTED_MANAGED_KEYS.items():
+            assert keys[key_name] == key_val, (variant, key_name, keys.get(key_name))
+        commands = keys["command"]
+        assert commands[0] == USER_COMMAND, commands
+        managed_cmds = commands[1:]
+        assert [c["description"] for c in managed_cmds] == EXPECTED_MANAGED_DESCRIPTIONS, managed_cmds
+        nav_cmds = managed_cmds[2:]
+        assert all(c["type"] == "plugin_action" for c in nav_cmds), nav_cmds
+        assert [c["command"] for c in nav_cmds] == [
+            "dotfiles.herdr-nav.left",
+            "dotfiles.herdr-nav.down",
+            "dotfiles.herdr-nav.up",
+            "dotfiles.herdr-nav.right",
+        ], nav_cmds
+
+        # Repeated apply must be byte-for-byte idempotent.
         subprocess.run(command + ["apply", "--exclude", "scripts", str(target)], check=True)
         assert target.read_text() == first, variant
 
-        # Optional local validation uses the real binary without any server.
-        if os.environ.get("HERDR_TEST_BIN"):
-            subprocess.run([os.environ["HERDR_TEST_BIN"], "config", "check"], check=True,
+        # Local validation uses the real binary without contacting any server.
+        if herdr_check_bin:
+            subprocess.run([herdr_check_bin, "config", "check"], check=True,
                            env={**os.environ, "HERDR_CONFIG_PATH": str(target)}, capture_output=True)
 
     script = subprocess.check_output(command + ["execute-template", "--file",
         str(ROOT / "private_dot_config/herdr/modify_config.toml.tmpl")], text=True)
-    for raw in ("", '[theme]\nname = "dracula"\n', '["theme"]\nname = "dracula"\n'):
+    for raw in (
+        "",
+        '[theme]\nname = "dracula"\n',
+        '["theme"]\nname = "dracula"\n',
+        '[[keys.command]]\nkey = "prefix+t"\ntype = "popup"\ncommand = "pwd"\n',
+    ):
         result = subprocess.run(["sh", "-c", script], input=raw, text=True, capture_output=True, check=True)
-        assert tomllib.loads(result.stdout)["theme"] == {"name": "catppuccin-latte", "auto_switch": False}
+        parsed = tomllib.loads(result.stdout)
+        assert parsed["theme"] == {"name": "catppuccin-latte", "auto_switch": False}
+        for key_name, key_val in EXPECTED_MANAGED_KEYS.items():
+            assert parsed["keys"][key_name] == key_val
+        if "prefix+t" in raw:
+            assert parsed["keys"]["command"][0] == USER_COMMAND
     raw = "invalid TOML\n"
     result = subprocess.run(["sh", "-c", script], input=raw, text=True, capture_output=True, check=True)
     assert result.stdout == raw and "unchanged" in result.stderr
@@ -75,9 +129,13 @@ with tempfile.TemporaryDirectory(prefix="herdr-theme-") as temporary:
     for machine, entry in machines.items():
         config.write_text(f'[data]\nmachine = "{machine}"\ntheme = "rose-pine"\n')
         managed = subprocess.check_output(command + ["managed"], text=True).splitlines()
-        assert (".config/herdr/config.toml" in managed) == ("dev" in entry["bundles"]), machine
+        in_dev = "dev" in entry["bundles"]
+        assert (".config/herdr/config.toml" in managed) == in_dev, machine
+        assert (".local/libexec/dotfiles/herdr-nav-plugin/herdr-plugin.toml" in managed) == in_dev, machine
+        assert (".local/libexec/dotfiles/herdr-nav-plugin/nav.sh" in managed) == in_dev, machine
+        assert (".local/libexec/dotfiles/herdr-scrollback-pager" in managed) == in_dev, machine
 
-    # Exercise the command without contacting a user's running Herdr server.
+    # Exercise theme reload without contacting a user's running Herdr server.
     stubs = base / "bin"
     stubs.mkdir()
     (stubs / "chezmoi").write_text('''#!/bin/sh
@@ -117,4 +175,163 @@ exit "${THEME_TEST_RELOAD_STATUS:-0}"
     assert log.read_text().splitlines() == ["diff"]
     assert tomllib.loads(config.read_text())["data"]["theme"] == "rose-pine"
 
-print("Herdr mappings, config preservation, repeated applies, machine selection and theme reload checks passed.")
+    # Exercise herdr-nav and herdr-scrollback-pager offline with stub binaries.
+    helper_stubs = base / "helper-bin"
+    helper_stubs.mkdir()
+    helper_log = base / "helper.log"
+    (helper_stubs / "herdr").write_text('''#!/bin/sh
+if [ "$1" = "pane" ] && [ "$2" = "process-info" ]; then
+    printf '%s\\n' "$STUB_PROCESS_INFO"
+    exit 0
+fi
+if [ "$1" = "pane" ] && [ "$2" = "read" ]; then
+    printf 'READ:%s\\n' "$*" >> "$HELPER_LOG"
+    printf '\\033[32mhello\\033[0m\\n'
+    exit 0
+fi
+printf 'HERDR:%s\\n' "$*" >> "$HELPER_LOG"
+''')
+    (helper_stubs / "nvim").write_text('''#!/bin/sh
+printf 'NVIM:pager=%s:search=%s:pane=%s:exists=%s:args=%s\\n' \
+    "$HERDR_SCROLLBACK_PAGER" "$HERDR_SCROLLBACK_SEARCH" "$HERDR_SCROLLBACK_PANE_ID" \
+    "$(test -f "$HERDR_SCROLLBACK_FILE" && echo 1 || echo 0)" "$*" >> "$HELPER_LOG"
+printf 'TMPFILE:%s\\n' "$HERDR_SCROLLBACK_FILE" >> "$HELPER_LOG"
+''')
+    for stub in helper_stubs.iterdir():
+        stub.chmod(0o755)
+
+    helper_env = {
+        **os.environ,
+        "HOME": str(home),
+        "PATH": str(helper_stubs) + os.pathsep + os.environ["PATH"],
+        "HERDR_BIN_PATH": str(helper_stubs / "herdr"),
+        "HERDR_ACTIVE_PANE_ID": "w1:p2",
+        "HELPER_LOG": str(helper_log),
+    }
+
+    # Foreground nvim (even nested inside bwrap) receives ctrl+h via send-keys.
+    # Plugin actions receive HERDR_PANE_ID (not HERDR_ACTIVE_PANE_ID).
+    nav_script = str(ROOT / "dot_local/libexec/dotfiles/herdr-nav-plugin/executable_nav.sh")
+    plugin_env = {k: v for k, v in helper_env.items() if k != "HERDR_ACTIVE_PANE_ID"}
+    plugin_env["HERDR_PANE_ID"] = "w1:p2"
+    helper_log.write_text("")
+    subprocess.run(
+        [nav_script, "left"],
+        env={**plugin_env, "STUB_PROCESS_INFO": '{"result":{"process_info":{"foreground_processes":[{"name":"bwrap"},{"name":"nvim"}]}}}'},
+        check=True,
+    )
+    assert helper_log.read_text().splitlines() == ["HERDR:pane send-keys w1:p2 ctrl+h"]
+
+    # Non-editor foreground process moves Herdr pane focus directly.
+    helper_log.write_text("")
+    subprocess.run(
+        [nav_script, "right"],
+        env={**plugin_env, "STUB_PROCESS_INFO": '{"result":{"process_info":{"foreground_processes":[{"name":"zsh"}]}}}'},
+        check=True,
+    )
+    assert helper_log.read_text().splitlines() == ["HERDR:pane focus --pane w1:p2 --direction right"]
+
+    # Validate the real herdr-plugin.toml manifest via `herdr plugin link` in an isolated HOME.
+    if herdr_check_bin:
+        plug_home = base / "plug-home"
+        plug_dir = plug_home / ".local/libexec/dotfiles/herdr-nav-plugin"
+        plug_dir.mkdir(parents=True)
+        shutil.copyfile(ROOT / "dot_local/libexec/dotfiles/herdr-nav-plugin/herdr-plugin.toml", plug_dir / "herdr-plugin.toml")
+        shutil.copyfile(ROOT / "dot_local/libexec/dotfiles/herdr-nav-plugin/executable_nav.sh", plug_dir / "nav.sh")
+        (plug_dir / "nav.sh").chmod(0o755)
+        iso_env = {"HOME": str(plug_home), "XDG_CONFIG_HOME": str(plug_home / ".config"), "PATH": os.environ["PATH"]}
+        subprocess.run([herdr_check_bin, "plugin", "link", str(plug_dir)], env=iso_env, check=True, capture_output=True)
+        subprocess.run([herdr_check_bin, "plugin", "link", str(plug_dir)], env=iso_env, check=True, capture_output=True)
+
+    # Scrollback pager passes unwrapped ANSI output to nvim and cleans up its temp file.
+    helper_log.write_text("")
+    subprocess.run(
+        [str(ROOT / "dot_local/libexec/dotfiles/executable_herdr-scrollback-pager"), "--search", "--lines", "1234"],
+        env=helper_env,
+        check=True,
+    )
+    pager_lines = helper_log.read_text().splitlines()
+    assert pager_lines[0] == "READ:pane read w1:p2 --source recent-unwrapped --ansi --lines 1234", pager_lines
+    assert pager_lines[1] == "NVIM:pager=1:search=1:pane=w1:p2:exists=1:args=-n", pager_lines
+    tmp_path = Path(pager_lines[2].removeprefix("TMPFILE:"))
+    assert not tmp_path.exists(), f"scrollback temp file leaked: {tmp_path}"
+
+    # Verify Neovim Lua scrollback ANSI parser, hints regex, env flags, and nav module.
+    if shutil.which("nvim"):
+        nvim_rtp = ROOT / "private_dot_config/nvim"
+        lua_check = """
+local env = require("core.env")
+assert(env.herdr_scrollback == true, "expected herdr_scrollback=true")
+assert(env.scrollback_pager == true, "expected scrollback_pager=true")
+assert(env.in_herdr == true, "expected in_herdr=true")
+assert(env.in_kitty == false, "in_kitty must stay false inside Herdr")
+
+local sb = require("core.herdr_scrollback")
+local lines, spans = sb.parse_ansi_lines({
+  "\\27[1;38;2;255;128;0mHello\\27[0m 世界 \\27[38;5;196mred\\27[0m",
+  "\\27]8;;https://herdr.dev\\7link\\27]8;;\\7 \\27[38:2::10:20:30mcolon\\27[m",
+  "   ",
+  "",
+})
+assert(#lines == 2 and lines[1] == "Hello 世界 red" and lines[2] == "link colon")
+assert(#spans[1] == 2 and spans[1][1][1] == 0 and spans[1][1][2] == 5)
+assert(spans[1][2][1] == 13 and spans[1][2][2] == 16)
+assert(#spans[2] == 1 and spans[2][1][1] == 5 and spans[2][1][2] == 10)
+
+local sample = "See https://herdr.dev/docs and ~/Projects/demo.lua:42 and /tmp/a.log and deadbeef1234 and 100.64.0.2:8080"
+local found, pos = {}, 0
+while true do
+  local m = vim.fn.matchstrpos(sample, sb.HINTS_PATTERN, pos)
+  if m[2] == -1 then break end
+  table.insert(found, m[1])
+  pos = m[3]
+end
+assert(#found == 5, vim.inspect(found))
+assert(found[1] == "https://herdr.dev/docs")
+assert(found[2] == "~/Projects/demo.lua:42")
+assert(found[3] == "/tmp/a.log")
+assert(found[4] == "deadbeef1234")
+assert(found[5] == "100.64.0.2:8080")
+assert(type(require("core.herdr_nav").setup) == "function")
+
+-- Verify Visual-Block (<C-v>) + $ keeps full trailing characters on longer lines,
+-- and Shift+V keeps full lines without a stray trailing newline.
+local sb_tmp = vim.fn.tempname()
+vim.fn.writefile({
+  "\\27[32mabcdef\\27[0m",
+  "\\27[33m1234567890\\27[0m",
+  "\\27[34mxyz\\27[0m",
+  "\\27[35m你好世界!\\27[0m",
+}, sb_tmp)
+vim.env.HERDR_SCROLLBACK_FILE = sb_tmp
+vim.env.HERDR_SCROLLBACK_PANE_ID = "w1:p1"
+vim.defer_fn = function() end
+sb.open()
+local function assert_yank(row, col, seq, want)
+  vim.fn.setreg('"', "")
+  vim.api.nvim_win_set_cursor(0, { row, col })
+  vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(seq .. "y", true, false, true), "tx", false)
+  local got = vim.fn.getreg('"')
+  assert(got == want, string.format("%s: want %q, got %q", seq, want, got))
+end
+assert_yank(1, 0, "<C-v>2j$", "abcdef\\n1234567890\\nxyz")
+assert_yank(1, 2, "<C-v>2j$", "cdef\\n34567890\\nz")
+assert_yank(3, 0, "<C-v>2k$", "abcdef\\n1234567890\\nxyz")
+assert_yank(1, 0, "<C-v>3j$", "abcdef\\n1234567890\\nxyz\\n你好世界!")
+assert_yank(1, 0, "Vj$", "abcdef\\n1234567890")
+vim.fn.delete(sb_tmp)
+"""
+        subprocess.run(
+            ["nvim", "--headless", "-u", "NONE", "--cmd", f"set rtp^={nvim_rtp}", "-c", f"lua {lua_check}", "-c", "qa!"],
+            env={
+                **os.environ,
+                "HERDR_ENV": "1",
+                "HERDR_SCROLLBACK_PAGER": "1",
+                "KITTY_WINDOW_ID": "99",
+            },
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+print("Herdr theme, keybinding merge, helper scripts, Neovim pager, and reload checks passed.")

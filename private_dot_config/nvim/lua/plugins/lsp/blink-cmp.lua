@@ -1,6 +1,7 @@
 -- auto-complete
 return {
 	"saghen/blink.cmp",
+	cond = not require("core.env").scrollback_pager,
 	dependencies = {
 		{ "rafamadriz/friendly-snippets" },
 		"L3MON4D3/LuaSnip",

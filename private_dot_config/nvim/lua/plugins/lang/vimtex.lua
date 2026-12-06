@@ -1,7 +1,7 @@
 -- LaTex
 return {
 	"lervag/vimtex",
-	cond = not require("core.env").kitty_scrollback,
+	cond = not require("core.env").scrollback_pager,
 	lazy = false,
 	init = function()
 		vim.g.tex_flavor = "latex"

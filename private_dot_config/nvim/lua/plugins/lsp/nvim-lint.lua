@@ -1,6 +1,6 @@
 return {
 	"mfussenegger/nvim-lint",
-	cond = not require("core.env").kitty_scrollback,
+	cond = not require("core.env").scrollback_pager,
 	event = { "BufReadPost", "BufNewFile" },
 	config = function()
 		local lint = require("lint")

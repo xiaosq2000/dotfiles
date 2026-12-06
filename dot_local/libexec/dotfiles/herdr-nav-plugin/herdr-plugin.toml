@@ -1,0 +1,30 @@
+id = "dotfiles.herdr-nav"
+name = "Dotfiles Herdr Nav"
+version = "0.1.0"
+min_herdr_version = "0.7.0"
+description = "Low-latency Ctrl-hjkl navigation between Herdr panes and Neovim splits"
+platforms = ["linux", "macos"]
+
+[[actions]]
+id = "left"
+title = "Focus pane or Neovim split left"
+contexts = ["pane"]
+command = ["/bin/sh", "nav.sh", "left"]
+
+[[actions]]
+id = "down"
+title = "Focus pane or Neovim split down"
+contexts = ["pane"]
+command = ["/bin/sh", "nav.sh", "down"]
+
+[[actions]]
+id = "up"
+title = "Focus pane or Neovim split up"
+contexts = ["pane"]
+command = ["/bin/sh", "nav.sh", "up"]
+
+[[actions]]
+id = "right"
+title = "Focus pane or Neovim split right"
+contexts = ["pane"]
+command = ["/bin/sh", "nav.sh", "right"]

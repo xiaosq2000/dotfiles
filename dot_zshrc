@@ -124,32 +124,68 @@ set_kitty_as_default() {
         warning "gsettings not found - cannot set kitty as default terminal"
     fi
 }
+# Native command-line editing in $EDITOR works everywhere (including inside
+# Herdr and tmux). Outside Herdr, the Kitty block below upgrades ^X^E to
+# kitty-scrollback.nvim.
+autoload -Uz edit-command-line
+zle -N edit-command-line
+bindkey '^x^e' edit-command-line
+
+# Tag interactive Herdr TUI attaches with a Kitty user variable via OSC 1337
+# so kitty.conf's --when-focus-on rules still match when Herdr is launched
+# inside an SSH session (where Kitty's local cmdline is ssh, not herdr).
+if has herdr; then
+    herdr() {
+        local interactive_tui=0
+        if [[ -t 0 && -t 1 && "${HERDR_ENV:-}" != "1" ]] && \
+           [[ "${TERM:-}" == "xterm-kitty" || -n "${KITTY_WINDOW_ID:-}" ]]; then
+            case "${1:-}" in
+                ""|--remote|--session|--handoff|--remote-keybindings)
+                    interactive_tui=1
+                    ;;
+                session)
+                    [[ "${2:-}" == "attach" ]] && interactive_tui=1
+                    ;;
+            esac
+        fi
+        if (( interactive_tui )); then
+            printf '\033]1337;SetUserVar=IN_HERDR=MQ==\007' >/dev/tty 2>/dev/null || true
+            {
+                command herdr "$@"
+            } always {
+                printf '\033]1337;SetUserVar=IN_HERDR\007' >/dev/tty 2>/dev/null || true
+            }
+        else
+            command herdr "$@"
+        fi
+    }
+fi
+
 if [ "$TERM" = "xterm-kitty" ] && has kitten; then
-    # Set kitty-scrollback.nvim
+    # Set kitty-scrollback.nvim (skip inside Herdr panes, where Herdr owns the PTY)
     # NOTE: kitty-scrollback.nvim only supports zsh 5.9 or greater for command-line editing,
-    autoload -Uz is-at-least
-    if is-at-least 5.9; then
-        # add the following environment variables to your zsh config (e.g., ~/.zshrc)
-        autoload -Uz edit-command-line
-        zle -N edit-command-line
+    if [[ "${HERDR_ENV:-}" != "1" ]]; then
+        autoload -Uz is-at-least
+        if is-at-least 5.9; then
+            # add the following environment variables to your zsh config (e.g., ~/.zshrc)
+            function kitty_scrollback_edit_command_line() {
+                local VISUAL='${XDG_DATA_HOME}/nvim/lazy/kitty-scrollback.nvim/scripts/edit_command_line.sh'
+                zle edit-command-line
+                zle kill-whole-line
+            }
+            zle -N kitty_scrollback_edit_command_line
 
-        function kitty_scrollback_edit_command_line() {
-            local VISUAL='${XDG_DATA_HOME}/nvim/lazy/kitty-scrollback.nvim/scripts/edit_command_line.sh'
-            zle edit-command-line
-            zle kill-whole-line
-        }
-        zle -N kitty_scrollback_edit_command_line
-
-        bindkey '^x^e' kitty_scrollback_edit_command_line
-        # [optional] pass arguments to kitty-scrollback.nvim in command-line editing mode
-        # by using the environment variable KITTY_SCROLLBACK_NVIM_EDIT_ARGS
-        # export KITTY_SCROLLBACK_NVIM_EDIT_ARGS=''
-    else
-        # NOTE: report the version of the shell that is running, not of the zsh
-        # on PATH. A pixi-installed zsh shadows the system one for `zsh
-        # --version` and `which zsh` while the login shell stays the old system
-        # binary, which makes a version-only message look wrong.
-        warning "running zsh ${ZSH_VERSION} (< 5.9); skipping kitty-scrollback.nvim command-line integration; zsh on PATH is $(command -v zsh)"
+            bindkey '^x^e' kitty_scrollback_edit_command_line
+            # [optional] pass arguments to kitty-scrollback.nvim in command-line editing mode
+            # by using the environment variable KITTY_SCROLLBACK_NVIM_EDIT_ARGS
+            # export KITTY_SCROLLBACK_NVIM_EDIT_ARGS=''
+        else
+            # NOTE: report the version of the shell that is running, not of the zsh
+            # on PATH. A pixi-installed zsh shadows the system one for `zsh
+            # --version` and `which zsh` while the login shell stays the old system
+            # binary, which makes a version-only message look wrong.
+            warning "running zsh ${ZSH_VERSION} (< 5.9); skipping kitty-scrollback.nvim command-line integration; zsh on PATH is $(command -v zsh)"
+        fi
     fi
     # Set kitty's "Truly convenient SSH"
     # NOTE: a function, not an alias. zsh expands an alias before it chooses a

@@ -1,0 +1,75 @@
+#!/usr/bin/env sh
+# Open the focused Herdr pane's unwrapped, ANSI-colored scrollback inside a
+# lightweight Neovim pager. Invoked by Herdr [[keys.command]] popups.
+set -eu
+
+if [ -r "${HOME}/.config/dotfiles/env.sh" ]; then
+    # shellcheck source=/dev/null
+    . "${HOME}/.config/dotfiles/env.sh"
+fi
+
+search=0
+lines="${HERDR_SCROLLBACK_LINES:-50000}"
+pane_id="${HERDR_ACTIVE_PANE_ID:-${HERDR_PANE_ID:-}}"
+format="ansi"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --search)
+            search=1
+            shift
+            ;;
+        --lines)
+            if [ "$#" -lt 2 ]; then
+                printf 'herdr-scrollback-pager: --lines requires a value\n' >&2
+                exit 2
+            fi
+            lines="$2"
+            shift 2
+            ;;
+        --pane)
+            if [ "$#" -lt 2 ]; then
+                printf 'herdr-scrollback-pager: --pane requires a value\n' >&2
+                exit 2
+            fi
+            pane_id="$2"
+            shift 2
+            ;;
+        --plain)
+            format="text"
+            shift
+            ;;
+        *)
+            printf 'herdr-scrollback-pager: unknown argument: %s\n' "$1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [ -z "$pane_id" ]; then
+    printf 'herdr-scrollback-pager: no active Herdr pane id\n' >&2
+    exit 1
+fi
+
+herdr_bin="${HERDR_BIN_PATH:-herdr}"
+tmpfile=$(mktemp "${TMPDIR:-/tmp}/herdr-scrollback.XXXXXX")
+cleanup() {
+    rm -f "$tmpfile"
+}
+trap cleanup EXIT INT TERM HUP
+
+if [ "$format" = "ansi" ]; then
+    if ! "$herdr_bin" pane read "$pane_id" --source recent-unwrapped --ansi --lines "$lines" >"$tmpfile" 2>/dev/null; then
+        "$herdr_bin" pane read "$pane_id" --source recent-unwrapped --lines "$lines" >"$tmpfile"
+    fi
+else
+    "$herdr_bin" pane read "$pane_id" --source recent-unwrapped --lines "$lines" >"$tmpfile"
+fi
+
+HERDR_SCROLLBACK_PAGER=1 \
+HERDR_SCROLLBACK_FILE="$tmpfile" \
+HERDR_SCROLLBACK_PANE_ID="$pane_id" \
+HERDR_SCROLLBACK_BIN="$herdr_bin" \
+HERDR_SCROLLBACK_SEARCH="$search" \
+HERDR_SCROLLBACK_LINES="$lines" \
+    nvim -n

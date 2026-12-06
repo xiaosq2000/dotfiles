@@ -180,6 +180,41 @@ def check_zshrc_invariants() -> None:
         assert lines[0].endswith("function"), f"expected ssh to be a function, got: {lines[0]!r}"
         assert lines[1] == "PLAIN_SSH:demo-host", f"non-TTY ssh must bypass kitten, got: {lines[1]!r}"
 
+        # Case C: Inside Herdr panes (HERDR_ENV=1), ^X^E must stay on native edit-command-line
+        # rather than binding kitty_scrollback_edit_command_line.
+        herdr_env = {**local_env, "HERDR_ENV": "1"}
+        herdr_res = subprocess.run(
+            [zsh, "-o", "noglobalrcs", "-c", "autoload -Uz edit-command-line; zle -N edit-command-line; bindkey '^x^e' edit-command-line\n" + preamble + "bindkey '^x^e'"],
+            env=herdr_env,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert "edit-command-line" in herdr_res.stdout and "kitty_scrollback" not in herdr_res.stdout, (
+            f"HERDR_ENV=1 must keep native edit-command-line on ^X^E: {herdr_res.stdout!r}"
+        )
+
+        # Case D: herdr() wrapper leaves non-TTY and CLI subcommands untouched with zero OSC noise.
+        herdr_stub = stub_bin / "herdr"
+        herdr_stub.write_text('#!/bin/sh\nprintf "HERDR_CLI:%s\\n" "$*"\n', encoding="utf-8")
+        herdr_stub.chmod(0o755)
+        h_start = text.index("if has herdr; then")
+        h_end = text.index("\nif [ \"$TERM\" = \"xterm-kitty\" ]", h_start)
+        herdr_block = text[h_start:h_end]
+        herdr_wrap_res = subprocess.run(
+            [zsh, "-o", "noglobalrcs", "-c", 'has() { command -v "$1" >/dev/null 2>&1; }\n' + herdr_block + "\nwhence -w herdr; herdr status"],
+            env=local_env,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        h_lines = herdr_wrap_res.stdout.strip().splitlines()
+        assert h_lines[0].endswith("function"), f"expected herdr to be a function, got: {h_lines[0]!r}"
+        assert h_lines[1] == "HERDR_CLI:status", f"unexpected herdr wrapper output: {h_lines[1]!r}"
+        assert "\x1b]" not in herdr_wrap_res.stdout, "herdr CLI subcommand leaked OSC sequence"
+
     # 4. `dotfiles` wrapper self-upgrade resolution:
     #    - When PATH inherited a pinned `mise/installs/github-xiaosq2000-dotfiles/<old>`
     #      directory (e.g. from herdr/tmux/nvim shims), `dotfiles sync --update && dotfiles ...`

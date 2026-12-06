@@ -32,7 +32,7 @@ listen_on            unix:/tmp/kitty
 shell_integration    enabled
 linux_display_server auto
 
-# Window navigation (yields to Neovim when IS_VIM=true)
+# Window navigation (yields to Neovim when IS_VIM=true, and to Herdr locally or over SSH)
 map ctrl+h neighboring_window left
 map ctrl+j neighboring_window down
 map ctrl+k neighboring_window up
@@ -41,6 +41,10 @@ map --when-focus-on var:IS_VIM=true ctrl+h
 map --when-focus-on var:IS_VIM=true ctrl+j
 map --when-focus-on var:IS_VIM=true ctrl+k
 map --when-focus-on var:IS_VIM=true ctrl+l
+map --when-focus-on "cmdline:herdr or var:IN_HERDR=1" ctrl+h
+map --when-focus-on "cmdline:herdr or var:IN_HERDR=1" ctrl+j
+map --when-focus-on "cmdline:herdr or var:IN_HERDR=1" ctrl+k
+map --when-focus-on "cmdline:herdr or var:IN_HERDR=1" ctrl+l
 
 # Splits & detach
 map ctrl+a       launch --location=vsplit --cwd=current
@@ -57,3 +61,6 @@ map kitty_mod+h kitty_scrollback_nvim
 map kitty_mod+/ kitty_scrollback_nvim
 map kitty_mod+g kitty_scrollback_nvim --config ksb_builtin_last_cmd_output
 mouse_map ctrl+shift+right press ungrabbed combine : mouse_select_command_output : kitty_scrollback_nvim --config ksb_builtin_last_visited_cmd_output
+# Yield scrollback and search chords to Herdr so they stay scoped to the focused pane.
+map --when-focus-on "cmdline:herdr or var:IN_HERDR=1" kitty_mod+h
+map --when-focus-on "cmdline:herdr or var:IN_HERDR=1" kitty_mod+/

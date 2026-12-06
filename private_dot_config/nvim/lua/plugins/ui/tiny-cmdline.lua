@@ -1,6 +1,6 @@
 return {
 	"rachartier/tiny-cmdline.nvim",
-	cond = not require("core.env").kitty_scrollback,
+	cond = not require("core.env").scrollback_pager,
 	dependencies = { "saghen/blink.cmp" },
 	event = "VeryLazy",
 	config = function()

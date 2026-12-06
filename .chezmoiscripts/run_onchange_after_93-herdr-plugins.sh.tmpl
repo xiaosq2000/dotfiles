@@ -1,0 +1,21 @@
+{{- if has "dev" (index .machines .machine).bundles -}}
+#!/usr/bin/env bash
+# Link the dotfiles-managed local Herdr navigation plugin so Ctrl-hjkl runs via
+# direct plugin_action execve instead of /bin/sh -lc.
+#
+# Re-runs when the manifest, script, or herdr installation changes.
+# manifest sha256: {{ include "dot_local/libexec/dotfiles/herdr-nav-plugin/herdr-plugin.toml" | sha256sum }}
+# nav.sh sha256: {{ include "dot_local/libexec/dotfiles/herdr-nav-plugin/executable_nav.sh" | sha256sum }}
+# herdr at apply time: {{ if or (lookPath "herdr") (stat (joinPath .chezmoi.homeDir ".local/share/mise/shims/herdr")) }}present{{ else }}absent{{ end }}
+
+set -eu
+
+export PATH="$HOME/.local/share/mise/shims:$HOME/.local/opt/dotfiles/bin:$PATH"
+plugin_dir="$HOME/.local/libexec/dotfiles/herdr-nav-plugin"
+
+if ! command -v herdr >/dev/null 2>&1 || [ ! -f "$plugin_dir/herdr-plugin.toml" ]; then
+    exit 0
+fi
+
+herdr plugin link "$plugin_dir" >/dev/null
+{{ end -}}

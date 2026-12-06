@@ -1,7 +1,8 @@
 {{- $t := index .themes .theme -}}
 #!/bin/sh
-# Herdr writes this file from Settings. Own only its theme section so keys,
-# onboarding, integrations and other preferences survive a theme switch.
+# Herdr writes this file from Settings. Own only [theme], the managed [keys]
+# fields, and dotfiles-tagged [[keys.command]] entries so onboarding,
+# integrations, custom user bindings, and other preferences survive updates.
 
 has_toml() {
     "$1" -c 'import tomllib' </dev/null 2>/dev/null ||
@@ -17,11 +18,12 @@ for candidate in python3 "${PIXI_HOME:-$HOME/.pixi}"/envs/*/bin/python3; do
     fi
 done
 if [ -z "$python" ]; then
-    echo "herdr theme: no TOML-capable python3; config left unchanged" >&2
+    echo "herdr config: no TOML-capable python3; config left unchanged" >&2
     exec cat
 fi
 
 exec "$python" /dev/fd/3 3<<'PY'
+import copy
 import json
 import re
 import sys
@@ -31,31 +33,223 @@ try:
 except ImportError:
     import tomli as tomllib
 
-WANT = {"name": {{ $t.herdr | quote }}, "auto_switch": False}
-HEADER = re.compile(r"^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$")
+MANAGED_PREFIX = "dotfiles: "
+WANT_THEME = {"name": {{ $t.herdr | quote }}, "auto_switch": False}
+WANT_KEYS = {
+    "copy_mode": ["prefix+[", "prefix+esc"],
+    "clear_pane": "prefix+ctrl+l",
+    "edit_scrollback": "",
+}
+WANT_COMMANDS = [
+    {
+        "key": ["ctrl+shift+h", "prefix+e"],
+        "type": "popup",
+        "command": "$HOME/.local/libexec/dotfiles/herdr-scrollback-pager",
+        "description": "dotfiles: scrollback pager",
+        "width": "92%",
+        "height": "92%",
+    },
+    {
+        "key": ["ctrl+shift+/", "prefix+/"],
+        "type": "popup",
+        "command": "$HOME/.local/libexec/dotfiles/herdr-scrollback-pager --search",
+        "description": "dotfiles: scrollback search",
+        "width": "92%",
+        "height": "92%",
+    },
+    {
+        "key": "ctrl+h",
+        "type": "plugin_action",
+        "command": "dotfiles.herdr-nav.left",
+        "description": "dotfiles: focus pane or nvim left",
+    },
+    {
+        "key": "ctrl+j",
+        "type": "plugin_action",
+        "command": "dotfiles.herdr-nav.down",
+        "description": "dotfiles: focus pane or nvim down",
+    },
+    {
+        "key": "ctrl+k",
+        "type": "plugin_action",
+        "command": "dotfiles.herdr-nav.up",
+        "description": "dotfiles: focus pane or nvim up",
+    },
+    {
+        "key": "ctrl+l",
+        "type": "plugin_action",
+        "command": "dotfiles.herdr-nav.right",
+        "description": "dotfiles: focus pane or nvim right",
+    },
+]
+
+HEADER = re.compile(r"^\s*(\[\[?)\s*([^\]]+?)\s*\]\]?\s*(#.*)?$")
+ASSIGN = re.compile(r"^\s*([A-Za-z0-9_-]+)\s*=(.*)$")
+
+
+def toml_value(value):
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(toml_value(item) for item in value) + "]"
+    raise TypeError(f"unsupported TOML value: {value!r}")
+
+
+def bracket_delta(text):
+    depth = 0
+    quote = None
+    escaped = False
+    for ch in text:
+        if quote is not None:
+            if escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+        else:
+            if ch == "#":
+                break
+            if ch in ('"', "'"):
+                quote = ch
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+    return depth
+
+
+def is_managed_command(entry):
+    return isinstance(entry, dict) and str(entry.get("description", "")).startswith(MANAGED_PREFIX)
+
+
+def format_command(entry):
+    lines = ["[[keys.command]]"]
+    for field in ("key", "type", "command", "description", "width", "height"):
+        if field in entry:
+            lines.append(f"{field} = {toml_value(entry[field])}")
+    return "\n".join(lines)
+
+
+def format_key_lines():
+    return [f"{k} = {toml_value(v)}" for k, v in WANT_KEYS.items()]
+
+
 raw = sys.stdin.read()
 try:
     before = tomllib.loads(raw)
-    if before.get("theme") == WANT:
+
+    expected = copy.deepcopy(before)
+    expected["theme"] = WANT_THEME
+    expected_keys = dict(expected.get("keys") or {})
+    expected_keys.update(WANT_KEYS)
+    user_commands = [
+        cmd for cmd in expected_keys.get("command", []) if not is_managed_command(cmd)
+    ]
+    expected_keys["command"] = user_commands + WANT_COMMANDS
+    expected["keys"] = expected_keys
+
+    if before == expected:
         sys.stdout.write(raw)
         sys.exit(0)
 
     kept = []
-    in_theme = False
+    section = ""
+    has_keys_table = False
+    cmd_block = None
+    skip_depth = 0
+
+    def flush_cmd_block():
+        global cmd_block
+        if cmd_block is None:
+            return
+        parsed = tomllib.loads("\n".join(cmd_block))
+        entries = (parsed.get("keys") or {}).get("command") or []
+        if not (len(entries) == 1 and is_managed_command(entries[0])):
+            kept.extend(cmd_block)
+        cmd_block = None
+
+    def flush_keys_end():
+        if section != "keys":
+            return
+        trailing = []
+        while kept and kept[-1].strip() == "":
+            trailing.append(kept.pop())
+        kept.extend(format_key_lines())
+        kept.extend(reversed(trailing))
+
     for line in raw.splitlines():
         header = HEADER.match(line)
-        if header:
-            table = re.sub(r"[\s\"']", "", header.group(1))
-            in_theme = table == "theme" or table.startswith("theme.")
-        if not in_theme:
+        if header and skip_depth == 0:
+            flush_cmd_block()
+            flush_keys_end()
+            brackets = header.group(1)
+            table = re.sub(r"[\s\"']", "", header.group(2))
+            if table == "theme" or table.startswith("theme."):
+                section = "theme"
+                continue
+            if brackets == "[[" and table == "keys.command":
+                section = "keys.command"
+                cmd_block = [line]
+                continue
+            if brackets == "[" and table == "keys":
+                section = "keys"
+                has_keys_table = True
+                kept.append(line)
+                continue
+            section = table
             kept.append(line)
+            continue
+
+        if section == "theme":
+            continue
+        if section == "keys.command":
+            cmd_block.append(line)
+            continue
+        if section == "keys":
+            if skip_depth > 0:
+                skip_depth = max(0, skip_depth + bracket_delta(line))
+                continue
+            assign = ASSIGN.match(line)
+            if assign and assign.group(1) in WANT_KEYS:
+                skip_depth = max(0, bracket_delta(assign.group(2)))
+                continue
+            kept.append(line)
+            continue
+
+        kept.append(line)
+
+    flush_cmd_block()
+    flush_keys_end()
+
+    parts = []
     body = "\n".join(kept).rstrip()
-    out = (body + "\n\n" if body else "") + '[theme]\nname = ' + json.dumps(WANT["name"]) + '\nauto_switch = false\n'
+    if body:
+        parts.append(body)
+
+    theme_block = "\n".join(
+        [
+            "[theme]",
+            f"name = {toml_value(WANT_THEME['name'])}",
+            f"auto_switch = {toml_value(WANT_THEME['auto_switch'])}",
+        ]
+    )
+    parts.append(theme_block)
+
+    if not has_keys_table:
+        parts.append("\n".join(["[keys]", *format_key_lines()]))
+
+    for entry in WANT_COMMANDS:
+        parts.append(format_command(entry))
+
+    out = "\n\n".join(parts) + "\n"
     after = tomllib.loads(out)
-    if after.get("theme") != WANT or {k: v for k, v in before.items() if k != "theme"} != {k: v for k, v in after.items() if k != "theme"}:
-        raise ValueError("the edit would change more than the theme section")
+    if after != expected:
+        raise ValueError("the edit would change unmanaged Herdr settings")
 except Exception as error:
-    sys.stderr.write("herdr theme: config left unchanged: %s\n" % error)
+    sys.stderr.write("herdr config: config left unchanged: %s\n" % error)
     out = raw
 sys.stdout.write(out)
 PY

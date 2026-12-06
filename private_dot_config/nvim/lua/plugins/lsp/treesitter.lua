@@ -30,7 +30,7 @@ local disabled = {
 
 return {
 	"nvim-treesitter/nvim-treesitter",
-	cond = not require("core.env").kitty_scrollback,
+	cond = not require("core.env").scrollback_pager,
 	build = ":TSUpdate",
 	lazy = false,
 	branch = "main",
