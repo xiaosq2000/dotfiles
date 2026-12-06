@@ -41,6 +41,8 @@ help_res = subprocess.run([*CMD, "--help"], text=True, capture_output=True, chec
 assert (
     "doctor" in help_res.stdout
     and "jail" in help_res.stdout
+    and "sync" in help_res.stdout
+    and "update" in help_res.stdout
     and "upgrade" in help_res.stdout
     and "host" in help_res.stdout
     and "network" in help_res.stdout
@@ -259,6 +261,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
 
     comp_res = subprocess.run([*CMD, "completion", "zsh"], env=test_env, text=True, capture_output=True, check=True)
     assert comp_res.stdout.startswith("#compdef dotfiles")
+    assert "'update:" in comp_res.stdout and "(update)" in comp_res.stdout, comp_res.stdout
     dyn_res = subprocess.run([*CMD, "__complete", "themes"], env=test_env, text=True, capture_output=True, check=True)
     assert "rose-pine:" in dyn_res.stdout
     vpn_dyn = subprocess.run([*CMD, "__complete", "vpns"], env=test_env, text=True, capture_output=True, check=True)
@@ -276,7 +279,19 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
 
     # `dotfiles sync --dry-run --no-externals` succeeds cleanly without prompting.
     sync_help = subprocess.run([*CMD, "sync", "--help"], env=test_env, text=True, capture_output=True, check=True)
-    assert "--no-sudo" in sync_help.stdout and "--no-initramfs" in sync_help.stdout, sync_help.stdout
+    assert (
+        "--update" in sync_help.stdout
+        and "--no-sudo" in sync_help.stdout
+        and "--no-initramfs" in sync_help.stdout
+    ), sync_help.stdout
+    update_help = subprocess.run([*CMD, "update", "--help"], env=test_env, text=True, capture_output=True, check=True)
+    update_opts = update_help.stdout.split("Options:", 1)[1]
+    for flag in ("--dry-run", "--no-externals", "--no-sudo", "--no-initramfs"):
+        assert flag in update_opts, update_help.stdout
+    assert "--update" not in update_opts, update_help.stdout
+    bad_update = subprocess.run([*CMD, "update", "--update"], env=test_env, text=True, capture_output=True, check=False)
+    assert bad_update.returncode == 2, bad_update
+
     sync_dry = subprocess.run(
         [*CMD, "sync", "--dry-run", "--no-externals"],
         env=test_env,
@@ -285,6 +300,47 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         check=True,
     )
     assert sync_dry.returncode == 0, sync_dry.stderr
+
+    # Offline parity check: `dotfiles update` delegates identically to `dotfiles sync --update`.
+    update_stub_dir = home / "update-stubs"
+    update_stub_dir.mkdir()
+    chezmoi_log = home / "update-chezmoi.log"
+    stub_chezmoi = update_stub_dir / "chezmoi"
+    stub_chezmoi.write_text(
+        f'#!/bin/sh\n'
+        f'if [ "$1" = "data" ]; then\n'
+        f'  exec "{chezmoi_shim}" "$@"\n'
+        f'fi\n'
+        f'if [ "$1" = "source-path" ]; then\n'
+        f'  printf "%s\\n" "{home}"\n'
+        f'  exit 0\n'
+        f'fi\n'
+        f'printf "%s\\n" "$*" >> "{chezmoi_log}"\n'
+        f'exit 0\n',
+        encoding="utf-8",
+    )
+    stub_chezmoi.chmod(0o755)
+    update_stub_env = {**test_env, "PATH": f"{update_stub_dir}{os.pathsep}{test_env['PATH']}"}
+    update_dry = subprocess.run(
+        [*CMD, "update", "--dry-run", "--no-externals"],
+        env=update_stub_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    sync_update_dry = subprocess.run(
+        [*CMD, "sync", "--update", "--dry-run", "--no-externals"],
+        env=update_stub_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "sync --update (dry-run)" in update_dry.stdout, update_dry.stdout
+    assert update_dry.stdout == sync_update_dry.stdout, (update_dry.stdout, sync_update_dry.stdout)
+    assert chezmoi_log.read_text(encoding="utf-8").splitlines() == [
+        "update --init --dry-run --verbose --exclude externals",
+        "update --init --dry-run --verbose --exclude externals",
+    ], chezmoi_log.read_text(encoding="utf-8")
 
     # WireGuard CLI tests: wg init (canonical path even under non-default XDG_DATA_HOME),
     # loose private.key detection in doctor, NM kernel wg0 on/off lifecycle for initiator & responder.

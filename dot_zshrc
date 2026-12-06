@@ -294,10 +294,11 @@ fi
 # shell that ran it:
 # 1. When PATH inherited a pinned `mise/installs/github-xiaosq2000-dotfiles/<ver>`
 #    directory from a mise-shimmed parent (herdr, tmux, nvim), redirect through the
-#    live `global` (or `latest`) symlink so `dotfiles sync --update && dotfiles ...`
-#    immediately invokes the newly installed binary in the same `&&` chain while
-#    preserving explicit PATH overrides outside `mise/installs`.
-# 2. Refresh zsh's command hash after `sync` or `upgrade`, and re-source
+#    live `global` (or `latest`) symlink so `dotfiles update && dotfiles ...`
+#    (or `dotfiles sync --update && dotfiles ...`) immediately invokes the newly
+#    installed binary in the same `&&` chain while preserving explicit PATH
+#    overrides outside `mise/installs`.
+# 2. Refresh zsh's command hash after `sync`, `update`, or `upgrade`, and re-source
 #    `current-theme.zsh` after a theme switch or TUI session.
 dotfiles() {
     local _bin=${commands[dotfiles]:-}
@@ -314,7 +315,7 @@ dotfiles() {
     else
         command dotfiles "$@" || return
     fi
-    if [[ ${1:-} == "sync" || ${1:-} == "upgrade" ]]; then
+    if [[ ${1:-} == "sync" || ${1:-} == "update" || ${1:-} == "upgrade" ]]; then
         rehash
     fi
     if [[ $# -eq 0 || ${1:-} == "theme" || ${1:-} == "tui" ]] &&

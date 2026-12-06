@@ -9,7 +9,7 @@ mod ui;
 mod vpn;
 mod wg;
 
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
@@ -87,18 +87,14 @@ enum Commands {
         /// Pull latest git changes before applying
         #[arg(long)]
         update: bool,
-        /// Show what would change (~ and /) without modifying anything or prompting sudo
-        #[arg(long)]
-        dry_run: bool,
-        /// Skip external downloads during apply
-        #[arg(long)]
-        no_externals: bool,
-        /// Skip / system-files reconciliation even if sudo is available
-        #[arg(long)]
-        no_sudo: bool,
-        /// Skip initramfs rebuild when udev/modprobe/dracut rules change
-        #[arg(long)]
-        no_initramfs: bool,
+        #[command(flatten)]
+        common: SyncCommonArgs,
+    },
+
+    /// Pull latest dotfiles git changes and apply (alias for `sync --update`)
+    Update {
+        #[command(flatten)]
+        common: SyncCommonArgs,
     },
 
     /// Upgrade managed toolchains locally (mise, pixi, fetch, sheldon, pi)
@@ -124,6 +120,34 @@ enum Commands {
     InternalComplete {
         kind: String,
     },
+}
+
+#[derive(Args, Debug, Clone, Copy, Default)]
+struct SyncCommonArgs {
+    /// Show what would change (~ and /) without modifying anything or prompting sudo
+    #[arg(long)]
+    dry_run: bool,
+    /// Skip external downloads during apply
+    #[arg(long)]
+    no_externals: bool,
+    /// Skip / system-files reconciliation even if sudo is available
+    #[arg(long)]
+    no_sudo: bool,
+    /// Skip initramfs rebuild when udev/modprobe/dracut rules change
+    #[arg(long)]
+    no_initramfs: bool,
+}
+
+impl SyncCommonArgs {
+    fn into_options(self, update: bool) -> commands::SyncOptions {
+        commands::SyncOptions {
+            update,
+            dry_run: self.dry_run,
+            no_externals: self.no_externals,
+            no_sudo: self.no_sudo,
+            no_initramfs: self.no_initramfs,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -273,7 +297,7 @@ fn run() -> anyhow::Result<i32> {
         let u = ui::Ui::stderr();
         u.print_err_stderr("refusing to run as root", None);
         u.print_note_stderr(
-            "Run `dotfiles` as your normal user — `sync` and `host` invoke `sudo` internally only for `/` operations.",
+            "Run `dotfiles` as your normal user — `sync`, `update`, and `host` invoke `sudo` internally only for `/` operations.",
             None,
         );
         return Ok(1);
@@ -300,19 +324,10 @@ fn run() -> anyhow::Result<i32> {
         },
         Some(Commands::Host { action }) => host::cmd_host(action),
         Some(Commands::Network { action }) => network::cmd_network(action),
-        Some(Commands::Sync {
-            update,
-            dry_run,
-            no_externals,
-            no_sudo,
-            no_initramfs,
-        }) => commands::cmd_sync(commands::SyncOptions {
-            update,
-            dry_run,
-            no_externals,
-            no_sudo,
-            no_initramfs,
-        }),
+        Some(Commands::Sync { update, common }) => {
+            commands::cmd_sync(common.into_options(update))
+        }
+        Some(Commands::Update { common }) => commands::cmd_sync(common.into_options(true)),
         Some(Commands::Upgrade { args }) => {
             commands::exec_helper("upgrade-toolchain.py", &args)
         }
@@ -358,6 +373,42 @@ mod tests {
     }
 
     #[test]
+    fn update_subcommand_matches_sync_update_options() {
+        let parse_sync_opts = |argv: &[&str]| -> commands::SyncOptions {
+            match Cli::try_parse_from(argv).expect("parse argv").command {
+                Some(Commands::Sync { update, common }) => common.into_options(update),
+                Some(Commands::Update { common }) => common.into_options(true),
+                other => panic!("unexpected parsed command: {other:?}"),
+            }
+        };
+
+        assert_eq!(
+            parse_sync_opts(&["dotfiles", "update"]),
+            parse_sync_opts(&["dotfiles", "sync", "--update"]),
+        );
+        assert_eq!(
+            parse_sync_opts(&[
+                "dotfiles",
+                "update",
+                "--dry-run",
+                "--no-externals",
+                "--no-sudo",
+                "--no-initramfs",
+            ]),
+            parse_sync_opts(&[
+                "dotfiles",
+                "sync",
+                "--update",
+                "--dry-run",
+                "--no-externals",
+                "--no-sudo",
+                "--no-initramfs",
+            ]),
+        );
+        assert!(Cli::try_parse_from(["dotfiles", "update", "--update"]).is_err());
+    }
+
+    #[test]
     fn hex_parser_works() {
         assert_eq!(parse_hex("#eb6f92"), Some(Color::Rgb(0xeb, 0x6f, 0x92)));
         assert_eq!(parse_hex("#191724"), Some(Color::Rgb(0x19, 0x17, 0x24)));
@@ -368,6 +419,8 @@ mod tests {
     fn zsh_completion_contains_dynamic_helpers() {
         let script = generate_zsh_completion_with_dynamic();
         assert!(script.starts_with("#compdef dotfiles"));
+        assert!(script.contains("'update:"));
+        assert!(script.contains("(update)"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_themes'"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_machines'"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_fetch'"));

@@ -3032,6 +3032,7 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
             Tab::Overview => &[
                 ("j/k", "select"),
                 ("s", "sync"),
+                ("u", "update"),
                 ("d", "diff"),
                 ("c", "check"),
                 ("r", "refresh"),
@@ -3148,7 +3149,7 @@ fn render_help_modal(frame: &mut Frame, ctx: RenderCtx, area: Rect) {
         kv("J / K / PgUp,Dn", "Scroll right inspector panel", p),
         kv("/", "Toolchain: filter tools interactively", p),
         kv("r", "Async refresh doctor, host & network state", p),
-        kv("s / d / c", "Overview: sync dotfiles / chezmoi diff / mise check", p),
+        kv("s / u / d / c", "Overview: sync / update / chezmoi diff / mise check", p),
         kv("Space / R / r", "Network: toggle / restart / refresh & probe", p),
         kv("x / m / e", "Network: reset SSH mux / privacy mask / edit VPN", p),
         kv("Space / R / e / a", "Host: toggle / reload / edit config / dotfiles sync", p),
