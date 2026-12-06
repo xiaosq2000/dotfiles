@@ -7,7 +7,9 @@ use crate::host;
 use crate::keymap;
 use crate::model::FullSnapshot;
 use crate::network::{self, MuxCleanResult, ProbeUpdate};
-use crate::tui::app::{AGENT_NAMES, App, HostControlKind, NetworkItemKind, PendingAction, Tab};
+use crate::tui::app::{
+    AGENT_NAMES, App, HostControlKind, NetworkItemKind, PauseMode, PendingAction, Tab,
+};
 use anyhow::Result;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
@@ -346,7 +348,7 @@ fn handle_key(
                 label: "dotfiles sync".to_string(),
                 prog: current_dotfiles_exe(),
                 args: vec!["sync".to_string()],
-                pause: true,
+                pause: PauseMode::Always,
             });
         }
         KeyCode::Char('u') if app.tab == Tab::Overview => {
@@ -354,7 +356,7 @@ fn handle_key(
                 label: "dotfiles update".to_string(),
                 prog: current_dotfiles_exe(),
                 args: vec!["update".to_string()],
-                pause: true,
+                pause: PauseMode::Always,
             });
         }
         KeyCode::Char('d') if app.tab == Tab::Overview => {
@@ -362,7 +364,7 @@ fn handle_key(
                 label: "chezmoi diff".to_string(),
                 prog: "chezmoi".to_string(),
                 args: vec!["diff".to_string(), "--exclude".to_string(), "externals".to_string()],
-                pause: true,
+                pause: PauseMode::Always,
             });
         }
         KeyCode::Char('c') if app.tab == Tab::Overview => {
@@ -370,7 +372,7 @@ fn handle_key(
                 label: "dotfiles check".to_string(),
                 prog: "mise".to_string(),
                 args: vec!["run".to_string(), "check".to_string()],
-                pause: true,
+                pause: PauseMode::Always,
             });
         }
         KeyCode::Enter if app.tab == Tab::Themes => {
@@ -380,7 +382,7 @@ fn handle_key(
                     label: format!("theme {}", item.slug),
                     prog: helper.to_string_lossy().into_owned(),
                     args: vec![item.slug.clone()],
-                    pause: false,
+                    pause: PauseMode::Never,
                 });
             }
         }
@@ -391,7 +393,7 @@ fn handle_key(
                     label: format!("theme --dry-run {}", item.slug),
                     prog: helper.to_string_lossy().into_owned(),
                     args: vec!["--dry-run".to_string(), item.slug.clone()],
-                    pause: true,
+                    pause: PauseMode::Always,
                 });
             }
         }
@@ -406,7 +408,7 @@ fn handle_key(
                     agent.to_string(),
                     "--dry-run".to_string(),
                 ],
-                pause: true,
+                pause: PauseMode::Always,
             });
         }
         KeyCode::Char('S') if app.tab == Tab::Agents => {
@@ -415,7 +417,7 @@ fn handle_key(
                 label: "agent skills".to_string(),
                 prog: helper.to_string_lossy().into_owned(),
                 args: vec![],
-                pause: true,
+                pause: PauseMode::Always,
             });
         }
         KeyCode::Char('u') if app.tab == Tab::Toolchain => {
@@ -424,7 +426,7 @@ fn handle_key(
                 label: "dotfiles fetch outdated".to_string(),
                 prog: helper.to_string_lossy().into_owned(),
                 args: vec!["outdated".to_string()],
-                pause: true,
+                pause: PauseMode::Always,
             });
         }
         KeyCode::Char('U') if app.tab == Tab::Toolchain => {
@@ -433,7 +435,7 @@ fn handle_key(
                 label: "dotfiles upgrade --dry-run".to_string(),
                 prog: helper.to_string_lossy().into_owned(),
                 args: vec!["--dry-run".to_string()],
-                pause: true,
+                pause: PauseMode::Always,
             });
         }
         KeyCode::Char('f') if app.tab == Tab::Toolchain => {
@@ -442,7 +444,7 @@ fn handle_key(
                 label: "dotfiles fetch sync".to_string(),
                 prog: helper.to_string_lossy().into_owned(),
                 args: vec!["sync".to_string()],
-                pause: true,
+                pause: PauseMode::Always,
             });
         }
         KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Char('t') if app.tab == Tab::Network => {
@@ -483,7 +485,7 @@ fn handle_key(
                 label: "dotfiles sync".to_string(),
                 prog: current_dotfiles_exe(),
                 args: vec!["sync".to_string()],
-                pause: true,
+                pause: PauseMode::Always,
             });
         }
         _ => {}
@@ -598,7 +600,7 @@ fn activate_network_item_in_tui(
                     label: format!("dotfiles network vpn on {target_id}"),
                     prog: exe,
                     args,
-                    pause: true,
+                    pause: PauseMode::OnError,
                 });
             }
         }
@@ -783,7 +785,7 @@ fn edit_network_config_in_tui(app: &mut App) {
         label: format!("{editor} {}", cfg_src.display()),
         prog: editor,
         args: vec![cfg_src.to_string_lossy().into_owned()],
-        pause: false,
+        pause: PauseMode::Never,
     });
 }
 
@@ -809,7 +811,7 @@ fn activate_host_control_in_tui(app: &mut App) {
                 label: format!("dotfiles host dgpu {target}"),
                 prog: host::DGPU_HELPER_PATH.to_string(),
                 args: vec![target.to_string()],
-                pause: true,
+                pause: PauseMode::Always,
             });
         }
         HostControlKind::Battery => {
@@ -841,7 +843,7 @@ fn activate_host_control_in_tui(app: &mut App) {
                 ),
                 prog: "sudo".to_string(),
                 args: vec!["sh".to_string(), "-c".to_string(), script],
-                pause: false,
+                pause: PauseMode::Never,
             });
         }
         HostControlKind::Refresh => {
@@ -872,7 +874,7 @@ fn activate_host_control_in_tui(app: &mut App) {
                     "restart".to_string(),
                     host::LOGID_UNIT.to_string(),
                 ],
-                pause: false,
+                pause: PauseMode::Never,
             });
         }
     }
@@ -901,7 +903,7 @@ fn reload_host_control_in_tui(app: &mut App) {
                     "restart".to_string(),
                     host::LOGID_UNIT.to_string(),
                 ],
-                pause: false,
+                pause: PauseMode::Never,
             });
         }
         HostControlKind::Dgpu | HostControlKind::Battery => {
@@ -941,7 +943,7 @@ fn edit_host_config_in_tui(app: &mut App) {
         label: format!("{editor} {}", cfg_src.display()),
         prog: editor,
         args: vec![cfg_src.to_string_lossy().into_owned()],
-        pause: false,
+        pause: PauseMode::Never,
     });
 }
 
@@ -979,7 +981,7 @@ fn toggle_keymap_in_tui(app: &mut App) {
                 verb.to_string(),
                 keymap::KEYD_UNIT.to_string(),
             ],
-            pause: false,
+            pause: PauseMode::Never,
         });
     }
 }
@@ -1008,7 +1010,7 @@ fn reload_keymap_in_tui(app: &mut App) {
                 "restart".to_string(),
                 keymap::KEYD_UNIT.to_string(),
             ],
-            pause: false,
+            pause: PauseMode::Never,
         });
     }
 }
@@ -1025,12 +1027,18 @@ fn execute_action(action: PendingAction) -> String {
             u.print_step(&label, None);
             println!();
             let status = Command::new(&prog).args(&args).status();
+            let ok = matches!(&status, Ok(st) if st.success());
             let summary = match status {
                 Ok(st) if st.success() => format!("Completed: {label}"),
                 Ok(st) => format!("Failed (exit {}): {label}", st.code().unwrap_or(1)),
                 Err(err) => format!("Error running {label}: {err}"),
             };
-            if pause {
+            let should_pause = match pause {
+                PauseMode::Always => true,
+                PauseMode::OnError => !ok,
+                PauseMode::Never => false,
+            };
+            if should_pause {
                 print!(
                     "\n  {}  {}",
                     u.dim(&summary),
@@ -1083,7 +1091,7 @@ mod tests {
             }) => {
                 assert_eq!(label, "dotfiles update");
                 assert_eq!(args, vec!["update".to_string()]);
-                assert!(pause);
+                assert_eq!(pause, PauseMode::Always);
             }
             other => panic!("expected dotfiles update action, got {other:?}"),
         }
@@ -1104,9 +1112,97 @@ mod tests {
             }) => {
                 assert_eq!(label, "dotfiles sync");
                 assert_eq!(args, vec!["sync".to_string()]);
-                assert!(pause);
+                assert_eq!(pause, PauseMode::Always);
             }
             other => panic!("expected dotfiles sync action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vpn_needs_auth_enter_pauses_only_on_error_and_probe_clears_stale_fields() {
+        let mut snap = build_bootstrap_snapshot();
+        snap.network.vpn = Some(crate::vpn::VpnStatusReport {
+            template_present: true,
+            openconnect_plugin: true,
+            browser: Some("/usr/bin/google-chrome".to_string()),
+            entries: vec![crate::vpn::VpnEntry {
+                id: "um".to_string(),
+                name: "University of Macau".to_string(),
+                provider: "ivanti-nc".to_string(),
+                portal: "https://sslvpn.um.edu.mo".to_string(),
+                unit: "vpn@um.service".to_string(),
+                state: "on".to_string(),
+                nm_state: Some("activated".to_string()),
+                service_state: "active".to_string(),
+                address: Some("161.64.28.123/32".to_string()),
+                rtt_ms: Some(72),
+                transport: Some("esp".to_string()),
+                credentials_hint: true,
+                detail: None,
+            }],
+        });
+
+        let mut app = App::new(snap);
+        app.set_tab(Tab::Network);
+        app.apply_probe_update(ProbeUpdate {
+            rtts: std::collections::BTreeMap::new(),
+            mux_states: std::collections::BTreeMap::new(),
+            mosh_by_peer: std::collections::BTreeMap::new(),
+            vpn_rtt_ms: None,
+            vpn_state: Some("needs-auth".to_string()),
+            vpn_transport: None,
+            vpn_detail: Some("Duo interactive approval required".to_string()),
+            vpn_service_state: Some("inactive".to_string()),
+            vpn_address: None,
+            wg_active: None,
+        });
+
+        let entry = &app.snapshot.network.vpn.as_ref().unwrap().entries[0];
+        assert_eq!(entry.state, "needs-auth");
+        assert_eq!(entry.transport, None);
+        assert_eq!(entry.rtt_ms, None);
+        assert_eq!(entry.address, None);
+        assert_eq!(entry.service_state, "inactive");
+        assert_eq!(
+            entry.detail.as_deref(),
+            Some("Duo interactive approval required")
+        );
+
+        let vpn_pos = app
+            .network_items
+            .iter()
+            .position(|k| matches!(k, NetworkItemKind::Vpn))
+            .expect("vpn item present");
+        app.network_idx = vpn_pos;
+        let mut refresh_rx = None;
+        let mut probe_rx = None;
+        handle_key(
+            &mut app,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            &mut refresh_rx,
+            &mut probe_rx,
+        );
+        match app.pending_action.take() {
+            Some(PendingAction::RunCommand {
+                label,
+                args,
+                pause,
+                ..
+            }) => {
+                assert_eq!(label, "dotfiles network vpn on um");
+                assert_eq!(
+                    args,
+                    vec![
+                        "network".to_string(),
+                        "vpn".to_string(),
+                        "on".to_string(),
+                        "um".to_string()
+                    ]
+                );
+                assert_eq!(pause, PauseMode::OnError);
+            }
+            other => panic!("expected vpn on action, got {other:?}"),
         }
     }
 }

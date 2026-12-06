@@ -85,13 +85,20 @@ impl Tab {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseMode {
+    Always,
+    OnError,
+    Never,
+}
+
 #[derive(Debug, Clone)]
 pub enum PendingAction {
     RunCommand {
         label: String,
         prog: String,
         args: Vec<String>,
-        pause: bool,
+        pause: PauseMode,
     },
 }
 
@@ -463,15 +470,17 @@ impl App {
         }
         if let Some(vs) = &mut self.snapshot.network.vpn
             && let Some(e) = vs.entries.first_mut()
+            && let Some(st) = upd.vpn_state
         {
-            if let Some(st) = upd.vpn_state {
-                e.state = st;
+            e.state = st;
+            e.transport = upd.vpn_transport;
+            e.detail = upd.vpn_detail;
+            e.address = upd.vpn_address;
+            if let Some(svc) = upd.vpn_service_state {
+                e.service_state = svc;
             }
-            if upd.vpn_transport.is_some() {
-                e.transport = upd.vpn_transport;
-            }
+            e.rtt_ms = upd.vpn_rtt_ms;
             if let Some(ms) = upd.vpn_rtt_ms {
-                e.rtt_ms = Some(ms);
                 self.latency_history
                     .entry("vpn".to_string())
                     .or_default()

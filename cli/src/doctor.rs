@@ -2263,7 +2263,7 @@ umask = 0o022
             &fs::read_to_string(data_dir.join("vpns.toml")).expect("vpns.toml"),
         );
         let um = vpns.get("um").expect("um vpn");
-        assert_eq!(um.provider, "ivanti-pulse");
+        assert_eq!(um.provider, "ivanti-nc");
         assert_eq!(um.campus_ssh_host, "imrl");
 
         let mut schemes = BTreeMap::new();

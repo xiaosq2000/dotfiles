@@ -824,20 +824,21 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-oc-wrap-") as oc_tmp_str:
         try:
             ka_env = dict(os.environ)
             ka_env.pop("LD_PRELOAD", None)
-            ka_res = subprocess.run(
-                [str(ka_wrap), "--protocol", "pulse", "sslvpn.example"],
-                env=ka_env,
-                text=True,
-                capture_output=True,
-                check=True,
-            )
-            ka_data = json.loads(ka_res.stdout)
-            assert ka_data["keepalive"] != 0, ka_data
-            assert ka_data["keepidle"] == 25, ka_data
-            assert ka_data["keepintvl"] == 10, ka_data
-            assert ka_data["keepcnt"] == 3, ka_data
-            assert ka_data["user_timeout"] == 30000, ka_data
-            assert ka_data["child_ld_preload"] == "", ka_data
+            for proto in ("nc", "pulse"):
+                ka_res = subprocess.run(
+                    [str(ka_wrap), "--protocol", proto, "sslvpn.example"],
+                    env=ka_env,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                ka_data = json.loads(ka_res.stdout)
+                assert ka_data["keepalive"] != 0, (proto, ka_data)
+                assert ka_data["keepidle"] == 25, (proto, ka_data)
+                assert ka_data["keepintvl"] == 5, (proto, ka_data)
+                assert ka_data["keepcnt"] == 3, (proto, ka_data)
+                assert ka_data["user_timeout"] == 40000, (proto, ka_data)
+                assert ka_data["child_ld_preload"] == "", (proto, ka_data)
 
             # Non-Ivanti protocols (e.g. GlobalProtect) must not load the keepalive shim.
             gp_res = subprocess.run(

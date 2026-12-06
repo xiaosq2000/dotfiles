@@ -424,6 +424,9 @@ pub struct ProbeUpdate {
     pub vpn_rtt_ms: Option<u64>,
     pub vpn_state: Option<String>,
     pub vpn_transport: Option<String>,
+    pub vpn_detail: Option<String>,
+    pub vpn_service_state: Option<String>,
+    pub vpn_address: Option<String>,
     pub wg_active: Option<bool>,
 }
 
@@ -1606,10 +1609,20 @@ pub fn run_tui_probe_cycle(
         mosh_by_peer.insert(p.name.clone(), match_mosh_pids(p, &mosh_sessions));
     }
 
-    let (vpn_rtt_ms, vpn_state, vpn_transport) = vpn::collect_vpn(vpns, vpn_catalog, false)
-        .and_then(|v| v.entries.into_iter().next())
-        .map(|e| (e.rtt_ms, Some(e.state), e.transport))
-        .unwrap_or((None, None, None));
+    let (vpn_rtt_ms, vpn_state, vpn_transport, vpn_detail, vpn_service_state, vpn_address) =
+        vpn::collect_vpn(vpns, vpn_catalog, false)
+            .and_then(|v| v.entries.into_iter().next())
+            .map(|e| {
+                (
+                    e.rtt_ms,
+                    Some(e.state),
+                    e.transport,
+                    e.detail,
+                    Some(e.service_state),
+                    e.address,
+                )
+            })
+            .unwrap_or((None, None, None, None, None, None));
 
     let wg_up = report.wg.as_ref().map(|w| {
         if w.backend == "nm-wireguard" {
@@ -1626,6 +1639,9 @@ pub fn run_tui_probe_cycle(
         vpn_rtt_ms,
         vpn_state,
         vpn_transport,
+        vpn_detail,
+        vpn_service_state,
+        vpn_address,
         wg_active: wg_up,
     }
 }
