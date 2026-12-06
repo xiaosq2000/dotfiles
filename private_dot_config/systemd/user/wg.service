@@ -1,5 +1,5 @@
 [Unit]
-Description=Userspace WireGuard mesh via sing-box
+Description=WireGuard L3 mesh
 After=network-online.target
 StartLimitIntervalSec=0
 
@@ -7,7 +7,7 @@ StartLimitIntervalSec=0
 Type=simple
 Environment="PATH=%h/.local/share/mise/shims:%h/.local/opt/dotfiles/bin:%h/.pixi/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
 ExecStart=/usr/bin/env dotfiles host wg run
-Restart=always
+Restart=on-failure
 RestartSec=3s
 
 [Install]

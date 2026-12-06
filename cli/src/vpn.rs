@@ -44,16 +44,15 @@ const BROWSER_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const PAGE_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
 
-// Fast closed-loop probing detects silent tunnel stalls within ~3s while
-// openconnect-ctl keeps the outer TLS socket alive past the 300s NAT timeout.
+// Fast closed-loop probing detects silent tunnel stalls within ~3s and watches
+// `/proc/net/udp` for silent UDP ESP -> TLS fallback so idle tunnels recover cleanly.
 const SUPERVISE_TICK: Duration = Duration::from_secs(2);
 const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const FAST_RETRY_DELAY: Duration = Duration::from_millis(250);
 const FAST_CONFIRM_ATTEMPTS: u32 = 2;
 const ENSURE_FRESH_SECS: u64 = 15;
-const MAX_INPLACE_RECONNECTS: u32 = 2;
-const RECONNECT_SETTLE_TIMEOUT: Duration = Duration::from_secs(8);
+const ESP_DEGRADED_RECOVER_SECS: u64 = 30;
 const RUNTIME_FRESH_SECS: u64 = 120;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -155,6 +154,8 @@ pub struct VpnEntry {
     pub service_state: String,
     pub address: Option<String>,
     pub rtt_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
     pub credentials_hint: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -186,6 +187,7 @@ struct VpnRuntimeFile {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VpnProviderKind {
+    IvantiPulse,
     IvantiNc,
     GlobalProtect,
 }
@@ -193,18 +195,34 @@ pub enum VpnProviderKind {
 impl VpnProviderKind {
     pub fn parse(raw: &str) -> Result<Self, VpnError> {
         match raw.trim() {
-            "ivanti-nc" | "" => Ok(Self::IvantiNc),
+            "ivanti-pulse" | "pulse" => Ok(Self::IvantiPulse),
+            "ivanti-nc" | "nc" | "" => Ok(Self::IvantiNc),
             "globalprotect" | "gp" => Ok(Self::GlobalProtect),
             other => Err(VpnError::Message(format!(
-                "unknown VPN provider '{other}' (expected 'ivanti-nc' or 'globalprotect')"
+                "unknown VPN provider '{other}' (expected 'ivanti-pulse', 'ivanti-nc', or 'globalprotect')"
             ))),
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::IvantiPulse => "ivanti-pulse",
             Self::IvantiNc => "ivanti-nc",
             Self::GlobalProtect => "globalprotect",
+        }
+    }
+
+    pub fn uses_ivanti_esp(self) -> bool {
+        matches!(self, Self::IvantiPulse | Self::IvantiNc)
+    }
+
+    /// Format the `vpn.secrets.cookie` value passed to `nm-openconnect-service`.
+    /// OpenConnect's `pulse` protocol sends `vpninfo->cookie` verbatim inside EAP
+    /// AVP `0xd53` and prepends `DSID=` internally; `nc` expects `DSID=<val>`.
+    pub fn format_nm_cookie_secret(self, dsid: &str) -> String {
+        match self {
+            Self::IvantiPulse => dsid.to_string(),
+            Self::IvantiNc | Self::GlobalProtect => format!("DSID={dsid}"),
         }
     }
 }
@@ -356,7 +374,7 @@ fn builtin_catalog() -> BTreeMap<String, VpnProfileSpec> {
         "um".to_string(),
         VpnProfileSpec {
             name: "University of Macau".to_string(),
-            provider: "ivanti-nc".to_string(),
+            provider: "ivanti-pulse".to_string(),
             portal: "https://sslvpn.um.edu.mo".to_string(),
             campus_ssh_host: "imrl".to_string(),
             description: "University of Macau SSL VPN".to_string(),
@@ -2122,6 +2140,7 @@ fn resolve_disable_udp(force_tcp: bool) -> bool {
 fn ensure_nm_connection(profile: &ResolvedVpnProfile, force_tcp: bool) -> Result<(), VpnError> {
     let parsed = parse_portal_url(&profile.portal)?;
     let protocol = match profile.provider {
+        VpnProviderKind::IvantiPulse => "pulse",
         VpnProviderKind::IvantiNc => "nc",
         VpnProviderKind::GlobalProtect => "gp",
     };
@@ -2138,33 +2157,34 @@ fn ensure_nm_connection(profile: &ResolvedVpnProfile, force_tcp: bool) -> Result
                 profile.name
             )));
         }
-        if profile.provider == VpnProviderKind::IvantiNc {
-            let udp_flag = format!("disable_udp={disable_udp_val}");
-            let (rc, _, err) = nmcli_capture(&[
-                "connection",
-                "modify",
-                &profile.name,
-                "+vpn.data",
-                &udp_flag,
-            ])?;
-            if rc != 0 {
-                return Err(VpnError::Message(format!(
-                    "could not update NetworkManager connection '{}': {}",
-                    profile.name,
-                    first_line(&err)
-                )));
-            }
+        let proto_flag = format!("protocol={protocol}");
+        let mut args = vec![
+            "connection",
+            "modify",
+            &profile.name,
+            "+vpn.data",
+            &proto_flag,
+        ];
+        let udp_flag = format!("disable_udp={disable_udp_val}");
+        if profile.provider.uses_ivanti_esp() {
+            args.extend(["+vpn.data", &udp_flag]);
+        }
+        let (rc, _, err) = nmcli_capture(&args)?;
+        if rc != 0 {
+            return Err(VpnError::Message(format!(
+                "could not update NetworkManager connection '{}': {}",
+                profile.name,
+                first_line(&err)
+            )));
         }
         return Ok(());
     }
 
     let user = current_username();
     let user_perm = format!("user:{user}");
-    // Default `disable_udp=no` enables UDP ESP to avoid TCP-over-TCP HoL blocking while
-    // OpenConnect 9.12 falls back to TLS natively if UDP is blocked; `openconnect-ctl`
-    // keeps the outer TCP:443 socket alive past the 300s NAT idle drop.
+    // Default `disable_udp=no` enables UDP ESP to avoid TCP-over-TCP HoL blocking.
     // `*-flags=2` marks secrets volatile ("not saved" to disk).
-    let vpn_data = if profile.provider == VpnProviderKind::IvantiNc {
+    let vpn_data = if profile.provider.uses_ivanti_esp() {
         format!(
             "protocol={protocol}, gateway={}, disable_udp={disable_udp_val}, cookie-flags=2, gateway-flags=2, gwcert-flags=2",
             parsed.host
@@ -2228,18 +2248,24 @@ fn recent_openconnect_log(since_epoch: u64) -> String {
     formatted
 }
 
-pub fn connect_nm(conn_name: &str, dsid: &str, portal_url: &str) -> Result<(), VpnError> {
+pub fn connect_nm(
+    conn_name: &str,
+    provider: VpnProviderKind,
+    dsid: &str,
+    portal_url: &str,
+) -> Result<(), VpnError> {
     let Some(nmcli_bin) = which("nmcli") else {
         return Err(VpnError::Message(
             "nmcli not found; NetworkManager is required".to_string(),
         ));
     };
-    connect_nm_with_bin(&nmcli_bin, conn_name, dsid, portal_url)
+    connect_nm_with_bin(&nmcli_bin, conn_name, provider, dsid, portal_url)
 }
 
 fn connect_nm_with_bin(
     nmcli_bin: &Path,
     conn_name: &str,
+    provider: VpnProviderKind,
     dsid: &str,
     portal_url: &str,
 ) -> Result<(), VpnError> {
@@ -2251,8 +2277,9 @@ fn connect_nm_with_bin(
 
     // Feed secrets over an unlinked pipe so `DSID` never touches disk, argv, or env.
     // All four keys are supplied so nmcli never falls back to GNOME's broken auth dialog.
+    let cookie_secret = provider.format_nm_cookie_secret(dsid);
     let secrets = format!(
-        "vpn.secrets.cookie:DSID={dsid}\nvpn.secrets.gateway:{portal_url}\nvpn.secrets.gwcert:\nvpn.secrets.resolve:\n"
+        "vpn.secrets.cookie:{cookie_secret}\nvpn.secrets.gateway:{portal_url}\nvpn.secrets.gwcert:\nvpn.secrets.resolve:\n"
     );
     let (read_fd, write_fd) = create_cloexec_pipe()?;
     File::from(write_fd)
@@ -2455,45 +2482,118 @@ fn is_ensure_cache_fresh(rt: &VpnRuntimeFile, now: u64, tunnel_up: bool) -> bool
             .is_some_and(|verified| now.saturating_sub(verified) <= ENSURE_FRESH_SECS)
 }
 
-/// Request an in-place OpenConnect transport reconnect (`SIGUSR2`) via the Polkit-authorized
-/// static system unit, preserving `vpn0` and active SSH connections. Never prompts for a password.
-fn trigger_openconnect_reconnect() -> bool {
-    if which("systemctl").is_none() {
-        return false;
+/// Inspect `/proc/net/udp` (or `/proc/net/udp6`) text for an active connected UDP ESP
+/// socket to remote port 4500 (`0x1194`).
+pub fn parse_proc_net_udp_has_esp(content: &str) -> bool {
+    for line in content.lines().skip(1) {
+        let Some(rem_addr) = line.split_whitespace().nth(2) else {
+            continue;
+        };
+        let Some((ip_hex, port_hex)) = rem_addr.split_once(':') else {
+            continue;
+        };
+        if !ip_hex.is_empty()
+            && ip_hex.bytes().any(|b| b != b'0')
+            && u16::from_str_radix(port_hex, 16) == Ok(4500)
+        {
+            return true;
+        }
     }
-    Command::new("systemctl")
-        .args(["start", "--no-ask-password", "openconnect-reconnect.service"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    false
 }
 
-fn wait_for_tunnel_recovery(profile: &ResolvedVpnProfile, timeout: Duration) -> Option<u64> {
-    let deadline = Instant::now() + timeout;
-    while !STOP_REQUESTED.load(Ordering::Relaxed) && Instant::now() < deadline {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if let Some(rtt) = probe_active_tunnel(profile, rem.min(Duration::from_millis(800))) {
-            return Some(rtt);
+fn detect_esp_udp_active() -> bool {
+    for path in ["/proc/net/udp", "/proc/net/udp6"] {
+        if let Ok(content) = fs::read_to_string(path)
+            && parse_proc_net_udp_has_esp(&content)
+        {
+            return true;
         }
-        let sleep_for = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(400));
-        if sleep_for.is_zero() {
-            break;
+    }
+    false
+}
+
+fn nm_vpn_udp_disabled(conn_name: &str) -> bool {
+    if which("nmcli").is_none() {
+        return false;
+    }
+    let (rc, out, _) = run_capture("nmcli", &["-g", "vpn.data", "connection", "show", conn_name]);
+    if rc != 0 {
+        return false;
+    }
+    out.contains("disable_udp = yes") || out.contains("disable_udp=yes")
+}
+
+/// Classify whether a process `(comm, /proc/<pid>/cmdline)` represents an active
+/// interactive SSH session or bulk TCP transfer (ignoring idle `ControlPersist`
+/// mux daemons, `-G`/`-O` control invocations, and self-healing `waypipe` helpers).
+pub fn is_busy_ssh_cmdline(comm: &str, cmdline_nul: &[u8]) -> bool {
+    match comm.trim() {
+        "scp" | "rsync" | "sftp" => true,
+        "ssh" => {
+            let args: Vec<&str> = cmdline_nul
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| std::str::from_utf8(s).ok())
+                .collect();
+            if args.is_empty() {
+                return false;
+            }
+            if args[0].contains("[mux]") {
+                return false;
+            }
+            if args.iter().any(|a| *a == "-G" || *a == "-O" || a.contains("waypipe")) {
+                return false;
+            }
+            true
         }
-        thread::sleep(sleep_for);
+        _ => false,
+    }
+}
+
+fn proc_status_real_uid(status_text: &str) -> Option<u32> {
+    for line in status_text.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().next()?.parse::<u32>().ok();
+        }
     }
     None
 }
 
-fn try_inplace_reconnect(profile: &ResolvedVpnProfile) -> Option<u64> {
-    if !trigger_openconnect_reconnect() {
-        return None;
+fn has_active_tcp_ssh_or_transfer() -> bool {
+    // SAFETY: `getuid` has no preconditions and always succeeds.
+    let my_uid = unsafe { libc::getuid() };
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let dir = entry.path();
+        let Ok(comm) = fs::read_to_string(dir.join("comm")) else {
+            continue;
+        };
+        let comm_trim = comm.trim();
+        if !matches!(comm_trim, "ssh" | "scp" | "rsync" | "sftp") {
+            continue;
+        }
+        let Ok(status_txt) = fs::read_to_string(dir.join("status")) else {
+            continue;
+        };
+        if proc_status_real_uid(&status_txt) != Some(my_uid) {
+            continue;
+        }
+        let cmdline = fs::read(dir.join("cmdline")).unwrap_or_default();
+        if is_busy_ssh_cmdline(comm_trim, &cmdline) {
+            return true;
+        }
     }
-    wait_for_tunnel_recovery(profile, RECONNECT_SETTLE_TIMEOUT)
+    false
 }
 
 /// Corroborate whether campus SSH is reachable *through the VPN* (not physical LAN) so a
@@ -2806,7 +2906,7 @@ fn connect_profile_unlocked(
         INTERACTIVE_LOGIN_TIMEOUT,
         uerr,
     )?;
-    connect_nm(&profile.name, &dsid, &profile.portal)?;
+    connect_nm(&profile.name, profile.provider, &dsid, &profile.portal)?;
     let rtt = probe_active_tunnel(profile, PROBE_TIMEOUT);
     let verified = rtt.map(|_| now_epoch());
     write_runtime_state(paths, &profile.id, |st| {
@@ -2815,7 +2915,7 @@ fn connect_profile_unlocked(
         st.last_verified_epoch = verified;
         st.detail = None;
     });
-    crate::wg::try_restart_wg_if_active();
+    crate::wg::sync_wg_for_campus_change(true);
     Ok(rtt)
 }
 
@@ -2853,8 +2953,12 @@ fn cmd_supervise(target: &str) -> Result<i32> {
 
     let uerr = Ui::stderr();
     let mut last_probe: Option<Instant> = None;
-    let mut inplace_attempts: u32 = 0;
     let mut backoff = Duration::from_secs(5);
+    let mut esp_degraded_since: Option<Instant> = None;
+    let mut notified_esp_degraded = false;
+    let mut saw_esp_this_session = false;
+    let mut esp_recovery_attempts: u32 = 0;
+    let mut campus_standby_synced = false;
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
         let nm_state = match nm_connection_state_checked(&profile.name) {
@@ -2868,6 +2972,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
 
         match nm_state.as_deref() {
             Some("activated") => {
+                campus_standby_synced = false;
                 if is_directly_on_campus(&profile, true) {
                     eprintln!(
                         "vpn-supervise({}): direct campus LAN detected; disconnecting tunnel into standby",
@@ -2882,7 +2987,12 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                             st.detail = Some("on campus network".to_string());
                         });
                     }
-                    inplace_attempts = 0;
+                    crate::wg::sync_wg_for_campus_change(true);
+                    campus_standby_synced = true;
+                    esp_degraded_since = None;
+                    notified_esp_degraded = false;
+                    saw_esp_this_session = false;
+                    esp_recovery_attempts = 0;
                     last_probe = None;
                     sleep_interruptible(Duration::from_secs(15));
                     continue;
@@ -2896,14 +3006,73 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                 if due {
                     last_probe = Some(Instant::now());
                     if let Some(rtt) = probe_active_tunnel(&profile, PROBE_TIMEOUT) {
-                        inplace_attempts = 0;
                         backoff = Duration::from_secs(5);
-                        write_runtime_state(&paths, &profile.id, |st| {
-                            st.phase = "on".to_string();
-                            st.rtt_ms = Some(rtt);
-                            st.last_verified_epoch = Some(now_epoch());
-                            st.detail = None;
-                        });
+                        let expect_esp = profile.provider.uses_ivanti_esp()
+                            && !resolve_disable_udp(false)
+                            && !nm_vpn_udp_disabled(&profile.name);
+                        let esp_active = detect_esp_udp_active();
+                        if !expect_esp || esp_active {
+                            if expect_esp && esp_active {
+                                saw_esp_this_session = true;
+                                esp_recovery_attempts = 0;
+                            }
+                            esp_degraded_since = None;
+                            notified_esp_degraded = false;
+                            write_runtime_state(&paths, &profile.id, |st| {
+                                st.phase = "on".to_string();
+                                st.rtt_ms = Some(rtt);
+                                st.last_verified_epoch = Some(now_epoch());
+                                st.detail = None;
+                            });
+                        } else {
+                            let detail_msg = if saw_esp_this_session {
+                                "ESP dropped to TLS fallback"
+                            } else {
+                                "running over TLS (UDP ESP unavailable)"
+                            };
+                            write_runtime_state(&paths, &profile.id, |st| {
+                                st.phase = "on".to_string();
+                                st.rtt_ms = Some(rtt);
+                                st.last_verified_epoch = Some(now_epoch());
+                                st.detail = Some(detail_msg.to_string());
+                            });
+                            // Only attempt bounded idle recovery when ESP was previously active
+                            // in this session and then dropped; never loop-disconnect on networks
+                            // that block UDP :4500 altogether.
+                            if saw_esp_this_session && esp_recovery_attempts < 1 {
+                                let since = *esp_degraded_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() >= Duration::from_secs(ESP_DEGRADED_RECOVER_SECS) {
+                                    if !has_active_tcp_ssh_or_transfer() && has_non_vpn_default_route() {
+                                        if let Ok(_connect_lock) = acquire_connect_lock(&paths, &profile.id)
+                                            && !detect_esp_udp_active()
+                                            && !has_active_tcp_ssh_or_transfer()
+                                        {
+                                            eprintln!(
+                                                "vpn-supervise({}): ESP degraded to TLS for >={}s while idle; cycling connection once to restore UDP ESP",
+                                                profile.id, ESP_DEGRADED_RECOVER_SECS
+                                            );
+                                            esp_recovery_attempts += 1;
+                                            saw_esp_this_session = false;
+                                            let _ = disconnect_nm(&profile.name);
+                                            write_runtime_state(&paths, &profile.id, |st| {
+                                                st.rtt_ms = None;
+                                                st.last_verified_epoch = None;
+                                            });
+                                            esp_degraded_since = None;
+                                            notified_esp_degraded = false;
+                                            last_probe = None;
+                                            continue;
+                                        }
+                                    } else if !notified_esp_degraded {
+                                        maybe_notify(
+                                            &format!("{} VPN", profile.name),
+                                            "UDP ESP dropped to TLS fallback — will auto-recover once active SSH/transfer finishes",
+                                        );
+                                        notified_esp_degraded = true;
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         // Invalidate ensure fast-path immediately on first missed probe.
                         write_runtime_state(&paths, &profile.id, |st| {
@@ -2928,7 +3097,6 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                         }
 
                         if let Some(rtt) = recovered_rtt {
-                            inplace_attempts = 0;
                             write_runtime_state(&paths, &profile.id, |st| {
                                 st.phase = "on".to_string();
                                 st.rtt_ms = Some(rtt);
@@ -2951,7 +3119,6 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                         if let Some(rtt) =
                             probe_active_tunnel(&profile, Duration::from_millis(1000))
                         {
-                            inplace_attempts = 0;
                             write_runtime_state(&paths, &profile.id, |st| {
                                 st.phase = "on".to_string();
                                 st.rtt_ms = Some(rtt);
@@ -2962,7 +3129,6 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                         }
                         if campus_reachable_over_vpn(&profile) {
                             // Campus DNS hiccup while VPN data path is still passing TCP.
-                            inplace_attempts = 0;
                             write_runtime_state(&paths, &profile.id, |st| {
                                 st.phase = "on".to_string();
                                 st.last_verified_epoch = Some(now_epoch());
@@ -2971,44 +3137,12 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                             continue;
                         }
 
-                        // Tier 1: SIGUSR2 in-place transport reconnect keeping vpn0 & SSH intact.
-                        if inplace_attempts < MAX_INPLACE_RECONNECTS {
-                            eprintln!(
-                                "vpn-supervise({}): tunnel stalled; triggering in-place SIGUSR2 reconnect ({}/{})",
-                                profile.id,
-                                inplace_attempts + 1,
-                                MAX_INPLACE_RECONNECTS
-                            );
-                            if let Some(rtt) = try_inplace_reconnect(&profile) {
-                                eprintln!(
-                                    "vpn-supervise({}): recovered in-place via SIGUSR2 (rtt={rtt}ms)",
-                                    profile.id
-                                );
-                                inplace_attempts = 0;
-                                last_probe = Some(Instant::now());
-                                write_runtime_state(&paths, &profile.id, |st| {
-                                    st.phase = "on".to_string();
-                                    st.rtt_ms = Some(rtt);
-                                    st.last_verified_epoch = Some(now_epoch());
-                                    st.detail = None;
-                                });
-                                crate::wg::try_restart_wg_if_active();
-                                continue;
-                            }
-                            inplace_attempts += 1;
-                            if inplace_attempts < MAX_INPLACE_RECONNECTS {
-                                last_probe = None;
-                                continue;
-                            }
-                        }
-
-                        // Tier 2: in-place recovery exhausted or unavailable; cycle NM session.
                         if !has_non_vpn_default_route() {
                             sleep_interruptible(SUPERVISE_TICK);
                             continue;
                         }
                         eprintln!(
-                            "vpn-supervise({}): in-place recovery exhausted; cycling dead tunnel",
+                            "vpn-supervise({}): tunnel stalled; cycling dead connection",
                             profile.id
                         );
                         let _ = disconnect_nm(&profile.name);
@@ -3016,7 +3150,6 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                             st.rtt_ms = None;
                             st.last_verified_epoch = None;
                         });
-                        inplace_attempts = 0;
                         last_probe = None;
                         continue;
                     }
@@ -3027,10 +3160,14 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                 sleep_interruptible(SUPERVISE_TICK);
             }
             _ => {
-                inplace_attempts = 0;
+                esp_degraded_since = None;
+                notified_esp_degraded = false;
                 last_probe = None;
 
                 if !has_non_vpn_default_route() {
+                    campus_standby_synced = false;
+                    saw_esp_this_session = false;
+                    esp_recovery_attempts = 0;
                     write_runtime_state(&paths, &profile.id, |st| {
                         st.phase = "waiting-network".to_string();
                         st.rtt_ms = None;
@@ -3042,22 +3179,30 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                 }
 
                 if is_directly_on_campus(&profile, false) {
+                    saw_esp_this_session = false;
+                    esp_recovery_attempts = 0;
                     write_runtime_state(&paths, &profile.id, |st| {
                         st.phase = "standby".to_string();
                         st.rtt_ms = None;
                         st.last_verified_epoch = None;
                         st.detail = Some("on campus network".to_string());
                     });
+                    if !campus_standby_synced {
+                        crate::wg::sync_wg_for_campus_change(true);
+                        campus_standby_synced = true;
+                    }
                     sleep_interruptible(Duration::from_secs(15));
                     continue;
                 }
+                campus_standby_synced = false;
 
                 // Background recovery strictly runs headless; never pop a GUI window unprompted.
+                let keep_tcp = resolve_disable_udp(false) || nm_vpn_udp_disabled(&profile.name);
                 eprintln!(
                     "vpn-supervise({}): reconnecting headless to {}",
                     profile.id, profile.portal
                 );
-                match connect_profile_once(&paths, &profile, false, false, &uerr) {
+                match connect_profile_once(&paths, &profile, false, keep_tcp, &uerr) {
                     Ok(rtt) => {
                         eprintln!(
                             "vpn-supervise({}): connected (rtt={:?}ms)",
@@ -3136,7 +3281,7 @@ pub fn collect_vpn(
             let resolved = resolve_profile(id, &merged_catalog).unwrap_or(ResolvedVpnProfile {
                 id: id.clone(),
                 name: id.clone(),
-                provider: VpnProviderKind::IvantiNc,
+                provider: VpnProviderKind::IvantiPulse,
                 portal: String::new(),
                 campus_ssh_host: String::new(),
                 allow_stored_credentials: false,
@@ -3145,6 +3290,11 @@ pub fn collect_vpn(
             let nm_state = nm_connection_state(&resolved.name);
             let address = if nm_state.as_deref() == Some("activated") {
                 nm_connection_address(&resolved.name)
+            } else {
+                None
+            };
+            let transport = if nm_state.as_deref() == Some("activated") {
+                Some(if detect_esp_udp_active() { "esp" } else { "tls" }.to_string())
             } else {
                 None
             };
@@ -3182,6 +3332,7 @@ pub fn collect_vpn(
             let detail = match state.as_str() {
                 "stalled" => Some("tunnel up in NetworkManager, but DNS probe timed out".to_string()),
                 "standby" | "needs-auth" | "connecting" => rt.detail.clone(),
+                "on" if transport.as_deref() == Some("tls") => rt.detail.clone(),
                 _ => None,
             };
 
@@ -3200,6 +3351,7 @@ pub fn collect_vpn(
                 service_state,
                 address,
                 rtt_ms,
+                transport,
                 credentials_hint,
                 detail,
             }
@@ -3266,6 +3418,7 @@ pub fn set_vpn_targets_off(targets: &[String], catalog: &BTreeMap<String, VpnPro
             st.detail = None;
         });
     }
+    crate::wg::sync_wg_for_campus_change(false);
     all_ok
 }
 
@@ -3355,6 +3508,13 @@ fn cmd_status(json_out: bool, explicit_target: Option<&str>) -> Result<i32> {
         if let Some(addr) = &e.address {
             parts.push(addr.clone());
         }
+        if let Some(tr) = &e.transport {
+            if tr == "esp" {
+                parts.push(u.green("esp"));
+            } else {
+                parts.push(u.yellow(tr));
+            }
+        }
         if let Some(rtt) = e.rtt_ms {
             parts.push(u.green(&format!("{rtt} ms")));
         }
@@ -3394,8 +3554,12 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
             let profile = select_single_target(target.as_deref(), &configured, &catalog)?;
             let nm_state = nm_connection_state(&profile.name);
             let nm_active = nm_state.is_some();
-            if !tcp
-                && nm_state.as_deref() == Some("activated")
+            let want_tcp = resolve_disable_udp(tcp);
+            let cur_tcp = nm_vpn_udp_disabled(&profile.name);
+            let esp_ready = !profile.provider.uses_ivanti_esp() || want_tcp || detect_esp_udp_active();
+            if nm_state.as_deref() == Some("activated")
+                && want_tcp == cur_tcp
+                && esp_ready
                 && let Some(rtt) = probe_active_tunnel(&profile, Duration::from_millis(800))
             {
                 if which("systemctl").is_some() && !start_supervisor_unit(&profile.id) {
@@ -3431,15 +3595,16 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                     &format!("vpn {} standby", profile.id),
                     Some("already on campus LAN — supervisor armed for off-campus transitions"),
                 );
+                crate::wg::sync_wg_for_campus_change(true);
                 return Ok(0);
             }
 
-            if tcp && nm_active {
+            if nm_active && (want_tcp != cur_tcp || !esp_ready) {
                 let _connect_lock = acquire_connect_lock(&paths, &profile.id)?;
                 let _ = disconnect_nm(&profile.name);
             }
 
-            let rtt = connect_profile_once(&paths, &profile, true, tcp, &uerr)?;
+            let rtt = connect_profile_once(&paths, &profile, true, want_tcp, &uerr)?;
             if which("systemctl").is_some() && !start_supervisor_unit(&profile.id) {
                 uerr.print_warn_stderr(
                     &format!("connected, but could not start {}", vpn_unit_name(&profile.id)),
@@ -3478,6 +3643,7 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 }
             }
             let joined = ids.join(", ");
+            crate::wg::sync_wg_for_campus_change(false);
             if any_changed {
                 u.print_ok("vpn off", Some(&joined));
             } else {
@@ -3649,18 +3815,8 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 return Ok(0);
             }
 
-            // If NM claims `activated`, try Tier 1 in-place SIGUSR2 before tearing down DSID.
+            // If NM claims `activated` while probes failed, cycle the stalled connection.
             if nm_connection_state_checked(&profile.name)?.as_deref() == Some("activated") {
-                if let Some(rtt) = try_inplace_reconnect(&profile) {
-                    write_runtime_state(&paths, &profile.id, |st| {
-                        st.phase = "on".to_string();
-                        st.rtt_ms = Some(rtt);
-                        st.last_verified_epoch = Some(now_epoch());
-                        st.detail = None;
-                    });
-                    crate::wg::try_restart_wg_if_active();
-                    return Ok(0);
-                }
                 let _ = disconnect_nm(&profile.name);
                 write_runtime_state(&paths, &profile.id, |st| {
                     st.rtt_ms = None;
@@ -3853,6 +4009,7 @@ mod tests {
             connect_nm_with_bin(
                 &fake_nmcli,
                 "University of Macau",
+                VpnProviderKind::IvantiPulse,
                 "bad\ninjection",
                 "https://sslvpn.um.edu.mo"
             )
@@ -3862,10 +4019,11 @@ mod tests {
         connect_nm_with_bin(
             &fake_nmcli,
             "University of Macau",
+            VpnProviderKind::IvantiPulse,
             canary,
             "https://sslvpn.um.edu.mo",
         )
-        .expect("connect_nm_with_bin");
+        .expect("connect_nm_with_bin pulse");
 
         let argv_txt = fs::read_to_string(&argv_file).expect("read argv");
         let env_check = fs::read_to_string(&env_check_file).expect("read env check");
@@ -3876,6 +4034,23 @@ mod tests {
         assert!(argv_txt.contains("/dev/fd/"));
         assert_eq!(
             secrets_txt,
+            format!(
+                "vpn.secrets.cookie:{canary}\nvpn.secrets.gateway:https://sslvpn.um.edu.mo\nvpn.secrets.gwcert:\nvpn.secrets.resolve:\n"
+            )
+        );
+
+        connect_nm_with_bin(
+            &fake_nmcli,
+            "University of Macau",
+            VpnProviderKind::IvantiNc,
+            canary,
+            "https://sslvpn.um.edu.mo",
+        )
+        .expect("connect_nm_with_bin nc");
+
+        let nc_secrets_txt = fs::read_to_string(&pipe_file).expect("read nc secrets");
+        assert_eq!(
+            nc_secrets_txt,
             format!(
                 "vpn.secrets.cookie:DSID={canary}\nvpn.secrets.gateway:https://sslvpn.um.edu.mo\nvpn.secrets.gwcert:\nvpn.secrets.resolve:\n"
             )
@@ -4359,5 +4534,63 @@ var Login = {
         // Credential update bumps updated_epoch, but cleared last_verified_epoch stays stale.
         rt.last_verified_epoch = None;
         assert!(!is_ensure_cache_fresh(&rt, 1000, true));
+    }
+
+    #[test]
+    fn proc_net_udp_parser_detects_active_esp_port_4500() {
+        let with_esp = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+   1: 6C08A8C0:E101 010440A1:1194 01 00000000:00000000 00:00000000 00000000   121        0 12345 2 0000000000000000 0
+";
+        assert!(parse_proc_net_udp_has_esp(with_esp));
+
+        let unconnected_only = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+   1: 00000000:1194 00000000:0000 07 00000000:00000000 00:00000000 00000000   121        0 12345 2 0000000000000000 0
+   2: 6C08A8C0:C350 050505DF:0035 01 00000000:00000000 00:00000000 00000000  1000        0 12346 2 0000000000000000 0
+";
+        assert!(!parse_proc_net_udp_has_esp(unconnected_only));
+        assert!(!parse_proc_net_udp_has_esp(""));
+    }
+
+    #[test]
+    fn provider_kind_parses_ivanti_and_gp() {
+        assert_eq!(
+            VpnProviderKind::parse("ivanti-pulse").unwrap(),
+            VpnProviderKind::IvantiPulse
+        );
+        assert_eq!(
+            VpnProviderKind::parse("pulse").unwrap(),
+            VpnProviderKind::IvantiPulse
+        );
+        assert_eq!(VpnProviderKind::parse("ivanti-nc").unwrap(), VpnProviderKind::IvantiNc);
+        assert_eq!(VpnProviderKind::parse("nc").unwrap(), VpnProviderKind::IvantiNc);
+        assert_eq!(VpnProviderKind::parse("").unwrap(), VpnProviderKind::IvantiNc);
+        assert_eq!(VpnProviderKind::parse("globalprotect").unwrap(), VpnProviderKind::GlobalProtect);
+        assert!(VpnProviderKind::parse("unknown").is_err());
+        assert_eq!(
+            VpnProviderKind::IvantiPulse.format_nm_cookie_secret("abc"),
+            "abc"
+        );
+        assert_eq!(
+            VpnProviderKind::IvantiNc.format_nm_cookie_secret("abc"),
+            "DSID=abc"
+        );
+    }
+
+    #[test]
+    fn busy_ssh_cmdline_classifier_ignores_idle_mux_and_waypipe() {
+        assert!(!is_busy_ssh_cmdline("ssh", b"ssh: /tmp/ssh-1000-abc [mux]\0"));
+        assert!(!is_busy_ssh_cmdline("ssh", b"ssh\0-G\0imrl\0"));
+        assert!(!is_busy_ssh_cmdline("ssh", b"ssh\0-O\0check\0workstation\0"));
+        assert!(!is_busy_ssh_cmdline("ssh", b"ssh\0-N\0-R\0/tmp/waypipe.sock\0workstation\0"));
+        assert!(is_busy_ssh_cmdline("ssh", b"ssh\0workstation\0"));
+        assert!(is_busy_ssh_cmdline("rsync", b"rsync\0-az\0workstation-bulk:/data/\0.\0"));
+        assert!(is_busy_ssh_cmdline("scp", b"scp\0a\0workstation-bulk:/tmp/\0"));
+        assert!(is_busy_ssh_cmdline("sftp", b"sftp\0workstation-bulk\0"));
+        assert!(!is_busy_ssh_cmdline(
+            "mosh-client",
+            b"mosh-client\x00100.64.0.2\x0060001\x00"
+        ));
     }
 }

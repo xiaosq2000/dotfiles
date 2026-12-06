@@ -210,12 +210,14 @@ setup_fzf() {
     # comes from the core bundle now, so neither the clone nor the file exists
     # on a fresh machine.
     source <(fzf --zsh)
-    if has kitten; then
-        export FZF_CTRL_R_OPTS="--bind 'ctrl-Y:execute-silent(echo -n {2..} | kitten clipboard)' --color header:italic --header 'Press CTRL-Y to copy command into clipboard'"
-    elif has wl-copy; then
-        export FZF_CTRL_R_OPTS="--bind 'ctrl-Y:execute-silent(echo -n {2..} | wl-copy)' --color header:italic --header 'Press CTRL-Y to copy command into clipboard'"
-    elif has xclip; then
-        export FZF_CTRL_R_OPTS="--bind 'ctrl-Y:execute-silent(echo -n {2..} | xclip -selection clipboard)' --color header:italic --header 'Press CTRL-Y to copy command into clipboard'"
+    if [[ -n ${KITTY_WINDOW_ID:-} || ${TERM:-} == "xterm-kitty" ]] && has kitten; then
+        export FZF_CTRL_R_OPTS="--bind 'ctrl-Y:execute-silent(printf %s {2..} | kitten clipboard)' --color header:italic --header 'Press CTRL-Y to copy command into clipboard'"
+    elif has wl-copy && [[ -n ${WAYLAND_DISPLAY:-} ]]; then
+        export FZF_CTRL_R_OPTS="--bind 'ctrl-Y:execute-silent(printf %s {2..} | wl-copy)' --color header:italic --header 'Press CTRL-Y to copy command into clipboard'"
+    elif has xclip && [[ -n ${DISPLAY:-} ]]; then
+        export FZF_CTRL_R_OPTS="--bind 'ctrl-Y:execute-silent(printf %s {2..} | xclip -selection clipboard)' --color header:italic --header 'Press CTRL-Y to copy command into clipboard'"
+    else
+        export FZF_CTRL_R_OPTS="--bind 'ctrl-Y:execute-silent(printf \"\\033]52;c;%s\\a\" \"\$(printf %s {2..} | base64 | tr -d \"\\r\\n\")\" >/dev/tty)' --color header:italic --header 'Press CTRL-Y to copy command into clipboard'"
     fi
     # Print tree structure in the preview window
     export FZF_ALT_C_OPTS="--walker-skip .git,node_modules,target --preview 'tree -C {}'"
@@ -233,6 +235,60 @@ setup_fzf() {
     [[ -r ${XDG_CONFIG_HOME:-$HOME/.config}/fzf/current-theme.zsh ]] &&
         source ${XDG_CONFIG_HOME:-$HOME/.config}/fzf/current-theme.zsh
 }
+
+# Mosh defaults: auto-reap orphaned mosh-server processes after 72h, keep SSH
+# bootstrap non-multiplexed (never hijacked by kitten ssh or lingering ControlPersist),
+# and start login zsh on sicc (whose LDAP shell is pinned to /bin/bash).
+if has mosh; then
+    mosh() {
+        local tmout="${MOSH_SERVER_NETWORK_TMOUT:-259200}"
+        if [[ $tmout != <-> || $tmout -le 0 ]]; then
+            tmout=259200
+        fi
+        local -a extra_opts=()
+        local has_ssh_opt=0 has_server_opt=0 has_remote_cmd=0 after_dd=0 expect_val=0
+        local target_host="" arg
+        for arg in "$@"; do
+            if (( expect_val )); then
+                expect_val=0
+                continue
+            fi
+            if [[ -n $target_host ]]; then
+                has_remote_cmd=1
+                continue
+            fi
+            if (( after_dd )); then
+                target_host=$arg
+                continue
+            fi
+            case "$arg" in
+                --) after_dd=1 ;;
+                --ssh) has_ssh_opt=1; expect_val=1 ;;
+                --ssh=*) has_ssh_opt=1 ;;
+                --server) has_server_opt=1; expect_val=1 ;;
+                --server=*) has_server_opt=1 ;;
+                -p|--port|--bind-server|--client|--predict|--family|--experimental-remote-ip) expect_val=1 ;;
+                -*) ;;
+                *) target_host=$arg ;;
+            esac
+        done
+        if (( ! has_ssh_opt )); then
+            extra_opts+=(--ssh="ssh -o ControlMaster=no -o ControlPath=none")
+        fi
+        if (( ! has_server_opt )); then
+            if [[ $target_host == "sicc" || $target_host == *@sicc ]]; then
+                extra_opts+=(--server="env MOSH_SERVER_NETWORK_TMOUT=${tmout} \$HOME/.pixi/bin/mosh-server")
+            else
+                extra_opts+=(--server="env MOSH_SERVER_NETWORK_TMOUT=${tmout} mosh-server")
+            fi
+        fi
+        if [[ $target_host == "sicc" || $target_host == *@sicc ]] && (( ! has_remote_cmd )); then
+            command mosh "${extra_opts[@]}" "$@" -- zsh -l
+            return
+        fi
+        command mosh "${extra_opts[@]}" "$@"
+    }
+fi
 
 # `dotfiles` is an external binary, so it cannot change the environment of the
 # shell that ran it:

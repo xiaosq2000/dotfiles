@@ -11,7 +11,7 @@
 #   version_prefix  tag prefix passed through to mise (e.g. "cli-v")
 #
 # Upgrade anytime on any host with `dotfiles upgrade` (or `mise upgrade [tool]`).
-# Checked on 2026-11-20.
+# Checked on 2026-12-06.
 
 ################################################################################
 # Core shell, editor, navigation, and repo guardrails
@@ -19,7 +19,7 @@
 
 [mise.dotfiles-cli]
 tool = "github:xiaosq2000/dotfiles"
-version = "0.8.0"
+version = "0.9.0"
 version_prefix = "cli-v"
 bin = "dotfiles"
 

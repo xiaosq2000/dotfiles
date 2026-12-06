@@ -1643,9 +1643,7 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                         if let Some(role) = &w.role {
                             parts.push(role.clone());
                         }
-                        if let Some(mode) = &w.mode {
-                            parts.push(mode.clone());
-                        }
+                        parts.push(w.backend.clone());
                         if let Some(route) = &w.route {
                             parts.push(route.clone());
                         }
@@ -1892,6 +1890,9 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     if let Some(addr) = &e.address {
                         detail.push_str(&format!(" · {addr}"));
                     }
+                    if let Some(tr) = &e.transport {
+                        detail.push_str(&format!(" · {tr}"));
+                    }
                     if let Some(ms) = e.rtt_ms {
                         detail.push_str(&format!(" · {ms} ms"));
                     }
@@ -1909,9 +1910,10 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         }
         Some(HostControlKind::Wg) => {
             if let Some(wg) = &h.wg {
+                lines.push(kv("Backend", &wg.backend, p));
                 lines.push(kv(
-                    "Service",
-                    &format!("wg.service ({})", wg.service_state),
+                    "State",
+                    &format!("{} ({})", wg.state, wg.service_state),
                     p,
                 ));
                 lines.push(kv(
@@ -1919,11 +1921,9 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     wg.role.as_deref().unwrap_or("uninitialized"),
                     p,
                 ));
-                lines.push(kv(
-                    "Binary",
-                    wg.sing_box.as_deref().unwrap_or("sing-box not found"),
-                    p,
-                ));
+                if let Some(bin) = &wg.sing_box {
+                    lines.push(kv("Binary", bin, p));
+                }
                 if let Some(addr) = &wg.address {
                     let mtu_str = wg.mtu.map(|m| format!(" · MTU {m}")).unwrap_or_default();
                     lines.push(kv("Peer IP", &format!("{addr}{mtu_str}"), p));
@@ -1934,13 +1934,13 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                 if let Some(linger) = &wg.linger {
                     lines.push(kv("Linger", linger, p));
                 }
-                if let Some(mode) = &wg.mode {
-                    let desc = if mode == "default" {
-                        "default (workstation-wg, workstation, workstation-bulk)"
+                if matches!(wg.role.as_deref(), Some("initiator") | Some("responder")) {
+                    let aliases = if wg.role.as_deref() == Some("initiator") {
+                        "workstation, workstation-wg, workstation-bulk, imrl-wg"
                     } else {
-                        "canary (workstation-wg only; press 'm' to promote)"
+                        "laptop, laptop-wg, laptop-bulk, imrl-wg"
                     };
-                    lines.push(kv("SSH Routing", desc, p));
+                    lines.push(kv("SSH Routing", aliases, p));
                     lines.push(kv(
                         "Drop-In",
                         if wg.dropin_present {
@@ -1950,30 +1950,6 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                         },
                         p,
                     ));
-                } else if wg.role.as_deref() == Some("responder") && wg.local_ssh_port.is_some() {
-                    if wg.active {
-                        lines.push(kv("SSH Routing", "direct (laptop, laptop-wg, laptop-bulk)", p));
-                        lines.push(kv(
-                            "Drop-In",
-                            if wg.dropin_present {
-                                "~/.ssh/config.d/10-dotfiles-wg.conf (active)"
-                            } else {
-                                "absent (run `dotfiles host wg restart`)"
-                            },
-                            p,
-                        ));
-                    } else {
-                        lines.push(kv("SSH Routing", "inactive (wg.service off)", p));
-                        lines.push(kv(
-                            "Drop-In",
-                            if wg.dropin_present {
-                                "~/.ssh/config.d/10-dotfiles-wg.conf (stale)"
-                            } else {
-                                "absent (wg off)"
-                            },
-                            p,
-                        ));
-                    }
                 }
                 lines.push(kv(
                     "Topology",
@@ -1992,7 +1968,7 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     )));
                 }
             }
-            "WIREGUARD MESH · SING-BOX"
+            "WIREGUARD L3 MESH"
         }
         Some(HostControlKind::Logid) => {
             if let Some(lg) = &h.logid {
@@ -2114,7 +2090,6 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
             Tab::Host => &[
                 ("Space", "toggle"),
                 ("R", "reload"),
-                ("m", "wg mode"),
                 ("e", "edit"),
                 ("a", "sync"),
                 ("r", "refresh"),
