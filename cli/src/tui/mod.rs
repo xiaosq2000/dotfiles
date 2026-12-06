@@ -349,6 +349,14 @@ fn handle_key(
                 pause: true,
             });
         }
+        KeyCode::Char('u') if app.tab == Tab::Overview => {
+            app.pending_action = Some(PendingAction::RunCommand {
+                label: "dotfiles update".to_string(),
+                prog: current_dotfiles_exe(),
+                args: vec!["update".to_string()],
+                pause: true,
+            });
+        }
         KeyCode::Char('d') if app.tab == Tab::Overview => {
             app.pending_action = Some(PendingAction::RunCommand {
                 label: "chezmoi diff".to_string(),
@@ -1033,6 +1041,72 @@ fn execute_action(action: PendingAction) -> String {
                 let _ = io::stdin().lock().read_line(&mut line);
             }
             summary
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overview_u_schedules_dotfiles_update_and_ctrl_u_scrolls() {
+        let mut app = App::new(build_bootstrap_snapshot());
+        app.set_tab(Tab::Overview);
+        app.inspector_scroll = 5;
+        let mut refresh_rx = None;
+        let mut probe_rx = None;
+
+        handle_key(
+            &mut app,
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+            &mut refresh_rx,
+            &mut probe_rx,
+        );
+        assert_eq!(app.inspector_scroll, 0);
+        assert!(app.pending_action.is_none());
+
+        handle_key(
+            &mut app,
+            KeyCode::Char('u'),
+            KeyModifiers::NONE,
+            &mut refresh_rx,
+            &mut probe_rx,
+        );
+        match app.pending_action.take() {
+            Some(PendingAction::RunCommand {
+                label,
+                args,
+                pause,
+                ..
+            }) => {
+                assert_eq!(label, "dotfiles update");
+                assert_eq!(args, vec!["update".to_string()]);
+                assert!(pause);
+            }
+            other => panic!("expected dotfiles update action, got {other:?}"),
+        }
+
+        handle_key(
+            &mut app,
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+            &mut refresh_rx,
+            &mut probe_rx,
+        );
+        match app.pending_action.take() {
+            Some(PendingAction::RunCommand {
+                label,
+                args,
+                pause,
+                ..
+            }) => {
+                assert_eq!(label, "dotfiles sync");
+                assert_eq!(args, vec!["sync".to_string()]);
+                assert!(pause);
+            }
+            other => panic!("expected dotfiles sync action, got {other:?}"),
         }
     }
 }

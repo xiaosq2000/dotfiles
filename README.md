@@ -17,7 +17,7 @@ Non-interactive:
 chezmoi init --apply --promptString machine=workstation --promptString theme=rose-pine xiaosq2000
 ```
 
-Daily commands: `dotfiles` (TUI), `dotfiles sync` (reconciles `~` and `/`, prompting `sudo` once if needed), `dotfiles doctor`, `dotfiles upgrade`, `mise run check`, `mise run cli-check`.
+Daily commands: `dotfiles` (TUI), `dotfiles sync` (reconciles `~` and `/`, prompting `sudo` once if needed), `dotfiles update` (alias for `dotfiles sync --update`), `dotfiles doctor`, `dotfiles upgrade`, `mise run check`, `mise run cli-check`.
 
 ## Secrets & new-machine age key
 

@@ -204,7 +204,7 @@ def check_zshrc_invariants() -> None:
         old_bin.write_text(
             "#!/bin/sh\n"
             'printf "0.7.2:%s\\n" "$*"\n'
-            'if [ "${1:-}" = "sync" ]; then\n'
+            'if [ "${1:-}" = "sync" ] || [ "${1:-}" = "update" ]; then\n'
             f'    ln -sfn ./0.8.0 "{pkg}/global"\n'
             "fi\n",
             encoding="utf-8",
@@ -238,6 +238,58 @@ def check_zshrc_invariants() -> None:
             "0.7.2:sync --update",
             "0.8.0:network wg bootstrap",
         ], f"same-chain self-upgrade stayed on stale binary: {chain_res.stdout!r}"
+
+        (pkg / "global").unlink()
+        (pkg / "global").symlink_to("./0.7.2")
+        update_chain_res = subprocess.run(
+            [zsh, "-o", "noglobalrcs", "-c", dotfiles_fn + "\ndotfiles update && dotfiles network wg bootstrap\n"],
+            env=upgrade_env,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert update_chain_res.stdout.strip().splitlines() == [
+            "0.7.2:update",
+            "0.8.0:network wg bootstrap",
+        ], f"same-chain `dotfiles update` self-upgrade stayed on stale binary: {update_chain_res.stdout!r}"
+
+        # Verify `dotfiles update` triggers `rehash` so newly installed tools are visible immediately.
+        rehash_bin = root / "rehash-bin"
+        rehash_bin.mkdir()
+        (rehash_bin / "dotfiles").write_text(
+            "#!/bin/sh\n"
+            'if [ "${1:-}" = "update" ]; then\n'
+            f'    printf "#!/bin/sh\\necho NEW_TOOL\\n" > "{rehash_bin}/fresh-tool"\n'
+            f'    chmod 0755 "{rehash_bin}/fresh-tool"\n'
+            "fi\n",
+            encoding="utf-8",
+        )
+        (rehash_bin / "dotfiles").chmod(0o755)
+        rehash_env = {
+            "HOME": str(home),
+            "XDG_DATA_HOME": str(xdg_data),
+            "PATH": f"{rehash_bin}:/usr/bin:/bin",
+        }
+        rehash_res = subprocess.run(
+            [
+                zsh,
+                "-o",
+                "noglobalrcs",
+                "-c",
+                dotfiles_fn
+                + "\n(( ${+commands[fresh-tool]} )) && echo UNEXPECTED\n"
+                + "dotfiles update && (( ${+commands[fresh-tool]} )) && fresh-tool\n",
+            ],
+            env=rehash_env,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert rehash_res.stdout.strip() == "NEW_TOOL", (
+            f"`dotfiles update` must refresh zsh command hash via rehash: {rehash_res.stdout!r}"
+        )
 
         override_env = {
             **upgrade_env,
