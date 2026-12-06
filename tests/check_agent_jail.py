@@ -12,6 +12,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 JAIL = ROOT / "dot_local/libexec/dotfiles/executable_agent-jail"
+ALMA_SANDBOX = ROOT / "dot_local/libexec/dotfiles/executable_alma-server-sandbox"
 POLICY = tomllib.loads((ROOT / ".chezmoidata/policy.toml").read_text())["policy"]
 
 # Verify check-secrets.py reads the exact same policy.toml lists.
@@ -51,6 +52,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     (home / ".local/share/dotfiles/vpn/um/chrome/Cookies").write_text("DUO_DEVICE\n")
     (home / ".local/share/dotfiles/wg").mkdir(parents=True)
     (home / ".local/share/dotfiles/wg/private.key").write_text("WG_SECRET_KEY\n")
+    (home / ".local/share/dotfiles/alma").mkdir(parents=True)
+    (home / ".local/share/dotfiles/alma/relay.url").write_text("https://relay.example.com\n")
     (home / ".local/share/um-vpn/chrome").mkdir(parents=True)
     (home / ".claude").mkdir(parents=True)
     (home / ".claude.json").write_text('{"numStartups":1}\n')
@@ -113,6 +116,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     assert str(home / ".secrets") in plan["masked_dirs"]
     assert str(home / ".local/share/dotfiles/vpn") in plan["masked_dirs"]
     assert str(home / ".local/share/dotfiles/wg") in plan["masked_dirs"]
+    assert str(home / ".local/share/dotfiles/alma") in plan["masked_dirs"]
     assert str(home / ".local/share/um-vpn") in plan["masked_dirs"]
     assert str(home / ".codex/auth.json") in plan["masked_files"]
     assert str(home / ".pi/agent/auth.json") in plan["masked_files"]
@@ -336,5 +340,26 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         r = run_jail("--backend", "landlock", "--agent", "codex", "--", "/bin/cat", str(home / ".pi/agent/auth.json"))
         assert r.returncode != 0 and "PI_AUTH" not in r.stdout, r
         print("ok       agent-jail live Landlock enforcement passed")
+
+    # 4. Verify alma-server-sandbox masks host secrets while keeping own data dir & ACP auth readable.
+    alma_dry = subprocess.run(
+        [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert alma_dry.returncode == 0, alma_dry.stderr
+    alma_plan = json.loads(alma_dry.stdout)
+    assert alma_plan["alma_data_dir"] == str(home / ".local/share/dotfiles/alma"), alma_plan
+    assert str(home / ".local/share/dotfiles/alma") not in alma_plan["masked_dirs"], alma_plan
+    assert str(home / ".secrets") in alma_plan["masked_dirs"], alma_plan
+    assert str(home / ".local/share/dotfiles/wg") in alma_plan["masked_dirs"], alma_plan
+    assert str(home / ".local/share/dotfiles/vpn") in alma_plan["masked_dirs"], alma_plan
+    assert str(home / ".config/chezmoi/key.txt") in alma_plan["masked_files"], alma_plan
+    assert str(home / ".ssh/id_ed25519") in alma_plan["masked_files"], alma_plan
+    assert str(home / ".ssh/id_ed25519.pub") not in alma_plan["masked_files"], alma_plan
+    assert str(home / ".codex/auth.json") not in alma_plan["masked_files"], alma_plan
+    assert str(home / ".pi/agent/auth.json") not in alma_plan["masked_files"], alma_plan
 
 print("ok       agent-jail policy unification and sandbox checks passed")

@@ -1257,6 +1257,11 @@ fn parse_machines_toml(text: &str) -> BTreeMap<String, MachineSpec> {
                     spec.wg = b;
                 }
             }
+            "alma" => {
+                if let Some(b) = parse_toml_bool_val(v) {
+                    spec.alma = b;
+                }
+            }
             "virtual" => {
                 if let Some(b) = parse_toml_bool_val(v) {
                     spec.is_virtual = b;
@@ -2255,8 +2260,11 @@ umask = 0o022
         );
         let laptop = machines.get("laptop").expect("laptop machine");
         assert!(laptop.wg);
+        assert!(laptop.alma);
         assert_eq!(laptop.vpns, vec!["um".to_string()]);
         assert!(laptop.bundles.iter().any(|b| b == "laptop"));
+        assert!(machines.get("workstation").is_some_and(|w| w.alma));
+        assert!(machines.get("vps").is_some_and(|v| !v.alma));
         assert!(machines.get("container").is_some_and(|c| c.is_virtual));
 
         let vpns = parse_vpns_toml(

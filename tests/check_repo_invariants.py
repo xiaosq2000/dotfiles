@@ -361,6 +361,8 @@ MODERN_SYSTEMD_254_HOSTS = {"workstation", "laptop"}
 def _systemd_unit_target_hosts(rel: str, machines: dict) -> set[str]:
     if rel == "private_dot_config/systemd/user/wg.service":
         return {m for m, s in machines.items() if s.get("wg")}
+    if rel == "private_dot_config/systemd/user/alma-server.service":
+        return {m for m, s in machines.items() if s.get("alma")}
     if rel == "private_dot_config/systemd/user/ssh-tunnel@.service":
         return {m for m, s in machines.items() if s.get("tunnels")}
     if rel == "private_dot_config/systemd/user/vpn@.service":
@@ -548,6 +550,8 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
                 fail(f"machines.{m_name}: unknown vpn {v!r}")
         if "wg" in spec and not isinstance(spec["wg"], bool):
             fail(f"machines.{m_name}.wg must be a boolean")
+        if "alma" in spec and not isinstance(spec["alma"], bool):
+            fail(f"machines.{m_name}.alma must be a boolean")
         pixi = spec.get("pixi", {})
         cache_dir = bool(pixi.get("cacheDir", "").strip())
         detached = bool(pixi.get("detachedEnvironments", "").strip())
@@ -570,6 +574,8 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
         fail("machines.vps must not enable manageSystem")
     if vps.get("wg", False):
         fail("machines.vps must not enable wg")
+    if vps.get("alma", False):
+        fail("machines.vps must not enable alma")
 
     # Downloads catalog & bundle references.
     dl_catalog = downloads.get("downloads", {})

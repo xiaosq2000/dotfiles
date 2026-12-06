@@ -147,6 +147,7 @@ downloads = [
     "better-bibtex",
     "extra-meta",
     "arxiv-workflow",
+    "alma-server",
 ]
 system_packages = [
     "keyd",
@@ -168,6 +169,7 @@ config = [
     ".local/bin/zotero-pmlr",
     ".agents/skills/zotero-pmlr",
     ".config/dotfiles/zotero-user.js",
+    ".local/libexec/dotfiles/alma-server-sandbox",
 ]
 
 [bundles.laptop]

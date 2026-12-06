@@ -36,6 +36,7 @@ masked_dirs = [
     ".local/share/dotfiles/vpn",
     ".local/share/um-vpn",
     ".local/share/dotfiles/wg",
+    ".local/share/dotfiles/alma",
 ]
 # ~/.config/gh/hosts.yml stays readable inside agent-jail so `gh pr` / `gh run`
 # work out of the box; key-guard.py, Codex gh.rules, and Claude deny rules

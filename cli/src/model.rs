@@ -69,6 +69,8 @@ pub struct MachineSpec {
     pub vpns: Vec<String>,
     #[serde(default)]
     pub wg: bool,
+    #[serde(default)]
+    pub alma: bool,
     #[serde(rename = "virtual", default)]
     pub is_virtual: bool,
     #[serde(default)]

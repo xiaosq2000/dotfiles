@@ -133,12 +133,13 @@ pub enum NetworkItemKind {
     Vpn,
     Wg,
     Tunnel,
+    Alma,
     Peer(String),
 }
 
 impl NetworkItemKind {
     pub fn is_connection(&self) -> bool {
-        matches!(self, Self::Vpn | Self::Wg | Self::Tunnel)
+        matches!(self, Self::Vpn | Self::Wg | Self::Tunnel | Self::Alma)
     }
 }
 
@@ -401,6 +402,9 @@ impl App {
         if net.tunnel.is_some() {
             net_items.push(NetworkItemKind::Tunnel);
         }
+        if net.alma.is_some() {
+            net_items.push(NetworkItemKind::Alma);
+        }
         net_items.push(NetworkItemKind::LocalHost);
         for p in &net.peers {
             net_items.push(NetworkItemKind::Peer(p.name.clone()));
@@ -442,6 +446,17 @@ impl App {
                 }
             }
         }
+        if let Some(a) = &net.alma
+            && let Some(ms) = a.rtt_ms
+        {
+            let series = self
+                .latency_history
+                .entry("alma-relay".to_string())
+                .or_default();
+            if series.samples.is_empty() {
+                series.push(Some(ms));
+            }
+        }
     }
 
     pub fn sample_interface_rates(&mut self) {
@@ -465,7 +480,11 @@ impl App {
         self.last_probe_at = Some(Instant::now());
         for (key, rtt) in upd.rtts {
             self.latency_history.entry(key.clone()).or_default().push(rtt);
-            if let Some(peer) = self
+            if key == "alma-relay" {
+                if let Some(a) = &mut self.snapshot.network.alma {
+                    a.rtt_ms = rtt;
+                }
+            } else if let Some(peer) = self
                 .snapshot
                 .network
                 .peers
@@ -506,6 +525,27 @@ impl App {
             && let Some(wg) = &mut self.snapshot.network.wg
         {
             wg.active = active;
+        }
+        if let Some(alma) = &mut self.snapshot.network.alma
+            && let Some(st) = upd.alma_state
+        {
+            alma.state = st;
+            if let Some(active) = upd.alma_active {
+                alma.active = active;
+            }
+            if let Some(svc) = upd.alma_service_state {
+                alma.service_state = svc;
+            }
+            if let Some(listening) = upd.alma_local_listening {
+                alma.local_listening = listening;
+            }
+            if let Some(sock) = upd.alma_herdr_socket_present {
+                alma.herdr_socket_present = sock;
+            }
+            alma.detail = upd.alma_detail;
+            if !alma.active {
+                alma.rtt_ms = None;
+            }
         }
     }
 

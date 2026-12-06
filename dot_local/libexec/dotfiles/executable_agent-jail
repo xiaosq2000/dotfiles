@@ -46,6 +46,7 @@ DEFAULT_POLICY = {
             ".local/share/dotfiles/vpn",
             ".local/share/um-vpn",
             ".local/share/dotfiles/wg",
+            ".local/share/dotfiles/alma",
         ],
         "masked_files": [
             ".config/chezmoi/key.txt",

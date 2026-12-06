@@ -88,6 +88,14 @@ filename = "arxiv-workflow.xpi"
 manifest = { linux-amd64 = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json", linux-arm64 = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64.json" }
 bin = { agy = "antigravity" }
 
+# Headless Alma server for iOS remote access over E2EE relay + local herdr.sock.
+# Checked on 2026-12-07.
+[downloads.alma-server]
+github = "yetone/alma-releases"
+asset = { linux-amd64 = "alma-server-*-linux-x64.tar.gz", linux-arm64 = "alma-server-*-linux-arm64.tar.gz" }
+strip = 1
+bin = ["bin/alma-server"]
+
 ################################################################################
 # Fonts
 ################################################################################

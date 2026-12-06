@@ -647,6 +647,39 @@ fn activate_network_item_in_tui(
                 let _ = tx.send((build_snapshot(), Some(msg)));
             });
         }
+        NetworkItemKind::Alma => {
+            if app.refreshing {
+                return;
+            }
+            let Some(alma) = &app.snapshot.network.alma else {
+                return;
+            };
+            let display = crate::alma::ALMA_DISPLAY_NAME;
+            if !alma.binary_present {
+                app.status_msg = Some(format!(
+                    "{display} not installed: run `dotfiles fetch sync` first."
+                ));
+                return;
+            }
+            let enable = !(alma.active
+                || matches!(alma.service_state.as_str(), "activating" | "reloading"));
+            let machine = app.snapshot.network.machine.clone();
+            app.refreshing = true;
+            app.status_msg = Some(if enable {
+                format!("Starting {display}...")
+            } else {
+                format!("Stopping {display}...")
+            });
+            let (tx, rx) = mpsc::channel();
+            *refresh_rx = Some(rx);
+            thread::spawn(move || {
+                let msg = match crate::alma::set_alma_inline(&machine, enable) {
+                    Ok(done) => done,
+                    Err(err) => format!("Failed to toggle {display}: {err:#}"),
+                };
+                let _ = tx.send((build_snapshot(), Some(msg)));
+            });
+        }
     }
 }
 
@@ -701,6 +734,23 @@ fn restart_network_item_in_tui(
                 let msg = match crate::wg::restart_wg_inline() {
                     Ok(_) => format!("Restarted {wg_name}."),
                     Err(err) => format!("Failed to restart {wg_name}: {err:#}"),
+                };
+                let _ = tx.send((build_snapshot(), Some(msg)));
+            });
+        }
+        NetworkItemKind::Alma => {
+            if app.refreshing {
+                return;
+            }
+            let display = crate::alma::ALMA_DISPLAY_NAME;
+            app.refreshing = true;
+            app.status_msg = Some(format!("Restarting {display}..."));
+            let (tx, rx) = mpsc::channel();
+            *refresh_rx = Some(rx);
+            thread::spawn(move || {
+                let msg = match crate::alma::restart_alma_inline() {
+                    Ok(()) => format!("Restarted {display}."),
+                    Err(err) => format!("Failed to restart {display}: {err:#}"),
                 };
                 let _ = tx.send((build_snapshot(), Some(msg)));
             });
@@ -763,23 +813,31 @@ fn edit_network_config_in_tui(app: &mut App) {
     let Some(item) = app.network_items.get(app.network_idx) else {
         return;
     };
-    let rel = match item {
-        NetworkItemKind::Vpn => ".chezmoidata/vpns.toml",
+    let cfg_src = match item {
+        NetworkItemKind::Vpn => {
+            let source_root = app
+                .snapshot
+                .report
+                .checks
+                .chezmoi
+                .source_path
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home_dir().join(".local/share/chezmoi"));
+            source_root.join(".chezmoidata/vpns.toml")
+        }
+        NetworkItemKind::Alma => match crate::alma::ensure_relay_url_file_for_edit() {
+            Ok(path) => path,
+            Err(err) => {
+                app.status_msg = Some(format!("Failed to prepare Alma relay URL file: {err:#}"));
+                return;
+            }
+        },
         _ => {
             app.status_msg = Some("No editable plaintext config file for this network item.".to_string());
             return;
         }
     };
-    let source_root = app
-        .snapshot
-        .report
-        .checks
-        .chezmoi
-        .source_path
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".local/share/chezmoi"));
-    let cfg_src = source_root.join(rel);
     let editor = env::var("EDITOR")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -1158,6 +1216,12 @@ mod tests {
             vpn_service_state: Some("inactive".to_string()),
             vpn_address: None,
             wg_active: None,
+            alma_state: None,
+            alma_active: None,
+            alma_service_state: None,
+            alma_local_listening: None,
+            alma_herdr_socket_present: None,
+            alma_detail: None,
         });
 
         let entry = &app.snapshot.network.vpn.as_ref().unwrap().entries[0];
@@ -1274,6 +1338,7 @@ mod tests {
             detail: None,
         });
         snap.network.tunnel = None;
+        snap.network.alma = None;
         snap.network.peers = vec![
             network::PeerStatus {
                 name: "workstation".to_string(),
@@ -1370,6 +1435,7 @@ mod tests {
         host_only_snap.network.vpn = None;
         host_only_snap.network.wg = None;
         host_only_snap.network.tunnel = None;
+        host_only_snap.network.alma = None;
         host_only_snap.network.peers = Vec::new();
         let mut host_only_app = App::new(host_only_snap);
         host_only_app.set_tab(Tab::Network);
@@ -1377,5 +1443,67 @@ mod tests {
         let host_only_screen = render_text(&mut host_only_app, 110, 34);
         assert!(host_only_screen.contains("HOSTS"), "{host_only_screen}");
         assert!(!host_only_screen.contains("CONNECTIONS"), "{host_only_screen}");
+    }
+
+    #[test]
+    fn network_tab_renders_alma_connection_sixth_topology_node_and_masks_relay_url() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let render_text = |app: &mut App, w: u16, h: u16| -> String {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            terminal.draw(|f| ui::render(f, app)).expect("render alma tab");
+            let buf = terminal.backend().buffer();
+            (0..h)
+                .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let mut snap = build_bootstrap_snapshot();
+        snap.network.machine = "workstation".to_string();
+        snap.network.vpn = None;
+        snap.network.wg = None;
+        snap.network.tunnel = None;
+        snap.network.peers = Vec::new();
+        snap.network.alma = Some(crate::alma::AlmaStatusReport {
+            configured: true,
+            state: "on".to_string(),
+            active: true,
+            enabled: true,
+            service_state: "active".to_string(),
+            unit_present: true,
+            sandbox_present: true,
+            binary_present: true,
+            port: crate::alma::ALMA_DEFAULT_PORT,
+            local_listening: true,
+            herdr_socket_present: true,
+            relay_url: Some("https://relay.secret.example.com".to_string()),
+            rtt_ms: Some(38.0),
+            detail: None,
+        });
+
+        let mut app = App::new(snap);
+        app.set_tab(Tab::Network);
+        assert_eq!(
+            app.network_items,
+            vec![NetworkItemKind::Alma, NetworkItemKind::LocalHost]
+        );
+        app.network_idx = 0;
+
+        let screen = render_text(&mut app, 110, 34);
+        assert!(screen.contains("CONNECTIONS"), "{screen}");
+        assert!(screen.contains("Alma Relay"), "{screen}");
+        assert!(screen.contains("ios · alma"), "{screen}");
+        assert!(screen.contains("ALMA MOBILE RELAY"), "{screen}");
+        assert!(screen.contains("https://relay.secret.example.com"), "{screen}");
+        let footer = screen.lines().last().unwrap_or("");
+        assert!(footer.contains("toggle") && footer.contains("restart") && footer.contains("relay url"), "{footer}");
+
+        app.mask_ips = true;
+        let masked_screen = render_text(&mut app, 110, 34);
+        assert!(!masked_screen.contains("relay.secret.example.com"), "{masked_screen}");
+        assert!(masked_screen.contains("https://***.com"), "{masked_screen}");
     }
 }

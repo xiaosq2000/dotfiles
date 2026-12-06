@@ -91,6 +91,7 @@ This runs before 90-downloads, which has to run last.
 {{-   $pruneMap := dict -}}
 {{-   $sysctlFiles := list -}}
 {{-   $systemd := false -}}
+{{-   $logindConf := false -}}
 {{-   $udev := false -}}
 {{-   $modprobe := false -}}
 {{-   $initramfs := false -}}
@@ -113,6 +114,9 @@ This runs before 90-downloads, which has to run last.
 {{-       $files = append $files (dict "src" $entry.src "dst" $dst "mode" (printf "%o" $entry.perm)) -}}
 {{-       if hasPrefix "/etc/systemd/" $dst -}}
 {{-         $systemd = true -}}
+{{-       end -}}
+{{-       if hasPrefix "/etc/systemd/logind.conf.d/" $dst -}}
+{{-         $logindConf = true -}}
 {{-       end -}}
 {{-       if and (regexMatch "^/etc/systemd/system/[^/]+\\.(service|socket|timer|path)$" $dst) (not (contains "@." (base $dst))) (contains "[Install]" (include $entry.src)) -}}
 {{-         $units = append $units (base $dst) -}}
@@ -209,10 +213,13 @@ This runs before 90-downloads, which has to run last.
 {{-     if hasPrefix "/etc/systemd/" $old -}}
 {{-       $systemd = true -}}
 {{-     end -}}
+{{-     if hasPrefix "/etc/systemd/logind.conf.d/" $old -}}
+{{-       $logindConf = true -}}
+{{-     end -}}
 {{-     if regexMatch "^/etc/systemd/system/[^/]+\\.(service|socket|timer|path)$" $old -}}
 {{-       $disableUnits = append $disableUnits (base $old) -}}
 {{-     end -}}
-{{-     if regexMatch "^/etc/systemd/system/[^/]+\\.d/[^/]+$" $old -}}
+{{-     if or (regexMatch "^/etc/systemd/system/[^/]+\\.d/[^/]+$" $old) (regexMatch "^/etc/systemd/logind\\.conf\\.d/[^/]+$" $old) -}}
 {{-       $_ := set $dropinDirMap (dir $old) true -}}
 {{-     end -}}
 {{-     if hasPrefix "/etc/NetworkManager/conf.d/" $old -}}
@@ -388,6 +395,13 @@ fi
 {{-     if $systemd }}
 
 sudo -n systemctl daemon-reload
+{{-     end }}
+{{-     if $logindConf }}
+
+if systemctl is-active --quiet systemd-logind.service 2>/dev/null; then
+    sudo -n systemctl reload systemd-logind.service 2>/dev/null || sudo -n systemctl kill -s HUP systemd-logind.service 2>/dev/null || true
+    echo "system-files: reloaded systemd-logind configuration"
+fi
 {{-     end }}
 {{-     range $units }}
 sudo -n systemctl enable {{ . | squote }}

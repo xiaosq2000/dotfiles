@@ -56,7 +56,7 @@ for removed in ("fans", "tunnel", "vpn", "wg"):
 
 for net_cmd in ("network", "net"):
     net_help = subprocess.run([*CMD, net_cmd, "--help"], text=True, capture_output=True, check=True)
-    for sub in ("status", "tui", "vpn", "wg", "tunnel", "mux"):
+    for sub in ("status", "tui", "vpn", "wg", "tunnel", "alma", "mux"):
         assert sub in net_help.stdout, net_help.stdout
 
 vpn_help = subprocess.run([*CMD, "network", "vpn", "--help"], text=True, capture_output=True, check=True)
@@ -66,6 +66,10 @@ for sub in ("status", "on", "off", "toggle", "remember", "forget", "logs"):
 wg_help = subprocess.run([*CMD, "network", "wg", "--help"], text=True, capture_output=True, check=True)
 for sub in ("status", "init", "bootstrap", "run", "on", "off", "toggle", "restart"):
     assert sub in wg_help.stdout, wg_help.stdout
+
+alma_help = subprocess.run([*CMD, "network", "alma", "--help"], text=True, capture_output=True, check=True)
+for sub in ("status", "on", "off", "restart", "toggle", "relay"):
+    assert sub in alma_help.stdout, alma_help.stdout
 
 # 2. Unknown subcommand exits 2.
 bad_res = subprocess.run([*CMD, "no-such-cmd"], text=True, capture_output=True, check=False)
@@ -198,6 +202,47 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     )
     jail_plan = json.loads(jail_res.stdout)
     assert jail_plan["command"] == ["codex", "-s", "danger-full-access", "--no-daemon", "resume", "--last"], jail_plan
+
+    # `dotfiles network alma status --json` succeeds cleanly (null on container profile).
+    alma_res = subprocess.run(
+        [*CMD, "network", "alma", "status", "--json"],
+        env=test_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert json.loads(alma_res.stdout) is None, alma_res.stdout
+
+    # On workstation profile override, `dotfiles network alma status --json` emits structured report
+    # and `relay` subcommand persists/clears `~/.local/share/dotfiles/alma/relay.url`.
+    ws_env = {**test_env, "DOTFILES_MACHINE": "workstation"}
+    ws_set_relay = subprocess.run(
+        [*CMD, "network", "alma", "relay", "https://relay.example.com/"],
+        env=ws_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "https://relay.example.com" in ws_set_relay.stdout, ws_set_relay.stdout
+    ws_alma_res = subprocess.run(
+        [*CMD, "network", "alma", "status", "--json"],
+        env=ws_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    ws_alma = json.loads(ws_alma_res.stdout)
+    assert ws_alma["configured"] is True, ws_alma
+    assert ws_alma["enabled"] is True, ws_alma
+    assert ws_alma["relay_url"] == "https://relay.example.com", ws_alma
+    assert ws_alma["state"] == "uninstalled", ws_alma
+    subprocess.run(
+        [*CMD, "network", "alma", "relay", "--clear"],
+        env=ws_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
     assert str(home / ".config/gh/hosts.yml") in jail_plan["masked_files"], jail_plan
 
     # `dotfiles host status --json` and `dotfiles host keymap status --json` succeed cleanly.

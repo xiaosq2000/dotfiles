@@ -30,6 +30,9 @@
 #                          supervised when active by `vpn@<id>.service`
 #   wg                     whether this host participates in the L3 WireGuard
 #                          mesh via `wg.service` and `dotfiles network wg`
+#   alma                   whether this host supervises the bwrap-sandboxed
+#                          `alma-server.service` mobile relay user unit
+#                          (`dotfiles network alma`)
 #   virtual                true for non-host fallback/CI profiles (`generic`,
 #                          `container`); grouped separately in the dotfiles TUI
 #   docs                   the machine's page, relative to $HOME; present only
@@ -56,6 +59,7 @@ sudo = true
 manageSystem = true
 tunnels = ["imrl"]
 wg = true
+alma = true
 docs = ".agents/skills/machines/references/workstation.md"
 # Home is on a local NVMe with room to spare, so pixi's defaults are right.
 [machines.workstation.pixi]
@@ -71,6 +75,7 @@ sudo = true
 manageSystem = true
 vpns = ["um"]
 wg = true
+alma = true
 docs = ".agents/skills/machines/references/laptop.md"
 # One 468 GB volume holds home, the checkout and the environments. Worth
 # watching, but still local and still one filesystem.

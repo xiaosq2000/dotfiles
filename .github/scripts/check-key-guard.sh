@@ -118,6 +118,8 @@ done <<'EOF'
 2 {"tool_name":"Bash","tool_input":{"command":"cat ~/.pi/agent/auth.json"}}
 2 {"tool_name":"Bash","tool_input":{"command":"cat ~/.local/share/dotfiles/wg/private.key"}}
 2 {"tool_name":"Bash","tool_input":{"command":"ls -la ~/.local/share/dotfiles/wg"}}
+2 {"tool_name":"Bash","tool_input":{"command":"cat ~/.local/share/dotfiles/alma/relay.url"}}
+2 {"tool_name":"Bash","tool_input":{"command":"ls -la ~/.local/share/dotfiles/alma"}}
 2 {"tool_name":"Bash","tool_input":{"command":"cat \"$XDG_DATA_HOME/dotfiles/wg/private.key\""}}
 2 {"tool_name":"Read","tool_input":{"file_path":"/home/u/.local/share/dotfiles/wg/private.key"}}
 

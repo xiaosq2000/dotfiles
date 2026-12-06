@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Run headless alma-server inside a bwrap secret-masking sandbox.
+
+Enforces the host-secret protection policy declared in .chezmoidata/policy.toml
+(deployed to ~/.config/dotfiles/policy.json):
+  - System root `/` is mounted read-only while `$HOME` stays writable so
+    alma-server can connect to `~/.config/herdr/herdr.sock`, persist its own
+    state under `~/.local/share/dotfiles/alma`, and spawn ACP coding agents
+    (`claude`, `codex`, `agy acp`, `pi`) in user project directories.
+  - Host secrets (`~/.secrets`, `~/.config/chezmoi/key.txt`, SSH private keys,
+    `~/.local/share/dotfiles/{vpn,wg}`, `~/.local/share/um-vpn`, cloud/CLI
+    tokens, and dotfiles `.git/hooks`/`.git/config`) are masked at the OS level
+    using `--tmpfs` and `--ro-bind /dev/null`.
+  - Coding-agent auth files (`.claude/.credentials.json`, `.codex/auth.json`,
+    `.pi/agent/auth.json`) and alma-server's own `~/.local/share/dotfiles/alma`
+    remain accessible inside the sandbox so ACP sessions work from mobile.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+ALMA_OWN_DATA_REL = ".local/share/dotfiles/alma"
+ALMA_DEFAULT_PORT = "23001"
+
+DEFAULT_POLICY = {
+    "secrets": {
+        "age_identity": ".config/chezmoi/key.txt",
+        "safe_chezmoi_files": ["chezmoi.toml", "chezmoistate.boltdb"],
+        "ssh_public_names": [
+            "config",
+            "known_hosts",
+            "known_hosts.old",
+            "authorized_keys",
+            "authorized_keys2",
+        ],
+        "ssh_public_dirs": ["config.d"],
+        "masked_dirs": [
+            ".secrets",
+            ".local/share/dotfiles/vpn",
+            ".local/share/um-vpn",
+            ".local/share/dotfiles/wg",
+            ALMA_OWN_DATA_REL,
+        ],
+        "masked_files": [
+            ".config/chezmoi/key.txt",
+            ".aws/credentials",
+            ".netrc",
+            ".git-credentials",
+            ".cargo/credentials",
+            ".cargo/credentials.toml",
+            ".huggingface/token",
+            ".cache/huggingface/token",
+            ".claude/.credentials.json",
+            ".codex/auth.json",
+            ".pi/agent/auth.json",
+        ],
+    },
+    "jail": {
+        "hide_system_dirs": ["/etc/ssh/ssh_config.d"],
+        "agents": {
+            "claude": {"own_auth_files": [".claude/.credentials.json"]},
+            "codex": {"own_auth_files": [".codex/auth.json"]},
+            "agy": {"own_auth_files": []},
+            "pi": {"own_auth_files": [".pi/agent/auth.json"]},
+        },
+    },
+}
+
+
+def load_policy(home: Path, env: dict[str, str]) -> dict:
+    xdg_config = Path(env.get("XDG_CONFIG_HOME") or (home / ".config"))
+    policy_path = xdg_config / "dotfiles/policy.json"
+    try:
+        loaded = json.loads(policy_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict) and isinstance(loaded.get("secrets"), dict):
+            return loaded
+    except (OSError, ValueError):
+        pass
+    return DEFAULT_POLICY
+
+
+def prepend_tool_paths(home: Path, current_path: str) -> str:
+    preferred = [
+        str(home / ".local/share/mise/shims"),
+        str(home / ".local/opt/dotfiles/bin"),
+        str(home / ".pixi/bin"),
+        str(home / ".local/bin"),
+    ]
+    existing = [p for p in current_path.split(os.pathsep) if p]
+    merged: list[str] = []
+    for entry in preferred + existing:
+        if entry not in merged:
+            merged.append(entry)
+    return os.pathsep.join(merged)
+
+
+def resolve_alma_binary(home: Path, env: dict[str, str]) -> str:
+    managed = home / ".local/opt/dotfiles/bin/alma-server"
+    if managed.is_file() and os.access(managed, os.X_OK):
+        return str(managed)
+    found = shutil.which("alma-server", path=env.get("PATH"))
+    if found:
+        return found
+    return str(managed)
+
+
+def ensure_private_data_dir(path: Path) -> None:
+    if path.is_symlink():
+        raise SystemExit(f"alma-server-sandbox: refusing symlink at {path}")
+    if path.exists() and not path.is_dir():
+        raise SystemExit(f"alma-server-sandbox: refusing non-directory at {path}")
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+def collect_plan(
+    home: Path,
+    env: dict[str, str],
+    policy: dict,
+    alma_bin: str,
+    extra_args: list[str],
+) -> dict:
+    secrets = policy.get("secrets") or {}
+    jail = policy.get("jail") or {}
+
+    alma_data_dir = Path(
+        env.get("ALMA_DATA_DIR") or str(home / ALMA_OWN_DATA_REL)
+    ).expanduser()
+    alma_port = env.get("ALMA_PORT") or ALMA_DEFAULT_PORT
+    herdr_socket = Path(
+        env.get("HERDR_SOCKET_PATH")
+        or env.get("HERDR_SOCKET")
+        or str(home / ".config/herdr/herdr.sock")
+    ).expanduser()
+
+    # Preserve coding-agent auth files so alma-server can launch ACP sessions
+    # (claude, codex, agy acp, pi) while masking all host secrets.
+    agent_auth_files: set[Path] = set()
+    for agent_cfg in (jail.get("agents") or {}).values():
+        if not isinstance(agent_cfg, dict):
+            continue
+        for rel in agent_cfg.get("own_auth_files") or []:
+            if isinstance(rel, str):
+                agent_auth_files.add(home / rel)
+
+    own_data_resolved = alma_data_dir.resolve()
+    masked_dirs: list[Path] = []
+    for rel in secrets.get("masked_dirs") or []:
+        if not isinstance(rel, str):
+            continue
+        p = home / rel
+        if p.resolve() == own_data_resolved or rel.strip("/") == ALMA_OWN_DATA_REL:
+            continue
+        if p.is_dir():
+            masked_dirs.append(p)
+
+    masked_files: list[Path] = []
+    for rel in secrets.get("masked_files") or []:
+        if not isinstance(rel, str):
+            continue
+        p = home / rel
+        if p in agent_auth_files:
+            continue
+        if p.exists() and not p.is_dir():
+            masked_files.append(p)
+
+    # Mask every non-public file/directory under ~/.ssh/.
+    ssh_dir = home / ".ssh"
+    public_names = set(secrets.get("ssh_public_names") or [])
+    public_dirs = set(secrets.get("ssh_public_dirs") or [])
+    if ssh_dir.is_dir():
+        try:
+            for child in sorted(ssh_dir.iterdir()):
+                if child.name in public_names or child.name.endswith(".pub"):
+                    continue
+                if child.is_dir() and child.name in public_dirs:
+                    continue
+                if child.is_dir():
+                    masked_dirs.append(child)
+                else:
+                    masked_files.append(child)
+        except OSError:
+            pass
+
+    ro_overrides: list[Path] = []
+    chezmoi_git = home / ".local/share/chezmoi/.git"
+    if chezmoi_git.is_dir():
+        for name in ("hooks", "config"):
+            target = chezmoi_git / name
+            if target.exists():
+                ro_overrides.append(target)
+
+    hide_system_dirs = [
+        Path(p) for p in (jail.get("hide_system_dirs") or []) if Path(p).is_dir()
+    ]
+
+    def dedupe(items: list[Path]) -> list[Path]:
+        seen: set[str] = set()
+        out: list[Path] = []
+        for item in items:
+            key = str(item)
+            if key not in seen:
+                seen.add(key)
+                out.append(item)
+        return out
+
+    cmd = [
+        alma_bin,
+        "--port",
+        str(alma_port),
+        "--data-dir",
+        str(alma_data_dir),
+        *extra_args,
+    ]
+    return {
+        "backend": "bwrap",
+        "home": home,
+        "alma_data_dir": alma_data_dir,
+        "alma_port": str(alma_port),
+        "herdr_socket": herdr_socket,
+        "ro_overrides": dedupe(ro_overrides),
+        "hide_system_dirs": dedupe(hide_system_dirs),
+        "masked_dirs": dedupe(masked_dirs),
+        "masked_files": dedupe(masked_files),
+        "command": cmd,
+    }
+
+
+def build_bwrap_argv(plan: dict, env: dict[str, str]) -> list[str]:
+    argv = [
+        "bwrap",
+        "--die-with-parent",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+    ]
+
+    for sock_var in ("SSH_AUTH_SOCK", "HERDR_SOCKET_PATH"):
+        raw = env.get(sock_var)
+        if not raw:
+            continue
+        sock = Path(raw)
+        if sock.exists() and str(sock).startswith("/tmp/"):
+            argv.extend(["--bind", str(sock), str(sock)])
+
+    if env.get("DISPLAY") and Path("/tmp/.X11-unix").is_dir():
+        argv.extend(["--ro-bind", "/tmp/.X11-unix", "/tmp/.X11-unix"])
+
+    runtime_dir = env.get("XDG_RUNTIME_DIR")
+    if runtime_dir and Path(runtime_dir).is_dir():
+        argv.extend(["--bind", runtime_dir, runtime_dir])
+
+    home = plan["home"]
+    argv.extend(["--bind", str(home), str(home)])
+
+    for path in plan["ro_overrides"]:
+        argv.extend(["--ro-bind", str(path), str(path)])
+
+    for path in plan["hide_system_dirs"]:
+        argv.extend(["--tmpfs", str(path)])
+
+    for path in plan["masked_dirs"]:
+        argv.extend(["--tmpfs", str(path)])
+
+    for path in plan["masked_files"]:
+        argv.extend(["--ro-bind", "/dev/null", str(path)])
+
+    argv.extend(["--chdir", str(home), "--", *plan["command"]])
+    return argv
+
+
+def bwrap_available(path_env: str | None) -> bool:
+    if not shutil.which("bwrap", path=path_env):
+        return False
+    try:
+        res = subprocess.run(
+            ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Run headless alma-server inside a bwrap secret-masking sandbox."
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the resolved sandbox plan as JSON and exit without executing.",
+    )
+    args, extra = parser.parse_known_args()
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+
+    home = Path.home()
+    env = dict(os.environ)
+    env["PATH"] = prepend_tool_paths(home, env.get("PATH", ""))
+    env.setdefault("ALMA_PORT", ALMA_DEFAULT_PORT)
+    env.setdefault("ALMA_DATA_DIR", str(home / ALMA_OWN_DATA_REL))
+    env.setdefault("HERDR_SOCKET_PATH", str(home / ".config/herdr/herdr.sock"))
+
+    policy = load_policy(home, env)
+    alma_bin = resolve_alma_binary(home, env)
+    plan = collect_plan(home, env, policy, alma_bin, extra)
+
+    if args.dry_run:
+        payload = {
+            "backend": plan["backend"],
+            "alma_data_dir": str(plan["alma_data_dir"]),
+            "alma_port": plan["alma_port"],
+            "herdr_socket": str(plan["herdr_socket"]),
+            "ro_overrides": [str(p) for p in plan["ro_overrides"]],
+            "hide_system_dirs": [str(p) for p in plan["hide_system_dirs"]],
+            "masked_dirs": [str(p) for p in plan["masked_dirs"]],
+            "masked_files": [str(p) for p in plan["masked_files"]],
+            "command": plan["command"],
+            "bwrap_argv": build_bwrap_argv(plan, env),
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    ensure_private_data_dir(plan["alma_data_dir"])
+    if not (Path(alma_bin).is_file() and os.access(alma_bin, os.X_OK)):
+        sys.stderr.write(
+            f"alma-server-sandbox: alma-server binary not found at {alma_bin} "
+            "(run `dotfiles fetch sync`)\n"
+        )
+        return 1
+
+    if env.get("DOTFILES_ALMA_NO_SANDBOX") == "1":
+        os.execvpe(plan["command"][0], plan["command"], env)
+
+    if not bwrap_available(env.get("PATH")):
+        sys.stderr.write(
+            "alma-server-sandbox: bubblewrap (bwrap) is unavailable; refusing to start "
+            "closed-source alma-server unsandboxed (set DOTFILES_ALMA_NO_SANDBOX=1 to override)\n"
+        )
+        return 1
+
+    argv = build_bwrap_argv(plan, env)
+    os.execvpe("bwrap", argv, env)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

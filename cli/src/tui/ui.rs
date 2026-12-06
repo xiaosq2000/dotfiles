@@ -1685,6 +1685,7 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
     let sel_vpn = matches!(selected, Some(NetworkItemKind::Vpn));
     let sel_wg = matches!(selected, Some(NetworkItemKind::Wg));
     let sel_tunnel = matches!(selected, Some(NetworkItemKind::Tunnel));
+    let sel_alma = matches!(selected, Some(NetworkItemKind::Alma));
     let sel_peer = |name: &str| matches!(selected, Some(NetworkItemKind::Peer(n)) if n == name);
 
     let machine = if net.machine.is_empty() {
@@ -1721,6 +1722,11 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
     let vpn_active = machine == "laptop" && vpn_state == "on";
     let laptop_on_campus = machine == "laptop" && vpn_state == "standby";
     let campus_active = on_campus_host || vpn_active || laptop_on_campus;
+    let alma_active = net.alma.as_ref().is_some_and(|a| a.state == "on");
+    let alma_warn = net
+        .alma
+        .as_ref()
+        .is_some_and(|a| matches!(a.state.as_str(), "starting" | "degraded"));
 
     let find_peer = |name: &str| net.peers.iter().find(|pr| pr.name == name);
 
@@ -1766,6 +1772,9 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
             }
             if tunnel_active {
                 active_channels.push("ssh tunnel");
+            }
+            if alma_active {
+                active_channels.push("alma relay");
             }
             if !active_channels.is_empty() {
                 compact.push(Line::from(Span::styled(
@@ -1968,6 +1977,38 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
     let direct_st = Style::default().fg(direct_col);
     let is_laptop = machine == "laptop";
 
+    let alma_rtt = net
+        .alma
+        .as_ref()
+        .filter(|a| a.active)
+        .and_then(|a| {
+            app.latency_history
+                .get("alma-relay")
+                .and_then(|s| s.stats().latest_ms)
+                .or(a.rtt_ms)
+        });
+    let (alma_dot, alma_col, alma_r) = if alma_active {
+        (g.on, p.ok, alma_rtt.map(format_ms).unwrap_or_default())
+    } else if alma_warn {
+        (g.warn, p.warn, String::new())
+    } else {
+        (g.off, p.border, String::new())
+    };
+    let alma_bc = if sel_alma { p.primary } else { alma_col };
+    let alma_tc = if sel_alma {
+        p.primary
+    } else if alma_active || alma_warn {
+        p.fg_bright
+    } else {
+        p.fg
+    };
+    let alma_l = format!("{alma_dot} ios · alma");
+    let alma_st = Style::default()
+        .fg(alma_bc)
+        .add_modifier(if sel_alma { Modifier::BOLD } else { Modifier::empty() });
+    let alma_ch = if alma_active { '━' } else { '╌' };
+    let alma_edge_lbl = if wide { "alma relay" } else { "relay" };
+
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(7);
 
     // R0: top borders of laptop, imrl, workstation
@@ -2050,20 +2091,33 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
     r4.push(Span::styled(campus_v, campus_st));
     r4.push(Span::raw("   "));
     r4.push(render_box_top(w2, sicc_bc, sicc_b, false));
+    r4.push(Span::raw(" ".repeat(e2)));
+    r4.push(render_box_top(w3, alma_bc, sel_alma, false));
     lines.push(Line::from(r4));
 
-    // R5: vps (left) + campus elbow into sicc (center)
+    // R5: vps (left) + campus elbow into sicc (center) + E2EE Alma mobile relay into ios (right)
     let mut r5 = render_box_mid(w1, &vps_l, &vps_r, vps_bc, vps_tc, vps_b);
     r5.push(Span::raw(" ".repeat(tee_off)));
     r5.push(Span::styled(campus_tee_bot, campus_st));
     r5.extend(render_box_mid(w2, &sicc_l, &sicc_r, sicc_bc, sicc_tc, sicc_b));
+    r5.push(Span::raw("  "));
+    r5.push(Span::styled(
+        format!(
+            "{alma_dot}{}▶",
+            fill_labeled(alma_edge_lbl, e2.saturating_sub(4), alma_ch)
+        ),
+        alma_st,
+    ));
+    r5.extend(render_box_mid(w3, &alma_l, &alma_r, alma_bc, alma_tc, sel_alma));
     lines.push(Line::from(r5));
 
-    // R6: bottom borders of vps and sicc
+    // R6: bottom borders of vps, sicc, and ios · alma
     lines.push(Line::from(vec![
         render_box_bot(w1, vps_bc, vps_b, false),
         Span::raw(" ".repeat(e1)),
         render_box_bot(w2, sicc_bc, sicc_b, false),
+        Span::raw(" ".repeat(e2)),
+        render_box_bot(w3, alma_bc, sel_alma, false),
     ]));
 
     frame.render_widget(Paragraph::new(lines).style(ctx.base_style()), body);
@@ -2455,6 +2509,51 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                 };
                 (ic, c, lbl.to_string(), "SSH Tunnel".to_string(), sub)
             }
+            NetworkItemKind::Alma => {
+                let a = net.alma.as_ref().expect("alma present");
+                let rtt = app
+                    .latency_history
+                    .get("alma-relay")
+                    .and_then(|s| s.stats().latest_ms)
+                    .or(a.rtt_ms);
+                let (ic, c, lbl, sub) = match a.state.as_str() {
+                    "on" => (
+                        app.glyphs.on,
+                        p.ok,
+                        rtt.map(format_ms).unwrap_or_else(|| "on".to_string()),
+                        if a.herdr_socket_present {
+                            "e2ee relay · herdr + acp".to_string()
+                        } else {
+                            "e2ee relay · listening".to_string()
+                        },
+                    ),
+                    "starting" => (
+                        app.glyphs.warn,
+                        p.warn,
+                        "starting".to_string(),
+                        "e2ee relay · starting".to_string(),
+                    ),
+                    "degraded" => (
+                        app.glyphs.warn,
+                        p.warn,
+                        "degraded".to_string(),
+                        "e2ee relay · check unit".to_string(),
+                    ),
+                    "uninstalled" => (
+                        app.glyphs.off,
+                        p.border,
+                        "not synced".to_string(),
+                        "e2ee relay · run fetch sync".to_string(),
+                    ),
+                    _ => (
+                        app.glyphs.off,
+                        p.border,
+                        String::new(),
+                        "e2ee relay · standby".to_string(),
+                    ),
+                };
+                (ic, c, lbl, crate::alma::ALMA_DISPLAY_NAME.to_string(), sub)
+            }
             NetworkItemKind::Peer(name) => {
                 if let Some(peer) = net.peers.iter().find(|pr| pr.name == *name) {
                     let (st, rtt) = classify_peer_visual(app, peer);
@@ -2747,6 +2846,95 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                 }
             }
             "REVERSE SSH TUNNEL".to_string()
+        }
+        Some(NetworkItemKind::Alma) => {
+            if let Some(a) = &net.alma {
+                lines.push(kv(
+                    "Service",
+                    &format!(
+                        "{} ({} · {} · boot {})",
+                        crate::alma::ALMA_UNIT,
+                        a.state,
+                        a.service_state,
+                        if a.enabled { "enabled" } else { "disabled" }
+                    ),
+                    p,
+                ));
+                lines.push(kv(
+                    "Sandbox",
+                    if a.sandbox_present {
+                        "bwrap key-guard (~/.local/libexec/dotfiles/alma-server-sandbox)"
+                    } else {
+                        "missing (run `dotfiles sync`)"
+                    },
+                    p,
+                ));
+                lines.push(kv(
+                    "Binary",
+                    if a.binary_present {
+                        "~/.local/opt/dotfiles/bin/alma-server (present)"
+                    } else {
+                        "missing (run `dotfiles fetch sync`)"
+                    },
+                    p,
+                ));
+                lines.push(kv(
+                    "Local Web UI",
+                    &format!(
+                        "http://127.0.0.1:{} ({})",
+                        a.port,
+                        if a.local_listening {
+                            "listening"
+                        } else {
+                            "stopped"
+                        }
+                    ),
+                    p,
+                ));
+                lines.push(kv(
+                    "Herdr Socket",
+                    if a.herdr_socket_present {
+                        "~/.config/herdr/herdr.sock (connected)"
+                    } else {
+                        "absent (start herdr to bridge panes)"
+                    },
+                    p,
+                ));
+                lines.push(kv("Data Dir", "~/.local/share/dotfiles/alma (0700 · masked)", p));
+                lines.push(kv(
+                    "Relay Endpoint",
+                    &a.relay_url
+                        .as_deref()
+                        .map(|u| mask_sensitive_addr(u, app.mask_ips))
+                        .unwrap_or_else(|| {
+                            "unconfigured (press e to set custom relay URL)".to_string()
+                        }),
+                    p,
+                ));
+                if let Some(note) = &a.detail {
+                    lines.push(Line::from(Span::styled(
+                        format!("{}  {note}", app.glyphs.warn),
+                        Style::default().fg(p.warn),
+                    )));
+                }
+                let paused_note = if !a.binary_present {
+                    Some("alma-server not synced — run `dotfiles fetch sync`".to_string())
+                } else if !a.active {
+                    Some("Alma Relay stopped — press Space to start".to_string())
+                } else if a.relay_url.is_none() {
+                    Some("No relay URL set — press e to configure Cloudflare Workers URL".to_string())
+                } else {
+                    None
+                };
+                push_latency_block(
+                    &mut lines,
+                    "Cloudflare Relay TCP RTT (:443)",
+                    app.latency_history.get("alma-relay"),
+                    paused_note.as_deref(),
+                    p,
+                );
+            }
+            "ALMA MOBILE RELAY".to_string()
         }
         Some(NetworkItemKind::Peer(name)) => {
             if let Some(peer) = net.peers.iter().find(|pr| pr.name == *name) {
@@ -3152,6 +3340,11 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                         dynamic_pairs.push(("Space", "toggle"));
                         dynamic_pairs.push(("R", "restart"));
                     }
+                    Some(NetworkItemKind::Alma) => {
+                        dynamic_pairs.push(("Space", "toggle"));
+                        dynamic_pairs.push(("R", "restart"));
+                        dynamic_pairs.push(("e", "relay url"));
+                    }
                     Some(NetworkItemKind::LocalHost | NetworkItemKind::Peer(_)) | None => {
                         dynamic_pairs.push(("Space", "probe"));
                         if app.selected_peer_has_mux() {
@@ -3262,7 +3455,7 @@ fn render_help_modal(frame: &mut Frame, ctx: RenderCtx, area: Rect) {
         kv("r", "Async refresh doctor, host & network state", p),
         kv("s / u / d / c", "Overview: sync / update / chezmoi diff / mise check", p),
         kv("Space / R / r", "Network: toggle or probe / restart / refresh", p),
-        kv("x / m / e", "Network: reset SSH mux / privacy mask / edit VPN", p),
+        kv("x / m / e", "Network: reset SSH mux / privacy mask / edit config", p),
         kv("Space / R / e / a", "Host: toggle / reload / edit config / dotfiles sync", p),
         kv("Enter / x / S", "Agents: jail dry-run / skills", p),
         kv("U / u / f", "Toolchain: upgrade dry-run / fetch outdated / fetch sync", p),

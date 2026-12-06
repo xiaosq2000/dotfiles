@@ -13,6 +13,7 @@ manifest_path = "/var/lib/dotfiles/managed-system-files"
 # always refused.
 allowed_prune_prefixes = [
     "/etc/systemd/system/",
+    "/etc/systemd/logind.conf.d/",
     "/etc/ssh/sshd_config.d/",
     "/etc/sysctl.d/",
     "/etc/NetworkManager/conf.d/",

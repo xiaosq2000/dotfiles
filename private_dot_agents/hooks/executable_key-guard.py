@@ -79,6 +79,7 @@ DEFAULT_MASKED_DIRS = (
     ".local/share/dotfiles/vpn",
     ".local/share/um-vpn",
     ".local/share/dotfiles/wg",
+    ".local/share/dotfiles/alma",
 )
 DEFAULT_MASKED_FILES = (
     ".aws/credentials",

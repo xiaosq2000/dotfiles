@@ -1,3 +1,4 @@
+use crate::alma::{self, AlmaAction, AlmaStatusReport};
 use crate::doctor::{home_dir, load_chezmoi_data, run_capture, which};
 use crate::host::unit_is_active;
 use crate::model::{ChezmoiData, VpnProfileSpec};
@@ -73,6 +74,11 @@ pub enum NetworkAction {
     Tunnel {
         #[command(subcommand)]
         action: Option<TunnelAction>,
+    },
+    /// Manage sandboxed Alma headless mobile relay server (alma-server.service)
+    Alma {
+        #[command(subcommand)]
+        action: Option<AlmaAction>,
     },
     /// Inspect or clean SSH ControlMaster sockets and active Mosh sessions
     Mux {
@@ -233,6 +239,8 @@ pub struct NetworkReport {
     pub wg_topology: Option<WgTopologySummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<TunnelStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alma: Option<AlmaStatusReport>,
     pub peers: Vec<PeerStatus>,
 }
 
@@ -428,6 +436,12 @@ pub struct ProbeUpdate {
     pub vpn_service_state: Option<String>,
     pub vpn_address: Option<String>,
     pub wg_active: Option<bool>,
+    pub alma_state: Option<String>,
+    pub alma_active: Option<bool>,
+    pub alma_service_state: Option<String>,
+    pub alma_local_listening: Option<bool>,
+    pub alma_herdr_socket_present: Option<bool>,
+    pub alma_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -452,6 +466,7 @@ struct NetworkInputs {
     tunnels: Vec<String>,
     vpns: Vec<String>,
     wg: bool,
+    alma: bool,
     vpn_catalog: BTreeMap<String, VpnProfileSpec>,
     peer_candidates: Vec<String>,
 }
@@ -465,16 +480,17 @@ fn current_network_inputs() -> NetworkInputs {
             tunnels: Vec::new(),
             vpns: Vec::new(),
             wg: false,
+            alma: false,
             vpn_catalog: BTreeMap::new(),
             peer_candidates: Vec::new(),
         })
 }
 
 fn inputs_from_data(d: &ChezmoiData) -> NetworkInputs {
-    let (tunnels, vpns, wg) = d
+    let (tunnels, vpns, wg, alma) = d
         .machines
         .get(&d.machine)
-        .map(|m| (m.tunnels.clone(), m.vpns.clone(), m.wg))
+        .map(|m| (m.tunnels.clone(), m.vpns.clone(), m.wg, m.alma))
         .unwrap_or_default();
     let peer_candidates = ordered_peer_candidates(d);
     NetworkInputs {
@@ -482,6 +498,7 @@ fn inputs_from_data(d: &ChezmoiData) -> NetworkInputs {
         tunnels,
         vpns,
         wg,
+        alma,
         vpn_catalog: d.vpns.clone(),
         peer_candidates,
     }
@@ -1310,26 +1327,27 @@ fn collect_peers(
     })
 }
 
-pub fn collect_report(
-    machine: &str,
-    tunnels: &[String],
-    vpns: &[String],
-    wg_enabled: bool,
-    vpn_catalog: &BTreeMap<String, VpnProfileSpec>,
-    peer_candidates: &[String],
-    live_probe: bool,
-) -> NetworkReport {
-    let (tunnel, vpn, wg, wg_topology, mosh_sessions) = thread::scope(|scope| {
+fn collect_report_with_inputs(inputs: &NetworkInputs, live_probe: bool) -> NetworkReport {
+    let machine = inputs.machine.as_str();
+    let tunnels = inputs.tunnels.as_slice();
+    let vpns = inputs.vpns.as_slice();
+    let wg_enabled = inputs.wg;
+    let alma_enabled = inputs.alma;
+    let vpn_catalog = &inputs.vpn_catalog;
+    let peer_candidates = inputs.peer_candidates.as_slice();
+    let (tunnel, vpn, wg, wg_topology, alma, mosh_sessions) = thread::scope(|scope| {
         let h_tun = scope.spawn(|| collect_tunnel(tunnels));
         let h_vpn = scope.spawn(|| vpn::collect_vpn(vpns, vpn_catalog, live_probe));
         let h_wg = scope.spawn(|| wg::collect_wg(machine, wg_enabled, vpns, live_probe));
         let h_topo = scope.spawn(load_wg_topology_summary);
+        let h_alma = scope.spawn(|| alma::collect_alma(machine, alma_enabled, live_probe));
         let h_mosh = scope.spawn(scan_mosh_clients);
         (
             h_tun.join().ok().flatten(),
             h_vpn.join().ok().flatten(),
             h_wg.join().ok().flatten(),
             h_topo.join().ok().flatten(),
+            h_alma.join().ok().flatten(),
             h_mosh.join().unwrap_or_default(),
         )
     });
@@ -1374,6 +1392,7 @@ pub fn collect_report(
         wg,
         wg_topology,
         tunnel,
+        alma,
         peers,
     }
 }
@@ -1487,6 +1506,7 @@ pub fn collect_bootstrap_report(data: Option<&ChezmoiData>) -> NetworkReport {
     let wg = wg::collect_wg_bootstrap(&inputs.machine, inputs.wg, &inputs.vpns, vpn_on);
     let wg_topology = load_wg_topology_summary();
     let tunnel = collect_tunnel_bootstrap(&inputs.tunnels);
+    let alma = alma::collect_alma_bootstrap(&inputs.machine, inputs.alma);
     let underlay = collect_underlay_bootstrap(vpn.as_ref());
     let wg_active = wg.as_ref().is_some_and(|w| w.active);
     let hub_name = wg_topology
@@ -1547,6 +1567,7 @@ pub fn collect_bootstrap_report(data: Option<&ChezmoiData>) -> NetworkReport {
         wg,
         wg_topology,
         tunnel,
+        alma,
         peers,
     }
 }
@@ -1555,15 +1576,7 @@ pub fn collect_report_from_data(data: Option<&ChezmoiData>, live_probe: bool) ->
     match data {
         Some(d) => {
             let inputs = inputs_from_data(d);
-            collect_report(
-                &inputs.machine,
-                &inputs.tunnels,
-                &inputs.vpns,
-                inputs.wg,
-                &inputs.vpn_catalog,
-                &inputs.peer_candidates,
-                live_probe,
-            )
+            collect_report_with_inputs(&inputs, live_probe)
         }
         None => NetworkReport::default(),
     }
@@ -1595,7 +1608,7 @@ pub fn run_tui_probe_cycle(
         targets.push(("wg-hub".to_string(), hub_peer.ip.clone()));
     }
 
-    let rtts = probe_targets_parallel(&targets);
+    let mut rtts = probe_targets_parallel(&targets);
     let mosh_sessions = scan_mosh_clients();
     let mut mux_states = BTreeMap::new();
     let mut mosh_by_peer = BTreeMap::new();
@@ -1632,6 +1645,33 @@ pub fn run_tui_probe_cycle(
         }
     });
 
+    let (
+        alma_state,
+        alma_active,
+        alma_service_state,
+        alma_local_listening,
+        alma_herdr_socket_present,
+        alma_detail,
+    ) = if report.alma.is_some() {
+        if let Some(live_alma) = alma::collect_alma(&report.machine, true, true) {
+            if live_alma.active && live_alma.relay_url.is_some() {
+                rtts.insert("alma-relay".to_string(), live_alma.rtt_ms);
+            }
+            (
+                Some(live_alma.state),
+                Some(live_alma.active),
+                Some(live_alma.service_state),
+                Some(live_alma.local_listening),
+                Some(live_alma.herdr_socket_present),
+                live_alma.detail,
+            )
+        } else {
+            (None, None, None, None, None, None)
+        }
+    } else {
+        (None, None, None, None, None, None)
+    };
+
     ProbeUpdate {
         rtts,
         mux_states,
@@ -1643,6 +1683,12 @@ pub fn run_tui_probe_cycle(
         vpn_service_state,
         vpn_address,
         wg_active: wg_up,
+        alma_state,
+        alma_active,
+        alma_service_state,
+        alma_local_listening,
+        alma_herdr_socket_present,
+        alma_detail,
     }
 }
 
@@ -1823,15 +1869,7 @@ struct MuxReportEntry {
 
 fn cmd_mux(action: MuxAction) -> Result<i32> {
     let inputs = current_network_inputs();
-    let report = collect_report(
-        &inputs.machine,
-        &inputs.tunnels,
-        &inputs.vpns,
-        inputs.wg,
-        &inputs.vpn_catalog,
-        &inputs.peer_candidates,
-        false,
-    );
+    let report = collect_report_with_inputs(&inputs, false);
     let u = Ui::stdout();
     let uerr = Ui::stderr();
     let sep = u.sep();
@@ -1947,21 +1985,14 @@ pub fn cmd_network(action: Option<NetworkAction>) -> Result<i32> {
         NetworkAction::Vpn { action } => vpn::cmd_vpn(action),
         NetworkAction::Wg { action } => wg::cmd_wg(action),
         NetworkAction::Tunnel { action } => cmd_tunnel(action.unwrap_or(TunnelAction::Status)),
+        NetworkAction::Alma { action } => alma::cmd_alma(action),
         NetworkAction::Mux { action } => cmd_mux(action.unwrap_or(MuxAction::Status { json: false })),
     }
 }
 
 fn cmd_status(json_out: bool) -> Result<i32> {
     let inputs = current_network_inputs();
-    let report = collect_report(
-        &inputs.machine,
-        &inputs.tunnels,
-        &inputs.vpns,
-        inputs.wg,
-        &inputs.vpn_catalog,
-        &inputs.peer_candidates,
-        true,
-    );
+    let report = collect_report_with_inputs(&inputs, true);
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(0);
@@ -2107,6 +2138,25 @@ fn cmd_status(json_out: bool) -> Result<i32> {
                 .collect();
             u.print_status_row(st, "tunnel", &parts.join(&sep));
         }
+    }
+
+    // Alma Mobile Relay
+    if let Some(a) = &report.alma {
+        let (st, styled) = match a.state.as_str() {
+            "on" => ("on", u.green("on")),
+            "starting" => ("warn", u.yellow("starting")),
+            "degraded" => ("warn", u.yellow("degraded")),
+            "uninstalled" => ("off", u.dim("not synced")),
+            _ => ("off", u.dim("off")),
+        };
+        let mut parts = vec![styled, u.dim(&format!("127.0.0.1:{}", a.port))];
+        if a.herdr_socket_present {
+            parts.push(u.dim("herdr.sock"));
+        }
+        if let Some(ms) = a.rtt_ms {
+            parts.push(u.green(&format_ms(ms)));
+        }
+        u.print_status_row(st, "alma", &parts.join(&sep));
     }
 
     // Peers

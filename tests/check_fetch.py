@@ -206,6 +206,12 @@ def payload(identifier, spec, version, directory):
                    "Zotero_linux-x86_64/icons/icon128.png": b"icon"}, "xz")
     elif identifier == "agy":
         tar(path, {"antigravity": script(f"agy {version}")}, "gz")
+    elif identifier == "alma-server":
+        tar(
+            path,
+            {f"alma-server-{version}-linux-x64/bin/alma-server": script(f"alma-server {version}")},
+            "gz",
+        )
     elif spec.get("extract") is False:
         zip_(path, {"manifest.json": json.dumps({"version": version}).encode()})
     elif path.suffix == ".ttf":
