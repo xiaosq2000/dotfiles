@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check Herdr config merge, theme switches, helper scripts, and Neovim pager."""
 
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -94,14 +95,16 @@ with tempfile.TemporaryDirectory(prefix="herdr-theme-") as temporary:
         assert commands[0] == USER_COMMAND, commands
         managed_cmds = commands[1:]
         assert [c["description"] for c in managed_cmds] == EXPECTED_MANAGED_DESCRIPTIONS, managed_cmds
-        nav_cmds = managed_cmds[2:]
-        assert all(c["type"] == "plugin_action" for c in nav_cmds), nav_cmds
-        assert [c["command"] for c in nav_cmds] == [
+        assert all(c["type"] == "plugin_action" for c in managed_cmds), managed_cmds
+        assert [c["command"] for c in managed_cmds] == [
+            "dotfiles.herdr-nav.scrollback",
+            "dotfiles.herdr-nav.scrollback-search",
             "dotfiles.herdr-nav.left",
             "dotfiles.herdr-nav.down",
             "dotfiles.herdr-nav.up",
             "dotfiles.herdr-nav.right",
-        ], nav_cmds
+        ], managed_cmds
+        assert all("width" not in c and "height" not in c for c in managed_cmds), managed_cmds
 
         # Repeated apply must be byte-for-byte idempotent.
         subprocess.run(command + ["apply", "--exclude", "scripts", str(target)], check=True)
@@ -160,7 +163,7 @@ command = "echo custom-edit"
     assert conflict_cmds[1]["command"] == "echo custom-edit"
     managed_conflict_cmds = {c["description"]: c for c in conflict_cmds[2:]}
     assert "dotfiles: focus pane or nvim left" not in managed_conflict_cmds
-    assert managed_conflict_cmds["dotfiles: scrollback pager"]["key"] == "ctrl+shift+h"
+    assert managed_conflict_cmds["dotfiles: scrollback pager"]["key"] == "ctrl+alt+h"
     if herdr_check_bin:
         conflict_cfg = base / "conflict-herdr.toml"
         conflict_cfg.write_text(conflict_res.stdout)
@@ -177,10 +180,23 @@ command = "echo custom-edit"
         config.write_text(f'[data]\nmachine = "{machine}"\ntheme = "rose-pine"\n')
         managed = subprocess.check_output(command + ["managed"], text=True).splitlines()
         in_dev = "dev" in entry["bundles"]
+        in_desktop = "desktop" in entry["bundles"]
         assert (".config/herdr/config.toml" in managed) == in_dev, machine
+        assert (".local/bin/herdr" in managed) == in_dev, machine
         assert (".local/libexec/dotfiles/herdr-nav-plugin/herdr-plugin.toml" in managed) == in_dev, machine
         assert (".local/libexec/dotfiles/herdr-nav-plugin/nav.sh" in managed) == in_dev, machine
+        assert (".local/libexec/dotfiles/herdr-nav-plugin/scrollback.sh" in managed) == in_dev, machine
         assert (".local/libexec/dotfiles/herdr-scrollback-pager" in managed) == in_dev, machine
+        assert (".config/kitty/dotfiles_bridge.py" in managed) == in_desktop, machine
+
+    # ~/.local/bin/herdr symlinks to the mise-managed binary so `herdr machine add`
+    # discovers it over non-interactive SSH without duplicating an unmanaged copy.
+    config.write_text('[data]\nmachine = "workstation"\ntheme = "rose-pine"\n')
+    herdr_link = home / ".local/bin/herdr"
+    herdr_link.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(command + ["apply", "--exclude", "scripts", "--force", str(herdr_link)], check=True)
+    assert herdr_link.is_symlink(), herdr_link
+    assert os.readlink(herdr_link) == "../share/mise/installs/github-herdrdev-herdr/latest/herdr", os.readlink(herdr_link)
 
     # Exercise theme reload without contacting a user's running Herdr server.
     stubs = base / "bin"
@@ -236,6 +252,10 @@ if [ "$1" = "pane" ] && [ "$2" = "read" ]; then
     printf '\\033[32mhello\\033[0m\\n'
     exit 0
 fi
+if [ "$1" = "plugin" ] && [ "$2" = "pane" ] && [ "$3" = "open" ]; then
+    printf 'OPEN:%s\\n' "$*" >> "$HELPER_LOG"
+    exit "${STUB_OPEN_STATUS:-0}"
+fi
 printf 'HERDR:%s\\n' "$*" >> "$HELPER_LOG"
 ''')
     (helper_stubs / "nvim").write_text('''#!/bin/sh
@@ -287,7 +307,9 @@ printf 'TMPFILE:%s\\n' "$HERDR_SCROLLBACK_FILE" >> "$HELPER_LOG"
         plug_dir.mkdir(parents=True)
         shutil.copyfile(ROOT / "dot_local/libexec/dotfiles/herdr-nav-plugin/herdr-plugin.toml", plug_dir / "herdr-plugin.toml")
         shutil.copyfile(ROOT / "dot_local/libexec/dotfiles/herdr-nav-plugin/executable_nav.sh", plug_dir / "nav.sh")
+        shutil.copyfile(ROOT / "dot_local/libexec/dotfiles/herdr-nav-plugin/executable_scrollback.sh", plug_dir / "scrollback.sh")
         (plug_dir / "nav.sh").chmod(0o755)
+        (plug_dir / "scrollback.sh").chmod(0o755)
         iso_env = {"HOME": str(plug_home), "XDG_CONFIG_HOME": str(plug_home / ".config"), "PATH": os.environ["PATH"]}
         plug_cfg = base / "plug-chezmoi.toml"
         plug_cfg.write_text('[data]\nmachine = "workstation"\ntheme = "rose-pine"\n')
@@ -314,9 +336,10 @@ printf 'TMPFILE:%s\\n' "$HERDR_SCROLLBACK_FILE" >> "$HELPER_LOG"
         )
         assert "93-herdr-plugins.sh" not in status_out, status_out
 
-        # Stale registry (e.g. disabled or outdated contexts) re-arms self-healing.
+        # Stale registry (disabled or drifted panes) re-arms self-healing.
         reg_path = plug_home / ".config/herdr/plugins.json"
-        reg_data = json.loads(reg_path.read_text())
+        reg_orig = reg_path.read_text()
+        reg_data = json.loads(reg_orig)
         reg_data[0]["enabled"] = False
         reg_path.write_text(json.dumps(reg_data))
         stale_render = subprocess.check_output(
@@ -324,7 +347,99 @@ printf 'TMPFILE:%s\\n' "$HERDR_SCROLLBACK_FILE" >> "$HELPER_LOG"
         )
         assert "herdr plugin link" in stale_render, stale_render
 
-    # Scrollback pager passes unwrapped ANSI output to `nvim -n -i NONE` and cleans up its temp file.
+        reg_data = json.loads(reg_orig)
+        reg_data[0]["panes"][0]["placement"] = "popup"
+        reg_path.write_text(json.dumps(reg_data))
+        stale_pane_render = subprocess.check_output(
+            plug_cz + ["execute-template", "--file", hook_tmpl], env=iso_env, text=True
+        )
+        assert "herdr plugin link" in stale_pane_render, stale_pane_render
+
+    # Scrollback action captures scrollback, opens a native overlay plugin pane,
+    # cleans up on open failure, and guards against nested scrollback overlays.
+    deployed_libexec = base / "deployed-libexec"
+    deployed_plug = deployed_libexec / "herdr-nav-plugin"
+    deployed_plug.mkdir(parents=True)
+    shutil.copyfile(
+        ROOT / "dot_local/libexec/dotfiles/herdr-nav-plugin/executable_scrollback.sh",
+        deployed_plug / "scrollback.sh",
+    )
+    shutil.copyfile(
+        ROOT / "dot_local/libexec/dotfiles/executable_herdr-scrollback-pager",
+        deployed_libexec / "herdr-scrollback-pager",
+    )
+    (deployed_plug / "scrollback.sh").chmod(0o755)
+    (deployed_libexec / "herdr-scrollback-pager").chmod(0o755)
+    scrollback_action = str(deployed_plug / "scrollback.sh")
+    sb_state_dir = base / "sb-state"
+    sb_state_dir.mkdir()
+    sb_action_env = {**plugin_env, "HERDR_PLUGIN_STATE_DIR": str(sb_state_dir), "HERDR_PLUGIN_ID": "dotfiles.herdr-nav"}
+    helper_log.write_text("")
+    subprocess.run([scrollback_action, "--search", "--lines", "4321"], env=sb_action_env, check=True)
+    action_lines = helper_log.read_text().splitlines()
+    assert action_lines[0] == "READ:pane read w1:p2 --source recent-unwrapped --ansi --lines 4321", action_lines
+    assert action_lines[1].startswith(
+        "OPEN:plugin pane open --plugin dotfiles.herdr-nav --entrypoint scrollback --placement overlay --focus "
+    ), action_lines
+    assert "--env HERDR_SCROLLBACK_PANE_ID=w1:p2" in action_lines[1], action_lines
+    assert "--env HERDR_SCROLLBACK_SEARCH=1" in action_lines[1], action_lines
+    assert "--env HERDR_SCROLLBACK_DELETE_FILE=1" in action_lines[1], action_lines
+    captured_file = Path(
+        next(tok.split("=", 1)[1] for tok in action_lines[1].split() if tok.startswith("HERDR_SCROLLBACK_FILE="))
+    )
+    assert captured_file.exists(), captured_file
+
+    # Hand off pre-captured file into --pager mode (no duplicate pane read; cleans up file + PID marker).
+    helper_log.write_text("")
+    pager_from_action_env = {
+        **helper_env,
+        "HERDR_PANE_ID": "w1:p9",
+        "HERDR_PLUGIN_STATE_DIR": str(sb_state_dir),
+        "HERDR_SCROLLBACK_PANE_ID": "w1:p2",
+        "HERDR_SCROLLBACK_FILE": str(captured_file),
+        "HERDR_SCROLLBACK_DELETE_FILE": "1",
+        "HERDR_SCROLLBACK_SEARCH": "1",
+        "HERDR_SCROLLBACK_LINES": "4321",
+    }
+    subprocess.run([scrollback_action, "--pager"], env=pager_from_action_env, check=True)
+    pager_handoff_lines = helper_log.read_text().splitlines()
+    assert pager_handoff_lines[0] == "NVIM:pager=1:search=1:pane=w1:p2:exists=1:args=-n -i NONE", pager_handoff_lines
+    assert not captured_file.exists(), f"pre-captured file leaked: {captured_file}"
+    assert not (sb_state_dir / "pager-w1_p9.pid").exists(), "pager PID marker leaked"
+
+    # Failed `plugin pane open` must delete its pre-captured temp file immediately.
+    helper_log.write_text("")
+    fail_res = subprocess.run(
+        [scrollback_action],
+        env={**sb_action_env, "STUB_OPEN_STATUS": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_res.returncode != 0
+    fail_lines = helper_log.read_text().splitlines()
+    failed_file = Path(
+        next(tok.split("=", 1)[1] for tok in fail_lines[1].split() if tok.startswith("HERDR_SCROLLBACK_FILE="))
+    )
+    assert not failed_file.exists(), f"failed open leaked temp file: {failed_file}"
+
+    # Nesting guard: live PID marker skips opening a second overlay; stale PID is purged.
+    live_marker = sb_state_dir / "pager-w1_p2.pid"
+    live_marker.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    helper_log.write_text("")
+    subprocess.run([scrollback_action], env=sb_action_env, check=True)
+    assert helper_log.read_text() == "", f"nested overlay should be skipped, got: {helper_log.read_text()}"
+    live_marker.write_text("99999999\n", encoding="utf-8")
+    helper_log.write_text("")
+    subprocess.run([scrollback_action], env=sb_action_env, check=True)
+    stale_lines = helper_log.read_text().splitlines()
+    assert len(stale_lines) == 2 and not live_marker.exists(), stale_lines
+    stale_file = Path(
+        next(tok.split("=", 1)[1] for tok in stale_lines[1].split() if tok.startswith("HERDR_SCROLLBACK_FILE="))
+    )
+    stale_file.unlink(missing_ok=True)
+
+    # Standalone scrollback pager still captures ANSI output itself and cleans up its temp file.
     helper_log.write_text("")
     subprocess.run(
         [str(ROOT / "dot_local/libexec/dotfiles/executable_herdr-scrollback-pager"), "--search", "--lines", "1234"],
@@ -367,13 +482,90 @@ printf 'TMPFILE:%s\\n' "$HERDR_SCROLLBACK_FILE" >> "$HELPER_LOG"
                     if data:
                         req = json.loads(data.decode("utf-8"))
                         received_requests.append(req)
-                        resp = json.dumps({"id": req.get("id", ""), "result": {}}) + "\n"
+                        method = req.get("method")
+                        if method == "pane.edges":
+                            result = {"type": "pane_edges", "edges": dict(mock_edges)}
+                        elif method == "pane.process_info":
+                            result = {
+                                "type": "pane_process_info",
+                                "process_info": {
+                                    "pane_id": mock_edges["pane_id"],
+                                    "foreground_processes": list(mock_fg_procs),
+                                },
+                            }
+                        else:
+                            result = {}
+                        resp = json.dumps({"id": req.get("id", ""), "result": result}) + "\n"
                         conn.sendall(resp.encode("utf-8"))
 
+        mock_edges = {"pane_id": "w1:p1", "left": True, "right": False, "up": True, "down": True}
+        mock_fg_procs = [{"name": "zsh"}]
         thread = threading.Thread(target=serve_mock_herdr, daemon=True)
         thread.start()
         try:
-            lua_test = base / "test_herdr_scrollback.lua"
+            # Verify Kitty bridge kitten (dotfiles_bridge.py) routing logic offline.
+            bridge_spec = importlib.util.spec_from_file_location(
+                "dotfiles_bridge", str(ROOT / "private_dot_config/kitty/dotfiles_bridge.py")
+            )
+            assert bridge_spec and bridge_spec.loader
+            bridge = importlib.util.module_from_spec(bridge_spec)
+            bridge_spec.loader.exec_module(bridge)
+
+            assert bridge.classify_window([{"cmdline": ["-zsh"]}])[0] == "shell"
+            assert bridge.classify_window([{"cmdline": ["/usr/bin/nvim", "a.lua"]}])[0] == "nvim"
+            assert bridge.classify_window([{"cmdline": ["tmux", "attach"]}])[0] == "tmux"
+            assert bridge.classify_window([{"cmdline": ["mosh-client", "100.64.0.2"]}])[0] == "ssh"
+            assert bridge.classify_window([{"cmdline": ["/bin/zsh"]}, {"cmdline": ["/opt/herdr"]}])[0] == "herdr"
+
+            fake_state = base / "herdr-state"
+            assert not bridge.herdr_uses_non_default_target(["herdr"], state_home=fake_state)
+            assert bridge.herdr_uses_non_default_target(["herdr", "--remote", "workstation"], state_home=fake_state)
+            assert bridge.herdr_uses_non_default_target(["herdr", "--session=dev"], state_home=fake_state)
+            assert bridge.herdr_uses_non_default_target(["herdr", "session", "attach", "dev"], state_home=fake_state)
+
+            # Local Herdr edge + plain shell -> jump out to Kitty neighbor.
+            assert bridge.should_exit_herdr_to_kitty("left", ["herdr"], True, sock_path=sock_path, state_home=fake_state)
+            # Non-edge direction -> stay inside Herdr.
+            assert not bridge.should_exit_herdr_to_kitty("right", ["herdr"], True, sock_path=sock_path, state_home=fake_state)
+            # No Kitty neighbor -> stay inside Herdr.
+            assert not bridge.should_exit_herdr_to_kitty("left", ["herdr"], False, sock_path=sock_path, state_home=fake_state)
+            # Edge pane running nvim -> forward into Herdr/Neovim first.
+            mock_fg_procs[:] = [{"name": "nvim"}]
+            assert not bridge.should_exit_herdr_to_kitty("left", ["herdr"], True, sock_path=sock_path, state_home=fake_state)
+            mock_fg_procs[:] = [{"name": "zsh"}]
+            # Federated remote machine selected -> never false-exit via local Herdr socket.
+            sel_path = fake_state / "herdr/client/endpoint-selection.json"
+            sel_path.parent.mkdir(parents=True, exist_ok=True)
+            sel_path.write_text('{"version": 1, "ssh": "workstation"}\n', encoding="utf-8")
+            assert not bridge.should_exit_herdr_to_kitty("left", ["herdr"], True, sock_path=sock_path, state_home=fake_state)
+            sel_path.write_text('{"version": 1, "ssh": null}\n', encoding="utf-8")
+            assert bridge.should_exit_herdr_to_kitty("left", ["herdr"], True, sock_path=sock_path, state_home=fake_state)
+
+            # Live Kitty socket pointer file (0600, refreshed mtime).
+            kitty_sock_ptr = base / "dotfiles-kitty-socket"
+            fake_kitty_sock = base / "kitty-1234"
+            fake_kitty_sock.write_text("", encoding="utf-8")
+            bridge.record_live_kitty_socket(f"unix:{fake_kitty_sock}", pointer_path=kitty_sock_ptr)
+            assert kitty_sock_ptr.read_text(encoding="utf-8").strip() == f"unix:{fake_kitty_sock}"
+            assert (kitty_sock_ptr.stat().st_mode & 0o777) == 0o600
+            received_requests.clear()
+
+            # Stub `kitten` for testing Kitty scrollback paste-back (--stdin).
+            kitten_log = base / "kitten-paste.log"
+            kitten_stub_dir = base / "kitten-stubs"
+            kitten_stub_dir.mkdir()
+            (kitten_stub_dir / "kitten").write_text(
+                f'''#!/bin/sh
+printf 'ARGS:%s\\n' "$*" >> {json.dumps(str(kitten_log))}
+printf 'STDIN:' >> {json.dumps(str(kitten_log))}
+cat >> {json.dumps(str(kitten_log))}
+printf '\\n' >> {json.dumps(str(kitten_log))}
+''',
+                encoding="utf-8",
+            )
+            (kitten_stub_dir / "kitten").chmod(0o755)
+
+            lua_test = base / "test_scrollback.lua"
             lua_test.write_text(f"""
 vim.opt.rtp:prepend({json.dumps(str(nvim_rtp))})
 
@@ -408,11 +600,14 @@ vim.g.clipboard = {{
 
 local env = require("core.env")
 assert(env.herdr_scrollback == true, "expected herdr_scrollback=true")
+assert(env.kitty_scrollback == false, "expected kitty_scrollback=false")
 assert(env.scrollback_pager == true, "expected scrollback_pager=true")
 assert(env.in_herdr == true, "expected in_herdr=true")
 assert(env.in_kitty == false, "in_kitty must stay false inside Herdr")
 
-local sb = require("core.herdr_scrollback")
+local sb = require("core.scrollback")
+local hc = require("core.herdr_clipboard")
+local nav = require("core.nav")
 local lines, spans = sb.parse_ansi_lines({{
   "\\27[1;38;2;255;128;0mHello\\27[0m 世界 \\27[38;5;196mred\\27[0m",
   "\\27]8;;https://herdr.dev\\7link\\27]8;;\\7 \\27[38:2::10:20:30mcolon\\27[m",
@@ -452,27 +647,50 @@ assert(found[4] == "~/文档/报告.md:12", found[4])
 assert(found[5] == "deadbeef1234", found[5])
 assert(found[6] == "100.64.0.2:8080", found[6])
 
--- Single-transport remote clipboard (SSH_CONNECTION set -> OSC 52 only, never double-sent).
+-- OSC 52 is always used inside Herdr even when DISPLAY/WAYLAND_DISPLAY are set
+-- and SSH_CONNECTION is nil (e.g. desktop workstation server viewed from laptop
+-- via Herdr multi-machine federation).
+vim.env.SSH_CONNECTION = nil
+vim.env.SSH_TTY = nil
+vim.env.DISPLAY = ":0"
+vim.env.WAYLAND_DISPLAY = "wayland-0"
 local ok_c, used_osc = sb.copy_text("clip-payload")
 assert(ok_c == true and used_osc == true)
 assert(#osc52_calls == 1 and osc52_calls[1] == "clip-payload")
 assert(#local_calls == 0)
 
--- Single-transport local clipboard (DISPLAY set, no SSH -> + provider only, no duplicate OSC 52).
-vim.env.SSH_CONNECTION = nil
-vim.env.SSH_TTY = nil
-vim.env.DISPLAY = ":0"
+-- Explicit opt-out (HERDR_SCROLLBACK_OSC52=0) routes to local + provider only.
+vim.env.HERDR_SCROLLBACK_OSC52 = "0"
 local ok_loc, used_osc_loc = sb.copy_text("local-payload")
 assert(ok_loc == true and used_osc_loc == false)
 assert(#local_calls == 1 and local_calls[1] == "local-payload")
 assert(#osc52_calls == 1)
-vim.env.SSH_CONNECTION = "127.0.0.1 1 127.0.0.1 22"
+vim.env.HERDR_SCROLLBACK_OSC52 = nil
 
 -- Clipboard failure must return ok=false so the popup stays open.
 osc52_should_fail = true
 local ok_fail = sb.copy_text("fail-payload")
 assert(ok_fail == false)
 osc52_should_fail = false
+
+-- Shared Herdr clipboard setup configures OSC 52 copy and non-blocking unnamed paste.
+assert(hc.setup() == true)
+assert(vim.g.clipboard.name == "OSC 52 (Herdr)")
+vim.fn.setreg('"', "unnamed-val", "v")
+local pasted_lines, pasted_type = unpack(vim.g.clipboard.paste["+"]())
+assert(pasted_lines[1] == "unnamed-val" and pasted_type == "v")
+vim.g.clipboard.copy["+"]({{ "normal-nvim-yank" }})
+assert(osc52_calls[#osc52_calls] == "normal-nvim-yank")
+
+-- Outside Herdr (neither in_herdr nor herdr_scrollback), setup() is a no-op.
+local prev_in_herdr, prev_sb = env.in_herdr, env.herdr_scrollback
+env.in_herdr, env.herdr_scrollback = false, false
+vim.g.clipboard = nil
+assert(hc.setup() == false and vim.g.clipboard == nil)
+-- Normal Neovim inside Herdr (in_herdr=true, herdr_scrollback=false) still enables OSC 52.
+env.in_herdr = true
+assert(hc.setup() == true and vim.g.clipboard.name == "OSC 52 (Herdr)")
+env.in_herdr, env.herdr_scrollback = prev_in_herdr, prev_sb
 
 -- Socket-based paste-back: exact text for "hello" and "--help" (no "-- " prefix!),
 -- and refusal of multiline / control-byte selections (routed to clipboard instead).
@@ -483,6 +701,35 @@ assert(sb.send_to_active_pane("echo a\\necho b") == false)
 assert(#osc52_calls == before_clip_count + 1 and osc52_calls[#osc52_calls] == "echo a\\necho b")
 assert(sb.send_to_active_pane("bad\\3ctrl") == false)
 assert(#osc52_calls == before_clip_count + 2 and osc52_calls[#osc52_calls] == "bad\\3ctrl")
+
+-- Verify Kitty overlay scrollback backend: local + clipboard and stdin-safe kitten @ send-text.
+vim.g.clipboard = {{
+  name = "test-stub",
+  copy = {{
+    ["+"] = function(l) table.insert(local_calls, table.concat(l, "\\n")) end,
+    ["*"] = function(l) table.insert(local_calls, table.concat(l, "\\n")) end,
+  }},
+  paste = {{
+    ["+"] = function() return {{ "" }}, "v" end,
+    ["*"] = function() return {{ "" }}, "v" end,
+  }},
+}}
+vim.env.DOTFILES_SCROLLBACK_BACKEND = "kitty"
+vim.env.DOTFILES_SCROLLBACK_KITTY_WINDOW_ID = "42"
+vim.env.KITTY_LISTEN_ON = {json.dumps(f"unix:{fake_kitty_sock}")}
+local ok_kc, used_osc_kc = sb.copy_text("kitty-local-copy")
+assert(ok_kc == true and used_osc_kc == false)
+assert(local_calls[#local_calls] == "kitty-local-copy")
+assert(sb.send_to_active_pane("--literal \\\\n text") == true)
+assert(sb.send_to_active_pane("line1\\nline2") == false)
+assert(local_calls[#local_calls] == "line1\\nline2")
+vim.env.DOTFILES_SCROLLBACK_BACKEND = nil
+
+-- Verify core.nav live Kitty socket freshness check (fresh vs stale/missing).
+local ptr = {json.dumps(str(kitty_sock_ptr))}
+assert(nav.read_fresh_kitty_socket(2, ptr) == {json.dumps(f"unix:{fake_kitty_sock}")})
+assert(nav.read_fresh_kitty_socket(-1, ptr) == nil)
+assert(nav.read_fresh_kitty_socket(2, ptr .. ".missing") == nil)
 
 -- Verify Visual-Block (<C-v>) + $ preserves full trailing characters on longer lines,
 -- and Shift+V preserves full lines without a stray trailing newline.
@@ -511,11 +758,12 @@ assert_yank(3, 0, "<C-v>2k$", "abcdef\\n1234567890\\nxyz")
 assert_yank(1, 0, "<C-v>3j$", "abcdef\\n1234567890\\nxyz\\n你好世界!")
 assert_yank(1, 0, "Vj$", "abcdef\\n1234567890")
 vim.fn.delete(sb_tmp)
-assert(type(require("core.herdr_nav").setup) == "function")
+assert(type(nav.setup) == "function")
 """, encoding="utf-8")
 
             nvim_env = {
                 **os.environ,
+                "PATH": f"{kitten_stub_dir}:{os.environ.get('PATH', '')}",
                 "HERDR_ENV": "1",
                 "HERDR_SCROLLBACK_PAGER": "1",
                 "HERDR_SCROLLBACK_PANE_ID": "w1:p1",
@@ -535,9 +783,41 @@ assert(type(require("core.herdr_nav").setup) == "function")
             assert received_requests[0]["method"] == "pane.send_text"
             assert received_requests[0]["params"] == {"pane_id": "w1:p1", "text": "hello"}
             assert received_requests[1]["params"] == {"pane_id": "w1:p1", "text": "--help"}
+            kitten_out = kitten_log.read_text(encoding="utf-8").splitlines()
+            assert kitten_out == [
+                f"ARGS:@ --to unix:{fake_kitty_sock} send-text --match id:42 --stdin --bracketed-paste=auto",
+                "STDIN:--literal \\n text",
+            ], kitten_out
         finally:
             stop_server.set()
             srv.close()
             thread.join(timeout=2)
 
-print("Herdr theme, keybinding merge, conflict handling, helper scripts, Neovim pager, and reload checks passed.")
+    # Verify Kitty orthogonal keymap + dotfiles_bridge.py integration.
+    kitty_conf = (ROOT / "private_dot_config/kitty/kitty.conf.tmpl").read_text(encoding="utf-8")
+    for required in (
+        "map ctrl+h kitten dotfiles_bridge.py nav left",
+        "map ctrl+j kitten dotfiles_bridge.py nav down",
+        "map ctrl+k kitten dotfiles_bridge.py nav up",
+        "map ctrl+l kitten dotfiles_bridge.py nav right",
+        "map kitty_mod+h neighboring_window left",
+        "map kitty_mod+j neighboring_window down",
+        "map kitty_mod+k neighboring_window up",
+        "map kitty_mod+l neighboring_window right",
+        "map kitty_mod+a launch --location=vsplit --cwd=current",
+        "map kitty_mod+d launch --location=hsplit --cwd=current",
+        "map kitty_mod+y layout_action rotate",
+        "map kitty_mod+z toggle_layout stack",
+        "map ctrl+alt+h kitten dotfiles_bridge.py scrollback",
+        "map ctrl+alt+/ kitten dotfiles_bridge.py scrollback --search",
+    ):
+        assert required in kitty_conf, f"kitty.conf missing {required!r}"
+    for forbidden in ("kitty_scrollback_nvim", "IN_HERDR", "IS_VIM", "map ctrl+a ", "ctrl+f2", "ctrl+f3"):
+        assert forbidden not in kitty_conf, f"kitty.conf must not retain {forbidden!r}"
+
+    # fcitx5 Hint Trigger must not intercept Ctrl+Alt+h (scrollback pager shortcut).
+    fcitx_kb = (ROOT / "private_dot_config/private_fcitx5/private_conf/keyboard.conf").read_text(encoding="utf-8")
+    assert "0=Control+Alt+H" not in fcitx_kb, fcitx_kb
+    assert "0=Control+Alt+Shift+H" in fcitx_kb, fcitx_kb
+
+print("Herdr theme, keybinding merge, conflict handling, helper scripts, Kitty bridge, Neovim nav/pager, and reload checks passed.")

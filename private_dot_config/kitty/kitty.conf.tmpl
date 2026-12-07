@@ -26,41 +26,29 @@ tab_bar_min_tabs    1
 tab_powerline_style slanted
 tab_title_template  "{title}{' :{}:'.format(num_windows) if num_windows > 1 else ''}"
 
-# Remote control (socket-only so TTY escape sequences cannot control windows)
+# Remote control (socket-only so TTY escape sequences cannot control windows;
+# used by `dotfiles theme` and the Neovim/Herdr/Kitty nav & scrollback bridge)
 allow_remote_control socket-only
 listen_on            unix:/tmp/kitty
 shell_integration    enabled
 linux_display_server auto
 
-# Window navigation (yields to Neovim when IS_VIM=true, and to Herdr locally or over SSH)
-map ctrl+h neighboring_window left
-map ctrl+j neighboring_window down
-map ctrl+k neighboring_window up
-map ctrl+l neighboring_window right
-map --when-focus-on var:IS_VIM=true ctrl+h
-map --when-focus-on var:IS_VIM=true ctrl+j
-map --when-focus-on var:IS_VIM=true ctrl+k
-map --when-focus-on var:IS_VIM=true ctrl+l
-map --when-focus-on "cmdline:herdr or var:IN_HERDR=1" ctrl+h
-map --when-focus-on "cmdline:herdr or var:IN_HERDR=1" ctrl+j
-map --when-focus-on "cmdline:herdr or var:IN_HERDR=1" ctrl+k
-map --when-focus-on "cmdline:herdr or var:IN_HERDR=1" ctrl+l
+# Seamless 3-layer navigation (Neovim split <-> Herdr pane <-> Kitty window)
+map ctrl+h kitten dotfiles_bridge.py nav left
+map ctrl+j kitten dotfiles_bridge.py nav down
+map ctrl+k kitten dotfiles_bridge.py nav up
+map ctrl+l kitten dotfiles_bridge.py nav right
 
-# Splits & detach
-map ctrl+a       launch --location=vsplit --cwd=current
-map ctrl+shift+d launch --location=hsplit --cwd=current
-map ctrl+shift+y layout_action rotate
-map ctrl+f2      detach_window
-map ctrl+f3      detach_window new-tab
+# Kitty-owned window/split controls (Ctrl+Shift = kitty_mod)
+map kitty_mod+h neighboring_window left
+map kitty_mod+j neighboring_window down
+map kitty_mod+k neighboring_window up
+map kitty_mod+l neighboring_window right
+map kitty_mod+a launch --location=vsplit --cwd=current
+map kitty_mod+d launch --location=hsplit --cwd=current
+map kitty_mod+y layout_action rotate
+map kitty_mod+z toggle_layout stack
 
-# kitty-scrollback.nvim (include pixi, mise and dotfiles-fetch bins so
-# desktop-launched kitty resolves the managed nvim instead of /usr/bin/nvim)
-exe_search_path [[ .chezmoi.homeDir ]]/.pixi/bin [[ .chezmoi.homeDir ]]/.local/share/mise/shims [[ .chezmoi.homeDir ]]/.local/opt/dotfiles/bin [[ .chezmoi.homeDir ]]/.local/bin
-action_alias kitty_scrollback_nvim kitten ~/.local/share/nvim/lazy/kitty-scrollback.nvim/python/kitty_scrollback_nvim.py
-map kitty_mod+h kitty_scrollback_nvim
-map kitty_mod+/ kitty_scrollback_nvim
-map kitty_mod+g kitty_scrollback_nvim --config ksb_builtin_last_cmd_output
-mouse_map ctrl+shift+right press ungrabbed combine : mouse_select_command_output : kitty_scrollback_nvim --config ksb_builtin_last_visited_cmd_output
-# Yield scrollback and search chords to Herdr so they stay scoped to the focused pane.
-map --when-focus-on "cmdline:herdr or var:IN_HERDR=1" kitty_mod+h
-map --when-focus-on "cmdline:herdr or var:IN_HERDR=1" kitty_mod+/
+# Unified Neovim scrollback pager (Herdr overlay inside Herdr, Kitty overlay outside)
+map ctrl+alt+h kitten dotfiles_bridge.py scrollback
+map ctrl+alt+/ kitten dotfiles_bridge.py scrollback --search

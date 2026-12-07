@@ -1,8 +1,8 @@
 id = "dotfiles.herdr-nav"
 name = "Dotfiles Herdr Nav"
-version = "0.1.0"
+version = "0.2.0"
 min_herdr_version = "0.7.0"
-description = "Low-latency Ctrl-hjkl navigation between Herdr panes and Neovim splits"
+description = "Low-latency Ctrl-hjkl navigation and in-place scrollback overlay for Herdr"
 platforms = ["linux", "macos"]
 
 [[actions]]
@@ -28,3 +28,21 @@ id = "right"
 title = "Focus pane or Neovim split right"
 contexts = ["global"]
 command = ["/bin/sh", "nav.sh", "right"]
+
+[[actions]]
+id = "scrollback"
+title = "Open scrollback pager overlay"
+contexts = ["global"]
+command = ["/bin/sh", "scrollback.sh"]
+
+[[actions]]
+id = "scrollback-search"
+title = "Open scrollback pager overlay in reverse search"
+contexts = ["global"]
+command = ["/bin/sh", "scrollback.sh", "--search"]
+
+[[panes]]
+id = "scrollback"
+title = "Scrollback"
+placement = "overlay"
+command = ["/bin/sh", "scrollback.sh", "--pager"]
