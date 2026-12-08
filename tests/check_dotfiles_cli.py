@@ -46,7 +46,12 @@ assert (
     and "upgrade" in help_res.stdout
     and "host" in help_res.stdout
     and "network" in help_res.stdout
+    and "herdr" in help_res.stdout
 ), help_res.stdout
+
+herdr_help = subprocess.run([*CMD, "herdr", "--help"], text=True, capture_output=True, check=True)
+for sub in ("status", "sync", "add", "enable", "disable", "reconnect", "remove"):
+    assert sub in herdr_help.stdout, herdr_help.stdout
 
 host_help = subprocess.run([*CMD, "host", "--help"], text=True, capture_output=True, check=True)
 for sub in ("keymap", "dgpu", "battery", "refresh", "logid"):
@@ -266,6 +271,101 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     assert "rose-pine:" in dyn_res.stdout
     vpn_dyn = subprocess.run([*CMD, "__complete", "vpns"], env=test_env, text=True, capture_output=True, check=True)
     assert "um:" in vpn_dyn.stdout, vpn_dyn.stdout
+
+    # Offline Herdr federation CLI tests (`status`, `--probe`, `sync --dry-run`,
+    # label->profile_id resolution for `enable`/`disable`/`remove`, and completion).
+    herdr_home = home / "herdr-laptop"
+    herdr_cfg = herdr_home / ".config/chezmoi/chezmoi.toml"
+    herdr_cfg.parent.mkdir(parents=True, exist_ok=True)
+    herdr_cfg.write_text('[data]\nmachine = "laptop"\ntheme = "rose-pine"\n', encoding="utf-8")
+    herdr_stub_dir = herdr_home / "stubs"
+    herdr_stub_dir.mkdir(parents=True, exist_ok=True)
+    herdr_log = herdr_home / "herdr.log"
+    herdr_cz = herdr_stub_dir / "chezmoi"
+    herdr_cz.write_text(
+        f'#!/bin/sh\nexec "{real_chezmoi}" --source "{ROOT}" --destination "{herdr_home}" '
+        f'--config "{herdr_cfg}" --persistent-state "{herdr_home}/state.boltdb" "$@"\n',
+        encoding="utf-8",
+    )
+    herdr_cz.chmod(0o755)
+    stub_herdr = herdr_stub_dir / "herdr"
+    stub_herdr.write_text(
+        f'''#!/bin/sh
+if [ "$1" = "machine" ] && [ "$2" = "list" ]; then
+  printf '%s\\n' '[{{"id":"ssh:ws","label":"workstation","target":"workstation","session":"default","enabled":true,"selected":true}},{{"id":"ssh:ws-alt","label":"workstation-imrl","target":"workstation-imrl","session":"default","enabled":false,"selected":false}}]'
+  exit 0
+fi
+if [ "$1" = "machine" ] && [ "$2" = "status" ]; then
+  printf '%s\\n' '[{{"id":"ssh:ws","label":"workstation","target":"workstation","session":"default","enabled":true,"status":"ready","error":""}},{{"id":"ssh:ws-alt","label":"workstation-imrl","target":"workstation-imrl","session":"default","enabled":false,"status":"disabled","error":""}}]'
+  exit 0
+fi
+printf '%s\\n' "$*" >> "{herdr_log}"
+exit 0
+''',
+        encoding="utf-8",
+    )
+    stub_herdr.chmod(0o755)
+    (herdr_home / ".local/bin").mkdir(parents=True, exist_ok=True)
+    (herdr_home / ".local/bin/herdr").symlink_to(stub_herdr)
+    (herdr_home / ".config/herdr").mkdir(parents=True, exist_ok=True)
+    (herdr_home / ".config/herdr/plugins.json").write_text(
+        json.dumps([
+            {
+                "plugin_id": "dotfiles.herdr-nav",
+                "version": "0.2.0",
+                "enabled": True,
+                "panes": [{"id": "scrollback", "placement": "overlay"}],
+            }
+        ]),
+        encoding="utf-8",
+    )
+    herdr_env = {
+        **env,
+        "HOME": str(herdr_home),
+        "XDG_CONFIG_HOME": str(herdr_home / ".config"),
+        "XDG_STATE_HOME": str(herdr_home / ".local/state"),
+        "XDG_DATA_HOME": str(herdr_home / ".local/share"),
+        "PATH": f"{herdr_stub_dir}{os.pathsep}{env['PATH']}",
+    }
+
+    hs_res = subprocess.run([*CMD, "herdr", "status", "--json"], env=herdr_env, text=True, capture_output=True, check=True)
+    hs_rep = json.loads(hs_res.stdout)
+    assert hs_rep["machine"] == "laptop" and hs_rep["probed"] is False, hs_rep
+    assert hs_rep["declared"] == ["workstation", "imrl"], hs_rep
+    assert [e["name"] for e in hs_rep["entries"]] == ["workstation", "imrl", "workstation-imrl"], hs_rep
+    assert hs_rep["entries"][0]["saved"] is True and hs_rep["entries"][0]["enabled"] is True
+    assert hs_rep["entries"][1]["saved"] is False and hs_rep["entries"][1]["declared"] is True
+    assert hs_rep["entries"][2]["saved"] is True and hs_rep["entries"][2]["declared"] is False
+    assert hs_rep["health"]["local_bin_symlink_ok"] is True and hs_rep["health"]["plugin_scrollback_overlay"] is True
+
+    hp_res = subprocess.run([*CMD, "herdr", "status", "-p", "--json"], env=herdr_env, text=True, capture_output=True, check=True)
+    hp_rep = json.loads(hp_res.stdout)
+    assert hp_rep["probed"] is True and hp_rep["entries"][0]["probe_status"] == "ready", hp_rep
+
+    hsync_dry = subprocess.run([*CMD, "herdr", "sync", "--dry-run"], env=herdr_env, text=True, capture_output=True, check=True)
+    assert "imrl" in hsync_dry.stdout and "herdr machine add imrl --label imrl" in hsync_dry.stdout, hsync_dry.stdout
+
+    herdr_log.write_text("", encoding="utf-8")
+    subprocess.run([*CMD, "herdr", "enable", "workstation-imrl"], env=herdr_env, text=True, capture_output=True, check=True)
+    subprocess.run([*CMD, "herdr", "disable", "workstation"], env=herdr_env, text=True, capture_output=True, check=True)
+    rm_no_yes = subprocess.run(
+        [*CMD, "herdr", "remove", "workstation"],
+        env=herdr_env,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert rm_no_yes.returncode != 0 and "--yes" in rm_no_yes.stderr, rm_no_yes
+    subprocess.run([*CMD, "herdr", "remove", "workstation", "-y"], env=herdr_env, text=True, capture_output=True, check=True)
+    assert herdr_log.read_text(encoding="utf-8").splitlines() == [
+        "machine enable ssh:ws-alt",
+        "machine disable ssh:ws",
+        "machine remove ssh:ws",
+    ], herdr_log.read_text(encoding="utf-8")
+
+    hcomp = subprocess.run([*CMD, "__complete", "herdr-machines"], env=herdr_env, text=True, capture_output=True, check=True)
+    assert "workstation:" in hcomp.stdout and "imrl:" in hcomp.stdout, hcomp.stdout
     vpn_stub_dir = home / "vpn-stubs"
     vpn_stub_dir.mkdir()
     (vpn_stub_dir / "nmcli").write_text("#!/bin/sh\nexit 1\n")

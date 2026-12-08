@@ -3,7 +3,9 @@ use crate::network::{
     format_bytes, format_ms, format_rate, mask_sensitive_addr, semantic_route_label,
     tunnel_is_running_or_retrying, tunnel_state_label,
 };
-use crate::tui::app::{AGENT_NAMES, App, HostControlKind, NetworkItemKind, Tab};
+use crate::tui::app::{
+    AGENT_NAMES, App, HostControlKind, MachineItemKind, NetworkItemKind, Tab,
+};
 use crate::tui::theme::{TuiTheme, parse_hex};
 use crate::ui::{clean_mode, clean_sbc_route};
 use ratatui::Frame;
@@ -1451,17 +1453,28 @@ fn render_toolchain(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect
 
 fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let p = ctx.p;
-    let (left, right) = split_workspace(frame, ctx, area, 36);
+    let g = app.glyphs;
+    let (left, right) = split_workspace(frame, ctx, area, 40);
     let (lhdr, lbody) = split_pane_header(left);
 
-    render_pane_header(
-        frame,
-        ctx,
-        lhdr,
-        "MACHINES",
-        &format!("{} profiles", app.machine_names.len()),
-        true,
-    );
+    let fed_count = app
+        .machine_items
+        .iter()
+        .filter(|k| k.is_federation())
+        .count();
+    let prof_count = app
+        .machine_items
+        .iter()
+        .filter(|k| !k.is_federation())
+        .count();
+    let right_hint = if app.herdr_probe_in_flight {
+        format!("{} probing", SPINNER[app.tick % SPINNER.len()])
+    } else if fed_count > 0 {
+        format!("{fed_count} herdr · {prof_count} profiles")
+    } else {
+        format!("{prof_count} profiles")
+    };
+    render_pane_header(frame, ctx, lhdr, "MACHINES", &right_hint, true);
 
     let current = app
         .snapshot
@@ -1472,40 +1485,131 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
         .as_deref()
         .unwrap_or("");
 
-    let items: Vec<ListItem> = app
-        .machine_names
-        .iter()
-        .map(|name| {
-            let is_cur = name == current;
-            let spec = app.snapshot.data.as_ref().and_then(|d| d.machines.get(name));
-            let count = spec.map(|m| m.bundles.len()).unwrap_or(0);
-            let is_virtual = spec.map(|m| m.is_virtual).unwrap_or(false);
-            let mut spans = vec![
-                Span::styled(
-                    if is_cur { format!(" {} ", app.glyphs.star) } else { "   ".to_string() },
-                    Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{name:<13}"),
-                    Style::default()
-                        .fg(if is_virtual { p.fg } else { p.fg_bright })
-                        .add_modifier(if is_virtual { Modifier::empty() } else { Modifier::BOLD }),
-                ),
-            ];
-            if is_virtual {
-                spans.push(Span::styled("virtual · ", Style::default().fg(p.info)));
-            }
-            spans.push(Span::styled(
-                format!("{count} bundles"),
-                Style::default().fg(p.fg),
+    let row_w = (lbody.width as usize).saturating_sub(1);
+    let has_fed = fed_count > 0;
+    let has_prof = prof_count > 0;
+    let prof_top_gap = has_fed && has_prof && app.machine_items.len() + 4 <= lbody.height as usize;
+
+    let make_group_header = |label: &str, top_gap: bool| -> ListItem<'static> {
+        let prefix = format!(" {label} ");
+        let rule_len = row_w.saturating_sub(display_width(&prefix) + 1);
+        let hdr_line = Line::from(vec![
+            Span::styled(
+                prefix,
+                Style::default().fg(p.info).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("─".repeat(rule_len), Style::default().fg(p.border)),
+        ]);
+        if top_gap {
+            ListItem::new(vec![Line::raw(""), hdr_line])
+        } else {
+            ListItem::new(vec![hdr_line])
+        }
+    };
+
+    let mut items: Vec<ListItem> = Vec::with_capacity(app.machine_items.len() + 2);
+    let mut selected_visual_idx: Option<usize> = None;
+    let mut emitted_fed = false;
+    let mut emitted_prof = false;
+
+    for (idx, kind) in app.machine_items.iter().enumerate() {
+        if kind.is_federation() && !emitted_fed {
+            items.push(make_group_header("HERDR FEDERATION", false));
+            emitted_fed = true;
+        } else if !kind.is_federation() && !emitted_prof {
+            items.push(make_group_header(
+                "MACHINE PROFILES",
+                emitted_fed && prof_top_gap,
             ));
-            ListItem::new(Line::from(spans))
-        })
-        .collect();
+            emitted_prof = true;
+        }
+        if idx == app.machine_idx {
+            selected_visual_idx = Some(items.len());
+        }
+
+        match kind {
+            MachineItemKind::HerdrFederation(key) => {
+                if let Some(entry) = app.snapshot.herdr.entries.iter().find(|e| &e.key == key) {
+                    let (icon, col, state_lbl) = if !entry.saved {
+                        ("+", p.warn, "not added".to_string())
+                    } else if !entry.enabled {
+                        (g.off, p.border, "disabled".to_string())
+                    } else if let Some(st) = entry.probe_status.as_deref() {
+                        match st {
+                            "ready" | "connected" | "online" | "ok" => (g.on, p.ok, st.to_string()),
+                            "disabled" => (g.off, p.border, st.to_string()),
+                            _ => (g.warn, p.warn, st.to_string()),
+                        }
+                    } else {
+                        (g.on, p.ok, "enabled".to_string())
+                    };
+                    let origin = if entry.declared { "declared" } else { "extra" };
+                    let name_w = 14usize;
+                    let name_col = pad_to_width(&entry.name, name_w);
+                    let mut spans = vec![
+                        Span::styled(
+                            format!(" {icon} "),
+                            Style::default().fg(col).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{name_col} "),
+                            Style::default()
+                                .fg(if entry.saved && !entry.enabled {
+                                    p.fg
+                                } else {
+                                    p.fg_bright
+                                })
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(format!("{state_lbl:<10}"), Style::default().fg(col)),
+                        Span::styled(format!(" {origin}"), Style::default().fg(p.info)),
+                    ];
+                    if entry.selected {
+                        spans.push(Span::styled(" ★", Style::default().fg(p.accent)));
+                    }
+                    items.push(ListItem::new(Line::from(spans)));
+                }
+            }
+            MachineItemKind::Profile(name) => {
+                let is_cur = name == current;
+                let spec = app.snapshot.data.as_ref().and_then(|d| d.machines.get(name));
+                let count = spec.map(|m| m.bundles.len()).unwrap_or(0);
+                let is_virtual = spec.map(|m| m.is_virtual).unwrap_or(false);
+                let mut spans = vec![
+                    Span::styled(
+                        if is_cur {
+                            format!(" {} ", g.star)
+                        } else {
+                            "   ".to_string()
+                        },
+                        Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{name:<13}"),
+                        Style::default()
+                            .fg(if is_virtual { p.fg } else { p.fg_bright })
+                            .add_modifier(if is_virtual {
+                                Modifier::empty()
+                            } else {
+                                Modifier::BOLD
+                            }),
+                    ),
+                ];
+                if is_virtual {
+                    spans.push(Span::styled("virtual · ", Style::default().fg(p.info)));
+                }
+                spans.push(Span::styled(
+                    format!("{count} bundles"),
+                    Style::default().fg(p.fg),
+                ));
+                items.push(ListItem::new(Line::from(spans)));
+            }
+        }
+    }
 
     let mut state = ListState::default();
-    if !app.machine_names.is_empty() {
-        state.select(Some(app.machine_idx));
+    if let Some(vis) = selected_visual_idx {
+        state.select(Some(vis));
     }
     let list = List::new(items)
         .style(ctx.base_style())
@@ -1514,53 +1618,148 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
     frame.render_stateful_widget(list, lbody, &mut state);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let title = if let Some(name) = app.machine_names.get(app.machine_idx)
-        && let Some(spec) = app.snapshot.data.as_ref().and_then(|d| d.machines.get(name))
-    {
-        lines.push(kv("Machine", name, p));
-        lines.push(kv(
-            "Kind",
-            if spec.is_virtual {
-                "virtual / CI profile"
+    let title = match app.machine_items.get(app.machine_idx) {
+        Some(MachineItemKind::HerdrFederation(key)) => {
+            if let Some(entry) = app.snapshot.herdr.entries.iter().find(|e| &e.key == key) {
+                lines.push(section_heading("Herdr SSH Federation", p));
+                lines.push(kv("Label", &entry.name, p));
+                lines.push(kv("SSH Target", &entry.target, p));
+                lines.push(kv("Remote Session", &entry.session, p));
+                lines.push(kv(
+                    "Origin",
+                    if entry.declared {
+                        "declared in machines.toml (herdrMachines)"
+                    } else {
+                        "manual / extra saved machine"
+                    },
+                    p,
+                ));
+                let state_desc = if !entry.saved {
+                    "not added (press Space to add, or s to sync all)"
+                } else if entry.enabled {
+                    "saved · enabled"
+                } else {
+                    "saved · disabled (preserved by sync)"
+                };
+                lines.push(kv("State", state_desc, p));
+                if let Some(id) = &entry.profile_id {
+                    lines.push(kv("Profile ID", id, p));
+                }
+                if entry.selected {
+                    lines.push(kv("Client Focus", "currently selected endpoint", p));
+                }
+                if let Some(st) = &entry.probe_status {
+                    lines.push(kv("Reachability", st, p));
+                } else if entry.saved {
+                    lines.push(kv("Reachability", "not probed (press p to probe)", p));
+                }
+                if let Some(err) = &entry.probe_error {
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("{:<16} ", "Probe Error"), Style::default().fg(p.fg)),
+                        Span::styled(err.clone(), Style::default().fg(p.warn)),
+                    ]));
+                }
+
+                let h = &app.snapshot.herdr.health;
+                lines.push(Line::raw(""));
+                lines.push(section_heading("Local Herdr Health", p));
+                lines.push(kv(
+                    "~/.local/bin",
+                    if h.local_bin_symlink_ok {
+                        h.local_bin_target
+                            .as_deref()
+                            .unwrap_or("ok (executable)")
+                    } else {
+                        "missing or broken (run dotfiles sync)"
+                    },
+                    p,
+                ));
+                lines.push(kv(
+                    "Nav/SB Plugin",
+                    if h.plugin_linked && h.plugin_enabled && h.plugin_scrollback_overlay {
+                        "dotfiles.herdr-nav enabled (overlay ready)"
+                    } else if !h.plugin_linked {
+                        "not linked (run dotfiles sync)"
+                    } else if !h.plugin_enabled {
+                        "disabled"
+                    } else {
+                        "outdated (run dotfiles sync)"
+                    },
+                    p,
+                ));
+
+                if let Some(spec) = app
+                    .snapshot
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.machines.get(&entry.target))
+                {
+                    lines.push(Line::raw(""));
+                    lines.push(section_heading("Peer Machine Profile", p));
+                    lines.push(kv("Role", &spec.description, p));
+                    lines.push(kv("Sudo", if spec.sudo { "yes" } else { "no (rootless)" }, p));
+                    lines.push(kv("Bundles", &spec.bundles.join(" · "), p));
+                    if !spec.docs.is_empty() {
+                        lines.push(kv("Encrypted Doc", &spec.docs, p));
+                    }
+                }
+                format!("HERDR · {}", entry.name.to_ascii_uppercase())
             } else {
-                "physical / managed host"
-            },
-            p,
-        ));
-        lines.push(kv("Role", &spec.description, p));
-        lines.push(kv("Sudo", if spec.sudo { "yes" } else { "no (rootless)" }, p));
-        if !spec.tunnels.is_empty() {
-            lines.push(kv("Tunnels", &spec.tunnels.join(" · "), p));
+                "HERDR FEDERATION".to_string()
+            }
         }
-        if !spec.docs.is_empty() {
-            lines.push(kv("Encrypted Doc", &spec.docs, p));
-        }
-        lines.push(Line::raw(""));
-        lines.push(section_heading("Selected Bundles", p));
-        lines.push(Line::from(Span::styled(
-            if spec.bundles.is_empty() {
-                "(none)".to_string()
+        Some(MachineItemKind::Profile(name)) => {
+            if let Some(spec) = app.snapshot.data.as_ref().and_then(|d| d.machines.get(name)) {
+                lines.push(kv("Machine", name, p));
+                lines.push(kv(
+                    "Kind",
+                    if spec.is_virtual {
+                        "virtual / CI profile"
+                    } else {
+                        "physical / managed host"
+                    },
+                    p,
+                ));
+                lines.push(kv("Role", &spec.description, p));
+                lines.push(kv("Sudo", if spec.sudo { "yes" } else { "no (rootless)" }, p));
+                if !spec.tunnels.is_empty() {
+                    lines.push(kv("Tunnels", &spec.tunnels.join(" · "), p));
+                }
+                if !spec.herdr_machines.is_empty() {
+                    lines.push(kv("Herdr Peers", &spec.herdr_machines.join(" · "), p));
+                }
+                if !spec.docs.is_empty() {
+                    lines.push(kv("Encrypted Doc", &spec.docs, p));
+                }
+                lines.push(Line::raw(""));
+                lines.push(section_heading("Selected Bundles", p));
+                lines.push(Line::from(Span::styled(
+                    if spec.bundles.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        spec.bundles.join(" · ")
+                    },
+                    Style::default().fg(p.vcs),
+                )));
+                if !spec.pixi.cache_dir.is_empty() || !spec.pixi.detached_environments.is_empty() {
+                    lines.push(Line::raw(""));
+                    lines.push(section_heading("Pixi Relocations (RW in agent-jail)", p));
+                    if !spec.pixi.cache_dir.is_empty() {
+                        lines.push(kv("cacheDir", &spec.pixi.cache_dir, p));
+                    }
+                    if !spec.pixi.detached_environments.is_empty() {
+                        lines.push(kv("detachedEnvs", &spec.pixi.detached_environments, p));
+                    }
+                    if !spec.pixi.repodata_dir.is_empty() {
+                        lines.push(kv("repodataDir", &spec.pixi.repodata_dir, p));
+                    }
+                }
+                format!("PROFILE · {}", name.to_ascii_uppercase())
             } else {
-                spec.bundles.join(" · ")
-            },
-            Style::default().fg(p.vcs),
-        )));
-        if !spec.pixi.cache_dir.is_empty() || !spec.pixi.detached_environments.is_empty() {
-            lines.push(Line::raw(""));
-            lines.push(section_heading("Pixi Relocations (RW in agent-jail)", p));
-            if !spec.pixi.cache_dir.is_empty() {
-                lines.push(kv("cacheDir", &spec.pixi.cache_dir, p));
-            }
-            if !spec.pixi.detached_environments.is_empty() {
-                lines.push(kv("detachedEnvs", &spec.pixi.detached_environments, p));
-            }
-            if !spec.pixi.repodata_dir.is_empty() {
-                lines.push(kv("repodataDir", &spec.pixi.repodata_dir, p));
+                "MACHINE PROFILE".to_string()
             }
         }
-        format!("PROFILE · {}", name.to_ascii_uppercase())
-    } else {
-        "MACHINE PROFILE".to_string()
+        None => "MACHINE PROFILE".to_string(),
     };
 
     render_inspector_panel(frame, app, ctx, right, &title, lines);
@@ -3199,13 +3398,37 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                 ("?", "help"),
                 ("q", "quit"),
             ],
-            Tab::Machines => &[
-                ("j/k", "select"),
-                ("1-7", "tabs"),
-                ("r", "refresh"),
-                ("?", "help"),
-                ("q", "quit"),
-            ],
+            Tab::Machines => {
+                dynamic_pairs.push(("j/k", "select"));
+                if let Some(entry) = app.selected_herdr_entry() {
+                    if !entry.saved {
+                        dynamic_pairs.push(("Space", "add"));
+                        dynamic_pairs.push(("s", "sync"));
+                    } else {
+                        dynamic_pairs.push((
+                            "Space",
+                            if entry.enabled { "disable" } else { "enable" },
+                        ));
+                        dynamic_pairs.push(("p", "probe"));
+                        dynamic_pairs.push(("R", "reconnect"));
+                        dynamic_pairs.push(("s", "sync"));
+                        dynamic_pairs.push(("x", "remove"));
+                    }
+                } else {
+                    if !app.snapshot.herdr.declared.is_empty() {
+                        dynamic_pairs.push(("s", "sync"));
+                    }
+                    if app.snapshot.herdr.entries.iter().any(|e| e.saved) {
+                        dynamic_pairs.push(("p", "probe"));
+                    }
+                }
+                dynamic_pairs.extend_from_slice(&[
+                    ("r", "refresh"),
+                    ("?", "help"),
+                    ("q", "quit"),
+                ]);
+                &dynamic_pairs
+            }
         }
     };
 
@@ -3267,6 +3490,7 @@ fn render_help_modal(frame: &mut Frame, ctx: RenderCtx, area: Rect) {
         kv("Enter / x / S", "Agents: jail dry-run / skills", p),
         kv("U / u / f", "Toolchain: upgrade dry-run / fetch outdated / fetch sync", p),
         kv("Enter / p", "Themes: apply selected theme / dry-run diff", p),
+        kv("Space / s / p / R", "Machines: add or toggle / sync / probe / reconnect (x: remove)", p),
         kv("? / Esc / q", "Close help / Clear filter / Quit", p),
     ];
     let modal = Paragraph::new(lines)
