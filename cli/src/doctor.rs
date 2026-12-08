@@ -671,7 +671,16 @@ fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
         let jail_str = jail_bin.to_string_lossy().into_owned();
         let (rc, _, _) = run_capture(
             "python3",
-            &[&jail_str, "--force", "--backend", "landlock", "--", "/bin/true"],
+            &[
+                &jail_str,
+                "--force",
+                "--workspace",
+                "/tmp",
+                "--backend",
+                "landlock",
+                "--",
+                "/bin/true",
+            ],
         );
         if rc == 0 {
             jail_backends.push("landlock".to_string());

@@ -468,6 +468,28 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         assert "ARGS=pair --relay https://alias.example.com --token alias-tok" in alias_pair.stdout, alias_pair.stdout
         xdg_alias_dir.unlink()
 
+        # 4d) Hard-linked legacy XDG entry in a genuinely distinct directory must be unlinked
+        #     alongside canonical relay.url by `relay --clear` so next `relay`/`pair` stays clean.
+        xdg_legacy_relay.parent.mkdir(parents=True, exist_ok=True)
+        os.link(relay_cfg, xdg_legacy_relay)
+        subprocess.run(
+            [*CMD, "network", "alma", "relay", "--clear"],
+            env=xdg_ws_env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert not relay_cfg.exists(), "relay --clear must remove canonical relay.url"
+        assert not xdg_legacy_relay.exists(), "relay --clear must also unlink hard-linked legacy XDG entry"
+        post_clear_relay = subprocess.run(
+            [*CMD, "network", "alma", "relay"],
+            env=xdg_ws_env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert "unconfigured" in post_clear_relay.stdout, post_clear_relay.stdout
+
         # 5) Malformed operator relay.url must also fail closed rather than falling back to default relay.
         relay_cfg.write_text("ftp://invalid-relay.example.com\n", encoding="utf-8")
         malformed_pair = subprocess.run(

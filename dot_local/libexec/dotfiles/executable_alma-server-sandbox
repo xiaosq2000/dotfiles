@@ -566,6 +566,7 @@ def collect_plan(
     jail = policy.get("jail") or {}
 
     alma_data_dir = home / ALMA_OWN_DATA_REL
+    alma_data_real = Path(os.path.realpath(alma_data_dir))
     alma_port = env["ALMA_PORT"]
     herdr_socket = Path(env["HERDR_SOCKET_PATH"])
     home_real = Path(os.path.realpath(home))
@@ -585,6 +586,17 @@ def collect_plan(
 
     def is_hidden_by_wiped_root(candidate: Path) -> bool:
         return any(_path_is_under(candidate, root) and candidate != root for root in already_wiped_roots)
+
+    def check_not_overlapping_data_dir(candidate: Path, origin: Path) -> None:
+        if (
+            _path_is_under(candidate, alma_data_dir)
+            or _path_is_under(alma_data_dir, candidate)
+            or _path_is_under(candidate, alma_data_real)
+            or _path_is_under(alma_data_real, candidate)
+        ):
+            raise SystemExit(
+                f"alma-server-sandbox: refusing policy secret {origin} overlapping writable Alma data directory {alma_data_dir}"
+            )
 
     secret_source_paths: list[Path] = []
     masked_dir_rels = [
@@ -618,63 +630,109 @@ def collect_plan(
                 if child.is_dir() and not child.is_symlink() and child.name in public_dirs:
                     continue
                 secret_source_paths.append(child)
-        except OSError:
-            pass
-
-    # Walk existing non-symlink masked directories to catch nested symlinks pointing outside $HOME.
-    nested_secret_symlinks: list[Path] = []
-    for rel in masked_dir_rels:
-        lex_dir = home / rel
-        if lex_dir.is_dir() and not lex_dir.is_symlink():
-            for walk_root, dirnames, filenames in os.walk(lex_dir, followlinks=False):
-                root_p = Path(walk_root)
-                for name in [*dirnames, *filenames]:
-                    cand = root_p / name
-                    if cand.is_symlink():
-                        nested_secret_symlinks.append(cand)
+        except OSError as exc:
+            raise SystemExit(
+                f"alma-server-sandbox: cannot inspect secret directory {ssh_dir}: {exc}"
+            ) from exc
 
     configured_secret_paths: list[Path] = []
     external_masked_dirs: list[Path] = []
     external_masked_files: list[Path] = []
-    for lex in [*secret_source_paths, *nested_secret_symlinks]:
-        configured_secret_paths.append(lex)
+    dir_queue: list[Path] = []
+    visited_dirs: set[tuple[int, int]] = set()
+    scanned_entries = 0
+    max_secret_scan_entries = 10000
+
+    def inspect_secret_entry(lex_path: Path) -> None:
+        check_not_overlapping_data_dir(lex_path, lex_path)
+        configured_secret_paths.append(lex_path)
         try:
-            real = Path(os.path.realpath(lex))
-        except OSError:
-            real = None
-        if real is None:
-            continue
-        if real != lex:
-            configured_secret_paths.append(real)
-        if is_hidden_by_wiped_root(real):
-            continue
-        # Target resolves outside $HOME and outside every tmpfs-wiped root; it would
-        # remain readable via `--ro-bind / /` unless explicitly masked or refused.
-        if (
-            real in CRITICAL_SYSTEM_PATHS
-            or _path_is_under(home, real)
-            or _path_is_under(home_real, real)
-            or _path_is_under(alma_bin_path, real)
-            or _path_is_under(alma_bin_real, real)
-            or _path_is_under(herdr_socket, real)
-        ):
-            raise SystemExit(
-                f"alma-server-sandbox: refusing policy secret symlink resolving to critical path {real}"
-            )
-        try:
-            st = os.lstat(real)
+            real = Path(os.path.realpath(lex_path))
         except OSError as exc:
             raise SystemExit(
-                f"alma-server-sandbox: refusing dangling external policy secret target {real}"
+                f"alma-server-sandbox: cannot resolve policy secret path {lex_path}: {exc}"
             ) from exc
-        if stat.S_ISDIR(st.st_mode):
-            external_masked_dirs.append(real)
-        elif stat.S_ISREG(st.st_mode):
-            external_masked_files.append(real)
-        else:
+        check_not_overlapping_data_dir(real, lex_path)
+        if real != lex_path:
+            configured_secret_paths.append(real)
+        if not is_hidden_by_wiped_root(real):
+            # Target resolves outside $HOME and outside every tmpfs-wiped root; it would
+            # remain readable via `--ro-bind / /` unless explicitly masked or refused.
+            if (
+                real in CRITICAL_SYSTEM_PATHS
+                or _path_is_under(home, real)
+                or _path_is_under(home_real, real)
+                or _path_is_under(alma_bin_path, real)
+                or _path_is_under(alma_bin_real, real)
+                or _path_is_under(herdr_socket, real)
+            ):
+                raise SystemExit(
+                    f"alma-server-sandbox: refusing policy secret symlink resolving to critical path {real}"
+                )
+            try:
+                st = os.lstat(real)
+            except OSError as exc:
+                raise SystemExit(
+                    f"alma-server-sandbox: refusing dangling external policy secret target {real}"
+                ) from exc
+            if stat.S_ISDIR(st.st_mode):
+                external_masked_dirs.append(real)
+            elif stat.S_ISREG(st.st_mode):
+                external_masked_files.append(real)
+            else:
+                raise SystemExit(
+                    f"alma-server-sandbox: refusing special-file external policy secret target {real}"
+                )
+        if os.path.lexists(lex_path):
+            try:
+                st_real = os.lstat(real)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise SystemExit(
+                    f"alma-server-sandbox: cannot inspect policy secret target {real}: {exc}"
+                ) from exc
+            if stat.S_ISDIR(st_real.st_mode):
+                dir_queue.append(real)
+
+    for src_path in secret_source_paths:
+        inspect_secret_entry(src_path)
+
+    # Recursively inspect every reachable secret directory (including symlinked
+    # directories) so nested symlinks pointing to secondary external locations
+    # or into ALMA_DATA_DIR are always caught, failing closed if unreadable.
+    while dir_queue:
+        cur_dir = dir_queue.pop(0)
+        try:
+            st_dir = os.lstat(cur_dir)
+        except OSError as exc:
             raise SystemExit(
-                f"alma-server-sandbox: refusing special-file external policy secret target {real}"
+                f"alma-server-sandbox: refusing secret directory layout that cannot be inspected at {cur_dir}: {exc}"
+            ) from exc
+        if not stat.S_ISDIR(st_dir.st_mode):
+            continue
+        dir_key = (st_dir.st_dev, st_dir.st_ino)
+        if dir_key in visited_dirs:
+            continue
+        visited_dirs.add(dir_key)
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = list(it)
+        except OSError as exc:
+            raise SystemExit(
+                f"alma-server-sandbox: refusing secret directory layout that cannot be fully inspected at {cur_dir}: {exc}"
+            ) from exc
+        scanned_entries += len(entries)
+        if scanned_entries > max_secret_scan_entries:
+            raise SystemExit(
+                f"alma-server-sandbox: secret directory scan limit exceeded while inspecting {cur_dir}"
             )
+        for entry in entries:
+            entry_path = Path(entry.path)
+            if entry.is_symlink():
+                inspect_secret_entry(entry_path)
+            elif entry.is_dir(follow_symlinks=False):
+                dir_queue.append(entry_path)
 
     # Collect existing non-symlink allowlisted read-only subtrees under $HOME,
     # excluding any subtree that overlaps a configured secret path (lexical or

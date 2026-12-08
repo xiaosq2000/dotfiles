@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -291,22 +292,122 @@ class ChezmoiChecks(unittest.TestCase):
             self.assertNotIn("disabled retired dotfiles ssh listener", laptop_rendered)
 
             # Verify laptop manifest includes deterministic `# logind-sha256:` matching doctor.rs,
-            # that the pre-install pending manifest on a fresh host does NOT claim un-installed
-            # desired paths before installation, and that retiring a logind drop-in still retries
-            # SIGHUP when the old manifest carries `# logind-sha256:`.
-            m_pre_pending = re.search(
-                r"cat <<'DOTFILES_MANIFEST_PENDING_EOF' >\"\$manifest_pending_tmp\"\n(.*?)\nDOTFILES_MANIFEST_PENDING_EOF",
-                laptop_rendered,
-                re.DOTALL,
+            # that the pre-install working manifest on a fresh host initializes from the existing
+            # manifest (never claiming un-installed desired paths before installation), that each
+            # installed file is recorded immediately so a mid-run failure (e.g. `systemctl daemon-reload`)
+            # preserves ownership for later deselection/pruning, and that retiring a logind drop-in retries SIGHUP.
+            self.assertIn("printf '# logind-sha256: pending\\n'", laptop_rendered)
+            self.assertIn("record_manifest_add '/etc/systemd/logind.conf.d/10-dotfiles-lid.conf'", laptop_rendered)
+            self.assertLess(
+                laptop_rendered.index("printf '# logind-sha256: pending\\n'"),
+                laptop_rendered.index("record_manifest_add '/etc/systemd/logind.conf.d/10-dotfiles-lid.conf'"),
             )
-            self.assertIsNotNone(m_pre_pending, "laptop pre-install pending manifest heredoc missing")
-            pre_pending_lines = [ln.strip() for ln in m_pre_pending.group(1).splitlines() if ln.strip()]
-            self.assertEqual(
-                pre_pending_lines,
-                ["# Managed by dotfiles (chezmoi system/)", "# logind-sha256: pending"],
-                pre_pending_lines,
+
+            # Live mid-run crash test: execute laptop_rendered up to a failing `systemctl daemon-reload`,
+            # confirm 10-dotfiles-lid.conf was recorded immediately in the manifest with pending HUP,
+            # then deselect laptop (render workstation) and verify 10-dotfiles-lid.conf is pruned + HUPed.
+            crash_root = root / "crash-root"
+            crash_stub = root / "crash-stub-bin"
+            crash_root.mkdir()
+            crash_stub.mkdir()
+            crash_manifest = root / "crash-laptop-manifest"
+            crash_laptop_override = {
+                "machine": "laptop",
+                "system_policy": {
+                    "manifest_path": str(crash_manifest),
+                    "allowed_prune_prefixes": [],
+                    "superseded_files": [],
+                    "test_root_prefix": str(crash_root),
+                },
+            }
+            crash_rendered = subprocess.check_output(
+                [
+                    "chezmoi", "--source", str(ROOT), "--no-tty",
+                    "--override-data", json.dumps(crash_laptop_override),
+                    "execute-template", "--file",
+                    str(ROOT / ".chezmoiscripts/run_after_80-system-files.sh.tmpl"),
+                ],
+                text=True,
             )
-            self.assertIn("DOTFILES_MANIFEST_POST_INSTALL_EOF", laptop_rendered)
+            real_install = shutil.which("install") or "/usr/bin/install"
+            (crash_stub / "sudo").write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "-n" ]; then shift; fi\n'
+                'if [ "$1" = "true" ]; then exit 0; fi\n'
+                'if [ "$1" = "install" ]; then\n'
+                "  shift\n"
+                "  mode=0644; src=''; dst=''\n"
+                "  while [ $# -gt 0 ]; do\n"
+                '    case "$1" in\n'
+                '      -D) shift ;;\n'
+                '      -o|-g) shift 2 ;;\n'
+                '      -m) mode="$2"; shift 2 ;;\n'
+                '      *) if [ -z "$src" ]; then src="$1"; else dst="$1"; fi; shift ;;\n'
+                "    esac\n"
+                "  done\n"
+                f'  case "$dst" in\n'
+                f'    {str(root)}/*) target="$dst" ;;\n'
+                f'    *) target={str(crash_root)!r}"$dst" ;;\n'
+                "  esac\n"
+                f'  exec {real_install!r} -D -m "$mode" "$src" "$target"\n'
+                "fi\n"
+                'exec "$@"\n',
+                encoding="utf-8",
+            )
+            (crash_stub / "sudo").chmod(0o755)
+            (crash_stub / "dpkg-query").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            (crash_stub / "dpkg-query").chmod(0o755)
+            (crash_stub / "cc").write_text(
+                '#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do\n'
+                '  if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi\n'
+                'done\n[ -n "$out" ] && : > "$out"\nexit 0\n',
+                encoding="utf-8",
+            )
+            (crash_stub / "cc").chmod(0o755)
+            (crash_stub / "systemctl").write_text(
+                '#!/bin/sh\nif [ "$1" = "daemon-reload" ]; then exit 1; fi\nexit 0\n',
+                encoding="utf-8",
+            )
+            (crash_stub / "systemctl").chmod(0o755)
+            crash_env = {**os.environ, "PATH": f"{crash_stub}{os.pathsep}{os.environ.get('PATH', '')}"}
+            crash_run = subprocess.run(
+                ["sh", "-s"],
+                input=crash_rendered,
+                env=crash_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertNotEqual(crash_run.returncode, 0, "expected daemon-reload failure")
+            self.assertTrue((crash_root / "etc/systemd/logind.conf.d/10-dotfiles-lid.conf").is_file())
+            crash_manifest_txt = crash_manifest.read_text(encoding="utf-8")
+            self.assertIn("# logind-sha256: pending\n", crash_manifest_txt)
+            self.assertIn("/etc/systemd/logind.conf.d/10-dotfiles-lid.conf\n", crash_manifest_txt)
+
+            deselect_override = {
+                "machine": "workstation",
+                "system_policy": {
+                    "manifest_path": str(crash_manifest),
+                    "allowed_prune_prefixes": ["/etc/systemd/logind.conf.d/"],
+                    "superseded_files": [],
+                    "test_root_prefix": str(crash_root),
+                },
+            }
+            deselect_rendered = subprocess.check_output(
+                [
+                    "chezmoi", "--source", str(ROOT), "--no-tty",
+                    "--override-data", json.dumps(deselect_override),
+                    "execute-template", "--file",
+                    str(ROOT / ".chezmoiscripts/run_after_80-system-files.sh.tmpl"),
+                ],
+                text=True,
+            )
+            subprocess.run(["sh", "-n"], input=deselect_rendered, text=True, check=True)
+            subprocess.run(["shellcheck", "--severity=warning", "-"], input=deselect_rendered, text=True, check=True)
+            self.assertIn("sudo -n rm -f '/etc/systemd/logind.conf.d/10-dotfiles-lid.conf'", deselect_rendered)
+            self.assertIn("record_manifest_remove '/etc/systemd/logind.conf.d/10-dotfiles-lid.conf'", deselect_rendered)
+            self.assertIn("sudo -n systemctl kill --kill-who=main -s HUP systemd-logind.service", deselect_rendered)
+
             m_man = re.search(
                 r"cat <<'DOTFILES_MANIFEST_EOF' >\"\$manifest_tmp\"\n(.*?)\nDOTFILES_MANIFEST_EOF",
                 laptop_rendered,
@@ -590,6 +691,20 @@ class ChezmoiChecks(unittest.TestCase):
             self.assertIn("--user stop alma-server.service", sc_log.read_text(encoding="utf-8"))
             r7 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
             self.assertEqual(r7.strip(), "", f"expected empty converged off render, got:\n{r7}")
+
+            # 6) A symlink to a directory at user-units.state must be atomically replaced (mv -fT)
+            #    rather than moving the temp file inside the target directory.
+            dir_target = root / "state-dir-target"
+            dir_target.mkdir()
+            state_file.unlink()
+            state_file.symlink_to(dir_target)
+            r8 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
+            self.assertNotEqual(r8.strip(), "", "symlinked state_file must trigger reconciliation")
+            subprocess.run(["sh", "-s"], input=r8, env=env, text=True, check=True)
+            self.assertTrue(state_file.is_file() and not state_file.is_symlink())
+            self.assertEqual(list(dir_target.iterdir()), [], "mv must not drop temp files into symlink target dir")
+            r9 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
+            self.assertEqual(r9.strip(), "", f"expected empty render after replacing dir symlink, got:\n{r9}")
 
     def test_git_xdg_config(self):
         _run_script([sys.executable, str(TESTS / "check_git_difftastic.py")])

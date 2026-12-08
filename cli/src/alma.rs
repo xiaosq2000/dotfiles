@@ -540,12 +540,6 @@ fn same_directory_entry(a: &Path, b: &Path) -> bool {
     {
         return true;
     }
-    if let (Ok(la), Ok(lb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b))
-        && la.dev() == lb.dev()
-        && la.ino() == lb.ino()
-    {
-        return true;
-    }
     resolve_preserving_leaf(a) == resolve_preserving_leaf(b)
 }
 
@@ -2455,8 +2449,21 @@ Paired devices:
             RelayConfigState::Configured("https://alias2.example.com".to_string())
         );
 
+        // Hard-linked legacy XDG entry in a distinct directory is a separate directory entry:
+        // AlmaPaths must retain it so cleanup / `--clear` unlinks both entries completely.
+        fs::hard_link(&forced_alias_paths.relay_url_file, &xdg_legacy).unwrap();
+        let hardlink_paths = AlmaPaths::from_home_with_xdg(&base, Some(&custom_xdg));
+        assert_eq!(hardlink_paths.xdg_legacy_relay_url_file.as_deref(), Some(xdg_legacy.as_path()));
+        remove_legacy_relay_files(&hardlink_paths).unwrap();
+        assert!(!xdg_legacy.exists());
+        assert!(hardlink_paths.relay_url_file.is_file());
+        remove_file_if_present(&hardlink_paths.relay_url_file).unwrap();
+        assert_eq!(
+            inspect_operator_relay_config(&hardlink_paths),
+            RelayConfigState::Absent
+        );
+
         // Non-NotFound legacy stat error (ENOTDIR via regular file as parent) => Invalid.
-        fs::remove_file(&xdg_paths.relay_url_file).unwrap();
         fs::remove_dir_all(&xdg_paths.data_dir).unwrap();
         fs::write(&xdg_paths.data_dir, "not-a-directory\n").unwrap();
         assert!(matches!(

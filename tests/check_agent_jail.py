@@ -315,28 +315,50 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     )
     jail_mod = importlib.util.module_from_spec(jail_mod_spec)
     jail_mod_spec.loader.exec_module(jail_mod)
-    # Policy-aware --backend auto falls back to Landlock ABI v4+ when bwrap is setuid.
+    # Policy-aware --backend auto falls back to Landlock ABI v4+ when bwrap is setuid
+    # ONLY if the plan has no ro_overrides (.git/hooks, .git/config); otherwise it fails closed.
     assert (
         jail_mod.select_auto_backend(
-            {"blocked_tcp_ports": [23001]}, has_bwrap=True, is_setuid_bwrap=True, ll_abi=4
+            {"blocked_tcp_ports": [23001], "ro_overrides": []},
+            has_bwrap=True,
+            is_setuid_bwrap=True,
+            ll_abi=4,
         )
         == "landlock"
     )
     assert (
         jail_mod.select_auto_backend(
-            {"blocked_tcp_ports": [23001]}, has_bwrap=True, is_setuid_bwrap=False, ll_abi=4
-        )
-        == "bwrap"
-    )
-    assert (
-        jail_mod.select_auto_backend(
-            {"blocked_tcp_ports": [23001]}, has_bwrap=True, is_setuid_bwrap=False, ll_abi=3
+            {"blocked_tcp_ports": [23001], "ro_overrides": [ws / ".git/hooks"]},
+            has_bwrap=True,
+            is_setuid_bwrap=True,
+            ll_abi=4,
         )
         is None
     )
     assert (
         jail_mod.select_auto_backend(
-            {"blocked_tcp_ports": []}, has_bwrap=True, is_setuid_bwrap=True, ll_abi=0
+            {"blocked_tcp_ports": [23001], "ro_overrides": [ws / ".git/hooks"]},
+            has_bwrap=True,
+            is_setuid_bwrap=False,
+            ll_abi=4,
+        )
+        == "bwrap"
+    )
+    assert (
+        jail_mod.select_auto_backend(
+            {"blocked_tcp_ports": [23001], "ro_overrides": []},
+            has_bwrap=True,
+            is_setuid_bwrap=False,
+            ll_abi=3,
+        )
+        is None
+    )
+    assert (
+        jail_mod.select_auto_backend(
+            {"blocked_tcp_ports": [], "ro_overrides": [ws / ".git/hooks"]},
+            has_bwrap=True,
+            is_setuid_bwrap=True,
+            ll_abi=0,
         )
         == "bwrap"
     )
@@ -359,7 +381,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         policy_with_machine["jail"]["blocked_tcp_ports"] = [23001, blocked_port]
         (home / ".config/dotfiles/policy.json").write_text(json.dumps(policy_with_machine))
 
-    def assert_kernel_port_block(backend_name):
+    def assert_kernel_port_block(backend_name, workspace_dir=None):
         if not has_landlock_net:
             return
         probe_script = (
@@ -379,7 +401,20 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             "s2.close()\n"
             "print('ALLOWED_OK')\n"
         )
-        res = run_jail("--backend", backend_name, "--", sys.executable, "-c", probe_script)
+        if workspace_dir is not None:
+            res = run_jail(
+                "--workspace",
+                str(workspace_dir),
+                "--backend",
+                backend_name,
+                "--",
+                sys.executable,
+                "-c",
+                probe_script,
+                pass_workspace=False,
+            )
+        else:
+            res = run_jail("--backend", backend_name, "--", sys.executable, "-c", probe_script)
         assert res.returncode == 0, (backend_name, res.stdout, res.stderr)
         assert "BLOCKED_EACCES" in res.stdout and "ALLOWED_OK" in res.stdout, (backend_name, res.stdout)
 
@@ -419,30 +454,38 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             print("ok       agent-jail live bwrap enforcement passed")
 
         # 3. Live Landlock enforcement (when active in kernel).
-        probe_ll = run_jail("--backend", "landlock", "--", "/bin/true")
+        # Landlock must fail closed on Git checkouts that require ro_overrides (.git/hooks, .git/config).
+        ll_git_refuse = run_jail("--backend", "landlock", "--", "/bin/true")
+        assert ll_git_refuse.returncode != 0, "landlock must fail closed when ro_overrides (.git) are required"
+        assert "ro_overrides" in ll_git_refuse.stderr or ".git" in ll_git_refuse.stderr, ll_git_refuse
+
+        def run_ll(*args):
+            return run_jail("--workspace", str(alt_ws), "--backend", "landlock", *args, pass_workspace=False)
+
+        probe_ll = run_ll("--", "/bin/true")
         if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and probe_ll.returncode != 0:
             raise AssertionError(
                 f"DOTFILES_REQUIRE_BWRAP=1 requires live Landlock backend, got rc={probe_ll.returncode}: {probe_ll.stderr}"
             )
         if probe_ll.returncode == 0:
-            r = run_jail("--backend", "landlock", "--", "/bin/cat", str(home / ".ssh/id_ed25519"))
+            r = run_ll("--", "/bin/cat", str(home / ".ssh/id_ed25519"))
             assert r.returncode != 0 and "SECRET_SSH_KEY" not in r.stdout, r
-            r = run_jail("--backend", "landlock", "--", "/bin/cat", str(home / ".config/chezmoi/key.txt"))
+            r = run_ll("--", "/bin/cat", str(home / ".config/chezmoi/key.txt"))
             assert r.returncode != 0 and "SECRET_AGE_KEY" not in r.stdout, r
-            r = run_jail("--backend", "landlock", "--", "/bin/cat", str(home / ".secrets/private.txt"))
+            r = run_ll("--", "/bin/cat", str(home / ".secrets/private.txt"))
             assert r.returncode != 0 and "SECRET_STORE" not in r.stdout, r
-            r = run_jail("--backend", "landlock", "--", "/bin/cat", str(home / ".ssh/id_ed25519.pub"))
+            r = run_ll("--", "/bin/cat", str(home / ".ssh/id_ed25519.pub"))
             assert r.returncode == 0 and "AAAAC3PUBLIC" in r.stdout, r
-            r = run_jail("--backend", "landlock", "--", "/bin/sh", "-c", "echo ll > ll.txt")
-            assert r.returncode == 0 and (ws / "ll.txt").read_text() == "ll\n", r
-            r = run_jail("--backend", "landlock", "--", "/bin/sh", "-c", f"echo bad > {home / 'outside.txt'}")
+            r = run_ll("--", "/bin/sh", "-c", "echo ll > ll.txt")
+            assert r.returncode == 0 and (alt_ws / "ll.txt").read_text() == "ll\n", r
+            r = run_ll("--", "/bin/sh", "-c", f"echo bad > {home / 'outside.txt'}")
             assert r.returncode != 0, "landlock allowed write outside workspace"
             # Agent profile allows own auth while still blocking other agent auth under Landlock.
-            r = run_jail("--backend", "landlock", "--agent", "codex", "--", "/bin/cat", str(home / ".codex/auth.json"))
+            r = run_ll("--agent", "codex", "--", "/bin/cat", str(home / ".codex/auth.json"))
             assert r.returncode == 0 and "CODEX_AUTH" in r.stdout, r
-            r = run_jail("--backend", "landlock", "--agent", "codex", "--", "/bin/cat", str(home / ".pi/agent/auth.json"))
+            r = run_ll("--agent", "codex", "--", "/bin/cat", str(home / ".pi/agent/auth.json"))
             assert r.returncode != 0 and "PI_AUTH" not in r.stdout, r
-            assert_kernel_port_block("landlock")
+            assert_kernel_port_block("landlock", workspace_dir=alt_ws)
             print("ok       agent-jail live Landlock enforcement passed")
     finally:
         if blocked_srv is not None:
@@ -796,23 +839,53 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         assert ext_accepted == [True], ext_accepted
         assert (home / ".local/share/dotfiles/alma/highfd.ok").read_text() == "HERDR_TMP_OK"
 
-        # Resolved secret targets outside BOTH $HOME and tmpfs-covered roots must be
-        # explicitly masked (or refused if dangling) rather than exposed via `--ro-bind / /`.
-        ext_host_dir = next(
-            (
-                Path(cand)
-                for cand in ("/var/log", "/var/cache", "/opt")
-                if Path(cand).is_dir() and any(Path(cand).iterdir())
-            ),
-            None,
+        # Resolved secret targets outside BOTH $HOME and tmpfs-covered roots (including
+        # nested symlinks inside a symlinked masked directory) must be masked, while
+        # un-inspectable directory layouts, dangling external targets, and targets overlapping
+        # writable ALMA_DATA_DIR must fail closed.
+        def find_external_dir_with_nested_symlink():
+            doc_root = Path("/usr/share/doc")
+            if not doc_root.is_dir():
+                return None, None
+            for entry in sorted(doc_root.iterdir()):
+                if not entry.is_dir() or entry.is_symlink():
+                    continue
+                nested_target = None
+                ok = True
+                try:
+                    for root_s, dnames, fnames in os.walk(entry, followlinks=False):
+                        rp = Path(root_s)
+                        for nm in [*dnames, *fnames]:
+                            cand = rp / nm
+                            if cand.is_symlink():
+                                real = Path(os.path.realpath(cand))
+                                if not real.exists() or not real.is_file():
+                                    ok = False
+                                    break
+                                if nested_target is None and not str(real).startswith(str(entry) + "/"):
+                                    nested_target = real
+                            elif cand.is_dir():
+                                os.listdir(cand)
+                        if not ok:
+                            break
+                except OSError:
+                    ok = False
+                if ok and nested_target is not None:
+                    return entry, nested_target
+            return None, None
+
+        ext_host_dir, ext_nested_file = find_external_dir_with_nested_symlink()
+        assert ext_host_dir is not None and ext_nested_file is not None, (
+            "no fully readable /usr/share/doc/<pkg> with external file symlink found"
         )
-        assert ext_host_dir is not None, "no readable non-empty host dir outside tmpfs roots"
         ext_host_file = Path("/etc/os-release")
         assert ext_host_file.is_file() and ext_host_file.read_text(encoding="utf-8").strip() != ""
         saved_secrets = base / "saved-secrets-dir"
         orig_secrets = home / ".secrets"
         orig_netrc = home / ".netrc"
         orig_secrets.rename(saved_secrets)
+        unreadable_dir = base / "unreadable-secret-dir"
+        unreadable_dir.mkdir()
         try:
             orig_secrets.symlink_to(ext_host_dir)
             orig_netrc.symlink_to(ext_host_file)
@@ -821,13 +894,15 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
                 f"#!{sys.executable}\n"
                 "import errno, json, os\n"
                 "from pathlib import Path\n"
-                "try:\n"
-                f"    file_text = Path({str(ext_host_file)!r}).read_text(encoding='utf-8')\n"
-                "except OSError as e:\n"
-                "    assert e.errno == errno.EACCES, e\n"
-                "    file_text = 'EACCES'\n"
+                "def read_masked(p):\n"
+                "    try:\n"
+                "        return Path(p).read_bytes().decode('utf-8', errors='replace')\n"
+                "    except OSError as e:\n"
+                "        assert e.errno == errno.EACCES, (p, e)\n"
+                "        return 'EACCES'\n"
                 f"print(json.dumps({{'dir_entries': os.listdir({str(ext_host_dir)!r}), "
-                "'file_text': file_text}))\n"
+                f"'nested_text': read_masked({str(ext_nested_file)!r}), "
+                f"'file_text': read_masked({str(ext_host_file)!r})}}))\n"
             )
             ext_probe_bin.chmod(0o755)
             ext_res = subprocess.run(
@@ -840,6 +915,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             assert ext_res.returncode == 0, ext_res.stderr
             ext_obs = json.loads(ext_res.stdout)
             assert ext_obs["dir_entries"] == [], ext_obs
+            assert ext_obs["nested_text"] in ("", "EACCES"), ext_obs
             assert ext_obs["file_text"] in ("", "EACCES"), ext_obs
 
             # A dangling symlink resolving outside $HOME and tmpfs-covered roots must fail closed.
@@ -853,7 +929,38 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
                 check=False,
             )
             assert dangling_res.returncode != 0, dangling_res
+
+            # An un-inspectable symlinked secret directory must fail closed.
+            orig_secrets.unlink()
+            unreadable_dir.chmod(0o000)
+            orig_secrets.symlink_to(unreadable_dir)
+            unreadable_res = subprocess.run(
+                [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
+                env=alma_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert unreadable_res.returncode != 0, unreadable_res
+            unreadable_dir.chmod(0o700)
+
+            # A protected secret resolving inside writable ALMA_DATA_DIR must fail closed.
+            orig_secrets.unlink()
+            orig_netrc.unlink()
+            alma_leak = home / ".local/share/dotfiles/alma/leak.json"
+            alma_leak.write_text('{"secret":true}\n')
+            orig_netrc.symlink_to(alma_leak)
+            overlap_res = subprocess.run(
+                [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
+                env=alma_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert overlap_res.returncode != 0, overlap_res
+            alma_leak.unlink()
         finally:
+            unreadable_dir.chmod(0o700)
             if orig_secrets.is_symlink():
                 orig_secrets.unlink()
             if orig_netrc.is_symlink():

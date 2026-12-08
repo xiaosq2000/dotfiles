@@ -463,13 +463,16 @@ def bwrap_is_setuid(bwrap_bin=None):
 def select_auto_backend(plan, has_bwrap=None, is_setuid_bwrap=None, ll_abi=None):
     """Choose the best policy-compatible sandbox backend for --backend auto."""
     need_net = bool(plan.get("blocked_tcp_ports"))
+    need_ro_overrides = bool(plan.get("ro_overrides"))
     bwrap_ok = bwrap_available() if has_bwrap is None else bool(has_bwrap)
     setuid_bwrap = bwrap_is_setuid() if is_setuid_bwrap is None else bool(is_setuid_bwrap)
     abi = landlock_abi_version() if ll_abi is None else int(ll_abi)
 
     if bwrap_ok and (not need_net or (not setuid_bwrap and abi >= 4)):
         return "bwrap"
-    if abi >= (4 if need_net else 1):
+    # Landlock rules are strictly additive across ancestor subtrees and cannot
+    # protect read-only overrides (.git/hooks, .git/config) inside a writable workspace.
+    if not need_ro_overrides and abi >= (4 if need_net else 1):
         return "landlock"
     return None
 
@@ -676,6 +679,12 @@ def apply_landlock_and_exec(plan, cmd, env):
     rw_dir_access = handled
     rw_file_access = LL_EXECUTE | LL_READ_FILE | LL_WRITE_FILE | (LL_TRUNCATE if abi >= 3 else 0)
 
+    if plan.get("ro_overrides"):
+        raise RuntimeError(
+            "Landlock backend cannot enforce read-only Git overrides "
+            f"({', '.join(str(p) for p in plan['ro_overrides'])}) inside a writable workspace; "
+            "use non-setuid bwrap"
+        )
     blocked_ports = plan.get("blocked_tcp_ports") or []
     if blocked_ports and abi < 4:
         raise RuntimeError(
@@ -831,7 +840,20 @@ def main():
         if selected is not None:
             backend = selected
         else:
-            if plan["blocked_tcp_ports"]:
+            if plan.get("ro_overrides"):
+                sys.stderr.write(
+                    "agent-jail: error: no policy-compatible sandbox backend is available "
+                    "to enforce read-only Git overrides (.git/hooks, .git/config)"
+                    + (
+                        f" and TCP port blocks {plan['blocked_tcp_ports']} "
+                        if plan["blocked_tcp_ports"]
+                        else " "
+                    )
+                    + "(requires non-setuid bwrap"
+                    + (" + Landlock ABI v4+" if plan["blocked_tcp_ports"] else "")
+                    + "; bypass with DOTFILES_NO_JAIL=1 or unjail)\n"
+                )
+            elif plan["blocked_tcp_ports"]:
                 sys.stderr.write(
                     "agent-jail: error: no policy-compatible sandbox backend is available "
                     f"to block TCP ports {plan['blocked_tcp_ports']} "

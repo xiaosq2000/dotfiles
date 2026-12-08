@@ -323,7 +323,7 @@ write_state_atomic() {
     fi
     mkdir -p "$state_dir"
     state_tmp="$(mktemp "$state_dir/.user-units.state.tmp.XXXXXX")"
-    if cat >"$state_tmp" && chmod 0600 "$state_tmp" && mv -f "$state_tmp" "$state_file"; then
+    if cat >"$state_tmp" && chmod 0600 "$state_tmp" && mv -fT "$state_tmp" "$state_file"; then
         return 0
     fi
     rm -f "$state_tmp"
