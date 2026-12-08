@@ -1200,13 +1200,20 @@ fn resolve_host_addrs_bounded(host: &str, port: u16, budget: Duration) -> Vec<So
             _ => Vec::new(),
         };
     }
-    if DNS_WORKERS_IN_FLIGHT
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < MAX_CONCURRENT_DNS_WORKERS).then_some(n + 1)
-        })
-        .is_err()
-    {
-        return Vec::new();
+    let mut cur = DNS_WORKERS_IN_FLIGHT.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_CONCURRENT_DNS_WORKERS {
+            return Vec::new();
+        }
+        match DNS_WORKERS_IN_FLIGHT.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
     }
     let (tx, rx) = mpsc::channel();
     let host_owned = host.to_string();
