@@ -34,7 +34,7 @@
 #                          `alma-server.service` mobile relay user unit
 #                          (`dotfiles network alma`)
 #   herdrMachines          SSH machine aliases federated into Herdr on this host
-#                          via `dotfiles herdr sync` (non-destructive; excludes
+#                          via `dotfiles network herdr sync` (non-destructive; excludes
 #                          rotating login nodes such as `sicc`)
 #   virtual                true for non-host fallback/CI profiles (`generic`,
 #                          `container`); grouped separately in the dotfiles TUI

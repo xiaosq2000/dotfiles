@@ -2596,7 +2596,7 @@ mod tests {
             saved_count: 0,
             enabled_count: 0,
             missing_declared: vec!["imrl".to_string()],
-            issues: vec!["missing declared Herdr machine(s): imrl (run `dotfiles herdr sync`)".to_string()],
+            issues: vec!["missing declared Herdr machine(s): imrl (run `dotfiles network herdr sync`)".to_string()],
         });
         assert_eq!(
             warning_footer_hint(&herdr_missing_peer),

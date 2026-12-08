@@ -619,7 +619,7 @@ pub fn evaluate_herdr_doctor(report: &HerdrReport) -> Option<HerdrDoctorCheck> {
         .collect();
     if h.installed && h.list_error.is_none() && !missing_declared.is_empty() {
         issues.push(format!(
-            "missing declared Herdr machine(s): {} (run `dotfiles herdr sync`)",
+            "missing declared Herdr machine(s): {} (run `dotfiles network herdr sync`)",
             missing_declared.join(", ")
         ));
     }
@@ -711,7 +711,7 @@ fn print_status_pretty(report: &HerdrReport) {
     let sep = u.sep();
     let mode_tag = if report.probed { "probed" } else { "local" };
     u.print_header(
-        "dotfiles herdr",
+        "dotfiles network herdr",
         (!report.machine.is_empty()).then_some(report.machine.as_str()),
         Some(mode_tag),
     );
@@ -755,7 +755,7 @@ fn print_status_pretty(report: &HerdrReport) {
 
     if report.entries.is_empty() {
         u.print_submeta(
-            "No declared or saved Herdr SSH machines on this host (use `dotfiles herdr add <ssh-target>`).",
+            "No declared or saved Herdr SSH machines on this host (use `dotfiles network herdr add <ssh-target>`).",
         );
         return;
     }
@@ -805,7 +805,7 @@ fn print_status_pretty(report: &HerdrReport) {
     if missing_count > 0 {
         println!();
         u.print_submeta(&format!(
-            "{missing_count} declared machine(s) not yet added — run `dotfiles herdr sync` to add interactively."
+            "{missing_count} declared machine(s) not yet added — run `dotfiles network herdr sync` to add interactively."
         ));
     } else if !report.probed && report.entries.iter().any(|e| e.saved && e.enabled) {
         println!();
@@ -1192,7 +1192,7 @@ mod tests {
             chk_warn
                 .issues
                 .iter()
-                .any(|i| i.contains("dotfiles herdr sync"))
+                .any(|i| i.contains("dotfiles network herdr sync"))
         );
 
         // Non-dev host returns None.

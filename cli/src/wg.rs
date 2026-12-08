@@ -2230,7 +2230,7 @@ pub fn sync_wg_for_campus_change(campus_available: bool) {
 // --- Status & doctor evaluation --------------------------------------------
 
 /// Collect WireGuard mesh status.
-/// When `live_probe == false` (TUI startup and `dotfiles host status`), performs
+/// When `live_probe == false` (TUI startup and `dotfiles hardware status`), performs
 /// ZERO `ssh -G` invocations and ZERO network probes — reading only local state.
 pub fn collect_wg(
     machine: &str,

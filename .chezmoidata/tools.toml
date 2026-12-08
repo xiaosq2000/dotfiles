@@ -271,7 +271,7 @@ pacman = ["fcitx5-chinese-addons"]
 zypper = ["fcitx5-chinese-addons"]
 
 [system_packages.libnotify]
-description = "Desktop notifications (notify-send) for agent-notify and dotfiles host"
+description = "Desktop notifications (notify-send) for agent-notify and dotfiles hardware"
 probe = ["/usr/bin/notify-send", "/usr/local/bin/notify-send"]
 apt = ["libnotify-bin"]
 dnf = ["libnotify"]

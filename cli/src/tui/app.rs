@@ -1,79 +1,79 @@
+use crate::doctor::home_dir;
 use crate::herdr::{HerdrFederationEntry, HerdrProbeUpdate};
 use crate::model::{FullSnapshot, ThemeSpec};
 use crate::network::{InterfaceRateState, LatencySeries, ProbeUpdate, read_proc_net_dev};
+use crate::tui::docs::{
+    MachineDocAvailability, MachineDocPage, discover_machine_docs, discover_shared_network_docs,
+};
 use crate::tui::theme::TuiTheme;
 use crate::ui::Glyphs;
 use ratatui::layout::Rect;
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    Overview,
     Network,
-    Host,
-    Agents,
-    Toolchain,
-    Themes,
+    Hardware,
     Machines,
+    Safety,
+    Tools,
+    Themes,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [
-        Tab::Overview,
+    pub const ALL: [Tab; 6] = [
         Tab::Network,
-        Tab::Host,
-        Tab::Agents,
-        Tab::Toolchain,
-        Tab::Themes,
+        Tab::Hardware,
         Tab::Machines,
+        Tab::Safety,
+        Tab::Tools,
+        Tab::Themes,
     ];
 
     pub fn number(self) -> &'static str {
         match self {
-            Tab::Overview => "1",
-            Tab::Network => "2",
-            Tab::Host => "3",
-            Tab::Agents => "4",
-            Tab::Toolchain => "5",
+            Tab::Network => "1",
+            Tab::Hardware => "2",
+            Tab::Machines => "3",
+            Tab::Safety => "4",
+            Tab::Tools => "5",
             Tab::Themes => "6",
-            Tab::Machines => "7",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Tab::Overview => "Overview",
             Tab::Network => "Network",
-            Tab::Host => "Host",
-            Tab::Agents => "Agents",
-            Tab::Toolchain => "Toolchain",
-            Tab::Themes => "Themes",
+            Tab::Hardware => "Hardware",
             Tab::Machines => "Machines",
+            Tab::Safety => "Safety",
+            Tab::Tools => "Tools",
+            Tab::Themes => "Themes",
         }
     }
 
     pub fn icon(self, g: Glyphs) -> &'static str {
         match self {
-            Tab::Overview => g.tab_overview,
             Tab::Network => g.tab_network,
-            Tab::Host => g.tab_host,
-            Tab::Agents => g.tab_agents,
-            Tab::Toolchain => g.tab_toolchain,
-            Tab::Themes => g.tab_themes,
+            Tab::Hardware => g.tab_hardware,
             Tab::Machines => g.tab_machines,
+            Tab::Safety => g.tab_safety,
+            Tab::Tools => g.tab_tools,
+            Tab::Themes => g.tab_themes,
         }
     }
 
     pub fn index(self) -> usize {
         match self {
-            Tab::Overview => 0,
-            Tab::Network => 1,
-            Tab::Host => 2,
-            Tab::Agents => 3,
-            Tab::Toolchain => 4,
+            Tab::Network => 0,
+            Tab::Hardware => 1,
+            Tab::Machines => 2,
+            Tab::Safety => 3,
+            Tab::Tools => 4,
             Tab::Themes => 5,
-            Tab::Machines => 6,
         }
     }
 
@@ -120,12 +120,29 @@ pub struct ToolchainRow {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HostControlKind {
+pub enum HardwareControlKind {
     Keymap,
     Dgpu,
     Battery,
     Refresh,
     Logid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SafetySection {
+    Secrets,
+    Sandboxes,
+    Drift,
+    Hygiene,
+}
+
+impl SafetySection {
+    pub const ALL: [SafetySection; 4] = [
+        SafetySection::Secrets,
+        SafetySection::Sandboxes,
+        SafetySection::Drift,
+        SafetySection::Hygiene,
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -146,11 +163,12 @@ impl TopologyView {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkItemKind {
-    LocalHost,
     Vpn,
     Wg,
     Tunnel,
     Alma,
+    HerdrFederation(String),
+    LocalHost,
     Peer(String),
 }
 
@@ -158,42 +176,53 @@ impl NetworkItemKind {
     pub fn is_connection(&self) -> bool {
         matches!(self, Self::Vpn | Self::Wg | Self::Tunnel | Self::Alma)
     }
+
+    pub fn is_herdr(&self) -> bool {
+        matches!(self, Self::HerdrFederation(_))
+    }
+
+    pub fn is_host(&self) -> bool {
+        matches!(self, Self::LocalHost | Self::Peer(_))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MachineItemKind {
-    HerdrFederation(String),
-    Profile(String),
+pub enum MachineListEntry {
+    Host(String),
+    SharedNetwork,
 }
 
-impl MachineItemKind {
-    pub fn is_federation(&self) -> bool {
-        matches!(self, Self::HerdrFederation(_))
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolItemKind {
+    Agent(&'static str),
+    Toolchain(usize),
 }
 
 pub struct App {
     pub snapshot: FullSnapshot,
     pub tab: Tab,
-    pub overview_idx: usize,
     pub network_idx: usize,
-    pub theme_idx: usize,
-    pub agent_idx: usize,
-    pub toolchain_idx: usize,
+    pub hardware_idx: usize,
     pub machine_idx: usize,
-    pub host_idx: usize,
+    pub machine_doc_tab_idx: usize,
+    pub safety_idx: usize,
+    pub tools_idx: usize,
+    pub theme_idx: usize,
     pub inspector_scroll: u16,
     pub inspector_max_scroll: u16,
     pub visible_tab_bounds: Vec<(Tab, u16, u16)>,
     pub inspector_rect: Rect,
     pub topology_rect: Rect,
-    pub toolchain_filter: String,
+    pub tools_filter: String,
     pub filter_active: bool,
     pub themes: Vec<ThemeListItem>,
     pub toolchain_rows: Vec<ToolchainRow>,
     pub machine_names: Vec<String>,
-    pub machine_items: Vec<MachineItemKind>,
-    pub host_controls: Vec<HostControlKind>,
+    pub machine_entries: Vec<MachineListEntry>,
+    pub machine_docs: BTreeMap<String, MachineDocAvailability>,
+    pub shared_network_docs: MachineDocAvailability,
+    pub machine_doc_cache: BTreeMap<PathBuf, Result<String, String>>,
+    pub hardware_controls: Vec<HardwareControlKind>,
     pub network_items: Vec<NetworkItemKind>,
     pub latency_history: BTreeMap<String, LatencySeries>,
     pub iface_rates: BTreeMap<String, InterfaceRateState>,
@@ -220,29 +249,32 @@ pub const AGENT_NAMES: [&str; 4] = ["claude", "codex", "agy", "pi"];
 impl App {
     pub fn new(snapshot: FullSnapshot) -> Self {
         let glyphs = Glyphs::detect();
-        let has_nerd_icons = !glyphs.tab_overview.is_empty();
+        let has_nerd_icons = !glyphs.tab_network.is_empty();
         let mut app = Self {
             snapshot,
-            tab: Tab::Overview,
-            overview_idx: 0,
+            tab: Tab::Network,
             network_idx: 0,
-            theme_idx: 0,
-            agent_idx: 0,
-            toolchain_idx: 0,
+            hardware_idx: 0,
             machine_idx: 0,
-            host_idx: 0,
+            machine_doc_tab_idx: 0,
+            safety_idx: 0,
+            tools_idx: 0,
+            theme_idx: 0,
             inspector_scroll: 0,
             inspector_max_scroll: 0,
             visible_tab_bounds: Vec::new(),
             inspector_rect: Rect::default(),
             topology_rect: Rect::default(),
-            toolchain_filter: String::new(),
+            tools_filter: String::new(),
             filter_active: false,
             themes: Vec::new(),
             toolchain_rows: Vec::new(),
             machine_names: Vec::new(),
-            machine_items: Vec::new(),
-            host_controls: Vec::new(),
+            machine_entries: Vec::new(),
+            machine_docs: BTreeMap::new(),
+            shared_network_docs: MachineDocAvailability::EncryptedUnavailable,
+            machine_doc_cache: BTreeMap::new(),
+            hardware_controls: Vec::new(),
             network_items: Vec::new(),
             latency_history: BTreeMap::new(),
             iface_rates: BTreeMap::new(),
@@ -271,6 +303,7 @@ impl App {
         self.snapshot = snapshot;
         self.refreshing = false;
         self.initial_hydrating = false;
+        self.machine_doc_cache.clear();
         self.rebuild_derived(false);
     }
 
@@ -278,6 +311,7 @@ impl App {
         self.snapshot = snapshot;
         self.refreshing = false;
         self.initial_hydrating = false;
+        self.machine_doc_cache.clear();
         self.rebuild_derived(!self.user_interacted);
     }
 
@@ -376,12 +410,14 @@ impl App {
             });
         }
         self.toolchain_rows = rows;
-        self.clamp_toolchain_idx();
+        self.clamp_tools_idx();
 
-        // Build Tab 7 machine items: Herdr federation peers on top, then static profiles
-        // (real hosts first, virtual fallback/CI profiles last).
-        let prev_machine_item = self.machine_items.get(self.machine_idx).cloned();
+        // Build Tab 3 machine catalog (physical hosts, virtual profiles, then shared network docs)
+        // and discover each machine's `machines` skill reference pages.
+        let prev_entry = self.machine_entries.get(self.machine_idx).cloned();
         let mut machines = Vec::new();
+        let mut machine_docs = BTreeMap::new();
+        let home = home_dir();
         if let Some(data) = &self.snapshot.data {
             for (name, spec) in &data.machines {
                 if !spec.is_virtual {
@@ -393,69 +429,68 @@ impl App {
                     machines.push(name.clone());
                 }
             }
-        }
-        self.machine_names = machines;
-        let mut machine_items = Vec::new();
-        if self.snapshot.herdr.dev_selected {
-            for entry in &self.snapshot.herdr.entries {
-                machine_items.push(MachineItemKind::HerdrFederation(entry.key.clone()));
+            for (name, spec) in &data.machines {
+                machine_docs.insert(
+                    name.clone(),
+                    discover_machine_docs(&home, name, &spec.docs),
+                );
             }
         }
-        for name in &self.machine_names {
-            machine_items.push(MachineItemKind::Profile(name.clone()));
-        }
-        self.machine_items = machine_items;
-        if self.machine_items.is_empty() {
+        let mut entries: Vec<MachineListEntry> = machines
+            .iter()
+            .cloned()
+            .map(MachineListEntry::Host)
+            .collect();
+        entries.push(MachineListEntry::SharedNetwork);
+        self.machine_names = machines;
+        self.machine_entries = entries;
+        self.machine_docs = machine_docs;
+        self.shared_network_docs = discover_shared_network_docs(&home);
+        if self.machine_entries.is_empty() {
             self.machine_idx = 0;
         } else if !select_defaults
-            && let Some(prev) = prev_machine_item
-            && let Some(pos) = self.machine_items.iter().position(|k| k == &prev)
+            && let Some(prev) = prev_entry
+            && let Some(pos) = self.machine_entries.iter().position(|e| e == &prev)
         {
             self.machine_idx = pos;
-        } else if select_defaults {
-            if self
-                .machine_items
-                .first()
-                .is_some_and(MachineItemKind::is_federation)
-            {
-                self.machine_idx = 0;
-            } else if let Some(pos) = self
-                .machine_items
+        } else if select_defaults
+            && let Some(pos) = self
+                .machine_entries
                 .iter()
-                .position(|k| matches!(k, MachineItemKind::Profile(n) if n == &active_machine))
-            {
-                self.machine_idx = pos;
-            } else {
-                self.machine_idx = 0;
-            }
+                .position(|e| matches!(e, MachineListEntry::Host(n) if n == &active_machine))
+        {
+            self.machine_idx = pos;
         } else {
-            self.machine_idx = self.machine_idx.min(self.machine_items.len() - 1);
+            self.machine_idx = self.machine_idx.min(self.machine_entries.len() - 1);
         }
+        self.clamp_machine_doc_tab();
 
+        // Build Tab 2 hardware controls.
         let h = &self.snapshot.host;
         let mut controls = Vec::new();
         if h.desktop_selected || h.keymap.installed || h.keymap.config_present {
-            controls.push(HostControlKind::Keymap);
+            controls.push(HardwareControlKind::Keymap);
         }
         if h.dgpu.is_some() {
-            controls.push(HostControlKind::Dgpu);
+            controls.push(HardwareControlKind::Dgpu);
         }
         if h.battery.is_some() {
-            controls.push(HostControlKind::Battery);
+            controls.push(HardwareControlKind::Battery);
         }
         if h.refresh.is_some() {
-            controls.push(HostControlKind::Refresh);
+            controls.push(HardwareControlKind::Refresh);
         }
         if h.logid.is_some() {
-            controls.push(HostControlKind::Logid);
+            controls.push(HardwareControlKind::Logid);
         }
-        self.host_controls = controls;
-        if !self.host_controls.is_empty() {
-            self.host_idx = self.host_idx.min(self.host_controls.len() - 1);
+        self.hardware_controls = controls;
+        if !self.hardware_controls.is_empty() {
+            self.hardware_idx = self.hardware_idx.min(self.hardware_controls.len() - 1);
         } else {
-            self.host_idx = 0;
+            self.hardware_idx = 0;
         }
 
+        // Build Tab 1 network items: CONNECTIONS, HERDR FEDERATION, HOSTS.
         let prev_net_item = self.network_items.get(self.network_idx).cloned();
         let net = &self.snapshot.network;
         let mut net_items = Vec::new();
@@ -470,6 +505,11 @@ impl App {
         }
         if net.alma.is_some() {
             net_items.push(NetworkItemKind::Alma);
+        }
+        if self.snapshot.herdr.dev_selected {
+            for entry in &self.snapshot.herdr.entries {
+                net_items.push(NetworkItemKind::HerdrFederation(entry.key.clone()));
+            }
         }
         net_items.push(NetworkItemKind::LocalHost);
         for p in &net.peers {
@@ -628,44 +668,126 @@ impl App {
     }
 
     pub fn selected_herdr_entry(&self) -> Option<&HerdrFederationEntry> {
-        let Some(MachineItemKind::HerdrFederation(key)) = self.machine_items.get(self.machine_idx)
+        let Some(NetworkItemKind::HerdrFederation(key)) = self.network_items.get(self.network_idx)
         else {
             return None;
         };
         self.snapshot.herdr.entries.iter().find(|e| &e.key == key)
     }
 
-    pub fn filtered_toolchain_indices(&self) -> Vec<usize> {
-        let q = self.toolchain_filter.trim().to_ascii_lowercase();
-        if q.is_empty() {
-            return (0..self.toolchain_rows.len()).collect();
+    pub fn selected_machine_entry(&self) -> Option<&MachineListEntry> {
+        self.machine_entries.get(self.machine_idx)
+    }
+
+    pub fn selected_machine_docs(&self) -> MachineDocAvailability {
+        match self.selected_machine_entry() {
+            Some(MachineListEntry::Host(name)) => self
+                .machine_docs
+                .get(name)
+                .cloned()
+                .unwrap_or(MachineDocAvailability::NoSkillDocs),
+            Some(MachineListEntry::SharedNetwork) => self.shared_network_docs.clone(),
+            None => MachineDocAvailability::NoSkillDocs,
         }
-        self.toolchain_rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
+    }
+
+    pub fn active_machine_doc_page(&self) -> Option<MachineDocPage> {
+        match self.selected_machine_docs() {
+            MachineDocAvailability::Available(pages) if !pages.is_empty() => {
+                pages.get(self.machine_doc_tab_idx.min(pages.len() - 1)).cloned()
+            }
+            _ => None,
+        }
+    }
+
+    pub fn clamp_machine_doc_tab(&mut self) {
+        let count = match self.selected_machine_docs() {
+            MachineDocAvailability::Available(pages) => pages.len(),
+            _ => 0,
+        };
+        if count == 0 {
+            self.machine_doc_tab_idx = 0;
+        } else {
+            self.machine_doc_tab_idx = self.machine_doc_tab_idx.min(count - 1);
+        }
+    }
+
+    pub fn next_machine_doc_page(&mut self) {
+        if let MachineDocAvailability::Available(pages) = self.selected_machine_docs()
+            && pages.len() > 1
+        {
+            self.machine_doc_tab_idx = (self.machine_doc_tab_idx + 1) % pages.len();
+            self.inspector_scroll = 0;
+        }
+    }
+
+    pub fn prev_machine_doc_page(&mut self) {
+        if let MachineDocAvailability::Available(pages) = self.selected_machine_docs()
+            && pages.len() > 1
+        {
+            self.machine_doc_tab_idx = (self.machine_doc_tab_idx + pages.len() - 1) % pages.len();
+            self.inspector_scroll = 0;
+        }
+    }
+
+    pub fn read_machine_doc_cached(&mut self, path: &Path) -> Result<String, String> {
+        if let Some(cached) = self.machine_doc_cache.get(path) {
+            return cached.clone();
+        }
+        let res = fs::read_to_string(path).map_err(|e| format!("{e}"));
+        self.machine_doc_cache
+            .insert(path.to_path_buf(), res.clone());
+        res
+    }
+
+    pub fn filtered_tool_items(&self) -> Vec<ToolItemKind> {
+        let q = self.tools_filter.trim().to_ascii_lowercase();
+        let mut out = Vec::new();
+        let ag = &self.snapshot.report.checks.agents;
+        for &name in &AGENT_NAMES {
+            let matches_agent = if q.is_empty() {
+                true
+            } else {
+                let bin = ag
+                    .agents
+                    .get(name)
+                    .and_then(|e| e.binary.as_deref())
+                    .unwrap_or("");
+                name.to_ascii_lowercase().contains(&q)
+                    || "agent".contains(&q)
+                    || bin.to_ascii_lowercase().contains(&q)
+            };
+            if matches_agent {
+                out.push(ToolItemKind::Agent(name));
+            }
+        }
+        for (i, r) in self.toolchain_rows.iter().enumerate() {
+            let matches_row = if q.is_empty() {
+                true
+            } else {
                 r.id.to_ascii_lowercase().contains(&q)
                     || r.category.to_ascii_lowercase().contains(&q)
                     || r.detail.to_ascii_lowercase().contains(&q)
                     || r.status.to_ascii_lowercase().contains(&q)
-            })
-            .map(|(i, _)| i)
-            .collect()
+            };
+            if matches_row {
+                out.push(ToolItemKind::Toolchain(i));
+            }
+        }
+        out
     }
 
-    pub fn clamp_toolchain_idx(&mut self) {
-        let count = self.filtered_toolchain_indices().len();
+    pub fn clamp_tools_idx(&mut self) {
+        let count = self.filtered_tool_items().len();
         if count == 0 {
-            self.toolchain_idx = 0;
+            self.tools_idx = 0;
         } else {
-            self.toolchain_idx = self.toolchain_idx.min(count - 1);
+            self.tools_idx = self.tools_idx.min(count - 1);
         }
     }
 
-    pub fn selected_toolchain_row(&self) -> Option<&ToolchainRow> {
-        let indices = self.filtered_toolchain_indices();
-        let &real_idx = indices.get(self.toolchain_idx)?;
-        self.toolchain_rows.get(real_idx)
+    pub fn selected_tool_item(&self) -> Option<ToolItemKind> {
+        self.filtered_tool_items().get(self.tools_idx).copied()
     }
 
     pub fn set_tab(&mut self, tab: Tab) {
@@ -714,25 +836,27 @@ impl App {
     pub fn move_down(&mut self) {
         self.inspector_scroll = 0;
         match self.tab {
-            Tab::Overview => self.overview_idx = (self.overview_idx + 1) % 6,
             Tab::Network if !self.network_items.is_empty() => {
                 self.network_idx = (self.network_idx + 1) % self.network_items.len();
             }
-            Tab::Themes if !self.themes.is_empty() => {
-                self.theme_idx = (self.theme_idx + 1) % self.themes.len();
+            Tab::Hardware if !self.hardware_controls.is_empty() => {
+                self.hardware_idx = (self.hardware_idx + 1) % self.hardware_controls.len();
             }
-            Tab::Agents => self.agent_idx = (self.agent_idx + 1) % AGENT_NAMES.len(),
-            Tab::Toolchain => {
-                let n = self.filtered_toolchain_indices().len();
+            Tab::Machines if !self.machine_entries.is_empty() => {
+                self.machine_idx = (self.machine_idx + 1) % self.machine_entries.len();
+                self.machine_doc_tab_idx = 0;
+            }
+            Tab::Safety => {
+                self.safety_idx = (self.safety_idx + 1) % SafetySection::ALL.len();
+            }
+            Tab::Tools => {
+                let n = self.filtered_tool_items().len();
                 if n > 0 {
-                    self.toolchain_idx = (self.toolchain_idx + 1) % n;
+                    self.tools_idx = (self.tools_idx + 1) % n;
                 }
             }
-            Tab::Machines if !self.machine_items.is_empty() => {
-                self.machine_idx = (self.machine_idx + 1) % self.machine_items.len();
-            }
-            Tab::Host if !self.host_controls.is_empty() => {
-                self.host_idx = (self.host_idx + 1) % self.host_controls.len();
+            Tab::Themes if !self.themes.is_empty() => {
+                self.theme_idx = (self.theme_idx + 1) % self.themes.len();
             }
             _ => {}
         }
@@ -741,30 +865,31 @@ impl App {
     pub fn move_up(&mut self) {
         self.inspector_scroll = 0;
         match self.tab {
-            Tab::Overview => self.overview_idx = (self.overview_idx + 5) % 6,
             Tab::Network if !self.network_items.is_empty() => {
                 let n = self.network_items.len();
                 self.network_idx = (self.network_idx + n - 1) % n;
             }
-            Tab::Themes if !self.themes.is_empty() => {
-                self.theme_idx = (self.theme_idx + self.themes.len() - 1) % self.themes.len();
+            Tab::Hardware if !self.hardware_controls.is_empty() => {
+                let n = self.hardware_controls.len();
+                self.hardware_idx = (self.hardware_idx + n - 1) % n;
             }
-            Tab::Agents => {
-                self.agent_idx = (self.agent_idx + AGENT_NAMES.len() - 1) % AGENT_NAMES.len();
+            Tab::Machines if !self.machine_entries.is_empty() => {
+                let n = self.machine_entries.len();
+                self.machine_idx = (self.machine_idx + n - 1) % n;
+                self.machine_doc_tab_idx = 0;
             }
-            Tab::Toolchain => {
-                let n = self.filtered_toolchain_indices().len();
+            Tab::Safety => {
+                let n = SafetySection::ALL.len();
+                self.safety_idx = (self.safety_idx + n - 1) % n;
+            }
+            Tab::Tools => {
+                let n = self.filtered_tool_items().len();
                 if n > 0 {
-                    self.toolchain_idx = (self.toolchain_idx + n - 1) % n;
+                    self.tools_idx = (self.tools_idx + n - 1) % n;
                 }
             }
-            Tab::Machines if !self.machine_items.is_empty() => {
-                let n = self.machine_items.len();
-                self.machine_idx = (self.machine_idx + n - 1) % n;
-            }
-            Tab::Host if !self.host_controls.is_empty() => {
-                let n = self.host_controls.len();
-                self.host_idx = (self.host_idx + n - 1) % n;
+            Tab::Themes if !self.themes.is_empty() => {
+                self.theme_idx = (self.theme_idx + self.themes.len() - 1) % self.themes.len();
             }
             _ => {}
         }

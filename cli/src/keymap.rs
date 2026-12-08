@@ -392,7 +392,7 @@ fn cmd_reload() -> Result<i32> {
         u.print_status_row(
             "off",
             "keymap",
-            &u.dim("keyd is off — run `dotfiles host keymap on`"),
+            &u.dim("keyd is off — run `dotfiles hardware keymap on`"),
         );
         return Ok(0);
     }

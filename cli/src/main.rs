@@ -71,20 +71,22 @@ enum Commands {
         action: AgentAction,
     },
 
-    /// Manage personal host hardware & system controls (keymap, dgpu, battery, refresh, logid)
-    Host {
+    /// Manage personal hardware & system controls (keymap, dgpu, battery, refresh, logid)
+    #[command(visible_alias = "hw", alias = "host")]
+    Hardware {
         #[command(subcommand)]
         action: Option<host::HostAction>,
     },
 
-    /// Manage network topology, VPN, WireGuard mesh, reverse tunnels, and SSH sessions
+    /// Manage network topology, VPN, WireGuard mesh, tunnels, Alma relay, Herdr federation, and SSH mux
     #[command(visible_alias = "net")]
     Network {
         #[command(subcommand)]
         action: Option<network::NetworkAction>,
     },
 
-    /// Manage Herdr SSH machine federation (status, sync, add, enable, disable, reconnect, remove)
+    /// Hidden compatibility alias for `dotfiles network herdr`
+    #[command(hide = true)]
     Herdr {
         #[command(subcommand)]
         action: Option<herdr::HerdrAction>,
@@ -331,7 +333,7 @@ fn run() -> anyhow::Result<i32> {
         let u = ui::Ui::stderr();
         u.print_err_stderr("refusing to run as root", None);
         u.print_note_stderr(
-            "Run `dotfiles` as your normal user — `sync`, `update`, and `host` invoke `sudo` internally only for `/` operations.",
+            "Run `dotfiles` as your normal user — `sync`, `update`, and `hardware` invoke `sudo` internally only for `/` operations.",
             None,
         );
         return Ok(1);
@@ -356,7 +358,7 @@ fn run() -> anyhow::Result<i32> {
             AgentAction::Skills { args } => commands::exec_helper("agent-skills.sh", &args),
             AgentAction::Status { json } => commands::cmd_agent_status(json),
         },
-        Some(Commands::Host { action }) => host::cmd_host(action),
+        Some(Commands::Hardware { action }) => host::cmd_host(action),
         Some(Commands::Network { action }) => network::cmd_network(action),
         Some(Commands::Herdr { action }) => herdr::cmd_herdr(action),
         Some(Commands::Sync { update, common }) => {
@@ -408,23 +410,148 @@ mod tests {
     }
 
     #[test]
-    fn herdr_subcommand_parses_all_actions() {
+    fn hardware_and_network_herdr_subcommands_parse_with_compat_aliases() {
         use crate::herdr::HerdrAction;
+        use crate::host::HostAction;
+        use crate::network::NetworkAction;
 
+        // `hardware`, visible alias `hw`, and hidden compat alias `host` all parse identically.
+        for bin_sub in ["hardware", "hw", "host"] {
+            assert!(matches!(
+                Cli::try_parse_from(["dotfiles", bin_sub]).unwrap().command,
+                Some(Commands::Hardware { action: None })
+            ));
+            assert!(matches!(
+                Cli::try_parse_from(["dotfiles", bin_sub, "status", "--json"])
+                    .unwrap()
+                    .command,
+                Some(Commands::Hardware {
+                    action: Some(HostAction::Status { json: true })
+                })
+            ));
+            assert!(matches!(
+                Cli::try_parse_from(["dotfiles", bin_sub, "tui"])
+                    .unwrap()
+                    .command,
+                Some(Commands::Hardware {
+                    action: Some(HostAction::Tui)
+                })
+            ));
+        }
+
+        // Canonical `network herdr` & `net herdr` parse all Herdr actions.
+        for net_sub in ["network", "net"] {
+            assert!(matches!(
+                Cli::try_parse_from(["dotfiles", net_sub, "herdr"])
+                    .unwrap()
+                    .command,
+                Some(Commands::Network {
+                    action: Some(NetworkAction::Herdr { action: None })
+                })
+            ));
+            assert!(matches!(
+                Cli::try_parse_from(["dotfiles", net_sub, "herdr", "status", "-p", "--json"])
+                    .unwrap()
+                    .command,
+                Some(Commands::Network {
+                    action: Some(NetworkAction::Herdr {
+                        action: Some(HerdrAction::Status {
+                            probe: true,
+                            json: true
+                        })
+                    })
+                })
+            ));
+            assert!(matches!(
+                Cli::try_parse_from(["dotfiles", net_sub, "herdr", "sync", "--dry-run"])
+                    .unwrap()
+                    .command,
+                Some(Commands::Network {
+                    action: Some(NetworkAction::Herdr {
+                        action: Some(HerdrAction::Sync { dry_run: true })
+                    })
+                })
+            ));
+            match Cli::try_parse_from([
+                "dotfiles",
+                net_sub,
+                "herdr",
+                "add",
+                "workstation-imrl",
+                "--label",
+                "ws-fb",
+                "--session",
+                "train",
+            ])
+            .unwrap()
+            .command
+            {
+                Some(Commands::Network {
+                    action:
+                        Some(NetworkAction::Herdr {
+                            action:
+                                Some(HerdrAction::Add {
+                                    target,
+                                    label,
+                                    session,
+                                }),
+                        }),
+                }) => {
+                    assert_eq!(target, "workstation-imrl");
+                    assert_eq!(label.as_deref(), Some("ws-fb"));
+                    assert_eq!(session.as_deref(), Some("train"));
+                }
+                other => panic!("unexpected parse: {other:?}"),
+            }
+            assert!(matches!(
+                Cli::try_parse_from(["dotfiles", net_sub, "herdr", "enable", "imrl"])
+                    .unwrap()
+                    .command,
+                Some(Commands::Network {
+                    action: Some(NetworkAction::Herdr {
+                        action: Some(HerdrAction::Enable { ref target })
+                    })
+                }) if target == "imrl"
+            ));
+            assert!(matches!(
+                Cli::try_parse_from(["dotfiles", net_sub, "herdr", "disable", "imrl"])
+                    .unwrap()
+                    .command,
+                Some(Commands::Network {
+                    action: Some(NetworkAction::Herdr {
+                        action: Some(HerdrAction::Disable { ref target })
+                    })
+                }) if target == "imrl"
+            ));
+            assert!(matches!(
+                Cli::try_parse_from(["dotfiles", net_sub, "herdr", "reconnect", "workstation"])
+                    .unwrap()
+                    .command,
+                Some(Commands::Network {
+                    action: Some(NetworkAction::Herdr {
+                        action: Some(HerdrAction::Reconnect { ref target })
+                    })
+                }) if target == "workstation"
+            ));
+            assert!(matches!(
+                Cli::try_parse_from(["dotfiles", net_sub, "herdr", "remove", "imrl", "-y"])
+                    .unwrap()
+                    .command,
+                Some(Commands::Network {
+                    action: Some(NetworkAction::Herdr {
+                        action: Some(HerdrAction::Remove {
+                            ref target,
+                            yes: true
+                        })
+                    })
+                }) if target == "imrl"
+            ));
+        }
+
+        // Hidden top-level compat `dotfiles herdr ...` continues to parse cleanly.
         assert!(matches!(
             Cli::try_parse_from(["dotfiles", "herdr"]).unwrap().command,
             Some(Commands::Herdr { action: None })
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["dotfiles", "herdr", "status", "-p", "--json"])
-                .unwrap()
-                .command,
-            Some(Commands::Herdr {
-                action: Some(HerdrAction::Status {
-                    probe: true,
-                    json: true
-                })
-            })
         ));
         assert!(matches!(
             Cli::try_parse_from(["dotfiles", "herdr", "sync", "--dry-run"])
@@ -433,68 +560,6 @@ mod tests {
             Some(Commands::Herdr {
                 action: Some(HerdrAction::Sync { dry_run: true })
             })
-        ));
-        match Cli::try_parse_from([
-            "dotfiles",
-            "herdr",
-            "add",
-            "workstation-imrl",
-            "--label",
-            "ws-fb",
-            "--session",
-            "train",
-        ])
-        .unwrap()
-        .command
-        {
-            Some(Commands::Herdr {
-                action:
-                    Some(HerdrAction::Add {
-                        target,
-                        label,
-                        session,
-                    }),
-            }) => {
-                assert_eq!(target, "workstation-imrl");
-                assert_eq!(label.as_deref(), Some("ws-fb"));
-                assert_eq!(session.as_deref(), Some("train"));
-            }
-            other => panic!("unexpected parse: {other:?}"),
-        }
-        assert!(matches!(
-            Cli::try_parse_from(["dotfiles", "herdr", "enable", "imrl"])
-                .unwrap()
-                .command,
-            Some(Commands::Herdr {
-                action: Some(HerdrAction::Enable { ref target })
-            }) if target == "imrl"
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["dotfiles", "herdr", "disable", "imrl"])
-                .unwrap()
-                .command,
-            Some(Commands::Herdr {
-                action: Some(HerdrAction::Disable { ref target })
-            }) if target == "imrl"
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["dotfiles", "herdr", "reconnect", "workstation"])
-                .unwrap()
-                .command,
-            Some(Commands::Herdr {
-                action: Some(HerdrAction::Reconnect { ref target })
-            }) if target == "workstation"
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["dotfiles", "herdr", "remove", "imrl", "-y"])
-                .unwrap()
-                .command,
-            Some(Commands::Herdr {
-                action: Some(HerdrAction::Remove {
-                    ref target,
-                    yes: true
-                })
-            }) if target == "imrl"
         ));
     }
 
@@ -556,6 +621,7 @@ mod tests {
         assert!(script.contains(
             ":target -- Saved machine label, SSH target, or profile ID:_dotfiles_dynamic_herdr_machines"
         ));
+        assert!(script.contains("'hardware:"));
         assert!(script.contains("'herdr:"));
         assert!(script.contains("'--verbose:"));
         assert!(script.contains("'--no-doctor:"));
@@ -597,44 +663,47 @@ mod tests {
     }
 
     #[test]
-    fn tui_host_and_system_overview_render_and_hit_test() {
+    fn tui_six_tabs_render_and_hit_test() {
         use crate::doctor::build_snapshot;
-        use crate::tui::app::{App, Tab};
+        use crate::tui::app::{App, SafetySection, Tab};
         use crate::tui::ui;
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
 
-        assert_eq!(Tab::Overview.prev(), Tab::Machines);
-        assert_eq!(Tab::Machines.next(), Tab::Overview);
-        assert_eq!(Tab::Overview.next(), Tab::Network);
-        assert_eq!(Tab::Network.next(), Tab::Host);
+        assert_eq!(Tab::Network.prev(), Tab::Themes);
+        assert_eq!(Tab::Themes.next(), Tab::Network);
+        assert_eq!(Tab::Network.next(), Tab::Hardware);
+        assert_eq!(Tab::Hardware.next(), Tab::Machines);
+        assert_eq!(Tab::Machines.next(), Tab::Safety);
+        assert_eq!(Tab::Safety.next(), Tab::Tools);
+        assert_eq!(Tab::Tools.next(), Tab::Themes);
 
         let mut app = App::new(build_snapshot());
-        for (tab, ov_idx) in [
-            (Tab::Overview, 5),
-            (Tab::Network, 0),
-            (Tab::Host, 0),
-            (Tab::Agents, 0),
-            (Tab::Toolchain, 0),
-            (Tab::Themes, 0),
-            (Tab::Machines, 0),
-        ] {
+        assert_eq!(app.tab, Tab::Network);
+        for tab in Tab::ALL {
             app.set_tab(tab);
-            app.overview_idx = ov_idx;
             let iterations = match tab {
-                Tab::Agents => crate::tui::app::AGENT_NAMES.len(),
                 Tab::Network => app.network_items.len().max(1),
-                Tab::Machines => app.machine_items.len().max(1),
-                _ => 1,
+                Tab::Hardware => app.hardware_controls.len().max(1),
+                Tab::Machines => app.machine_entries.len().max(1),
+                Tab::Safety => SafetySection::ALL.len(),
+                Tab::Tools => app.filtered_tool_items().len().clamp(1, 6),
+                Tab::Themes => 1,
             };
             for idx in 0..iterations {
-                if tab == Tab::Agents {
-                    app.agent_idx = idx;
-                } else if tab == Tab::Network {
-                    app.network_idx = idx;
-                    app.mask_ips = idx % 2 == 1;
-                } else if tab == Tab::Machines {
-                    app.machine_idx = idx;
+                match tab {
+                    Tab::Network => {
+                        app.network_idx = idx;
+                        app.mask_ips = idx % 2 == 1;
+                    }
+                    Tab::Hardware => app.hardware_idx = idx,
+                    Tab::Machines => {
+                        app.machine_idx = idx;
+                        app.mask_ips = idx % 2 == 1;
+                    }
+                    Tab::Safety => app.safety_idx = idx,
+                    Tab::Tools => app.tools_idx = idx,
+                    Tab::Themes => {}
                 }
                 for (w, h) in [(120, 34), (80, 24), (60, 24), (40, 8), (40, 5), (10, 2)] {
                     let backend = TestBackend::new(w, h);
@@ -646,7 +715,7 @@ mod tests {
         app.mask_ips = false;
 
         // Verify mouse hit-testing matches actual rendered cells and never hits hidden tabs.
-        app.set_tab(Tab::Overview);
+        app.set_tab(Tab::Network);
         app.glyphs = crate::ui::Glyphs::for_nerd_font(true);
         app.has_nerd_icons = true;
         let backend = TestBackend::new(80, 24);
@@ -668,8 +737,8 @@ mod tests {
         }
 
         // Verify inspector scroll clamps immediately to rendered max scroll.
-        app.set_tab(Tab::Overview);
-        app.overview_idx = 2; // Toolchain section wraps on narrow panes
+        app.set_tab(Tab::Safety);
+        app.safety_idx = 1; // Sandboxes & Hooks section wraps on narrow panes
         let narrow = TestBackend::new(60, 14);
         let mut narrow_term = Terminal::new(narrow).expect("narrow terminal");
         narrow_term
@@ -704,7 +773,7 @@ mod tests {
                 terminal
                     .draw(|f| ui::render(f, &mut app))
                     .expect("render bootstrap tab");
-                if tab == Tab::Overview && w == 120 && h == 34 {
+                if tab == Tab::Network && w == 120 && h == 34 {
                     let row0: String = (0..w)
                         .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
                         .collect();

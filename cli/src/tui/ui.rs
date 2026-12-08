@@ -5,8 +5,10 @@ use crate::network::{
     tunnel_is_running_or_retrying, tunnel_state_label, warn_rtt_threshold_ms,
 };
 use crate::tui::app::{
-    AGENT_NAMES, App, HostControlKind, MachineItemKind, NetworkItemKind, Tab, TopologyView,
+    AGENT_NAMES, App, HardwareControlKind, MachineListEntry, NetworkItemKind, SafetySection, Tab,
+    ToolItemKind, TopologyView,
 };
+use crate::tui::docs::{MachineDocAvailability, render_markdown_lines};
 use crate::tui::theme::{TuiTheme, parse_hex};
 use crate::ui::{clean_mode, clean_sbc_route};
 use ratatui::Frame;
@@ -162,13 +164,12 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 
     if chunks[1].width > 0 && chunks[1].height > 0 {
         match app.tab {
-            Tab::Overview => render_overview(frame, app, ctx, chunks[1]),
             Tab::Network => render_network(frame, app, ctx, chunks[1]),
-            Tab::Host => render_host(frame, app, ctx, chunks[1]),
-            Tab::Agents => render_agents(frame, app, ctx, chunks[1]),
-            Tab::Toolchain => render_toolchain(frame, app, ctx, chunks[1]),
-            Tab::Themes => render_themes(frame, app, ctx, chunks[1]),
+            Tab::Hardware => render_hardware(frame, app, ctx, chunks[1]),
             Tab::Machines => render_machines(frame, app, ctx, chunks[1]),
+            Tab::Safety => render_safety(frame, app, ctx, chunks[1]),
+            Tab::Tools => render_tools(frame, app, ctx, chunks[1]),
+            Tab::Themes => render_themes(frame, app, ctx, chunks[1]),
         }
     }
 
@@ -462,6 +463,20 @@ fn render_header(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         );
     }
 
+    if app.mask_ips {
+        push_right(
+            &mut right_spans,
+            &mut right_w,
+            vec![
+                (" · ".to_string(), Style::default().fg(p.border)),
+                (
+                    "private".to_string(),
+                    Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
+                ),
+            ],
+        );
+    }
+
     if app.snapshot.host.keymap.installed && app.snapshot.host.keymap.active {
         push_right(
             &mut right_spans,
@@ -583,141 +598,160 @@ fn glyph_for_status<'a>(status: &str, app: &App) -> &'a str {
     }
 }
 
-fn render_overview(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
+fn combine_status(a: &str, b: &str) -> &'static str {
+    let rank = |s: &str| -> u8 {
+        match s {
+            "error" => 3,
+            "warn" => 2,
+            "pending" => 1,
+            _ => 0,
+        }
+    };
+    match rank(a).max(rank(b)) {
+        3 => "error",
+        2 => "warn",
+        1 => "pending",
+        _ => "ok",
+    }
+}
+
+fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let p = ctx.p;
     let (left, right) = split_workspace(frame, ctx, area, 40);
     let (lhdr, lbody) = split_pane_header(left);
 
     let checks = &app.snapshot.report.checks;
-    let sections = [
-        (
-            "chezmoi",
-            checks.chezmoi.status.as_str(),
-            if checks.chezmoi.status == "pending" {
-                "checking...".to_string()
-            } else if checks.chezmoi.drifted_count == 0 {
-                "clean home".to_string()
-            } else {
-                format!("{} drifted/pending", checks.chezmoi.drifted_count)
-            },
-        ),
-        (
-            "secrets",
-            checks.secrets.status.as_str(),
-            if checks.secrets.status == "pending" {
-                "checking...".to_string()
-            } else {
-                format!(
-                    "age {} · policy {}",
-                    checks
-                        .secrets
-                        .age_identity_mode
-                        .as_deref()
-                        .map(clean_mode)
-                        .unwrap_or("absent"),
-                    if checks.secrets.policy_json_valid { "valid" } else { "err" }
-                )
-            },
-        ),
-        (
-            "toolchain",
-            checks.toolchain.status.as_str(),
-            if checks.toolchain.status == "pending" {
-                "checking...".to_string()
-            } else if checks.toolchain.missing_mise_shims.is_empty() {
-                format!("{} mise tools", checks.toolchain.selected_mise_tools.len())
-            } else {
-                format!(
-                    "{} mise · {} missing",
-                    checks.toolchain.selected_mise_tools.len(),
-                    checks.toolchain.missing_mise_shims.len()
-                )
-            },
-        ),
-        (
-            "shell & git",
-            checks.shell_git.status.as_str(),
-            if checks.shell_git.status == "pending" {
-                "checking...".to_string()
-            } else {
-                match &checks.shell_git.sbc_route {
-                    Some(r) => format!(
-                        "diff {} · sbc {}",
-                        checks.shell_git.git_diff_algorithm.as_deref().unwrap_or("?"),
-                        clean_sbc_route(r)
-                    ),
-                    None => format!(
-                        "diff {} · zoxide {}",
-                        checks.shell_git.git_diff_algorithm.as_deref().unwrap_or("?"),
-                        if checks.shell_git.zoxide.is_some() { "on" } else { "off" }
-                    ),
+    let sec = &checks.secrets;
+    let ag = &checks.agents;
+    let cz = &checks.chezmoi;
+    let sys = &checks.system;
+    let sg = &checks.shell_git;
+    let tc = &checks.toolchain;
+    let alma = app.snapshot.network.alma.as_ref();
+
+    let sec_summary = if sec.status == "pending" {
+        "checking...".to_string()
+    } else if !sec.loose_ssh_keys.is_empty() {
+        format!(
+            "age {} · {} loose SSH key(s)",
+            sec.age_identity_mode
+                .as_deref()
+                .map(clean_mode)
+                .unwrap_or("absent"),
+            sec.loose_ssh_keys.len()
+        )
+    } else {
+        format!(
+            "age {} · policy {}",
+            sec.age_identity_mode
+                .as_deref()
+                .map(clean_mode)
+                .unwrap_or("absent"),
+            if sec.policy_json_valid { "valid" } else { "err" }
+        )
+    };
+
+    let guard_ok_count = AGENT_NAMES
+        .iter()
+        .filter(|name| {
+            ag.agents.get(**name).is_some_and(|e| {
+                if **name == "pi" {
+                    e.guard_extension.unwrap_or(false)
+                } else {
+                    e.key_guard_configured.unwrap_or(false)
                 }
-            },
-        ),
-        (
-            "agents & jail",
-            checks.agents.status.as_str(),
-            if checks.agents.status == "pending" {
-                "checking...".to_string()
-            } else {
-                format!(
-                    "jail {}",
-                    if checks.agents.agent_jail_backends.is_empty() {
-                        "none".to_string()
-                    } else {
-                        checks.agents.agent_jail_backends.join(", ")
-                    }
-                )
-            },
-        ),
-        (
-            "system",
-            checks.system.status.as_str(),
-            if checks.system.status == "pending" {
-                "checking...".to_string()
-            } else if checks.system.skipped {
-                format!(
-                    "{} (skipped)",
-                    checks.system.skip_reason.as_deref().unwrap_or("unmanaged")
-                )
-            } else if checks.system.drifted_files.is_empty()
-                && checks.system.missing_packages.is_empty()
-            {
-                format!(
-                    "{} files · {} pkgs",
-                    checks.system.managed_files,
-                    checks.system.selected_system_packages.len()
-                )
-            } else {
-                format!(
-                    "{} files ({} drift) · {} pkgs ({} miss)",
-                    checks.system.managed_files,
-                    checks.system.drifted_files.len(),
-                    checks.system.selected_system_packages.len(),
-                    checks.system.missing_packages.len()
-                )
-            },
-        ),
+            })
+        })
+        .count();
+    let alma_sandbox_warn = alma.is_some_and(|a| !a.sandbox_present);
+    let sandbox_status = if alma_sandbox_warn {
+        combine_status(ag.status.as_str(), "warn")
+    } else {
+        ag.status.as_str()
+    };
+    let sandbox_summary = if ag.status == "pending" {
+        "checking...".to_string()
+    } else {
+        let backends = if ag.agent_jail_backends.is_empty() {
+            "none".to_string()
+        } else {
+            ag.agent_jail_backends.join(", ")
+        };
+        if let Some(a) = alma {
+            format!(
+                "jail {backends} · {guard_ok_count}/4 guards · alma {}",
+                if a.sandbox_present { "bwrap" } else { "missing" }
+            )
+        } else {
+            format!("jail {backends} · {guard_ok_count}/4 guards")
+        }
+    };
+
+    let drift_status = combine_status(cz.status.as_str(), sys.status.as_str());
+    let drift_summary = if cz.status == "pending" || sys.status == "pending" {
+        "checking...".to_string()
+    } else {
+        let home_part = if cz.drifted_count == 0 {
+            "~ clean".to_string()
+        } else {
+            format!("~ {} drift", cz.drifted_count)
+        };
+        let sys_part = if sys.skipped {
+            "/ unmanaged".to_string()
+        } else if sys.drifted_files.is_empty()
+            && sys.missing_packages.is_empty()
+            && sys.prune_files.is_empty()
+        {
+            format!("/ {} files ok", sys.managed_files)
+        } else {
+            let n = sys.drifted_files.len() + sys.prune_files.len() + sys.missing_packages.len();
+            format!("/ {n} pending")
+        };
+        format!("{home_part} · {sys_part}")
+    };
+
+    let hygiene_status = if tc.shadow_dotfiles_bin.is_some() {
+        combine_status(sg.status.as_str(), "warn")
+    } else {
+        sg.status.as_str()
+    };
+    let hygiene_summary = if sg.status == "pending" {
+        "checking...".to_string()
+    } else if tc.shadow_dotfiles_bin.is_some() {
+        "shadow dotfiles bin on PATH".to_string()
+    } else {
+        match &sg.sbc_route {
+            Some(r) => format!(
+                "diff {} · sbc {}",
+                sg.git_diff_algorithm.as_deref().unwrap_or("?"),
+                clean_sbc_route(r)
+            ),
+            None => format!(
+                "diff {} · zoxide {}",
+                sg.git_diff_algorithm.as_deref().unwrap_or("?"),
+                if sg.zoxide.is_some() { "on" } else { "off" }
+            ),
+        }
+    };
+
+    let sections = [
+        (SafetySection::Secrets, "Secrets & Policy", sec.status.as_str(), sec_summary),
+        (SafetySection::Sandboxes, "Sandboxes & Hooks", sandbox_status, sandbox_summary),
+        (SafetySection::Drift, "Drift (~ & /)", drift_status, drift_summary),
+        (SafetySection::Hygiene, "Shell & Git Hygiene", hygiene_status, hygiene_summary),
     ];
 
-    let ok_count = sections.iter().filter(|(_, s, _)| *s == "ok").count();
+    let ok_count = sections.iter().filter(|(_, _, s, _)| *s == "ok").count();
     let health_hint = if app.snapshot.report.status == "pending" {
         "checking...".to_string()
     } else {
         format!("{ok_count}/{} ok", sections.len())
     };
-    render_pane_header(
-        frame,
-        ctx,
-        lhdr,
-        "HEALTH",
-        &health_hint,
-        true,
-    );
+    render_pane_header(frame, ctx, lhdr, "SAFETY & INTEGRITY", &health_hint, true);
 
     let items: Vec<ListItem> = sections
         .iter()
-        .map(|(name, status, summary)| {
+        .map(|(_, name, status, summary)| {
             let icon = glyph_for_status(status, app);
             let col = ctx.status_color(status);
             let sub_col = if *status == "pending" { p.border } else { p.fg };
@@ -738,7 +772,8 @@ fn render_overview(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
         .collect();
 
     let mut list_state = ListState::default();
-    list_state.select(Some(app.overview_idx));
+    let selected_idx = app.safety_idx.min(SafetySection::ALL.len() - 1);
+    list_state.select(Some(selected_idx));
     let list = List::new(items)
         .style(ctx.base_style())
         .highlight_style(Style::default().fg(p.primary).bg(p.surface))
@@ -746,48 +781,8 @@ fn render_overview(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
     frame.render_stateful_widget(list, lbody, &mut list_state);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let title = match app.overview_idx {
-        0 => {
-            let cz = &checks.chezmoi;
-            lines.push(kv("Machine", cz.machine.as_deref().unwrap_or("-"), p));
-            lines.push(kv("Role", cz.description.as_deref().unwrap_or("-"), p));
-            lines.push(kv("Theme", cz.theme.as_deref().unwrap_or("-"), p));
-            lines.push(kv("Source", cz.source_path.as_deref().unwrap_or("-"), p));
-            lines.push(kv("Sudo", if cz.sudo { "yes" } else { "no" }, p));
-            lines.push(Line::raw(""));
-            lines.push(section_heading("Bundles", p));
-            lines.push(Line::from(Span::styled(
-                if cz.bundles.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    cz.bundles.join(" · ")
-                },
-                Style::default().fg(p.vcs),
-            )));
-            lines.push(Line::raw(""));
-            lines.push(section_heading("Drift", p));
-            if cz.status == "pending" {
-                lines.push(Line::from(Span::styled(
-                    "Checking live state...",
-                    Style::default().fg(p.fg),
-                )));
-            } else if cz.drifted.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    format!("{}  All managed targets match source state.", app.glyphs.ok),
-                    Style::default().fg(p.ok),
-                )));
-            } else {
-                for item in &cz.drifted {
-                    lines.push(Line::from(vec![
-                        Span::styled("│ ", Style::default().fg(p.warn)),
-                        Span::styled(item.clone(), Style::default().fg(p.fg_bright)),
-                    ]));
-                }
-            }
-            "CHEZMOI"
-        }
-        1 => {
-            let sec = &checks.secrets;
+    let title = match SafetySection::ALL[selected_idx] {
+        SafetySection::Secrets => {
             let age_val = if sec.age_identity_present {
                 sec.age_identity_mode
                     .as_deref()
@@ -803,6 +798,26 @@ fn render_overview(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
                 p,
             ));
             lines.push(kv("Loose SSH Keys", &sec.loose_ssh_keys.len().to_string(), p));
+            for lk in &sec.loose_ssh_keys {
+                lines.push(Line::from(vec![
+                    Span::styled("│ ", Style::default().fg(p.error)),
+                    Span::styled(
+                        format!("{} (mode {})", lk.name, clean_mode(&lk.mode)),
+                        Style::default().fg(p.error),
+                    ),
+                ]));
+            }
+            if let Some(policy) = &app.snapshot.policy {
+                lines.push(Line::raw(""));
+                lines.push(section_heading("Secret Masking Policy (policy.json)", p));
+                lines.push(kv("Age Key Rel", &policy.secrets.age_identity, p));
+                lines.push(kv("Masked Dirs", &policy.secrets.masked_dirs.join(", "), p));
+                lines.push(kv(
+                    "Masked Files",
+                    &format!("{} entries + ~/.ssh private keys", policy.secrets.masked_files.len()),
+                    p,
+                ));
+            }
             lines.push(Line::raw(""));
             lines.push(section_heading("Findings", p));
             if sec.issues.is_empty() {
@@ -821,31 +836,102 @@ fn render_overview(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
                     )));
                 }
             }
-            "SECRETS"
+            "SECRETS & POLICY"
         }
-        2 => {
-            let tc = &checks.toolchain;
-            if tc.status == "pending" {
+        SafetySection::Sandboxes => {
+            if ag.status == "pending" {
                 lines.push(Line::from(Span::styled(
                     "Checking live state...",
                     Style::default().fg(p.fg),
                 )));
             } else {
-                lines.push(kv("pixi", tc.pixi.as_deref().unwrap_or("missing"), p));
-                lines.push(kv("mise", tc.mise.as_deref().unwrap_or("missing"), p));
-                lines.push(Line::raw(""));
-                lines.push(section_heading(
-                    &format!("Selected mise Tools ({})", tc.selected_mise_tools.len()),
+                lines.push(kv(
+                    "Active Jail",
+                    ag.active_jail.as_deref().unwrap_or("not inside jail"),
                     p,
                 ));
-                lines.push(Line::from(Span::styled(
-                    tc.selected_mise_tools.join(" · "),
-                    Style::default().fg(p.accent),
-                )));
-                if !tc.issues.is_empty() {
+                lines.push(kv(
+                    "Jail Backends",
+                    &if ag.agent_jail_backends.is_empty() {
+                        "none".to_string()
+                    } else {
+                        ag.agent_jail_backends.join(", ")
+                    },
+                    p,
+                ));
+                lines.push(kv("key-guard.py", if ag.key_guard { "ok" } else { "missing" }, p));
+                lines.push(kv("agent-notify.py", if ag.agent_notify { "ok" } else { "missing" }, p));
+                if let Some(a) = alma {
                     lines.push(Line::raw(""));
-                    lines.push(section_heading("Issues", p));
-                    for issue in &tc.issues {
+                    lines.push(section_heading("Alma Mobile Relay Sandbox", p));
+                    lines.push(kv(
+                        "bwrap Wrapper",
+                        if a.sandbox_present {
+                            "~/.local/libexec/dotfiles/alma-server-sandbox (ok)"
+                        } else {
+                            "missing (run dotfiles sync)"
+                        },
+                        p,
+                    ));
+                    lines.push(kv(
+                        "Service",
+                        &format!("{} ({} · {})", a.state, a.role, a.service_state),
+                        p,
+                    ));
+                }
+                lines.push(Line::raw(""));
+                lines.push(section_heading("4-Agent Guard Coverage", p));
+                for name in AGENT_NAMES {
+                    if let Some(info) = ag.agents.get(name) {
+                        let installed = info.binary.is_some();
+                        let guard_ok = if name == "pi" {
+                            info.guard_extension.unwrap_or(false)
+                        } else {
+                            info.key_guard_configured.unwrap_or(false)
+                        };
+                        let dot = if installed { app.glyphs.on } else { app.glyphs.off };
+                        let col = if installed { p.ok } else { p.fg };
+                        let guard_lbl = if name == "codex" {
+                            if guard_ok && info.sandbox_profile == Some(true) {
+                                "hook + key-guard profile"
+                            } else if guard_ok {
+                                "hook ok (sandbox profile missing)"
+                            } else {
+                                "guard missing"
+                            }
+                        } else if guard_ok {
+                            "guard ok · agent-jail"
+                        } else {
+                            "guard missing"
+                        };
+                        lines.push(Line::from(vec![
+                            Span::styled(format!("{dot} "), Style::default().fg(col)),
+                            Span::styled(
+                                format!("{name:<8} "),
+                                Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                guard_lbl.to_string(),
+                                Style::default().fg(if guard_ok { p.vcs } else { p.warn }),
+                            ),
+                        ]));
+                    }
+                }
+                if let Some(policy) = &app.snapshot.policy {
+                    lines.push(Line::raw(""));
+                    lines.push(section_heading("Jail Boundaries (policy.json)", p));
+                    if !policy.jail.hide_system_dirs.is_empty() {
+                        lines.push(kv("Hidden Sys", &policy.jail.hide_system_dirs.join(", "), p));
+                    }
+                    lines.push(kv("Common RW", &policy.jail.common_rw_dirs.join(", "), p));
+                    if !policy.jail.machine_rw_dirs.is_empty() {
+                        lines.push(kv("Pixi RW", &policy.jail.machine_rw_dirs.join(", "), p));
+                    }
+                }
+                if !ag.issues.is_empty() {
+                    lines.push(Line::raw(""));
+                    lines.push(section_heading("Findings", p));
+                    for issue in &ag.issues {
                         lines.push(Line::from(Span::styled(
                             format!("{}  {issue}", app.glyphs.warn),
                             Style::default().fg(p.warn),
@@ -853,10 +939,84 @@ fn render_overview(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
                     }
                 }
             }
-            "TOOLCHAIN"
+            "SANDBOXES & HOOKS"
         }
-        3 => {
-            let sg = &checks.shell_git;
+        SafetySection::Drift => {
+            lines.push(section_heading("Home (~ · chezmoi)", p));
+            lines.push(kv("Machine", cz.machine.as_deref().unwrap_or("-"), p));
+            lines.push(kv("Source", cz.source_path.as_deref().unwrap_or("-"), p));
+            lines.push(kv("Theme", cz.theme.as_deref().unwrap_or("-"), p));
+            if cz.status == "pending" {
+                lines.push(Line::from(Span::styled(
+                    "Checking live state...",
+                    Style::default().fg(p.fg),
+                )));
+            } else if cz.drifted.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("{}  All managed ~ targets match source state.", app.glyphs.ok),
+                    Style::default().fg(p.ok),
+                )));
+            } else {
+                for item in &cz.drifted {
+                    lines.push(Line::from(vec![
+                        Span::styled("│ ", Style::default().fg(p.warn)),
+                        Span::styled(item.clone(), Style::default().fg(p.fg_bright)),
+                    ]));
+                }
+            }
+            for nested in &cz.nested_chezmoidata {
+                lines.push(Line::from(Span::styled(
+                    format!("{}  unexpected nested .chezmoidata: {nested}", app.glyphs.warn),
+                    Style::default().fg(p.warn),
+                )));
+            }
+
+            lines.push(Line::raw(""));
+            lines.push(section_heading("System (/ · root-owned)", p));
+            if sys.status == "pending" {
+                lines.push(Line::from(Span::styled(
+                    "Checking live state...",
+                    Style::default().fg(p.fg),
+                )));
+            } else if sys.skipped {
+                lines.push(kv(
+                    "Mode",
+                    &format!("{} (skipped)", sys.skip_reason.as_deref().unwrap_or("unmanaged")),
+                    p,
+                ));
+            } else {
+                lines.push(kv("Managed Files", &sys.managed_files.to_string(), p));
+                lines.push(kv("Drifted Files", &sys.drifted_files.len().to_string(), p));
+                lines.push(kv("Prune Pending", &sys.prune_files.len().to_string(), p));
+                lines.push(kv("Missing Pkgs", &sys.missing_packages.len().to_string(), p));
+                lines.push(kv(
+                    "Manifest",
+                    if sys.manifest_needs_update { "needs update" } else { "synced" },
+                    p,
+                ));
+                if sys.needs_initramfs {
+                    lines.push(kv("Initramfs", "rebuild queued", p));
+                }
+                if sys.issues.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "{}  All system/ files and system_packages match.",
+                            app.glyphs.ok
+                        ),
+                        Style::default().fg(p.ok),
+                    )));
+                } else {
+                    for issue in &sys.issues {
+                        lines.push(Line::from(Span::styled(
+                            format!("{}  {issue}", app.glyphs.warn),
+                            Style::default().fg(p.warn),
+                        )));
+                    }
+                }
+            }
+            "DRIFT · ~ & /"
+        }
+        SafetySection::Hygiene => {
             if sg.status == "pending" {
                 lines.push(Line::from(Span::styled(
                     "Checking live state...",
@@ -880,107 +1040,22 @@ fn render_overview(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
                     p,
                 ));
                 lines.push(kv("zoxide", sg.zoxide.as_deref().unwrap_or("not installed"), p));
-                let sbc_display = sg
-                    .sbc_route
-                    .as_deref()
-                    .map(clean_sbc_route);
+                let sbc_display = sg.sbc_route.as_deref().map(clean_sbc_route);
                 lines.push(kv("sbc route", sbc_display.as_deref().unwrap_or("-"), p));
-            }
-            "SHELL & GIT"
-        }
-        4 => {
-            let ag = &checks.agents;
-            if ag.status == "pending" {
-                lines.push(Line::from(Span::styled(
-                    "Checking live state...",
-                    Style::default().fg(p.fg),
-                )));
-            } else {
                 lines.push(kv(
-                    "dev bundle",
-                    if ag.agent_tools_selected { "enabled" } else { "disabled" },
+                    "Shadow CLI",
+                    tc.shadow_dotfiles_bin
+                        .as_deref()
+                        .unwrap_or("none (clean PATH)"),
                     p,
                 ));
-                lines.push(kv("key-guard.py", if ag.key_guard { "ok" } else { "missing" }, p));
-                lines.push(kv("agent-notify.py", if ag.agent_notify { "ok" } else { "missing" }, p));
-                lines.push(kv(
-                    "jail backends",
-                    &if ag.agent_jail_backends.is_empty() {
-                        "none".to_string()
-                    } else {
-                        ag.agent_jail_backends.join(", ")
-                    },
-                    p,
-                ));
-                lines.push(Line::raw(""));
-                lines.push(section_heading("Coding Agents", p));
-                for name in AGENT_NAMES {
-                    if let Some(info) = ag.agents.get(name) {
-                        let installed = info.binary.is_some();
-                        let dot = if installed { app.glyphs.on } else { app.glyphs.off };
-                        let color = if installed { p.ok } else { p.fg };
-                        lines.push(Line::from(vec![
-                            Span::styled(format!("{dot} "), Style::default().fg(color)),
-                            Span::styled(
-                                format!("{name:<8} "),
-                                Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(
-                                if installed { "installed" } else { "not installed" }.to_string(),
-                                Style::default().fg(color),
-                            ),
-                        ]));
-                    }
+                if !tc.pending_markers.is_empty() {
+                    lines.push(kv("Pending Markers", &tc.pending_markers.join(", "), p));
                 }
-            }
-            "AGENTS & JAIL"
-        }
-        _ => {
-            let sys = &checks.system;
-            if sys.status == "pending" {
-                lines.push(Line::from(Span::styled(
-                    "Checking live state...",
-                    Style::default().fg(p.fg),
-                )));
-            } else if sys.skipped {
-                lines.push(kv(
-                    "Mode",
-                    &format!("{} (skipped)", sys.skip_reason.as_deref().unwrap_or("unmanaged")),
-                    p,
-                ));
-            } else {
-                lines.push(kv("Managed Files", &sys.managed_files.to_string(), p));
-                lines.push(kv("Drifted Files", &sys.drifted_files.len().to_string(), p));
-                lines.push(kv(
-                    "System Pkgs",
-                    &if sys.selected_system_packages.is_empty() {
-                        "(none)".to_string()
-                    } else {
-                        sys.selected_system_packages.join(" · ")
-                    },
-                    p,
-                ));
-                lines.push(kv("Missing Pkgs", &sys.missing_packages.len().to_string(), p));
-                lines.push(kv(
-                    "Manifest",
-                    if sys.manifest_needs_update { "needs update" } else { "synced" },
-                    p,
-                ));
-                if sys.needs_initramfs {
-                    lines.push(kv("Initramfs", "rebuild queued", p));
-                }
-                lines.push(Line::raw(""));
-                lines.push(section_heading("Findings", p));
-                if sys.issues.is_empty() {
-                    lines.push(Line::from(Span::styled(
-                        format!(
-                            "{}  All system/ files and system_packages match.",
-                            app.glyphs.ok
-                        ),
-                        Style::default().fg(p.ok),
-                    )));
-                } else {
-                    for issue in &sys.issues {
+                if !sg.issues.is_empty() {
+                    lines.push(Line::raw(""));
+                    lines.push(section_heading("Findings", p));
+                    for issue in &sg.issues {
                         lines.push(Line::from(Span::styled(
                             format!("{}  {issue}", app.glyphs.warn),
                             Style::default().fg(p.warn),
@@ -988,7 +1063,7 @@ fn render_overview(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
                     }
                 }
             }
-            "SYSTEM (/)"
+            "SHELL & GIT HYGIENE"
         }
     };
 
@@ -1142,173 +1217,9 @@ fn render_themes(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     render_inspector_panel(frame, app, ctx, right, preview_title, lines);
 }
 
-fn render_agents(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
+fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let p = ctx.p;
-    let (left, right) = split_workspace(frame, ctx, area, 40);
-    let (lhdr, lbody) = split_pane_header(left);
-
-    let ag = &app.snapshot.report.checks.agents;
-    let installed_count = AGENT_NAMES
-        .iter()
-        .filter(|name| ag.agents.get(**name).and_then(|e| e.binary.as_ref()).is_some())
-        .count();
-    render_pane_header(
-        frame,
-        ctx,
-        lhdr,
-        "AGENTS",
-        &format!("{installed_count}/{} installed", AGENT_NAMES.len()),
-        true,
-    );
-
-    let items: Vec<ListItem> = AGENT_NAMES
-        .iter()
-        .map(|name| {
-            let entry = ag.agents.get(*name);
-            let installed = entry.and_then(|e| e.binary.as_ref()).is_some();
-            let guard_ok = if *name == "pi" {
-                entry.and_then(|e| e.guard_extension).unwrap_or(false)
-            } else {
-                entry.and_then(|e| e.key_guard_configured).unwrap_or(false)
-            };
-            let dot = if installed { app.glyphs.on } else { app.glyphs.off };
-            let dot_col = if installed { p.ok } else { p.border };
-            ListItem::new(vec![
-                Line::from(vec![
-                    Span::styled(format!(" {dot}  "), Style::default().fg(dot_col)),
-                    Span::styled(
-                        format!("{name:<8}"),
-                        Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        if guard_ok {
-                            format!("guard {}", app.glyphs.ok)
-                        } else {
-                            format!("guard {}", app.glyphs.err)
-                        },
-                        Style::default().fg(if guard_ok { p.vcs } else { p.warn }),
-                    ),
-                ]),
-                Line::from(vec![
-                    Span::raw("    "),
-                    Span::styled(
-                        entry
-                            .and_then(|e| e.binary.as_deref())
-                            .unwrap_or("not installed on this host")
-                            .to_string(),
-                        Style::default().fg(p.fg),
-                    ),
-                ]),
-            ])
-        })
-        .collect();
-
-    let mut state = ListState::default();
-    state.select(Some(app.agent_idx));
-    let list = List::new(items)
-        .style(ctx.base_style())
-        .highlight_style(Style::default().fg(p.primary).bg(p.surface))
-        .highlight_symbol("▎");
-    frame.render_stateful_widget(list, lbody, &mut state);
-
-    let selected_agent = AGENT_NAMES[app.agent_idx];
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    if let Some(entry) = ag.agents.get(selected_agent) {
-        lines.push(kv(
-            "Binary",
-            entry.binary.as_deref().unwrap_or("not installed"),
-            p,
-        ));
-        lines.push(kv(
-            "AGENTS.md",
-            if entry.instructions { "linked" } else { "missing" },
-            p,
-        ));
-        if selected_agent == "codex" {
-            lines.push(kv(
-                "Wrapper",
-                "none (native key-guard sandbox + app-server)",
-                p,
-            ));
-            lines.push(kv(
-                "Sandbox Profile",
-                if entry.sandbox_profile == Some(true) {
-                    "key-guard"
-                } else {
-                    "missing"
-                },
-                p,
-            ));
-            lines.push(kv(
-                "Explicit Jail",
-                "dotfiles jail -- codex (-s danger-full-access --no-daemon)",
-                p,
-            ));
-        } else {
-            lines.push(kv(
-                "Wrapper",
-                "agent-jail --wrap (escape: unjail <agent>)",
-                p,
-            ));
-            if selected_agent == "agy" {
-                lines.push(kv(
-                    "Default Flags",
-                    "--dangerously-skip-permissions + key-guard PreToolUse",
-                    p,
-                ));
-            }
-        }
-    }
-
-    lines.push(Line::raw(""));
-    lines.push(section_heading("OS Sandbox (agent-jail)", p));
-    lines.push(kv(
-        "Backends",
-        &if ag.agent_jail_backends.is_empty() {
-            "none".to_string()
-        } else {
-            ag.agent_jail_backends.join(", ")
-        },
-        p,
-    ));
-    if let Some(policy) = &app.snapshot.policy {
-        if let Some(pa) = policy.jail.agents.get(selected_agent) {
-            lines.push(kv("Agent RW dirs", &pa.rw_dirs.join(", "), p));
-            if !pa.rw_files.is_empty() {
-                lines.push(kv("Agent RW files", &pa.rw_files.join(", "), p));
-            }
-            let own = if pa.own_auth_files.is_empty() {
-                "(none)".to_string()
-            } else {
-                pa.own_auth_files.join(", ")
-            };
-            lines.push(kv("Own Auth", &own, p));
-        }
-        lines.push(kv("Common RW", &policy.jail.common_rw_dirs.join(", "), p));
-        if !policy.jail.machine_rw_dirs.is_empty() {
-            lines.push(kv("Pixi RW", &policy.jail.machine_rw_dirs.join(", "), p));
-        }
-        lines.push(kv("Masked Dirs", &policy.secrets.masked_dirs.join(", "), p));
-        lines.push(kv(
-            "Masked Files",
-            &format!("{} entries + ~/.ssh private keys", policy.secrets.masked_files.len()),
-            p,
-        ));
-    }
-
-    render_inspector_panel(
-        frame,
-        app,
-        ctx,
-        right,
-        &format!("AGENT · {}", selected_agent.to_ascii_uppercase()),
-        lines,
-    );
-}
-
-fn render_toolchain(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
-    let p = ctx.p;
-    let (left, right) = split_workspace(frame, ctx, area, 48);
+    let (left, right) = split_workspace(frame, ctx, area, 46);
     let hdr_h = left.height.min(2);
     let filter_h = left.height.saturating_sub(hdr_h).min(2);
     let left_chunks = Layout::default()
@@ -1316,17 +1227,18 @@ fn render_toolchain(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect
         .constraints([
             Constraint::Length(hdr_h),    // header
             Constraint::Length(filter_h), // live filter input
-            Constraint::Min(0),           // filtered tool list
+            Constraint::Min(0),           // unified AGENTS + TOOLCHAIN list
         ])
         .split(left);
 
-    let indices = app.filtered_toolchain_indices();
-    let count_label = if app.toolchain_filter.is_empty() {
-        format!("{} items", app.toolchain_rows.len())
+    let filtered = app.filtered_tool_items();
+    let total_items = AGENT_NAMES.len() + app.toolchain_rows.len();
+    let count_label = if app.tools_filter.is_empty() {
+        format!("{} agents · {} pkgs", AGENT_NAMES.len(), app.toolchain_rows.len())
     } else {
-        format!("{}/{} matching", indices.len(), app.toolchain_rows.len())
+        format!("{}/{} matching", filtered.len(), total_items)
     };
-    render_pane_header(frame, ctx, left_chunks[0], "TOOLCHAIN", &count_label, true);
+    render_pane_header(frame, ctx, left_chunks[0], "TOOLS", &count_label, true);
 
     // Inline filter bar (horizontally scrolled so cursor & newest chars stay visible)
     if left_chunks[1].width > 0 && left_chunks[1].height > 0 {
@@ -1334,7 +1246,7 @@ fn render_toolchain(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect
         let prefix_w = display_width(&icon_prefix);
         let max_q = (left_chunks[1].width as usize).saturating_sub(prefix_w + 1);
         let filter_line = if app.filter_active {
-            let visible_q = tail_fitting_width(&app.toolchain_filter, max_q);
+            let visible_q = tail_fitting_width(&app.tools_filter, max_q);
             Line::from(vec![
                 Span::styled(
                     icon_prefix,
@@ -1343,11 +1255,11 @@ fn render_toolchain(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect
                 Span::styled(visible_q, Style::default().fg(p.fg_bright)),
                 Span::styled("▏", Style::default().fg(p.primary)),
             ])
-        } else if !app.toolchain_filter.is_empty() {
+        } else if !app.tools_filter.is_empty() {
             let hint = "  (Esc clear)";
             let q_budget = (left_chunks[1].width as usize)
                 .saturating_sub(prefix_w + display_width(hint));
-            let visible_q = tail_fitting_width(&app.toolchain_filter, q_budget.max(4));
+            let visible_q = tail_fitting_width(&app.tools_filter, q_budget.max(4));
             Line::from(vec![
                 Span::styled(icon_prefix, Style::default().fg(p.vcs)),
                 Span::styled(visible_q, Style::default().fg(p.fg_bright)),
@@ -1356,7 +1268,7 @@ fn render_toolchain(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect
         } else {
             Line::from(vec![
                 Span::styled(icon_prefix, Style::default().fg(p.border)),
-                Span::styled("Press / to filter tools...", Style::default().fg(p.fg)),
+                Span::styled("Press / to filter agents & tools...", Style::default().fg(p.fg)),
             ])
         };
         let filter_area = Rect {
@@ -1375,122 +1287,8 @@ fn render_toolchain(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect
         );
     }
 
-    let items: Vec<ListItem> = if indices.is_empty() {
-        vec![ListItem::new(Line::from(Span::styled(
-            "  No matching tools.",
-            Style::default().fg(p.fg),
-        )))]
-    } else {
-        indices
-            .iter()
-            .filter_map(|&idx| app.toolchain_rows.get(idx))
-            .map(|row| {
-                let cat_color = match row.category {
-                    "mise" => p.primary,
-                    "fetch" => p.vcs,
-                    _ => p.accent,
-                };
-                let icon = if row.ok { app.glyphs.ok } else { app.glyphs.warn };
-                let icon_col = if row.ok { p.ok } else { p.warn };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!(" {icon} "), Style::default().fg(icon_col)),
-                    Span::styled(
-                        format!("{:<6}", row.category),
-                        Style::default().fg(cat_color),
-                    ),
-                    Span::styled(
-                        format!("{:<20}", row.id),
-                        Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        row.status.clone(),
-                        Style::default().fg(if row.ok { p.fg } else { p.warn }),
-                    ),
-                ]))
-            })
-            .collect()
-    };
-
-    let mut state = ListState::default();
-    if !indices.is_empty() {
-        state.select(Some(app.toolchain_idx));
-    }
-    let list = List::new(items)
-        .style(ctx.base_style())
-        .highlight_style(Style::default().fg(p.primary).bg(p.surface))
-        .highlight_symbol("▎");
-    frame.render_stateful_widget(list, left_chunks[2], &mut state);
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let tc = &app.snapshot.report.checks.toolchain;
-    if let Some(row) = app.selected_toolchain_row() {
-        lines.push(kv("Package", &row.id, p));
-        lines.push(kv("Layer", row.category, p));
-        lines.push(kv("Source", &row.detail, p));
-        lines.push(kv("Status", &row.status, p));
-        if row.category == "mise"
-            && let Some(spec) = app
-                .snapshot
-                .data
-                .as_ref()
-                .and_then(|d| d.mise.get(&row.id))
-            && !spec.description.is_empty()
-        {
-            lines.push(kv("Notes", &spec.description, p));
-        }
-    } else {
-        lines.push(Line::from(Span::styled(
-            "No item selected.",
-            Style::default().fg(p.fg),
-        )));
-    }
-    lines.push(Line::raw(""));
-    lines.push(section_heading("Managers", p));
-    lines.push(kv("pixi", tc.pixi.as_deref().unwrap_or("missing"), p));
-    lines.push(kv("mise", tc.mise.as_deref().unwrap_or("missing"), p));
-
-    render_inspector_panel(frame, app, ctx, right, "PACKAGE DETAIL", lines);
-}
-
-fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
-    let p = ctx.p;
-    let g = app.glyphs;
-    let (left, right) = split_workspace(frame, ctx, area, 40);
-    let (lhdr, lbody) = split_pane_header(left);
-
-    let fed_count = app
-        .machine_items
-        .iter()
-        .filter(|k| k.is_federation())
-        .count();
-    let prof_count = app
-        .machine_items
-        .iter()
-        .filter(|k| !k.is_federation())
-        .count();
-    let right_hint = if app.herdr_probe_in_flight {
-        format!("{} probing", SPINNER[app.tick % SPINNER.len()])
-    } else if fed_count > 0 {
-        format!("{fed_count} herdr · {prof_count} profiles")
-    } else {
-        format!("{prof_count} profiles")
-    };
-    render_pane_header(frame, ctx, lhdr, "MACHINES", &right_hint, true);
-
-    let current = app
-        .snapshot
-        .report
-        .checks
-        .chezmoi
-        .machine
-        .as_deref()
-        .unwrap_or("");
-
-    let row_w = (lbody.width as usize).saturating_sub(1);
-    let has_fed = fed_count > 0;
-    let has_prof = prof_count > 0;
-    let prof_top_gap = has_fed && has_prof && app.machine_items.len() + 4 <= lbody.height as usize;
-
+    let ag = &app.snapshot.report.checks.agents;
+    let row_w = (left_chunks[2].width as usize).saturating_sub(1);
     let make_group_header = |label: &str, top_gap: bool| -> ListItem<'static> {
         let prefix = format!(" {label} ");
         let rule_len = row_w.saturating_sub(display_width(&prefix) + 1);
@@ -1508,74 +1306,315 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
         }
     };
 
-    let mut items: Vec<ListItem> = Vec::with_capacity(app.machine_items.len() + 2);
+    let mut items: Vec<ListItem> = Vec::with_capacity(filtered.len() + 2);
     let mut selected_visual_idx: Option<usize> = None;
-    let mut emitted_fed = false;
-    let mut emitted_prof = false;
+    let mut emitted_agents = false;
+    let mut emitted_toolchain = false;
 
-    for (idx, kind) in app.machine_items.iter().enumerate() {
-        if kind.is_federation() && !emitted_fed {
-            items.push(make_group_header("HERDR FEDERATION", false));
-            emitted_fed = true;
-        } else if !kind.is_federation() && !emitted_prof {
-            items.push(make_group_header(
-                "MACHINE PROFILES",
-                emitted_fed && prof_top_gap,
-            ));
-            emitted_prof = true;
-        }
-        if idx == app.machine_idx {
-            selected_visual_idx = Some(items.len());
-        }
-
-        match kind {
-            MachineItemKind::HerdrFederation(key) => {
-                if let Some(entry) = app.snapshot.herdr.entries.iter().find(|e| &e.key == key) {
-                    let (icon, col, state_lbl) = if !entry.saved {
-                        ("+", p.warn, "not added".to_string())
-                    } else if !entry.enabled {
-                        (g.off, p.border, "disabled".to_string())
-                    } else if let Some(st) = entry.probe_status.as_deref() {
-                        match st {
-                            "ready" | "connected" | "online" | "ok" => (g.on, p.ok, st.to_string()),
-                            "disabled" => (g.off, p.border, st.to_string()),
-                            _ => (g.warn, p.warn, st.to_string()),
-                        }
-                    } else {
-                        (g.on, p.ok, "enabled".to_string())
-                    };
-                    let origin = if entry.declared { "declared" } else { "extra" };
-                    let name_w = 14usize;
-                    let name_col = pad_to_width(&entry.name, name_w);
-                    let mut spans = vec![
-                        Span::styled(
-                            format!(" {icon} "),
-                            Style::default().fg(col).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!("{name_col} "),
-                            Style::default()
-                                .fg(if entry.saved && !entry.enabled {
-                                    p.fg
-                                } else {
-                                    p.fg_bright
-                                })
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(format!("{state_lbl:<10}"), Style::default().fg(col)),
-                        Span::styled(format!(" {origin}"), Style::default().fg(p.info)),
-                    ];
-                    if entry.selected {
-                        spans.push(Span::styled(" ★", Style::default().fg(p.accent)));
+    if filtered.is_empty() {
+        items.push(ListItem::new(Line::from(Span::styled(
+            "  No matching agents or tools.",
+            Style::default().fg(p.fg),
+        ))));
+    } else {
+        for (idx, kind) in filtered.iter().enumerate() {
+            match kind {
+                ToolItemKind::Agent(name) => {
+                    if !emitted_agents {
+                        items.push(make_group_header("AGENTS", false));
+                        emitted_agents = true;
                     }
-                    items.push(ListItem::new(Line::from(spans)));
+                    if idx == app.tools_idx {
+                        selected_visual_idx = Some(items.len());
+                    }
+                    let entry = ag.agents.get(*name);
+                    let installed = entry.and_then(|e| e.binary.as_ref()).is_some();
+                    let guard_ok = if *name == "pi" {
+                        entry.and_then(|e| e.guard_extension).unwrap_or(false)
+                    } else {
+                        entry.and_then(|e| e.key_guard_configured).unwrap_or(false)
+                    };
+                    let dot = if installed { app.glyphs.on } else { app.glyphs.off };
+                    let dot_col = if installed { p.ok } else { p.border };
+                    let state_lbl = if installed { "installed" } else { "absent" };
+                    items.push(ListItem::new(Line::from(vec![
+                        Span::styled(format!(" {dot} "), Style::default().fg(dot_col)),
+                        Span::styled(
+                            format!("{name:<10}"),
+                            Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            if guard_ok {
+                                format!("guard {}  ", app.glyphs.ok)
+                            } else {
+                                format!("guard {}  ", app.glyphs.err)
+                            },
+                            Style::default().fg(if guard_ok { p.vcs } else { p.warn }),
+                        ),
+                        Span::styled(
+                            state_lbl,
+                            Style::default().fg(if installed { p.fg } else { p.border }),
+                        ),
+                    ])));
+                }
+                ToolItemKind::Toolchain(row_idx) => {
+                    if !emitted_toolchain {
+                        items.push(make_group_header("TOOLCHAIN", emitted_agents));
+                        emitted_toolchain = true;
+                    }
+                    if idx == app.tools_idx {
+                        selected_visual_idx = Some(items.len());
+                    }
+                    if let Some(row) = app.toolchain_rows.get(*row_idx) {
+                        let cat_color = match row.category {
+                            "mise" => p.primary,
+                            "fetch" => p.vcs,
+                            _ => p.accent,
+                        };
+                        let icon = if row.ok { app.glyphs.ok } else { app.glyphs.warn };
+                        let icon_col = if row.ok { p.ok } else { p.warn };
+                        items.push(ListItem::new(Line::from(vec![
+                            Span::styled(format!(" {icon} "), Style::default().fg(icon_col)),
+                            Span::styled(
+                                format!("{:<6}", row.category),
+                                Style::default().fg(cat_color),
+                            ),
+                            Span::styled(
+                                format!("{:<20}", row.id),
+                                Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                row.status.clone(),
+                                Style::default().fg(if row.ok { p.fg } else { p.warn }),
+                            ),
+                        ])));
+                    }
                 }
             }
-            MachineItemKind::Profile(name) => {
-                let is_cur = name == current;
+        }
+    }
+
+    let mut state = ListState::default();
+    if let Some(vis) = selected_visual_idx {
+        state.select(Some(vis));
+    }
+    let list = List::new(items)
+        .style(ctx.base_style())
+        .highlight_style(Style::default().fg(p.primary).bg(p.surface))
+        .highlight_symbol("▎");
+    frame.render_stateful_widget(list, left_chunks[2], &mut state);
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let title = match filtered.get(app.tools_idx).copied() {
+        Some(ToolItemKind::Agent(selected_agent)) => {
+            if let Some(entry) = ag.agents.get(selected_agent) {
+                lines.push(kv(
+                    "Binary",
+                    entry.binary.as_deref().unwrap_or("not installed"),
+                    p,
+                ));
+                lines.push(kv(
+                    "AGENTS.md",
+                    if entry.instructions { "linked" } else { "missing" },
+                    p,
+                ));
+                if selected_agent == "codex" {
+                    lines.push(kv(
+                        "Wrapper",
+                        "none (native key-guard sandbox + app-server)",
+                        p,
+                    ));
+                    lines.push(kv(
+                        "Sandbox Profile",
+                        if entry.sandbox_profile == Some(true) {
+                            "key-guard"
+                        } else {
+                            "missing"
+                        },
+                        p,
+                    ));
+                    lines.push(kv(
+                        "Explicit Jail",
+                        "dotfiles jail -- codex (-s danger-full-access --no-daemon)",
+                        p,
+                    ));
+                } else {
+                    lines.push(kv(
+                        "Wrapper",
+                        "agent-jail --wrap (escape: unjail <agent>)",
+                        p,
+                    ));
+                    if selected_agent == "agy" {
+                        lines.push(kv(
+                            "Default Flags",
+                            "--dangerously-skip-permissions + key-guard PreToolUse",
+                            p,
+                        ));
+                    }
+                }
+            }
+
+            lines.push(Line::raw(""));
+            lines.push(section_heading("OS Sandbox (agent-jail)", p));
+            lines.push(kv(
+                "Backends",
+                &if ag.agent_jail_backends.is_empty() {
+                    "none".to_string()
+                } else {
+                    ag.agent_jail_backends.join(", ")
+                },
+                p,
+            ));
+            if let Some(policy) = &app.snapshot.policy {
+                if let Some(pa) = policy.jail.agents.get(selected_agent) {
+                    lines.push(kv("Agent RW dirs", &pa.rw_dirs.join(", "), p));
+                    if !pa.rw_files.is_empty() {
+                        lines.push(kv("Agent RW files", &pa.rw_files.join(", "), p));
+                    }
+                    let own = if pa.own_auth_files.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        pa.own_auth_files.join(", ")
+                    };
+                    lines.push(kv("Own Auth", &own, p));
+                }
+                lines.push(kv("Common RW", &policy.jail.common_rw_dirs.join(", "), p));
+                if !policy.jail.machine_rw_dirs.is_empty() {
+                    lines.push(kv("Pixi RW", &policy.jail.machine_rw_dirs.join(", "), p));
+                }
+                lines.push(kv("Masked Dirs", &policy.secrets.masked_dirs.join(", "), p));
+                lines.push(kv(
+                    "Masked Files",
+                    &format!(
+                        "{} entries + ~/.ssh private keys",
+                        policy.secrets.masked_files.len()
+                    ),
+                    p,
+                ));
+            }
+            format!("AGENT · {}", selected_agent.to_ascii_uppercase())
+        }
+        Some(ToolItemKind::Toolchain(row_idx)) => {
+            let tc = &app.snapshot.report.checks.toolchain;
+            if let Some(row) = app.toolchain_rows.get(row_idx) {
+                lines.push(kv("Package", &row.id, p));
+                lines.push(kv("Layer", row.category, p));
+                lines.push(kv("Source", &row.detail, p));
+                lines.push(kv("Status", &row.status, p));
+                if row.category == "mise"
+                    && let Some(spec) = app
+                        .snapshot
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.mise.get(&row.id))
+                    && !spec.description.is_empty()
+                {
+                    lines.push(kv("Notes", &spec.description, p));
+                }
+            }
+            lines.push(Line::raw(""));
+            lines.push(section_heading("Managers", p));
+            lines.push(kv("pixi", tc.pixi.as_deref().unwrap_or("missing"), p));
+            lines.push(kv("mise", tc.mise.as_deref().unwrap_or("missing"), p));
+            "PACKAGE DETAIL".to_string()
+        }
+        None => {
+            lines.push(Line::from(Span::styled(
+                "No item selected.",
+                Style::default().fg(p.fg),
+            )));
+            "TOOLS".to_string()
+        }
+    };
+
+    render_inspector_panel(frame, app, ctx, right, &title, lines);
+}
+
+fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
+    let p = ctx.p;
+    let g = app.glyphs;
+    let (left, right) = split_workspace(frame, ctx, area, 34);
+    let (lhdr, lbody) = split_pane_header(left);
+
+    let physical_count = app
+        .machine_names
+        .iter()
+        .filter(|name| {
+            app.snapshot
+                .data
+                .as_ref()
+                .and_then(|d| d.machines.get(*name))
+                .is_none_or(|m| !m.is_virtual)
+        })
+        .count();
+    let virtual_count = app.machine_names.len().saturating_sub(physical_count);
+    let right_hint = if virtual_count > 0 {
+        format!("{physical_count} hosts · {virtual_count} virtual")
+    } else {
+        format!("{physical_count} hosts")
+    };
+    render_pane_header(frame, ctx, lhdr, "MACHINES", &right_hint, true);
+
+    let current = app
+        .snapshot
+        .report
+        .checks
+        .chezmoi
+        .machine
+        .as_deref()
+        .unwrap_or("");
+
+    let row_w = (lbody.width as usize).saturating_sub(1);
+    let make_group_header = |label: &str, top_gap: bool| -> ListItem<'static> {
+        let prefix = format!(" {label} ");
+        let rule_len = row_w.saturating_sub(display_width(&prefix) + 1);
+        let hdr_line = Line::from(vec![
+            Span::styled(
+                prefix,
+                Style::default().fg(p.info).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("─".repeat(rule_len), Style::default().fg(p.border)),
+        ]);
+        if top_gap {
+            ListItem::new(vec![Line::raw(""), hdr_line])
+        } else {
+            ListItem::new(vec![hdr_line])
+        }
+    };
+
+    let mut items: Vec<ListItem> = Vec::with_capacity(app.machine_entries.len() + 3);
+    let mut selected_visual_idx: Option<usize> = None;
+    let mut emitted_physical = false;
+    let mut emitted_virtual = false;
+    let mut emitted_shared = false;
+
+    for (idx, entry) in app.machine_entries.iter().enumerate() {
+        match entry {
+            MachineListEntry::Host(name) => {
                 let spec = app.snapshot.data.as_ref().and_then(|d| d.machines.get(name));
-                let count = spec.map(|m| m.bundles.len()).unwrap_or(0);
-                let is_virtual = spec.map(|m| m.is_virtual).unwrap_or(false);
+                let is_virtual = spec.is_some_and(|m| m.is_virtual);
+                if !is_virtual && !emitted_physical {
+                    items.push(make_group_header("MANAGED HOSTS", false));
+                    emitted_physical = true;
+                } else if is_virtual && !emitted_virtual {
+                    items.push(make_group_header("VIRTUAL PROFILES", emitted_physical));
+                    emitted_virtual = true;
+                }
+                if idx == app.machine_idx {
+                    selected_visual_idx = Some(items.len());
+                }
+
+                let is_cur = name == current;
+                let bundle_count = spec.map(|m| m.bundles.len()).unwrap_or(0);
+                let doc_badge = match app.machine_docs.get(name) {
+                    Some(MachineDocAvailability::Available(pages)) => {
+                        (format!("{} docs", pages.len()), p.vcs)
+                    }
+                    Some(MachineDocAvailability::EncryptedUnavailable) => {
+                        ("locked".to_string(), p.border)
+                    }
+                    _ => (format!("{bundle_count}b"), p.info),
+                };
                 let mut spans = vec![
                     Span::styled(
                         if is_cur {
@@ -1586,7 +1625,7 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
                         Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!("{name:<13}"),
+                        format!("{:<12}", truncate_to_width(name, 12)),
                         Style::default()
                             .fg(if is_virtual { p.fg } else { p.fg_bright })
                             .add_modifier(if is_virtual {
@@ -1595,15 +1634,41 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
                                 Modifier::BOLD
                             }),
                     ),
+                    Span::styled(format!("{} ", doc_badge.0), Style::default().fg(doc_badge.1)),
                 ];
-                if is_virtual {
-                    spans.push(Span::styled("virtual · ", Style::default().fg(p.info)));
+                if !is_virtual {
+                    spans.push(Span::styled(
+                        format!("· {bundle_count}b"),
+                        Style::default().fg(p.fg),
+                    ));
                 }
-                spans.push(Span::styled(
-                    format!("{count} bundles"),
-                    Style::default().fg(p.fg),
-                ));
                 items.push(ListItem::new(Line::from(spans)));
+            }
+            MachineListEntry::SharedNetwork => {
+                if !emitted_shared {
+                    items.push(make_group_header(
+                        "SHARED DOCS",
+                        emitted_physical || emitted_virtual,
+                    ));
+                    emitted_shared = true;
+                }
+                if idx == app.machine_idx {
+                    selected_visual_idx = Some(items.len());
+                }
+                let doc_badge = match &app.shared_network_docs {
+                    MachineDocAvailability::Available(pages) => {
+                        (format!("{} docs", pages.len()), p.vcs)
+                    }
+                    _ => ("locked".to_string(), p.border),
+                };
+                items.push(ListItem::new(Line::from(vec![
+                    Span::styled("   ", Style::default().fg(p.info)),
+                    Span::styled(
+                        format!("{:<12}", "network"),
+                        Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(doc_badge.0, Style::default().fg(doc_badge.1)),
+                ])));
             }
         }
     }
@@ -1618,152 +1683,292 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
         .highlight_symbol("▎");
     frame.render_stateful_widget(list, lbody, &mut state);
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let title = match app.machine_items.get(app.machine_idx) {
-        Some(MachineItemKind::HerdrFederation(key)) => {
-            if let Some(entry) = app.snapshot.herdr.entries.iter().find(|e| &e.key == key) {
-                lines.push(section_heading("Herdr SSH Federation", p));
-                lines.push(kv("Label", &entry.name, p));
-                lines.push(kv("SSH Target", &entry.target, p));
-                lines.push(kv("Remote Session", &entry.session, p));
-                lines.push(kv(
-                    "Origin",
-                    if entry.declared {
-                        "declared in machines.toml (herdrMachines)"
-                    } else {
-                        "manual / extra saved machine"
-                    },
-                    p,
-                ));
-                let state_desc = if !entry.saved {
-                    "not added (press Space to add, or s to sync all)"
-                } else if entry.enabled {
-                    "saved · enabled"
+    // Right inspector: compact pinned Profile + sub-page tab bar + scrollable Skill Doc reader.
+    let Some(entry) = app.selected_machine_entry().cloned() else {
+        render_inspector_panel(frame, app, ctx, right, "MACHINE PROFILE", Vec::new());
+        return;
+    };
+    let (name, spec, title) = match entry {
+        MachineListEntry::Host(host_name) => {
+            let s = app
+                .snapshot
+                .data
+                .as_ref()
+                .and_then(|d| d.machines.get(&host_name))
+                .cloned();
+            let t = format!("MACHINE · {}", host_name.to_ascii_uppercase());
+            (host_name, s, t)
+        }
+        MachineListEntry::SharedNetwork => (
+            "network".to_string(),
+            None,
+            "SHARED · NETWORK DOCS".to_string(),
+        ),
+    };
+    let availability = app.selected_machine_docs();
+
+    // Compact profile summary metadata chips.
+    let mut profile_header_lines: Vec<Line<'static>> = Vec::new();
+    if let Some(ref s) = spec {
+        if !s.description.is_empty() {
+            profile_header_lines.push(Line::from(Span::styled(
+                s.description.clone(),
+                Style::default().fg(p.fg_bright),
+            )));
+        }
+        let mut meta: Vec<String> = Vec::new();
+        meta.push(if s.sudo { "sudo".to_string() } else { "rootless".to_string() });
+        if s.manage_system {
+            meta.push("manage /".to_string());
+        }
+        if s.wg {
+            meta.push("wg".to_string());
+        }
+        if s.alma {
+            meta.push("alma".to_string());
+        }
+        if !s.vpns.is_empty() {
+            meta.push(format!("vpn:{}", s.vpns.join(",")));
+        }
+        if !s.tunnels.is_empty() {
+            meta.push(format!("tunnel:{}", s.tunnels.join(",")));
+        }
+        if !s.herdr_machines.is_empty() {
+            meta.push(format!("herdr:{}", s.herdr_machines.join(",")));
+        }
+        let bundles_txt = if s.bundles.is_empty() {
+            "(none)".to_string()
+        } else {
+            s.bundles.join(" · ")
+        };
+        profile_header_lines.push(Line::from(vec![
+            Span::styled(meta.join(" · "), Style::default().fg(p.info)),
+            Span::styled("   │   ", Style::default().fg(p.border)),
+            Span::styled(bundles_txt, Style::default().fg(p.vcs)),
+        ]));
+    } else if name == "network" {
+        profile_header_lines.push(Line::from(Span::styled(
+            "Cross-machine SSH routes, WireGuard mesh, Alma relay, AI proxy, and university VPN",
+            Style::default().fg(p.fg_bright),
+        )));
+    }
+
+    match availability {
+        MachineDocAvailability::Available(pages) if !pages.is_empty() => {
+            let active_idx = app.machine_doc_tab_idx.min(pages.len() - 1);
+            let active_page = &pages[active_idx];
+
+            // Build sub-page pill bar.
+            let mut tab_spans: Vec<Span<'static>> = Vec::new();
+            for (i, pg) in pages.iter().enumerate() {
+                if i > 0 {
+                    tab_spans.push(Span::raw(" "));
+                }
+                if i == active_idx {
+                    tab_spans.push(Span::styled(
+                        format!(" {} ", pg.label),
+                        Style::default()
+                            .fg(p.primary)
+                            .bg(p.surface)
+                            .add_modifier(Modifier::BOLD),
+                    ));
                 } else {
-                    "saved · disabled (preserved by sync)"
-                };
-                lines.push(kv("State", state_desc, p));
-                if let Some(id) = &entry.profile_id {
-                    lines.push(kv("Profile ID", id, p));
+                    tab_spans.push(Span::styled(
+                        format!(" {} ", pg.label),
+                        Style::default().fg(p.fg),
+                    ));
                 }
-                if entry.selected {
-                    lines.push(kv("Client Focus", "currently selected endpoint", p));
-                }
-                if let Some(st) = &entry.probe_status {
-                    lines.push(kv("Reachability", st, p));
-                } else if entry.saved {
-                    lines.push(kv("Reachability", "not probed (press p to probe)", p));
-                }
-                if let Some(err) = &entry.probe_error {
-                    lines.push(Line::from(vec![
-                        Span::styled(format!("{:<16} ", "Probe Error"), Style::default().fg(p.fg)),
-                        Span::styled(err.clone(), Style::default().fg(p.warn)),
-                    ]));
-                }
-
-                let h = &app.snapshot.herdr.health;
-                lines.push(Line::raw(""));
-                lines.push(section_heading("Local Herdr Health", p));
-                lines.push(kv(
-                    "~/.local/bin",
-                    if h.local_bin_symlink_ok {
-                        h.local_bin_target
-                            .as_deref()
-                            .unwrap_or("ok (executable)")
-                    } else {
-                        "missing or broken (run dotfiles sync)"
-                    },
-                    p,
+            }
+            if pages.len() > 1 {
+                tab_spans.push(Span::styled(
+                    "   [/] switch · e edit",
+                    Style::default().fg(p.border),
                 ));
-                lines.push(kv(
-                    "Nav/SB Plugin",
-                    if h.plugin_linked && h.plugin_enabled && h.plugin_scrollback_overlay {
-                        "dotfiles.herdr-nav enabled (overlay ready)"
-                    } else if !h.plugin_linked {
-                        "not linked (run dotfiles sync)"
-                    } else if !h.plugin_enabled {
-                        "disabled"
-                    } else {
-                        "outdated (run dotfiles sync)"
-                    },
-                    p,
-                ));
+            } else {
+                tab_spans.push(Span::styled("   e edit", Style::default().fg(p.border)));
+            }
 
-                if let Some(spec) = app
-                    .snapshot
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.machines.get(&entry.target))
-                {
-                    lines.push(Line::raw(""));
-                    lines.push(section_heading("Peer Machine Profile", p));
-                    lines.push(kv("Role", &spec.description, p));
-                    lines.push(kv("Sudo", if spec.sudo { "yes" } else { "no (rootless)" }, p));
-                    lines.push(kv("Bundles", &spec.bundles.join(" · "), p));
-                    if !spec.docs.is_empty() {
-                        lines.push(kv("Encrypted Doc", &spec.docs, p));
+            // Build scrollable body lines (privacy masked OR live Markdown).
+            let mut doc_lines: Vec<Line<'static>> = Vec::new();
+            if app.mask_ips {
+                doc_lines.push(Line::raw(""));
+                doc_lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{}  Privacy mode is ON ", g.warn),
+                        Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("(press m to show)", Style::default().fg(p.fg)),
+                ]));
+                doc_lines.push(Line::raw(""));
+                doc_lines.push(Line::from(Span::styled(
+                    format!(
+                        "Encrypted skill docs for `{name}` are hidden while screen-sharing."
+                    ),
+                    Style::default().fg(p.fg_bright),
+                )));
+                let page_names: Vec<&str> = pages.iter().map(|pg| pg.label.as_str()).collect();
+                doc_lines.push(kv("Available Pages", &page_names.join(" · "), p));
+                doc_lines.push(kv("Active Source", &active_page.rel_path, p));
+            } else {
+                match app.read_machine_doc_cached(&active_page.abs_path) {
+                    Ok(content) => {
+                        doc_lines.extend(render_markdown_lines(&content, p, g));
+                    }
+                    Err(err) => {
+                        doc_lines.push(Line::from(Span::styled(
+                            format!("{}  Failed to read {}: {err}", g.warn, active_page.rel_path),
+                            Style::default().fg(p.warn),
+                        )));
                     }
                 }
-                format!("HERDR · {}", entry.name.to_ascii_uppercase())
+                if let Some(ref s) = spec
+                    && (!s.pixi.cache_dir.is_empty()
+                        || !s.pixi.detached_environments.is_empty())
+                {
+                    doc_lines.push(Line::raw(""));
+                    doc_lines.push(section_heading("Pixi Relocations (RW in agent-jail)", p));
+                    if !s.pixi.cache_dir.is_empty() {
+                        doc_lines.push(kv("cacheDir", &s.pixi.cache_dir, p));
+                    }
+                    if !s.pixi.detached_environments.is_empty() {
+                        doc_lines.push(kv("detachedEnvs", &s.pixi.detached_environments, p));
+                    }
+                    if !s.pixi.repodata_dir.is_empty() {
+                        doc_lines.push(kv("repodataDir", &s.pixi.repodata_dir, p));
+                    }
+                }
+                doc_lines.push(Line::raw(""));
+                doc_lines.push(Line::from(Span::styled(
+                    format!("Source: ~/{}  (edit with `e`, then `chezmoi re-add`)", active_page.rel_path),
+                    Style::default().fg(p.border),
+                )));
+            }
+
+            // Pin compact profile + sub-page bar above the scrollable doc viewport when space allows.
+            if right.width == 0 || right.height == 0 {
+                app.inspector_rect = right;
+                app.inspector_max_scroll = 0;
+                app.inspector_scroll = 0;
+                return;
+            }
+            if right.height >= 12 {
+                let (hdr, rest) = split_pane_header(right);
+                let pin_h = (profile_header_lines.len() as u16) + 2; // profile + tabs + hairline
+                let pin_clamped = pin_h.min(rest.height.saturating_sub(2));
+                let sub_chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(pin_clamped), Constraint::Min(0)])
+                    .split(rest);
+
+                let body = sub_chunks[1];
+                app.inspector_rect = right;
+                let content_h = wrapped_line_count(&doc_lines, body.width);
+                let view_h = body.height as usize;
+                let max_scroll = content_h.saturating_sub(view_h).min(u16::MAX as usize) as u16;
+                app.inspector_max_scroll = max_scroll;
+                app.inspector_scroll = app.inspector_scroll.min(max_scroll);
+                let scroll = app.inspector_scroll;
+
+                let scroll_hint = if max_scroll == 0 {
+                    String::new()
+                } else if scroll == 0 {
+                    "↓ J/K scroll".to_string()
+                } else if scroll >= max_scroll {
+                    "↑ J/K scroll".to_string()
+                } else {
+                    "↕ J/K scroll".to_string()
+                };
+                render_pane_header(frame, ctx, hdr, &title, &scroll_hint, false);
+
+                let mut pinned: Vec<Line<'static>> = profile_header_lines;
+                pinned.push(Line::from(tab_spans));
+                pinned.push(Line::from(Span::styled(
+                    "─".repeat(sub_chunks[0].width as usize),
+                    Style::default().fg(p.border),
+                )));
+                frame.render_widget(
+                    Paragraph::new(pinned).style(ctx.base_style()),
+                    sub_chunks[0],
+                );
+                if body.width > 0 && body.height > 0 {
+                    frame.render_widget(
+                        Paragraph::new(doc_lines)
+                            .style(ctx.base_style())
+                            .scroll((scroll, 0))
+                            .wrap(Wrap { trim: false }),
+                        body,
+                    );
+                }
             } else {
-                "HERDR FEDERATION".to_string()
+                let mut combined = profile_header_lines;
+                combined.push(Line::from(tab_spans));
+                combined.push(Line::raw(""));
+                combined.extend(doc_lines);
+                render_inspector_panel(frame, app, ctx, right, &title, combined);
             }
         }
-        Some(MachineItemKind::Profile(name)) => {
-            if let Some(spec) = app.snapshot.data.as_ref().and_then(|d| d.machines.get(name)) {
-                lines.push(kv("Machine", name, p));
+        other => {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            if let Some(ref s) = spec {
+                lines.push(kv("Machine", &name, p));
                 lines.push(kv(
                     "Kind",
-                    if spec.is_virtual {
+                    if s.is_virtual {
                         "virtual / CI profile"
                     } else {
                         "physical / managed host"
                     },
                     p,
                 ));
-                lines.push(kv("Role", &spec.description, p));
-                lines.push(kv("Sudo", if spec.sudo { "yes" } else { "no (rootless)" }, p));
-                if !spec.tunnels.is_empty() {
-                    lines.push(kv("Tunnels", &spec.tunnels.join(" · "), p));
+                lines.push(kv("Role", &s.description, p));
+                lines.push(kv("Sudo", if s.sudo { "yes" } else { "no (rootless)" }, p));
+                if !s.tunnels.is_empty() {
+                    lines.push(kv("Tunnels", &s.tunnels.join(" · "), p));
                 }
-                if !spec.herdr_machines.is_empty() {
-                    lines.push(kv("Herdr Peers", &spec.herdr_machines.join(" · "), p));
+                if !s.herdr_machines.is_empty() {
+                    lines.push(kv("Herdr Peers", &s.herdr_machines.join(" · "), p));
                 }
-                if !spec.docs.is_empty() {
-                    lines.push(kv("Encrypted Doc", &spec.docs, p));
+                if !s.docs.is_empty() {
+                    lines.push(kv("Skill Doc", &s.docs, p));
                 }
                 lines.push(Line::raw(""));
                 lines.push(section_heading("Selected Bundles", p));
                 lines.push(Line::from(Span::styled(
-                    if spec.bundles.is_empty() {
+                    if s.bundles.is_empty() {
                         "(none)".to_string()
                     } else {
-                        spec.bundles.join(" · ")
+                        s.bundles.join(" · ")
                     },
                     Style::default().fg(p.vcs),
                 )));
-                if !spec.pixi.cache_dir.is_empty() || !spec.pixi.detached_environments.is_empty() {
+                if !s.pixi.cache_dir.is_empty() || !s.pixi.detached_environments.is_empty() {
                     lines.push(Line::raw(""));
                     lines.push(section_heading("Pixi Relocations (RW in agent-jail)", p));
-                    if !spec.pixi.cache_dir.is_empty() {
-                        lines.push(kv("cacheDir", &spec.pixi.cache_dir, p));
+                    if !s.pixi.cache_dir.is_empty() {
+                        lines.push(kv("cacheDir", &s.pixi.cache_dir, p));
                     }
-                    if !spec.pixi.detached_environments.is_empty() {
-                        lines.push(kv("detachedEnvs", &spec.pixi.detached_environments, p));
+                    if !s.pixi.detached_environments.is_empty() {
+                        lines.push(kv("detachedEnvs", &s.pixi.detached_environments, p));
                     }
-                    if !spec.pixi.repodata_dir.is_empty() {
-                        lines.push(kv("repodataDir", &spec.pixi.repodata_dir, p));
+                    if !s.pixi.repodata_dir.is_empty() {
+                        lines.push(kv("repodataDir", &s.pixi.repodata_dir, p));
                     }
                 }
-                format!("PROFILE · {}", name.to_ascii_uppercase())
-            } else {
-                "MACHINE PROFILE".to_string()
             }
+            if matches!(other, MachineDocAvailability::EncryptedUnavailable) {
+                lines.push(Line::raw(""));
+                lines.push(section_heading("Skill Reference Docs", p));
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "{}  Encrypted skill docs are unavailable on this host (no age key deployed).",
+                        g.info
+                    ),
+                    Style::default().fg(p.fg),
+                )));
+            }
+            render_inspector_panel(frame, app, ctx, right, &title, lines);
         }
-        None => "MACHINE PROFILE".to_string(),
-    };
-
-    render_inspector_panel(frame, app, ctx, right, &title, lines);
+    }
 }
 
 fn truncate_to_width(s: &str, max_cols: usize) -> String {
@@ -3013,14 +3218,17 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
     let (lhdr, lbody) = split_pane_header(left);
 
     let net = &app.snapshot.network;
-    let live_rate_hint = net
-        .underlay
-        .default_iface
-        .as_deref()
-        .and_then(|d| app.iface_rates.get(d))
-        .filter(|r| r.rx_bps >= 1.0 || r.tx_bps >= 1.0)
-        .map(|r| format!("↓{} ↑{}", format_rate(r.rx_bps), format_rate(r.tx_bps)))
-        .unwrap_or_default();
+    let live_rate_hint = if app.herdr_probe_in_flight {
+        format!("{} probing herdr", SPINNER[app.tick % SPINNER.len()])
+    } else {
+        net.underlay
+            .default_iface
+            .as_deref()
+            .and_then(|d| app.iface_rates.get(d))
+            .filter(|r| r.rx_bps >= 1.0 || r.tx_bps >= 1.0)
+            .map(|r| format!("↓{} ↑{}", format_rate(r.rx_bps), format_rate(r.tx_bps)))
+            .unwrap_or_default()
+    };
     render_pane_header(frame, ctx, lhdr, "NETWORK", &live_rate_hint, true);
 
     let machine = if net.machine.is_empty() {
@@ -3038,10 +3246,17 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
     let row_w = (lbody.width as usize).saturating_sub(1);
     let content_w = row_w.saturating_sub(1);
     let has_connections = app.network_items.iter().any(NetworkItemKind::is_connection);
-    let has_hosts = app.network_items.iter().any(|k| !k.is_connection());
-    let hosts_top_gap = has_connections
-        && has_hosts
-        && app.network_items.len() * 2 + 3 <= lbody.height as usize;
+    let has_herdr = app.network_items.iter().any(NetworkItemKind::is_herdr);
+    let has_hosts = app.network_items.iter().any(NetworkItemKind::is_host);
+    let est_rows: usize = app
+        .network_items
+        .iter()
+        .map(|k| if k.is_herdr() { 1 } else { 2 })
+        .sum::<usize>()
+        + usize::from(has_connections)
+        + usize::from(has_herdr)
+        + usize::from(has_hosts);
+    let group_top_gap = est_rows + 2 <= lbody.height as usize;
 
     let make_group_header = |label: &str, top_gap: bool| -> ListItem<'static> {
         let prefix = format!(" {label} ");
@@ -3060,24 +3275,97 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
         }
     };
 
-    let mut items: Vec<ListItem> = Vec::with_capacity(app.network_items.len() + 2);
+    let mut items: Vec<ListItem> = Vec::with_capacity(app.network_items.len() + 3);
     let mut selected_visual_idx: Option<usize> = None;
     let mut emitted_connections = false;
+    let mut emitted_herdr = false;
     let mut emitted_hosts = false;
 
     for (idx, kind) in app.network_items.iter().enumerate() {
         if kind.is_connection() && !emitted_connections {
             items.push(make_group_header("CONNECTIONS", false));
             emitted_connections = true;
-        } else if !kind.is_connection() && !emitted_hosts {
-            items.push(make_group_header("HOSTS", emitted_connections && hosts_top_gap));
+        } else if kind.is_herdr() && !emitted_herdr {
+            items.push(make_group_header(
+                "HERDR FEDERATION",
+                emitted_connections && group_top_gap,
+            ));
+            emitted_herdr = true;
+        } else if kind.is_host() && !emitted_hosts {
+            items.push(make_group_header(
+                "HOSTS",
+                (emitted_connections || emitted_herdr) && group_top_gap,
+            ));
             emitted_hosts = true;
         }
         if idx == app.network_idx {
             selected_visual_idx = Some(items.len());
         }
 
+        if let NetworkItemKind::HerdrFederation(key) = kind {
+            let g = app.glyphs;
+            if let Some(entry) = app.snapshot.herdr.entries.iter().find(|e| &e.key == key) {
+                let (icon, col, state_lbl) = if !entry.saved {
+                    ("+", p.warn, "not added".to_string())
+                } else if !entry.enabled {
+                    (g.off, p.border, "disabled".to_string())
+                } else if let Some(st) = entry.probe_status.as_deref() {
+                    match st {
+                        "ready" | "connected" | "online" | "ok" => (g.on, p.ok, st.to_string()),
+                        "disabled" => (g.off, p.border, st.to_string()),
+                        _ => (g.warn, p.warn, st.to_string()),
+                    }
+                } else {
+                    (g.on, p.ok, "enabled".to_string())
+                };
+                let origin = if entry.declared { "declared" } else { "extra" };
+                let prefix = format!(" {icon}  ");
+                let prefix_w = display_width(&prefix);
+                let right_meta = format!("{state_lbl} · {origin}");
+                let right_w = display_width(&right_meta);
+                let max_name = content_w.saturating_sub(prefix_w + right_w + 1);
+                let name_disp = truncate_to_width(&entry.name, max_name);
+                let name_w = display_width(&name_disp);
+                let mut spans = vec![
+                    Span::styled(prefix, Style::default().fg(col).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        name_disp,
+                        Style::default()
+                            .fg(if entry.saved && !entry.enabled {
+                                p.fg
+                            } else {
+                                p.fg_bright
+                            })
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if entry.selected {
+                    spans.push(Span::styled(" ★", Style::default().fg(p.accent)));
+                }
+                let used = prefix_w + name_w + if entry.selected { 2 } else { 0 };
+                if content_w >= used + 1 + right_w {
+                    spans.push(Span::raw(" ".repeat(content_w - used - right_w)));
+                    spans.push(Span::styled(state_lbl, Style::default().fg(col)));
+                    spans.push(Span::styled(format!(" · {origin}"), Style::default().fg(p.info)));
+                } else if content_w > used + 1 {
+                    spans.push(Span::raw(" "));
+                    spans.push(Span::styled(
+                        truncate_to_width(&state_lbl, content_w - used - 1),
+                        Style::default().fg(col),
+                    ));
+                }
+                items.push(ListItem::new(Line::from(spans)));
+            } else {
+                items.push(ListItem::new(Line::from(Span::styled(
+                    format!("   {key}"),
+                    Style::default().fg(p.fg),
+                ))));
+            }
+            continue;
+        }
+
         let (icon, col, state_txt, title, sub) = match kind {
+            NetworkItemKind::HerdrFederation(_) => unreachable!(),
             NetworkItemKind::LocalHost => {
                 let rate_txt = net
                     .underlay
@@ -3920,13 +4208,102 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
             }
             "PEER TELEMETRY".to_string()
         }
+        Some(NetworkItemKind::HerdrFederation(key)) => {
+            if let Some(entry) = app.snapshot.herdr.entries.iter().find(|e| &e.key == key) {
+                lines.push(section_heading("Herdr SSH Federation", p));
+                lines.push(kv("Label", &entry.name, p));
+                lines.push(kv("SSH Target", &entry.target, p));
+                lines.push(kv("Remote Session", &entry.session, p));
+                lines.push(kv(
+                    "Origin",
+                    if entry.declared {
+                        "declared in machines.toml (herdrMachines)"
+                    } else {
+                        "manual / extra saved machine"
+                    },
+                    p,
+                ));
+                let state_desc = if !entry.saved {
+                    "not added (press Space to add, or s to sync all)"
+                } else if entry.enabled {
+                    "saved · enabled"
+                } else {
+                    "saved · disabled (preserved by sync)"
+                };
+                lines.push(kv("State", state_desc, p));
+                if let Some(id) = &entry.profile_id {
+                    lines.push(kv("Profile ID", id, p));
+                }
+                if entry.selected {
+                    lines.push(kv("Client Focus", "currently selected endpoint", p));
+                }
+                if let Some(st) = &entry.probe_status {
+                    lines.push(kv("Reachability", st, p));
+                } else if entry.saved {
+                    lines.push(kv("Reachability", "not probed (press p to probe)", p));
+                }
+                if let Some(err) = &entry.probe_error {
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("{:<16} ", "Probe Error"), Style::default().fg(p.fg)),
+                        Span::styled(err.clone(), Style::default().fg(p.warn)),
+                    ]));
+                }
+
+                let h = &app.snapshot.herdr.health;
+                lines.push(Line::raw(""));
+                lines.push(section_heading("Local Herdr Health", p));
+                lines.push(kv(
+                    "~/.local/bin",
+                    if h.local_bin_symlink_ok {
+                        h.local_bin_target
+                            .as_deref()
+                            .unwrap_or("ok (executable)")
+                    } else {
+                        "missing or broken (run dotfiles sync)"
+                    },
+                    p,
+                ));
+                lines.push(kv(
+                    "Nav/SB Plugin",
+                    if h.plugin_linked && h.plugin_enabled && h.plugin_scrollback_overlay {
+                        "dotfiles.herdr-nav enabled (overlay ready)"
+                    } else if !h.plugin_linked {
+                        "not linked (run dotfiles sync)"
+                    } else if !h.plugin_enabled {
+                        "disabled"
+                    } else {
+                        "outdated (run dotfiles sync)"
+                    },
+                    p,
+                ));
+
+                if let Some(spec) = app
+                    .snapshot
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.machines.get(&entry.target))
+                {
+                    lines.push(Line::raw(""));
+                    lines.push(section_heading("Peer Machine Profile", p));
+                    lines.push(kv("Role", &spec.description, p));
+                    lines.push(kv("Sudo", if spec.sudo { "yes" } else { "no (rootless)" }, p));
+                    lines.push(kv("Bundles", &spec.bundles.join(" · "), p));
+                    if !spec.docs.is_empty() {
+                        lines.push(kv("Skill Doc", &spec.docs, p));
+                    }
+                }
+                format!("HERDR · {}", entry.name.to_ascii_uppercase())
+            } else {
+                "HERDR FEDERATION".to_string()
+            }
+        }
         None => "NETWORK".to_string(),
     };
 
     render_inspector_panel(frame, app, ctx, right, &title, lines);
 }
 
-fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
+fn render_hardware(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let p = ctx.p;
     let (left, right) = split_workspace(frame, ctx, area, 40);
     let (lhdr, lbody) = split_pane_header(left);
@@ -3935,23 +4312,23 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         frame,
         ctx,
         lhdr,
-        "HOST CONTROLS",
-        &format!("{} active", app.host_controls.len()),
+        "HARDWARE CONTROLS",
+        &format!("{} active", app.hardware_controls.len()),
         true,
     );
 
     let h = &app.snapshot.host;
-    let items: Vec<ListItem> = if app.host_controls.is_empty() {
+    let items: Vec<ListItem> = if app.hardware_controls.is_empty() {
         vec![ListItem::new(Line::from(Span::styled(
             "  No managed hardware controls on this profile.",
             Style::default().fg(p.fg),
         )))]
     } else {
-        app.host_controls
+        app.hardware_controls
             .iter()
             .map(|kind| {
                 let (icon, col, state_txt, title, sub) = match kind {
-                    HostControlKind::Keymap => {
+                    HardwareControlKind::Keymap => {
                         let km = &h.keymap;
                         if !km.installed {
                             (app.glyphs.warn, p.warn, "missing", "Keymap (keyd)", "press 'a' to sync".to_string())
@@ -3961,7 +4338,7 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                             (app.glyphs.off, p.fg, "off", "Keymap (keyd)", "standard passthrough".to_string())
                         }
                     }
-                    HostControlKind::Dgpu => {
+                    HardwareControlKind::Dgpu => {
                         let d = h.dgpu.as_ref().expect("dgpu present");
                         let (ic, c, lbl) = match d.setting.as_str() {
                             "on" => (app.glyphs.on, p.ok, "on"),
@@ -3970,7 +4347,7 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                         };
                         (ic, c, lbl, "dGPU Display", format!("GNOME: {}", d.gnome))
                     }
-                    HostControlKind::Battery => {
+                    HardwareControlKind::Battery => {
                         let b = h.battery.as_ref().expect("battery present");
                         let (ic, c, lbl) = if !b.available {
                             (app.glyphs.off, p.border, "n/a")
@@ -3982,7 +4359,7 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                         let live = b.live_mode.as_deref().unwrap_or("unavailable");
                         (ic, c, lbl, "Battery Cap", format!("live {live} · mode {}", b.persistent_mode))
                     }
-                    HostControlKind::Refresh => {
+                    HardwareControlKind::Refresh => {
                         let r = h.refresh.as_ref().expect("refresh present");
                         let (ic, c, lbl) = if r.active {
                             (app.glyphs.on, p.ok, "on")
@@ -3991,7 +4368,7 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                         };
                         (ic, c, lbl, "Refresh Rate", format!("60 Hz on battery ({})", r.service_state))
                     }
-                    HostControlKind::Logid => {
+                    HardwareControlKind::Logid => {
                         let l = h.logid.as_ref().expect("logid present");
                         let (ic, c, lbl) = if l.binary.is_none() {
                             (app.glyphs.warn, p.warn, "missing")
@@ -4022,8 +4399,8 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     };
 
     let mut state = ListState::default();
-    if !app.host_controls.is_empty() {
-        state.select(Some(app.host_idx));
+    if !app.hardware_controls.is_empty() {
+        state.select(Some(app.hardware_idx));
     }
     let list = List::new(items)
         .style(ctx.base_style())
@@ -4032,8 +4409,8 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     frame.render_stateful_widget(list, lbody, &mut state);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let title = match app.host_controls.get(app.host_idx) {
-        Some(HostControlKind::Keymap) => {
+    let title = match app.hardware_controls.get(app.hardware_idx) {
+        Some(HardwareControlKind::Keymap) => {
             let km = &h.keymap;
             let boot_str = match km.enabled {
                 Some(true) => "enabled (starts at boot)",
@@ -4104,7 +4481,7 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             }
             "KEYMAP · KEYD"
         }
-        Some(HostControlKind::Dgpu) => {
+        Some(HardwareControlKind::Dgpu) => {
             if let Some(dgpu) = &h.dgpu {
                 lines.push(kv("Device", dgpu.pci.as_deref().unwrap_or("-"), p));
                 lines.push(kv("Setting", &dgpu.setting, p));
@@ -4125,7 +4502,7 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             }
             "NVIDIA DGPU"
         }
-        Some(HostControlKind::Battery) => {
+        Some(HardwareControlKind::Battery) => {
             if let Some(bat) = &h.battery {
                 lines.push(kv(
                     "Persistent Mode",
@@ -4151,7 +4528,7 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             }
             "BATTERY CAP"
         }
-        Some(HostControlKind::Refresh) => {
+        Some(HardwareControlKind::Refresh) => {
             if let Some(rf) = &h.refresh {
                 lines.push(kv("User Unit", &format!("refresh-rate-on-power.service ({})", rf.service_state), p));
                 lines.push(kv("Unit File", if rf.unit_present { "deployed" } else { "missing" }, p));
@@ -4160,7 +4537,7 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             }
             "REFRESH RATE"
         }
-        Some(HostControlKind::Logid) => {
+        Some(HardwareControlKind::Logid) => {
             if let Some(lg) = &h.logid {
                 lines.push(kv("Service", &format!("logid.service ({})", lg.service_state), p));
                 lines.push(kv("Binary", lg.binary.as_deref().unwrap_or("not installed"), p));
@@ -4182,7 +4559,7 @@ fn render_host(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                 "No managed personal hardware switches on this profile.",
                 Style::default().fg(p.fg),
             )));
-            "HOST ENVIRONMENT"
+            "HARDWARE ENVIRONMENT"
         }
     };
 
@@ -4238,16 +4615,6 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
         &[("Enter", "keep filter"), ("Esc", "clear"), ("↑/↓", "select")]
     } else {
         match app.tab {
-            Tab::Overview => &[
-                ("j/k", "select"),
-                ("s", "sync"),
-                ("u", "update"),
-                ("d", "diff"),
-                ("c", "check"),
-                ("r", "refresh"),
-                ("?", "help"),
-                ("q", "quit"),
-            ],
             Tab::Network => {
                 dynamic_pairs.push(("j/k", "select"));
                 match app.network_items.get(app.network_idx) {
@@ -4264,6 +4631,23 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                         dynamic_pairs.push(("R", "restart"));
                         dynamic_pairs.push(("e", "relay url"));
                     }
+                    Some(NetworkItemKind::HerdrFederation(_)) => {
+                        if let Some(entry) = app.selected_herdr_entry() {
+                            if !entry.saved {
+                                dynamic_pairs.push(("Space", "add"));
+                                dynamic_pairs.push(("s", "sync"));
+                            } else {
+                                dynamic_pairs.push((
+                                    "Space",
+                                    if entry.enabled { "disable" } else { "enable" },
+                                ));
+                                dynamic_pairs.push(("p", "probe"));
+                                dynamic_pairs.push(("R", "reconnect"));
+                                dynamic_pairs.push(("s", "sync"));
+                                dynamic_pairs.push(("x", "remove"));
+                            }
+                        }
+                    }
                     Some(NetworkItemKind::LocalHost | NetworkItemKind::Peer(_)) | None => {
                         dynamic_pairs.push(("Space", "probe"));
                         if app.selected_peer_has_mux() {
@@ -4273,13 +4657,14 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                 }
                 dynamic_pairs.extend_from_slice(&[
                     ("v", "view"),
+                    ("m", if app.mask_ips { "unmask" } else { "mask" }),
                     ("r", "refresh"),
                     ("?", "help"),
                     ("q", "quit"),
                 ]);
                 &dynamic_pairs
             }
-            Tab::Host => &[
+            Tab::Hardware => &[
                 ("Space", "toggle"),
                 ("R", "reload"),
                 ("e", "edit"),
@@ -4288,52 +4673,19 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                 ("?", "help"),
                 ("q", "quit"),
             ],
-            Tab::Agents => &[
-                ("j/k", "select"),
-                ("x", "jail dry-run"),
-                ("S", "skills"),
-                ("r", "refresh"),
-                ("?", "help"),
-                ("q", "quit"),
-            ],
-            Tab::Toolchain => &[
-                ("/", "filter"),
-                ("j/k", "select"),
-                ("U", "upgrade"),
-                ("u", "outdated"),
-                ("f", "fetch sync"),
-                ("?", "help"),
-                ("q", "quit"),
-            ],
-            Tab::Themes => &[
-                ("j/k", "preview"),
-                ("Enter", "apply"),
-                ("p", "dry-run"),
-                ("?", "help"),
-                ("q", "quit"),
-            ],
             Tab::Machines => {
                 dynamic_pairs.push(("j/k", "select"));
-                if let Some(entry) = app.selected_herdr_entry() {
-                    if !entry.saved {
-                        dynamic_pairs.push(("Space", "add"));
-                        dynamic_pairs.push(("s", "sync"));
-                    } else {
-                        dynamic_pairs.push((
-                            "Space",
-                            if entry.enabled { "disable" } else { "enable" },
-                        ));
-                        dynamic_pairs.push(("p", "probe"));
-                        dynamic_pairs.push(("R", "reconnect"));
-                        dynamic_pairs.push(("s", "sync"));
-                        dynamic_pairs.push(("x", "remove"));
+                match app.selected_machine_docs() {
+                    MachineDocAvailability::Available(pages) => {
+                        if pages.len() > 1 {
+                            dynamic_pairs.push(("[/]", "page"));
+                        }
+                        dynamic_pairs.push(("J/K", "scroll"));
+                        dynamic_pairs.push(("e", "edit doc"));
+                        dynamic_pairs.push(("m", if app.mask_ips { "show" } else { "hide" }));
                     }
-                } else {
-                    if !app.snapshot.herdr.declared.is_empty() {
-                        dynamic_pairs.push(("s", "sync"));
-                    }
-                    if app.snapshot.herdr.entries.iter().any(|e| e.saved) {
-                        dynamic_pairs.push(("p", "probe"));
+                    _ => {
+                        dynamic_pairs.push(("J/K", "scroll"));
                     }
                 }
                 dynamic_pairs.extend_from_slice(&[
@@ -4343,6 +4695,45 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                 ]);
                 &dynamic_pairs
             }
+            Tab::Safety => &[
+                ("j/k", "select"),
+                ("x", "jail dry-run"),
+                ("s", "sync"),
+                ("u", "update"),
+                ("d", "diff"),
+                ("c", "check"),
+                ("r", "refresh"),
+                ("?", "help"),
+                ("q", "quit"),
+            ],
+            Tab::Tools => {
+                dynamic_pairs.push(("/", "filter"));
+                dynamic_pairs.push(("j/k", "select"));
+                match app.selected_tool_item() {
+                    Some(ToolItemKind::Agent(_)) => {
+                        dynamic_pairs.push(("x", "jail dry-run"));
+                        dynamic_pairs.push(("S", "skills"));
+                    }
+                    Some(ToolItemKind::Toolchain(_)) | None => {
+                        dynamic_pairs.push(("U", "upgrade"));
+                        dynamic_pairs.push(("u", "outdated"));
+                        dynamic_pairs.push(("f", "fetch sync"));
+                    }
+                }
+                dynamic_pairs.extend_from_slice(&[
+                    ("r", "refresh"),
+                    ("?", "help"),
+                    ("q", "quit"),
+                ]);
+                &dynamic_pairs
+            }
+            Tab::Themes => &[
+                ("j/k", "preview"),
+                ("Enter", "apply"),
+                ("p", "dry-run"),
+                ("?", "help"),
+                ("q", "quit"),
+            ],
         }
     };
 
@@ -4381,7 +4772,7 @@ fn render_help_modal(frame: &mut Frame, ctx: RenderCtx, area: Rect) {
         return;
     }
     let p = ctx.p;
-    let width = area.width.min(68);
+    let width = area.width.min(72);
     let height = area.height.min(22);
     let rect = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
@@ -4392,19 +4783,19 @@ fn render_help_modal(frame: &mut Frame, ctx: RenderCtx, area: Rect) {
     frame.render_widget(Clear, rect);
     let lines = vec![
         Line::raw(""),
-        kv("1-7 / Tab / h,l", "Switch tabs", p),
+        kv("1-6 / Tab / h,l", "Switch tabs (Network, Hardware, Machines, Safety, Tools, Themes)", p),
         kv("j / k / ↑ / ↓", "Move selection (live-previews themes on Tab 6)", p),
-        kv("J / K / PgUp,Dn", "Scroll right inspector panel", p),
-        kv("/", "Toolchain: filter tools interactively", p),
-        kv("r", "Async refresh doctor, host & network state", p),
-        kv("s / u / d / c", "Overview: sync / update / chezmoi diff / mise check", p),
-        kv("Space / R / r", "Network: toggle or probe / restart / refresh", p),
-        kv("v / x / m / e", "Network: topology view / reset SSH mux / mask / edit", p),
-        kv("Space / R / e / a", "Host: toggle / reload / edit config / dotfiles sync", p),
-        kv("Enter / x / S", "Agents: jail dry-run / skills", p),
-        kv("U / u / f", "Toolchain: upgrade dry-run / fetch outdated / fetch sync", p),
+        kv("J / K / PgUp,Dn", "Scroll right inspector / skill doc panel", p),
+        kv("m", "Global privacy mask (hide IPs & encrypted machine skill docs)", p),
+        kv("r", "Async refresh doctor, hardware, network & skill docs", p),
+        kv("Space / R / v / e", "Network: toggle/probe / restart / topology view / edit", p),
+        kv("s / p / R / x", "Network (Herdr): sync / probe / reconnect / remove (or reset SSH mux)", p),
+        kv("Space / R / e / a", "Hardware: toggle / reload / edit config / dotfiles sync", p),
+        kv("[ / ] / e", "Machines: switch skill doc sub-pages / edit active doc in $EDITOR", p),
+        kv("x / s / u / d / c", "Safety: jail dry-run / sync / update / chezmoi diff / mise check", p),
+        kv("/ / x / S", "Tools: filter / agent jail dry-run / agent skills", p),
+        kv("U / u / f", "Tools: upgrade dry-run / fetch outdated / fetch sync", p),
         kv("Enter / p", "Themes: apply selected theme / dry-run diff", p),
-        kv("Space / s / p / R", "Machines: add or toggle / sync / probe / reconnect (x: remove)", p),
         kv("? / Esc / q", "Close help / Clear filter / Quit", p),
     ];
     let modal = Paragraph::new(lines)

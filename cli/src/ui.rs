@@ -99,13 +99,12 @@ pub struct Glyphs {
     pub off: &'static str,
     pub star: &'static str,
     pub search: &'static str,
-    pub tab_overview: &'static str,
     pub tab_network: &'static str,
-    pub tab_themes: &'static str,
-    pub tab_agents: &'static str,
-    pub tab_toolchain: &'static str,
+    pub tab_hardware: &'static str,
     pub tab_machines: &'static str,
-    pub tab_host: &'static str,
+    pub tab_safety: &'static str,
+    pub tab_tools: &'static str,
+    pub tab_themes: &'static str,
 }
 
 impl Glyphs {
@@ -126,13 +125,12 @@ impl Glyphs {
                 off: "○",
                 star: "★",
                 search: "",
-                tab_overview: "",
                 tab_network: "",
-                tab_themes: "",
-                tab_agents: "",
-                tab_toolchain: "",
+                tab_hardware: "",
                 tab_machines: "",
-                tab_host: "",
+                tab_safety: "",
+                tab_tools: "",
+                tab_themes: "",
             }
         } else {
             Self {
@@ -146,13 +144,12 @@ impl Glyphs {
                 off: "○",
                 star: "★",
                 search: "/",
-                tab_overview: "",
                 tab_network: "",
-                tab_themes: "",
-                tab_agents: "",
-                tab_toolchain: "",
+                tab_hardware: "",
                 tab_machines: "",
-                tab_host: "",
+                tab_safety: "",
+                tab_tools: "",
+                tab_themes: "",
             }
         }
     }
