@@ -22,12 +22,14 @@ pub const LOGID_CONFIG_PATH: &str = "/etc/logid.cfg";
 
 #[derive(Subcommand, Debug)]
 pub enum HostAction {
-    /// Show status of personal host hardware/system controls on this machine (default)
+    /// Show status of personal hardware & system controls on this machine (default)
     Status {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
     },
+    /// Open the interactive TUI directly on the Hardware controls tab
+    Tui,
     /// Toggle or inspect the HHKB-style keyd keyboard remap (desktop)
     Keymap {
         #[command(subcommand)]
@@ -155,6 +157,7 @@ pub struct HostReport {
 pub fn cmd_host(action: Option<HostAction>) -> Result<i32> {
     match action.unwrap_or(HostAction::Status { json: false }) {
         HostAction::Status { json } => cmd_status(json),
+        HostAction::Tui => crate::tui::run_with_tab(crate::tui::app::Tab::Hardware),
         HostAction::Keymap { action } => keymap::cmd_keymap(action),
         HostAction::Dgpu { action } => cmd_dgpu(action.unwrap_or(DgpuAction::Status)),
         HostAction::Battery { action } => cmd_battery(action.unwrap_or(BatteryAction::Status)),
@@ -539,7 +542,7 @@ fn cmd_status(json_out: bool) -> Result<i32> {
 
     let u = Ui::stdout();
     let sep = u.sep();
-    u.print_header("host", Some(&report.system.os_pretty), None);
+    u.print_header("hardware", Some(&report.system.os_pretty), None);
     u.print_submeta(&format!(
         "kernel {} · up {}",
         report.system.kernel, report.system.uptime
@@ -705,7 +708,7 @@ pub fn set_battery_mode(full: bool) -> Result<i32> {
         if full {
             u.print_ok(
                 "battery full",
-                Some("Standard ~100% — persists until `dotfiles host battery limit`"),
+                Some("Standard ~100% — persists until `dotfiles hardware battery limit`"),
             );
         } else {
             u.print_ok(

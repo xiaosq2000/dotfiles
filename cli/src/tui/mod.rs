@@ -1,4 +1,5 @@
 pub mod app;
+pub mod docs;
 pub mod theme;
 pub mod ui;
 
@@ -9,7 +10,7 @@ use crate::keymap;
 use crate::model::FullSnapshot;
 use crate::network::{self, MuxCleanResult, ProbeUpdate};
 use crate::tui::app::{
-    AGENT_NAMES, App, HostControlKind, NetworkItemKind, PauseMode, PendingAction, Tab,
+    App, HardwareControlKind, NetworkItemKind, PauseMode, PendingAction, Tab, ToolItemKind,
 };
 use anyhow::Result;
 use crossterm::event::{
@@ -157,7 +158,7 @@ impl Drop for TerminalGuard {
 }
 
 pub fn run() -> Result<i32> {
-    run_with_tab(Tab::Overview)
+    run_with_tab(Tab::Network)
 }
 
 pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
@@ -327,22 +328,22 @@ fn handle_key(
     if app.filter_active {
         match code {
             KeyCode::Esc => {
-                app.toolchain_filter.clear();
+                app.tools_filter.clear();
                 app.filter_active = false;
-                app.clamp_toolchain_idx();
+                app.clamp_tools_idx();
             }
             KeyCode::Enter => {
                 app.filter_active = false;
             }
             KeyCode::Backspace => {
-                app.toolchain_filter.pop();
-                app.clamp_toolchain_idx();
+                app.tools_filter.pop();
+                app.clamp_tools_idx();
             }
             KeyCode::Down => app.move_down(),
             KeyCode::Up => app.move_up(),
             KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) => {
-                app.toolchain_filter.push(c);
-                app.toolchain_idx = 0;
+                app.tools_filter.push(c);
+                app.tools_idx = 0;
                 app.inspector_scroll = 0;
             }
             _ => {}
@@ -361,29 +362,42 @@ fn handle_key(
 
     match code {
         KeyCode::Esc => {
-            if app.tab == Tab::Toolchain && !app.toolchain_filter.is_empty() {
-                app.toolchain_filter.clear();
-                app.clamp_toolchain_idx();
+            if app.tab == Tab::Tools && !app.tools_filter.is_empty() {
+                app.tools_filter.clear();
+                app.clamp_tools_idx();
             } else {
                 app.should_quit = true;
             }
         }
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::Char('?') => app.show_help = true,
-        KeyCode::Char('1') => app.set_tab(Tab::Overview),
-        KeyCode::Char('2') => app.set_tab(Tab::Network),
-        KeyCode::Char('3') => app.set_tab(Tab::Host),
-        KeyCode::Char('4') => app.set_tab(Tab::Agents),
-        KeyCode::Char('5') => app.set_tab(Tab::Toolchain),
+        KeyCode::Char('1') => app.set_tab(Tab::Network),
+        KeyCode::Char('2') => app.set_tab(Tab::Hardware),
+        KeyCode::Char('3') => app.set_tab(Tab::Machines),
+        KeyCode::Char('4') => app.set_tab(Tab::Safety),
+        KeyCode::Char('5') => app.set_tab(Tab::Tools),
         KeyCode::Char('6') => app.set_tab(Tab::Themes),
-        KeyCode::Char('7') => app.set_tab(Tab::Machines),
         KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => app.set_tab(app.tab.next()),
         KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => app.set_tab(app.tab.prev()),
         KeyCode::Down | KeyCode::Char('j') => app.move_down(),
         KeyCode::Up | KeyCode::Char('k') => app.move_up(),
         KeyCode::Char('J') | KeyCode::PageDown => app.scroll_inspector_down(3),
         KeyCode::Char('K') | KeyCode::PageUp => app.scroll_inspector_up(3),
-        KeyCode::Char('/') if app.tab == Tab::Toolchain => {
+        KeyCode::Char('m') => {
+            app.mask_ips = !app.mask_ips;
+            app.status_msg = Some(if app.mask_ips {
+                "Privacy mask: ON (IPs & skill docs hidden)".to_string()
+            } else {
+                "Privacy mask: OFF".to_string()
+            });
+        }
+        KeyCode::Char('[') if app.tab == Tab::Machines => {
+            app.prev_machine_doc_page();
+        }
+        KeyCode::Char(']') if app.tab == Tab::Machines => {
+            app.next_machine_doc_page();
+        }
+        KeyCode::Char('/') if app.tab == Tab::Tools => {
             app.filter_active = true;
         }
         KeyCode::Char('r') => {
@@ -398,7 +412,7 @@ fn handle_key(
             }
         }
         _ if app.refreshing => {}
-        KeyCode::Char('s') if app.tab == Tab::Overview => {
+        KeyCode::Char('s') if app.tab == Tab::Safety => {
             app.pending_action = Some(PendingAction::RunCommand {
                 label: "dotfiles sync".to_string(),
                 prog: current_dotfiles_exe(),
@@ -406,7 +420,7 @@ fn handle_key(
                 pause: PauseMode::Always,
             });
         }
-        KeyCode::Char('u') if app.tab == Tab::Overview => {
+        KeyCode::Char('u') if app.tab == Tab::Safety => {
             app.pending_action = Some(PendingAction::RunCommand {
                 label: "dotfiles update".to_string(),
                 prog: current_dotfiles_exe(),
@@ -414,19 +428,38 @@ fn handle_key(
                 pause: PauseMode::Always,
             });
         }
-        KeyCode::Char('d') if app.tab == Tab::Overview => {
+        KeyCode::Char('d') if app.tab == Tab::Safety => {
             app.pending_action = Some(PendingAction::RunCommand {
                 label: "chezmoi diff".to_string(),
                 prog: "chezmoi".to_string(),
-                args: vec!["diff".to_string(), "--exclude".to_string(), "externals".to_string()],
+                args: vec![
+                    "diff".to_string(),
+                    "--exclude".to_string(),
+                    "externals".to_string(),
+                ],
                 pause: PauseMode::Always,
             });
         }
-        KeyCode::Char('c') if app.tab == Tab::Overview => {
+        KeyCode::Char('c') if app.tab == Tab::Safety => {
             app.pending_action = Some(PendingAction::RunCommand {
                 label: "dotfiles check".to_string(),
                 prog: "mise".to_string(),
                 args: vec!["run".to_string(), "check".to_string()],
+                pause: PauseMode::Always,
+            });
+        }
+        KeyCode::Enter | KeyCode::Char('x') if app.tab == Tab::Safety => {
+            let helper = home_dir().join(".local/libexec/dotfiles/agent-jail");
+            app.pending_action = Some(PendingAction::RunCommand {
+                label: "agent-jail --agent none --dry-run".to_string(),
+                prog: helper.to_string_lossy().into_owned(),
+                args: vec![
+                    "--agent".to_string(),
+                    "none".to_string(),
+                    "--dry-run".to_string(),
+                    "--".to_string(),
+                    "true".to_string(),
+                ],
                 pause: PauseMode::Always,
             });
         }
@@ -452,21 +485,22 @@ fn handle_key(
                 });
             }
         }
-        KeyCode::Enter | KeyCode::Char('x') if app.tab == Tab::Agents => {
-            let agent = AGENT_NAMES[app.agent_idx];
-            let helper = home_dir().join(".local/libexec/dotfiles/agent-jail");
-            app.pending_action = Some(PendingAction::RunCommand {
-                label: format!("agent-jail --wrap {agent} --dry-run"),
-                prog: helper.to_string_lossy().into_owned(),
-                args: vec![
-                    "--wrap".to_string(),
-                    agent.to_string(),
-                    "--dry-run".to_string(),
-                ],
-                pause: PauseMode::Always,
-            });
+        KeyCode::Enter | KeyCode::Char('x') if app.tab == Tab::Tools => {
+            if let Some(ToolItemKind::Agent(agent)) = app.selected_tool_item() {
+                let helper = home_dir().join(".local/libexec/dotfiles/agent-jail");
+                app.pending_action = Some(PendingAction::RunCommand {
+                    label: format!("agent-jail --wrap {agent} --dry-run"),
+                    prog: helper.to_string_lossy().into_owned(),
+                    args: vec![
+                        "--wrap".to_string(),
+                        agent.to_string(),
+                        "--dry-run".to_string(),
+                    ],
+                    pause: PauseMode::Always,
+                });
+            }
         }
-        KeyCode::Char('S') if app.tab == Tab::Agents => {
+        KeyCode::Char('S') if app.tab == Tab::Tools => {
             let helper = home_dir().join(".local/libexec/dotfiles/agent-skills.sh");
             app.pending_action = Some(PendingAction::RunCommand {
                 label: "agent skills".to_string(),
@@ -475,7 +509,7 @@ fn handle_key(
                 pause: PauseMode::Always,
             });
         }
-        KeyCode::Char('u') if app.tab == Tab::Toolchain => {
+        KeyCode::Char('u') if app.tab == Tab::Tools => {
             let helper = home_dir().join(".local/libexec/dotfiles/dotfiles-fetch");
             app.pending_action = Some(PendingAction::RunCommand {
                 label: "dotfiles fetch outdated".to_string(),
@@ -484,7 +518,7 @@ fn handle_key(
                 pause: PauseMode::Always,
             });
         }
-        KeyCode::Char('U') if app.tab == Tab::Toolchain => {
+        KeyCode::Char('U') if app.tab == Tab::Tools => {
             let helper = home_dir().join(".local/libexec/dotfiles/upgrade-toolchain.py");
             app.pending_action = Some(PendingAction::RunCommand {
                 label: "dotfiles upgrade --dry-run".to_string(),
@@ -493,7 +527,7 @@ fn handle_key(
                 pause: PauseMode::Always,
             });
         }
-        KeyCode::Char('f') if app.tab == Tab::Toolchain => {
+        KeyCode::Char('f') if app.tab == Tab::Tools => {
             let helper = home_dir().join(".local/libexec/dotfiles/dotfiles-fetch");
             app.pending_action = Some(PendingAction::RunCommand {
                 label: "dotfiles fetch sync".to_string(),
@@ -508,20 +542,49 @@ fn handle_key(
         KeyCode::Char('R') if app.tab == Tab::Network => {
             restart_network_item_in_tui(app, refresh_rx, probe_rx);
         }
+        KeyCode::Char('s') if app.tab == Tab::Network => {
+            if app.snapshot.herdr.dev_selected
+                && (!app.snapshot.herdr.declared.is_empty() || app.selected_herdr_entry().is_some())
+            {
+                app.pending_action = Some(PendingAction::RunCommand {
+                    label: "dotfiles network herdr sync".to_string(),
+                    prog: current_dotfiles_exe(),
+                    args: vec![
+                        "network".to_string(),
+                        "herdr".to_string(),
+                        "sync".to_string(),
+                    ],
+                    pause: PauseMode::Always,
+                });
+            }
+        }
         KeyCode::Char('p') if app.tab == Tab::Network => {
-            app.status_msg = Some("Probing network peers...".to_string());
-            spawn_network_probe(app, probe_rx);
+            if app.selected_herdr_entry().is_some() {
+                spawn_herdr_probe(app, herdr_probe_rx);
+            } else {
+                app.status_msg = Some("Probing network peers...".to_string());
+                spawn_network_probe(app, probe_rx);
+            }
         }
         KeyCode::Char('x') if app.tab == Tab::Network => {
-            clean_mux_in_tui(app);
-        }
-        KeyCode::Char('m') if app.tab == Tab::Network => {
-            app.mask_ips = !app.mask_ips;
-            app.status_msg = Some(if app.mask_ips {
-                "IP privacy mask: ON".to_string()
+            if let Some(entry) = app.selected_herdr_entry()
+                && let Some(id) = entry.profile_id.clone()
+            {
+                let name = entry.name.clone();
+                app.pending_action = Some(PendingAction::RunCommand {
+                    label: format!("dotfiles network herdr remove {name}"),
+                    prog: current_dotfiles_exe(),
+                    args: vec![
+                        "network".to_string(),
+                        "herdr".to_string(),
+                        "remove".to_string(),
+                        id,
+                    ],
+                    pause: PauseMode::Always,
+                });
             } else {
-                "IP privacy mask: OFF".to_string()
-            });
+                clean_mux_in_tui(app);
+            }
         }
         KeyCode::Char('v') if app.tab == Tab::Network => {
             app.topology_view = app.topology_view.toggle();
@@ -535,16 +598,16 @@ fn handle_key(
         KeyCode::Char('e') if app.tab == Tab::Network => {
             edit_network_config_in_tui(app);
         }
-        KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Char('t') if app.tab == Tab::Host => {
-            activate_host_control_in_tui(app);
+        KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Char('t') if app.tab == Tab::Hardware => {
+            activate_hardware_control_in_tui(app);
         }
-        KeyCode::Char('R') if app.tab == Tab::Host => {
-            reload_host_control_in_tui(app);
+        KeyCode::Char('R') if app.tab == Tab::Hardware => {
+            reload_hardware_control_in_tui(app);
         }
-        KeyCode::Char('e') if app.tab == Tab::Host => {
-            edit_host_config_in_tui(app);
+        KeyCode::Char('e') if app.tab == Tab::Hardware => {
+            edit_hardware_config_in_tui(app);
         }
-        KeyCode::Char('a') if app.tab == Tab::Host => {
+        KeyCode::Char('a') if app.tab == Tab::Hardware => {
             app.pending_action = Some(PendingAction::RunCommand {
                 label: "dotfiles sync".to_string(),
                 prog: current_dotfiles_exe(),
@@ -552,51 +615,31 @@ fn handle_key(
                 pause: PauseMode::Always,
             });
         }
-        KeyCode::Char(' ') | KeyCode::Enter if app.tab == Tab::Machines => {
-            activate_machine_item_in_tui(app, refresh_rx);
-        }
-        KeyCode::Char('s') if app.tab == Tab::Machines => {
-            app.pending_action = Some(PendingAction::RunCommand {
-                label: "dotfiles herdr sync".to_string(),
-                prog: current_dotfiles_exe(),
-                args: vec!["herdr".to_string(), "sync".to_string()],
-                pause: PauseMode::Always,
-            });
-        }
-        KeyCode::Char('R') if app.tab == Tab::Machines => {
-            if let Some(entry) = app.selected_herdr_entry()
-                && let Some(id) = entry.profile_id.clone()
-            {
-                let name = entry.name.clone();
-                app.pending_action = Some(PendingAction::RunCommand {
-                    label: format!("dotfiles herdr reconnect {name}"),
-                    prog: current_dotfiles_exe(),
-                    args: vec!["herdr".to_string(), "reconnect".to_string(), id],
-                    pause: PauseMode::Always,
-                });
-            }
-        }
-        KeyCode::Char('p') if app.tab == Tab::Machines => {
-            spawn_herdr_probe(app, herdr_probe_rx);
-        }
-        KeyCode::Char('x') if app.tab == Tab::Machines => {
-            if let Some(entry) = app.selected_herdr_entry()
-                && let Some(id) = entry.profile_id.clone()
-            {
-                let name = entry.name.clone();
-                app.pending_action = Some(PendingAction::RunCommand {
-                    label: format!("dotfiles herdr remove {name}"),
-                    prog: current_dotfiles_exe(),
-                    args: vec!["herdr".to_string(), "remove".to_string(), id],
-                    pause: PauseMode::Always,
-                });
-            }
+        KeyCode::Char('e') if app.tab == Tab::Machines => {
+            edit_machine_doc_in_tui(app);
         }
         _ => {}
     }
 }
 
-fn activate_machine_item_in_tui(
+fn edit_machine_doc_in_tui(app: &mut App) {
+    let Some(page) = app.active_machine_doc_page() else {
+        app.status_msg = Some("No local skill doc available to edit for this machine.".to_string());
+        return;
+    };
+    let editor = env::var("EDITOR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "vi".to_string());
+    app.pending_action = Some(PendingAction::RunCommand {
+        label: format!("{editor} ~/{} (run `chezmoi re-add` to persist)", page.rel_path),
+        prog: editor,
+        args: vec![page.abs_path.to_string_lossy().into_owned()],
+        pause: PauseMode::Never,
+    });
+}
+
+fn activate_herdr_entry_in_tui(
     app: &mut App,
     refresh_rx: &mut Option<mpsc::Receiver<(FullSnapshot, Option<String>)>>,
 ) {
@@ -605,9 +648,10 @@ fn activate_machine_item_in_tui(
     };
     if !entry.saved {
         app.pending_action = Some(PendingAction::RunCommand {
-            label: format!("dotfiles herdr add {}", entry.target),
+            label: format!("dotfiles network herdr add {}", entry.target),
             prog: current_dotfiles_exe(),
             args: vec![
+                "network".to_string(),
                 "herdr".to_string(),
                 "add".to_string(),
                 entry.target.clone(),
@@ -666,6 +710,9 @@ fn activate_network_item_in_tui(
         return;
     };
     match item {
+        NetworkItemKind::HerdrFederation(_) => {
+            activate_herdr_entry_in_tui(app, refresh_rx);
+        }
         NetworkItemKind::LocalHost | NetworkItemKind::Peer(_) => {
             app.status_msg = Some("Probing network peers...".to_string());
             spawn_network_probe(app, probe_rx);
@@ -915,6 +962,24 @@ fn restart_network_item_in_tui(
                 let _ = tx.send((build_snapshot(), Some(msg)));
             });
         }
+        NetworkItemKind::HerdrFederation(_) => {
+            if let Some(entry) = app.selected_herdr_entry()
+                && let Some(id) = entry.profile_id.clone()
+            {
+                let name = entry.name.clone();
+                app.pending_action = Some(PendingAction::RunCommand {
+                    label: format!("dotfiles network herdr reconnect {name}"),
+                    prog: current_dotfiles_exe(),
+                    args: vec![
+                        "network".to_string(),
+                        "herdr".to_string(),
+                        "reconnect".to_string(),
+                        id,
+                    ],
+                    pause: PauseMode::Always,
+                });
+            }
+        }
         NetworkItemKind::LocalHost | NetworkItemKind::Vpn | NetworkItemKind::Peer(_) => {
             app.sample_interface_rates();
             spawn_network_probe(app, probe_rx);
@@ -1010,14 +1075,14 @@ fn edit_network_config_in_tui(app: &mut App) {
     });
 }
 
-fn activate_host_control_in_tui(app: &mut App) {
-    let Some(&kind) = app.host_controls.get(app.host_idx) else {
-        app.status_msg = Some("No host hardware controls on this profile.".to_string());
+fn activate_hardware_control_in_tui(app: &mut App) {
+    let Some(&kind) = app.hardware_controls.get(app.hardware_idx) else {
+        app.status_msg = Some("No hardware controls on this profile.".to_string());
         return;
     };
     match kind {
-        HostControlKind::Keymap => toggle_keymap_in_tui(app),
-        HostControlKind::Dgpu => {
+        HardwareControlKind::Keymap => toggle_keymap_in_tui(app),
+        HardwareControlKind::Dgpu => {
             let Some(dgpu) = &app.snapshot.host.dgpu else {
                 return;
             };
@@ -1029,13 +1094,13 @@ fn activate_host_control_in_tui(app: &mut App) {
             }
             let target = if dgpu.setting == "off" { "on" } else { "off" };
             app.pending_action = Some(PendingAction::RunCommand {
-                label: format!("dotfiles host dgpu {target}"),
+                label: format!("dotfiles hardware dgpu {target}"),
                 prog: host::DGPU_HELPER_PATH.to_string(),
                 args: vec![target.to_string()],
                 pause: PauseMode::Always,
             });
         }
-        HostControlKind::Battery => {
+        HardwareControlKind::Battery => {
             let Some(bat) = &app.snapshot.host.battery else {
                 return;
             };
@@ -1059,7 +1124,7 @@ fn activate_host_control_in_tui(app: &mut App) {
             };
             app.pending_action = Some(PendingAction::RunCommand {
                 label: format!(
-                    "dotfiles host battery {}",
+                    "dotfiles hardware battery {}",
                     if target_full { "full" } else { "limit" }
                 ),
                 prog: "sudo".to_string(),
@@ -1067,7 +1132,7 @@ fn activate_host_control_in_tui(app: &mut App) {
                 pause: PauseMode::Never,
             });
         }
-        HostControlKind::Refresh => {
+        HardwareControlKind::Refresh => {
             let target_on = app
                 .snapshot
                 .host
@@ -1086,7 +1151,7 @@ fn activate_host_control_in_tui(app: &mut App) {
                 app.status_msg = Some("Failed to toggle refresh-rate-on-power.service.".to_string());
             }
         }
-        HostControlKind::Logid => {
+        HardwareControlKind::Logid => {
             app.pending_action = Some(PendingAction::RunCommand {
                 label: format!("sudo systemctl restart {}", host::LOGID_UNIT),
                 prog: "sudo".to_string(),
@@ -1101,13 +1166,13 @@ fn activate_host_control_in_tui(app: &mut App) {
     }
 }
 
-fn reload_host_control_in_tui(app: &mut App) {
-    let Some(&kind) = app.host_controls.get(app.host_idx) else {
+fn reload_hardware_control_in_tui(app: &mut App) {
+    let Some(&kind) = app.hardware_controls.get(app.hardware_idx) else {
         return;
     };
     match kind {
-        HostControlKind::Keymap => reload_keymap_in_tui(app),
-        HostControlKind::Refresh => {
+        HardwareControlKind::Keymap => reload_keymap_in_tui(app),
+        HardwareControlKind::Refresh => {
             if matches!(host::restart_refresh_inline(), Ok(true)) {
                 refresh_host_inline(app);
                 app.status_msg = Some("Restarted refresh-rate-on-power.service.".to_string());
@@ -1115,7 +1180,7 @@ fn reload_host_control_in_tui(app: &mut App) {
                 app.status_msg = Some("Failed to restart refresh-rate-on-power.service.".to_string());
             }
         }
-        HostControlKind::Logid => {
+        HardwareControlKind::Logid => {
             app.pending_action = Some(PendingAction::RunCommand {
                 label: format!("sudo systemctl restart {}", host::LOGID_UNIT),
                 prog: "sudo".to_string(),
@@ -1127,20 +1192,20 @@ fn reload_host_control_in_tui(app: &mut App) {
                 pause: PauseMode::Never,
             });
         }
-        HostControlKind::Dgpu | HostControlKind::Battery => {
+        HardwareControlKind::Dgpu | HardwareControlKind::Battery => {
             refresh_host_inline(app);
-            app.status_msg = Some("Refreshed host hardware telemetry.".to_string());
+            app.status_msg = Some("Refreshed hardware telemetry.".to_string());
         }
     }
 }
 
-fn edit_host_config_in_tui(app: &mut App) {
-    let Some(&kind) = app.host_controls.get(app.host_idx) else {
+fn edit_hardware_config_in_tui(app: &mut App) {
+    let Some(&kind) = app.hardware_controls.get(app.hardware_idx) else {
         return;
     };
     let rel = match kind {
-        HostControlKind::Keymap => "system/desktop/etc/keyd/default.conf",
-        HostControlKind::Logid => "system/desktop/etc/logid.cfg",
+        HardwareControlKind::Keymap => "system/desktop/etc/keyd/default.conf",
+        HardwareControlKind::Logid => "system/desktop/etc/logid.cfg",
         _ => {
             app.status_msg = Some("No editable config file for this control.".to_string());
             return;
@@ -1279,9 +1344,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn overview_u_schedules_dotfiles_update_and_ctrl_u_scrolls() {
+    fn safety_shortcuts_schedule_update_sync_jail_and_ctrl_u_scrolls() {
         let mut app = App::new(build_bootstrap_snapshot());
-        app.set_tab(Tab::Overview);
+        app.set_tab(Tab::Safety);
         app.inspector_scroll = 5;
         let mut refresh_rx = None;
         let mut probe_rx = None;
@@ -1340,6 +1405,37 @@ mod tests {
                 assert_eq!(pause, PauseMode::Always);
             }
             other => panic!("expected dotfiles sync action, got {other:?}"),
+        }
+
+        handle_key(
+            &mut app,
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+            &mut refresh_rx,
+            &mut probe_rx,
+            &mut herdr_probe_rx,
+        );
+        match app.pending_action.take() {
+            Some(PendingAction::RunCommand {
+                label,
+                args,
+                pause,
+                ..
+            }) => {
+                assert!(label.contains("agent-jail"), "{label}");
+                assert_eq!(
+                    args,
+                    vec![
+                        "--agent".to_string(),
+                        "none".to_string(),
+                        "--dry-run".to_string(),
+                        "--".to_string(),
+                        "true".to_string(),
+                    ]
+                );
+                assert_eq!(pause, PauseMode::Always);
+            }
+            other => panic!("expected agent-jail dry-run action, got {other:?}"),
         }
     }
 
@@ -1500,6 +1596,7 @@ mod tests {
         });
         snap.network.tunnel = None;
         snap.network.alma = None;
+        snap.herdr.dev_selected = false;
         snap.network.peers = vec![
             network::PeerStatus {
                 name: "workstation".to_string(),
@@ -1598,6 +1695,7 @@ mod tests {
         host_only_snap.network.tunnel = None;
         host_only_snap.network.alma = None;
         host_only_snap.network.peers = Vec::new();
+        host_only_snap.herdr.dev_selected = false;
         let mut host_only_app = App::new(host_only_snap);
         host_only_app.set_tab(Tab::Network);
         assert_eq!(host_only_app.network_items, vec![NetworkItemKind::LocalHost]);
@@ -1628,6 +1726,7 @@ mod tests {
         snap.network.wg = None;
         snap.network.tunnel = None;
         snap.network.peers = Vec::new();
+        snap.herdr.dev_selected = false;
         snap.network.alma = Some(crate::alma::AlmaStatusReport {
             configured: true,
             role: "always-on".to_string(),
@@ -1820,11 +1919,10 @@ mod tests {
     }
 
     #[test]
-    fn machines_tab_groups_herdr_federation_above_profiles_with_dynamic_footer_and_actions() {
+    fn network_tab_groups_herdr_federation_between_connections_and_hosts_with_actions() {
         use crate::herdr::{
             HerdrLocalHealth, HerdrProbeUpdate, SavedHerdrMachine, build_federation_entries,
         };
-        use crate::tui::app::MachineItemKind;
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
         use std::collections::BTreeMap;
@@ -1834,7 +1932,7 @@ mod tests {
             let mut terminal = Terminal::new(backend).expect("test terminal");
             terminal
                 .draw(|f| ui::render(f, app))
-                .expect("render machines tab");
+                .expect("render network tab");
             let buf = terminal.backend().buffer();
             (0..h)
                 .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
@@ -1900,6 +1998,12 @@ mod tests {
 
         let mut snap = build_bootstrap_snapshot();
         snap.data = Some(make_test_data());
+        snap.network.vpn = None;
+        snap.network.wg = None;
+        snap.network.tunnel = None;
+        snap.network.alma = None;
+        snap.herdr.dev_selected = false;
+        snap.network.peers = Vec::new();
         snap.herdr.machine = "laptop".to_string();
         snap.herdr.dev_selected = true;
         snap.herdr.declared = declared.clone();
@@ -1919,30 +2023,28 @@ mod tests {
         snap.herdr.entries = build_federation_entries(&declared, &saved, &[]);
 
         let mut app = App::new(snap);
-        app.set_tab(Tab::Machines);
-        assert_eq!(app.machine_idx, 0);
+        assert_eq!(app.tab, Tab::Network);
+        assert_eq!(app.network_idx, 0);
         assert_eq!(
-            app.machine_items[0],
-            MachineItemKind::HerdrFederation("saved:ssh:workstation".to_string())
+            app.network_items[0],
+            NetworkItemKind::HerdrFederation("saved:ssh:workstation".to_string())
         );
         assert_eq!(
-            app.machine_items[1],
-            MachineItemKind::HerdrFederation("declared:imrl".to_string())
+            app.network_items[1],
+            NetworkItemKind::HerdrFederation("declared:imrl".to_string())
         );
         assert_eq!(
-            app.machine_items[2],
-            MachineItemKind::HerdrFederation("saved:ssh:ws-alt".to_string())
+            app.network_items[2],
+            NetworkItemKind::HerdrFederation("saved:ssh:ws-alt".to_string())
         );
-        assert!(matches!(app.machine_items[3], MachineItemKind::Profile(_)));
+        assert_eq!(app.network_items[3], NetworkItemKind::LocalHost);
 
         let saved_screen = render_text(&mut app, 110, 34);
         let fed_pos = saved_screen
             .find("HERDR FEDERATION")
             .expect("HERDR FEDERATION header");
-        let prof_pos = saved_screen
-            .find("MACHINE PROFILES")
-            .expect("MACHINE PROFILES header");
-        assert!(fed_pos < prof_pos, "{saved_screen}");
+        let hosts_pos = saved_screen.find("HOSTS").expect("HOSTS header");
+        assert!(fed_pos < hosts_pos, "{saved_screen}");
         assert!(saved_screen.contains("HERDR · WORKSTATION"), "{saved_screen}");
         let saved_footer = saved_screen.lines().last().unwrap_or("");
         assert!(
@@ -1953,7 +2055,6 @@ mod tests {
             "{saved_footer}"
         );
 
-        // Applying probe update surfaces live status & error cleanly.
         let mut probes = BTreeMap::new();
         probes.insert("ssh:workstation".to_string(), ("ready".to_string(), None));
         app.apply_herdr_probe_update(HerdrProbeUpdate {
@@ -1963,7 +2064,7 @@ mod tests {
         let probed_screen = render_text(&mut app, 110, 34);
         assert!(probed_screen.contains("ready"), "{probed_screen}");
 
-        // R -> reconnect, x -> remove, s -> sync
+        // R -> reconnect, x -> remove, s -> sync (under `network herdr`)
         let mut refresh_rx = None;
         let mut probe_rx = None;
         let mut herdr_probe_rx = None;
@@ -1977,7 +2078,10 @@ mod tests {
         );
         match app.pending_action.take() {
             Some(PendingAction::RunCommand { args, .. }) => {
-                assert_eq!(args, vec!["herdr", "reconnect", "ssh:workstation"]);
+                assert_eq!(
+                    args,
+                    vec!["network", "herdr", "reconnect", "ssh:workstation"]
+                );
             }
             other => panic!("expected reconnect action, got {other:?}"),
         }
@@ -1991,13 +2095,13 @@ mod tests {
         );
         match app.pending_action.take() {
             Some(PendingAction::RunCommand { args, .. }) => {
-                assert_eq!(args, vec!["herdr", "remove", "ssh:workstation"]);
+                assert_eq!(args, vec!["network", "herdr", "remove", "ssh:workstation"]);
             }
             other => panic!("expected remove action, got {other:?}"),
         }
 
-        // Declared but not added row (imrl): Space -> dotfiles herdr add imrl --label imrl
-        app.machine_idx = 1;
+        // Declared but not added row (imrl): Space -> dotfiles network herdr add imrl --label imrl
+        app.network_idx = 1;
         let missing_screen = render_text(&mut app, 110, 34);
         assert!(missing_screen.contains("not added"), "{missing_screen}");
         let missing_footer = missing_screen.lines().last().unwrap_or("");
@@ -2015,7 +2119,10 @@ mod tests {
         );
         match app.pending_action.take() {
             Some(PendingAction::RunCommand { args, .. }) => {
-                assert_eq!(args, vec!["herdr", "add", "imrl", "--label", "imrl"]);
+                assert_eq!(
+                    args,
+                    vec!["network", "herdr", "add", "imrl", "--label", "imrl"]
+                );
             }
             other => panic!("expected add action, got {other:?}"),
         }
@@ -2030,19 +2137,254 @@ mod tests {
         );
         match app.pending_action.take() {
             Some(PendingAction::RunCommand { args, .. }) => {
-                assert_eq!(args, vec!["herdr", "sync"]);
+                assert_eq!(args, vec!["network", "herdr", "sync"]);
             }
             other => panic!("expected sync action, got {other:?}"),
         }
 
-        // Non-dev host omits HERDR FEDERATION section.
+        // Non-dev host omits HERDR FEDERATION section on Network tab.
         let mut non_dev_snap = build_bootstrap_snapshot();
         non_dev_snap.data = Some(make_test_data());
         non_dev_snap.herdr.dev_selected = false;
         let mut non_dev_app = App::new(non_dev_snap);
-        non_dev_app.set_tab(Tab::Machines);
         let non_dev_screen = render_text(&mut non_dev_app, 110, 34);
         assert!(!non_dev_screen.contains("HERDR FEDERATION"), "{non_dev_screen}");
-        assert!(non_dev_screen.contains("MACHINE PROFILES"), "{non_dev_screen}");
+        assert!(non_dev_screen.contains("HOSTS"), "{non_dev_screen}");
+    }
+
+    #[test]
+    fn machines_tab_renders_inline_skill_docs_switches_subpages_and_respects_privacy_mask() {
+        use crate::tui::docs::{MachineDocAvailability, MachineDocPage};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use std::collections::BTreeMap;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let render_text = |app: &mut App, w: u16, h: u16| -> String {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            terminal
+                .draw(|f| ui::render(f, app))
+                .expect("render machines tab");
+            let buf = terminal.backend().buffer();
+            (0..h)
+                .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("dotfiles-tui-machines-{nanos}"));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let main_doc = tmp.join("workstation.md");
+        let storage_doc = tmp.join("workstation-storage.md");
+        std::fs::write(&main_doc, "# Workstation Overview\n\n- **GPU**: `RTX 4080`\n").unwrap();
+        std::fs::write(&storage_doc, "# Storage Layout\n\n- Primary NVMe root\n").unwrap();
+
+        let mut machines = BTreeMap::new();
+        machines.insert(
+            "workstation".to_string(),
+            crate::model::MachineSpec {
+                description: "IMRL desktop".to_string(),
+                bundles: vec!["core".to_string(), "dev".to_string()],
+                sudo: true,
+                manage_system: true,
+                docs: ".agents/skills/machines/references/workstation.md".to_string(),
+                ..Default::default()
+            },
+        );
+        machines.insert(
+            "container".to_string(),
+            crate::model::MachineSpec {
+                description: "Ephemeral CI container".to_string(),
+                bundles: vec!["core".to_string()],
+                is_virtual: true,
+                ..Default::default()
+            },
+        );
+
+        let mut snap = build_bootstrap_snapshot();
+        snap.report.checks.chezmoi.machine = Some("workstation".to_string());
+        snap.data = Some(crate::model::ChezmoiData {
+            machine: "workstation".to_string(),
+            theme: "rose-pine".to_string(),
+            machines,
+            ..Default::default()
+        });
+
+        let mut app = App::new(snap);
+        app.machine_docs.insert(
+            "workstation".to_string(),
+            MachineDocAvailability::Available(vec![
+                MachineDocPage {
+                    slug: "overview".to_string(),
+                    label: "Overview".to_string(),
+                    rel_path: ".agents/skills/machines/references/workstation.md".to_string(),
+                    abs_path: main_doc.clone(),
+                },
+                MachineDocPage {
+                    slug: "storage".to_string(),
+                    label: "Storage".to_string(),
+                    rel_path: ".agents/skills/machines/references/workstation-storage.md"
+                        .to_string(),
+                    abs_path: storage_doc.clone(),
+                },
+            ]),
+        );
+        app.set_tab(Tab::Machines);
+
+        let screen = render_text(&mut app, 120, 34);
+        assert!(screen.contains("MANAGED HOSTS"), "{screen}");
+        assert!(screen.contains("VIRTUAL PROFILES"), "{screen}");
+        assert!(!screen.contains("HERDR FEDERATION"), "{screen}");
+        assert!(screen.contains("Workstation Overview"), "{screen}");
+        assert!(screen.contains("RTX 4080"), "{screen}");
+        assert!(screen.contains("Overview") && screen.contains("Storage"), "{screen}");
+
+        // `]` switches to Storage sub-page; `e` schedules $EDITOR for Storage doc.
+        let mut refresh_rx = None;
+        let mut probe_rx = None;
+        let mut herdr_probe_rx = None;
+        handle_key(
+            &mut app,
+            KeyCode::Char(']'),
+            KeyModifiers::NONE,
+            &mut refresh_rx,
+            &mut probe_rx,
+            &mut herdr_probe_rx,
+        );
+        assert_eq!(app.machine_doc_tab_idx, 1);
+        let storage_screen = render_text(&mut app, 120, 34);
+        assert!(storage_screen.contains("Storage Layout"), "{storage_screen}");
+        assert!(storage_screen.contains("Primary NVMe root"), "{storage_screen}");
+
+        handle_key(
+            &mut app,
+            KeyCode::Char('e'),
+            KeyModifiers::NONE,
+            &mut refresh_rx,
+            &mut probe_rx,
+            &mut herdr_probe_rx,
+        );
+        match app.pending_action.take() {
+            Some(PendingAction::RunCommand { label, args, .. }) => {
+                assert!(label.contains("chezmoi re-add"), "{label}");
+                assert_eq!(args, vec![storage_doc.to_string_lossy().into_owned()]);
+            }
+            other => panic!("expected editor action, got {other:?}"),
+        }
+
+        // Global `m` hides encrypted skill doc body.
+        handle_key(
+            &mut app,
+            KeyCode::Char('m'),
+            KeyModifiers::NONE,
+            &mut refresh_rx,
+            &mut probe_rx,
+            &mut herdr_probe_rx,
+        );
+        assert!(app.mask_ips);
+        let masked_screen = render_text(&mut app, 120, 34);
+        assert!(masked_screen.contains("Privacy mode is ON"), "{masked_screen}");
+        assert!(!masked_screen.contains("Primary NVMe root"), "{masked_screen}");
+
+        // Shared network docs item at bottom of Machines tab switches sub-pages cleanly.
+        let net_doc = tmp.join("network.md");
+        let proxy_doc = tmp.join("network-proxy.md");
+        std::fs::write(&net_doc, "# Shared Routes\n\n- Alma relay overview\n").unwrap();
+        std::fs::write(&proxy_doc, "# Shared Proxy\n\n- sbc ai-only route\n").unwrap();
+        app.mask_ips = false;
+        app.shared_network_docs = MachineDocAvailability::Available(vec![
+            MachineDocPage {
+                slug: "network".to_string(),
+                label: "Routes & Mesh".to_string(),
+                rel_path: ".agents/skills/machines/references/network.md".to_string(),
+                abs_path: net_doc,
+            },
+            MachineDocPage {
+                slug: "proxy".to_string(),
+                label: "Proxy".to_string(),
+                rel_path: ".agents/skills/machines/references/network-proxy.md".to_string(),
+                abs_path: proxy_doc,
+            },
+        ]);
+        app.machine_idx = app.machine_entries.len() - 1;
+        app.machine_doc_tab_idx = 0;
+        let shared_screen = render_text(&mut app, 120, 34);
+        assert!(shared_screen.contains("SHARED DOCS"), "{shared_screen}");
+        assert!(shared_screen.contains("SHARED · NETWORK DOCS"), "{shared_screen}");
+        assert!(shared_screen.contains("Alma relay overview"), "{shared_screen}");
+        handle_key(
+            &mut app,
+            KeyCode::Char(']'),
+            KeyModifiers::NONE,
+            &mut refresh_rx,
+            &mut probe_rx,
+            &mut herdr_probe_rx,
+        );
+        let shared_proxy_screen = render_text(&mut app, 120, 34);
+        assert!(shared_proxy_screen.contains("sbc ai-only route"), "{shared_proxy_screen}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tools_tab_merges_agents_and_toolchain_with_unified_filter_and_dynamic_footer() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let render_text = |app: &mut App, w: u16, h: u16| -> String {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            terminal
+                .draw(|f| ui::render(f, app))
+                .expect("render tools tab");
+            let buf = terminal.backend().buffer();
+            (0..h)
+                .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let mut snap = build_bootstrap_snapshot();
+        snap.report.checks.toolchain.selected_mise_tools =
+            vec!["ripgrep".to_string(), "fd".to_string()];
+        let mut app = App::new(snap);
+        app.set_tab(Tab::Tools);
+
+        // Top item is Agent ("claude"), followed by remaining agents, then Toolchain rows.
+        assert_eq!(app.selected_tool_item(), Some(ToolItemKind::Agent("claude")));
+        let agent_screen = render_text(&mut app, 110, 34);
+        let ag_pos = agent_screen.find("AGENTS").expect("AGENTS header");
+        let tc_pos = agent_screen.find("TOOLCHAIN").expect("TOOLCHAIN header");
+        assert!(ag_pos < tc_pos, "{agent_screen}");
+        assert!(agent_screen.contains("AGENT · CLAUDE"), "{agent_screen}");
+        let agent_footer = agent_screen.lines().last().unwrap_or("");
+        assert!(
+            agent_footer.contains("jail dry-run") && agent_footer.contains("skills"),
+            "{agent_footer}"
+        );
+
+        // Move to first Toolchain item ("ripgrep").
+        app.tools_idx = 4;
+        assert_eq!(app.selected_tool_item(), Some(ToolItemKind::Toolchain(0)));
+        let tc_screen = render_text(&mut app, 110, 34);
+        assert!(tc_screen.contains("PACKAGE DETAIL"), "{tc_screen}");
+        assert!(tc_screen.contains("ripgrep"), "{tc_screen}");
+        let tc_footer = tc_screen.lines().last().unwrap_or("");
+        assert!(
+            tc_footer.contains("upgrade")
+                && tc_footer.contains("outdated")
+                && tc_footer.contains("fetch sync"),
+            "{tc_footer}"
+        );
+
+        // Filter narrows cleanly across both groups.
+        app.tools_filter = "ripgrep".to_string();
+        app.clamp_tools_idx();
+        assert_eq!(app.filtered_tool_items(), vec![ToolItemKind::Toolchain(0)]);
     }
 }

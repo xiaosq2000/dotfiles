@@ -44,24 +44,27 @@ assert (
     and "sync" in help_res.stdout
     and "update" in help_res.stdout
     and "upgrade" in help_res.stdout
-    and "host" in help_res.stdout
+    and "hardware" in help_res.stdout
     and "network" in help_res.stdout
-    and "herdr" in help_res.stdout
 ), help_res.stdout
+# Legacy top-level `herdr` and `host` remain hidden compatibility aliases.
+assert "\n  herdr " not in help_res.stdout and "\n  host " not in help_res.stdout, help_res.stdout
 
-herdr_help = subprocess.run([*CMD, "herdr", "--help"], text=True, capture_output=True, check=True)
-for sub in ("status", "sync", "add", "enable", "disable", "reconnect", "remove"):
-    assert sub in herdr_help.stdout, herdr_help.stdout
+for herdr_cmd in (["network", "herdr"], ["net", "herdr"], ["herdr"]):
+    herdr_help = subprocess.run([*CMD, *herdr_cmd, "--help"], text=True, capture_output=True, check=True)
+    for sub in ("status", "sync", "add", "enable", "disable", "reconnect", "remove"):
+        assert sub in herdr_help.stdout, herdr_help.stdout
 
-host_help = subprocess.run([*CMD, "host", "--help"], text=True, capture_output=True, check=True)
-for sub in ("keymap", "dgpu", "battery", "refresh", "logid"):
-    assert sub in host_help.stdout, host_help.stdout
-for removed in ("fans", "tunnel", "vpn", "wg"):
-    assert removed not in host_help.stdout, host_help.stdout
+for hw_cmd in ("hardware", "hw", "host"):
+    hw_help = subprocess.run([*CMD, hw_cmd, "--help"], text=True, capture_output=True, check=True)
+    for sub in ("status", "tui", "keymap", "dgpu", "battery", "refresh", "logid"):
+        assert sub in hw_help.stdout, hw_help.stdout
+    for removed in ("fans", "tunnel", "vpn", "wg"):
+        assert removed not in hw_help.stdout, hw_help.stdout
 
 for net_cmd in ("network", "net"):
     net_help = subprocess.run([*CMD, net_cmd, "--help"], text=True, capture_output=True, check=True)
-    for sub in ("status", "tui", "vpn", "wg", "tunnel", "alma", "mux"):
+    for sub in ("status", "tui", "vpn", "wg", "tunnel", "alma", "herdr", "mux"):
         assert sub in net_help.stdout, net_help.stdout
 
 vpn_help = subprocess.run([*CMD, "network", "vpn", "--help"], text=True, capture_output=True, check=True)
@@ -440,17 +443,18 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     )
     assert str(home / ".config/gh/hosts.yml") in jail_plan["masked_files"], jail_plan
 
-    # `dotfiles host status --json` and `dotfiles host keymap status --json` succeed cleanly.
-    host_res = subprocess.run(
-        [*CMD, "host", "status", "--json"],
-        env=test_env,
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    host_report = json.loads(host_res.stdout)
-    assert "keymap" in host_report and "system" in host_report, host_report
-    assert "vpn" not in host_report and "wg" not in host_report and "tunnel" not in host_report, host_report
+    # `dotfiles hardware status --json` (+ aliases `hw` & hidden `host`) and keymap succeed cleanly.
+    for hw_cmd in ("hardware", "hw", "host"):
+        host_res = subprocess.run(
+            [*CMD, hw_cmd, "status", "--json"],
+            env=test_env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        host_report = json.loads(host_res.stdout)
+        assert "keymap" in host_report and "system" in host_report, host_report
+        assert "vpn" not in host_report and "wg" not in host_report and "tunnel" not in host_report, host_report
 
     # `dotfiles network status --json` and `dotfiles network mux` succeed cleanly.
     net_res = subprocess.run(
@@ -490,7 +494,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     (home / ".ssh/config").unlink()
 
     km_res = subprocess.run(
-        [*CMD, "host", "keymap", "status", "--json"],
+        [*CMD, "hardware", "keymap", "status", "--json"],
         env=test_env,
         text=True,
         capture_output=True,
@@ -563,7 +567,7 @@ exit 0
         "PATH": f"{herdr_stub_dir}{os.pathsep}{env['PATH']}",
     }
 
-    hs_res = subprocess.run([*CMD, "herdr", "status", "--json"], env=herdr_env, text=True, capture_output=True, check=True)
+    hs_res = subprocess.run([*CMD, "network", "herdr", "status", "--json"], env=herdr_env, text=True, capture_output=True, check=True)
     hs_rep = json.loads(hs_res.stdout)
     assert hs_rep["machine"] == "laptop" and hs_rep["probed"] is False, hs_rep
     assert hs_rep["declared"] == ["workstation", "imrl"], hs_rep
@@ -573,18 +577,22 @@ exit 0
     assert hs_rep["entries"][2]["saved"] is True and hs_rep["entries"][2]["declared"] is False
     assert hs_rep["health"]["local_bin_symlink_ok"] is True and hs_rep["health"]["plugin_scrollback_overlay"] is True
 
-    hp_res = subprocess.run([*CMD, "herdr", "status", "-p", "--json"], env=herdr_env, text=True, capture_output=True, check=True)
+    # Hidden top-level compat `dotfiles herdr status --json` matches `network herdr`.
+    hs_compat = subprocess.run([*CMD, "herdr", "status", "--json"], env=herdr_env, text=True, capture_output=True, check=True)
+    assert json.loads(hs_compat.stdout) == hs_rep
+
+    hp_res = subprocess.run([*CMD, "network", "herdr", "status", "-p", "--json"], env=herdr_env, text=True, capture_output=True, check=True)
     hp_rep = json.loads(hp_res.stdout)
     assert hp_rep["probed"] is True and hp_rep["entries"][0]["probe_status"] == "ready", hp_rep
 
-    hsync_dry = subprocess.run([*CMD, "herdr", "sync", "--dry-run"], env=herdr_env, text=True, capture_output=True, check=True)
+    hsync_dry = subprocess.run([*CMD, "network", "herdr", "sync", "--dry-run"], env=herdr_env, text=True, capture_output=True, check=True)
     assert "imrl" in hsync_dry.stdout and "herdr machine add imrl --label imrl" in hsync_dry.stdout, hsync_dry.stdout
 
     herdr_log.write_text("", encoding="utf-8")
-    subprocess.run([*CMD, "herdr", "enable", "workstation-imrl"], env=herdr_env, text=True, capture_output=True, check=True)
-    subprocess.run([*CMD, "herdr", "disable", "workstation"], env=herdr_env, text=True, capture_output=True, check=True)
+    subprocess.run([*CMD, "network", "herdr", "enable", "workstation-imrl"], env=herdr_env, text=True, capture_output=True, check=True)
+    subprocess.run([*CMD, "network", "herdr", "disable", "workstation"], env=herdr_env, text=True, capture_output=True, check=True)
     rm_no_yes = subprocess.run(
-        [*CMD, "herdr", "remove", "workstation"],
+        [*CMD, "network", "herdr", "remove", "workstation"],
         env=herdr_env,
         stdin=subprocess.DEVNULL,
         text=True,
@@ -592,7 +600,7 @@ exit 0
         check=False,
     )
     assert rm_no_yes.returncode != 0 and "--yes" in rm_no_yes.stderr, rm_no_yes
-    subprocess.run([*CMD, "herdr", "remove", "workstation", "-y"], env=herdr_env, text=True, capture_output=True, check=True)
+    subprocess.run([*CMD, "network", "herdr", "remove", "workstation", "-y"], env=herdr_env, text=True, capture_output=True, check=True)
     assert herdr_log.read_text(encoding="utf-8").splitlines() == [
         "machine enable ssh:ws-alt",
         "machine disable ssh:ws",

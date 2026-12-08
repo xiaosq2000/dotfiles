@@ -5,11 +5,12 @@ description: "Look up host-specific access, compute, storage, or service facts f
 
 # Machines
 
-Checked on 2026-11-29.
+Checked on 2026-12-08.
 
 Run `dotfiles machine` only if the current host is unknown. Do not infer it from the hostname.
 Read `references/<host>.md` for access, resources, or host-wide boundaries.
 For a public VPS, read its boundary page before acting.
+Humans can also browse all host and shared reference pages inline in the `dotfiles` TUI (`3 Machines` tab).
 
 Choose task references directly. Links are lookup choices, not required reading.
 
@@ -23,13 +24,14 @@ Choose task references directly. Links are lookup choices, not required reading.
 
 | Shared task | Reference |
 | --- | --- |
-| SSH routes, tunnels, transfers | [network.md](references/network.md) |
+| SSH routes, WireGuard mesh, Alma relay, tunnels, transfers | [network.md](references/network.md) |
 | AI proxy or direct downloads | [network-proxy.md](references/network-proxy.md) |
 | Off-campus university VPN | [network-vpn.md](references/network-vpn.md) |
 
 If no topic fits, use that host's page. Do not load another host's references.
 Cross-machine work needs only facts that affect the route or operation, not every source and destination page.
 Use `command ssh` only for short noninteractive calls. For long-running tasks (downloads, transfers, builds, training, evaluations), do not use bare SSH: prefer Herdr panes (`herdr --machine <host>` or a remote Herdr session; see the [Herdr skill](../herdr/SKILL.md)) so tasks survive network drops and stay easy for the user to monitor, falling back to `tmux` (or Slurm on `sicc`) only where Herdr is unavailable.
+Use `dotfiles network` (`net`: `vpn`, `wg`, `tunnel`, `alma`, `herdr`, `mux`), `dotfiles hardware` (`hw`: `keymap`, `dgpu`, `battery`, `refresh`, `logid`), and `dotfiles sync` for managed host controls.
 Check remote PATH before running user-installed tools.
 Run downloads without proxy variables. Ask the user if direct access fails.
 Recheck changing facts before acting. Keep project procedures in their project.

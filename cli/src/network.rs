@@ -97,6 +97,11 @@ pub enum NetworkAction {
         #[command(subcommand)]
         action: Option<AlmaAction>,
     },
+    /// Manage Herdr SSH machine federation (status, sync, add, enable, disable, reconnect, remove)
+    Herdr {
+        #[command(subcommand)]
+        action: Option<crate::herdr::HerdrAction>,
+    },
     /// Inspect or clean SSH ControlMaster sockets and active Mosh sessions
     Mux {
         #[command(subcommand)]
@@ -2229,6 +2234,7 @@ pub fn cmd_network(action: Option<NetworkAction>) -> Result<i32> {
         NetworkAction::Wg { action } => wg::cmd_wg(action),
         NetworkAction::Tunnel { action } => cmd_tunnel(action.unwrap_or(TunnelAction::Status)),
         NetworkAction::Alma { action } => alma::cmd_alma(action),
+        NetworkAction::Herdr { action } => crate::herdr::cmd_herdr(action),
         NetworkAction::Mux { action } => cmd_mux(action.unwrap_or(MuxAction::Status { json: false })),
     }
 }
