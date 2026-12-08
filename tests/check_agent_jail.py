@@ -454,7 +454,34 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             print("ok       agent-jail live bwrap enforcement passed")
 
         # 3. Live Landlock enforcement (when active in kernel).
-        # Landlock must fail closed on Git checkouts that require ro_overrides (.git/hooks, .git/config).
+        # Landlock must fail closed on Git checkouts AND linked Git worktrees whose common
+        # Git directory holds hooks/config (even when common metadata lives under writable /tmp).
+        wt_main = base / "wt-main-repo"
+        (wt_main / ".git/hooks").mkdir(parents=True)
+        (wt_main / ".git/hooks/pre-commit").write_text("#!/bin/sh\nexit 0\n")
+        (wt_main / ".git/config").write_text("[core]\n\trepositoryformatversion = 0\n")
+        (wt_main / ".git/worktrees/linked").mkdir(parents=True)
+        (wt_main / ".git/worktrees/linked/commondir").write_text("../..\n")
+        linked_wt = base / "linked-wt"
+        linked_wt.mkdir()
+        (linked_wt / ".git").write_text(f"gitdir: {wt_main / '.git/worktrees/linked'}\n")
+
+        wt_dry = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--dry-run", "--", "/bin/true", pass_workspace=False)
+        assert wt_dry.returncode == 0, wt_dry.stderr
+        wt_plan = json.loads(wt_dry.stdout)
+        assert str(wt_main / ".git/hooks") in wt_plan["ro_overrides"], wt_plan
+        assert str(wt_main / ".git/config") in wt_plan["ro_overrides"], wt_plan
+
+        ll_wt_refuse = run_jail("--workspace", str(linked_wt), "--backend", "landlock", "--", "/bin/true", pass_workspace=False)
+        assert ll_wt_refuse.returncode != 0, "landlock must fail closed on linked worktree with common .git hooks/config"
+        if bwrap_ok:
+            r = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--", "/bin/sh", "-c", "echo ok > wt_ok.txt", pass_workspace=False)
+            assert r.returncode == 0 and (linked_wt / "wt_ok.txt").read_text() == "ok\n", r
+            r = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {wt_main / '.git/hooks/pre-commit'}", pass_workspace=False)
+            assert r.returncode != 0, "bwrap allowed write to linked worktree common .git/hooks"
+            r = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {wt_main / '.git/config'}", pass_workspace=False)
+            assert r.returncode != 0, "bwrap allowed write to linked worktree common .git/config"
+
         ll_git_refuse = run_jail("--backend", "landlock", "--", "/bin/true")
         assert ll_git_refuse.returncode != 0, "landlock must fail closed when ro_overrides (.git) are required"
         assert "ro_overrides" in ll_git_refuse.stderr or ".git" in ll_git_refuse.stderr, ll_git_refuse
@@ -930,7 +957,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             )
             assert dangling_res.returncode != 0, dangling_res
 
-            # An un-inspectable symlinked secret directory must fail closed.
+            # An un-inspectable symlinked secret directory (mode 0000) AND a listable-but-non-searchable
+            # directory (mode 0400 containing a nested external symlink) must both fail closed.
             orig_secrets.unlink()
             unreadable_dir.chmod(0o000)
             orig_secrets.symlink_to(unreadable_dir)
@@ -943,6 +971,21 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             )
             assert unreadable_res.returncode != 0, unreadable_res
             unreadable_dir.chmod(0o700)
+
+            (unreadable_dir / "nested-cred").symlink_to(ext_host_file)
+            unreadable_dir.chmod(0o400)
+            mode0400_res = subprocess.run(
+                [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
+                env=alma_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert mode0400_res.returncode != 0, (
+                "listable non-searchable (mode 0400) secret directory with nested link must fail closed"
+            )
+            unreadable_dir.chmod(0o700)
+            (unreadable_dir / "nested-cred").unlink()
 
             # A protected secret resolving inside writable ALMA_DATA_DIR must fail closed.
             orig_secrets.unlink()

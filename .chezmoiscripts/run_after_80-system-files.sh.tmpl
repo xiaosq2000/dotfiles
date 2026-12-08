@@ -335,6 +335,21 @@ if [ "${DOTFILES_SKIP_SYSTEM:-0}" = "1" ] || ! sudo -n true 2>/dev/null; then
     echo "system-files: run 'dotfiles sync' (or 'sudo -v && chezmoi apply') to apply them" >&2
     exit 0
 fi
+{{-     if or $needsWorkingManifest $manifestNeedsWrite }}
+
+publish_manifest() {
+    src_manifest="$1"
+    manifest_dir={{ dir $manifestPath | squote }}
+    sudo -n install -d -o root -g root -m 0755 "$manifest_dir"
+    manifest_stage="$(sudo -n mktemp "$manifest_dir/.managed-system-files.tmp.XXXXXX")"
+    if sudo -n install -o root -g root -m 0644 "$src_manifest" "$manifest_stage" && \
+       sudo -n mv -fT "$manifest_stage" {{ $manifestPath | squote }}; then
+        return 0
+    fi
+    sudo -n rm -f "$manifest_stage" 2>/dev/null || true
+    return 1
+}
+{{-     end }}
 {{-     if $needsWorkingManifest }}
 
 manifest_work="$(mktemp)"
@@ -351,13 +366,13 @@ fi
     grep -Ev '^[[:space:]]*(#|$)' "$manifest_work" || true
 } >"$manifest_work.next"
 mv -f "$manifest_work.next" "$manifest_work"
-sudo -n install -D -o root -g root -m 0644 "$manifest_work" {{ $manifestPath | squote }}
+publish_manifest "$manifest_work"
 {{-       end }}
 {{-       if $files }}
 record_manifest_add() {
     if ! grep -Fxq "$1" "$manifest_work"; then
         printf '%s\n' "$1" >>"$manifest_work"
-        sudo -n install -D -o root -g root -m 0644 "$manifest_work" {{ $manifestPath | squote }}
+        publish_manifest "$manifest_work"
     fi
 }
 {{-       end }}
@@ -366,7 +381,7 @@ record_manifest_remove() {
     if grep -Fxq "$1" "$manifest_work"; then
         grep -Fxv "$1" "$manifest_work" >"$manifest_work.next" || true
         mv -f "$manifest_work.next" "$manifest_work"
-        sudo -n install -D -o root -g root -m 0644 "$manifest_work" {{ $manifestPath | squote }}
+        publish_manifest "$manifest_work"
     fi
 }
 {{-       end }}
@@ -461,7 +476,7 @@ manifest_tmp="$(mktemp)"
 cat <<'DOTFILES_MANIFEST_EOF' >"$manifest_tmp"
 {{ $expectedManifest -}}
 DOTFILES_MANIFEST_EOF
-if sudo -n install -D -o root -g root -m 0644 "$manifest_tmp" {{ $manifestPath | squote }}; then
+if publish_manifest "$manifest_tmp"; then
     rm -f "$manifest_tmp"
     echo "system-files: updated {{ $manifestPath }}"
 else

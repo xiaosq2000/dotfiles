@@ -279,6 +279,26 @@ def resolve_git_dir(workspace):
     return None
 
 
+def resolve_git_dirs(workspace):
+    """Return `(git_dir, common_dir)` for standard repos and linked Git worktrees."""
+    git_dir = resolve_git_dir(workspace)
+    if not git_dir or not git_dir.is_dir():
+        return None, None
+    common_dir = git_dir
+    commondir_file = git_dir / "commondir"
+    if commondir_file.is_file():
+        try:
+            rel = commondir_file.read_text(encoding="utf-8").strip()
+            if rel:
+                cand = Path(rel)
+                cand = cand.resolve() if cand.is_absolute() else (git_dir / cand).resolve()
+                if cand.is_dir():
+                    common_dir = cand
+        except OSError:
+            pass
+    return git_dir, common_dir
+
+
 def collect_plan(home, workspace, extra_rw, agent, policy, mask_gh=False):
     secrets = policy["secrets"]
     jail = policy["jail"]
@@ -309,18 +329,25 @@ def collect_plan(home, workspace, extra_rw, agent, policy, mask_gh=False):
         if p.exists() and not p.is_dir():
             rw_files.append(p)
 
-    # Protect workspace .git/hooks and .git/config from tampering.
+    # Protect workspace .git/hooks and .git/config (including common dir for linked worktrees).
     ro_overrides = []
-    git_dir = resolve_git_dir(workspace)
+    git_dir, git_common_dir = resolve_git_dirs(workspace)
     if git_dir and git_dir.is_dir():
         if git_dir != workspace / ".git":
-            # Git worktree: the shared gitdir sits outside workspace; allow git
-            # metadata writes there while still keeping hooks/config read-only.
-            rw_dirs.append(git_dir)
-        for name in ("hooks", "config"):
-            target = git_dir / name
-            if target.exists():
-                ro_overrides.append(target)
+            # Git worktree: the shared/per-worktree gitdirs sit outside workspace;
+            # allow git metadata writes there while locking hooks/config read-only.
+            if git_common_dir and git_common_dir.is_dir():
+                rw_dirs.append(git_common_dir)
+            if not git_common_dir or not str(git_dir).startswith(str(git_common_dir) + os.sep):
+                rw_dirs.append(git_dir)
+        git_meta_dirs = [git_dir]
+        if git_common_dir and git_common_dir != git_dir:
+            git_meta_dirs.append(git_common_dir)
+        for gdir in git_meta_dirs:
+            for name in ("hooks", "config", "config.worktree"):
+                target = gdir / name
+                if target.exists():
+                    ro_overrides.append(target)
 
     # Sensitive files and directories to mask at the OS level.
     masked_dirs = []

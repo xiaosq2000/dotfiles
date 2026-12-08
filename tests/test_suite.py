@@ -330,26 +330,47 @@ class ChezmoiChecks(unittest.TestCase):
                 text=True,
             )
             real_install = shutil.which("install") or "/usr/bin/install"
+            real_rm = shutil.which("rm") or "/bin/rm"
+            real_rmdir = shutil.which("rmdir") or "/bin/rmdir"
             (crash_stub / "sudo").write_text(
                 "#!/bin/sh\n"
                 'if [ "$1" = "-n" ]; then shift; fi\n'
                 'if [ "$1" = "true" ]; then exit 0; fi\n'
                 'if [ "$1" = "install" ]; then\n'
                 "  shift\n"
-                "  mode=0644; src=''; dst=''\n"
+                "  dir_mode=0; mode=0644; src=''; dst=''\n"
                 "  while [ $# -gt 0 ]; do\n"
                 '    case "$1" in\n'
+                '      -d) dir_mode=1; shift ;;\n'
                 '      -D) shift ;;\n'
                 '      -o|-g) shift 2 ;;\n'
                 '      -m) mode="$2"; shift 2 ;;\n'
-                '      *) if [ -z "$src" ]; then src="$1"; else dst="$1"; fi; shift ;;\n'
+                '      *) if [ "$dir_mode" -eq 1 ]; then dst="$1"; elif [ -z "$src" ]; then src="$1"; else dst="$1"; fi; shift ;;\n'
                 "    esac\n"
                 "  done\n"
                 f'  case "$dst" in\n'
-                f'    {str(root)}/*) target="$dst" ;;\n'
+                f'    {str(root)}/*|{str(root)}) target="$dst" ;;\n'
                 f'    *) target={str(crash_root)!r}"$dst" ;;\n'
                 "  esac\n"
+                '  if [ "$dir_mode" -eq 1 ]; then\n'
+                f'    exec {real_install!r} -d -m "$mode" "$target"\n'
+                "  fi\n"
                 f'  exec {real_install!r} -D -m "$mode" "$src" "$target"\n'
+                "fi\n"
+                'if [ "$1" = "rm" ] || [ "$1" = "rmdir" ]; then\n'
+                '  op="$1"; shift\n'
+                '  if [ "$op" = "rm" ]; then bin=' + repr(real_rm) + '; else bin=' + repr(real_rmdir) + '; fi\n'
+                '  last=""; flags=""\n'
+                '  for a in "$@"; do\n'
+                '    case "$a" in\n'
+                '      -*) flags="$flags $a" ;;\n'
+                f'      {str(root)}/*) last="$a" ;;\n'
+                f'      /*) last={str(crash_root)!r}"$a" ;;\n'
+                '      *) last="$a" ;;\n'
+                '    esac\n'
+                '  done\n'
+                '  # shellcheck disable=SC2086\n'
+                '  exec "$bin" $flags "$last"\n'
                 "fi\n"
                 'exec "$@"\n',
                 encoding="utf-8",
@@ -357,6 +378,10 @@ class ChezmoiChecks(unittest.TestCase):
             (crash_stub / "sudo").chmod(0o755)
             (crash_stub / "dpkg-query").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
             (crash_stub / "dpkg-query").chmod(0o755)
+            (crash_stub / "sysctl").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (crash_stub / "sysctl").chmod(0o755)
+            (crash_stub / "udevadm").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (crash_stub / "udevadm").chmod(0o755)
             (crash_stub / "cc").write_text(
                 '#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do\n'
                 '  if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi\n'
@@ -404,9 +429,47 @@ class ChezmoiChecks(unittest.TestCase):
             )
             subprocess.run(["sh", "-n"], input=deselect_rendered, text=True, check=True)
             subprocess.run(["shellcheck", "--severity=warning", "-"], input=deselect_rendered, text=True, check=True)
+            self.assertIn("sudo -n mv -fT", deselect_rendered)
             self.assertIn("sudo -n rm -f '/etc/systemd/logind.conf.d/10-dotfiles-lid.conf'", deselect_rendered)
             self.assertIn("record_manifest_remove '/etc/systemd/logind.conf.d/10-dotfiles-lid.conf'", deselect_rendered)
             self.assertIn("sudo -n systemctl kill --kill-who=main -s HUP systemd-logind.service", deselect_rendered)
+
+            # Execute deselection live against crash_root and verify removal, HUP, and converged manifest.
+            deselect_sc_log = root / "deselect-systemctl.log"
+            (crash_stub / "systemctl").write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> {str(deselect_sc_log)!r}\n"
+                'if [ "$1" = "is-active" ] && [ "$2" = "--quiet" ] && [ "$3" = "systemd-logind.service" ]; then exit 0; fi\n'
+                'if [ "$1" = "is-active" ]; then exit 3; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (crash_stub / "systemctl").chmod(0o755)
+            deselect_exec_script = (
+                deselect_rendered
+                .replace(
+                    "[ -f '/etc/systemd/logind.conf.d/10-dotfiles-lid.conf' ] || [ -L '/etc/systemd/logind.conf.d/10-dotfiles-lid.conf' ]",
+                    f"[ -f '{crash_root}/etc/systemd/logind.conf.d/10-dotfiles-lid.conf' ] || [ -L '{crash_root}/etc/systemd/logind.conf.d/10-dotfiles-lid.conf' ]",
+                )
+                .replace(
+                    "[ -d '/etc/systemd/logind.conf.d' ]",
+                    f"[ -d '{crash_root}/etc/systemd/logind.conf.d' ]",
+                )
+            )
+            deselect_run = subprocess.run(
+                ["sh", "-s"],
+                input=deselect_exec_script,
+                env={**crash_env, "DOTFILES_SKIP_INITRAMFS": "1"},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(deselect_run.returncode, 0, deselect_run.stderr)
+            self.assertFalse((crash_root / "etc/systemd/logind.conf.d/10-dotfiles-lid.conf").exists())
+            self.assertIn("kill --kill-who=main -s HUP systemd-logind.service", deselect_sc_log.read_text(encoding="utf-8"))
+            final_deselect_manifest = crash_manifest.read_text(encoding="utf-8")
+            self.assertNotIn("/etc/systemd/logind.conf.d/10-dotfiles-lid.conf", final_deselect_manifest)
+            self.assertNotIn("# logind-sha256:", final_deselect_manifest)
 
             m_man = re.search(
                 r"cat <<'DOTFILES_MANIFEST_EOF' >\"\$manifest_tmp\"\n(.*?)\nDOTFILES_MANIFEST_EOF",
