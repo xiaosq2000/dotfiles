@@ -1562,7 +1562,44 @@ mod tests {
             },
         ];
 
+        let make_test_data = || -> crate::model::ChezmoiData {
+            let mut machines = BTreeMap::new();
+            machines.insert(
+                "laptop".to_string(),
+                crate::model::MachineSpec {
+                    description: "Test laptop".to_string(),
+                    bundles: vec!["core".to_string(), "dev".to_string()],
+                    herdr_machines: vec!["workstation".to_string(), "imrl".to_string()],
+                    ..Default::default()
+                },
+            );
+            machines.insert(
+                "workstation".to_string(),
+                crate::model::MachineSpec {
+                    description: "Test workstation".to_string(),
+                    bundles: vec!["core".to_string(), "dev".to_string()],
+                    herdr_machines: vec!["imrl".to_string()],
+                    ..Default::default()
+                },
+            );
+            machines.insert(
+                "imrl".to_string(),
+                crate::model::MachineSpec {
+                    description: "Test lab server".to_string(),
+                    bundles: vec!["core".to_string(), "dev".to_string()],
+                    ..Default::default()
+                },
+            );
+            crate::model::ChezmoiData {
+                machine: "laptop".to_string(),
+                theme: "rose-pine".to_string(),
+                machines,
+                ..Default::default()
+            }
+        };
+
         let mut snap = build_bootstrap_snapshot();
+        snap.data = Some(make_test_data());
         snap.herdr.machine = "laptop".to_string();
         snap.herdr.dev_selected = true;
         snap.herdr.declared = declared.clone();
@@ -1700,6 +1737,7 @@ mod tests {
 
         // Non-dev host omits HERDR FEDERATION section.
         let mut non_dev_snap = build_bootstrap_snapshot();
+        non_dev_snap.data = Some(make_test_data());
         non_dev_snap.herdr.dev_selected = false;
         let mut non_dev_app = App::new(non_dev_snap);
         non_dev_app.set_tab(Tab::Machines);
