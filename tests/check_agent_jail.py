@@ -5,9 +5,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +20,7 @@ POLICY = tomllib.loads((ROOT / ".chezmoidata/policy.toml").read_text())["policy"
 # Verify check-secrets.py reads the exact same policy.toml lists.
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / ".github/scripts"))
+import importlib.machinery
 import importlib.util
 
 spec = importlib.util.spec_from_file_location("check_secrets", ROOT / ".github/scripts/check-secrets.py")
@@ -341,10 +344,37 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         assert r.returncode != 0 and "PI_AUTH" not in r.stdout, r
         print("ok       agent-jail live Landlock enforcement passed")
 
-    # 4. Verify alma-server-sandbox masks host secrets while keeping own data dir & ACP auth readable.
+    # 4. Verify alma-server-sandbox enforces Herdr-only read-only $HOME isolation.
+    (home / ".claude/.credentials.json").write_text('{"token":"CLAUDE_AUTH"}\n')
+    (home / ".zshrc").write_text("# user shell rc\n")
+    (home / ".config/herdr").mkdir(parents=True, exist_ok=True)
+    (home / ".config/herdr/plugins.json").write_text("{}\n")
+    (home / ".config/herdr/herdr.sock.agent").symlink_to("/run/user/999999/gcr/ssh")
+    (home / ".codex/sessions").mkdir(parents=True, exist_ok=True)
+    (home / ".codex/sessions/demo.jsonl").write_text('{"role":"assistant"}\n')
+
+    alma_mod_spec = importlib.util.spec_from_loader(
+        "alma_server_sandbox",
+        importlib.machinery.SourceFileLoader("alma_server_sandbox", str(ALMA_SANDBOX)),
+    )
+    alma_mod = importlib.util.module_from_spec(alma_mod_spec)
+    alma_mod_spec.loader.exec_module(alma_mod)
+    assert alma_mod.DEFAULT_POLICY["secrets"]["masked_dirs"] == POLICY["secrets"]["masked_dirs"]
+    assert alma_mod.DEFAULT_POLICY["secrets"]["masked_files"] == POLICY["secrets"]["masked_files"]
+
+    alma_env = {
+        k: v
+        for k, v in env.items()
+        if k not in ("HERDR_SOCKET_PATH", "HERDR_SOCKET")
+    }
+    alma_env.update({
+        "SSH_AUTH_SOCK": "/run/user/999999/gcr/ssh",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/999999/bus",
+        "XDG_RUNTIME_DIR": "/run/user/999999",
+    })
     alma_dry = subprocess.run(
         [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
-        env=env,
+        env=alma_env,
         text=True,
         capture_output=True,
         check=False,
@@ -352,6 +382,9 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     assert alma_dry.returncode == 0, alma_dry.stderr
     alma_plan = json.loads(alma_dry.stdout)
     assert alma_plan["alma_data_dir"] == str(home / ".local/share/dotfiles/alma"), alma_plan
+    assert alma_plan["writable_dirs"] == [str(home / ".local/share/dotfiles/alma"), "/tmp"], alma_plan
+    assert alma_plan["env_overrides"]["ALMA_AUTO_UPDATE"] == "0", alma_plan
+    assert alma_plan["env_overrides"]["ALMA_TOOL_APPROVAL"] == "deny", alma_plan
     assert str(home / ".local/share/dotfiles/alma") not in alma_plan["masked_dirs"], alma_plan
     assert str(home / ".secrets") in alma_plan["masked_dirs"], alma_plan
     assert str(home / ".local/share/dotfiles/wg") in alma_plan["masked_dirs"], alma_plan
@@ -359,7 +392,95 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     assert str(home / ".config/chezmoi/key.txt") in alma_plan["masked_files"], alma_plan
     assert str(home / ".ssh/id_ed25519") in alma_plan["masked_files"], alma_plan
     assert str(home / ".ssh/id_ed25519.pub") not in alma_plan["masked_files"], alma_plan
-    assert str(home / ".codex/auth.json") not in alma_plan["masked_files"], alma_plan
-    assert str(home / ".pi/agent/auth.json") not in alma_plan["masked_files"], alma_plan
+    assert str(home / ".codex/auth.json") in alma_plan["masked_files"], alma_plan
+    assert str(home / ".pi/agent/auth.json") in alma_plan["masked_files"], alma_plan
+    assert str(home / ".claude/.credentials.json") in alma_plan["masked_files"], alma_plan
+    assert str(home / ".config/gh/hosts.yml") in alma_plan["masked_files"], alma_plan
+    assert str(home / ".config/herdr/herdr.sock.agent") not in alma_plan["masked_files"], alma_plan
+    bwrap_argv = alma_plan["bwrap_argv"]
+    for i in range(len(bwrap_argv) - 2):
+        assert not (
+            bwrap_argv[i] == "--bind" and bwrap_argv[i + 1] == str(home)
+        ), f"HOME must never be mounted writable in alma-server-sandbox: {bwrap_argv}"
+
+    if bwrap_ok:
+        herdr_sock = home / ".config/herdr/herdr.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(herdr_sock))
+        srv.listen(1)
+        accepted = []
+
+        def accept_one():
+            try:
+                srv.settimeout(5.0)
+                conn, _ = srv.accept()
+                accepted.append(True)
+                conn.close()
+            except OSError:
+                pass
+
+        t = threading.Thread(target=accept_one, daemon=True)
+        t.start()
+
+        probe_bin = home / ".local/opt/dotfiles/alma-server/current/bin/alma-server"
+        probe_bin.parent.mkdir(parents=True, exist_ok=True)
+        probe_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import errno, json, os, socket, sys\n"
+            "from pathlib import Path\n"
+            "home = Path.home()\n"
+            "results = {}\n"
+            "for label, target in [('zshrc', home / '.zshrc'), ('herdr_plugins', home / '.config/herdr/plugins.json')]:\n"
+            "    try:\n"
+            "        target.write_text('pwn')\n"
+            "        results[label] = 'WRITABLE_BAD'\n"
+            "    except OSError as e:\n"
+            "        results[label] = 'EROFS' if e.errno == errno.EROFS else f'ERR_{e.errno}'\n"
+            "for label, target in [\n"
+            "    ('age_key', home / '.config/chezmoi/key.txt'),\n"
+            "    ('codex_auth', home / '.codex/auth.json'),\n"
+            "    ('gh_hosts', home / '.config/gh/hosts.yml'),\n"
+            "]:\n"
+            "    try:\n"
+            "        results[label] = target.read_text()\n"
+            "    except OSError:\n"
+            "        results[label] = ''\n"
+            "results['secrets_ls'] = sorted(os.listdir(home / '.secrets'))\n"
+            "results['transcript'] = (home / '.codex/sessions/demo.jsonl').read_text().strip()\n"
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "s.connect(os.environ['HERDR_SOCKET_PATH'])\n"
+            "s.close()\n"
+            "results['herdr_connect'] = True\n"
+            "data_file = Path(os.environ['ALMA_DATA_DIR']) / 'probe.json'\n"
+            "data_file.write_text('{\"ok\":true}\\n')\n"
+            "results['data_write'] = True\n"
+            "results['ssh_auth_sock'] = os.environ.get('SSH_AUTH_SOCK')\n"
+            "results['dbus'] = os.environ.get('DBUS_SESSION_BUS_ADDRESS')\n"
+            "results['auto_update'] = os.environ.get('ALMA_AUTO_UPDATE')\n"
+            "results['tool_approval'] = os.environ.get('ALMA_TOOL_APPROVAL')\n"
+            "print(json.dumps(results))\n"
+        )
+        probe_bin.chmod(0o755)
+        live_alma = subprocess.run(
+            [sys.executable, str(ALMA_SANDBOX)],
+            env=alma_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        t.join(timeout=5.0)
+        srv.close()
+        assert live_alma.returncode == 0, live_alma.stderr
+        obs = json.loads(live_alma.stdout)
+        assert obs["zshrc"] == "EROFS", obs
+        assert obs["herdr_plugins"] == "EROFS", obs
+        assert obs["age_key"] == "" and obs["codex_auth"] == "" and obs["gh_hosts"] == "", obs
+        assert obs["secrets_ls"] == [], obs
+        assert obs["transcript"] == '{"role":"assistant"}', obs
+        assert obs["herdr_connect"] is True and accepted == [True], (obs, accepted)
+        assert obs["data_write"] is True and (home / ".local/share/dotfiles/alma/probe.json").is_file(), obs
+        assert obs["ssh_auth_sock"] is None and obs["dbus"] is None, obs
+        assert obs["auto_update"] == "0" and obs["tool_approval"] == "deny", obs
+        print("ok       alma-server-sandbox live bwrap enforcement passed")
 
 print("ok       agent-jail policy unification and sandbox checks passed")

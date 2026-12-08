@@ -1216,12 +1216,7 @@ mod tests {
             vpn_service_state: Some("inactive".to_string()),
             vpn_address: None,
             wg_active: None,
-            alma_state: None,
-            alma_active: None,
-            alma_service_state: None,
-            alma_local_listening: None,
-            alma_herdr_socket_present: None,
-            alma_detail: None,
+            alma: None,
         });
 
         let entry = &app.snapshot.network.vpn.as_ref().unwrap().entries[0];
@@ -1469,6 +1464,7 @@ mod tests {
         snap.network.peers = Vec::new();
         snap.network.alma = Some(crate::alma::AlmaStatusReport {
             configured: true,
+            role: "always-on".to_string(),
             state: "on".to_string(),
             active: true,
             enabled: true,
@@ -1478,9 +1474,47 @@ mod tests {
             binary_present: true,
             port: crate::alma::ALMA_DEFAULT_PORT,
             local_listening: true,
+            health_ok: true,
+            paired: Some(true),
             herdr_socket_present: true,
+            linger: Some("yes".to_string()),
             relay_url: Some("https://relay.secret.example.com".to_string()),
             rtt_ms: Some(38.0),
+            clients: vec![crate::alma::AlmaClientDevice {
+                name: "Demo's iPhone".to_string(),
+                platform: "ios".to_string(),
+                connected: true,
+                transport: Some("relay".to_string()),
+                host: Some("workstation".to_string()),
+            }],
+            providers: vec![
+                crate::alma::AlmaProviderSummary {
+                    machine: "workstation".to_string(),
+                    role: "always-on".to_string(),
+                    is_local: true,
+                    state: "on".to_string(),
+                    active: true,
+                    herdr_socket_present: true,
+                    relay_url: Some("https://relay.secret.example.com".to_string()),
+                    clients: vec![crate::alma::AlmaClientDevice {
+                        name: "Demo's iPhone".to_string(),
+                        platform: "ios".to_string(),
+                        connected: true,
+                        transport: Some("relay".to_string()),
+                        host: Some("workstation".to_string()),
+                    }],
+                },
+                crate::alma::AlmaProviderSummary {
+                    machine: "laptop".to_string(),
+                    role: "on-demand".to_string(),
+                    is_local: false,
+                    state: "unknown".to_string(),
+                    active: false,
+                    herdr_socket_present: false,
+                    relay_url: None,
+                    clients: Vec::new(),
+                },
+            ],
             detail: None,
         });
 
@@ -1492,18 +1526,35 @@ mod tests {
         );
         app.network_idx = 0;
 
-        let screen = render_text(&mut app, 110, 34);
+        let screen = render_text(&mut app, 110, 42);
         assert!(screen.contains("CONNECTIONS"), "{screen}");
         assert!(screen.contains("Alma Relay"), "{screen}");
-        assert!(screen.contains("ios · alma"), "{screen}");
+        assert!(screen.contains("┼ relay ▼"), "{screen}");
+        assert!(screen.contains("Demo's iPhone"), "{screen}");
         assert!(screen.contains("ALMA MOBILE RELAY"), "{screen}");
+        assert!(screen.contains("Service Providers (Fleet)"), "{screen}");
+        assert!(screen.contains("Paired & Connected Clients"), "{screen}");
         assert!(screen.contains("https://relay.secret.example.com"), "{screen}");
         let footer = screen.lines().last().unwrap_or("");
         assert!(footer.contains("toggle") && footer.contains("restart") && footer.contains("relay url"), "{footer}");
 
         app.mask_ips = true;
-        let masked_screen = render_text(&mut app, 110, 34);
+        let masked_screen = render_text(&mut app, 110, 42);
         assert!(!masked_screen.contains("relay.secret.example.com"), "{masked_screen}");
+        assert!(!masked_screen.contains("Demo's iPhone"), "{masked_screen}");
         assert!(masked_screen.contains("https://***.com"), "{masked_screen}");
+        assert!(masked_screen.contains("iPhone #1"), "{masked_screen}");
+
+        // When laptop is the active provider, R5 renders the horizontal laptop relay arrow.
+        app.mask_ips = false;
+        let lap_alma = app.snapshot.network.alma.as_mut().unwrap();
+        lap_alma.providers[0].state = "off".to_string();
+        lap_alma.providers[0].active = false;
+        lap_alma.providers[1].state = "on".to_string();
+        lap_alma.providers[1].active = true;
+        let lap_screen = render_text(&mut app, 110, 42);
+        assert!(lap_screen.contains("lap"), "{lap_screen}");
+        assert!(lap_screen.contains("relay"), "{lap_screen}");
+        assert!(!lap_screen.contains("┼ relay ▼"), "{lap_screen}");
     }
 }

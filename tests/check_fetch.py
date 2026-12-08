@@ -320,6 +320,9 @@ def fixtures(box, catalog):
     for command in ["kitty", "kitten", "zotero", "agy"]:
         output = subprocess.run([str(store / "bin" / command)], capture_output=True, text=True, check=True).stdout
         assert output == f"{command} 1\n", (command, output)
+    alma_payload_bin = store / "alma-server/current/bin/alma-server"
+    assert subprocess.run([str(alma_payload_bin)], capture_output=True, text=True, check=True).stdout == "alma-server 1\n"
+    assert not (store / "bin/alma-server").exists(), "raw alma-server must not be exposed on PATH"
     assert json.loads((store / "zotero/current/distribution/policies.json").read_text()) == {"policies": {"DisableAppUpdate": True}}
     # XPI is a zip package, but Zotero needs the archive itself.
     for xpi_id, spec in catalog.items():

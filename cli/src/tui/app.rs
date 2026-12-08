@@ -526,26 +526,17 @@ impl App {
         {
             wg.active = active;
         }
-        if let Some(alma) = &mut self.snapshot.network.alma
-            && let Some(st) = upd.alma_state
-        {
-            alma.state = st;
-            if let Some(active) = upd.alma_active {
-                alma.active = active;
+        if let Some(mut live_alma) = upd.alma {
+            if live_alma.rtt_ms.is_none()
+                && live_alma.active
+                && let Some(prev) = &self.snapshot.network.alma
+            {
+                live_alma.rtt_ms = prev.rtt_ms;
             }
-            if let Some(svc) = upd.alma_service_state {
-                alma.service_state = svc;
+            if !live_alma.active {
+                live_alma.rtt_ms = None;
             }
-            if let Some(listening) = upd.alma_local_listening {
-                alma.local_listening = listening;
-            }
-            if let Some(sock) = upd.alma_herdr_socket_present {
-                alma.herdr_socket_present = sock;
-            }
-            alma.detail = upd.alma_detail;
-            if !alma.active {
-                alma.rtt_ms = None;
-            }
+            self.snapshot.network.alma = Some(live_alma);
         }
     }
 

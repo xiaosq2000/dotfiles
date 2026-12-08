@@ -25,7 +25,7 @@ fi
 python3 "$HOME/.local/libexec/dotfiles/dotfiles-fetch" sync
 
 if [ -L "$HOME/.config/systemd/user/default.target.wants/alma-server.service" ] && \
-   [ -x "$HOME/.local/opt/dotfiles/bin/alma-server" ] && \
+   [ -x "$HOME/.local/opt/dotfiles/alma-server/current/bin/alma-server" ] && \
    command -v systemctl >/dev/null 2>&1 && \
    systemctl --user show-environment >/dev/null 2>&1 && \
    ! systemctl --user is-active --quiet alma-server.service; then

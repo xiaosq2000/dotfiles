@@ -68,7 +68,7 @@ for sub in ("status", "init", "bootstrap", "run", "on", "off", "toggle", "restar
     assert sub in wg_help.stdout, wg_help.stdout
 
 alma_help = subprocess.run([*CMD, "network", "alma", "--help"], text=True, capture_output=True, check=True)
-for sub in ("status", "on", "off", "restart", "toggle", "relay"):
+for sub in ("status", "on", "off", "restart", "toggle", "relay", "pair", "unpair"):
     assert sub in alma_help.stdout, alma_help.stdout
 
 # 2. Unknown subcommand exits 2.
@@ -233,9 +233,37 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     )
     ws_alma = json.loads(ws_alma_res.stdout)
     assert ws_alma["configured"] is True, ws_alma
+    assert ws_alma["role"] == "always-on", ws_alma
     assert ws_alma["enabled"] is True, ws_alma
     assert ws_alma["relay_url"] == "https://relay.example.com", ws_alma
     assert ws_alma["state"] == "uninstalled", ws_alma
+
+    # Verify `dotfiles network alma pair` runs via alma-server-sandbox with stored relay.url & ALMA_DATA_DIR.
+    sandbox_dst = home / ".local/libexec/dotfiles/alma-server-sandbox"
+    sandbox_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT / "dot_local/libexec/dotfiles/executable_alma-server-sandbox", sandbox_dst)
+    fake_alma = home / ".local/opt/dotfiles/alma-server/current/bin/alma-server"
+    fake_alma.parent.mkdir(parents=True, exist_ok=True)
+    fake_alma.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = "pair" ] && [ "$2" = "--help" ]; then\n'
+        '  echo "Usage: alma-server pair [--relay <url>] [--token <key>] [--new-code]"\n'
+        '  exit 0\n'
+        'fi\n'
+        'printf "DATA=%s AUTO=%s APPROVE=%s ARGS=%s\\n" "$ALMA_DATA_DIR" "$ALMA_AUTO_UPDATE" "$ALMA_TOOL_APPROVAL" "$*"\n'
+    )
+    fake_alma.chmod(0o755)
+    pair_res = subprocess.run(
+        [*CMD, "network", "alma", "pair", "--token", "demo-token"],
+        env={**ws_env, "DOTFILES_ALMA_NO_SANDBOX": "1"},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert f"DATA={home / '.local/share/dotfiles/alma'}" in pair_res.stdout, pair_res.stdout
+    assert "AUTO=0 APPROVE=deny" in pair_res.stdout, pair_res.stdout
+    assert "ARGS=pair --relay https://relay.example.com --token demo-token" in pair_res.stdout, pair_res.stdout
+
     subprocess.run(
         [*CMD, "network", "alma", "relay", "--clear"],
         env=ws_env,

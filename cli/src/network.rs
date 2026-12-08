@@ -1,4 +1,4 @@
-use crate::alma::{self, AlmaAction, AlmaStatusReport};
+use crate::alma::{self, AlmaAction, AlmaProviderSummary, AlmaStatusReport};
 use crate::doctor::{home_dir, load_chezmoi_data, run_capture, which};
 use crate::host::unit_is_active;
 use crate::model::{ChezmoiData, VpnProfileSpec};
@@ -436,12 +436,7 @@ pub struct ProbeUpdate {
     pub vpn_service_state: Option<String>,
     pub vpn_address: Option<String>,
     pub wg_active: Option<bool>,
-    pub alma_state: Option<String>,
-    pub alma_active: Option<bool>,
-    pub alma_service_state: Option<String>,
-    pub alma_local_listening: Option<bool>,
-    pub alma_herdr_socket_present: Option<bool>,
-    pub alma_detail: Option<String>,
+    pub alma: Option<AlmaStatusReport>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -467,6 +462,7 @@ struct NetworkInputs {
     vpns: Vec<String>,
     wg: bool,
     alma: bool,
+    alma_hosts: Vec<String>,
     vpn_catalog: BTreeMap<String, VpnProfileSpec>,
     peer_candidates: Vec<String>,
 }
@@ -481,6 +477,7 @@ fn current_network_inputs() -> NetworkInputs {
             vpns: Vec::new(),
             wg: false,
             alma: false,
+            alma_hosts: Vec::new(),
             vpn_catalog: BTreeMap::new(),
             peer_candidates: Vec::new(),
         })
@@ -493,15 +490,36 @@ fn inputs_from_data(d: &ChezmoiData) -> NetworkInputs {
         .map(|m| (m.tunnels.clone(), m.vpns.clone(), m.wg, m.alma))
         .unwrap_or_default();
     let peer_candidates = ordered_peer_candidates(d);
+    let alma_hosts = ordered_alma_hosts(d);
     NetworkInputs {
         machine: d.machine.clone(),
         tunnels,
         vpns,
         wg,
         alma,
+        alma_hosts,
         vpn_catalog: d.vpns.clone(),
         peer_candidates,
     }
+}
+
+fn ordered_alma_hosts(d: &ChezmoiData) -> Vec<String> {
+    let preferred = ["workstation", "laptop"];
+    let mut out = Vec::new();
+    for name in preferred {
+        if d.machines
+            .get(name)
+            .is_some_and(|spec| !spec.is_virtual && spec.alma)
+        {
+            out.push(name.to_string());
+        }
+    }
+    for (name, spec) in &d.machines {
+        if !spec.is_virtual && spec.alma && !out.iter().any(|h| h == name) {
+            out.push(name.clone());
+        }
+    }
+    out
 }
 
 fn ordered_peer_candidates(d: &ChezmoiData) -> Vec<String> {
@@ -608,6 +626,29 @@ pub fn mask_sensitive_addr(raw: &str, mask: bool) -> String {
         }
     }
     raw.to_string()
+}
+
+pub fn mask_client_device_name(name: &str, idx: usize, mask: bool) -> String {
+    if !mask || name.is_empty() {
+        return name.to_string();
+    }
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "iphone" | "ipad" | "ios" | "android" | "ios · alma" | "ios · standby"
+    ) {
+        return name.to_string();
+    }
+    let num = idx + 1;
+    if lower.contains("iphone") {
+        format!("iPhone #{num}")
+    } else if lower.contains("ipad") {
+        format!("iPad #{num}")
+    } else if lower.contains("android") {
+        format!("Android #{num}")
+    } else {
+        format!("iOS #{num}")
+    }
 }
 
 pub fn parse_proc_net_dev(content: &str) -> BTreeMap<String, NetDevBytes> {
@@ -1327,6 +1368,93 @@ fn collect_peers(
     })
 }
 
+fn probe_remote_alma_via_mux(peer: &PeerStatus, mux: &MuxState) -> Option<AlmaStatusReport> {
+    if !matches!(mux, MuxState::Alive { .. }) {
+        return None;
+    }
+    let cp = peer.control_path.as_deref()?;
+    which("ssh")?;
+    let cp_opt = format!("ControlPath={cp}");
+    let (rc, out, _) = run_capture(
+        "ssh",
+        &[
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=2",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            &cp_opt,
+            &peer.alias,
+            "dotfiles",
+            "network",
+            "alma",
+            "status",
+            "--json",
+        ],
+    );
+    if rc != 0 || out.trim().is_empty() {
+        return None;
+    }
+    serde_json::from_str::<Option<AlmaStatusReport>>(&out)
+        .ok()
+        .flatten()
+}
+
+fn populate_alma_providers(
+    alma: &mut AlmaStatusReport,
+    alma_hosts: &[String],
+    local_machine: &str,
+    peers: &[PeerStatus],
+    mux_overrides: Option<&BTreeMap<String, MuxState>>,
+    live_probe: bool,
+) {
+    let mut hosts: Vec<String> = alma_hosts.to_vec();
+    if !local_machine.is_empty() && !hosts.iter().any(|h| h == local_machine) {
+        hosts.push(local_machine.to_string());
+    }
+    let local_summary = alma::local_provider_summary(local_machine, alma);
+    let mut providers = Vec::with_capacity(hosts.len());
+    for host in &hosts {
+        if host == local_machine {
+            providers.push(local_summary.clone());
+            continue;
+        }
+        let mut summary = AlmaProviderSummary {
+            machine: host.clone(),
+            role: alma::role_for_machine(host).to_string(),
+            is_local: false,
+            state: "unknown".to_string(),
+            active: false,
+            herdr_socket_present: false,
+            relay_url: None,
+            clients: Vec::new(),
+        };
+        if live_probe
+            && let Some(peer) = peers.iter().find(|p| p.name == *host)
+        {
+            let mux = mux_overrides
+                .and_then(|m| m.get(&peer.name))
+                .unwrap_or(&peer.mux_state);
+            if let Some(rem) = probe_remote_alma_via_mux(peer, mux) {
+                let mut rem_clients = rem.clients;
+                for c in &mut rem_clients {
+                    c.host = Some(host.clone());
+                    alma::merge_client(&mut alma.clients, c.clone());
+                }
+                summary.state = rem.state;
+                summary.active = rem.active;
+                summary.herdr_socket_present = rem.herdr_socket_present;
+                summary.relay_url = rem.relay_url;
+                summary.clients = rem_clients;
+            }
+        }
+        providers.push(summary);
+    }
+    alma.providers = providers;
+}
+
 fn collect_report_with_inputs(inputs: &NetworkInputs, live_probe: bool) -> NetworkReport {
     let machine = inputs.machine.as_str();
     let tunnels = inputs.tunnels.as_slice();
@@ -1335,7 +1463,7 @@ fn collect_report_with_inputs(inputs: &NetworkInputs, live_probe: bool) -> Netwo
     let alma_enabled = inputs.alma;
     let vpn_catalog = &inputs.vpn_catalog;
     let peer_candidates = inputs.peer_candidates.as_slice();
-    let (tunnel, vpn, wg, wg_topology, alma, mosh_sessions) = thread::scope(|scope| {
+    let (tunnel, vpn, wg, wg_topology, mut alma, mosh_sessions) = thread::scope(|scope| {
         let h_tun = scope.spawn(|| collect_tunnel(tunnels));
         let h_vpn = scope.spawn(|| vpn::collect_vpn(vpns, vpn_catalog, live_probe));
         let h_wg = scope.spawn(|| wg::collect_wg(machine, wg_enabled, vpns, live_probe));
@@ -1365,6 +1493,10 @@ fn collect_report_with_inputs(inputs: &NetworkInputs, live_probe: bool) -> Netwo
             h_peers.join().unwrap_or_default(),
         )
     });
+
+    if let Some(a) = &mut alma {
+        populate_alma_providers(a, &inputs.alma_hosts, machine, &peers, None, live_probe);
+    }
 
     if live_probe {
         let skip_campus = underlay.mode == "off-campus";
@@ -1506,7 +1638,7 @@ pub fn collect_bootstrap_report(data: Option<&ChezmoiData>) -> NetworkReport {
     let wg = wg::collect_wg_bootstrap(&inputs.machine, inputs.wg, &inputs.vpns, vpn_on);
     let wg_topology = load_wg_topology_summary();
     let tunnel = collect_tunnel_bootstrap(&inputs.tunnels);
-    let alma = alma::collect_alma_bootstrap(&inputs.machine, inputs.alma);
+    let mut alma = alma::collect_alma_bootstrap(&inputs.machine, inputs.alma);
     let underlay = collect_underlay_bootstrap(vpn.as_ref());
     let wg_active = wg.as_ref().is_some_and(|w| w.active);
     let hub_name = wg_topology
@@ -1558,6 +1690,10 @@ pub fn collect_bootstrap_report(data: Option<&ChezmoiData>) -> NetworkReport {
             mux_state: MuxState::None,
             mosh_pids: Vec::new(),
         });
+    }
+
+    if let Some(a) = &mut alma {
+        populate_alma_providers(a, &inputs.alma_hosts, &inputs.machine, &peers, None, false);
     }
 
     NetworkReport {
@@ -1645,31 +1781,37 @@ pub fn run_tui_probe_cycle(
         }
     });
 
-    let (
-        alma_state,
-        alma_active,
-        alma_service_state,
-        alma_local_listening,
-        alma_herdr_socket_present,
-        alma_detail,
-    ) = if report.alma.is_some() {
-        if let Some(live_alma) = alma::collect_alma(&report.machine, true, true) {
-            if live_alma.active && live_alma.relay_url.is_some() {
+    let alma = if let Some(prev_alma) = &report.alma {
+        if let Some(mut live_alma) = alma::collect_alma(&report.machine, true, true) {
+            let alma_hosts: Vec<String> = if !prev_alma.providers.is_empty() {
+                prev_alma
+                    .providers
+                    .iter()
+                    .map(|p| p.machine.clone())
+                    .collect()
+            } else {
+                load_chezmoi_data()
+                    .ok()
+                    .map(|d| ordered_alma_hosts(&d))
+                    .unwrap_or_default()
+            };
+            populate_alma_providers(
+                &mut live_alma,
+                &alma_hosts,
+                &report.machine,
+                &report.peers,
+                Some(&mux_states),
+                true,
+            );
+            if live_alma.active && live_alma.health_ok && live_alma.relay_url.is_some() {
                 rtts.insert("alma-relay".to_string(), live_alma.rtt_ms);
             }
-            (
-                Some(live_alma.state),
-                Some(live_alma.active),
-                Some(live_alma.service_state),
-                Some(live_alma.local_listening),
-                Some(live_alma.herdr_socket_present),
-                live_alma.detail,
-            )
+            Some(live_alma)
         } else {
-            (None, None, None, None, None, None)
+            None
         }
     } else {
-        (None, None, None, None, None, None)
+        None
     };
 
     ProbeUpdate {
@@ -1683,12 +1825,7 @@ pub fn run_tui_probe_cycle(
         vpn_service_state,
         vpn_address,
         wg_active: wg_up,
-        alma_state,
-        alma_active,
-        alma_service_state,
-        alma_local_listening,
-        alma_herdr_socket_present,
-        alma_detail,
+        alma,
     }
 }
 
@@ -2144,14 +2281,25 @@ fn cmd_status(json_out: bool) -> Result<i32> {
     if let Some(a) = &report.alma {
         let (st, styled) = match a.state.as_str() {
             "on" => ("on", u.green("on")),
+            "standby" => ("ok", u.cyan("standby")),
+            "unpaired" => ("warn", u.yellow("unpaired")),
             "starting" => ("warn", u.yellow("starting")),
             "degraded" => ("warn", u.yellow("degraded")),
             "uninstalled" => ("off", u.dim("not synced")),
             _ => ("off", u.dim("off")),
         };
-        let mut parts = vec![styled, u.dim(&format!("127.0.0.1:{}", a.port))];
+        let mut parts = vec![styled, u.dim(&a.role), u.dim(&format!("127.0.0.1:{}", a.port))];
         if a.herdr_socket_present {
             parts.push(u.dim("herdr.sock"));
+        }
+        let live_clients: Vec<&str> = a
+            .clients
+            .iter()
+            .filter(|c| c.connected)
+            .map(|c| c.name.as_str())
+            .collect();
+        if !live_clients.is_empty() {
+            parts.push(u.green(&live_clients.join(", ")));
         }
         if let Some(ms) = a.rtt_ms {
             parts.push(u.green(&format_ms(ms)));
@@ -2325,6 +2473,10 @@ controlpath /tmp/ssh-1000-deadbeef
             mask_sensitive_addr("https://sslvpn.example.edu", true),
             "https://***.edu"
         );
+        assert_eq!(mask_client_device_name("Demo's iPhone", 0, false), "Demo's iPhone");
+        assert_eq!(mask_client_device_name("Demo's iPhone", 0, true), "iPhone #1");
+        assert_eq!(mask_client_device_name("Lab iPad Pro", 1, true), "iPad #2");
+        assert_eq!(mask_client_device_name("iPhone", 0, true), "iPhone");
     }
 
     #[test]

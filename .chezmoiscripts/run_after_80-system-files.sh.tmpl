@@ -399,7 +399,7 @@ sudo -n systemctl daemon-reload
 {{-     if $logindConf }}
 
 if systemctl is-active --quiet systemd-logind.service 2>/dev/null; then
-    sudo -n systemctl reload systemd-logind.service 2>/dev/null || sudo -n systemctl kill -s HUP systemd-logind.service 2>/dev/null || true
+    sudo -n systemctl kill --kill-who=main -s HUP systemd-logind.service 2>/dev/null || true
     echo "system-files: reloaded systemd-logind configuration"
 fi
 {{-     end }}

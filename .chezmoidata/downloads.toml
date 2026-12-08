@@ -89,12 +89,14 @@ manifest = { linux-amd64 = "https://antigravity-cli-auto-updater-974169037036.us
 bin = { agy = "antigravity" }
 
 # Headless Alma server for iOS remote access over E2EE relay + local herdr.sock.
+# Unpacks to ~/.local/opt/dotfiles/alma-server/current/bin/alma-server and is
+# intentionally omitted from ~/.local/opt/dotfiles/bin ($PATH) so every run goes
+# through alma-server-sandbox / `dotfiles network alma` with ALMA_DATA_DIR set.
 # Checked on 2026-12-07.
 [downloads.alma-server]
 github = "yetone/alma-releases"
 asset = { linux-amd64 = "alma-server-*-linux-x64.tar.gz", linux-arm64 = "alma-server-*-linux-arm64.tar.gz" }
 strip = 1
-bin = ["bin/alma-server"]
 
 ################################################################################
 # Fonts
