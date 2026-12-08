@@ -12,9 +12,10 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -184,7 +185,10 @@ impl AlmaPaths {
         let xdg_legacy_relay_url_file = xdg_config_override
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.join("dotfiles/alma/relay.url"))
-            .filter(|p| p != &relay_url_file && p != &legacy_relay_url_file);
+            .filter(|p| {
+                !same_directory_entry(p, &relay_url_file)
+                    && !same_directory_entry(p, &legacy_relay_url_file)
+            });
         let state_dir = state_root.join("dotfiles/alma");
         let user_systemd = home.join(".config/systemd/user");
         let herdr_socket = if use_xdg {
@@ -496,10 +500,62 @@ pub enum RelayConfigState {
     LegacyUntrusted(PathBuf),
 }
 
+fn resolve_preserving_leaf(path: &Path) -> PathBuf {
+    let Some(leaf) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let mut tail: Vec<std::ffi::OsString> = vec![leaf.to_os_string()];
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if let Ok(canon) = fs::canonicalize(dir) {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = dir.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        cur = dir.parent();
+    }
+    path.to_path_buf()
+}
+
+fn same_directory_entry(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Some(na), Some(nb)) = (a.file_name(), b.file_name()) else {
+        return false;
+    };
+    if na != nb {
+        return false;
+    }
+    if let (Some(pa), Some(pb)) = (a.parent(), b.parent())
+        && let (Ok(ma), Ok(mb)) = (fs::metadata(pa), fs::metadata(pb))
+        && ma.dev() == mb.dev()
+        && ma.ino() == mb.ino()
+    {
+        return true;
+    }
+    if let (Ok(la), Ok(lb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b))
+        && la.dev() == lb.dev()
+        && la.ino() == lb.ino()
+    {
+        return true;
+    }
+    resolve_preserving_leaf(a) == resolve_preserving_leaf(b)
+}
+
 fn inspect_legacy_relay_candidates(paths: &AlmaPaths) -> RelayConfigState {
     for cand in std::iter::once(&paths.legacy_relay_url_file)
         .chain(paths.xdg_legacy_relay_url_file.iter())
     {
+        if same_directory_entry(cand, &paths.relay_url_file) {
+            continue;
+        }
         match fs::symlink_metadata(cand) {
             Ok(_) => return RelayConfigState::LegacyUntrusted(cand.clone()),
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
@@ -531,6 +587,9 @@ fn remove_legacy_relay_files(paths: &AlmaPaths) -> Result<()> {
     for cand in std::iter::once(&paths.legacy_relay_url_file)
         .chain(paths.xdg_legacy_relay_url_file.iter())
     {
+        if same_directory_entry(cand, &paths.relay_url_file) {
+            continue;
+        }
         remove_file_if_present(cand)?;
     }
     Ok(())
@@ -1088,20 +1147,86 @@ pub fn parse_relay_tcp_target(relay_url: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port_opt.unwrap_or(default_port)))
 }
 
-/// Probe TCP RTT to a relay URL within one shared wall-clock deadline (DNS + connect).
-pub fn probe_alma_relay_rtt_ms(relay_url: &str) -> Option<f64> {
-    let (host, port) = parse_relay_tcp_target(relay_url)?;
-    let deadline = Instant::now() + RELAY_PROBE_TIMEOUT;
+static DNS_WORKERS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+const MAX_CONCURRENT_DNS_WORKERS: usize = 2;
+
+struct DnsWorkerGuard;
+
+impl Drop for DnsWorkerGuard {
+    fn drop(&mut self) {
+        DNS_WORKERS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn parse_getent_ahosts(output: &str, port: u16) -> Vec<SocketAddr> {
+    let mut stream_ips: Vec<IpAddr> = Vec::new();
+    let mut fallback_ips: Vec<IpAddr> = Vec::new();
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(ip_tok) = parts.next() else {
+            continue;
+        };
+        let Ok(ip) = ip_tok.parse::<IpAddr>() else {
+            continue;
+        };
+        let kind = parts.next().unwrap_or("");
+        if kind == "STREAM" {
+            if !stream_ips.contains(&ip) {
+                stream_ips.push(ip);
+            }
+        } else if !fallback_ips.contains(&ip) {
+            fallback_ips.push(ip);
+        }
+    }
+    let chosen = if !stream_ips.is_empty() {
+        stream_ips
+    } else {
+        fallback_ips
+    };
+    chosen
+        .into_iter()
+        .take(4)
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect()
+}
+
+fn resolve_host_addrs_bounded(host: &str, port: u16, budget: Duration) -> Vec<SocketAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return vec![SocketAddr::new(ip, port)];
+    }
+    if which("getent").is_some() {
+        return match run_capture_timeout("getent", &["ahosts", host], budget) {
+            Some((0, out, _)) => parse_getent_ahosts(&out, port),
+            _ => Vec::new(),
+        };
+    }
+    if DNS_WORKERS_IN_FLIGHT
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_CONCURRENT_DNS_WORKERS).then_some(n + 1)
+        })
+        .is_err()
+    {
+        return Vec::new();
+    }
     let (tx, rx) = mpsc::channel();
+    let host_owned = host.to_string();
     thread::spawn(move || {
-        let resolved: Vec<SocketAddr> = (host.as_str(), port)
+        let _guard = DnsWorkerGuard;
+        let resolved: Vec<SocketAddr> = (host_owned.as_str(), port)
             .to_socket_addrs()
             .map(|iter| iter.take(4).collect())
             .unwrap_or_default();
         let _ = tx.send(resolved);
     });
+    rx.recv_timeout(budget).unwrap_or_default()
+}
+
+/// Probe TCP RTT to a relay URL within one shared wall-clock deadline (DNS + connect).
+pub fn probe_alma_relay_rtt_ms(relay_url: &str) -> Option<f64> {
+    let (host, port) = parse_relay_tcp_target(relay_url)?;
+    let deadline = Instant::now() + RELAY_PROBE_TIMEOUT;
     let rem_dns = deadline.checked_duration_since(Instant::now())?;
-    let addrs = rx.recv_timeout(rem_dns).ok()?;
+    let addrs = resolve_host_addrs_bounded(&host, port, rem_dns);
     for addr in addrs {
         let rem = deadline.checked_duration_since(Instant::now())?;
         if rem.is_zero() {
@@ -1557,22 +1682,33 @@ pub fn redact_cli_args(args: &[String]) -> String {
     out.join(" ")
 }
 
+pub fn help_advertises_long_flag(help_stdout: &str, flag: &str) -> bool {
+    help_stdout
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | '[' | ']' | '(' | ')' | '<' | '>' | '|' | '=' | ':' | ';'
+                )
+        })
+        .any(|tok| tok == flag)
+}
+
 fn probe_pair_relay_flag(sandbox_bin: &Path, server_bin: &Path) -> Option<&'static str> {
     let sandbox_str = sandbox_bin.to_string_lossy().into_owned();
     let server_str = server_bin.to_string_lossy().into_owned();
-    let (rc, out, err) = run_capture_timeout_env(
+    let (rc, out, _err) = run_capture_timeout_env(
         &sandbox_str,
         &["--", "pair", "--help"],
         &[("ALMA_SERVER_BIN", &server_str)],
         PAIR_HELP_TIMEOUT,
     )?;
-    if rc != 0 && out.is_empty() && err.is_empty() {
+    if rc != 0 {
         return None;
     }
-    let combined = format!("{out}\n{err}");
-    if combined.contains("--relay-url") {
+    if help_advertises_long_flag(&out, "--relay-url") {
         Some("--relay-url")
-    } else if combined.contains("--relay") {
+    } else if help_advertises_long_flag(&out, "--relay") {
         Some("--relay")
     } else {
         None
@@ -2283,6 +2419,35 @@ Paired devices:
             RelayConfigState::Configured("https://canonical.example.com".to_string())
         );
 
+        // Symlinked XDG_CONFIG_HOME pointing to canonical ~/.config must never delete
+        // the newly written canonical relay.url or classify it as LegacyUntrusted.
+        let alias_xdg = base.join("xdg-config-alias");
+        symlink(base.join(".config"), &alias_xdg).unwrap();
+        let alias_paths = AlmaPaths::from_home_with_xdg(&base, Some(&alias_xdg));
+        assert!(alias_paths.xdg_legacy_relay_url_file.is_none());
+        write_relay_url_file(&alias_paths, "https://alias.example.com/").unwrap();
+        assert!(alias_paths.relay_url_file.is_file());
+        assert_eq!(
+            inspect_operator_relay_config(&alias_paths),
+            RelayConfigState::Configured("https://alias.example.com".to_string())
+        );
+        // Comment-only canonical file under XDG alias must report Absent, not LegacyUntrusted.
+        fs::write(&alias_paths.relay_url_file, "# comment only\n").unwrap();
+        assert_eq!(
+            inspect_operator_relay_config(&alias_paths),
+            RelayConfigState::Absent
+        );
+        // Even if an AlmaPaths struct somehow carried the alias path directly, cleanup still skips it.
+        let mut forced_alias_paths = alias_paths.clone();
+        forced_alias_paths.xdg_legacy_relay_url_file =
+            Some(alias_xdg.join("dotfiles/alma/relay.url"));
+        write_relay_url_file(&forced_alias_paths, "https://alias2.example.com/").unwrap();
+        assert!(forced_alias_paths.relay_url_file.is_file());
+        assert_eq!(
+            inspect_operator_relay_config(&forced_alias_paths),
+            RelayConfigState::Configured("https://alias2.example.com".to_string())
+        );
+
         // Non-NotFound legacy stat error (ENOTDIR via regular file as parent) => Invalid.
         fs::remove_file(&xdg_paths.relay_url_file).unwrap();
         fs::remove_dir_all(&xdg_paths.data_dir).unwrap();
@@ -2290,6 +2455,24 @@ Paired devices:
         assert!(matches!(
             inspect_operator_relay_config(&xdg_paths),
             RelayConfigState::Invalid(_)
+        ));
+
+        // Strict help option tokenizer matches advertised flags and rejects partial prefixes.
+        assert!(help_advertises_long_flag(
+            "Usage: alma-server pair [--relay <url>] [--token <key>]",
+            "--relay"
+        ));
+        assert!(help_advertises_long_flag(
+            "  -r, --relay-url=<URL>  Custom relay",
+            "--relay-url"
+        ));
+        assert!(!help_advertises_long_flag(
+            "  --relay-timeout <SEC>",
+            "--relay"
+        ));
+        assert!(!help_advertises_long_flag(
+            "  -r, --relay-url <URL>",
+            "--relay"
         ));
 
         let _ = fs::remove_dir_all(&base);

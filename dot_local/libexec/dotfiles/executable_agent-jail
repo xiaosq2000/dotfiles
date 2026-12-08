@@ -450,6 +450,30 @@ def build_bwrap_argv(plan, cmd, env):
     return argv
 
 
+def bwrap_is_setuid(bwrap_bin=None):
+    target = bwrap_bin or shutil.which("bwrap")
+    if not target:
+        return False
+    try:
+        return bool(os.stat(target).st_mode & 0o4000)
+    except OSError:
+        return True
+
+
+def select_auto_backend(plan, has_bwrap=None, is_setuid_bwrap=None, ll_abi=None):
+    """Choose the best policy-compatible sandbox backend for --backend auto."""
+    need_net = bool(plan.get("blocked_tcp_ports"))
+    bwrap_ok = bwrap_available() if has_bwrap is None else bool(has_bwrap)
+    setuid_bwrap = bwrap_is_setuid() if is_setuid_bwrap is None else bool(is_setuid_bwrap)
+    abi = landlock_abi_version() if ll_abi is None else int(ll_abi)
+
+    if bwrap_ok and (not need_net or (not setuid_bwrap and abi >= 4)):
+        return "bwrap"
+    if abi >= (4 if need_net else 1):
+        return "landlock"
+    return None
+
+
 def bwrap_available():
     if not shutil.which("bwrap"):
         return False
@@ -803,15 +827,22 @@ def main():
 
     backend = args.backend
     if backend == "auto":
-        if bwrap_available():
-            backend = "bwrap"
-        elif landlock_abi_version() >= 1:
-            backend = "landlock"
+        selected = select_auto_backend(plan)
+        if selected is not None:
+            backend = selected
         else:
-            sys.stderr.write(
-                "agent-jail: error: neither bwrap nor Linux Landlock is available "
-                "(bypass with DOTFILES_NO_JAIL=1 or unjail)\n"
-            )
+            if plan["blocked_tcp_ports"]:
+                sys.stderr.write(
+                    "agent-jail: error: no policy-compatible sandbox backend is available "
+                    f"to block TCP ports {plan['blocked_tcp_ports']} "
+                    "(requires non-setuid bwrap + Landlock ABI v4+, or Landlock ABI v4+; "
+                    "bypass with DOTFILES_NO_JAIL=1 or unjail)\n"
+                )
+            else:
+                sys.stderr.write(
+                    "agent-jail: error: neither bwrap nor Linux Landlock is available "
+                    "(bypass with DOTFILES_NO_JAIL=1 or unjail)\n"
+                )
             return 1
 
     env = os.environ.copy()

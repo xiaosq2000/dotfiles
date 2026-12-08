@@ -290,9 +290,23 @@ class ChezmoiChecks(unittest.TestCase):
             self.assertIn("systemctl enable --now ssh.socket", laptop_rendered)
             self.assertNotIn("disabled retired dotfiles ssh listener", laptop_rendered)
 
-            # Verify laptop manifest includes deterministic `# logind-sha256:` matching doctor.rs
-            # and that retiring a logind drop-in still retries SIGHUP when the old manifest carries
-            # `# logind-sha256:` even after the file itself was removed on a prior failed HUP.
+            # Verify laptop manifest includes deterministic `# logind-sha256:` matching doctor.rs,
+            # that the pre-install pending manifest on a fresh host does NOT claim un-installed
+            # desired paths before installation, and that retiring a logind drop-in still retries
+            # SIGHUP when the old manifest carries `# logind-sha256:`.
+            m_pre_pending = re.search(
+                r"cat <<'DOTFILES_MANIFEST_PENDING_EOF' >\"\$manifest_pending_tmp\"\n(.*?)\nDOTFILES_MANIFEST_PENDING_EOF",
+                laptop_rendered,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(m_pre_pending, "laptop pre-install pending manifest heredoc missing")
+            pre_pending_lines = [ln.strip() for ln in m_pre_pending.group(1).splitlines() if ln.strip()]
+            self.assertEqual(
+                pre_pending_lines,
+                ["# Managed by dotfiles (chezmoi system/)", "# logind-sha256: pending"],
+                pre_pending_lines,
+            )
+            self.assertIn("DOTFILES_MANIFEST_POST_INSTALL_EOF", laptop_rendered)
             m_man = re.search(
                 r"cat <<'DOTFILES_MANIFEST_EOF' >\"\$manifest_tmp\"\n(.*?)\nDOTFILES_MANIFEST_EOF",
                 laptop_rendered,
@@ -467,15 +481,33 @@ class ChezmoiChecks(unittest.TestCase):
             self.assertIn("alma-bin=absent\n", state_file.read_text(encoding="utf-8"))
             self.assertFalse(sc_active.exists())
 
-            # 2) Execute rendered hook 90 with stub dotfiles-fetch installing v1 payload (fixed mtime).
+            # 2) Execute rendered hook 90 with stub dotfiles-fetch installing v1 payload (fixed mtime),
+            #    first verifying a damaged FIFO at the payload path never blocks hook 85 or hook 90.
             fake_fetch = home / ".local/libexec/dotfiles/dotfiles-fetch"
             fake_fetch.parent.mkdir(parents=True, exist_ok=True)
             alma_bin = home / ".local/opt/dotfiles/alma-server/current/bin/alma-server"
+            alma_bin.parent.mkdir(parents=True, exist_ok=True)
+            os.mkfifo(alma_bin)
+            r_fifo = subprocess.check_output(
+                [
+                    "chezmoi", "--source", str(ROOT), "--destination", str(home), "--no-tty",
+                    "--override-data", json.dumps(override),
+                    "execute-template", "--file",
+                    str(ROOT / ".chezmoiscripts/run_after_85-user-units.sh.tmpl"),
+                ],
+                env=env,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(r_fifo.strip(), "", f"FIFO payload must be treated as absent: {r_fifo}")
+
             fake_fetch.write_text(
                 "import os, shutil, sys\n"
                 "from pathlib import Path\n"
                 "dst = Path(os.environ['HOME']) / '.local/opt/dotfiles/alma-server/current/bin/alma-server'\n"
                 "dst.parent.mkdir(parents=True, exist_ok=True)\n"
+                "if dst.exists() or dst.is_symlink():\n"
+                "    dst.unlink()\n"
                 "shutil.copyfile(os.environ['FAKE_ALMA_SRC'], dst)\n"
                 "dst.chmod(0o755)\n"
                 "os.utime(dst, (1700000000, 1700000000))\n",
@@ -501,7 +533,14 @@ class ChezmoiChecks(unittest.TestCase):
             bait.symlink_to(victim)
 
             sc_log.write_text("", encoding="utf-8")
-            subprocess.run(["bash", "-s"], input=r90, env={**env, "FAKE_ALMA_SRC": str(v1_src)}, text=True, check=True)
+            subprocess.run(
+                ["bash", "-s"],
+                input=r90,
+                env={**env, "FAKE_ALMA_SRC": str(v1_src)},
+                text=True,
+                check=True,
+                timeout=5,
+            )
             self.assertTrue(sc_active.exists())
             self.assertIn("--user start alma-server.service", sc_log.read_text(encoding="utf-8"))
             v1_sha = hashlib.sha256(v1_src.read_bytes()).hexdigest()

@@ -50,7 +50,7 @@ declared under `machines.<host>.vpns`, and WireGuard mesh service/drop-in under
 {{- $almaDataDir := joinPath .chezmoi.homeDir ".local/share/dotfiles/alma" -}}
 {{- $almaBinPath := joinPath .chezmoi.homeDir ".local/opt/dotfiles/alma-server/current/bin/alma-server" -}}
 {{- $almaBinStat := stat $almaBinPath -}}
-{{- $almaBinPresent := and (not (empty $almaBinStat)) (not $almaBinStat.isDir) -}}
+{{- $almaBinPresent := and (not (empty $almaBinStat)) (eq $almaBinStat.type "file") -}}
 {{- $almaBinId := "absent" -}}
 {{- if $almaBinPresent -}}
 {{-   $almaBinId = printf "sha256:%s" (trimPrefix "\\" ((splitList " " (output "sha256sum" $almaBinPath | trim)) | first)) -}}
@@ -133,7 +133,7 @@ declared under `machines.<host>.vpns`, and WireGuard mesh service/drop-in under
 {{-   $expectedLines = concat $expectedLines $expectedAlmaLines -}}
 {{- end -}}
 {{- $expectedState := printf "%s\n" (join "\n" $expectedLines) -}}
-{{- $stateStat := stat $statePath -}}
+{{- $stateStat := lstat $statePath -}}
 {{- $stateNeedsWrite := false -}}
 {{- $stateNeedsRemove := false -}}
 {{- $refreshChanged := false -}}
@@ -152,7 +152,7 @@ declared under `machines.<host>.vpns`, and WireGuard mesh service/drop-in under
 {{- $curWgLines := list -}}
 {{- $curWgDropinLines := list -}}
 {{- $curAlmaLines := list -}}
-{{- if and $stateStat (not $stateStat.isDir) -}}
+{{- if and $stateStat (eq $stateStat.type "file") -}}
 {{-   $curState := include $statePath -}}
 {{-   range $rawLine := splitList "\n" $curState -}}
 {{-     $line := trim $rawLine -}}
@@ -311,28 +311,46 @@ in_desired_vpns() {
 # Mark state pending before mutating on-disk links so an interrupted or offline
 # run always re-triggers live systemd reconciliation on the next apply while
 # preserving any previously recorded `tunnel=` and `vpn=` targets.
-mkdir -p "$(dirname "$state_file")"
-{
-    echo "# Pending live systemd reconciliation"
+state_dir="$(dirname "$state_file")"
+write_state_atomic() {
+    if [ -L "$state_dir" ]; then
+        echo "user-units: refusing symlink at $state_dir" >&2
+        exit 1
+    fi
+    if [ -d "$state_file" ] && [ ! -L "$state_file" ]; then
+        echo "user-units: refusing directory at $state_file" >&2
+        exit 1
+    fi
+    mkdir -p "$state_dir"
+    state_tmp="$(mktemp "$state_dir/.user-units.state.tmp.XXXXXX")"
+    if cat >"$state_tmp" && chmod 0600 "$state_tmp" && mv -f "$state_tmp" "$state_file"; then
+        return 0
+    fi
+    rm -f "$state_tmp"
+    exit 1
+}
+
+write_state_atomic <<'DOTFILES_USER_UNITS_PENDING_EOF'
+# Pending live systemd reconciliation
 {{- range $oldTarget := $prevTunnels }}
-    printf 'tunnel=%s\n' {{ $oldTarget | squote }}
+tunnel={{ $oldTarget }}
 {{- end }}
 {{- range $t := $tunnels }}
-    printf 'tunnel=%s\n' {{ $t | squote }}
+tunnel={{ $t }}
 {{- end }}
 {{- range $oldVpn := $prevVpns }}
-    printf 'vpn=%s\n' {{ $oldVpn | squote }}
+vpn={{ $oldVpn }}
 {{- end }}
 {{- range $v := $vpns }}
-    printf 'vpn=%s\n' {{ $v | squote }}
+vpn={{ $v }}
 {{- end }}
 {{- if or $prevWg $hasWg }}
-    printf 'wg=1\n'
+wg=1
 {{- end }}
 {{- if or $prevAlma $hasAlma }}
-    printf 'alma=1\n'
+alma=1
 {{- end }}
-} >"$state_file"
+DOTFILES_USER_UNITS_PENDING_EOF
 
 # 1. Reconcile on-disk enablement symlinks and legacy files.
 legacy_present=0
@@ -621,10 +639,12 @@ fi
 {{- end }}
 {{- if and (not $hasLaptop) (not $tunnels) (not $vpns) (not $hasWg) (not $hasAlma) }}
 
-rm -f "$state_file"
+if [ ! -L "$state_dir" ]; then
+    rm -f "$state_file"
+fi
 {{- else }}
 
-cat <<'DOTFILES_USER_UNITS_EOF' >"$state_file"
+write_state_atomic <<'DOTFILES_USER_UNITS_EOF'
 {{ $expectedState -}}
 DOTFILES_USER_UNITS_EOF
 {{- end }}

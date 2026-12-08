@@ -333,6 +333,29 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         assert not ran_marker.exists(), "pair must fail closed before executing when --relay is unsupported"
         assert "super-secret-reg-key" not in (bad_pair.stdout + bad_pair.stderr), bad_pair
 
+        # 1b) Nonzero `pair --help` mentioning `--relay` in stderr/stdout error diagnostics must fail closed.
+        fake_alma.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "pair" ] && [ "$2" = "--help" ]; then\n'
+            '  echo "error: unknown option --relay" >&2\n'
+            '  echo "error: unknown option --relay"\n'
+            '  exit 2\n'
+            'fi\n'
+            'touch "$ALMA_DATA_DIR/ran-pair"\n'
+            'exit 0\n'
+        )
+        fake_alma.chmod(0o755)
+        err_help_pair = subprocess.run(
+            [*CMD, "network", "alma", "pair", "--token", "err-help-secret"],
+            env=ws_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert err_help_pair.returncode != 0, err_help_pair
+        assert not ran_marker.exists(), "nonzero help output mentioning --relay must fail closed"
+        assert "err-help-secret" not in (err_help_pair.stdout + err_help_pair.stderr), err_help_pair
+
         # 2) Positive sandboxed pair through real bwrap with stored relay.url & pinned ALMA_DATA_DIR.
         fake_alma.write_text(
             '#!/bin/sh\n'
@@ -412,6 +435,38 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
             check=True,
         )
         assert not xdg_legacy_relay.exists(), "relay --clear must remove legacy XDG_CONFIG_HOME relay.url"
+
+        # 4c) XDG_CONFIG_HOME symlinked to canonical ~/.config must NOT unlink canonical relay.url
+        #     on write, must read it back cleanly, and next `pair -t` must pass that relay URL.
+        xdg_alias_dir = home / "xdg-config-alias"
+        xdg_alias_dir.symlink_to(home / ".config")
+        alias_ws_env = {**ws_env, "XDG_CONFIG_HOME": str(xdg_alias_dir)}
+        subprocess.run(
+            [*CMD, "network", "alma", "relay", "https://alias.example.com/"],
+            env=alias_ws_env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert relay_cfg.is_file() and not relay_cfg.is_symlink(), "XDG alias write deleted canonical relay.url"
+        assert (relay_cfg.stat().st_mode & 0o777) == 0o600
+        alias_read = subprocess.run(
+            [*CMD, "network", "alma", "relay"],
+            env=alias_ws_env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert "https://alias.example.com" in alias_read.stdout, alias_read.stdout
+        alias_pair = subprocess.run(
+            [*CMD, "network", "alma", "pair", "-t", "alias-tok"],
+            env=alias_ws_env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert "ARGS=pair --relay https://alias.example.com --token alias-tok" in alias_pair.stdout, alias_pair.stdout
+        xdg_alias_dir.unlink()
 
         # 5) Malformed operator relay.url must also fail closed rather than falling back to default relay.
         relay_cfg.write_text("ftp://invalid-relay.example.com\n", encoding="utf-8")

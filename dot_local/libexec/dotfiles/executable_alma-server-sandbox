@@ -86,6 +86,22 @@ TMPFS_WIPED_ROOTS = (
     Path("/media"),
 )
 
+CRITICAL_SYSTEM_PATHS = frozenset(
+    {
+        Path("/"),
+        Path("/usr"),
+        Path("/bin"),
+        Path("/sbin"),
+        Path("/lib"),
+        Path("/lib64"),
+        Path("/etc"),
+        Path("/dev"),
+        Path("/proc"),
+        Path("/sys"),
+        Path("/var"),
+    }
+)
+
 # Read-only allowlist of $HOME subtrees needed for Herdr bridge, agent
 # transcript rendering, and project diff inspection. Credential-bearing parent
 # dirs (~/.claude, ~/.codex, ~/.pi, ~/.gemini, ~/.ssh, ~/.config/gh, ~/.secrets,
@@ -552,26 +568,113 @@ def collect_plan(
     alma_data_dir = home / ALMA_OWN_DATA_REL
     alma_port = env["ALMA_PORT"]
     herdr_socket = Path(env["HERDR_SOCKET_PATH"])
+    home_real = Path(os.path.realpath(home))
+    alma_bin_path = Path(alma_bin)
+    alma_bin_real = Path(os.path.realpath(alma_bin_path))
+
+    hide_system_dirs = [
+        Path(p) for p in (jail.get("hide_system_dirs") or []) if Path(p).is_dir()
+    ]
+    already_wiped_roots: list[Path] = [
+        home,
+        home_real,
+        Path("/tmp"),
+        *(Path(d) for d in ("/run", "/var/tmp", "/mnt", "/media") if Path(d).is_dir()),
+        *hide_system_dirs,
+    ]
+
+    def is_hidden_by_wiped_root(candidate: Path) -> bool:
+        return any(_path_is_under(candidate, root) and candidate != root for root in already_wiped_roots)
+
+    secret_source_paths: list[Path] = []
+    masked_dir_rels = [
+        rel.strip().strip("/")
+        for rel in (secrets.get("masked_dirs") or [])
+        if isinstance(rel, str) and rel.strip().strip("/") and rel.strip().strip("/") != ALMA_OWN_DATA_REL
+    ]
+    masked_file_rels = [
+        rel.strip().strip("/")
+        for rel in [
+            *(secrets.get("masked_files") or []),
+            ".config/gh/hosts.yml",
+            secrets.get("age_identity") or ".config/chezmoi/key.txt",
+        ]
+        if isinstance(rel, str) and rel.strip().strip("/") and rel.strip().strip("/") != ALMA_OWN_DATA_REL
+    ]
+    for rel in [*masked_dir_rels, *masked_file_rels]:
+        secret_source_paths.append(home / rel)
+
+    # Also include non-public entries under ~/.ssh (or ~/.ssh itself if symlinked).
+    ssh_dir = home / ".ssh"
+    public_names = set(secrets.get("ssh_public_names") or [])
+    public_dirs = set(secrets.get("ssh_public_dirs") or [])
+    if ssh_dir.is_symlink():
+        secret_source_paths.append(ssh_dir)
+    elif ssh_dir.is_dir():
+        try:
+            for child in sorted(ssh_dir.iterdir()):
+                if child.name in public_names or child.name.endswith(".pub"):
+                    continue
+                if child.is_dir() and not child.is_symlink() and child.name in public_dirs:
+                    continue
+                secret_source_paths.append(child)
+        except OSError:
+            pass
+
+    # Walk existing non-symlink masked directories to catch nested symlinks pointing outside $HOME.
+    nested_secret_symlinks: list[Path] = []
+    for rel in masked_dir_rels:
+        lex_dir = home / rel
+        if lex_dir.is_dir() and not lex_dir.is_symlink():
+            for walk_root, dirnames, filenames in os.walk(lex_dir, followlinks=False):
+                root_p = Path(walk_root)
+                for name in [*dirnames, *filenames]:
+                    cand = root_p / name
+                    if cand.is_symlink():
+                        nested_secret_symlinks.append(cand)
 
     configured_secret_paths: list[Path] = []
-    for rel in [
-        *(secrets.get("masked_dirs") or []),
-        *(secrets.get("masked_files") or []),
-        ".config/gh/hosts.yml",
-    ]:
-        if not isinstance(rel, str):
-            continue
-        cleaned = rel.strip().strip("/")
-        if not cleaned or cleaned == ALMA_OWN_DATA_REL:
-            continue
-        lex = home / cleaned
+    external_masked_dirs: list[Path] = []
+    external_masked_files: list[Path] = []
+    for lex in [*secret_source_paths, *nested_secret_symlinks]:
         configured_secret_paths.append(lex)
         try:
             real = Path(os.path.realpath(lex))
         except OSError:
             real = None
-        if real is not None and real != lex:
+        if real is None:
+            continue
+        if real != lex:
             configured_secret_paths.append(real)
+        if is_hidden_by_wiped_root(real):
+            continue
+        # Target resolves outside $HOME and outside every tmpfs-wiped root; it would
+        # remain readable via `--ro-bind / /` unless explicitly masked or refused.
+        if (
+            real in CRITICAL_SYSTEM_PATHS
+            or _path_is_under(home, real)
+            or _path_is_under(home_real, real)
+            or _path_is_under(alma_bin_path, real)
+            or _path_is_under(alma_bin_real, real)
+            or _path_is_under(herdr_socket, real)
+        ):
+            raise SystemExit(
+                f"alma-server-sandbox: refusing policy secret symlink resolving to critical path {real}"
+            )
+        try:
+            st = os.lstat(real)
+        except OSError as exc:
+            raise SystemExit(
+                f"alma-server-sandbox: refusing dangling external policy secret target {real}"
+            ) from exc
+        if stat.S_ISDIR(st.st_mode):
+            external_masked_dirs.append(real)
+        elif stat.S_ISREG(st.st_mode):
+            external_masked_files.append(real)
+        else:
+            raise SystemExit(
+                f"alma-server-sandbox: refusing special-file external policy secret target {real}"
+            )
 
     # Collect existing non-symlink allowlisted read-only subtrees under $HOME,
     # excluding any subtree that overlaps a configured secret path (lexical or
@@ -609,27 +712,17 @@ def collect_plan(
     def inside_ro_binds(candidate: Path) -> bool:
         return any(_path_is_under(candidate, root) for root in ro_home_binds)
 
-    masked_dirs: list[Path] = []
-    for rel in secrets.get("masked_dirs") or []:
-        if not isinstance(rel, str):
-            continue
+    masked_dirs: list[Path] = list(external_masked_dirs)
+    for rel in masked_dir_rels:
         p = home / rel
-        if rel.strip("/") == ALMA_OWN_DATA_REL:
-            continue
         if p.is_dir() and not p.is_symlink() and inside_ro_binds(p):
             masked_dirs.append(p)
 
-    masked_files: list[Path] = []
-    for rel in [*(secrets.get("masked_files") or []), ".config/gh/hosts.yml"]:
-        if not isinstance(rel, str):
-            continue
+    masked_files: list[Path] = list(external_masked_files)
+    for rel in masked_file_rels:
         p = home / rel
         if is_safe_mask_file(p) and inside_ro_binds(p):
             masked_files.append(p)
-
-    hide_system_dirs = [
-        Path(p) for p in (jail.get("hide_system_dirs") or []) if Path(p).is_dir()
-    ]
 
     def dedupe(items: list[Path]) -> list[Path]:
         seen: set[str] = set()
@@ -640,6 +733,18 @@ def collect_plan(
                 seen.add(key)
                 out.append(item)
         return out
+
+    # Drop redundant masked dirs/files already nested strictly under a masked dir
+    # so bwrap never creates empty /dev/null stubs inside an empty tmpfs mount.
+    pruned_masked_dirs: list[Path] = []
+    for cand in sorted(dedupe(masked_dirs), key=lambda x: (len(x.parts), str(x))):
+        if not any(_path_is_under(cand, kept) for kept in pruned_masked_dirs):
+            pruned_masked_dirs.append(cand)
+    pruned_masked_files = [
+        cand
+        for cand in dedupe(masked_files)
+        if not any(_path_is_under(cand, kept_dir) for kept_dir in pruned_masked_dirs)
+    ]
 
     if extra_args:
         cmd = [alma_bin, *extra_args]
@@ -667,8 +772,8 @@ def collect_plan(
         "excluded_ro_home_binds": dedupe(excluded_ro_home_binds),
         "writable_dirs": [alma_data_dir, Path("/tmp")],
         "hide_system_dirs": dedupe(hide_system_dirs),
-        "masked_dirs": dedupe(masked_dirs),
-        "masked_files": dedupe(masked_files),
+        "masked_dirs": pruned_masked_dirs,
+        "masked_files": pruned_masked_files,
         "env_overrides": {
             "ALMA_AUTO_UPDATE": env["ALMA_AUTO_UPDATE"],
             "ALMA_TOOL_APPROVAL": env["ALMA_TOOL_APPROVAL"],

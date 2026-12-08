@@ -315,6 +315,31 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     )
     jail_mod = importlib.util.module_from_spec(jail_mod_spec)
     jail_mod_spec.loader.exec_module(jail_mod)
+    # Policy-aware --backend auto falls back to Landlock ABI v4+ when bwrap is setuid.
+    assert (
+        jail_mod.select_auto_backend(
+            {"blocked_tcp_ports": [23001]}, has_bwrap=True, is_setuid_bwrap=True, ll_abi=4
+        )
+        == "landlock"
+    )
+    assert (
+        jail_mod.select_auto_backend(
+            {"blocked_tcp_ports": [23001]}, has_bwrap=True, is_setuid_bwrap=False, ll_abi=4
+        )
+        == "bwrap"
+    )
+    assert (
+        jail_mod.select_auto_backend(
+            {"blocked_tcp_ports": [23001]}, has_bwrap=True, is_setuid_bwrap=False, ll_abi=3
+        )
+        is None
+    )
+    assert (
+        jail_mod.select_auto_backend(
+            {"blocked_tcp_ports": []}, has_bwrap=True, is_setuid_bwrap=True, ll_abi=0
+        )
+        == "bwrap"
+    )
     has_landlock_net = jail_mod.landlock_abi_version() >= 4
     if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and not has_landlock_net:
         raise AssertionError(
@@ -770,6 +795,71 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         assert highfd_res.stdout.strip() == "HERDR_TMP_OK", highfd_res
         assert ext_accepted == [True], ext_accepted
         assert (home / ".local/share/dotfiles/alma/highfd.ok").read_text() == "HERDR_TMP_OK"
+
+        # Resolved secret targets outside BOTH $HOME and tmpfs-covered roots must be
+        # explicitly masked (or refused if dangling) rather than exposed via `--ro-bind / /`.
+        ext_host_dir = next(
+            (
+                Path(cand)
+                for cand in ("/var/log", "/var/cache", "/opt")
+                if Path(cand).is_dir() and any(Path(cand).iterdir())
+            ),
+            None,
+        )
+        assert ext_host_dir is not None, "no readable non-empty host dir outside tmpfs roots"
+        ext_host_file = Path("/etc/os-release")
+        assert ext_host_file.is_file() and ext_host_file.read_text(encoding="utf-8").strip() != ""
+        saved_secrets = base / "saved-secrets-dir"
+        orig_secrets = home / ".secrets"
+        orig_netrc = home / ".netrc"
+        orig_secrets.rename(saved_secrets)
+        try:
+            orig_secrets.symlink_to(ext_host_dir)
+            orig_netrc.symlink_to(ext_host_file)
+            ext_probe_bin = home / ".local/opt/dotfiles/alma-server/current/bin/alma-server"
+            ext_probe_bin.write_text(
+                f"#!{sys.executable}\n"
+                "import errno, json, os\n"
+                "from pathlib import Path\n"
+                "try:\n"
+                f"    file_text = Path({str(ext_host_file)!r}).read_text(encoding='utf-8')\n"
+                "except OSError as e:\n"
+                "    assert e.errno == errno.EACCES, e\n"
+                "    file_text = 'EACCES'\n"
+                f"print(json.dumps({{'dir_entries': os.listdir({str(ext_host_dir)!r}), "
+                "'file_text': file_text}))\n"
+            )
+            ext_probe_bin.chmod(0o755)
+            ext_res = subprocess.run(
+                [sys.executable, str(ALMA_SANDBOX)],
+                env=alma_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert ext_res.returncode == 0, ext_res.stderr
+            ext_obs = json.loads(ext_res.stdout)
+            assert ext_obs["dir_entries"] == [], ext_obs
+            assert ext_obs["file_text"] in ("", "EACCES"), ext_obs
+
+            # A dangling symlink resolving outside $HOME and tmpfs-covered roots must fail closed.
+            orig_secrets.unlink()
+            orig_secrets.symlink_to(Path("/srv/nonexistent-alma-vault-check"))
+            dangling_res = subprocess.run(
+                [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
+                env=alma_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert dangling_res.returncode != 0, dangling_res
+        finally:
+            if orig_secrets.is_symlink():
+                orig_secrets.unlink()
+            if orig_netrc.is_symlink():
+                orig_netrc.unlink()
+            if saved_secrets.exists():
+                saved_secrets.rename(orig_secrets)
         print("ok       alma-server-sandbox live bwrap enforcement passed")
 
 print("ok       agent-jail policy unification and sandbox checks passed")
