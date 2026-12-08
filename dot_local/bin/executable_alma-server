@@ -1,0 +1,20 @@
+#!/bin/sh
+# Expose alma-server on $PATH strictly through alma-server-sandbox so direct
+# CLI calls (`alma-server pair --token ...`, `alma-server status`, `chat`)
+# always enter bwrap with pinned ALMA_DATA_DIR and HERDR_SOCKET_PATH.
+set -eu
+
+if [ "${1:-}" = "update" ]; then
+    has_help_or_check=0
+    for arg in "$@"; do
+        case "$arg" in
+            --check|-h|--help) has_help_or_check=1 ;;
+        esac
+    done
+    if [ "$has_help_or_check" -eq 0 ]; then
+        echo "alma-server: in-place self-update is disabled in sandbox; run 'dotfiles fetch update alma-server' instead" >&2
+        exit 1
+    fi
+fi
+
+exec "$HOME/.local/libexec/dotfiles/alma-server-sandbox" -- "$@"

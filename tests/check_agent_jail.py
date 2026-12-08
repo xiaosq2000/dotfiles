@@ -912,4 +912,42 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
                 saved_secrets.rename(orig_secrets)
         print("ok       alma-server-sandbox live bwrap enforcement passed")
 
+    # 5. Verify ~/.local/bin/alma-server PATH wrapper always routes through alma-server-sandbox
+    #    and blocks in-place self-update while allowing `update --check` and `pair`.
+    alma_wrapper = ROOT / "dot_local/bin/executable_alma-server"
+    assert alma_wrapper.is_file() and os.access(alma_wrapper, os.X_OK), f"missing {alma_wrapper}"
+    wrapper_home = base / "alma-wrapper-home"
+    stub_sb = wrapper_home / ".local/libexec/dotfiles/alma-server-sandbox"
+    stub_sb.parent.mkdir(parents=True, exist_ok=True)
+    stub_sb.write_text("#!/bin/sh\nprintf 'SANDBOX:%s\\n' \"$*\"\n", encoding="utf-8")
+    stub_sb.chmod(0o755)
+    wrapper_env = {**os.environ, "HOME": str(wrapper_home)}
+
+    wr_pair = subprocess.run(
+        [str(alma_wrapper), "pair", "--token", "tok-1"],
+        env=wrapper_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert wr_pair.stdout.strip() == "SANDBOX:-- pair --token tok-1", wr_pair
+
+    wr_upd_block = subprocess.run(
+        [str(alma_wrapper), "update"],
+        env=wrapper_env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert wr_upd_block.returncode != 0 and "dotfiles fetch update alma-server" in wr_upd_block.stderr, wr_upd_block
+
+    wr_upd_check = subprocess.run(
+        [str(alma_wrapper), "update", "--check"],
+        env=wrapper_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert wr_upd_check.stdout.strip() == "SANDBOX:-- update --check", wr_upd_check
+
 print("ok       agent-jail policy unification and sandbox checks passed")

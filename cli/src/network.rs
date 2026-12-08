@@ -12,20 +12,34 @@ use clap::Subcommand;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub const TUNNEL_TEMPLATE_UNIT: &str = "ssh-tunnel@.service";
 pub const LATENCY_HISTORY_CAP: usize = 40;
 pub const RATE_HISTORY_CAP: usize = 30;
+pub const CAMPUS_WARN_RTT_MS: f64 = 180.0;
+pub const WAN_WARN_RTT_MS: f64 = 600.0;
 const MUX_CHECK_TIMEOUT: Duration = Duration::from_millis(300);
 const MUX_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
 const REMOTE_ALMA_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const TCP_FALLBACK_PROBE_TIMEOUT: Duration = Duration::from_millis(2000);
 const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+static ICMP_BLOCKED_IPS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+
+pub fn warn_rtt_threshold_ms(is_campus: bool) -> f64 {
+    if is_campus {
+        CAMPUS_WARN_RTT_MS
+    } else {
+        WAN_WARN_RTT_MS
+    }
+}
 
 pub fn tunnel_unit_name(target: &str) -> String {
     format!("ssh-tunnel@{target}.service")
@@ -330,7 +344,7 @@ impl LatencySeries {
         }
     }
 
-    pub fn sparkline(&self, max_cols: usize) -> Vec<(char, SparkSampleKind)> {
+    pub fn sparkline(&self, max_cols: usize, warn_ms: f64) -> Vec<(char, SparkSampleKind)> {
         if max_cols == 0 || self.samples.is_empty() {
             return Vec::new();
         }
@@ -354,7 +368,7 @@ impl LatencySeries {
                 Some(ms) => {
                     let ratio = ((ms - lo) / span).clamp(0.0, 1.0);
                     let idx = (ratio * (SPARK_CHARS.len() - 1) as f64).round() as usize;
-                    let kind = if ms >= 180.0 {
+                    let kind = if ms >= warn_ms {
                         SparkSampleKind::Warn
                     } else {
                         SparkSampleKind::Ok
@@ -1131,9 +1145,16 @@ fn find_ping_bin() -> Option<PathBuf> {
     which("ping")
 }
 
-pub fn ping_once(ip: &str) -> Option<f64> {
+#[derive(Debug, Clone)]
+pub struct ProbeTarget {
+    pub key: String,
+    pub ip: String,
+    pub tcp_port: Option<u16>,
+}
+
+fn ping_once_timeout(ip: &str, wait_secs: &str) -> Option<f64> {
     let bin = find_ping_bin()?;
-    let (rc, out, _) = run_capture(&bin.to_string_lossy(), &["-n", "-c", "1", "-W", "2", ip]);
+    let (rc, out, _) = run_capture(&bin.to_string_lossy(), &["-n", "-c", "1", "-W", wait_secs, ip]);
     if rc == 0 {
         parse_ping_rtt_ms(&out)
     } else {
@@ -1141,18 +1162,64 @@ pub fn ping_once(ip: &str) -> Option<f64> {
     }
 }
 
-pub fn probe_targets_parallel(targets: &[(String, String)]) -> BTreeMap<String, Option<f64>> {
-    if targets.is_empty() || find_ping_bin().is_none() {
+pub fn tcp_probe_once(ip: &str, port: u16, timeout: Duration) -> Option<f64> {
+    let addr = SocketAddr::new(ip.parse::<IpAddr>().ok()?, port);
+    let start = Instant::now();
+    TcpStream::connect_timeout(&addr, timeout)
+        .ok()
+        .map(|_| start.elapsed().as_secs_f64() * 1000.0)
+}
+
+fn is_icmp_blocked_cached(ip: &str) -> bool {
+    ICMP_BLOCKED_IPS
+        .get_or_init(|| Mutex::new(BTreeSet::new()))
+        .lock()
+        .map(|set| set.contains(ip))
+        .unwrap_or(false)
+}
+
+fn mark_icmp_blocked(ip: &str) {
+    if let Ok(mut set) = ICMP_BLOCKED_IPS
+        .get_or_init(|| Mutex::new(BTreeSet::new()))
+        .lock()
+    {
+        set.insert(ip.to_string());
+    }
+}
+
+pub fn probe_one_target(target: &ProbeTarget) -> Option<f64> {
+    if let Some(port) = target.tcp_port
+        && is_icmp_blocked_cached(&target.ip)
+    {
+        return tcp_probe_once(&target.ip, port, TCP_FALLBACK_PROBE_TIMEOUT);
+    }
+    let wait_secs = if target.tcp_port.is_some() { "1" } else { "2" };
+    if let Some(ms) = ping_once_timeout(&target.ip, wait_secs) {
+        return Some(ms);
+    }
+    if let Some(port) = target.tcp_port
+        && let Some(ms) = tcp_probe_once(&target.ip, port, TCP_FALLBACK_PROBE_TIMEOUT)
+    {
+        mark_icmp_blocked(&target.ip);
+        return Some(ms);
+    }
+    None
+}
+
+pub fn probe_targets_parallel(targets: &[ProbeTarget]) -> BTreeMap<String, Option<f64>> {
+    if targets.is_empty() {
         return BTreeMap::new();
     }
     let mut results = BTreeMap::new();
     thread::scope(|scope| {
         let handles: Vec<_> = targets
             .iter()
-            .map(|(key, ip)| {
-                let k = key.clone();
-                let addr = ip.clone();
-                scope.spawn(move || (k, ping_once(&addr)))
+            .map(|target| {
+                let t = target.clone();
+                scope.spawn(move || {
+                    let ms = probe_one_target(&t);
+                    (t.key, ms)
+                })
             })
             .collect();
         for h in handles {
@@ -1527,13 +1594,17 @@ fn collect_report_with_inputs(inputs: &NetworkInputs, live_probe: bool) -> Netwo
 
     if live_probe {
         let skip_campus = underlay.mode == "off-campus";
-        let targets: Vec<(String, String)> = peers
+        let targets: Vec<ProbeTarget> = peers
             .iter()
             .filter_map(|p| {
                 if skip_campus && p.is_campus {
                     return None;
                 }
-                p.probe_ip.as_ref().map(|ip| (p.name.clone(), ip.clone()))
+                p.probe_ip.as_ref().map(|ip| ProbeTarget {
+                    key: p.name.clone(),
+                    ip: ip.clone(),
+                    tcp_port: Some(p.port),
+                })
             })
             .collect();
         let rtts = probe_targets_parallel(&targets);
@@ -1753,13 +1824,17 @@ pub fn run_tui_probe_cycle(
 ) -> ProbeUpdate {
     let skip_campus = report.underlay.mode == "off-campus";
     let wg_active = report.wg.as_ref().is_some_and(|w| w.active);
-    let mut targets: Vec<(String, String)> = Vec::new();
+    let mut targets: Vec<ProbeTarget> = Vec::new();
     for p in &report.peers {
         if skip_campus && p.is_campus {
             continue;
         }
         if let Some(ip) = &p.probe_ip {
-            targets.push((p.name.clone(), ip.clone()));
+            targets.push(ProbeTarget {
+                key: p.name.clone(),
+                ip: ip.clone(),
+                tcp_port: Some(p.port),
+            });
         }
     }
     if wg_active
@@ -1768,7 +1843,11 @@ pub fn run_tui_probe_cycle(
         && topo.hub != report.machine
         && let Some(hub_peer) = topo.peers.get(&topo.hub)
     {
-        targets.push(("wg-hub".to_string(), hub_peer.ip.clone()));
+        targets.push(ProbeTarget {
+            key: "wg-hub".to_string(),
+            ip: hub_peer.ip.clone(),
+            tcp_port: None,
+        });
     }
 
     let mut rtts = probe_targets_parallel(&targets);
@@ -2341,7 +2420,7 @@ fn cmd_status(json_out: bool) -> Result<i32> {
             let route_lbl = semantic_route_label(&p.route_kind);
             let mut parts: Vec<String> = Vec::new();
             let st = match p.rtt_ms {
-                Some(ms) if ms >= 180.0 => {
+                Some(ms) if ms >= warn_rtt_threshold_ms(p.is_campus) => {
                     parts.push(u.yellow(&format_ms(ms)));
                     "ok"
                 }
@@ -2460,9 +2539,26 @@ Inter-|   Receive                                                |  Transmit
         assert!((st.jitter_ms.unwrap() - 7.0).abs() < 0.01);
         assert!((st.loss_pct - 20.0).abs() < 0.01);
 
-        let spark = series.sparkline(10);
+        let spark = series.sparkline(10, CAMPUS_WARN_RTT_MS);
         assert_eq!(spark.len(), 5);
         assert_eq!(spark[2], ('×', SparkSampleKind::Loss));
+
+        // Trans-oceanic WAN peers (e.g. US VPS) treat 350ms as normal Ok and only warn >= 600ms.
+        assert_eq!(warn_rtt_threshold_ms(true), CAMPUS_WARN_RTT_MS);
+        assert_eq!(warn_rtt_threshold_ms(false), WAN_WARN_RTT_MS);
+        let mut wan_series = LatencySeries::default();
+        wan_series.push(Some(350.0));
+        wan_series.push(Some(650.0));
+        let wan_spark = wan_series.sparkline(10, warn_rtt_threshold_ms(false));
+        assert_eq!(wan_spark[0].1, SparkSampleKind::Ok);
+        assert_eq!(wan_spark[1].1, SparkSampleKind::Warn);
+
+        // TCP fallback probe succeeds against a local TCP listener (mirrors ICMP-blocked VPS).
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tcp_ms = tcp_probe_once("127.0.0.1", port, Duration::from_secs(1));
+        assert!(tcp_ms.is_some(), "expected local TCP probe RTT");
+        drop(listener);
     }
 
     #[test]
