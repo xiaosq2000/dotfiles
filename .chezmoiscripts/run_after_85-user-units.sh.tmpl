@@ -49,7 +49,12 @@ declared under `machines.<host>.vpns`, and WireGuard mesh service/drop-in under
 {{- $wgDataDir := joinPath .chezmoi.homeDir ".local/share/dotfiles/wg" -}}
 {{- $almaDataDir := joinPath .chezmoi.homeDir ".local/share/dotfiles/alma" -}}
 {{- $almaBinPath := joinPath .chezmoi.homeDir ".local/opt/dotfiles/alma-server/current/bin/alma-server" -}}
-{{- $almaBinPresent := not (empty (stat $almaBinPath)) -}}
+{{- $almaBinStat := stat $almaBinPath -}}
+{{- $almaBinPresent := and (not (empty $almaBinStat)) (not $almaBinStat.isDir) -}}
+{{- $almaBinId := "absent" -}}
+{{- if $almaBinPresent -}}
+{{-   $almaBinId = printf "%d:%d" $almaBinStat.size $almaBinStat.modTime -}}
+{{- end -}}
 {{- $almaStateEnabledPath := joinPath $xdgStateHome "dotfiles/alma/enabled" -}}
 {{- $almaDesiredEnabled := false -}}
 {{- if $hasAlma -}}
@@ -122,7 +127,7 @@ declared under `machines.<host>.vpns`, and WireGuard mesh service/drop-in under
 {{-   $expectedAlmaLines = append $expectedAlmaLines (printf "alma-unit=%s" ($almaUnitContent | sha256sum)) -}}
 {{-   $expectedAlmaLines = append $expectedAlmaLines (printf "alma-sandbox=%s" ($almaSandboxContent | sha256sum)) -}}
 {{-   $expectedAlmaLines = append $expectedAlmaLines (printf "alma-policy=%s" (include ".chezmoidata/policy.toml" | sha256sum)) -}}
-{{-   $expectedAlmaLines = append $expectedAlmaLines (printf "alma-bin=%s" (ternary "1" "0" $almaBinPresent)) -}}
+{{-   $expectedAlmaLines = append $expectedAlmaLines (printf "alma-bin=%s" $almaBinId) -}}
 {{-   $expectedAlmaLines = append $expectedAlmaLines "alma=1" -}}
 {{-   $expectedAlmaLines = append $expectedAlmaLines (printf "alma-enabled=%s" (ternary "1" "0" $almaDesiredEnabled)) -}}
 {{-   $expectedLines = concat $expectedLines $expectedAlmaLines -}}
@@ -599,17 +604,17 @@ if [ "$wg_restarted" -eq 0 ] && [ -f "$wg_dropin" ]; then
 fi
 {{-   end }}
 {{- end }}
-{{- if and $hasAlma $almaDesiredEnabled }}
+{{- if and $hasAlma $almaDesiredEnabled $almaBinPresent }}
 {{-   if $almaChanged }}
 if systemctl --user is-active --quiet alma-server.service; then
-    systemctl --user restart --no-block alma-server.service
+    systemctl --user restart alma-server.service
 else
-    systemctl --user start --no-block alma-server.service
+    systemctl --user start alma-server.service
 fi
 {{-   else if $missingAlmaLink }}
-systemctl --user start --no-block alma-server.service
+systemctl --user start alma-server.service
 {{-   end }}
-{{- else if $hasAlma }}
+{{- else if and $hasAlma (not $almaDesiredEnabled) }}
 if systemctl --user is-active --quiet alma-server.service; then
     systemctl --user stop alma-server.service
 fi

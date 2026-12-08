@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -122,6 +123,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     assert str(home / ".local/share/dotfiles/wg") in plan["masked_dirs"]
     assert str(home / ".local/share/dotfiles/alma") in plan["masked_dirs"]
     assert str(home / ".config/dotfiles/alma") in plan["masked_dirs"]
+    assert 23001 in plan["blocked_tcp_ports"], plan
     assert str(home / ".local/share/um-vpn") in plan["masked_dirs"]
     assert str(home / ".codex/auth.json") in plan["masked_files"]
     assert str(home / ".pi/agent/auth.json") in plan["masked_files"]
@@ -305,60 +307,115 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     ).returncode == 0
     if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and not bwrap_ok:
         raise AssertionError("DOTFILES_REQUIRE_BWRAP=1 but bwrap --unshare-pid is unavailable")
-    if bwrap_ok:
-        # Masked files yield zero secret bytes (/dev/null EOF or EACCES on nodev mounts);
-        # public SSH files remain readable.
-        r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".ssh/id_ed25519"))
-        assert r.stdout == "" and "SECRET_SSH_KEY" not in r.stdout, r
-        r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/chezmoi/key.txt"))
-        assert r.stdout == "" and "SECRET_AGE_KEY" not in r.stdout, r
-        r = run_jail("--backend", "bwrap", "--", "/bin/ls", "-A", str(home / ".secrets"))
-        assert r.returncode == 0 and r.stdout.strip() == "", r
-        r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".ssh/id_ed25519.pub"))
-        assert r.returncode == 0 and "AAAAC3PUBLIC" in r.stdout, r
-        # Workspace is writable; outside and .git/hooks are read-only.
-        r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", "echo ok > probe.txt")
-        assert r.returncode == 0 and (ws / "probe.txt").read_text() == "ok\n", r
-        r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {home / 'outside.txt'}")
-        assert r.returncode != 0, "bwrap allowed write outside workspace"
-        r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {ws / '.git/hooks/pre-commit'}")
-        assert r.returncode != 0, "bwrap allowed write to .git/hooks"
-        # gh hosts.yml is readable by default (for gh pr/run) and masked with --mask-gh.
-        r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/gh/hosts.yml"))
-        assert r.returncode == 0 and "github.com" in r.stdout, r
-        r = run_jail("--backend", "bwrap", "--mask-gh", "--", "/bin/cat", str(home / ".config/gh/hosts.yml"))
-        assert r.stdout == "" and "github.com" not in r.stdout, r
-        # ~/.cargo is RW while ~/.cargo/credentials.toml stays masked.
-        r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".cargo/credentials.toml"))
-        assert r.stdout == "" and "CARGO_SECRET" not in r.stdout, r
-        # Agent profile allows own auth while masking other agent auth.
-        r = run_jail("--backend", "bwrap", "--agent", "codex", "--", "/bin/cat", str(home / ".codex/auth.json"))
-        assert r.returncode == 0 and "CODEX_AUTH" in r.stdout, r
-        r = run_jail("--backend", "bwrap", "--agent", "codex", "--", "/bin/cat", str(home / ".pi/agent/auth.json"))
-        assert r.stdout == "" and "PI_AUTH" not in r.stdout, r
-        print("ok       agent-jail live bwrap enforcement passed")
+    # Seed local TCP listeners to test Landlock ABI v4+ kernel TCP port blocking
+    # across both bwrap and Landlock backends when supported by the host kernel.
+    jail_mod_spec = importlib.util.spec_from_loader(
+        "agent_jail_mod",
+        importlib.machinery.SourceFileLoader("agent_jail_mod", str(JAIL)),
+    )
+    jail_mod = importlib.util.module_from_spec(jail_mod_spec)
+    jail_mod_spec.loader.exec_module(jail_mod)
+    has_landlock_net = jail_mod.landlock_abi_version() >= 4
+    blocked_srv = allowed_srv = None
+    blocked_port = allowed_port = None
+    if has_landlock_net:
+        blocked_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocked_srv.bind(("127.0.0.1", 0))
+        blocked_srv.listen(4)
+        blocked_port = blocked_srv.getsockname()[1]
+        allowed_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        allowed_srv.bind(("127.0.0.1", 0))
+        allowed_srv.listen(4)
+        allowed_port = allowed_srv.getsockname()[1]
+        policy_with_machine["jail"]["blocked_tcp_ports"] = [23001, blocked_port]
+        (home / ".config/dotfiles/policy.json").write_text(json.dumps(policy_with_machine))
 
-    # 3. Live Landlock enforcement (when active in kernel).
-    probe_ll = run_jail("--backend", "landlock", "--", "/bin/true")
-    if probe_ll.returncode == 0:
-        r = run_jail("--backend", "landlock", "--", "/bin/cat", str(home / ".ssh/id_ed25519"))
-        assert r.returncode != 0 and "SECRET_SSH_KEY" not in r.stdout, r
-        r = run_jail("--backend", "landlock", "--", "/bin/cat", str(home / ".config/chezmoi/key.txt"))
-        assert r.returncode != 0 and "SECRET_AGE_KEY" not in r.stdout, r
-        r = run_jail("--backend", "landlock", "--", "/bin/cat", str(home / ".secrets/private.txt"))
-        assert r.returncode != 0 and "SECRET_STORE" not in r.stdout, r
-        r = run_jail("--backend", "landlock", "--", "/bin/cat", str(home / ".ssh/id_ed25519.pub"))
-        assert r.returncode == 0 and "AAAAC3PUBLIC" in r.stdout, r
-        r = run_jail("--backend", "landlock", "--", "/bin/sh", "-c", "echo ll > ll.txt")
-        assert r.returncode == 0 and (ws / "ll.txt").read_text() == "ll\n", r
-        r = run_jail("--backend", "landlock", "--", "/bin/sh", "-c", f"echo bad > {home / 'outside.txt'}")
-        assert r.returncode != 0, "landlock allowed write outside workspace"
-        # Agent profile allows own auth while still blocking other agent auth under Landlock.
-        r = run_jail("--backend", "landlock", "--agent", "codex", "--", "/bin/cat", str(home / ".codex/auth.json"))
-        assert r.returncode == 0 and "CODEX_AUTH" in r.stdout, r
-        r = run_jail("--backend", "landlock", "--agent", "codex", "--", "/bin/cat", str(home / ".pi/agent/auth.json"))
-        assert r.returncode != 0 and "PI_AUTH" not in r.stdout, r
-        print("ok       agent-jail live Landlock enforcement passed")
+    def assert_kernel_port_block(backend_name):
+        if not has_landlock_net:
+            return
+        probe_script = (
+            "import errno, socket, sys\n"
+            f"s1 = socket.socket()\n"
+            "try:\n"
+            f"    s1.connect(('127.0.0.1', {blocked_port}))\n"
+            "    print('BLOCKED_CONNECTED_BAD')\n"
+            "    sys.exit(2)\n"
+            "except OSError as e:\n"
+            "    assert e.errno == errno.EACCES, e\n"
+            "    print('BLOCKED_EACCES')\n"
+            "finally:\n"
+            "    s1.close()\n"
+            "s2 = socket.socket()\n"
+            f"s2.connect(('127.0.0.1', {allowed_port}))\n"
+            "s2.close()\n"
+            "print('ALLOWED_OK')\n"
+        )
+        res = run_jail("--backend", backend_name, "--", sys.executable, "-c", probe_script)
+        assert res.returncode == 0, (backend_name, res.stdout, res.stderr)
+        assert "BLOCKED_EACCES" in res.stdout and "ALLOWED_OK" in res.stdout, (backend_name, res.stdout)
+
+    try:
+        if bwrap_ok:
+            # Masked files yield zero secret bytes (/dev/null EOF or EACCES on nodev mounts);
+            # public SSH files remain readable.
+            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".ssh/id_ed25519"))
+            assert r.stdout == "" and "SECRET_SSH_KEY" not in r.stdout, r
+            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/chezmoi/key.txt"))
+            assert r.stdout == "" and "SECRET_AGE_KEY" not in r.stdout, r
+            r = run_jail("--backend", "bwrap", "--", "/bin/ls", "-A", str(home / ".secrets"))
+            assert r.returncode == 0 and r.stdout.strip() == "", r
+            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".ssh/id_ed25519.pub"))
+            assert r.returncode == 0 and "AAAAC3PUBLIC" in r.stdout, r
+            # Workspace is writable; outside and .git/hooks are read-only.
+            r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", "echo ok > probe.txt")
+            assert r.returncode == 0 and (ws / "probe.txt").read_text() == "ok\n", r
+            r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {home / 'outside.txt'}")
+            assert r.returncode != 0, "bwrap allowed write outside workspace"
+            r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {ws / '.git/hooks/pre-commit'}")
+            assert r.returncode != 0, "bwrap allowed write to .git/hooks"
+            # gh hosts.yml is readable by default (for gh pr/run) and masked with --mask-gh.
+            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/gh/hosts.yml"))
+            assert r.returncode == 0 and "github.com" in r.stdout, r
+            r = run_jail("--backend", "bwrap", "--mask-gh", "--", "/bin/cat", str(home / ".config/gh/hosts.yml"))
+            assert r.stdout == "" and "github.com" not in r.stdout, r
+            # ~/.cargo is RW while ~/.cargo/credentials.toml stays masked.
+            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".cargo/credentials.toml"))
+            assert r.stdout == "" and "CARGO_SECRET" not in r.stdout, r
+            # Agent profile allows own auth while masking other agent auth.
+            r = run_jail("--backend", "bwrap", "--agent", "codex", "--", "/bin/cat", str(home / ".codex/auth.json"))
+            assert r.returncode == 0 and "CODEX_AUTH" in r.stdout, r
+            r = run_jail("--backend", "bwrap", "--agent", "codex", "--", "/bin/cat", str(home / ".pi/agent/auth.json"))
+            assert r.stdout == "" and "PI_AUTH" not in r.stdout, r
+            assert_kernel_port_block("bwrap")
+            print("ok       agent-jail live bwrap enforcement passed")
+
+        # 3. Live Landlock enforcement (when active in kernel).
+        probe_ll = run_jail("--backend", "landlock", "--", "/bin/true")
+        if probe_ll.returncode == 0:
+            r = run_jail("--backend", "landlock", "--", "/bin/cat", str(home / ".ssh/id_ed25519"))
+            assert r.returncode != 0 and "SECRET_SSH_KEY" not in r.stdout, r
+            r = run_jail("--backend", "landlock", "--", "/bin/cat", str(home / ".config/chezmoi/key.txt"))
+            assert r.returncode != 0 and "SECRET_AGE_KEY" not in r.stdout, r
+            r = run_jail("--backend", "landlock", "--", "/bin/cat", str(home / ".secrets/private.txt"))
+            assert r.returncode != 0 and "SECRET_STORE" not in r.stdout, r
+            r = run_jail("--backend", "landlock", "--", "/bin/cat", str(home / ".ssh/id_ed25519.pub"))
+            assert r.returncode == 0 and "AAAAC3PUBLIC" in r.stdout, r
+            r = run_jail("--backend", "landlock", "--", "/bin/sh", "-c", "echo ll > ll.txt")
+            assert r.returncode == 0 and (ws / "ll.txt").read_text() == "ll\n", r
+            r = run_jail("--backend", "landlock", "--", "/bin/sh", "-c", f"echo bad > {home / 'outside.txt'}")
+            assert r.returncode != 0, "landlock allowed write outside workspace"
+            # Agent profile allows own auth while still blocking other agent auth under Landlock.
+            r = run_jail("--backend", "landlock", "--agent", "codex", "--", "/bin/cat", str(home / ".codex/auth.json"))
+            assert r.returncode == 0 and "CODEX_AUTH" in r.stdout, r
+            r = run_jail("--backend", "landlock", "--agent", "codex", "--", "/bin/cat", str(home / ".pi/agent/auth.json"))
+            assert r.returncode != 0 and "PI_AUTH" not in r.stdout, r
+            assert_kernel_port_block("landlock")
+            print("ok       agent-jail live Landlock enforcement passed")
+    finally:
+        if blocked_srv is not None:
+            blocked_srv.close()
+        if allowed_srv is not None:
+            allowed_srv.close()
 
     # 4. Verify alma-server-sandbox enforces PID + tmpfs-$HOME allowlist isolation.
     (home / ".claude/.credentials.json").write_text('{"token":"CLAUDE_AUTH"}\n')
@@ -391,6 +448,14 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     for entry in alma_mod.DEFAULT_POLICY["secrets"]["masked_files"]:
         assert entry in merged_policy["secrets"]["masked_files"], merged_policy
 
+    # Add a not-yet-existing secret inside ~/Projects to policy.json to verify
+    # overlapping allowlisted parents are excluded before launch.
+    (home / "Projects").mkdir(parents=True, exist_ok=True)
+    (home / "Projects/readme.txt").write_text("public\n")
+    policy_for_alma = json.loads(json.dumps(POLICY))
+    policy_for_alma["secrets"]["masked_files"].append("Projects/post_secret.env")
+    (home / ".config/dotfiles/policy.json").write_text(json.dumps(policy_for_alma))
+
     alma_env = {
         k: v
         for k, v in env.items()
@@ -404,14 +469,16 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         "ALMA_DATA_DIR": str(base / "hijack-alma"),
     })
     alma_dry = subprocess.run(
-        [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
+        [sys.executable, str(ALMA_SANDBOX), "--dry-run", "--", "pair", "--token", "dry-run-tok", "--registration-key=reg-secret-2"],
         env=alma_env,
         text=True,
         capture_output=True,
         check=False,
     )
     assert alma_dry.returncode == 0, alma_dry.stderr
+    assert "dry-run-tok" not in alma_dry.stdout and "reg-secret-2" not in alma_dry.stdout, alma_dry.stdout
     alma_plan = json.loads(alma_dry.stdout)
+    assert "<REDACTED>" in alma_plan["command"] and "<REDACTED>" in alma_plan["bwrap_argv"], alma_plan
     assert alma_plan["alma_data_dir"] == str(home / ".local/share/dotfiles/alma"), alma_plan
     assert alma_plan["writable_dirs"] == [str(home / ".local/share/dotfiles/alma"), "/tmp"], alma_plan
     assert alma_plan["env_overrides"]["ALMA_AUTO_UPDATE"] == "0", alma_plan
@@ -421,14 +488,40 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     assert str(home / ".codex/sessions") in alma_plan["ro_home_binds"], alma_plan
     assert str(home / ".codex") not in alma_plan["ro_home_binds"], alma_plan
     assert str(home / ".config/dotfiles/alma") not in alma_plan["ro_home_binds"], alma_plan
+    assert str(home / "Projects") in alma_plan["excluded_ro_home_binds"], alma_plan
+    assert str(home / "Projects") not in alma_plan["ro_home_binds"], alma_plan
     bwrap_argv = alma_plan["bwrap_argv"]
     assert "--unshare-pid" in bwrap_argv, bwrap_argv
     argv_pairs = list(zip(bwrap_argv, bwrap_argv[1:]))
+    assert ("--tmpfs", "/run") in argv_pairs, bwrap_argv
     assert ("--tmpfs", str(home)) in argv_pairs, bwrap_argv
     assert ("--remount-ro", str(home)) in argv_pairs, bwrap_argv
     assert ("--bind", str(home)) not in argv_pairs, (
         f"HOME must never be mounted writable in alma-server-sandbox: {bwrap_argv}"
     )
+
+    # Credential-bearing proxy env vars must fail closed without printing the secret value.
+    bad_proxy = subprocess.run(
+        [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
+        env={**alma_env, "HTTPS_PROXY": "http://alice:proxy-secret-99@proxy.example.com:8080"},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert bad_proxy.returncode != 0, bad_proxy
+    assert "proxy-secret-99" not in (bad_proxy.stdout + bad_proxy.stderr), bad_proxy
+
+    # A non-socket regular file or symlink under /tmp must never be bound as HERDR_SOCKET_PATH.
+    fake_tmp_sock = base / "not-a-socket.txt"
+    fake_tmp_sock.write_text("SECRET_FILE\n")
+    fake_sock_dry = subprocess.run(
+        [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
+        env={**alma_env, "HERDR_SOCKET_PATH": str(fake_tmp_sock)},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert str(fake_tmp_sock) not in json.loads(fake_sock_dry.stdout)["bwrap_argv"]
 
     if bwrap_ok:
         herdr_sock = home / ".config/herdr/herdr.sock"
@@ -445,12 +538,10 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         ext_secret = base / "external-secret.txt"
         ext_secret.write_text("EXTERNAL_SECRET\n")
         (home / ".secrets-link").symlink_to(ext_secret)
-        # Newly created credential file after dry-run must also remain absent.
-        (home / ".codex/new_token.json").write_text('{"token":"NEW_SECRET"}\n')
 
         def accept_one():
             try:
-                srv.settimeout(5.0)
+                srv.settimeout(8.0)
                 conn, _ = srv.accept()
                 accepted.append(True)
                 conn.close()
@@ -464,10 +555,23 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         probe_bin.parent.mkdir(parents=True, exist_ok=True)
         probe_bin.write_text(
             f"#!{sys.executable}\n"
-            "import errno, json, os, socket\n"
+            "import errno, json, os, socket, time\n"
             "from pathlib import Path\n"
             "home = Path.home()\n"
-            "results = {'pid': os.getpid(), 'zshrc_exists': (home / '.zshrc').exists()}\n"
+            "data_dir = Path(os.environ['ALMA_DATA_DIR'])\n"
+            "(data_dir / 'ready').write_text('1')\n"
+            "deadline = time.monotonic() + 6.0\n"
+            "while not (data_dir / 'go').exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "assert (data_dir / 'go').exists(), 'host did not signal post-launch continuation'\n"
+            "results = {\n"
+            "    'pid': os.getpid(),\n"
+            "    'zshrc_exists': (home / '.zshrc').exists(),\n"
+            "    'open_fd_count': len(os.listdir('/proc/self/fd')),\n"
+            "    'resolv_ok': Path('/etc/resolv.conf').is_file(),\n"
+            "    'sys_dbus_absent': not Path('/run/dbus/system_bus_socket').exists(),\n"
+            "    'run_user_absent': not Path('/run/user').exists(),\n"
+            "}\n"
             "for label, target in [('zshrc', home / '.zshrc'), ('herdr_plugins', home / '.config/herdr/plugins.json')]:\n"
             "    try:\n"
             "        target.write_text('pwn')\n"
@@ -478,7 +582,9 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             "for label, target in [\n"
             "    ('age_key', home / '.config/chezmoi/key.txt'),\n"
             "    ('codex_auth', home / '.codex/auth.json'),\n"
-            "    ('codex_new', home / '.codex/new_token.json'),\n"
+            "    ('codex_post_launch', home / '.codex/post_launch.json'),\n"
+            "    ('projects_readme', home / 'Projects/readme.txt'),\n"
+            "    ('projects_post_secret', home / 'Projects/post_secret.env'),\n"
             "    ('claude_cred', home / '.claude/.credentials.json'),\n"
             "    ('gh_hosts', home / '.config/gh/hosts.yml'),\n"
             "    ('relay_url', home / '.config/dotfiles/alma/relay.url'),\n"
@@ -494,7 +600,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             "s.close()\n"
             "results['herdr_connect'] = True\n"
             "results['alma_data_dir'] = os.environ['ALMA_DATA_DIR']\n"
-            "data_file = Path(os.environ['ALMA_DATA_DIR']) / 'probe.json'\n"
+            "data_file = data_dir / 'probe.json'\n"
             "data_file.write_text('{\"ok\":true}\\n')\n"
             "results['data_write'] = True\n"
             "results['openai_key'] = os.environ.get('OPENAI_API_KEY')\n"
@@ -505,21 +611,38 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             "print(json.dumps(results))\n"
         )
         probe_bin.chmod(0o755)
+        proc = subprocess.Popen(
+            [sys.executable, str(ALMA_SANDBOX)],
+            env=alma_env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
         try:
-            live_alma = subprocess.run(
-                [sys.executable, str(ALMA_SANDBOX)],
-                env=alma_env,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
+            ready_file = home / ".local/share/dotfiles/alma/ready"
+            deadline = time.monotonic() + 6.0
+            while not ready_file.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert ready_file.exists(), f"sandbox did not reach ready state: rc={proc.poll()} err={proc.stderr.read()}"
+            # Create new credentials on the host WHILE the sandboxed process is already running!
+            (home / ".codex/post_launch.json").write_text('{"token":"POST_LAUNCH_SECRET"}\n')
+            (home / "Projects/post_secret.env").write_text("API_KEY=POST_LAUNCH_PROJECT_SECRET\n")
+            (home / ".local/share/dotfiles/alma/go").write_text("1")
+            live_out, live_err = proc.communicate(timeout=10)
         finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
             t.join(timeout=5.0)
             srv.close()
             evil_srv.close()
-        assert live_alma.returncode == 0, live_alma.stderr
-        obs = json.loads(live_alma.stdout)
+        assert proc.returncode == 0, live_err
+        obs = json.loads(live_out)
         assert obs["pid"] <= 2, obs
+        assert obs["open_fd_count"] <= 4, obs
+        assert obs["sys_dbus_absent"] is True and obs["run_user_absent"] is True, obs
+        if Path("/etc/resolv.conf").is_file():
+            assert obs["resolv_ok"] is True, obs
         assert obs["zshrc_exists"] is False, obs
         assert obs["zshrc"] == "EROFS", obs
         assert obs["herdr_plugins"] == "EROFS", obs

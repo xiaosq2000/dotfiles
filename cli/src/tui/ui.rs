@@ -2879,6 +2879,27 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                             None => format!("{host_tag} · herdr bridge"),
                         },
                     ),
+                    "standby" if remote_on || live_first.is_some() => {
+                        let remote_tag = if remote_active_hosts.is_empty() {
+                            host_tag.clone()
+                        } else {
+                            remote_active_hosts.join("+")
+                        };
+                        let badge = if remote_active_hosts.is_empty() {
+                            rtt.map(format_ms).unwrap_or_else(|| "on".to_string())
+                        } else {
+                            format!("{remote_tag}:on")
+                        };
+                        (
+                            app.glyphs.on,
+                            p.ok,
+                            badge,
+                            match live_first {
+                                Some(name) => format!("local idle · {remote_tag} · {name}"),
+                                None => format!("local idle · {remote_tag} active"),
+                            },
+                        )
+                    }
                     "standby" => (
                         app.glyphs.ok,
                         p.info,

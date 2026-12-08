@@ -70,8 +70,10 @@ This runs before 90-downloads, which has to run last.
 {{-       $logindDigestParts = append $logindDigestParts (printf "%s=%s" $dst (include (index $byDst $dst).src | sha256sum)) -}}
 {{-     end -}}
 {{-   end -}}
+{{-   $expectedLogindSha := "" -}}
 {{-   if $logindDigestParts -}}
-{{-     $manifestLines = append $manifestLines (printf "# logind-sha256: %s" (join "," $logindDigestParts | sha256sum)) -}}
+{{-     $expectedLogindSha = join "," $logindDigestParts | sha256sum -}}
+{{-     $manifestLines = append $manifestLines (printf "# logind-sha256: %s" $expectedLogindSha) -}}
 {{-   end -}}
 {{-   range $dst := $desiredPaths -}}
 {{-     $manifestLines = append $manifestLines $dst -}}
@@ -80,6 +82,7 @@ This runs before 90-downloads, which has to run last.
 {{-   $manifestStat := stat $manifestPath -}}
 {{-   $manifestNeedsWrite := true -}}
 {{-   $manifestEntries := list -}}
+{{-   $curLogindSha := "" -}}
 {{-   if and $manifestStat (not $manifestStat.isDir) -}}
 {{-     $curManifest := include $manifestPath -}}
 {{-     if and (eq $curManifest $expectedManifest) (eq $manifestStat.perm 420) -}}
@@ -87,7 +90,9 @@ This runs before 90-downloads, which has to run last.
 {{-     end -}}
 {{-     range $rawLine := splitList "\n" $curManifest -}}
 {{-       $line := trim $rawLine -}}
-{{-       if and $line (not (hasPrefix "#" $line)) -}}
+{{-       if hasPrefix "# logind-sha256:" $line -}}
+{{-         $curLogindSha = trimPrefix "# logind-sha256:" $line | trim -}}
+{{-       else if and $line (not (hasPrefix "#" $line)) -}}
 {{-         $manifestEntries = append $manifestEntries $line -}}
 {{-       end -}}
 {{-     end -}}
@@ -100,7 +105,7 @@ This runs before 90-downloads, which has to run last.
 {{-   $pruneMap := dict -}}
 {{-   $sysctlFiles := list -}}
 {{-   $systemd := false -}}
-{{-   $logindConf := and $manifestNeedsWrite (not (empty $logindDigestParts)) -}}
+{{-   $logindConf := ne $curLogindSha $expectedLogindSha -}}
 {{-   $udev := false -}}
 {{-   $modprobe := false -}}
 {{-   $initramfs := false -}}

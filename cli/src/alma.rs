@@ -1,6 +1,6 @@
 use crate::doctor::{
     home_dir, load_chezmoi_data, run_capture_timeout, run_capture_timeout_env, which,
-    xdg_config_home, xdg_state_home,
+    xdg_state_home,
 };
 use crate::host::unit_is_active;
 use crate::ui::Ui;
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
@@ -149,6 +149,7 @@ pub struct AlmaPaths {
     pub state_dir: PathBuf,
     pub enabled_file: PathBuf,
     pub relay_url_file: PathBuf,
+    pub legacy_relay_url_file: PathBuf,
     pub unit_file: PathBuf,
     pub wants_link: PathBuf,
     pub sandbox_bin: PathBuf,
@@ -164,13 +165,10 @@ impl AlmaPaths {
         } else {
             home.join(".local/state")
         };
-        let config_root = if use_xdg {
-            xdg_config_home(home)
-        } else {
-            home.join(".config")
-        };
         let data_dir = home.join(".local/share/dotfiles/alma");
-        let config_dir = config_root.join("dotfiles/alma");
+        // Always pin operator relay.url to canonical ~/.config/dotfiles/alma so CLI
+        // and static policy.toml / agents.toml / agent-jail masks protect the exact same path.
+        let config_dir = home.join(".config/dotfiles/alma");
         let state_dir = state_root.join("dotfiles/alma");
         let user_systemd = home.join(".config/systemd/user");
         let herdr_socket = if use_xdg {
@@ -196,6 +194,7 @@ impl AlmaPaths {
             home: home.to_path_buf(),
             enabled_file: state_dir.join("enabled"),
             relay_url_file: config_dir.join("relay.url"),
+            legacy_relay_url_file: data_dir.join("relay.url"),
             unit_file: user_systemd.join(ALMA_UNIT),
             wants_link: user_systemd.join("default.target.wants").join(ALMA_UNIT),
             sandbox_bin: home.join(".local/libexec/dotfiles/alma-server-sandbox"),
@@ -457,6 +456,7 @@ fn split_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
     Some((authority, None))
 }
 
+#[cfg(test)]
 pub fn parse_relay_url_file(text: &str) -> Option<String> {
     for raw in text.lines() {
         let line = raw.trim();
@@ -469,6 +469,76 @@ pub fn parse_relay_url_file(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayConfigState {
+    Absent,
+    Configured(String),
+    Invalid(String),
+    LegacyUntrusted(PathBuf),
+}
+
+pub fn inspect_operator_relay_config(paths: &AlmaPaths) -> RelayConfigState {
+    if paths.relay_url_file.starts_with(&paths.data_dir)
+        || paths.config_dir.starts_with(&paths.data_dir)
+    {
+        return RelayConfigState::Invalid(format!(
+            "operator relay config {} must not overlap sandbox-writable {}",
+            paths.relay_url_file.display(),
+            paths.data_dir.display()
+        ));
+    }
+    if let Err(err) = verify_no_symlink_ancestry(&paths.config_dir, &paths.home) {
+        return RelayConfigState::Invalid(format!("{err:#}"));
+    }
+    match fs::symlink_metadata(&paths.relay_url_file) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return RelayConfigState::Invalid(format!(
+                    "{} must be a regular file (not a symlink or directory)",
+                    paths.relay_url_file.display()
+                ));
+            }
+            let Some(raw) = read_bounded_regular_file(&paths.relay_url_file, MAX_SMALL_FILE_BYTES)
+            else {
+                return RelayConfigState::Invalid(format!(
+                    "failed to read {} (unreadable or exceeds {MAX_SMALL_FILE_BYTES} bytes)",
+                    paths.relay_url_file.display()
+                ));
+            };
+            for line_raw in raw.lines() {
+                let trimmed = line_raw.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let clean = trimmed.split('#').next().unwrap_or("").trim();
+                return match validate_relay_url(clean) {
+                    Ok(valid) => RelayConfigState::Configured(valid),
+                    Err(err) => RelayConfigState::Invalid(format!(
+                        "invalid relay URL in {}: {err:#}",
+                        paths.relay_url_file.display()
+                    )),
+                };
+            }
+            if fs::symlink_metadata(&paths.legacy_relay_url_file).is_ok() {
+                RelayConfigState::LegacyUntrusted(paths.legacy_relay_url_file.clone())
+            } else {
+                RelayConfigState::Absent
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if fs::symlink_metadata(&paths.legacy_relay_url_file).is_ok() {
+                RelayConfigState::LegacyUntrusted(paths.legacy_relay_url_file.clone())
+            } else {
+                RelayConfigState::Absent
+            }
+        }
+        Err(err) => RelayConfigState::Invalid(format!(
+            "cannot inspect {}: {err}",
+            paths.relay_url_file.display()
+        )),
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -809,14 +879,17 @@ pub fn decode_http_chunked_bytes(raw: &[u8]) -> Option<Vec<u8>> {
             }
             return None;
         }
-        if rest.len() < chunk_len + 2 || &rest[chunk_len..chunk_len + 2] != b"\r\n" {
+        if chunk_len > MAX_HTTP_BODY_BYTES
+            || out.len().checked_add(chunk_len)? > MAX_HTTP_BODY_BYTES
+        {
             return None;
         }
-        if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
+        let chunk_end = chunk_len.checked_add(2)?;
+        if rest.len() < chunk_end || &rest[chunk_len..chunk_end] != b"\r\n" {
             return None;
         }
         out.extend_from_slice(&rest[..chunk_len]);
-        rest = &rest[chunk_len + 2..];
+        rest = &rest[chunk_end..];
     }
 }
 
@@ -945,10 +1018,9 @@ fn data_dir_has_state_files(dir: &Path) -> bool {
     entries.filter_map(|e| e.ok()).next().is_some()
 }
 
+#[cfg(test)]
 pub fn discover_relay_url(paths: &AlmaPaths) -> Option<String> {
-    if let Some(raw) = read_bounded_regular_file(&paths.relay_url_file, MAX_SMALL_FILE_BYTES)
-        && let Some(url) = parse_relay_url_file(&raw)
-    {
+    if let RelayConfigState::Configured(url) = inspect_operator_relay_config(paths) {
         return Some(url);
     }
     discover_data_dir_metadata(paths, "local").relay_url
@@ -1090,8 +1162,10 @@ pub fn collect_alma_bootstrap(machine: &str, alma_flag: bool) -> Option<AlmaStat
     let herdr_socket_present = paths.herdr_socket.exists();
     let enabled = read_persisted_enabled(&paths, machine);
     let role = role_for_machine(machine).to_string();
-    let relay_url = read_bounded_regular_file(&paths.relay_url_file, MAX_SMALL_FILE_BYTES)
-        .and_then(|raw| parse_relay_url_file(&raw));
+    let relay_url = match inspect_operator_relay_config(&paths) {
+        RelayConfigState::Configured(u) => Some(u),
+        _ => None,
+    };
     let state = if !binary_present {
         "uninstalled"
     } else if enabled {
@@ -1184,8 +1258,11 @@ pub fn collect_alma(machine: &str, alma_flag: bool, live_probe: bool) -> Option<
         meta.paired = Some(false);
     }
 
-    let file_relay = read_bounded_regular_file(&paths.relay_url_file, MAX_SMALL_FILE_BYTES)
-        .and_then(|raw| parse_relay_url_file(&raw));
+    let op_relay_state = inspect_operator_relay_config(&paths);
+    let file_relay = match &op_relay_state {
+        RelayConfigState::Configured(u) => Some(u.clone()),
+        _ => None,
+    };
     let relay_url = meta
         .relay_url
         .or(file_relay)
@@ -1208,6 +1285,22 @@ pub fn collect_alma(machine: &str, alma_flag: bool, live_probe: bool) -> Option<
         meta.paired,
         has_live_client,
     );
+    if detail.is_none() {
+        match op_relay_state {
+            RelayConfigState::Invalid(reason) => {
+                detail = Some(format!(
+                    "invalid relay.url ({reason}); fix via `dotfiles network alma relay <url>` or `--clear`"
+                ));
+            }
+            RelayConfigState::LegacyUntrusted(legacy) => {
+                detail = Some(format!(
+                    "legacy {} found in sandbox data dir; re-enter via `dotfiles network alma relay <url>` or `--clear`",
+                    legacy.display()
+                ));
+            }
+            _ => {}
+        }
+    }
     if !unit_present && detail.is_none() {
         detail = Some(
             "~/.config/systemd/user/alma-server.service missing (run `dotfiles sync`)".to_string(),
@@ -1289,6 +1382,15 @@ pub fn ensure_relay_url_file_for_edit_at(paths: &AlmaPaths) -> Result<PathBuf> {
 }
 
 pub fn write_relay_url_file(paths: &AlmaPaths, url: &str) -> Result<String> {
+    if paths.relay_url_file.starts_with(&paths.data_dir)
+        || paths.config_dir.starts_with(&paths.data_dir)
+    {
+        bail!(
+            "refusing operator relay.url path {} inside sandbox-writable {}",
+            paths.relay_url_file.display(),
+            paths.data_dir.display()
+        );
+    }
     let valid = validate_relay_url(url)?;
     let line = format!("{valid}\n");
     atomic_write_private_file(
@@ -1297,6 +1399,9 @@ pub fn write_relay_url_file(paths: &AlmaPaths, url: &str) -> Result<String> {
         &paths.relay_url_file,
         line.as_bytes(),
     )?;
+    if fs::symlink_metadata(&paths.legacy_relay_url_file).is_ok() {
+        let _ = fs::remove_file(&paths.legacy_relay_url_file);
+    }
     Ok(valid)
 }
 
@@ -1546,8 +1651,10 @@ pub fn cmd_alma(action: Option<AlmaAction>) -> Result<i32> {
         AlmaAction::Relay { url, clear } => {
             let paths = AlmaPaths::from_env();
             if clear {
-                if fs::symlink_metadata(&paths.relay_url_file).is_ok() {
-                    fs::remove_file(&paths.relay_url_file)?;
+                for target in [&paths.relay_url_file, &paths.legacy_relay_url_file] {
+                    if fs::symlink_metadata(target).is_ok() {
+                        fs::remove_file(target)?;
+                    }
                 }
                 u.print_ok("alma relay cleared", None);
                 return Ok(0);
@@ -1564,19 +1671,43 @@ pub fn cmd_alma(action: Option<AlmaAction>) -> Result<i32> {
                     }
                 }
             }
-            match discover_relay_url(&paths) {
-                Some(found) => {
+            match inspect_operator_relay_config(&paths) {
+                RelayConfigState::Configured(found) => {
                     u.print_ok("alma relay", Some(&found));
+                    Ok(0)
                 }
-                None => {
-                    u.print_status_row(
-                        "off",
-                        "alma relay",
-                        &u.dim("unconfigured (set via `dotfiles network alma relay https://...`)"),
+                RelayConfigState::Invalid(reason) => {
+                    uerr.print_err_stderr(
+                        &reason,
+                        Some("fix via `dotfiles network alma relay <https://...>` or `--clear`"),
                     );
+                    Ok(1)
                 }
+                RelayConfigState::LegacyUntrusted(legacy) => {
+                    uerr.print_err_stderr(
+                        &format!(
+                            "legacy relay.url found in untrusted sandbox data dir ({})",
+                            legacy.display()
+                        ),
+                        Some("re-enter explicitly via `dotfiles network alma relay <https://...>` or `--clear`"),
+                    );
+                    Ok(1)
+                }
+                RelayConfigState::Absent => match discover_data_dir_metadata(&paths, "local").relay_url {
+                    Some(found) => {
+                        u.print_ok("alma relay", Some(&found));
+                        Ok(0)
+                    }
+                    None => {
+                        u.print_status_row(
+                            "off",
+                            "alma relay",
+                            &u.dim("unconfigured (set via `dotfiles network alma relay https://...`)"),
+                        );
+                        Ok(0)
+                    }
+                },
             }
-            Ok(0)
         }
         AlmaAction::Pair {
             relay,
@@ -1586,6 +1717,20 @@ pub fn cmd_alma(action: Option<AlmaAction>) -> Result<i32> {
         } => {
             if !alma_flag {
                 uerr.print_err_stderr("alma is not enabled on this host profile", None);
+                return Ok(1);
+            }
+            if extra.iter().any(|a| {
+                a == "--relay"
+                    || a == "--relay-url"
+                    || a.starts_with("--relay=")
+                    || a.starts_with("--relay-url=")
+                    || a == "--token"
+                    || a.starts_with("--token=")
+            }) {
+                uerr.print_err_stderr(
+                    "pass `--relay <url>` and `--token <key>` directly to `dotfiles network alma pair`, not as trailing extra arguments",
+                    None,
+                );
                 return Ok(1);
             }
             let paths = AlmaPaths::from_env();
@@ -1599,21 +1744,36 @@ pub fn cmd_alma(action: Option<AlmaAction>) -> Result<i32> {
                 },
                 None => None,
             };
-            let effective_relay = validated_explicit_relay.clone().or_else(|| {
-                read_bounded_regular_file(&paths.relay_url_file, MAX_SMALL_FILE_BYTES)
-                    .and_then(|raw| parse_relay_url_file(&raw))
-            });
+            let effective_relay = if let Some(explicit) = validated_explicit_relay.clone() {
+                Some(explicit)
+            } else {
+                match inspect_operator_relay_config(&paths) {
+                    RelayConfigState::Configured(url) => Some(url),
+                    RelayConfigState::Absent => None,
+                    RelayConfigState::Invalid(reason) => {
+                        uerr.print_err_stderr(
+                            "refusing to pair with invalid or unreadable operator relay.url",
+                            Some(&format!(
+                                "{reason}; fix via `dotfiles network alma relay <https://...>` or `--clear`"
+                            )),
+                        );
+                        return Ok(1);
+                    }
+                    RelayConfigState::LegacyUntrusted(legacy) => {
+                        uerr.print_err_stderr(
+                            "refusing to pair while untrusted legacy relay.url exists in sandbox data dir",
+                            Some(&format!(
+                                "found {} from an older layout; re-confirm explicitly with `dotfiles network alma relay <https://...>`, `--relay <https://...>`, or `dotfiles network alma relay --clear`",
+                                legacy.display()
+                            )),
+                        );
+                        return Ok(1);
+                    }
+                }
+            };
 
             let mut sub_args = vec!["pair".to_string()];
-            let has_extra_relay = extra.iter().any(|a| {
-                a == "--relay"
-                    || a == "--relay-url"
-                    || a.starts_with("--relay=")
-                    || a.starts_with("--relay-url=")
-            });
-            if let Some(url) = &effective_relay
-                && !has_extra_relay
-            {
+            if let Some(url) = &effective_relay {
                 if let Some(flag) = probe_pair_relay_flag(&paths.sandbox_bin, &paths.server_bin) {
                     sub_args.push(flag.to_string());
                     sub_args.push(url.clone());
@@ -1960,5 +2120,55 @@ Paired devices:
         let encoded = serde_json::to_string(&report).unwrap();
         let decoded: AlmaStatusReport = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, report);
+    }
+
+    #[test]
+    fn chunked_decoder_rejects_huge_overflowing_chunk_lengths_without_panicking() {
+        let huge = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc\r\n0\r\n\r\n";
+        assert!(parse_http_response_bytes(huge).is_none());
+        let near_max = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffe\r\nabc\r\n0\r\n\r\n";
+        assert!(parse_http_response_bytes(near_max).is_none());
+        let over_cap = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n100000\r\nabc\r\n0\r\n\r\n";
+        assert!(parse_http_response_bytes(over_cap).is_none());
+    }
+
+    #[test]
+    fn operator_relay_config_distinguishes_absent_configured_invalid_and_legacy() {
+        let base = std::env::temp_dir().join(format!(
+            "dotfiles-alma-relay-state-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let paths = AlmaPaths::from_home(&base);
+        // Canonical path is always ~/.config/dotfiles/alma/relay.url.
+        assert_eq!(paths.config_dir, base.join(".config/dotfiles/alma"));
+        assert_eq!(paths.relay_url_file, base.join(".config/dotfiles/alma/relay.url"));
+        assert_eq!(inspect_operator_relay_config(&paths), RelayConfigState::Absent);
+
+        // Legacy file in data_dir without new operator file => LegacyUntrusted.
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        fs::write(&paths.legacy_relay_url_file, "https://legacy.example.com\n").unwrap();
+        assert_eq!(
+            inspect_operator_relay_config(&paths),
+            RelayConfigState::LegacyUntrusted(paths.legacy_relay_url_file.clone())
+        );
+
+        // Writing operator file removes legacy file and yields Configured.
+        write_relay_url_file(&paths, "https://relay.example.com/").unwrap();
+        assert!(!paths.legacy_relay_url_file.exists());
+        assert_eq!(
+            inspect_operator_relay_config(&paths),
+            RelayConfigState::Configured("https://relay.example.com".to_string())
+        );
+
+        // Malformed URL in operator file => Invalid (never silently Absent).
+        fs::write(&paths.relay_url_file, "ftp://bad.example.com\n").unwrap();
+        assert!(matches!(
+            inspect_operator_relay_config(&paths),
+            RelayConfigState::Invalid(_)
+        ));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

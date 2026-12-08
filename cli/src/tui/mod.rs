@@ -1726,6 +1726,18 @@ mod tests {
 
         let compact_screen = render_text(&mut app, 70, 16);
         assert!(compact_screen.contains("alma relay"), "{compact_screen}");
+
+        // When local workstation is in standby and remote laptop serves a connected client,
+        // the left list reflects active remote fleet state instead of "paired (idle)".
+        let standby_alma = app.snapshot.network.alma.as_mut().unwrap();
+        standby_alma.state = "standby".to_string();
+        standby_alma.active = true;
+        standby_alma.providers[0].state = "standby".to_string();
+        standby_alma.providers[0].active = true;
+        let standby_screen = render_text(&mut app, 110, 42);
+        assert!(standby_screen.contains("lap:on"), "{standby_screen}");
+        assert!(standby_screen.contains("local idle · lap"), "{standby_screen}");
+        assert!(!standby_screen.contains("paired (idle)"), "{standby_screen}");
     }
 
     #[test]

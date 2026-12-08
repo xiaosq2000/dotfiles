@@ -4,21 +4,24 @@
 Enforces defense-in-depth isolation aligned with .chezmoidata/policy.toml
 (deployed to ~/.config/dotfiles/policy.json):
   - Private PID namespace (`--unshare-pid`) hides host `/proc` processes.
-  - System root `/` is mounted read-only (`--ro-bind / /`), `/run/user` is
-    replaced with an empty `--tmpfs /run/user` (preserving DNS via
-    `/run/systemd/resolve/stub-resolv.conf` while cutting off user systemd
-    D-Bus, GNOME Keyring, GPG agent, and SSH agent), and `$HOME` is replaced
-    with an empty `--tmpfs $HOME`.
+  - System root `/` is mounted read-only (`--ro-bind / /`), `/run`, `/var/tmp`,
+    `/mnt`, and `/media` are replaced with empty tmpfs mounts (re-binding ONLY
+    the resolved regular DNS stub file for `/etc/resolv.conf` if it resides
+    under `/run/`, cutting off system D-Bus, Docker, user systemd D-Bus, GNOME
+    Keyring, GPG agent, and SSH agent sockets), and `$HOME` is replaced with an
+    empty `--tmpfs $HOME`.
   - Only an explicit allowlist of read-only subtrees inside `$HOME` is bound
     back in (alma-server payload, Herdr socket directory `~/.config/herdr`,
-    agent transcript subtrees, and read-only project roots). All existing and
-    future credentials, SSH keys, shell rc files, systemd units, operator
-    `~/.config/dotfiles/alma/relay.url`, and unrelated `$HOME` sockets do not
-    exist inside the mount namespace.
+    agent transcript subtrees, and read-only project roots). Any allowlisted
+    parent overlapping a configured `policy.secrets` path is excluded up front
+    so secrets created after launch can never become visible.
   - The ONLY persistent writable host path is the pinned `~/.local/share/dotfiles/alma`
-    directory (mode 0700, symlink-free ancestry), plus ephemeral `--tmpfs /tmp`.
+    directory, opened segment-by-segment with `O_DIRECTORY | O_NOFOLLOW`,
+    `fchmod(0700)`, bound via `/proc/self/fd/<fd>` (no pathname TOCTOU race),
+    and closed before exec'ing `alma-server`.
   - Caller environment is built from a strict allowlist (never leaking exported
-    API keys or tokens), with `ALMA_AUTO_UPDATE=0` and `ALMA_TOOL_APPROVAL=deny`.
+    API keys or credential-bearing proxy URLs), with `ALMA_AUTO_UPDATE=0` and
+    `ALMA_TOOL_APPROVAL=deny`.
 """
 
 from __future__ import annotations
@@ -28,13 +31,25 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
+import urllib.parse
 
 ALMA_OWN_DATA_REL = ".local/share/dotfiles/alma"
 ALMA_DEFAULT_PORT = "23001"
 ALMA_PAYLOAD_DIR_REL = ".local/opt/dotfiles/alma-server"
 ALMA_PAYLOAD_BIN_REL = f"{ALMA_PAYLOAD_DIR_REL}/current/bin/alma-server"
+
+PROXY_ENV_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
+ALLOWED_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h", "socks4", "socks4a"}
 
 ALLOWED_ENV_VARS = (
     "HOME",
@@ -47,20 +62,23 @@ ALLOWED_ENV_VARS = (
     "TZ",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
+    *PROXY_ENV_VARS,
     "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
     "no_proxy",
+)
+
+SENSITIVE_CLI_FLAGS = (
+    "--token",
+    "--registration-key",
+    "--password",
+    "--secret",
+    "--key",
 )
 
 # Read-only allowlist of $HOME subtrees needed for Herdr bridge, agent
 # transcript rendering, and project diff inspection. Credential-bearing parent
-# dirs (~/.claude, ~/.codex, ~/.pi, ~/.gemini, ~/.ssh, ~/.config/gh, ~/.secrets)
-# are NEVER mounted.
+# dirs (~/.claude, ~/.codex, ~/.pi, ~/.gemini, ~/.ssh, ~/.config/gh, ~/.secrets,
+# ~/.config/dotfiles/alma) are NEVER mounted.
 HOME_RO_ALLOWLIST = (
     ALMA_PAYLOAD_DIR_REL,
     ".local/share/mise",
@@ -122,6 +140,29 @@ def _dedupe_strs(items: list[str]) -> list[str]:
         if isinstance(item, str) and item and item not in seen:
             seen.add(item)
             out.append(item)
+    return out
+
+
+def redact_argv(argv: list[str]) -> list[str]:
+    """Redact sensitive CLI flag values before emitting dry-run plans."""
+    out: list[str] = []
+    redact_next = False
+    for arg in argv:
+        if redact_next:
+            out.append("<REDACTED>")
+            redact_next = False
+            continue
+        if arg in SENSITIVE_CLI_FLAGS:
+            out.append(arg)
+            redact_next = True
+            continue
+        replaced = None
+        for flag in SENSITIVE_CLI_FLAGS:
+            prefix = f"{flag}="
+            if arg.startswith(prefix):
+                replaced = f"{prefix}<REDACTED>"
+                break
+        out.append(replaced if replaced is not None else arg)
     return out
 
 
@@ -200,17 +241,74 @@ def _has_symlink_ancestor(path: Path, stop_at: Path | None = None) -> bool:
     return False
 
 
-def ensure_private_data_dir(home: Path, data_dir: Path) -> None:
-    if _has_symlink_ancestor(home):
-        raise SystemExit(f"alma-server-sandbox: refusing symlink in HOME ancestry {home}")
-    if _has_symlink_ancestor(data_dir, stop_at=home):
-        raise SystemExit(f"alma-server-sandbox: refusing symlink in data dir ancestry {data_dir}")
-    if data_dir.exists() and not data_dir.is_dir():
-        raise SystemExit(f"alma-server-sandbox: refusing non-directory at {data_dir}")
-    data_dir.mkdir(parents=True, exist_ok=True)
-    if _has_symlink_ancestor(data_dir, stop_at=home):
-        raise SystemExit(f"alma-server-sandbox: refusing symlink at {data_dir}")
-    os.chmod(data_dir, 0o700)
+def _is_verified_owned_socket(path: Path) -> bool:
+    """Return True iff `path` has symlink-free ancestry and is a user-owned AF_UNIX socket."""
+    if not path.is_absolute() or ".." in path.parts:
+        return False
+    if _has_symlink_ancestor(path):
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid()
+
+
+def _resolve_run_dns_file() -> Path | None:
+    """Return the resolved regular file under /run/ backing /etc/resolv.conf, if any."""
+    resolv = Path("/etc/resolv.conf")
+    try:
+        resolved = Path(os.path.realpath(resolv))
+    except OSError:
+        return None
+    if not _path_is_under(resolved, Path("/run")):
+        return None
+    if _has_symlink_ancestor(resolved):
+        return None
+    try:
+        st = os.lstat(resolved)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return resolved
+
+
+def open_verified_private_data_dir(home: Path, data_dir: Path) -> int:
+    """Open `data_dir` segment-by-segment with O_DIRECTORY|O_NOFOLLOW, fchmod 0700, and return inheritable fd."""
+    if not home.is_absolute() or not data_dir.is_absolute() or not _path_is_under(data_dir, home):
+        raise SystemExit(f"alma-server-sandbox: invalid data dir path {data_dir}")
+    uid = os.getuid()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent_fd = os.open("/", flags)
+    cur = Path("/")
+    try:
+        for idx, part in enumerate(data_dir.parts[1:]):
+            cur = cur / part
+            is_leaf = idx == len(data_dir.parts[1:]) - 1
+            under_home = _path_is_under(cur, home)
+            try:
+                child_fd = os.open(part, flags, dir_fd=parent_fd)
+            except FileNotFoundError:
+                if not under_home or cur == home:
+                    raise SystemExit(f"alma-server-sandbox: missing required ancestor {cur}")
+                os.mkdir(part, 0o700 if is_leaf else 0o755, dir_fd=parent_fd)
+                child_fd = os.open(part, flags, dir_fd=parent_fd)
+            except OSError as exc:
+                raise SystemExit(f"alma-server-sandbox: refusing unsafe path at {cur}: {exc}") from exc
+            os.close(parent_fd)
+            parent_fd = child_fd
+            st = os.fstat(parent_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise SystemExit(f"alma-server-sandbox: refusing non-directory at {cur}")
+            if under_home and st.st_uid != uid:
+                raise SystemExit(f"alma-server-sandbox: refusing directory not owned by current user at {cur}")
+        os.fchmod(parent_fd, 0o700)
+        os.set_inheritable(parent_fd, True)
+        return parent_fd
+    except BaseException:
+        os.close(parent_fd)
+        raise
 
 
 def validate_port(raw: str | None) -> str:
@@ -220,14 +318,42 @@ def validate_port(raw: str | None) -> str:
     return ALMA_DEFAULT_PORT
 
 
+def validate_proxy_env_var(key: str, raw: str) -> str | None:
+    """Validate proxy URLs and fail closed on embedded credentials without printing the value."""
+    val = raw.strip()
+    if not val:
+        return None
+    if any(ord(ch) < 32 or ch.isspace() for ch in val):
+        raise SystemExit(f"alma-server-sandbox: refusing invalid proxy variable {key}")
+    authority_prefix = val.split("://", 1)[-1].split("/", 1)[0]
+    try:
+        parsed = urllib.parse.urlsplit(val)
+    except ValueError as exc:
+        raise SystemExit(f"alma-server-sandbox: refusing invalid proxy variable {key}") from exc
+    if (
+        parsed.scheme.lower() not in ALLOWED_PROXY_SCHEMES
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or "@" in authority_prefix
+    ):
+        raise SystemExit(
+            f"alma-server-sandbox: refusing invalid or credential-bearing proxy variable {key}"
+        )
+    return val
+
+
 def resolve_herdr_socket(home: Path, raw_env: dict[str, str]) -> Path:
     default_sock = home / ".config/herdr/herdr.sock"
     raw = (raw_env.get("HERDR_SOCKET_PATH") or raw_env.get("HERDR_SOCKET") or "").strip()
     if not raw:
         return default_sock
     cand = Path(raw).expanduser()
+    if not cand.is_absolute() or ".." in cand.parts or _has_symlink_ancestor(cand):
+        return default_sock
     herdr_dir = home / ".config/herdr"
-    if _path_is_under(cand, herdr_dir) or str(cand).startswith("/tmp/"):
+    if _path_is_under(cand, herdr_dir) or _path_is_under(cand, Path("/tmp")):
         return cand
     return default_sock
 
@@ -244,7 +370,13 @@ def sanitize_env(home: Path, raw_env: dict[str, str]) -> dict[str, str]:
     env: dict[str, str] = {}
     for key in ALLOWED_ENV_VARS:
         val = raw_env.get(key)
-        if val is not None:
+        if val is None:
+            continue
+        if key in PROXY_ENV_VARS:
+            checked = validate_proxy_env_var(key, val)
+            if checked is not None:
+                env[key] = checked
+        else:
             env[key] = val
     env["HOME"] = str(home)
     env["PATH"] = prepend_tool_paths(home, raw_env.get("PATH", ""))
@@ -266,7 +398,7 @@ def is_safe_mask_file(path: Path) -> bool:
         target = path.resolve(strict=True)
     except OSError:
         return False
-    if str(target).startswith("/run/user/") or target.is_dir():
+    if str(target).startswith("/run/") or target.is_dir():
         return False
     return True
 
@@ -285,16 +417,40 @@ def collect_plan(
     alma_port = env["ALMA_PORT"]
     herdr_socket = Path(env["HERDR_SOCKET_PATH"])
 
-    # Collect existing non-symlink allowlisted read-only subtrees under $HOME.
+    configured_secret_paths: list[Path] = []
+    for rel in [
+        *(secrets.get("masked_dirs") or []),
+        *(secrets.get("masked_files") or []),
+        ".config/gh/hosts.yml",
+    ]:
+        if not isinstance(rel, str):
+            continue
+        cleaned = rel.strip().strip("/")
+        if not cleaned or cleaned == ALMA_OWN_DATA_REL:
+            continue
+        configured_secret_paths.append(home / cleaned)
+
+    # Collect existing non-symlink allowlisted read-only subtrees under $HOME,
+    # excluding any subtree that overlaps a configured secret path (existing or
+    # future) so secrets created after daemon startup can never become visible.
     ro_home_binds: list[Path] = []
+    excluded_ro_home_binds: list[Path] = []
     for rel in HOME_RO_ALLOWLIST:
         p = home / rel
+        overlap = next(
+            (sec for sec in configured_secret_paths if _path_is_under(sec, p) or _path_is_under(p, sec)),
+            None,
+        )
+        if overlap is not None:
+            if rel == ALMA_PAYLOAD_DIR_REL:
+                raise SystemExit(
+                    f"alma-server-sandbox: policy secret {overlap} overlaps payload directory {p}"
+                )
+            excluded_ro_home_binds.append(p)
+            continue
         if p.exists() and not _has_symlink_ancestor(p, stop_at=home):
             ro_home_binds.append(p)
 
-    # Belt-and-suspenders: re-mask any policy secret dir/file that falls inside
-    # one of the mounted read-only subtrees (everything outside ro_home_binds
-    # is already absent because $HOME is replaced by `--tmpfs $HOME`).
     def inside_ro_binds(candidate: Path) -> bool:
         return any(_path_is_under(candidate, root) for root in ro_home_binds)
 
@@ -348,7 +504,9 @@ def collect_plan(
         "alma_data_dir": alma_data_dir,
         "alma_port": str(alma_port),
         "herdr_socket": herdr_socket,
+        "run_dns_file": _resolve_run_dns_file(),
         "ro_home_binds": dedupe(ro_home_binds),
+        "excluded_ro_home_binds": dedupe(excluded_ro_home_binds),
         "writable_dirs": [alma_data_dir, Path("/tmp")],
         "hide_system_dirs": dedupe(hide_system_dirs),
         "masked_dirs": dedupe(masked_dirs),
@@ -364,7 +522,7 @@ def collect_plan(
     }
 
 
-def build_bwrap_argv(plan: dict) -> list[str]:
+def build_bwrap_argv(plan: dict, data_dir_fd: int | None = None) -> list[str]:
     argv = [
         "bwrap",
         "--die-with-parent",
@@ -380,10 +538,15 @@ def build_bwrap_argv(plan: dict) -> list[str]:
         "/tmp",
     ]
 
-    # Isolate /run/user (systemd user D-Bus, GNOME Keyring, GPG/SSH agent)
-    # while leaving /run/systemd/resolve/stub-resolv.conf intact for DNS.
-    if Path("/run/user").is_dir():
-        argv.extend(["--tmpfs", "/run/user"])
+    # Isolate /run (system D-Bus, Docker, user systemd D-Bus, GNOME Keyring,
+    # GPG/SSH agent), /var/tmp, /mnt, and /media, re-binding ONLY the resolved
+    # regular DNS file backing /etc/resolv.conf if it resides under /run/.
+    for tmpfs_dir in ("/run", "/var/tmp", "/mnt", "/media"):
+        if Path(tmpfs_dir).is_dir():
+            argv.extend(["--tmpfs", tmpfs_dir])
+    run_dns_file: Path | None = plan.get("run_dns_file")
+    if run_dns_file is not None:
+        argv.extend(["--ro-bind", str(run_dns_file), str(run_dns_file)])
 
     for path in plan["hide_system_dirs"]:
         argv.extend(["--tmpfs", str(path)])
@@ -407,8 +570,13 @@ def build_bwrap_argv(plan: dict) -> list[str]:
         if str(alma_bin).startswith("/tmp/") or _path_is_under(alma_bin, home):
             argv.extend(["--ro-bind", str(alma_bin), str(alma_bin)])
 
+    # Only bind an external /tmp Herdr socket if verified symlink-free and user-owned AF_UNIX.
     herdr_sock: Path = plan["herdr_socket"]
-    if str(herdr_sock).startswith("/tmp/") and not _path_is_under(herdr_sock, home) and herdr_sock.exists():
+    if (
+        _path_is_under(herdr_sock, Path("/tmp"))
+        and not _path_is_under(herdr_sock, home)
+        and _is_verified_owned_socket(herdr_sock)
+    ):
         argv.extend(["--ro-bind", str(herdr_sock), str(herdr_sock)])
 
     for path in plan["masked_dirs"]:
@@ -420,10 +588,25 @@ def build_bwrap_argv(plan: dict) -> list[str]:
     # The ONLY persistent writable host path inside the sandbox; lock the empty
     # $HOME tmpfs read-only so stray writes under $HOME fail with EROFS too.
     alma_data_dir: Path = plan["alma_data_dir"]
-    argv.extend(["--bind", str(alma_data_dir), str(alma_data_dir)])
+    bind_src = f"/proc/self/fd/{data_dir_fd}" if data_dir_fd is not None else str(alma_data_dir)
+    argv.extend(["--bind", bind_src, str(alma_data_dir)])
     argv.extend(["--remount-ro", str(home)])
 
-    argv.extend(["--chdir", str(home), "--", *plan["command"]])
+    if data_dir_fd is not None:
+        argv.extend(
+            [
+                "--chdir",
+                str(home),
+                "--",
+                "/bin/sh",
+                "-c",
+                f'exec {data_dir_fd}<&-; exec "$@"',
+                "alma-sandbox",
+                *plan["command"],
+            ]
+        )
+    else:
+        argv.extend(["--chdir", str(home), "--", *plan["command"]])
     return argv
 
 
@@ -482,20 +665,21 @@ def main() -> int:
             "alma_data_dir": str(plan["alma_data_dir"]),
             "alma_port": plan["alma_port"],
             "herdr_socket": str(plan["herdr_socket"]),
+            "run_dns_file": str(plan["run_dns_file"]) if plan["run_dns_file"] else None,
             "ro_home_binds": [str(p) for p in plan["ro_home_binds"]],
+            "excluded_ro_home_binds": [str(p) for p in plan["excluded_ro_home_binds"]],
             "writable_dirs": [str(p) for p in plan["writable_dirs"]],
             "hide_system_dirs": [str(p) for p in plan["hide_system_dirs"]],
             "masked_dirs": [str(p) for p in plan["masked_dirs"]],
             "masked_files": [str(p) for p in plan["masked_files"]],
             "env_overrides": plan["env_overrides"],
             "allowed_env": plan["allowed_env"],
-            "command": plan["command"],
-            "bwrap_argv": build_bwrap_argv(plan),
+            "command": redact_argv(plan["command"]),
+            "bwrap_argv": redact_argv(build_bwrap_argv(plan)),
         }
         print(json.dumps(payload, indent=2))
         return 0
 
-    ensure_private_data_dir(home, plan["alma_data_dir"])
     if not (Path(alma_bin).is_file() and os.access(alma_bin, os.X_OK)):
         sys.stderr.write(
             f"alma-server-sandbox: alma-server binary not found at {alma_bin} "
@@ -510,8 +694,13 @@ def main() -> int:
         )
         return 1
 
-    argv = build_bwrap_argv(plan)
-    os.execvpe("bwrap", argv, env)
+    data_dir_fd = open_verified_private_data_dir(home, plan["alma_data_dir"])
+    try:
+        argv = build_bwrap_argv(plan, data_dir_fd=data_dir_fd)
+        os.execvpe("bwrap", argv, env)
+    except BaseException:
+        os.close(data_dir_fd)
+        raise
 
 
 if __name__ == "__main__":

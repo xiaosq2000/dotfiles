@@ -65,6 +65,9 @@ secret-tool = ["lookup", "search"]
 # OpenSSH 10 user-namespace fix: hide /etc/ssh/ssh_config.d inside bwrap so ssh
 # does not abort with "Bad owner or permissions" on root-owned drop-ins.
 hide_system_dirs = ["/etc/ssh/ssh_config.d"]
+# Localhost control ports blocked from jailed coding agents via Linux Landlock
+# ABI v4+ (LANDLOCK_ACCESS_NET_CONNECT_TCP) in addition to key-guard.py.
+blocked_tcp_ports = [23001]
 # Always writable caches/stores (any masked_files inside them are re-masked on top).
 common_rw_dirs = [
     ".cache",

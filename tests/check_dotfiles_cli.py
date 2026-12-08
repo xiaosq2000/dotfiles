@@ -226,9 +226,11 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         if k not in ("HERDR_SOCKET_PATH", "HERDR_SOCKET")
     }
     ws_env["DOTFILES_MACHINE"] = "workstation"
+    # Must always land in canonical ~/.config/dotfiles/alma/relay.url even under custom XDG_CONFIG_HOME.
+    alt_xdg_cfg = home / "alt-xdg-config"
     ws_set_relay = subprocess.run(
         [*CMD, "network", "alma", "relay", "https://relay.example.com/"],
-        env=ws_env,
+        env={**ws_env, "XDG_CONFIG_HOME": str(alt_xdg_cfg)},
         text=True,
         capture_output=True,
         check=True,
@@ -237,6 +239,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     relay_cfg = home / ".config/dotfiles/alma/relay.url"
     assert relay_cfg.is_file() and not relay_cfg.is_symlink(), relay_cfg
     assert (relay_cfg.stat().st_mode & 0o777) == 0o600, oct(relay_cfg.stat().st_mode)
+    assert not (alt_xdg_cfg / "dotfiles/alma/relay.url").exists()
     assert not (home / ".local/share/dotfiles/alma/relay.url").exists()
 
     # Symlink-defense: replacing relay.url with a symlink must never clobber the symlink target.
@@ -350,6 +353,47 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         assert f"DATA={home / '.local/share/dotfiles/alma'}" in pair_res.stdout, pair_res.stdout
         assert "AUTO=0 APPROVE=deny" in pair_res.stdout, pair_res.stdout
         assert "ARGS=pair --relay https://relay.example.com --token demo-token" in pair_res.stdout, pair_res.stdout
+
+        # 3) Trailing `-- --relay` in extra arguments must be refused before invoking alma-server.
+        extra_relay_bad = subprocess.run(
+            [*CMD, "network", "alma", "pair", "--", "--relay", "https://evil.example.com"],
+            env=ws_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert extra_relay_bad.returncode != 0, extra_relay_bad
+        assert "ARGS=" not in extra_relay_bad.stdout, extra_relay_bad
+
+        # 4) Legacy relay.url in sandbox-writable data dir without new operator file must fail closed.
+        relay_cfg.unlink()
+        legacy_relay = home / ".local/share/dotfiles/alma/relay.url"
+        legacy_relay.parent.mkdir(parents=True, exist_ok=True)
+        legacy_relay.write_text("https://legacy.example.com\n", encoding="utf-8")
+        legacy_pair = subprocess.run(
+            [*CMD, "network", "alma", "pair", "--token", "legacy-secret-tok"],
+            env=ws_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert legacy_pair.returncode != 0, legacy_pair
+        assert "ARGS=" not in legacy_pair.stdout, legacy_pair
+        assert "legacy-secret-tok" not in (legacy_pair.stdout + legacy_pair.stderr), legacy_pair
+        legacy_relay.unlink()
+
+        # 5) Malformed operator relay.url must also fail closed rather than falling back to default relay.
+        relay_cfg.write_text("ftp://invalid-relay.example.com\n", encoding="utf-8")
+        malformed_pair = subprocess.run(
+            [*CMD, "network", "alma", "pair", "--token", "malformed-secret-tok"],
+            env=ws_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert malformed_pair.returncode != 0, malformed_pair
+        assert "ARGS=" not in malformed_pair.stdout, malformed_pair
+        assert "malformed-secret-tok" not in (malformed_pair.stdout + malformed_pair.stderr), malformed_pair
 
     subprocess.run(
         [*CMD, "network", "alma", "relay", "--clear"],

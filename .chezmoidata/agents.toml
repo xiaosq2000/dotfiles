@@ -43,7 +43,7 @@ conflicts = [
 [agents.hooks]
 key_guard = "~/.agents/hooks/key-guard.py"
 notify = "~/.agents/hooks/agent-notify.py"
-claude_guard_matcher = "Bash|Monitor|Read|Grep|Glob|mcp__.*"
+claude_guard_matcher = "Bash|Monitor|Read|Grep|Glob|WebFetch|mcp__.*"
 codex_guard_matcher = "Bash|mcp__.*"
 # Match read/search/shell/MCP tools in Antigravity CLI without blocking edits
 # to dotfiles documentation or hook test cases that mention protected path names.

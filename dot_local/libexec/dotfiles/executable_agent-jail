@@ -65,6 +65,7 @@ DEFAULT_POLICY = {
     },
     "jail": {
         "hide_system_dirs": ["/etc/ssh/ssh_config.d"],
+        "blocked_tcp_ports": [23001],
         "common_rw_dirs": [".cache", ".local/state", ".local/share/pnpm", ".cargo"],
         "machine_rw_dirs": [],
         "agents": {
@@ -359,6 +360,17 @@ def collect_plan(home, workspace, extra_rw, agent, policy, mask_gh=False):
 
     hide_system_dirs = [Path(p) for p in (jail.get("hide_system_dirs") or []) if Path(p).is_dir()]
 
+    blocked_tcp_ports = set()
+    for raw_port in [
+        *(DEFAULT_POLICY["jail"].get("blocked_tcp_ports") or []),
+        *(jail.get("blocked_tcp_ports") or []),
+    ]:
+        if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1 <= raw_port <= 65535:
+            blocked_tcp_ports.add(raw_port)
+    env_alma_port = (os.environ.get("ALMA_PORT") or "").strip()
+    if env_alma_port.isdigit() and 1 <= int(env_alma_port) <= 65535:
+        blocked_tcp_ports.add(int(env_alma_port))
+
     # Deduplicate preserving order.
     def dedupe(items):
         seen, out = set(), []
@@ -379,6 +391,7 @@ def collect_plan(home, workspace, extra_rw, agent, policy, mask_gh=False):
         "masked_dirs": dedupe(masked_dirs),
         "masked_files": dedupe(masked_files),
         "hide_system_dirs": dedupe(hide_system_dirs),
+        "blocked_tcp_ports": sorted(blocked_tcp_ports),
     }
 
 
@@ -463,6 +476,7 @@ SYS_LANDLOCK_RESTRICT_SELF = 446
 PR_SET_NO_NEW_PRIVS = 38
 LANDLOCK_CREATE_RULESET_VERSION = 1
 LANDLOCK_RULE_PATH_BENEATH = 1
+LANDLOCK_RULE_NET_PORT = 2
 
 LL_EXECUTE = 1 << 0
 LL_WRITE_FILE = 1 << 1
@@ -471,6 +485,7 @@ LL_READ_DIR = 1 << 3
 LL_REFER = 1 << 13
 LL_TRUNCATE = 1 << 14
 LL_ABI_V1_ALL = (1 << 13) - 1
+LL_NET_CONNECT_TCP = 1 << 1
 
 
 def _libc():
@@ -565,6 +580,56 @@ def compute_landlock_rules(plan):
     return rules
 
 
+def _add_landlock_net_port_denylist(libc, ruleset_fd, blocked_ports):
+    blocked = {int(p) for p in blocked_ports if 1 <= int(p) <= 65535}
+    rule_buf = ctypes.create_string_buffer(16)
+    for port in range(1, 65536):
+        if port in blocked:
+            continue
+        struct.pack_into("<QQ", rule_buf, 0, LL_NET_CONNECT_TCP, port)
+        rc = libc.syscall(
+            ctypes.c_long(SYS_LANDLOCK_ADD_RULE),
+            ctypes.c_int(ruleset_fd),
+            ctypes.c_int(LANDLOCK_RULE_NET_PORT),
+            rule_buf,
+            ctypes.c_uint32(0),
+        )
+        if rc < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"landlock_add_rule(net port {port}) failed: {os.strerror(err)}")
+
+
+def try_apply_landlock_net_denylist(blocked_ports):
+    """Best-effort kernel TCP connect() denylist for bwrap children on Linux 6.7+ (ABI v4+)."""
+    if not blocked_ports or landlock_abi_version() < 4:
+        return False
+    libc = _libc()
+    attr_buf = ctypes.create_string_buffer(struct.pack("<QQ", 0, LL_NET_CONNECT_TCP))
+    ruleset_fd = libc.syscall(
+        ctypes.c_long(SYS_LANDLOCK_CREATE_RULESET),
+        attr_buf,
+        ctypes.c_size_t(16),
+        ctypes.c_uint32(0),
+    )
+    if ruleset_fd < 0:
+        return False
+    try:
+        _add_landlock_net_port_denylist(libc, ruleset_fd, blocked_ports)
+        if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+            return False
+        if libc.syscall(
+            ctypes.c_long(SYS_LANDLOCK_RESTRICT_SELF),
+            ctypes.c_int(ruleset_fd),
+            ctypes.c_uint32(0),
+        ) != 0:
+            return False
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(ruleset_fd)
+
+
 def apply_landlock_and_exec(plan, cmd, env):
     abi = landlock_abi_version()
     if abi < 1:
@@ -581,12 +646,19 @@ def apply_landlock_and_exec(plan, cmd, env):
     rw_dir_access = handled
     rw_file_access = LL_EXECUTE | LL_READ_FILE | LL_WRITE_FILE | (LL_TRUNCATE if abi >= 3 else 0)
 
+    blocked_ports = plan.get("blocked_tcp_ports") or []
+    use_net_block = abi >= 4 and bool(blocked_ports)
     libc = _libc()
-    attr_buf = ctypes.create_string_buffer(struct.pack("<Q", handled))
+    if use_net_block:
+        attr_buf = ctypes.create_string_buffer(struct.pack("<QQ", handled, LL_NET_CONNECT_TCP))
+        attr_size = 16
+    else:
+        attr_buf = ctypes.create_string_buffer(struct.pack("<Q", handled))
+        attr_size = 8
     ruleset_fd = libc.syscall(
         ctypes.c_long(SYS_LANDLOCK_CREATE_RULESET),
         attr_buf,
-        ctypes.c_size_t(8),
+        ctypes.c_size_t(attr_size),
         ctypes.c_uint32(0),
     )
     if ruleset_fd < 0:
@@ -619,6 +691,9 @@ def apply_landlock_and_exec(plan, cmd, env):
                     raise OSError(err, f"landlock_add_rule({path}) failed: {os.strerror(err)}")
             finally:
                 os.close(fd)
+
+        if use_net_block:
+            _add_landlock_net_port_denylist(libc, ruleset_fd, blocked_ports)
 
         if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
             err = ctypes.get_errno()
@@ -742,6 +817,7 @@ def main():
             "ro_overrides": [str(p) for p in plan["ro_overrides"]],
             "masked_dirs": [str(p) for p in plan["masked_dirs"]],
             "masked_files": [str(p) for p in plan["masked_files"]],
+            "blocked_tcp_ports": plan["blocked_tcp_ports"],
             "command": cmd,
         }
         if backend == "bwrap":
@@ -754,6 +830,12 @@ def main():
         if not bwrap_bin:
             sys.stderr.write("agent-jail: error: bwrap not found on PATH\n")
             return 1
+        try:
+            is_setuid = bool(os.stat(bwrap_bin).st_mode & 0o4000)
+        except OSError:
+            is_setuid = True
+        if not is_setuid and plan["blocked_tcp_ports"]:
+            try_apply_landlock_net_denylist(plan["blocked_tcp_ports"])
         argv = build_bwrap_argv(plan, cmd, env)
         os.execvpe(bwrap_bin, argv, env)
 

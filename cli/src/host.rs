@@ -1,4 +1,4 @@
-use crate::doctor::{load_chezmoi_data, run_capture, which};
+use crate::doctor::{load_chezmoi_data, run_capture, run_capture_timeout, which};
 use crate::keymap::{self, KeymapAction, KeymapReport};
 use crate::ui::Ui;
 use anyhow::Result;
@@ -8,6 +8,9 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
+use std::time::Duration;
+
+const SYSTEMCTL_QUERY_TIMEOUT: Duration = Duration::from_millis(1200);
 
 pub const DGPU_HELPER_PATH: &str = "/usr/local/libexec/dgpu-display";
 pub const BATTERY_CHARGE_TYPES_PATH: &str = "/sys/class/power_supply/BAT0/charge_types";
@@ -344,7 +347,9 @@ pub(crate) fn unit_is_active(unit: &str, user: bool) -> (bool, String) {
     } else {
         vec!["is-active", unit]
     };
-    let (_, out, _) = run_capture("systemctl", &args);
+    let Some((_, out, _)) = run_capture_timeout("systemctl", &args, SYSTEMCTL_QUERY_TIMEOUT) else {
+        return (false, "timeout".to_string());
+    };
     let state = if out.is_empty() {
         "unknown".to_string()
     } else {
@@ -355,7 +360,8 @@ pub(crate) fn unit_is_active(unit: &str, user: bool) -> (bool, String) {
 
 fn unit_is_enabled(unit: &str) -> Option<bool> {
     which("systemctl")?;
-    let (rc, out, _) = run_capture("systemctl", &["is-enabled", unit]);
+    let (rc, out, _) =
+        run_capture_timeout("systemctl", &["is-enabled", unit], SYSTEMCTL_QUERY_TIMEOUT)?;
     match out.as_str() {
         "enabled" | "enabled-runtime" => Some(true),
         "disabled" | "masked" | "static" => Some(false),

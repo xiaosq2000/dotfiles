@@ -1,5 +1,7 @@
 use crate::alma::{self, AlmaAction, AlmaProviderSummary, AlmaStatusReport};
-use crate::doctor::{home_dir, load_chezmoi_data, run_capture, run_capture_timeout, which};
+use crate::doctor::{
+    home_dir, load_chezmoi_data, run_capture, run_capture_timeout_env, which,
+};
 use crate::host::unit_is_active;
 use crate::model::{ChezmoiData, VpnProfileSpec};
 use crate::ui::Ui;
@@ -1381,7 +1383,7 @@ fn probe_remote_alma_via_mux(peer: &PeerStatus, mux: &MuxState) -> Option<AlmaSt
     let cp = peer.control_path.as_deref()?;
     which("ssh")?;
     let cp_opt = format!("ControlPath={cp}");
-    let (rc, out, _) = run_capture_timeout(
+    let (rc, out, _) = run_capture_timeout_env(
         "ssh",
         &[
             "-o",
@@ -1399,6 +1401,7 @@ fn probe_remote_alma_via_mux(peer: &PeerStatus, mux: &MuxState) -> Option<AlmaSt
             "status",
             "--json",
         ],
+        &[("DOTFILES_VPN_AUTO", "0")],
         REMOTE_ALMA_PROBE_TIMEOUT,
     )?;
     if rc != 0 || out.trim().is_empty() {

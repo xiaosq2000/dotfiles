@@ -223,6 +223,65 @@ def check_chezmoi_naming_and_scripts(tracked: list[tuple[str, str]]) -> None:
         fail(".chezmoiscripts/run_onchange_before_00-age-identity.sh.tmpl not found")
 
 
+FORBIDDEN_TRACKED_ALMA_PREFIXES = (
+    ".local/share/dotfiles/alma",
+    ".config/dotfiles/alma",
+    ".local/state/dotfiles/alma",
+)
+
+
+def _normalize_chezmoi_component(comp: str, is_dir: bool) -> str:
+    name = comp
+    if not is_dir:
+        while name.endswith((".tmpl", ".age")):
+            for suffix in (".tmpl", ".age"):
+                if name.endswith(suffix):
+                    name = name[: -len(suffix)]
+    prefixes = (
+        ("remove_", "external_", "exact_", "private_", "readonly_", "literal_")
+        if is_dir
+        else (*ALL_CHEZMOI_PREFIXES, "literal_")
+    )
+    changed = True
+    while changed:
+        changed = False
+        for pref in prefixes:
+            if name.startswith(pref):
+                if pref == "literal_":
+                    return name[len(pref) :]
+                if pref == "dot_":
+                    return "." + name[len(pref) :]
+                name = name[len(pref) :]
+                changed = True
+                break
+    if name.startswith("dot_"):
+        name = "." + name[len("dot_") :]
+    return name
+
+
+def chezmoi_source_rel_to_target(rel: str) -> str | None:
+    parts = Path(rel).parts
+    if not parts:
+        return None
+    if parts[0] in NON_CHEZMOI_TOP_DIRS or parts[0].startswith(".chezmoi"):
+        return None
+    norm = [
+        _normalize_chezmoi_component(part, is_dir=(idx < len(parts) - 1))
+        for idx, part in enumerate(parts)
+    ]
+    return "/".join(norm)
+
+
+def _is_forbidden_alma_target(rel: str) -> bool:
+    target = chezmoi_source_rel_to_target(rel)
+    if target is None:
+        return False
+    return any(
+        target == pref or target.startswith(pref + "/")
+        for pref in FORBIDDEN_TRACKED_ALMA_PREFIXES
+    )
+
+
 def check_encrypted_files_and_policy(tracked: list[tuple[str, str]], policy: dict) -> None:
     protected_dirs = tuple(policy["repo"]["protected_source_dirs"])
     for _mode, rel in tracked:
@@ -246,8 +305,26 @@ def check_encrypted_files_and_policy(tracked: list[tuple[str, str]], policy: dic
                 fail(f"{rel}: encrypted file does not start with an age header")
         elif in_protected:
             fail(f"{rel}: plaintext file under protected_source_dirs; use chezmoi add --encrypt")
-        if re.match(r"^(?:private_)?dot_(?:local/share|config)/dotfiles/(?:private_)?alma(?:/|$)", rel):
+        if _is_forbidden_alma_target(rel):
             fail(f"{rel}: Alma runtime/operator state must never be tracked in this public repository")
+
+    # Self-check attribute normalization across arbitrary directory/file chezmoi prefixes.
+    assert (
+        chezmoi_source_rel_to_target(
+            "private_dot_config/private_dotfiles/exact_private_alma/encrypted_private_relay.url.age"
+        )
+        == ".config/dotfiles/alma/relay.url"
+    )
+    assert _is_forbidden_alma_target(
+        "private_dot_config/private_dotfiles/exact_private_alma/encrypted_private_relay.url.age"
+    )
+    assert (
+        chezmoi_source_rel_to_target("dot_local/private_share/private_dotfiles/alma/state.json")
+        == ".local/share/dotfiles/alma/state.json"
+    )
+    assert _is_forbidden_alma_target("dot_local/private_share/private_dotfiles/alma/state.json")
+    assert _is_forbidden_alma_target("dot_local/private_state/dotfiles/alma/enabled")
+    assert not _is_forbidden_alma_target("private_dot_config/systemd/user/alma-server.service")
 
 
 def _lint_script_by_shebang(rel: str, full: Path, shellcheck_bin: str | None) -> None:
