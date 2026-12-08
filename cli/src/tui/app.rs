@@ -1,3 +1,4 @@
+use crate::herdr::{HerdrFederationEntry, HerdrProbeUpdate};
 use crate::model::{FullSnapshot, ThemeSpec};
 use crate::network::{InterfaceRateState, LatencySeries, ProbeUpdate, read_proc_net_dev};
 use crate::tui::theme::TuiTheme;
@@ -143,6 +144,18 @@ impl NetworkItemKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachineItemKind {
+    HerdrFederation(String),
+    Profile(String),
+}
+
+impl MachineItemKind {
+    pub fn is_federation(&self) -> bool {
+        matches!(self, Self::HerdrFederation(_))
+    }
+}
+
 pub struct App {
     pub snapshot: FullSnapshot,
     pub tab: Tab,
@@ -163,12 +176,14 @@ pub struct App {
     pub themes: Vec<ThemeListItem>,
     pub toolchain_rows: Vec<ToolchainRow>,
     pub machine_names: Vec<String>,
+    pub machine_items: Vec<MachineItemKind>,
     pub host_controls: Vec<HostControlKind>,
     pub network_items: Vec<NetworkItemKind>,
     pub latency_history: BTreeMap<String, LatencySeries>,
     pub iface_rates: BTreeMap<String, InterfaceRateState>,
     pub mask_ips: bool,
     pub probe_in_flight: bool,
+    pub herdr_probe_in_flight: bool,
     pub last_probe_at: Option<Instant>,
     pub last_rate_at: Option<Instant>,
     pub glyphs: Glyphs,
@@ -209,12 +224,14 @@ impl App {
             themes: Vec::new(),
             toolchain_rows: Vec::new(),
             machine_names: Vec::new(),
+            machine_items: Vec::new(),
             host_controls: Vec::new(),
             network_items: Vec::new(),
             latency_history: BTreeMap::new(),
             iface_rates: BTreeMap::new(),
             mask_ips: false,
             probe_in_flight: false,
+            herdr_probe_in_flight: false,
             last_probe_at: None,
             last_rate_at: None,
             glyphs,
@@ -343,7 +360,9 @@ impl App {
         self.toolchain_rows = rows;
         self.clamp_toolchain_idx();
 
-        // Build machine list: real hosts first, virtual fallback/CI profiles last.
+        // Build Tab 7 machine items: Herdr federation peers on top, then static profiles
+        // (real hosts first, virtual fallback/CI profiles last).
+        let prev_machine_item = self.machine_items.get(self.machine_idx).cloned();
         let mut machines = Vec::new();
         if let Some(data) = &self.snapshot.data {
             for (name, spec) in &data.machines {
@@ -358,12 +377,41 @@ impl App {
             }
         }
         self.machine_names = machines;
-        if select_defaults {
-            if let Some(pos) = self.machine_names.iter().position(|m| m == &active_machine) {
-                self.machine_idx = pos;
+        let mut machine_items = Vec::new();
+        if self.snapshot.herdr.dev_selected {
+            for entry in &self.snapshot.herdr.entries {
+                machine_items.push(MachineItemKind::HerdrFederation(entry.key.clone()));
             }
-        } else if !self.machine_names.is_empty() {
-            self.machine_idx = self.machine_idx.min(self.machine_names.len() - 1);
+        }
+        for name in &self.machine_names {
+            machine_items.push(MachineItemKind::Profile(name.clone()));
+        }
+        self.machine_items = machine_items;
+        if self.machine_items.is_empty() {
+            self.machine_idx = 0;
+        } else if !select_defaults
+            && let Some(prev) = prev_machine_item
+            && let Some(pos) = self.machine_items.iter().position(|k| k == &prev)
+        {
+            self.machine_idx = pos;
+        } else if select_defaults {
+            if self
+                .machine_items
+                .first()
+                .is_some_and(MachineItemKind::is_federation)
+            {
+                self.machine_idx = 0;
+            } else if let Some(pos) = self
+                .machine_items
+                .iter()
+                .position(|k| matches!(k, MachineItemKind::Profile(n) if n == &active_machine))
+            {
+                self.machine_idx = pos;
+            } else {
+                self.machine_idx = 0;
+            }
+        } else {
+            self.machine_idx = self.machine_idx.min(self.machine_items.len() - 1);
         }
 
         let h = &self.snapshot.host;
@@ -540,6 +588,35 @@ impl App {
         }
     }
 
+    pub fn apply_herdr_probe_update(&mut self, upd: HerdrProbeUpdate) {
+        self.herdr_probe_in_flight = false;
+        if let Some(err) = upd.error {
+            self.status_msg = Some(format!("Herdr probe failed: {err}"));
+            return;
+        }
+        for entry in &mut self.snapshot.herdr.entries {
+            if let Some(id) = entry.profile_id.as_deref()
+                && let Some((status, err)) = upd.probes.get(id)
+            {
+                entry.probe_status = Some(status.clone());
+                entry.probe_error = err.clone();
+            }
+        }
+        self.snapshot.herdr.probed = true;
+        self.status_msg = Some(format!(
+            "Probed {} Herdr SSH machine(s).",
+            upd.probes.len()
+        ));
+    }
+
+    pub fn selected_herdr_entry(&self) -> Option<&HerdrFederationEntry> {
+        let Some(MachineItemKind::HerdrFederation(key)) = self.machine_items.get(self.machine_idx)
+        else {
+            return None;
+        };
+        self.snapshot.herdr.entries.iter().find(|e| &e.key == key)
+    }
+
     pub fn filtered_toolchain_indices(&self) -> Vec<usize> {
         let q = self.toolchain_filter.trim().to_ascii_lowercase();
         if q.is_empty() {
@@ -633,8 +710,8 @@ impl App {
                     self.toolchain_idx = (self.toolchain_idx + 1) % n;
                 }
             }
-            Tab::Machines if !self.machine_names.is_empty() => {
-                self.machine_idx = (self.machine_idx + 1) % self.machine_names.len();
+            Tab::Machines if !self.machine_items.is_empty() => {
+                self.machine_idx = (self.machine_idx + 1) % self.machine_items.len();
             }
             Tab::Host if !self.host_controls.is_empty() => {
                 self.host_idx = (self.host_idx + 1) % self.host_controls.len();
@@ -663,9 +740,9 @@ impl App {
                     self.toolchain_idx = (self.toolchain_idx + n - 1) % n;
                 }
             }
-            Tab::Machines if !self.machine_names.is_empty() => {
-                self.machine_idx =
-                    (self.machine_idx + self.machine_names.len() - 1) % self.machine_names.len();
+            Tab::Machines if !self.machine_items.is_empty() => {
+                let n = self.machine_items.len();
+                self.machine_idx = (self.machine_idx + n - 1) % n;
             }
             Tab::Host if !self.host_controls.is_empty() => {
                 let n = self.host_controls.len();

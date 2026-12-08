@@ -3,6 +3,7 @@ pub mod theme;
 pub mod ui;
 
 use crate::doctor::{build_bootstrap_snapshot, build_snapshot, home_dir};
+use crate::herdr::{self, HerdrProbeUpdate};
 use crate::host;
 use crate::keymap;
 use crate::model::FullSnapshot;
@@ -56,6 +57,27 @@ fn spawn_network_probe(app: &mut App, probe_rx: &mut Option<mpsc::Receiver<Probe
     *probe_rx = Some(rx);
     thread::spawn(move || {
         let upd = network::run_tui_probe_cycle(&report, &vpns, &vpn_catalog);
+        let _ = tx.send(upd);
+    });
+}
+
+fn spawn_herdr_probe(
+    app: &mut App,
+    herdr_probe_rx: &mut Option<mpsc::Receiver<HerdrProbeUpdate>>,
+) {
+    if app.herdr_probe_in_flight {
+        return;
+    }
+    if !app.snapshot.herdr.entries.iter().any(|e| e.saved) {
+        app.status_msg = Some("No saved Herdr machines to probe.".to_string());
+        return;
+    }
+    app.herdr_probe_in_flight = true;
+    app.status_msg = Some("Probing Herdr SSH machines...".to_string());
+    let (tx, rx) = mpsc::channel();
+    *herdr_probe_rx = Some(rx);
+    thread::spawn(move || {
+        let upd = herdr::run_tui_herdr_probe();
         let _ = tx.send(upd);
     });
 }
@@ -150,6 +172,7 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
     let mut refresh_rx: Option<mpsc::Receiver<(FullSnapshot, Option<String>)>> =
         Some(spawn_initial_hydration());
     let mut probe_rx: Option<mpsc::Receiver<ProbeUpdate>> = None;
+    let mut herdr_probe_rx: Option<mpsc::Receiver<HerdrProbeUpdate>> = None;
 
     let result = loop {
         if let Some(rx) = &refresh_rx
@@ -174,6 +197,13 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
         {
             app.apply_probe_update(upd);
             probe_rx = None;
+        }
+
+        if let Some(rx) = &herdr_probe_rx
+            && let Ok(upd) = rx.try_recv()
+        {
+            app.apply_herdr_probe_update(upd);
+            herdr_probe_rx = None;
         }
 
         if app.tab == Tab::Network && !app.refreshing {
@@ -214,7 +244,14 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     app.user_interacted = true;
-                    handle_key(&mut app, key.code, key.modifiers, &mut refresh_rx, &mut probe_rx);
+                    handle_key(
+                        &mut app,
+                        key.code,
+                        key.modifiers,
+                        &mut refresh_rx,
+                        &mut probe_rx,
+                        &mut herdr_probe_rx,
+                    );
                 }
                 Event::Mouse(mouse) => {
                     let pos = Position::new(mouse.column, mouse.row);
@@ -256,6 +293,7 @@ fn handle_key(
     mods: KeyModifiers,
     refresh_rx: &mut Option<mpsc::Receiver<(FullSnapshot, Option<String>)>>,
     probe_rx: &mut Option<mpsc::Receiver<ProbeUpdate>>,
+    herdr_probe_rx: &mut Option<mpsc::Receiver<HerdrProbeUpdate>>,
 ) {
     if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
         app.should_quit = true;
@@ -488,8 +526,104 @@ fn handle_key(
                 pause: PauseMode::Always,
             });
         }
+        KeyCode::Char(' ') | KeyCode::Enter if app.tab == Tab::Machines => {
+            activate_machine_item_in_tui(app, refresh_rx);
+        }
+        KeyCode::Char('s') if app.tab == Tab::Machines => {
+            app.pending_action = Some(PendingAction::RunCommand {
+                label: "dotfiles herdr sync".to_string(),
+                prog: current_dotfiles_exe(),
+                args: vec!["herdr".to_string(), "sync".to_string()],
+                pause: PauseMode::Always,
+            });
+        }
+        KeyCode::Char('R') if app.tab == Tab::Machines => {
+            if let Some(entry) = app.selected_herdr_entry()
+                && let Some(id) = entry.profile_id.clone()
+            {
+                let name = entry.name.clone();
+                app.pending_action = Some(PendingAction::RunCommand {
+                    label: format!("dotfiles herdr reconnect {name}"),
+                    prog: current_dotfiles_exe(),
+                    args: vec!["herdr".to_string(), "reconnect".to_string(), id],
+                    pause: PauseMode::Always,
+                });
+            }
+        }
+        KeyCode::Char('p') if app.tab == Tab::Machines => {
+            spawn_herdr_probe(app, herdr_probe_rx);
+        }
+        KeyCode::Char('x') if app.tab == Tab::Machines => {
+            if let Some(entry) = app.selected_herdr_entry()
+                && let Some(id) = entry.profile_id.clone()
+            {
+                let name = entry.name.clone();
+                app.pending_action = Some(PendingAction::RunCommand {
+                    label: format!("dotfiles herdr remove {name}"),
+                    prog: current_dotfiles_exe(),
+                    args: vec!["herdr".to_string(), "remove".to_string(), id],
+                    pause: PauseMode::Always,
+                });
+            }
+        }
         _ => {}
     }
+}
+
+fn activate_machine_item_in_tui(
+    app: &mut App,
+    refresh_rx: &mut Option<mpsc::Receiver<(FullSnapshot, Option<String>)>>,
+) {
+    let Some(entry) = app.selected_herdr_entry().cloned() else {
+        return;
+    };
+    if !entry.saved {
+        app.pending_action = Some(PendingAction::RunCommand {
+            label: format!("dotfiles herdr add {}", entry.target),
+            prog: current_dotfiles_exe(),
+            args: vec![
+                "herdr".to_string(),
+                "add".to_string(),
+                entry.target.clone(),
+                "--label".to_string(),
+                entry.name.clone(),
+            ],
+            pause: PauseMode::Always,
+        });
+        return;
+    }
+
+    if app.refreshing {
+        return;
+    }
+    let Some(profile_id) = entry.profile_id else {
+        return;
+    };
+    let enable = !entry.enabled;
+    let name = entry.name;
+    app.refreshing = true;
+    app.status_msg = Some(format!(
+        "{} Herdr machine '{}'...",
+        if enable { "Enabling" } else { "Disabling" },
+        name
+    ));
+    let (tx, rx) = mpsc::channel();
+    *refresh_rx = Some(rx);
+    thread::spawn(move || {
+        let msg = match herdr::set_machine_enabled(&profile_id, enable) {
+            Ok(()) => format!(
+                "Herdr machine '{}': {}",
+                name,
+                if enable { "enabled" } else { "disabled" }
+            ),
+            Err(err) => format!(
+                "Failed to {} Herdr machine '{}': {err}",
+                if enable { "enable" } else { "disable" },
+                name
+            ),
+        };
+        let _ = tx.send((build_snapshot(), Some(msg)));
+    });
 }
 
 fn refresh_host_inline(app: &mut App) {
@@ -1125,6 +1259,7 @@ mod tests {
         app.inspector_scroll = 5;
         let mut refresh_rx = None;
         let mut probe_rx = None;
+        let mut herdr_probe_rx = None;
 
         handle_key(
             &mut app,
@@ -1132,6 +1267,7 @@ mod tests {
             KeyModifiers::CONTROL,
             &mut refresh_rx,
             &mut probe_rx,
+            &mut herdr_probe_rx,
         );
         assert_eq!(app.inspector_scroll, 0);
         assert!(app.pending_action.is_none());
@@ -1142,6 +1278,7 @@ mod tests {
             KeyModifiers::NONE,
             &mut refresh_rx,
             &mut probe_rx,
+            &mut herdr_probe_rx,
         );
         match app.pending_action.take() {
             Some(PendingAction::RunCommand {
@@ -1163,6 +1300,7 @@ mod tests {
             KeyModifiers::NONE,
             &mut refresh_rx,
             &mut probe_rx,
+            &mut herdr_probe_rx,
         );
         match app.pending_action.take() {
             Some(PendingAction::RunCommand {
@@ -1238,12 +1376,14 @@ mod tests {
         app.network_idx = vpn_pos;
         let mut refresh_rx = None;
         let mut probe_rx = None;
+        let mut herdr_probe_rx = None;
         handle_key(
             &mut app,
             KeyCode::Enter,
             KeyModifiers::NONE,
             &mut refresh_rx,
             &mut probe_rx,
+            &mut herdr_probe_rx,
         );
         match app.pending_action.take() {
             Some(PendingAction::RunCommand {
@@ -1586,5 +1726,232 @@ mod tests {
 
         let compact_screen = render_text(&mut app, 70, 16);
         assert!(compact_screen.contains("alma relay"), "{compact_screen}");
+    }
+
+    #[test]
+    fn machines_tab_groups_herdr_federation_above_profiles_with_dynamic_footer_and_actions() {
+        use crate::herdr::{
+            HerdrLocalHealth, HerdrProbeUpdate, SavedHerdrMachine, build_federation_entries,
+        };
+        use crate::tui::app::MachineItemKind;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use std::collections::BTreeMap;
+
+        let render_text = |app: &mut App, w: u16, h: u16| -> String {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            terminal
+                .draw(|f| ui::render(f, app))
+                .expect("render machines tab");
+            let buf = terminal.backend().buffer();
+            (0..h)
+                .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let declared = vec!["workstation".to_string(), "imrl".to_string()];
+        let saved = vec![
+            SavedHerdrMachine {
+                id: "ssh:workstation".to_string(),
+                label: "workstation".to_string(),
+                target: "workstation".to_string(),
+                session: "default".to_string(),
+                enabled: true,
+                selected: true,
+            },
+            SavedHerdrMachine {
+                id: "ssh:ws-alt".to_string(),
+                label: "workstation-imrl".to_string(),
+                target: "workstation-imrl".to_string(),
+                session: "default".to_string(),
+                enabled: false,
+                selected: false,
+            },
+        ];
+
+        let make_test_data = || -> crate::model::ChezmoiData {
+            let mut machines = BTreeMap::new();
+            machines.insert(
+                "laptop".to_string(),
+                crate::model::MachineSpec {
+                    description: "Test laptop".to_string(),
+                    bundles: vec!["core".to_string(), "dev".to_string()],
+                    herdr_machines: vec!["workstation".to_string(), "imrl".to_string()],
+                    ..Default::default()
+                },
+            );
+            machines.insert(
+                "workstation".to_string(),
+                crate::model::MachineSpec {
+                    description: "Test workstation".to_string(),
+                    bundles: vec!["core".to_string(), "dev".to_string()],
+                    herdr_machines: vec!["imrl".to_string()],
+                    ..Default::default()
+                },
+            );
+            machines.insert(
+                "imrl".to_string(),
+                crate::model::MachineSpec {
+                    description: "Test lab server".to_string(),
+                    bundles: vec!["core".to_string(), "dev".to_string()],
+                    ..Default::default()
+                },
+            );
+            crate::model::ChezmoiData {
+                machine: "laptop".to_string(),
+                theme: "rose-pine".to_string(),
+                machines,
+                ..Default::default()
+            }
+        };
+
+        let mut snap = build_bootstrap_snapshot();
+        snap.data = Some(make_test_data());
+        snap.herdr.machine = "laptop".to_string();
+        snap.herdr.dev_selected = true;
+        snap.herdr.declared = declared.clone();
+        snap.herdr.health = HerdrLocalHealth {
+            installed: true,
+            binary: Some("/usr/local/bin/herdr".to_string()),
+            local_bin_symlink_ok: true,
+            local_bin_target: Some(
+                "../share/mise/installs/github-herdrdev-herdr/latest/herdr".to_string(),
+            ),
+            plugin_linked: true,
+            plugin_enabled: true,
+            plugin_scrollback_overlay: true,
+            plugin_version: Some("0.2.0".to_string()),
+            list_error: None,
+        };
+        snap.herdr.entries = build_federation_entries(&declared, &saved, &[]);
+
+        let mut app = App::new(snap);
+        app.set_tab(Tab::Machines);
+        assert_eq!(app.machine_idx, 0);
+        assert_eq!(
+            app.machine_items[0],
+            MachineItemKind::HerdrFederation("saved:ssh:workstation".to_string())
+        );
+        assert_eq!(
+            app.machine_items[1],
+            MachineItemKind::HerdrFederation("declared:imrl".to_string())
+        );
+        assert_eq!(
+            app.machine_items[2],
+            MachineItemKind::HerdrFederation("saved:ssh:ws-alt".to_string())
+        );
+        assert!(matches!(app.machine_items[3], MachineItemKind::Profile(_)));
+
+        let saved_screen = render_text(&mut app, 110, 34);
+        let fed_pos = saved_screen
+            .find("HERDR FEDERATION")
+            .expect("HERDR FEDERATION header");
+        let prof_pos = saved_screen
+            .find("MACHINE PROFILES")
+            .expect("MACHINE PROFILES header");
+        assert!(fed_pos < prof_pos, "{saved_screen}");
+        assert!(saved_screen.contains("HERDR · WORKSTATION"), "{saved_screen}");
+        let saved_footer = saved_screen.lines().last().unwrap_or("");
+        assert!(
+            saved_footer.contains("disable")
+                && saved_footer.contains("probe")
+                && saved_footer.contains("reconnect")
+                && saved_footer.contains("remove"),
+            "{saved_footer}"
+        );
+
+        // Applying probe update surfaces live status & error cleanly.
+        let mut probes = BTreeMap::new();
+        probes.insert("ssh:workstation".to_string(), ("ready".to_string(), None));
+        app.apply_herdr_probe_update(HerdrProbeUpdate {
+            probes,
+            error: None,
+        });
+        let probed_screen = render_text(&mut app, 110, 34);
+        assert!(probed_screen.contains("ready"), "{probed_screen}");
+
+        // R -> reconnect, x -> remove, s -> sync
+        let mut refresh_rx = None;
+        let mut probe_rx = None;
+        let mut herdr_probe_rx = None;
+        handle_key(
+            &mut app,
+            KeyCode::Char('R'),
+            KeyModifiers::SHIFT,
+            &mut refresh_rx,
+            &mut probe_rx,
+            &mut herdr_probe_rx,
+        );
+        match app.pending_action.take() {
+            Some(PendingAction::RunCommand { args, .. }) => {
+                assert_eq!(args, vec!["herdr", "reconnect", "ssh:workstation"]);
+            }
+            other => panic!("expected reconnect action, got {other:?}"),
+        }
+        handle_key(
+            &mut app,
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+            &mut refresh_rx,
+            &mut probe_rx,
+            &mut herdr_probe_rx,
+        );
+        match app.pending_action.take() {
+            Some(PendingAction::RunCommand { args, .. }) => {
+                assert_eq!(args, vec!["herdr", "remove", "ssh:workstation"]);
+            }
+            other => panic!("expected remove action, got {other:?}"),
+        }
+
+        // Declared but not added row (imrl): Space -> dotfiles herdr add imrl --label imrl
+        app.machine_idx = 1;
+        let missing_screen = render_text(&mut app, 110, 34);
+        assert!(missing_screen.contains("not added"), "{missing_screen}");
+        let missing_footer = missing_screen.lines().last().unwrap_or("");
+        assert!(
+            missing_footer.contains("add") && missing_footer.contains("sync"),
+            "{missing_footer}"
+        );
+        handle_key(
+            &mut app,
+            KeyCode::Char(' '),
+            KeyModifiers::NONE,
+            &mut refresh_rx,
+            &mut probe_rx,
+            &mut herdr_probe_rx,
+        );
+        match app.pending_action.take() {
+            Some(PendingAction::RunCommand { args, .. }) => {
+                assert_eq!(args, vec!["herdr", "add", "imrl", "--label", "imrl"]);
+            }
+            other => panic!("expected add action, got {other:?}"),
+        }
+
+        handle_key(
+            &mut app,
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+            &mut refresh_rx,
+            &mut probe_rx,
+            &mut herdr_probe_rx,
+        );
+        match app.pending_action.take() {
+            Some(PendingAction::RunCommand { args, .. }) => {
+                assert_eq!(args, vec!["herdr", "sync"]);
+            }
+            other => panic!("expected sync action, got {other:?}"),
+        }
+
+        // Non-dev host omits HERDR FEDERATION section.
+        let mut non_dev_snap = build_bootstrap_snapshot();
+        non_dev_snap.data = Some(make_test_data());
+        non_dev_snap.herdr.dev_selected = false;
+        let mut non_dev_app = App::new(non_dev_snap);
+        non_dev_app.set_tab(Tab::Machines);
+        let non_dev_screen = render_text(&mut non_dev_app, 110, 34);
+        assert!(!non_dev_screen.contains("HERDR FEDERATION"), "{non_dev_screen}");
+        assert!(non_dev_screen.contains("MACHINE PROFILES"), "{non_dev_screen}");
     }
 }

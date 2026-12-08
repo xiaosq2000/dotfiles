@@ -1,6 +1,7 @@
 mod alma;
 mod commands;
 mod doctor;
+mod herdr;
 mod host;
 mod keymap;
 mod model;
@@ -81,6 +82,12 @@ enum Commands {
     Network {
         #[command(subcommand)]
         action: Option<network::NetworkAction>,
+    },
+
+    /// Manage Herdr SSH machine federation (status, sync, add, enable, disable, reconnect, remove)
+    Herdr {
+        #[command(subcommand)]
+        action: Option<herdr::HerdrAction>,
     },
 
     /// Apply or update dotfiles via chezmoi, reconciling / via internal sudo when needed
@@ -207,6 +214,14 @@ _dotfiles_dynamic_machines() {
     fi
 }
 
+_dotfiles_dynamic_herdr_machines() {
+    local -a items
+    items=("${(@f)$(command dotfiles __complete herdr-machines 2>/dev/null)}")
+    if (( ${#items[@]} > 0 )) && [[ -n "${items[1]}" ]]; then
+        _describe -t herdr-machines 'herdr machine' items
+    fi
+}
+
 _dotfiles_dynamic_fetch() {
     local -a subcmds items
     subcmds=(
@@ -287,6 +302,14 @@ _dotfiles_dynamic_upgrade() {
     out = wire_zsh_subcommand(&out, "fetch", "_dotfiles_dynamic_fetch");
     out = wire_zsh_subcommand(&out, "jail", "_dotfiles_dynamic_jail");
     out = wire_zsh_subcommand(&out, "upgrade", "_dotfiles_dynamic_upgrade");
+    out = out.replace(
+        ":target -- SSH target host or alias (e.g. `workstation`, `imrl`, `workstation-imrl`):_default",
+        ":target -- SSH target host or alias:_dotfiles_dynamic_herdr_machines",
+    );
+    out = out.replace(
+        ":target -- Saved machine label, SSH target, or profile ID:_default",
+        ":target -- Saved machine label, SSH target, or profile ID:_dotfiles_dynamic_herdr_machines",
+    );
 
     // Insert helpers right before the final autoload/compdef line.
     if let Some(pos) = out.rfind("\nif [ \"$funcstack[1]\"") {
@@ -335,6 +358,7 @@ fn run() -> anyhow::Result<i32> {
         },
         Some(Commands::Host { action }) => host::cmd_host(action),
         Some(Commands::Network { action }) => network::cmd_network(action),
+        Some(Commands::Herdr { action }) => herdr::cmd_herdr(action),
         Some(Commands::Sync { update, common }) => {
             commands::cmd_sync(common.into_options(update))
         }
@@ -381,6 +405,97 @@ mod tests {
     #[test]
     fn cli_definition_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn herdr_subcommand_parses_all_actions() {
+        use crate::herdr::HerdrAction;
+
+        assert!(matches!(
+            Cli::try_parse_from(["dotfiles", "herdr"]).unwrap().command,
+            Some(Commands::Herdr { action: None })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dotfiles", "herdr", "status", "-p", "--json"])
+                .unwrap()
+                .command,
+            Some(Commands::Herdr {
+                action: Some(HerdrAction::Status {
+                    probe: true,
+                    json: true
+                })
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dotfiles", "herdr", "sync", "--dry-run"])
+                .unwrap()
+                .command,
+            Some(Commands::Herdr {
+                action: Some(HerdrAction::Sync { dry_run: true })
+            })
+        ));
+        match Cli::try_parse_from([
+            "dotfiles",
+            "herdr",
+            "add",
+            "workstation-imrl",
+            "--label",
+            "ws-fb",
+            "--session",
+            "train",
+        ])
+        .unwrap()
+        .command
+        {
+            Some(Commands::Herdr {
+                action:
+                    Some(HerdrAction::Add {
+                        target,
+                        label,
+                        session,
+                    }),
+            }) => {
+                assert_eq!(target, "workstation-imrl");
+                assert_eq!(label.as_deref(), Some("ws-fb"));
+                assert_eq!(session.as_deref(), Some("train"));
+            }
+            other => panic!("unexpected parse: {other:?}"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["dotfiles", "herdr", "enable", "imrl"])
+                .unwrap()
+                .command,
+            Some(Commands::Herdr {
+                action: Some(HerdrAction::Enable { ref target })
+            }) if target == "imrl"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dotfiles", "herdr", "disable", "imrl"])
+                .unwrap()
+                .command,
+            Some(Commands::Herdr {
+                action: Some(HerdrAction::Disable { ref target })
+            }) if target == "imrl"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dotfiles", "herdr", "reconnect", "workstation"])
+                .unwrap()
+                .command,
+            Some(Commands::Herdr {
+                action: Some(HerdrAction::Reconnect { ref target })
+            }) if target == "workstation"
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["dotfiles", "herdr", "remove", "imrl", "-y"])
+                .unwrap()
+                .command,
+            Some(Commands::Herdr {
+                action: Some(HerdrAction::Remove {
+                    ref target,
+                    yes: true
+                })
+            }) if target == "imrl"
+        ));
     }
 
     #[test]
@@ -437,6 +552,11 @@ mod tests {
         assert!(script.contains("'*::args:_dotfiles_dynamic_fetch'"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_jail'"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_upgrade'"));
+        assert!(script.contains(":target -- SSH target host or alias:_dotfiles_dynamic_herdr_machines"));
+        assert!(script.contains(
+            ":target -- Saved machine label, SSH target, or profile ID:_dotfiles_dynamic_herdr_machines"
+        ));
+        assert!(script.contains("'herdr:"));
         assert!(script.contains("'--verbose:"));
         assert!(script.contains("'--no-doctor:"));
         assert!(script.contains("'--json:"));
@@ -504,6 +624,7 @@ mod tests {
             let iterations = match tab {
                 Tab::Agents => crate::tui::app::AGENT_NAMES.len(),
                 Tab::Network => app.network_items.len().max(1),
+                Tab::Machines => app.machine_items.len().max(1),
                 _ => 1,
             };
             for idx in 0..iterations {
@@ -512,6 +633,8 @@ mod tests {
                 } else if tab == Tab::Network {
                     app.network_idx = idx;
                     app.mask_ips = idx % 2 == 1;
+                } else if tab == Tab::Machines {
+                    app.machine_idx = idx;
                 }
                 for (w, h) in [(120, 34), (80, 24), (60, 24), (40, 8), (40, 5), (10, 2)] {
                     let backend = TestBackend::new(w, h);

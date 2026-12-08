@@ -7,7 +7,7 @@
 # encrypted machines skill. Filesystem paths below are the deliberate exception
 # deliberate exception: cache locations must work before an age key exists.
 #
-# Checked on 2026-12-06.
+# Checked on 2026-12-08.
 
 ################################################################################
 # Fields
@@ -33,6 +33,9 @@
 #   alma                   whether this host supervises the bwrap-sandboxed
 #                          `alma-server.service` mobile relay user unit
 #                          (`dotfiles network alma`)
+#   herdrMachines          SSH machine aliases federated into Herdr on this host
+#                          via `dotfiles herdr sync` (non-destructive; excludes
+#                          rotating login nodes such as `sicc`)
 #   virtual                true for non-host fallback/CI profiles (`generic`,
 #                          `container`); grouped separately in the dotfiles TUI
 #   docs                   the machine's page, relative to $HOME; present only
@@ -60,6 +63,7 @@ manageSystem = true
 tunnels = ["imrl"]
 wg = true
 alma = true
+herdrMachines = ["imrl"]
 docs = ".agents/skills/machines/references/workstation.md"
 # Home is on a local NVMe with room to spare, so pixi's defaults are right.
 [machines.workstation.pixi]
@@ -76,6 +80,7 @@ manageSystem = true
 vpns = ["um"]
 wg = true
 alma = true
+herdrMachines = ["workstation", "imrl"]
 docs = ".agents/skills/machines/references/laptop.md"
 # One 468 GB volume holds home, the checkout and the environments. Worth
 # watching, but still local and still one filesystem.

@@ -559,6 +559,26 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
                 f"machines.{m_name}: alma may only be enabled on personal single-user hosts "
                 "with manageSystem=true (shared hosts expose 127.0.0.1:23001 across local UIDs)"
             )
+        if "herdrMachines" in spec:
+            hm = spec["herdrMachines"]
+            if not isinstance(hm, list) or not all(isinstance(x, str) and x.strip() for x in hm):
+                fail(f"machines.{m_name}.herdrMachines must be a list of non-empty machine names")
+            else:
+                if hm and "dev" not in spec.get("bundles", []):
+                    fail(f"machines.{m_name}.herdrMachines requires the 'dev' bundle on {m_name}")
+                if len(set(hm)) != len(hm):
+                    fail(f"machines.{m_name}.herdrMachines contains duplicate entries: {hm!r}")
+                for peer in hm:
+                    if peer == m_name:
+                        fail(f"machines.{m_name}.herdrMachines must not reference itself ({peer!r})")
+                    elif peer not in machines:
+                        fail(f"machines.{m_name}.herdrMachines references unknown machine {peer!r}")
+                    else:
+                        peer_spec = machines[peer]
+                        if peer_spec.get("virtual", False):
+                            fail(f"machines.{m_name}.herdrMachines must not reference virtual profile {peer!r}")
+                        if "dev" not in peer_spec.get("bundles", []):
+                            fail(f"machines.{m_name}.herdrMachines peer {peer!r} lacks the 'dev' bundle")
         pixi = spec.get("pixi", {})
         cache_dir = bool(pixi.get("cacheDir", "").strip())
         detached = bool(pixi.get("detachedEnvironments", "").strip())

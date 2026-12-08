@@ -1,16 +1,39 @@
 #!/usr/bin/env sh
-# Open the focused Herdr pane's unwrapped, ANSI-colored scrollback inside a
-# lightweight Neovim pager. Invoked by Herdr [[keys.command]] popups.
+# Open a Herdr pane's unwrapped, ANSI-colored scrollback inside a lightweight
+# Neovim pager. Invoked inside Herdr's native overlay plugin pane (or standalone
+# from the shell).
 set -eu
+
+marker=""
+tmpfile="${HERDR_SCROLLBACK_FILE:-}"
+delete_tmpfile="${HERDR_SCROLLBACK_DELETE_FILE:-0}"
+
+cleanup() {
+    if [ -n "$marker" ]; then
+        rm -f "$marker"
+    fi
+    if [ "$delete_tmpfile" = "1" ] && [ -n "$tmpfile" ]; then
+        rm -f "$tmpfile"
+    fi
+}
+trap cleanup EXIT INT TERM HUP
+
+if [ -n "${HERDR_PLUGIN_STATE_DIR:-}" ] && [ -n "${HERDR_PANE_ID:-}" ]; then
+    safe_self=$(printf '%s' "$HERDR_PANE_ID" | tr -c 'A-Za-z0-9_-' '_')
+    if mkdir -p "$HERDR_PLUGIN_STATE_DIR" 2>/dev/null; then
+        marker="${HERDR_PLUGIN_STATE_DIR}/pager-${safe_self}.pid"
+        printf '%s\n' "$$" >"$marker"
+    fi
+fi
 
 if [ -r "${HOME}/.config/dotfiles/env.sh" ]; then
     # shellcheck source=/dev/null
     . "${HOME}/.config/dotfiles/env.sh"
 fi
 
-search=0
+search="${HERDR_SCROLLBACK_SEARCH:-0}"
 lines="${HERDR_SCROLLBACK_LINES:-50000}"
-pane_id="${HERDR_ACTIVE_PANE_ID:-${HERDR_PANE_ID:-}}"
+pane_id="${HERDR_SCROLLBACK_PANE_ID:-${HERDR_ACTIVE_PANE_ID:-${HERDR_PANE_ID:-}}}"
 format="ansi"
 
 while [ "$#" -gt 0 ]; do
@@ -33,10 +56,14 @@ while [ "$#" -gt 0 ]; do
                 exit 2
             fi
             pane_id="$2"
+            tmpfile=""
+            delete_tmpfile=0
             shift 2
             ;;
         --plain)
             format="text"
+            tmpfile=""
+            delete_tmpfile=0
             shift
             ;;
         *)
@@ -52,18 +79,16 @@ if [ -z "$pane_id" ]; then
 fi
 
 herdr_bin="${HERDR_BIN_PATH:-herdr}"
-tmpfile=$(mktemp "${TMPDIR:-/tmp}/herdr-scrollback.XXXXXX")
-cleanup() {
-    rm -f "$tmpfile"
-}
-trap cleanup EXIT INT TERM HUP
-
-if [ "$format" = "ansi" ]; then
-    if ! "$herdr_bin" pane read "$pane_id" --source recent-unwrapped --ansi --lines "$lines" >"$tmpfile" 2>/dev/null; then
+if [ -z "$tmpfile" ] || [ ! -r "$tmpfile" ]; then
+    tmpfile=$(mktemp "${TMPDIR:-/tmp}/herdr-scrollback.XXXXXX")
+    delete_tmpfile=1
+    if [ "$format" = "ansi" ]; then
+        if ! "$herdr_bin" pane read "$pane_id" --source recent-unwrapped --ansi --lines "$lines" >"$tmpfile" 2>/dev/null; then
+            "$herdr_bin" pane read "$pane_id" --source recent-unwrapped --lines "$lines" >"$tmpfile"
+        fi
+    else
         "$herdr_bin" pane read "$pane_id" --source recent-unwrapped --lines "$lines" >"$tmpfile"
     fi
-else
-    "$herdr_bin" pane read "$pane_id" --source recent-unwrapped --lines "$lines" >"$tmpfile"
 fi
 
 HERDR_SCROLLBACK_PAGER=1 \
