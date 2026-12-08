@@ -409,86 +409,14 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         assert legacy_pair.returncode != 0, legacy_pair
         assert "ARGS=" not in legacy_pair.stdout, legacy_pair
         assert "legacy-secret-tok" not in (legacy_pair.stdout + legacy_pair.stderr), legacy_pair
-        legacy_relay.unlink()
-
-        # 4b) Non-default XDG_CONFIG_HOME legacy relay.url must also fail closed on `-t <tok>`
-        #     and be cleaned up by `relay --clear`.
-        xdg_legacy_relay = alt_xdg_cfg / "dotfiles/alma/relay.url"
-        xdg_legacy_relay.parent.mkdir(parents=True, exist_ok=True)
-        xdg_legacy_relay.write_text("https://xdg-legacy.example.com\n", encoding="utf-8")
-        xdg_ws_env = {**ws_env, "XDG_CONFIG_HOME": str(alt_xdg_cfg)}
-        xdg_legacy_pair = subprocess.run(
-            [*CMD, "network", "alma", "pair", "-t", "xdg-legacy-secret"],
-            env=xdg_ws_env,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        assert xdg_legacy_pair.returncode != 0, xdg_legacy_pair
-        assert "ARGS=" not in xdg_legacy_pair.stdout, xdg_legacy_pair
-        assert "xdg-legacy-secret" not in (xdg_legacy_pair.stdout + xdg_legacy_pair.stderr), xdg_legacy_pair
         subprocess.run(
             [*CMD, "network", "alma", "relay", "--clear"],
-            env=xdg_ws_env,
+            env=ws_env,
             text=True,
             capture_output=True,
             check=True,
         )
-        assert not xdg_legacy_relay.exists(), "relay --clear must remove legacy XDG_CONFIG_HOME relay.url"
-
-        # 4c) XDG_CONFIG_HOME symlinked to canonical ~/.config must NOT unlink canonical relay.url
-        #     on write, must read it back cleanly, and next `pair -t` must pass that relay URL.
-        xdg_alias_dir = home / "xdg-config-alias"
-        xdg_alias_dir.symlink_to(home / ".config")
-        alias_ws_env = {**ws_env, "XDG_CONFIG_HOME": str(xdg_alias_dir)}
-        subprocess.run(
-            [*CMD, "network", "alma", "relay", "https://alias.example.com/"],
-            env=alias_ws_env,
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        assert relay_cfg.is_file() and not relay_cfg.is_symlink(), "XDG alias write deleted canonical relay.url"
-        assert (relay_cfg.stat().st_mode & 0o777) == 0o600
-        alias_read = subprocess.run(
-            [*CMD, "network", "alma", "relay"],
-            env=alias_ws_env,
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        assert "https://alias.example.com" in alias_read.stdout, alias_read.stdout
-        alias_pair = subprocess.run(
-            [*CMD, "network", "alma", "pair", "-t", "alias-tok"],
-            env=alias_ws_env,
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        assert "ARGS=pair --relay https://alias.example.com --token alias-tok" in alias_pair.stdout, alias_pair.stdout
-        xdg_alias_dir.unlink()
-
-        # 4d) Hard-linked legacy XDG entry in a genuinely distinct directory must be unlinked
-        #     alongside canonical relay.url by `relay --clear` so next `relay`/`pair` stays clean.
-        xdg_legacy_relay.parent.mkdir(parents=True, exist_ok=True)
-        os.link(relay_cfg, xdg_legacy_relay)
-        subprocess.run(
-            [*CMD, "network", "alma", "relay", "--clear"],
-            env=xdg_ws_env,
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        assert not relay_cfg.exists(), "relay --clear must remove canonical relay.url"
-        assert not xdg_legacy_relay.exists(), "relay --clear must also unlink hard-linked legacy XDG entry"
-        post_clear_relay = subprocess.run(
-            [*CMD, "network", "alma", "relay"],
-            env=xdg_ws_env,
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        assert "unconfigured" in post_clear_relay.stdout, post_clear_relay.stdout
+        assert not legacy_relay.exists(), "relay --clear must remove legacy data_dir relay.url"
 
         # 5) Malformed operator relay.url must also fail closed rather than falling back to default relay.
         relay_cfg.write_text("ftp://invalid-relay.example.com\n", encoding="utf-8")

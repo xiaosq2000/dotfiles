@@ -12,7 +12,7 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -151,7 +151,6 @@ pub struct AlmaPaths {
     pub enabled_file: PathBuf,
     pub relay_url_file: PathBuf,
     pub legacy_relay_url_file: PathBuf,
-    pub xdg_legacy_relay_url_file: Option<PathBuf>,
     pub unit_file: PathBuf,
     pub wants_link: PathBuf,
     pub sandbox_bin: PathBuf,
@@ -161,15 +160,6 @@ pub struct AlmaPaths {
 
 impl AlmaPaths {
     pub fn from_home(home: &Path) -> Self {
-        let xdg_cfg = (home == home_dir())
-            .then(|| env::var_os("XDG_CONFIG_HOME"))
-            .flatten()
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        Self::from_home_with_xdg(home, xdg_cfg.as_deref())
-    }
-
-    pub fn from_home_with_xdg(home: &Path, xdg_config_override: Option<&Path>) -> Self {
         let use_xdg = home == home_dir();
         let state_root = if use_xdg {
             xdg_state_home(home)
@@ -182,13 +172,6 @@ impl AlmaPaths {
         let config_dir = home.join(".config/dotfiles/alma");
         let relay_url_file = config_dir.join("relay.url");
         let legacy_relay_url_file = data_dir.join("relay.url");
-        let xdg_legacy_relay_url_file = xdg_config_override
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.join("dotfiles/alma/relay.url"))
-            .filter(|p| {
-                !same_directory_entry(p, &relay_url_file)
-                    && !same_directory_entry(p, &legacy_relay_url_file)
-            });
         let state_dir = state_root.join("dotfiles/alma");
         let user_systemd = home.join(".config/systemd/user");
         let herdr_socket = if use_xdg {
@@ -215,7 +198,6 @@ impl AlmaPaths {
             enabled_file: state_dir.join("enabled"),
             relay_url_file,
             legacy_relay_url_file,
-            xdg_legacy_relay_url_file,
             unit_file: user_systemd.join(ALMA_UNIT),
             wants_link: user_systemd.join("default.target.wants").join(ALMA_UNIT),
             sandbox_bin: home.join(".local/libexec/dotfiles/alma-server-sandbox"),
@@ -500,68 +482,15 @@ pub enum RelayConfigState {
     LegacyUntrusted(PathBuf),
 }
 
-fn resolve_preserving_leaf(path: &Path) -> PathBuf {
-    let Some(leaf) = path.file_name() else {
-        return path.to_path_buf();
-    };
-    let mut tail: Vec<std::ffi::OsString> = vec![leaf.to_os_string()];
-    let mut cur = path.parent();
-    while let Some(dir) = cur {
-        if let Ok(canon) = fs::canonicalize(dir) {
-            let mut out = canon;
-            for part in tail.into_iter().rev() {
-                out.push(part);
-            }
-            return out;
-        }
-        let Some(name) = dir.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        cur = dir.parent();
+fn inspect_legacy_relay_file(paths: &AlmaPaths) -> RelayConfigState {
+    match fs::symlink_metadata(&paths.legacy_relay_url_file) {
+        Ok(_) => RelayConfigState::LegacyUntrusted(paths.legacy_relay_url_file.clone()),
+        Err(err) if err.kind() == ErrorKind::NotFound => RelayConfigState::Absent,
+        Err(err) => RelayConfigState::Invalid(format!(
+            "cannot inspect legacy relay path {}: {err}",
+            paths.legacy_relay_url_file.display()
+        )),
     }
-    path.to_path_buf()
-}
-
-fn same_directory_entry(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    let (Some(na), Some(nb)) = (a.file_name(), b.file_name()) else {
-        return false;
-    };
-    if na != nb {
-        return false;
-    }
-    if let (Some(pa), Some(pb)) = (a.parent(), b.parent())
-        && let (Ok(ma), Ok(mb)) = (fs::metadata(pa), fs::metadata(pb))
-        && ma.dev() == mb.dev()
-        && ma.ino() == mb.ino()
-    {
-        return true;
-    }
-    resolve_preserving_leaf(a) == resolve_preserving_leaf(b)
-}
-
-fn inspect_legacy_relay_candidates(paths: &AlmaPaths) -> RelayConfigState {
-    for cand in std::iter::once(&paths.legacy_relay_url_file)
-        .chain(paths.xdg_legacy_relay_url_file.iter())
-    {
-        if same_directory_entry(cand, &paths.relay_url_file) {
-            continue;
-        }
-        match fs::symlink_metadata(cand) {
-            Ok(_) => return RelayConfigState::LegacyUntrusted(cand.clone()),
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => {
-                return RelayConfigState::Invalid(format!(
-                    "cannot inspect legacy relay path {}: {err}",
-                    cand.display()
-                ));
-            }
-        }
-    }
-    RelayConfigState::Absent
 }
 
 fn remove_file_if_present(path: &Path) -> Result<()> {
@@ -575,18 +504,6 @@ fn remove_file_if_present(path: &Path) -> Result<()> {
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err).with_context(|| format!("inspect {}", path.display())),
     }
-}
-
-fn remove_legacy_relay_files(paths: &AlmaPaths) -> Result<()> {
-    for cand in std::iter::once(&paths.legacy_relay_url_file)
-        .chain(paths.xdg_legacy_relay_url_file.iter())
-    {
-        if same_directory_entry(cand, &paths.relay_url_file) {
-            continue;
-        }
-        remove_file_if_present(cand)?;
-    }
-    Ok(())
 }
 
 pub fn inspect_operator_relay_config(paths: &AlmaPaths) -> RelayConfigState {
@@ -631,9 +548,9 @@ pub fn inspect_operator_relay_config(paths: &AlmaPaths) -> RelayConfigState {
                     )),
                 };
             }
-            inspect_legacy_relay_candidates(paths)
+            inspect_legacy_relay_file(paths)
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => inspect_legacy_relay_candidates(paths),
+        Err(err) if err.kind() == ErrorKind::NotFound => inspect_legacy_relay_file(paths),
         Err(err) => RelayConfigState::Invalid(format!(
             "cannot inspect {}: {err}",
             paths.relay_url_file.display()
@@ -1572,7 +1489,7 @@ pub fn write_relay_url_file(paths: &AlmaPaths, url: &str) -> Result<String> {
         &paths.relay_url_file,
         line.as_bytes(),
     )?;
-    remove_legacy_relay_files(paths)?;
+    remove_file_if_present(&paths.legacy_relay_url_file)?;
     Ok(valid)
 }
 
@@ -1869,7 +1786,7 @@ pub fn cmd_alma(action: Option<AlmaAction>) -> Result<i32> {
             let paths = AlmaPaths::from_env();
             if clear {
                 remove_file_if_present(&paths.relay_url_file)?;
-                remove_legacy_relay_files(&paths)?;
+                remove_file_if_present(&paths.legacy_relay_url_file)?;
                 u.print_ok("alma relay cleared", None);
                 return Ok(0);
             }
@@ -2398,76 +2315,19 @@ Paired devices:
             inspect_operator_relay_config(&paths),
             RelayConfigState::Invalid(_)
         ));
+        // Comment-only canonical file reports Absent when no legacy file exists.
+        fs::write(&paths.relay_url_file, "# comment only\n").unwrap();
+        assert_eq!(
+            inspect_operator_relay_config(&paths),
+            RelayConfigState::Absent
+        );
         fs::remove_file(&paths.relay_url_file).unwrap();
 
-        // Non-default XDG_CONFIG_HOME legacy file => LegacyUntrusted, removed on write.
-        let custom_xdg = base.join("custom-xdg");
-        let xdg_paths = AlmaPaths::from_home_with_xdg(&base, Some(&custom_xdg));
-        let xdg_legacy = xdg_paths
-            .xdg_legacy_relay_url_file
-            .clone()
-            .expect("custom XDG legacy path");
-        fs::create_dir_all(xdg_legacy.parent().unwrap()).unwrap();
-        fs::write(&xdg_legacy, "https://xdg-legacy.example.com\n").unwrap();
-        assert_eq!(
-            inspect_operator_relay_config(&xdg_paths),
-            RelayConfigState::LegacyUntrusted(xdg_legacy.clone())
-        );
-        write_relay_url_file(&xdg_paths, "https://canonical.example.com").unwrap();
-        assert!(!xdg_legacy.exists());
-        assert_eq!(
-            inspect_operator_relay_config(&xdg_paths),
-            RelayConfigState::Configured("https://canonical.example.com".to_string())
-        );
-
-        // Symlinked XDG_CONFIG_HOME pointing to canonical ~/.config must never delete
-        // the newly written canonical relay.url or classify it as LegacyUntrusted.
-        let alias_xdg = base.join("xdg-config-alias");
-        symlink(base.join(".config"), &alias_xdg).unwrap();
-        let alias_paths = AlmaPaths::from_home_with_xdg(&base, Some(&alias_xdg));
-        assert!(alias_paths.xdg_legacy_relay_url_file.is_none());
-        write_relay_url_file(&alias_paths, "https://alias.example.com/").unwrap();
-        assert!(alias_paths.relay_url_file.is_file());
-        assert_eq!(
-            inspect_operator_relay_config(&alias_paths),
-            RelayConfigState::Configured("https://alias.example.com".to_string())
-        );
-        // Comment-only canonical file under XDG alias must report Absent, not LegacyUntrusted.
-        fs::write(&alias_paths.relay_url_file, "# comment only\n").unwrap();
-        assert_eq!(
-            inspect_operator_relay_config(&alias_paths),
-            RelayConfigState::Absent
-        );
-        // Even if an AlmaPaths struct somehow carried the alias path directly, cleanup still skips it.
-        let mut forced_alias_paths = alias_paths.clone();
-        forced_alias_paths.xdg_legacy_relay_url_file =
-            Some(alias_xdg.join("dotfiles/alma/relay.url"));
-        write_relay_url_file(&forced_alias_paths, "https://alias2.example.com/").unwrap();
-        assert!(forced_alias_paths.relay_url_file.is_file());
-        assert_eq!(
-            inspect_operator_relay_config(&forced_alias_paths),
-            RelayConfigState::Configured("https://alias2.example.com".to_string())
-        );
-
-        // Hard-linked legacy XDG entry in a distinct directory is a separate directory entry:
-        // AlmaPaths must retain it so cleanup / `--clear` unlinks both entries completely.
-        fs::hard_link(&forced_alias_paths.relay_url_file, &xdg_legacy).unwrap();
-        let hardlink_paths = AlmaPaths::from_home_with_xdg(&base, Some(&custom_xdg));
-        assert_eq!(hardlink_paths.xdg_legacy_relay_url_file.as_deref(), Some(xdg_legacy.as_path()));
-        remove_legacy_relay_files(&hardlink_paths).unwrap();
-        assert!(!xdg_legacy.exists());
-        assert!(hardlink_paths.relay_url_file.is_file());
-        remove_file_if_present(&hardlink_paths.relay_url_file).unwrap();
-        assert_eq!(
-            inspect_operator_relay_config(&hardlink_paths),
-            RelayConfigState::Absent
-        );
-
         // Non-NotFound legacy stat error (ENOTDIR via regular file as parent) => Invalid.
-        fs::remove_dir_all(&xdg_paths.data_dir).unwrap();
-        fs::write(&xdg_paths.data_dir, "not-a-directory\n").unwrap();
+        fs::remove_dir_all(&paths.data_dir).unwrap();
+        fs::write(&paths.data_dir, "not-a-directory\n").unwrap();
         assert!(matches!(
-            inspect_operator_relay_config(&xdg_paths),
+            inspect_operator_relay_config(&paths),
             RelayConfigState::Invalid(_)
         ));
 

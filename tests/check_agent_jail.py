@@ -315,53 +315,6 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     )
     jail_mod = importlib.util.module_from_spec(jail_mod_spec)
     jail_mod_spec.loader.exec_module(jail_mod)
-    # Policy-aware --backend auto falls back to Landlock ABI v4+ when bwrap is setuid
-    # ONLY if the plan has no ro_overrides (.git/hooks, .git/config); otherwise it fails closed.
-    assert (
-        jail_mod.select_auto_backend(
-            {"blocked_tcp_ports": [23001], "ro_overrides": []},
-            has_bwrap=True,
-            is_setuid_bwrap=True,
-            ll_abi=4,
-        )
-        == "landlock"
-    )
-    assert (
-        jail_mod.select_auto_backend(
-            {"blocked_tcp_ports": [23001], "ro_overrides": [ws / ".git/hooks"]},
-            has_bwrap=True,
-            is_setuid_bwrap=True,
-            ll_abi=4,
-        )
-        is None
-    )
-    assert (
-        jail_mod.select_auto_backend(
-            {"blocked_tcp_ports": [23001], "ro_overrides": [ws / ".git/hooks"]},
-            has_bwrap=True,
-            is_setuid_bwrap=False,
-            ll_abi=4,
-        )
-        == "bwrap"
-    )
-    assert (
-        jail_mod.select_auto_backend(
-            {"blocked_tcp_ports": [23001], "ro_overrides": []},
-            has_bwrap=True,
-            is_setuid_bwrap=False,
-            ll_abi=3,
-        )
-        is None
-    )
-    assert (
-        jail_mod.select_auto_backend(
-            {"blocked_tcp_ports": [], "ro_overrides": [ws / ".git/hooks"]},
-            has_bwrap=True,
-            is_setuid_bwrap=True,
-            ll_abi=0,
-        )
-        == "bwrap"
-    )
     has_landlock_net = jail_mod.landlock_abi_version() >= 4
     if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and not has_landlock_net:
         raise AssertionError(
@@ -453,27 +406,56 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             assert_kernel_port_block("bwrap")
             print("ok       agent-jail live bwrap enforcement passed")
 
-        # 3. Live Landlock enforcement (when active in kernel).
-        # Landlock must fail closed on Git checkouts AND linked Git worktrees whose common
-        # Git directory holds hooks/config (even when common metadata lives under writable /tmp).
+        # 3. Validated linked Git worktree isolation + spoofed .git/commondir defense.
         wt_main = base / "wt-main-repo"
         (wt_main / ".git/hooks").mkdir(parents=True)
         (wt_main / ".git/hooks/pre-commit").write_text("#!/bin/sh\nexit 0\n")
         (wt_main / ".git/config").write_text("[core]\n\trepositoryformatversion = 0\n")
+        (wt_main / ".git/HEAD").write_text("ref: refs/heads/main\n")
+        (wt_main / ".git/objects").mkdir(parents=True, exist_ok=True)
+        (wt_main / ".git/refs/heads").mkdir(parents=True, exist_ok=True)
+        (wt_main / ".git/logs").mkdir(parents=True, exist_ok=True)
         (wt_main / ".git/worktrees/linked").mkdir(parents=True)
+        (wt_main / ".git/worktrees/linked/HEAD").write_text("ref: refs/heads/feat\n")
         (wt_main / ".git/worktrees/linked/commondir").write_text("../..\n")
         linked_wt = base / "linked-wt"
         linked_wt.mkdir()
         (linked_wt / ".git").write_text(f"gitdir: {wt_main / '.git/worktrees/linked'}\n")
+        (wt_main / ".git/worktrees/linked/gitdir").write_text(f"{linked_wt / '.git'}\n")
 
         wt_dry = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--dry-run", "--", "/bin/true", pass_workspace=False)
         assert wt_dry.returncode == 0, wt_dry.stderr
         wt_plan = json.loads(wt_dry.stdout)
+        assert str(wt_main / ".git/worktrees/linked") in wt_plan["rw_dirs"], wt_plan
+        assert str(wt_main / ".git/objects") in wt_plan["rw_dirs"], wt_plan
+        assert str(wt_main / ".git/refs") in wt_plan["rw_dirs"], wt_plan
+        assert str(wt_main / ".git/logs") in wt_plan["rw_dirs"], wt_plan
+        assert str(wt_main / ".git") not in wt_plan["rw_dirs"], (
+            f"full common .git dir must never be mounted RW: {wt_plan}"
+        )
         assert str(wt_main / ".git/hooks") in wt_plan["ro_overrides"], wt_plan
         assert str(wt_main / ".git/config") in wt_plan["ro_overrides"], wt_plan
 
-        ll_wt_refuse = run_jail("--workspace", str(linked_wt), "--backend", "landlock", "--", "/bin/true", pass_workspace=False)
-        assert ll_wt_refuse.returncode != 0, "landlock must fail closed on linked worktree with common .git hooks/config"
+        # Spoofed .git pointer or commondir targeting an arbitrary external host directory
+        # without a host-created bidirectional worktree handshake must NEVER be added to rw_dirs.
+        victim_dir = base / "victim-dir"
+        victim_dir.mkdir()
+        spoof_ws = base / "spoof-ws"
+        spoof_ws.mkdir()
+        (spoof_ws / ".git").write_text(f"gitdir: {victim_dir}\n")
+        spoof_dry1 = run_jail("--workspace", str(spoof_ws), "--backend", "bwrap", "--dry-run", "--", "/bin/true", pass_workspace=False)
+        assert spoof_dry1.returncode == 0, spoof_dry1.stderr
+        assert str(victim_dir) not in json.loads(spoof_dry1.stdout)["rw_dirs"], spoof_dry1.stdout
+
+        (spoof_ws / ".fakegit").mkdir()
+        (spoof_ws / ".fakegit/HEAD").write_text("ref: refs/heads/main\n")
+        (spoof_ws / ".fakegit/commondir").write_text(f"{victim_dir}\n")
+        (spoof_ws / ".fakegit/gitdir").write_text(f"{spoof_ws / '.git'}\n")
+        (spoof_ws / ".git").write_text(f"gitdir: {spoof_ws / '.fakegit'}\n")
+        spoof_dry2 = run_jail("--workspace", str(spoof_ws), "--backend", "bwrap", "--dry-run", "--", "/bin/true", pass_workspace=False)
+        assert spoof_dry2.returncode == 0, spoof_dry2.stderr
+        assert str(victim_dir) not in json.loads(spoof_dry2.stdout)["rw_dirs"], spoof_dry2.stdout
+
         if bwrap_ok:
             r = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--", "/bin/sh", "-c", "echo ok > wt_ok.txt", pass_workspace=False)
             assert r.returncode == 0 and (linked_wt / "wt_ok.txt").read_text() == "ok\n", r
@@ -482,12 +464,9 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             r = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {wt_main / '.git/config'}", pass_workspace=False)
             assert r.returncode != 0, "bwrap allowed write to linked worktree common .git/config"
 
-        ll_git_refuse = run_jail("--backend", "landlock", "--", "/bin/true")
-        assert ll_git_refuse.returncode != 0, "landlock must fail closed when ro_overrides (.git) are required"
-        assert "ro_overrides" in ll_git_refuse.stderr or ".git" in ll_git_refuse.stderr, ll_git_refuse
-
+        # 4. Live Landlock enforcement (rootless fallback when bwrap is unavailable, including inside Git repos).
         def run_ll(*args):
-            return run_jail("--workspace", str(alt_ws), "--backend", "landlock", *args, pass_workspace=False)
+            return run_jail("--backend", "landlock", *args)
 
         probe_ll = run_ll("--", "/bin/true")
         if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and probe_ll.returncode != 0:
@@ -504,7 +483,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             r = run_ll("--", "/bin/cat", str(home / ".ssh/id_ed25519.pub"))
             assert r.returncode == 0 and "AAAAC3PUBLIC" in r.stdout, r
             r = run_ll("--", "/bin/sh", "-c", "echo ll > ll.txt")
-            assert r.returncode == 0 and (alt_ws / "ll.txt").read_text() == "ll\n", r
+            assert r.returncode == 0 and (ws / "ll.txt").read_text() == "ll\n", r
             r = run_ll("--", "/bin/sh", "-c", f"echo bad > {home / 'outside.txt'}")
             assert r.returncode != 0, "landlock allowed write outside workspace"
             # Agent profile allows own auth while still blocking other agent auth under Landlock.
@@ -512,7 +491,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             assert r.returncode == 0 and "CODEX_AUTH" in r.stdout, r
             r = run_ll("--agent", "codex", "--", "/bin/cat", str(home / ".pi/agent/auth.json"))
             assert r.returncode != 0 and "PI_AUTH" not in r.stdout, r
-            assert_kernel_port_block("landlock", workspace_dir=alt_ws)
+            assert_kernel_port_block("landlock")
             print("ok       agent-jail live Landlock enforcement passed")
     finally:
         if blocked_srv is not None:
@@ -866,87 +845,40 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         assert ext_accepted == [True], ext_accepted
         assert (home / ".local/share/dotfiles/alma/highfd.ok").read_text() == "HERDR_TMP_OK"
 
-        # Resolved secret targets outside BOTH $HOME and tmpfs-covered roots (including
-        # nested symlinks inside a symlinked masked directory) must be masked, while
-        # un-inspectable directory layouts, dangling external targets, and targets overlapping
-        # writable ALMA_DATA_DIR must fail closed.
-        def find_external_dir_with_nested_symlink():
-            doc_root = Path("/usr/share/doc")
-            if not doc_root.is_dir():
-                return None, None
-            for entry in sorted(doc_root.iterdir()):
-                if not entry.is_dir() or entry.is_symlink():
-                    continue
-                nested_target = None
-                ok = True
-                try:
-                    for root_s, dnames, fnames in os.walk(entry, followlinks=False):
-                        rp = Path(root_s)
-                        for nm in [*dnames, *fnames]:
-                            cand = rp / nm
-                            if cand.is_symlink():
-                                real = Path(os.path.realpath(cand))
-                                if not real.exists() or not real.is_file():
-                                    ok = False
-                                    break
-                                if nested_target is None and not str(real).startswith(str(entry) + "/"):
-                                    nested_target = real
-                            elif cand.is_dir():
-                                os.listdir(cand)
-                        if not ok:
-                            break
-                except OSError:
-                    ok = False
-                if ok and nested_target is not None:
-                    return entry, nested_target
-            return None, None
-
-        ext_host_dir, ext_nested_file = find_external_dir_with_nested_symlink()
-        assert ext_host_dir is not None and ext_nested_file is not None, (
-            "no fully readable /usr/share/doc/<pkg> with external file symlink found"
-        )
-        ext_host_file = Path("/etc/os-release")
-        assert ext_host_file.is_file() and ext_host_file.read_text(encoding="utf-8").strip() != ""
+        # Configured policy secrets must reside strictly inside $HOME and never overlap
+        # writable ALMA_DATA_DIR: external symlinks (live or dangling) fail closed.
         saved_secrets = base / "saved-secrets-dir"
         orig_secrets = home / ".secrets"
         orig_netrc = home / ".netrc"
         orig_secrets.rename(saved_secrets)
-        unreadable_dir = base / "unreadable-secret-dir"
-        unreadable_dir.mkdir()
+        ext_secret_dir = base / "ext-secret-dir"
+        ext_secret_dir.mkdir()
         try:
-            orig_secrets.symlink_to(ext_host_dir)
-            orig_netrc.symlink_to(ext_host_file)
-            ext_probe_bin = home / ".local/opt/dotfiles/alma-server/current/bin/alma-server"
-            ext_probe_bin.write_text(
-                f"#!{sys.executable}\n"
-                "import errno, json, os\n"
-                "from pathlib import Path\n"
-                "def read_masked(p):\n"
-                "    try:\n"
-                "        return Path(p).read_bytes().decode('utf-8', errors='replace')\n"
-                "    except OSError as e:\n"
-                "        assert e.errno == errno.EACCES, (p, e)\n"
-                "        return 'EACCES'\n"
-                f"print(json.dumps({{'dir_entries': os.listdir({str(ext_host_dir)!r}), "
-                f"'nested_text': read_masked({str(ext_nested_file)!r}), "
-                f"'file_text': read_masked({str(ext_host_file)!r})}}))\n"
-            )
-            ext_probe_bin.chmod(0o755)
-            ext_res = subprocess.run(
-                [sys.executable, str(ALMA_SANDBOX)],
+            # 1) Live external file symlink outside $HOME fails closed.
+            orig_netrc.symlink_to(Path("/etc/os-release"))
+            ext_file_res = subprocess.run(
+                [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
                 env=alma_env,
                 text=True,
                 capture_output=True,
                 check=False,
             )
-            assert ext_res.returncode == 0, ext_res.stderr
-            ext_obs = json.loads(ext_res.stdout)
-            assert ext_obs["dir_entries"] == [], ext_obs
-            assert ext_obs["nested_text"] in ("", "EACCES"), ext_obs
-            assert ext_obs["file_text"] in ("", "EACCES"), ext_obs
+            assert ext_file_res.returncode != 0, ext_file_res
+            orig_netrc.unlink()
 
-            # A dangling symlink resolving outside $HOME and tmpfs-covered roots must fail closed.
+            # 2) Live external directory symlink outside $HOME fails closed.
+            orig_secrets.symlink_to(ext_secret_dir)
+            ext_dir_res = subprocess.run(
+                [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
+                env=alma_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert ext_dir_res.returncode != 0, ext_dir_res
             orig_secrets.unlink()
+
+            # 3) Dangling external symlink fails closed.
             orig_secrets.symlink_to(Path("/srv/nonexistent-alma-vault-check"))
             dangling_res = subprocess.run(
                 [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
@@ -956,40 +888,9 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
                 check=False,
             )
             assert dangling_res.returncode != 0, dangling_res
-
-            # An un-inspectable symlinked secret directory (mode 0000) AND a listable-but-non-searchable
-            # directory (mode 0400 containing a nested external symlink) must both fail closed.
             orig_secrets.unlink()
-            unreadable_dir.chmod(0o000)
-            orig_secrets.symlink_to(unreadable_dir)
-            unreadable_res = subprocess.run(
-                [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
-                env=alma_env,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            assert unreadable_res.returncode != 0, unreadable_res
-            unreadable_dir.chmod(0o700)
 
-            (unreadable_dir / "nested-cred").symlink_to(ext_host_file)
-            unreadable_dir.chmod(0o400)
-            mode0400_res = subprocess.run(
-                [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
-                env=alma_env,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            assert mode0400_res.returncode != 0, (
-                "listable non-searchable (mode 0400) secret directory with nested link must fail closed"
-            )
-            unreadable_dir.chmod(0o700)
-            (unreadable_dir / "nested-cred").unlink()
-
-            # A protected secret resolving inside writable ALMA_DATA_DIR must fail closed.
-            orig_secrets.unlink()
-            orig_netrc.unlink()
+            # 4) Protected secret resolving inside writable ALMA_DATA_DIR fails closed.
             alma_leak = home / ".local/share/dotfiles/alma/leak.json"
             alma_leak.write_text('{"secret":true}\n')
             orig_netrc.symlink_to(alma_leak)
@@ -1003,7 +904,6 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             assert overlap_res.returncode != 0, overlap_res
             alma_leak.unlink()
         finally:
-            unreadable_dir.chmod(0o700)
             if orig_secrets.is_symlink():
                 orig_secrets.unlink()
             if orig_netrc.is_symlink():

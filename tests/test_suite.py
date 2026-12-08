@@ -292,15 +292,14 @@ class ChezmoiChecks(unittest.TestCase):
             self.assertNotIn("disabled retired dotfiles ssh listener", laptop_rendered)
 
             # Verify laptop manifest includes deterministic `# logind-sha256:` matching doctor.rs,
-            # that the pre-install working manifest on a fresh host initializes from the existing
-            # manifest (never claiming un-installed desired paths before installation), that each
-            # installed file is recorded immediately so a mid-run failure (e.g. `systemctl daemon-reload`)
-            # preserves ownership for later deselection/pruning, and that retiring a logind drop-in retries SIGHUP.
-            self.assertIn("printf '# logind-sha256: pending\\n'", laptop_rendered)
-            self.assertIn("record_manifest_add '/etc/systemd/logind.conf.d/10-dotfiles-lid.conf'", laptop_rendered)
+            # Verify the pending manifest is written after file installation and BEFORE
+            # `systemctl daemon-reload` / `SIGHUP` so a daemon-reload or HUP failure still
+            # preserves ownership and triggers HUP retry on the next run.
+            self.assertIn("DOTFILES_PENDING_MANIFEST_EOF", laptop_rendered)
+            self.assertIn("# logind-sha256: pending\n", laptop_rendered)
             self.assertLess(
-                laptop_rendered.index("printf '# logind-sha256: pending\\n'"),
-                laptop_rendered.index("record_manifest_add '/etc/systemd/logind.conf.d/10-dotfiles-lid.conf'"),
+                laptop_rendered.index("DOTFILES_PENDING_MANIFEST_EOF"),
+                laptop_rendered.index("sudo -n systemctl daemon-reload"),
             )
 
             # Live mid-run crash test: execute laptop_rendered up to a failing `systemctl daemon-reload`,
@@ -332,6 +331,8 @@ class ChezmoiChecks(unittest.TestCase):
             real_install = shutil.which("install") or "/usr/bin/install"
             real_rm = shutil.which("rm") or "/bin/rm"
             real_rmdir = shutil.which("rmdir") or "/bin/rmdir"
+            real_mktemp = shutil.which("mktemp") or "/usr/bin/mktemp"
+            real_mv = shutil.which("mv") or "/bin/mv"
             (crash_stub / "sudo").write_text(
                 "#!/bin/sh\n"
                 'if [ "$1" = "-n" ]; then shift; fi\n'
@@ -372,10 +373,51 @@ class ChezmoiChecks(unittest.TestCase):
                 '  # shellcheck disable=SC2086\n'
                 '  exec "$bin" $flags "$last"\n'
                 "fi\n"
-                'exec "$@"\n',
+                'if [ "$1" = "mktemp" ]; then\n'
+                '  shift\n'
+                f'  case "$1" in\n'
+                f'    {str(root)}/*|{str(crash_root)}/*) exec {real_mktemp!r} "$1" ;;\n'
+                '    *) echo "unexpected sudo mktemp path: $1" >&2; exit 99 ;;\n'
+                '  esac\n'
+                'fi\n'
+                'if [ "$1" = "mv" ]; then\n'
+                '  shift\n'
+                '  for a in "$@"; do\n'
+                '    case "$a" in\n'
+                f'      -*|{str(root)}/*|{str(crash_root)}/*) ;;\n'
+                '      *) echo "unexpected sudo mv path: $a" >&2; exit 99 ;;\n'
+                '    esac\n'
+                '  done\n'
+                f'  exec {real_mv!r} "$@"\n'
+                'fi\n'
+                'case "$1" in\n'
+                f'  systemctl|sysctl|udevadm|dpkg-query|nmcli|keyd|keyd.rvaiya|apt-get|dnf|pacman|zypper)\n'
+                f'    cmd="$1"; shift; exec {str(crash_stub)!r}/"$cmd" "$@" ;;\n'
+                '  env)\n'
+                '    shift\n'
+                '    while [ $# -gt 0 ]; do\n'
+                '      case "$1" in\n'
+                '        *=*) shift ;;\n'
+                '        *) break ;;\n'
+                '      esac\n'
+                '    done\n'
+                '    case "$1" in\n'
+                '      apt-get|dnf|pacman|zypper) exit 0 ;;\n'
+                '      *) echo "unexpected sudo env command: $*" >&2; exit 99 ;;\n'
+                '    esac\n'
+                '    ;;\n'
+                '  */sshd|sshd)\n'
+                '    if [ "${2:-}" = "-t" ]; then exit 0; fi\n'
+                '    echo "unexpected sudo sshd command: $*" >&2; exit 99 ;;\n'
+                '  *)\n'
+                '    echo "unexpected sudo command: $*" >&2; exit 99 ;;\n'
+                'esac\n',
                 encoding="utf-8",
             )
             (crash_stub / "sudo").chmod(0o755)
+            for noop_cmd in ("apt-get", "dnf", "pacman", "zypper", "nmcli", "keyd", "keyd.rvaiya"):
+                (crash_stub / noop_cmd).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                (crash_stub / noop_cmd).chmod(0o755)
             (crash_stub / "dpkg-query").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
             (crash_stub / "dpkg-query").chmod(0o755)
             (crash_stub / "sysctl").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -431,7 +473,7 @@ class ChezmoiChecks(unittest.TestCase):
             subprocess.run(["shellcheck", "--severity=warning", "-"], input=deselect_rendered, text=True, check=True)
             self.assertIn("sudo -n mv -fT", deselect_rendered)
             self.assertIn("sudo -n rm -f '/etc/systemd/logind.conf.d/10-dotfiles-lid.conf'", deselect_rendered)
-            self.assertIn("record_manifest_remove '/etc/systemd/logind.conf.d/10-dotfiles-lid.conf'", deselect_rendered)
+            self.assertIn("DOTFILES_PENDING_MANIFEST_EOF", deselect_rendered)
             self.assertIn("sudo -n systemctl kill --kill-who=main -s HUP systemd-logind.service", deselect_rendered)
 
             # Execute deselection live against crash_root and verify removal, HUP, and converged manifest.
@@ -510,8 +552,8 @@ class ChezmoiChecks(unittest.TestCase):
                 logind_retry_rendered,
             )
 
-            # Repairing on-disk drift of an already-converged logind drop-in must write
-            # `# logind-sha256: pending` BEFORE installing/HUP so a failed HUP retries.
+            # Repairing on-disk drift of an already-converged logind drop-in must install the
+            # file, then write `# logind-sha256: pending` BEFORE HUP so a failed HUP retries.
             converged_manifest = root / "laptop-converged-manifest"
             converged_manifest.write_text(m_man.group(1) + "\n", encoding="utf-8")
             converged_manifest.chmod(0o644)
@@ -544,8 +586,8 @@ class ChezmoiChecks(unittest.TestCase):
             idx_hup = drift_rendered.index("sudo -n systemctl kill --kill-who=main -s HUP systemd-logind.service")
             idx_final = drift_rendered.index(f"# logind-sha256: {expected_logind_sha}")
             self.assertTrue(
-                idx_pending < idx_install_lid < idx_hup < idx_final,
-                (idx_pending, idx_install_lid, idx_hup, idx_final),
+                idx_install_lid < idx_pending < idx_hup < idx_final,
+                (idx_install_lid, idx_pending, idx_hup, idx_final),
             )
 
             # Re-rendering after the file was repaired on disk while manifest still says

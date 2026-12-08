@@ -16,7 +16,9 @@ Enforces the secret-protection policy declared in .chezmoidata/policy.toml
 Backends:
   bwrap     Linux bubblewrap mount namespace (default when available and permitted)
   landlock  Linux Landlock LSM (ABI v1+, rootless fallback for HPC login nodes
-            where unprivileged user namespaces are disabled)
+            where unprivileged user namespaces are disabled; enforces RO /, RW
+            workspace, secret denial, and ABI v4+ TCP port blocks, while
+            negative mount overrides like .git/hooks require bwrap)
 """
 
 import argparse
@@ -25,6 +27,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -262,41 +265,99 @@ def detect_agent(cmd, explicit):
     return AGENT_ALIASES.get(Path(cmd[0]).name.lower())
 
 
+def _is_within(path, root):
+    return path == root or str(path).startswith(str(root) + os.sep)
+
+
 def resolve_git_dir(workspace):
-    dot_git = workspace / ".git"
-    if dot_git.is_dir():
-        return dot_git
-    if dot_git.is_file():
-        try:
-            first = dot_git.read_text(encoding="utf-8").strip()
-            if first.startswith("gitdir:"):
-                target = Path(first.split(":", 1)[1].strip())
-                if not target.is_absolute():
-                    target = (workspace / target).resolve()
-                return target
-        except OSError:
-            pass
-    return None
+    return resolve_git_dirs(workspace)[0]
 
 
 def resolve_git_dirs(workspace):
-    """Return `(git_dir, common_dir)` for standard repos and linked Git worktrees."""
-    git_dir = resolve_git_dir(workspace)
-    if not git_dir or not git_dir.is_dir():
+    """Return validated `(git_dir, common_dir)` for standard repos and linked Git worktrees.
+
+    External linked worktrees are accepted ONLY when the host-created bidirectional
+    handshake holds (`<common>/worktrees/<name>/gitdir` points back to `<workspace>/.git`),
+    so an untrusted repository cannot trick agent-jail into bind-mounting arbitrary host dirs.
+    """
+    workspace = workspace.resolve()
+    dot_git = workspace / ".git"
+    try:
+        st_dot = os.lstat(dot_git)
+    except OSError:
         return None, None
-    common_dir = git_dir
-    commondir_file = git_dir / "commondir"
-    if commondir_file.is_file():
+    if stat.S_ISLNK(st_dot.st_mode):
+        return None, None
+    if stat.S_ISDIR(st_dot.st_mode):
+        return dot_git, dot_git
+    if not stat.S_ISREG(st_dot.st_mode):
+        return None, None
+
+    try:
+        first = dot_git.read_text(encoding="utf-8").splitlines()[0].strip()
+    except (OSError, IndexError):
+        return None, None
+    if not first.startswith("gitdir:"):
+        return None, None
+    raw_target = first.split(":", 1)[1].strip()
+    if not raw_target:
+        return None, None
+    raw_path = Path(raw_target)
+    cand_input = raw_path if raw_path.is_absolute() else (workspace / raw_path)
+    try:
+        cand_git = Path(os.path.realpath(cand_input, strict=True))
+    except OSError:
+        return None, None
+    if not cand_git.is_dir():
+        return None, None
+
+    if _is_within(cand_git, workspace):
+        commondir_file = cand_git / "commondir"
         try:
-            rel = commondir_file.read_text(encoding="utf-8").strip()
-            if rel:
-                cand = Path(rel)
-                cand = cand.resolve() if cand.is_absolute() else (git_dir / cand).resolve()
-                if cand.is_dir():
-                    common_dir = cand
+            if stat.S_ISREG(os.lstat(commondir_file).st_mode):
+                rel = commondir_file.read_text(encoding="utf-8").strip()
+                if rel:
+                    rel_path = Path(rel)
+                    c_in = rel_path if rel_path.is_absolute() else (cand_git / rel_path)
+                    cand_common = Path(os.path.realpath(c_in, strict=True))
+                    if cand_common.is_dir() and _is_within(cand_common, workspace):
+                        return cand_git, cand_common
         except OSError:
             pass
-    return git_dir, common_dir
+        return cand_git, cand_git
+
+    # External linked Git worktree: verify all 4 bidirectional worktree invariants.
+    try:
+        commondir_file = cand_git / "commondir"
+        if not stat.S_ISREG(os.lstat(commondir_file).st_mode):
+            return None, None
+        rel = commondir_file.read_text(encoding="utf-8").strip()
+        if not rel:
+            return None, None
+        rel_path = Path(rel)
+        c_in = rel_path if rel_path.is_absolute() else (cand_git / rel_path)
+        cand_common = Path(os.path.realpath(c_in, strict=True))
+        if not cand_common.is_dir():
+            return None, None
+        if cand_git.parent != cand_common / "worktrees":
+            return None, None
+        if not (cand_common / "HEAD").is_file() or not (cand_git / "HEAD").is_file():
+            return None, None
+        backptr_file = cand_git / "gitdir"
+        if not stat.S_ISREG(os.lstat(backptr_file).st_mode):
+            return None, None
+        back_raw = backptr_file.read_text(encoding="utf-8").strip()
+        if not back_raw:
+            return None, None
+        back_path = Path(back_raw)
+        b_in = back_path if back_path.is_absolute() else (cand_git / back_path)
+        back_real = Path(os.path.realpath(b_in, strict=True))
+        dot_git_real = Path(os.path.realpath(dot_git, strict=True))
+        if back_real != dot_git_real:
+            return None, None
+    except OSError:
+        return None, None
+    return cand_git, cand_common
 
 
 def collect_plan(home, workspace, extra_rw, agent, policy, mask_gh=False):
@@ -333,13 +394,16 @@ def collect_plan(home, workspace, extra_rw, agent, policy, mask_gh=False):
     ro_overrides = []
     git_dir, git_common_dir = resolve_git_dirs(workspace)
     if git_dir and git_dir.is_dir():
-        if git_dir != workspace / ".git":
-            # Git worktree: the shared/per-worktree gitdirs sit outside workspace;
-            # allow git metadata writes there while locking hooks/config read-only.
+        if not _is_within(git_dir, workspace):
+            # Validated linked Git worktree: mount the per-worktree gitdir and ONLY
+            # shared writable metadata subtrees (never the full common dir, keeping
+            # common hooks/config/HEAD/index and sibling worktrees read-only).
+            rw_dirs.append(git_dir)
             if git_common_dir and git_common_dir.is_dir():
-                rw_dirs.append(git_common_dir)
-            if not git_common_dir or not str(git_dir).startswith(str(git_common_dir) + os.sep):
-                rw_dirs.append(git_dir)
+                for sub in ("objects", "refs", "logs"):
+                    sub_dir = git_common_dir / sub
+                    if sub_dir.is_dir() and not sub_dir.is_symlink():
+                        rw_dirs.append(sub_dir)
         git_meta_dirs = [git_dir]
         if git_common_dir and git_common_dir != git_dir:
             git_meta_dirs.append(git_common_dir)
@@ -475,33 +539,6 @@ def build_bwrap_argv(plan, cmd, env):
 
     argv.extend(["--chdir", str(plan["workspace"]), "--", *cmd])
     return argv
-
-
-def bwrap_is_setuid(bwrap_bin=None):
-    target = bwrap_bin or shutil.which("bwrap")
-    if not target:
-        return False
-    try:
-        return bool(os.stat(target).st_mode & 0o4000)
-    except OSError:
-        return True
-
-
-def select_auto_backend(plan, has_bwrap=None, is_setuid_bwrap=None, ll_abi=None):
-    """Choose the best policy-compatible sandbox backend for --backend auto."""
-    need_net = bool(plan.get("blocked_tcp_ports"))
-    need_ro_overrides = bool(plan.get("ro_overrides"))
-    bwrap_ok = bwrap_available() if has_bwrap is None else bool(has_bwrap)
-    setuid_bwrap = bwrap_is_setuid() if is_setuid_bwrap is None else bool(is_setuid_bwrap)
-    abi = landlock_abi_version() if ll_abi is None else int(ll_abi)
-
-    if bwrap_ok and (not need_net or (not setuid_bwrap and abi >= 4)):
-        return "bwrap"
-    # Landlock rules are strictly additive across ancestor subtrees and cannot
-    # protect read-only overrides (.git/hooks, .git/config) inside a writable workspace.
-    if not need_ro_overrides and abi >= (4 if need_net else 1):
-        return "landlock"
-    return None
 
 
 def bwrap_available():
@@ -706,12 +743,6 @@ def apply_landlock_and_exec(plan, cmd, env):
     rw_dir_access = handled
     rw_file_access = LL_EXECUTE | LL_READ_FILE | LL_WRITE_FILE | (LL_TRUNCATE if abi >= 3 else 0)
 
-    if plan.get("ro_overrides"):
-        raise RuntimeError(
-            "Landlock backend cannot enforce read-only Git overrides "
-            f"({', '.join(str(p) for p in plan['ro_overrides'])}) inside a writable workspace; "
-            "use non-setuid bwrap"
-        )
     blocked_ports = plan.get("blocked_tcp_ports") or []
     if blocked_ports and abi < 4:
         raise RuntimeError(
@@ -863,29 +894,16 @@ def main():
 
     backend = args.backend
     if backend == "auto":
-        selected = select_auto_backend(plan)
-        if selected is not None:
-            backend = selected
+        if bwrap_available():
+            backend = "bwrap"
+        elif landlock_abi_version() >= (4 if plan["blocked_tcp_ports"] else 1):
+            backend = "landlock"
         else:
-            if plan.get("ro_overrides"):
+            if plan["blocked_tcp_ports"]:
                 sys.stderr.write(
-                    "agent-jail: error: no policy-compatible sandbox backend is available "
-                    "to enforce read-only Git overrides (.git/hooks, .git/config)"
-                    + (
-                        f" and TCP port blocks {plan['blocked_tcp_ports']} "
-                        if plan["blocked_tcp_ports"]
-                        else " "
-                    )
-                    + "(requires non-setuid bwrap"
-                    + (" + Landlock ABI v4+" if plan["blocked_tcp_ports"] else "")
-                    + "; bypass with DOTFILES_NO_JAIL=1 or unjail)\n"
-                )
-            elif plan["blocked_tcp_ports"]:
-                sys.stderr.write(
-                    "agent-jail: error: no policy-compatible sandbox backend is available "
-                    f"to block TCP ports {plan['blocked_tcp_ports']} "
-                    "(requires non-setuid bwrap + Landlock ABI v4+, or Landlock ABI v4+; "
-                    "bypass with DOTFILES_NO_JAIL=1 or unjail)\n"
+                    "agent-jail: error: neither bwrap nor Linux Landlock ABI v4+ "
+                    f"(required to block TCP ports {plan['blocked_tcp_ports']}) is available "
+                    "(bypass with DOTFILES_NO_JAIL=1 or unjail)\n"
                 )
             else:
                 sys.stderr.write(
