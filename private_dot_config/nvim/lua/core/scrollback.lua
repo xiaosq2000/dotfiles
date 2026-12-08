@@ -1,12 +1,13 @@
---- Lightweight pane-scoped scrollback pager for Herdr popups.
+--- Lightweight unified scrollback pager for Herdr and Kitty overlays.
 --- Renders unwrapped ANSI output onto a normal read-only scratch buffer using
 --- extmarks so truecolor/256-color styling survives while visual yanks copy
 --- intact logical lines without terminal-width truncation.
 local env = require("core.env")
+local herdr_clipboard = require("core.herdr_clipboard")
 
 local M = {}
 
-local NS = vim.api.nvim_create_namespace("user.herdr_scrollback")
+local NS = vim.api.nvim_create_namespace("user.dotfiles_scrollback")
 local MAX_HL_GROUPS = 1024
 M.MAX_HL_GROUPS = MAX_HL_GROUPS
 
@@ -405,47 +406,52 @@ function M.parse_ansi_lines(raw_lines)
 	return plain_lines, all_spans
 end
 
-local function is_remote_clipboard()
-	return vim.env.HERDR_SCROLLBACK_OSC52 == "1"
-		or vim.env.SSH_CONNECTION ~= nil
-		or vim.env.SSH_TTY ~= nil
-		or (vim.env.WAYLAND_DISPLAY == nil and vim.env.DISPLAY == nil)
-end
-
-local function emit_osc52(lines)
-	local ok, osc52 = pcall(require, "vim.ui.clipboard.osc52")
-	if not ok or not osc52 or not osc52.copy then
-		return false
+local function active_backend()
+	if env.kitty_scrollback or vim.env.DOTFILES_SCROLLBACK_BACKEND == "kitty" then
+		return "kitty"
 	end
-	return pcall(osc52.copy("+"), lines)
+	return "herdr"
 end
 
---- Copy text to one clipboard transport (falling back to the other on failure).
+--- Copy text to the active clipboard transport:
+--- - Herdr backend: always OSC 52 (unless HERDR_SCROLLBACK_OSC52=0) so Herdr
+---   forwards it to whichever client is currently attached (local or remote).
+--- - Kitty backend: local system clipboard first (falling back to OSC 52).
 ---@param text string
 ---@return boolean ok, boolean used_osc52
 function M.copy_text(text)
 	local lines = vim.split(text, "\n", { plain = true })
 	pcall(vim.fn.setreg, '"', text, "v")
 
-	if is_remote_clipboard() then
-		local sent = emit_osc52(lines)
+	local backend = active_backend()
+	if backend == "kitty" then
+		if vim.fn.has("clipboard") == 1 then
+			local ok_call, ret = pcall(vim.fn.setreg, "+", text, "v")
+			if ok_call and ret == 0 then
+				return true, false
+			end
+		end
+		local sent = herdr_clipboard.emit_osc52(lines)
 		return sent, sent
 	end
 
-	if vim.fn.has("clipboard") == 1 then
-		local ok_call, ret = pcall(vim.fn.setreg, "+", text, "v")
-		if ok_call and ret == 0 then
-			return true, false
+	if vim.env.HERDR_SCROLLBACK_OSC52 == "0" then
+		if vim.fn.has("clipboard") == 1 then
+			local ok_call, ret = pcall(vim.fn.setreg, "+", text, "v")
+			if ok_call and ret == 0 then
+				return true, false
+			end
 		end
+		return false, false
 	end
 
-	local sent = emit_osc52(lines)
+	local sent = herdr_clipboard.emit_osc52(lines)
 	return sent, sent
 end
 
 local function close_after_copy(used_osc52)
 	if used_osc52 then
-		-- Give OSC 52 bytes a brief tick to flush through Herdr before closing the popup.
+		-- Give OSC 52 bytes a brief tick to flush through Herdr before closing the overlay.
 		vim.defer_fn(function()
 			vim.cmd("qa!")
 		end, 20)
@@ -539,7 +545,29 @@ local function send_via_socket(sock_path, pane_id, text)
 	return ok_resp, err_msg
 end
 
---- Safely send single-line text to the active Herdr pane via Unix socket JSON-RPC.
+local function send_to_kitty_window(text)
+	local win_id = vim.env.DOTFILES_SCROLLBACK_KITTY_WINDOW_ID
+	local match = (win_id and win_id ~= "") and ("id:" .. win_id) or "state:overlay_parent"
+	local cmd = { "kitten", "@" }
+	local sock = vim.env.KITTY_LISTEN_ON
+	if sock and sock ~= "" then
+		table.insert(cmd, "--to")
+		table.insert(cmd, sock)
+	end
+	table.insert(cmd, "send-text")
+	table.insert(cmd, "--match")
+	table.insert(cmd, match)
+	table.insert(cmd, "--stdin")
+	table.insert(cmd, "--bracketed-paste=auto")
+	local res = vim.system(cmd, { stdin = text }):wait(3000)
+	if res.code ~= 0 then
+		vim.notify("Kitty send-text failed: " .. vim.trim(res.stderr or ""), vim.log.levels.ERROR)
+		return false
+	end
+	return true
+end
+
+--- Safely send single-line text back to the source Herdr pane or Kitty window.
 --- Multiline or control-containing text is routed to the clipboard instead so raw
 --- PTY bytes cannot execute commands at a shell prompt.
 ---@param text string
@@ -563,6 +591,10 @@ function M.send_to_active_pane(text)
 			)
 		end
 		return false
+	end
+
+	if active_backend() == "kitty" then
+		return send_to_kitty_window(text)
 	end
 
 	local pane_id = vim.env.HERDR_SCROLLBACK_PANE_ID or vim.env.HERDR_ACTIVE_PANE_ID
@@ -715,7 +747,8 @@ local function deep_reload(buf)
 end
 
 function M.open()
-	local file = vim.env.HERDR_SCROLLBACK_FILE
+	local backend = active_backend()
+	local file = vim.env.DOTFILES_SCROLLBACK_FILE or vim.env.HERDR_SCROLLBACK_FILE
 	local raw_lines = {}
 	if file and file ~= "" and vim.uv.fs_stat(file) then
 		raw_lines = vim.fn.readfile(file)
@@ -726,10 +759,15 @@ function M.open()
 	vim.bo[buf].bufhidden = "wipe"
 	vim.bo[buf].swapfile = false
 	vim.bo[buf].undolevels = -1
-	vim.bo[buf].filetype = "herdr_scrollback"
+	vim.bo[buf].filetype = "dotfiles_scrollback"
 
-	local pane_id = vim.env.HERDR_SCROLLBACK_PANE_ID or ""
-	pcall(vim.api.nvim_buf_set_name, buf, "herdr://scrollback/" .. pane_id)
+	if backend == "kitty" then
+		local win_id = vim.env.DOTFILES_SCROLLBACK_KITTY_WINDOW_ID or ""
+		pcall(vim.api.nvim_buf_set_name, buf, "kitty://scrollback/" .. win_id)
+	else
+		local pane_id = vim.env.HERDR_SCROLLBACK_PANE_ID or ""
+		pcall(vim.api.nvim_buf_set_name, buf, "herdr://scrollback/" .. pane_id)
+	end
 
 	vim.wo.number = false
 	vim.wo.relativenumber = false
@@ -742,8 +780,13 @@ function M.open()
 	vim.wo.scrolloff = 2
 	vim.o.ignorecase = true
 	vim.o.smartcase = true
-	vim.wo.winbar =
-		"%#Comment# y/<CR>: copy & quit  ·  p: paste to pane  ·  s: flash  ·  f/F: hints copy/paste  ·  R: deep reload  ·  q: quit %*"
+	if backend == "kitty" then
+		vim.wo.winbar =
+			"%#Comment# y/<CR>: copy & quit  ·  p: paste to window  ·  s: flash  ·  f/F: hints copy/paste  ·  q: quit %*"
+	else
+		vim.wo.winbar =
+			"%#Comment# y/<CR>: copy & quit  ·  p: paste to pane  ·  s: flash  ·  f/F: hints copy/paste  ·  R: deep reload  ·  q: quit %*"
+	end
 
 	populate_buffer(buf, raw_lines)
 
@@ -764,7 +807,7 @@ function M.open()
 		if text ~= "" and M.send_to_active_pane(text) then
 			vim.cmd("qa!")
 		end
-	end, "Paste single-line selection into active Herdr pane and close")
+	end, "Paste single-line selection into source terminal and close")
 
 	bmap("n", "yy", function()
 		copy_and_close(vim.api.nvim_get_current_line())
@@ -787,13 +830,15 @@ function M.open()
 
 	bmap("n", "F", function()
 		hints_pick(buf, "paste")
-	end, "Flash hints: paste URL, path, or commit hash to pane")
+	end, "Flash hints: paste URL, path, or commit hash to terminal")
 
-	bmap("n", "R", function()
-		deep_reload(buf)
-	end, "Deep plain-text reload (scrolls idle full-screen agents)")
+	if backend == "herdr" then
+		bmap("n", "R", function()
+			deep_reload(buf)
+		end, "Deep plain-text reload (scrolls idle full-screen agents)")
+	end
 
-	if vim.env.HERDR_SCROLLBACK_SEARCH == "1" then
+	if vim.env.DOTFILES_SCROLLBACK_SEARCH == "1" or vim.env.HERDR_SCROLLBACK_SEARCH == "1" then
 		vim.schedule(function()
 			vim.api.nvim_feedkeys("?", "n", false)
 		end)
@@ -801,36 +846,21 @@ function M.open()
 end
 
 function M.setup()
-	if not env.herdr_scrollback then
+	if not env.scrollback_pager then
 		return
 	end
 
-	-- Route clipboard through OSC 52 automatically when running over SSH or
-	-- headless so manual `+` yanks also reach the host terminal.
-	if is_remote_clipboard() then
-		local ok, osc52 = pcall(require, "vim.ui.clipboard.osc52")
-		if ok and osc52 then
-			vim.g.clipboard = {
-				name = "OSC 52",
-				copy = {
-					["+"] = osc52.copy("+"),
-					["*"] = osc52.copy("*"),
-				},
-				paste = {
-					["+"] = osc52.paste("+"),
-					["*"] = osc52.paste("*"),
-				},
-			}
-		end
-	end
+	-- Ensure manual `+` / `*` yanks inside Herdr overlays route via OSC 52 even
+	-- if setup() is called standalone (no-op for bare Kitty overlays).
+	herdr_clipboard.setup()
 
 	vim.api.nvim_create_autocmd("VimEnter", {
-		group = vim.api.nvim_create_augroup("user.herdr_scrollback", { clear = true }),
+		group = vim.api.nvim_create_augroup("user.dotfiles_scrollback", { clear = true }),
 		once = true,
 		callback = function()
 			M.open()
 		end,
-		desc = "Open Herdr pane scrollback pager",
+		desc = "Open unified terminal scrollback pager",
 	})
 end
 

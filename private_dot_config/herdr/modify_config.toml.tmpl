@@ -42,20 +42,16 @@ WANT_KEYS_BASE = {
 }
 WANT_COMMANDS_BASE = [
     {
-        "key": ["ctrl+shift+h", "prefix+e"],
-        "type": "popup",
-        "command": "$HOME/.local/libexec/dotfiles/herdr-scrollback-pager",
+        "key": ["ctrl+alt+h", "prefix+e"],
+        "type": "plugin_action",
+        "command": "dotfiles.herdr-nav.scrollback",
         "description": "dotfiles: scrollback pager",
-        "width": "92%",
-        "height": "92%",
     },
     {
-        "key": ["ctrl+shift+/", "prefix+/"],
-        "type": "popup",
-        "command": "$HOME/.local/libexec/dotfiles/herdr-scrollback-pager --search",
+        "key": ["ctrl+alt+/", "prefix+/"],
+        "type": "plugin_action",
+        "command": "dotfiles.herdr-nav.scrollback-search",
         "description": "dotfiles: scrollback search",
-        "width": "92%",
-        "height": "92%",
     },
     {
         "key": "ctrl+h",

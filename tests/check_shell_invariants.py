@@ -180,8 +180,10 @@ def check_zshrc_invariants() -> None:
         assert lines[0].endswith("function"), f"expected ssh to be a function, got: {lines[0]!r}"
         assert lines[1] == "PLAIN_SSH:demo-host", f"non-TTY ssh must bypass kitten, got: {lines[1]!r}"
 
-        # Case C: Inside Herdr panes (HERDR_ENV=1), ^X^E must stay on native edit-command-line
-        # rather than binding kitty_scrollback_edit_command_line.
+        # Case C: ^X^E stays on native edit-command-line everywhere (no kitty-scrollback
+        # override and no IN_HERDR OSC 1337 wrapper in dot_zshrc).
+        assert "kitty_scrollback_edit_command_line" not in text, "kitty-scrollback zsh hook must be removed"
+        assert "IN_HERDR" not in text, "IN_HERDR shell wrapper hack must be removed"
         herdr_env = {**local_env, "HERDR_ENV": "1"}
         herdr_res = subprocess.run(
             [zsh, "-o", "noglobalrcs", "-c", "autoload -Uz edit-command-line; zle -N edit-command-line; bindkey '^x^e' edit-command-line\n" + preamble + "bindkey '^x^e'"],
@@ -192,32 +194,28 @@ def check_zshrc_invariants() -> None:
             check=True,
         )
         assert "edit-command-line" in herdr_res.stdout and "kitty_scrollback" not in herdr_res.stdout, (
-            f"HERDR_ENV=1 must keep native edit-command-line on ^X^E: {herdr_res.stdout!r}"
+            f"^X^E must stay on native edit-command-line: {herdr_res.stdout!r}"
         )
 
-        # Case D: herdr() wrapper leaves non-TTY and CLI subcommands untouched with zero OSC noise,
-        # supports `--option=value` attach forms, and includes outer precmd cleanup for stale IN_HERDR.
-        herdr_stub = stub_bin / "herdr"
-        herdr_stub.write_text('#!/bin/sh\nprintf "HERDR_CLI:%s\\n" "$*"\n', encoding="utf-8")
-        herdr_stub.chmod(0o755)
-        assert "--session=*" in text and "--remote=*" in text, "herdr() must recognize --option=value attach forms"
-        assert "_dotfiles_clear_stale_herdr_var" in text, "dot_zshrc must clear stale IN_HERDR at outer prompt"
-        h_start = text.index("if has herdr; then")
-        h_end = text.index("\nif [ \"$TERM\" = \"xterm-kitty\" ]", h_start)
-        herdr_block = text[h_start:h_end]
-        herdr_wrap_res = subprocess.run(
-            [zsh, "-o", "noglobalrcs", "-c", 'has() { command -v "$1" >/dev/null 2>&1; }\n' + herdr_block + "\nwhence -w herdr; herdr status; herdr --session=work"],
-            env=local_env,
+        # Case D: Inside Herdr (HERDR_ENV=1), fzf Ctrl-Y must emit OSC 52 even when
+        # DISPLAY / WAYLAND_DISPLAY / KITTY_WINDOW_ID are present on a desktop host.
+        fzf_start = text.index("setup_fzf() {")
+        fzf_end = text.index("\n}\n", fzf_start) + 3
+        fzf_block = text[fzf_start:fzf_end]
+        fzf_stub = stub_bin / "fzf"
+        fzf_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fzf_stub.chmod(0o755)
+        fzf_res = subprocess.run(
+            [zsh, "-o", "noglobalrcs", "-c", 'has() { command -v "$1" >/dev/null 2>&1; }\n' + fzf_block + '\nsetup_fzf\nprintf "%s\\n" "$FZF_CTRL_R_OPTS"'],
+            env={**local_env, "HERDR_ENV": "1", "DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0"},
             stdin=subprocess.DEVNULL,
             text=True,
             capture_output=True,
             check=True,
         )
-        h_lines = herdr_wrap_res.stdout.strip().splitlines()
-        assert h_lines[0].endswith("function"), f"expected herdr to be a function, got: {h_lines[0]!r}"
-        assert h_lines[1] == "HERDR_CLI:status", f"unexpected herdr wrapper output: {h_lines[1]!r}"
-        assert h_lines[2] == "HERDR_CLI:--session=work", f"unexpected herdr wrapper output: {h_lines[2]!r}"
-        assert "\x1b]" not in herdr_wrap_res.stdout, "herdr CLI subcommand leaked OSC sequence"
+        assert "]52;c;" in fzf_res.stdout and "wl-copy" not in fzf_res.stdout and "kitten clipboard" not in fzf_res.stdout, (
+            f"HERDR_ENV=1 fzf Ctrl-Y must use OSC 52: {fzf_res.stdout!r}"
+        )
 
     # 4. `dotfiles` wrapper self-upgrade resolution:
     #    - When PATH inherited a pinned `mise/installs/github-xiaosq2000-dotfiles/<old>`

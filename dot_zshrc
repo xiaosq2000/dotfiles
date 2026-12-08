@@ -125,79 +125,12 @@ set_kitty_as_default() {
     fi
 }
 # Native command-line editing in $EDITOR works everywhere (including inside
-# Herdr and tmux). Outside Herdr, the Kitty block below upgrades ^X^E to
-# kitty-scrollback.nvim.
+# Herdr and tmux).
 autoload -Uz edit-command-line
 zle -N edit-command-line
 bindkey '^x^e' edit-command-line
 
-# Tag interactive Herdr TUI attaches with a Kitty user variable via OSC 1337
-# so kitty.conf's --when-focus-on rules match when Herdr is launched from a
-# shell (Kitty's cmdline matcher only inspects the window's root command) or
-# inside an SSH session. Also clear stale IN_HERDR at the outer prompt in case
-# a remote SSH session drops mid-attach.
-if [[ -o interactive && "${HERDR_ENV:-}" != "1" ]] && \
-   [[ "${TERM:-}" == "xterm-kitty" || -n "${KITTY_WINDOW_ID:-}" ]]; then
-    _dotfiles_clear_stale_herdr_var() {
-        [[ -t 1 ]] && printf '\033]1337;SetUserVar=IN_HERDR\007' >/dev/tty 2>/dev/null || true
-    }
-    autoload -Uz add-zsh-hook
-    add-zsh-hook precmd _dotfiles_clear_stale_herdr_var
-fi
-
-if has herdr; then
-    herdr() {
-        local interactive_tui=0
-        if [[ -t 0 && -t 1 && "${HERDR_ENV:-}" != "1" ]] && \
-           [[ "${TERM:-}" == "xterm-kitty" || -n "${KITTY_WINDOW_ID:-}" ]]; then
-            case "${1:-}" in
-                ""|--remote|--remote=*|--session|--session=*|--handoff|--remote-keybindings|--remote-keybindings=*)
-                    interactive_tui=1
-                    ;;
-                session)
-                    [[ "${2:-}" == "attach" ]] && interactive_tui=1
-                    ;;
-            esac
-        fi
-        if (( interactive_tui )); then
-            printf '\033]1337;SetUserVar=IN_HERDR=MQ==\007' >/dev/tty 2>/dev/null || true
-            {
-                command herdr "$@"
-            } always {
-                printf '\033]1337;SetUserVar=IN_HERDR\007' >/dev/tty 2>/dev/null || true
-            }
-        else
-            command herdr "$@"
-        fi
-    }
-fi
-
 if [ "$TERM" = "xterm-kitty" ] && has kitten; then
-    # Set kitty-scrollback.nvim (skip inside Herdr panes, where Herdr owns the PTY)
-    # NOTE: kitty-scrollback.nvim only supports zsh 5.9 or greater for command-line editing,
-    if [[ "${HERDR_ENV:-}" != "1" ]]; then
-        autoload -Uz is-at-least
-        if is-at-least 5.9; then
-            # add the following environment variables to your zsh config (e.g., ~/.zshrc)
-            function kitty_scrollback_edit_command_line() {
-                local VISUAL='${XDG_DATA_HOME}/nvim/lazy/kitty-scrollback.nvim/scripts/edit_command_line.sh'
-                zle edit-command-line
-                zle kill-whole-line
-            }
-            zle -N kitty_scrollback_edit_command_line
-
-            bindkey '^x^e' kitty_scrollback_edit_command_line
-            # [optional] pass arguments to kitty-scrollback.nvim in command-line editing mode
-            # by using the environment variable KITTY_SCROLLBACK_NVIM_EDIT_ARGS
-            # export KITTY_SCROLLBACK_NVIM_EDIT_ARGS=''
-        else
-            # NOTE: report the version of the shell that is running, not of the zsh
-            # on PATH. A pixi-installed zsh shadows the system one for `zsh
-            # --version` and `which zsh` while the login shell stays the old system
-            # binary, which makes a version-only message look wrong.
-            warning "running zsh ${ZSH_VERSION} (< 5.9); skipping kitty-scrollback.nvim command-line integration; zsh on PATH is $(command -v zsh)"
-        fi
-    fi
     # Set kitty's "Truly convenient SSH"
     # NOTE: a function, not an alias. zsh expands an alias before it chooses a
     # completion function, so an alias hands `ssh <TAB>` to kitty's completion,
@@ -257,7 +190,11 @@ setup_fzf() {
     # comes from the core bundle now, so neither the clone nor the file exists
     # on a fresh machine.
     source <(fzf --zsh)
-    if [[ -n ${KITTY_WINDOW_ID:-} || ${TERM:-} == "xterm-kitty" ]] && has kitten; then
+    if [[ "${HERDR_ENV:-}" == "1" ]]; then
+        # Inside Herdr (local or federated remote), always emit OSC 52 so copies
+        # land on the foreground attached client's clipboard rather than the server's.
+        export FZF_CTRL_R_OPTS="--bind 'ctrl-Y:execute-silent(printf \"\\033]52;c;%s\\a\" \"\$(printf %s {2..} | base64 | tr -d \"\\r\\n\")\" >/dev/tty)' --color header:italic --header 'Press CTRL-Y to copy command into clipboard'"
+    elif [[ -n ${KITTY_WINDOW_ID:-} || ${TERM:-} == "xterm-kitty" ]] && has kitten; then
         export FZF_CTRL_R_OPTS="--bind 'ctrl-Y:execute-silent(printf %s {2..} | kitten clipboard)' --color header:italic --header 'Press CTRL-Y to copy command into clipboard'"
     elif has wl-copy && [[ -n ${WAYLAND_DISPLAY:-} ]]; then
         export FZF_CTRL_R_OPTS="--bind 'ctrl-Y:execute-silent(printf %s {2..} | wl-copy)' --color header:italic --header 'Press CTRL-Y to copy command into clipboard'"

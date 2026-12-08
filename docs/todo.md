@@ -12,8 +12,7 @@ NetworkManager profile `IMRL Mesh` on kernel `wg0` across `laptop` and
 ignores `waypipe` SSH helpers. Layer remote LaTeX PDF preview on top:
 
 - **Display transport (`waypipe` + SSH)**: Keep interactive `ssh` delegating to
-  `kitten ssh` (preserving remote-CWD splits, `kitty-scrollback.nvim`, and Kitty
-  graphics). Decouple `waypipe` (`-c zstd=3`, lossless) with SSH
+  `kitten ssh` (preserving Kitty graphics and shell integration). Decouple `waypipe` (`-c zstd=3`, lossless) with SSH
   `RemoteForward` Unix sockets and helpers under `~/.local/libexec/dotfiles/`
   that maintain a fixed `WAYLAND_DISPLAY` and `--control` pipe on
   `workstation`, running `waypipe recon` on reconnect so long-lived `tmux` and
