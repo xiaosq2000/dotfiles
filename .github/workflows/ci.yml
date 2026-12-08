@@ -13,25 +13,29 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install shellcheck and zsh
+      - name: Install shellcheck, zsh, and bubblewrap
         run: |
           set -eu
-          if command -v shellcheck >/dev/null 2>&1 && command -v zsh >/dev/null 2>&1; then
-            exit 0
+          if ! (command -v shellcheck >/dev/null 2>&1 && command -v zsh >/dev/null 2>&1 && command -v bwrap >/dev/null 2>&1); then
+            ok=0
+            for attempt in 1 2 3; do
+              if sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 update &&
+                 sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 install -y --no-install-recommends bubblewrap shellcheck zsh; then
+                ok=1
+                break
+              fi
+              [ "$attempt" -lt 3 ] && sleep 5
+            done
+            [ "$ok" -eq 1 ]
           fi
-          for attempt in 1 2 3; do
-            if sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 update &&
-               sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 install -y --no-install-recommends shellcheck zsh; then
-              exit 0
-            fi
-            [ "$attempt" -lt 3 ] && sleep 5
-          done
-          exit 1
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - uses: pre-commit/action@v3.0.1
         env:
           # Gitleaks runs before publication through the local Git hooks.
           SKIP: gitleaks
       - name: Run offline unit and security test suite
+        env:
+          DOTFILES_REQUIRE_BWRAP: "1"
         run: python3 -m unittest tests.test_suite.UnitChecks -v
 
   cli:
@@ -51,11 +55,11 @@ jobs:
       - name: Verify generated zsh completion syntax
         run: |
           set -eu
-          if ! command -v zsh >/dev/null 2>&1; then
+          if ! (command -v zsh >/dev/null 2>&1 && command -v bwrap >/dev/null 2>&1); then
             ok=0
             for attempt in 1 2 3; do
               if sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 update &&
-                 sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 install -y --no-install-recommends zsh; then
+                 sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 install -y --no-install-recommends bubblewrap zsh; then
                 ok=1
                 break
               fi
@@ -63,13 +67,14 @@ jobs:
             done
             [ "$ok" -eq 1 ]
           fi
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           cargo run --quiet --manifest-path cli/Cargo.toml -- completion zsh > /tmp/_dotfiles
           zsh -n /tmp/_dotfiles
       - name: Run Rust CLI integration tests
         run: |
           set -eu
           sh -c "$(curl -fsLS get.chezmoi.io)" -- -b /usr/local/bin
-          DOTFILES_CLI_BIN=cli/target/debug/dotfiles python3 tests/check_dotfiles_cli.py
+          DOTFILES_REQUIRE_BWRAP=1 DOTFILES_CLI_BIN=cli/target/debug/dotfiles python3 tests/check_dotfiles_cli.py
 
   smoke:
     runs-on: ubuntu-latest

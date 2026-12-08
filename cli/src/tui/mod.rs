@@ -1478,7 +1478,7 @@ mod tests {
             paired: Some(true),
             herdr_socket_present: true,
             linger: Some("yes".to_string()),
-            relay_url: Some("https://relay.secret.example.com".to_string()),
+            relay_url: Some("https://relay.secret.example.com/private/path".to_string()),
             rtt_ms: Some(38.0),
             clients: vec![crate::alma::AlmaClientDevice {
                 name: "Demo's iPhone".to_string(),
@@ -1495,7 +1495,7 @@ mod tests {
                     state: "on".to_string(),
                     active: true,
                     herdr_socket_present: true,
-                    relay_url: Some("https://relay.secret.example.com".to_string()),
+                    relay_url: Some("https://relay.secret.example.com/private/path".to_string()),
                     clients: vec![crate::alma::AlmaClientDevice {
                         name: "Demo's iPhone".to_string(),
                         platform: "ios".to_string(),
@@ -1534,27 +1534,57 @@ mod tests {
         assert!(screen.contains("ALMA MOBILE RELAY"), "{screen}");
         assert!(screen.contains("Service Providers (Fleet)"), "{screen}");
         assert!(screen.contains("Paired & Connected Clients"), "{screen}");
-        assert!(screen.contains("https://relay.secret.example.com"), "{screen}");
+        assert!(screen.contains("https://relay.secret.example.com/private/path"), "{screen}");
         let footer = screen.lines().last().unwrap_or("");
         assert!(footer.contains("toggle") && footer.contains("restart") && footer.contains("relay url"), "{footer}");
 
         app.mask_ips = true;
         let masked_screen = render_text(&mut app, 110, 42);
         assert!(!masked_screen.contains("relay.secret.example.com"), "{masked_screen}");
+        assert!(!masked_screen.contains("/private/path"), "{masked_screen}");
         assert!(!masked_screen.contains("Demo's iPhone"), "{masked_screen}");
-        assert!(masked_screen.contains("https://***.com"), "{masked_screen}");
+        assert!(masked_screen.contains("https://***.com/*"), "{masked_screen}");
         assert!(masked_screen.contains("iPhone #1"), "{masked_screen}");
 
-        // When laptop is the active provider, R5 renders the horizontal laptop relay arrow.
+        // When local workstation is off and remote laptop is serving multibyte + multi-client devices,
+        // wide topology, compact topology, and left list stay consistent.
         app.mask_ips = false;
         let lap_alma = app.snapshot.network.alma.as_mut().unwrap();
+        lap_alma.state = "off".to_string();
+        lap_alma.active = false;
         lap_alma.providers[0].state = "off".to_string();
         lap_alma.providers[0].active = false;
+        lap_alma.providers[0].clients.clear();
         lap_alma.providers[1].state = "on".to_string();
         lap_alma.providers[1].active = true;
+        let remote_clients = vec![
+            crate::alma::AlmaClientDevice {
+                name: "测试的 iPhone".to_string(),
+                platform: "ios".to_string(),
+                connected: true,
+                transport: Some("relay".to_string()),
+                host: Some("laptop".to_string()),
+            },
+            crate::alma::AlmaClientDevice {
+                name: "Lab iPad".to_string(),
+                platform: "ios".to_string(),
+                connected: true,
+                transport: Some("relay".to_string()),
+                host: Some("laptop".to_string()),
+            },
+        ];
+        lap_alma.providers[1].clients = remote_clients.clone();
+        lap_alma.clients = remote_clients;
+
         let lap_screen = render_text(&mut app, 110, 42);
         assert!(lap_screen.contains("lap"), "{lap_screen}");
         assert!(lap_screen.contains("relay"), "{lap_screen}");
+        assert!(lap_screen.contains("lap:on"), "{lap_screen}");
+        assert!(lap_screen.contains("local off · lap"), "{lap_screen}");
+        assert!(lap_screen.contains("+1"), "{lap_screen}");
         assert!(!lap_screen.contains("┼ relay ▼"), "{lap_screen}");
+
+        let compact_screen = render_text(&mut app, 70, 16);
+        assert!(compact_screen.contains("alma relay"), "{compact_screen}");
     }
 }

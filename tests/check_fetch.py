@@ -323,6 +323,12 @@ def fixtures(box, catalog):
     alma_payload_bin = store / "alma-server/current/bin/alma-server"
     assert subprocess.run([str(alma_payload_bin)], capture_output=True, text=True, check=True).stdout == "alma-server 1\n"
     assert not (store / "bin/alma-server").exists(), "raw alma-server must not be exposed on PATH"
+    # Removing a verified private payload binary while keeping `current/` triggers missing-files repair.
+    alma_payload_bin.unlink()
+    assert "missing files" in box.fetch("status").stdout
+    box.fetch("sync")
+    assert alma_payload_bin.is_file() and os.access(alma_payload_bin, os.X_OK)
+    assert subprocess.run([str(alma_payload_bin)], capture_output=True, text=True, check=True).stdout == "alma-server 1\n"
     assert json.loads((store / "zotero/current/distribution/policies.json").read_text()) == {"policies": {"DisableAppUpdate": True}}
     # XPI is a zip package, but Zotero needs the archive itself.
     for xpi_id, spec in catalog.items():

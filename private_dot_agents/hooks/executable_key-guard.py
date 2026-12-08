@@ -80,6 +80,7 @@ DEFAULT_MASKED_DIRS = (
     ".local/share/um-vpn",
     ".local/share/dotfiles/wg",
     ".local/share/dotfiles/alma",
+    ".config/dotfiles/alma",
 )
 DEFAULT_MASKED_FILES = (
     ".aws/credentials",
@@ -99,6 +100,10 @@ def _build_credential_patterns(policy):
     patterns = [
         (re.compile(r"(?<![\w.-])\.config/gh/hosts[^\s\"'`;|&<>()]*"), "it names GitHub CLI credentials (~/.config/gh/hosts.yml)"),
         (re.compile(r"(?<![\w.-])(?:cache/)?\.?huggingface/token(?![\w.-])"), "it names a Hugging Face token"),
+        (
+            re.compile(r"(?<![\w.-])(?:127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0):23001(?![0-9])"),
+            "it targets the local Alma control API (127.0.0.1:23001)",
+        ),
     ]
     seen_dirs = set()
     age_id = (policy.get("age_identity") or ".config/chezmoi/key.txt").strip("/")
@@ -116,6 +121,12 @@ def _build_credential_patterns(policy):
             sub = re.escape(norm[len(".local/share/"):])
             patterns.append((
                 re.compile(rf"(?<![\w.-])(?:\$XDG_DATA_HOME|\$\{{XDG_DATA_HOME\}}|XDG_DATA_HOME)/{sub}(?![\w.-])"),
+                reason,
+            ))
+        elif norm.startswith(".config/"):
+            sub = re.escape(norm[len(".config/"):])
+            patterns.append((
+                re.compile(rf"(?<![\w.-])(?:\$XDG_CONFIG_HOME|\$\{{XDG_CONFIG_HOME\}}|XDG_CONFIG_HOME)/{sub}(?![\w.-])"),
                 reason,
             ))
 

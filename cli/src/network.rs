@@ -1,5 +1,5 @@
 use crate::alma::{self, AlmaAction, AlmaProviderSummary, AlmaStatusReport};
-use crate::doctor::{home_dir, load_chezmoi_data, run_capture, which};
+use crate::doctor::{home_dir, load_chezmoi_data, run_capture, run_capture_timeout, which};
 use crate::host::unit_is_active;
 use crate::model::{ChezmoiData, VpnProfileSpec};
 use crate::ui::Ui;
@@ -22,6 +22,7 @@ pub const LATENCY_HISTORY_CAP: usize = 40;
 pub const RATE_HISTORY_CAP: usize = 30;
 const MUX_CHECK_TIMEOUT: Duration = Duration::from_millis(300);
 const MUX_EXIT_TIMEOUT: Duration = Duration::from_millis(500);
+const REMOTE_ALMA_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 pub fn tunnel_unit_name(target: &str) -> String {
@@ -592,13 +593,18 @@ pub fn mask_sensitive_addr(raw: &str, mask: bool) -> String {
     if !mask || raw.is_empty() {
         return raw.to_string();
     }
-    // Preserve URL scheme if present (e.g. `https://sslvpn.um.edu.mo`).
+    // Preserve URL scheme if present (e.g. `https://sslvpn.um.edu.mo`), masking non-empty paths/queries.
     if let Some((scheme, rest)) = raw.split_once("://") {
-        let (host, tail) = match rest.find('/') {
+        let (host, tail) = match rest.find(['/', '?', '#']) {
             Some(pos) => (&rest[..pos], &rest[pos..]),
             None => (rest, ""),
         };
-        return format!("{scheme}://{}{tail}", mask_sensitive_addr(host, true));
+        let masked_tail = match tail {
+            "" => "",
+            "/" => "/",
+            _ => "/*",
+        };
+        return format!("{scheme}://{}{masked_tail}", mask_sensitive_addr(host, true));
     }
     // Preserve `/prefix` CIDR suffix.
     if let Some((addr, prefix)) = raw.split_once('/') {
@@ -1375,15 +1381,15 @@ fn probe_remote_alma_via_mux(peer: &PeerStatus, mux: &MuxState) -> Option<AlmaSt
     let cp = peer.control_path.as_deref()?;
     which("ssh")?;
     let cp_opt = format!("ControlPath={cp}");
-    let (rc, out, _) = run_capture(
+    let (rc, out, _) = run_capture_timeout(
         "ssh",
         &[
             "-o",
             "BatchMode=yes",
             "-o",
-            "ConnectTimeout=2",
-            "-o",
             "ControlMaster=no",
+            "-o",
+            "ProxyCommand=false",
             "-o",
             &cp_opt,
             &peer.alias,
@@ -1393,7 +1399,8 @@ fn probe_remote_alma_via_mux(peer: &PeerStatus, mux: &MuxState) -> Option<AlmaSt
             "status",
             "--json",
         ],
-    );
+        REMOTE_ALMA_PROBE_TIMEOUT,
+    )?;
     if rc != 0 || out.trim().is_empty() {
         return None;
     }
@@ -1415,6 +1422,30 @@ fn populate_alma_providers(
         hosts.push(local_machine.to_string());
     }
     let local_summary = alma::local_provider_summary(local_machine, alma);
+
+    let mut remote_reports: BTreeMap<String, Option<AlmaStatusReport>> = if live_probe {
+        thread::scope(|scope| {
+            let handles: Vec<_> = hosts
+                .iter()
+                .filter(|h| h.as_str() != local_machine)
+                .filter_map(|host| {
+                    let peer = peers.iter().find(|p| p.name == *host)?;
+                    let mux = mux_overrides
+                        .and_then(|m| m.get(&peer.name))
+                        .unwrap_or(&peer.mux_state);
+                    let host_name = host.clone();
+                    Some(scope.spawn(move || (host_name, probe_remote_alma_via_mux(peer, mux))))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        })
+    } else {
+        BTreeMap::new()
+    };
+
     let mut providers = Vec::with_capacity(hosts.len());
     for host in &hosts {
         if host == local_machine {
@@ -1431,24 +1462,17 @@ fn populate_alma_providers(
             relay_url: None,
             clients: Vec::new(),
         };
-        if live_probe
-            && let Some(peer) = peers.iter().find(|p| p.name == *host)
-        {
-            let mux = mux_overrides
-                .and_then(|m| m.get(&peer.name))
-                .unwrap_or(&peer.mux_state);
-            if let Some(rem) = probe_remote_alma_via_mux(peer, mux) {
-                let mut rem_clients = rem.clients;
-                for c in &mut rem_clients {
-                    c.host = Some(host.clone());
-                    alma::merge_client(&mut alma.clients, c.clone());
-                }
-                summary.state = rem.state;
-                summary.active = rem.active;
-                summary.herdr_socket_present = rem.herdr_socket_present;
-                summary.relay_url = rem.relay_url;
-                summary.clients = rem_clients;
+        if let Some(Some(rem)) = remote_reports.remove(host) {
+            let mut rem_clients = rem.clients;
+            for c in &mut rem_clients {
+                c.host = Some(host.clone());
+                alma::merge_client(&mut alma.clients, c.clone());
             }
+            summary.state = rem.state;
+            summary.active = rem.active;
+            summary.herdr_socket_present = rem.herdr_socket_present;
+            summary.relay_url = rem.relay_url;
+            summary.clients = rem_clients;
         }
         providers.push(summary);
     }
@@ -2472,6 +2496,18 @@ controlpath /tmp/ssh-1000-deadbeef
         assert_eq!(
             mask_sensitive_addr("https://sslvpn.example.edu", true),
             "https://***.edu"
+        );
+        assert_eq!(
+            mask_sensitive_addr("https://relay.secret.example.com/", true),
+            "https://***.com/"
+        );
+        assert_eq!(
+            mask_sensitive_addr("https://relay.secret.example.com/private/token", true),
+            "https://***.com/*"
+        );
+        assert_eq!(
+            mask_sensitive_addr("https://relay.secret.example.com?token=abc", true),
+            "https://***.com/*"
         );
         assert_eq!(mask_client_device_name("Demo's iPhone", 0, false), "Demo's iPhone");
         assert_eq!(mask_client_device_name("Demo's iPhone", 0, true), "iPhone #1");

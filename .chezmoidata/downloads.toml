@@ -26,6 +26,8 @@
 #   filename  destination name for a lone file; required if extract is false
 #   bin       payload paths to link into ~/.local/opt/dotfiles/bin, or a table
 #             mapping command link names to payload paths
+#   verify    payload executable paths verified and chmodded 0755 without
+#             linking into ~/.local/opt/dotfiles/bin ($PATH)
 #   fonts     globs matched against archive paths; `*` also matches `/`.
 #             Matching files are installed flat, and nothing else is kept.
 #   write     payload-relative path = contents, written after extraction
@@ -97,6 +99,7 @@ bin = { agy = "antigravity" }
 github = "yetone/alma-releases"
 asset = { linux-amd64 = "alma-server-*-linux-x64.tar.gz", linux-arm64 = "alma-server-*-linux-arm64.tar.gz" }
 strip = 1
+verify = ["bin/alma-server"]
 
 ################################################################################
 # Fonts

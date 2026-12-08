@@ -56,7 +56,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     (home / ".local/share/dotfiles/wg").mkdir(parents=True)
     (home / ".local/share/dotfiles/wg/private.key").write_text("WG_SECRET_KEY\n")
     (home / ".local/share/dotfiles/alma").mkdir(parents=True)
-    (home / ".local/share/dotfiles/alma/relay.url").write_text("https://relay.example.com\n")
+    (home / ".config/dotfiles/alma").mkdir(parents=True)
+    (home / ".config/dotfiles/alma/relay.url").write_text("https://relay.example.com\n")
     (home / ".local/share/um-vpn/chrome").mkdir(parents=True)
     (home / ".claude").mkdir(parents=True)
     (home / ".claude.json").write_text('{"numStartups":1}\n')
@@ -75,7 +76,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
 
     policy_with_machine = json.loads(json.dumps(POLICY))
     policy_with_machine["jail"]["machine_rw_dirs"] = [str(machine_pixi)]
-    (home / ".config/dotfiles").mkdir(parents=True)
+    (home / ".config/dotfiles").mkdir(parents=True, exist_ok=True)
     (home / ".config/dotfiles/policy.json").write_text(json.dumps(policy_with_machine))
     (home / "outside.txt").write_text("readonly-outside\n")
 
@@ -120,6 +121,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     assert str(home / ".local/share/dotfiles/vpn") in plan["masked_dirs"]
     assert str(home / ".local/share/dotfiles/wg") in plan["masked_dirs"]
     assert str(home / ".local/share/dotfiles/alma") in plan["masked_dirs"]
+    assert str(home / ".config/dotfiles/alma") in plan["masked_dirs"]
     assert str(home / ".local/share/um-vpn") in plan["masked_dirs"]
     assert str(home / ".codex/auth.json") in plan["masked_files"]
     assert str(home / ".pi/agent/auth.json") in plan["masked_files"]
@@ -284,11 +286,25 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
 
     # 2. Live bwrap enforcement (when permitted by host/container).
     bwrap_ok = bool(shutil.which("bwrap")) and subprocess.run(
-        ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true"],
+        [
+            "bwrap",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--",
+            "/bin/true",
+        ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         check=False,
     ).returncode == 0
+    if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and not bwrap_ok:
+        raise AssertionError("DOTFILES_REQUIRE_BWRAP=1 but bwrap --unshare-pid is unavailable")
     if bwrap_ok:
         # Masked files yield zero secret bytes (/dev/null EOF or EACCES on nodev mounts);
         # public SSH files remain readable.
@@ -344,7 +360,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         assert r.returncode != 0 and "PI_AUTH" not in r.stdout, r
         print("ok       agent-jail live Landlock enforcement passed")
 
-    # 4. Verify alma-server-sandbox enforces Herdr-only read-only $HOME isolation.
+    # 4. Verify alma-server-sandbox enforces PID + tmpfs-$HOME allowlist isolation.
     (home / ".claude/.credentials.json").write_text('{"token":"CLAUDE_AUTH"}\n')
     (home / ".zshrc").write_text("# user shell rc\n")
     (home / ".config/herdr").mkdir(parents=True, exist_ok=True)
@@ -362,6 +378,19 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     assert alma_mod.DEFAULT_POLICY["secrets"]["masked_dirs"] == POLICY["secrets"]["masked_dirs"]
     assert alma_mod.DEFAULT_POLICY["secrets"]["masked_files"] == POLICY["secrets"]["masked_files"]
 
+    # Partial policy.json must union-merge with embedded defaults rather than dropping masks.
+    partial_cfg = base / "partial-policy-cfg"
+    (partial_cfg / "dotfiles").mkdir(parents=True)
+    (partial_cfg / "dotfiles/policy.json").write_text(
+        json.dumps({"secrets": {"masked_dirs": [".custom-secret"]}})
+    )
+    merged_policy = alma_mod.load_policy(home, {"XDG_CONFIG_HOME": str(partial_cfg)})
+    for entry in alma_mod.DEFAULT_POLICY["secrets"]["masked_dirs"]:
+        assert entry in merged_policy["secrets"]["masked_dirs"], merged_policy
+    assert ".custom-secret" in merged_policy["secrets"]["masked_dirs"], merged_policy
+    for entry in alma_mod.DEFAULT_POLICY["secrets"]["masked_files"]:
+        assert entry in merged_policy["secrets"]["masked_files"], merged_policy
+
     alma_env = {
         k: v
         for k, v in env.items()
@@ -371,6 +400,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         "SSH_AUTH_SOCK": "/run/user/999999/gcr/ssh",
         "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/999999/bus",
         "XDG_RUNTIME_DIR": "/run/user/999999",
+        "OPENAI_API_KEY": "sk-test-secret",
+        "ALMA_DATA_DIR": str(base / "hijack-alma"),
     })
     alma_dry = subprocess.run(
         [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
@@ -385,23 +416,19 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     assert alma_plan["writable_dirs"] == [str(home / ".local/share/dotfiles/alma"), "/tmp"], alma_plan
     assert alma_plan["env_overrides"]["ALMA_AUTO_UPDATE"] == "0", alma_plan
     assert alma_plan["env_overrides"]["ALMA_TOOL_APPROVAL"] == "deny", alma_plan
-    assert str(home / ".local/share/dotfiles/alma") not in alma_plan["masked_dirs"], alma_plan
-    assert str(home / ".secrets") in alma_plan["masked_dirs"], alma_plan
-    assert str(home / ".local/share/dotfiles/wg") in alma_plan["masked_dirs"], alma_plan
-    assert str(home / ".local/share/dotfiles/vpn") in alma_plan["masked_dirs"], alma_plan
-    assert str(home / ".config/chezmoi/key.txt") in alma_plan["masked_files"], alma_plan
-    assert str(home / ".ssh/id_ed25519") in alma_plan["masked_files"], alma_plan
-    assert str(home / ".ssh/id_ed25519.pub") not in alma_plan["masked_files"], alma_plan
-    assert str(home / ".codex/auth.json") in alma_plan["masked_files"], alma_plan
-    assert str(home / ".pi/agent/auth.json") in alma_plan["masked_files"], alma_plan
-    assert str(home / ".claude/.credentials.json") in alma_plan["masked_files"], alma_plan
-    assert str(home / ".config/gh/hosts.yml") in alma_plan["masked_files"], alma_plan
-    assert str(home / ".config/herdr/herdr.sock.agent") not in alma_plan["masked_files"], alma_plan
+    assert "OPENAI_API_KEY" not in alma_plan["allowed_env"], alma_plan
+    assert str(home / ".config/herdr") in alma_plan["ro_home_binds"], alma_plan
+    assert str(home / ".codex/sessions") in alma_plan["ro_home_binds"], alma_plan
+    assert str(home / ".codex") not in alma_plan["ro_home_binds"], alma_plan
+    assert str(home / ".config/dotfiles/alma") not in alma_plan["ro_home_binds"], alma_plan
     bwrap_argv = alma_plan["bwrap_argv"]
-    for i in range(len(bwrap_argv) - 2):
-        assert not (
-            bwrap_argv[i] == "--bind" and bwrap_argv[i + 1] == str(home)
-        ), f"HOME must never be mounted writable in alma-server-sandbox: {bwrap_argv}"
+    assert "--unshare-pid" in bwrap_argv, bwrap_argv
+    argv_pairs = list(zip(bwrap_argv, bwrap_argv[1:]))
+    assert ("--tmpfs", str(home)) in argv_pairs, bwrap_argv
+    assert ("--remount-ro", str(home)) in argv_pairs, bwrap_argv
+    assert ("--bind", str(home)) not in argv_pairs, (
+        f"HOME must never be mounted writable in alma-server-sandbox: {bwrap_argv}"
+    )
 
     if bwrap_ok:
         herdr_sock = home / ".config/herdr/herdr.sock"
@@ -409,6 +436,17 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         srv.bind(str(herdr_sock))
         srv.listen(1)
         accepted = []
+
+        evil_sock = home / ".evil.sock"
+        evil_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        evil_srv.bind(str(evil_sock))
+        evil_srv.listen(1)
+
+        ext_secret = base / "external-secret.txt"
+        ext_secret.write_text("EXTERNAL_SECRET\n")
+        (home / ".secrets-link").symlink_to(ext_secret)
+        # Newly created credential file after dry-run must also remain absent.
+        (home / ".codex/new_token.json").write_text('{"token":"NEW_SECRET"}\n')
 
         def accept_one():
             try:
@@ -426,34 +464,40 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         probe_bin.parent.mkdir(parents=True, exist_ok=True)
         probe_bin.write_text(
             f"#!{sys.executable}\n"
-            "import errno, json, os, socket, sys\n"
+            "import errno, json, os, socket\n"
             "from pathlib import Path\n"
             "home = Path.home()\n"
-            "results = {}\n"
+            "results = {'pid': os.getpid(), 'zshrc_exists': (home / '.zshrc').exists()}\n"
             "for label, target in [('zshrc', home / '.zshrc'), ('herdr_plugins', home / '.config/herdr/plugins.json')]:\n"
             "    try:\n"
             "        target.write_text('pwn')\n"
             "        results[label] = 'WRITABLE_BAD'\n"
             "    except OSError as e:\n"
             "        results[label] = 'EROFS' if e.errno == errno.EROFS else f'ERR_{e.errno}'\n"
+            "absent = {}\n"
             "for label, target in [\n"
             "    ('age_key', home / '.config/chezmoi/key.txt'),\n"
             "    ('codex_auth', home / '.codex/auth.json'),\n"
+            "    ('codex_new', home / '.codex/new_token.json'),\n"
+            "    ('claude_cred', home / '.claude/.credentials.json'),\n"
             "    ('gh_hosts', home / '.config/gh/hosts.yml'),\n"
+            "    ('relay_url', home / '.config/dotfiles/alma/relay.url'),\n"
+            "    ('secrets_dir', home / '.secrets'),\n"
+            "    ('secrets_link', home / '.secrets-link'),\n"
+            "    ('evil_sock', home / '.evil.sock'),\n"
             "]:\n"
-            "    try:\n"
-            "        results[label] = target.read_text()\n"
-            "    except OSError:\n"
-            "        results[label] = ''\n"
-            "results['secrets_ls'] = sorted(os.listdir(home / '.secrets'))\n"
+            "    absent[label] = (not target.exists()) and (not target.is_symlink())\n"
+            "results['absent'] = absent\n"
             "results['transcript'] = (home / '.codex/sessions/demo.jsonl').read_text().strip()\n"
             "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
             "s.connect(os.environ['HERDR_SOCKET_PATH'])\n"
             "s.close()\n"
             "results['herdr_connect'] = True\n"
+            "results['alma_data_dir'] = os.environ['ALMA_DATA_DIR']\n"
             "data_file = Path(os.environ['ALMA_DATA_DIR']) / 'probe.json'\n"
             "data_file.write_text('{\"ok\":true}\\n')\n"
             "results['data_write'] = True\n"
+            "results['openai_key'] = os.environ.get('OPENAI_API_KEY')\n"
             "results['ssh_auth_sock'] = os.environ.get('SSH_AUTH_SOCK')\n"
             "results['dbus'] = os.environ.get('DBUS_SESSION_BUS_ADDRESS')\n"
             "results['auto_update'] = os.environ.get('ALMA_AUTO_UPDATE')\n"
@@ -461,25 +505,30 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             "print(json.dumps(results))\n"
         )
         probe_bin.chmod(0o755)
-        live_alma = subprocess.run(
-            [sys.executable, str(ALMA_SANDBOX)],
-            env=alma_env,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        t.join(timeout=5.0)
-        srv.close()
+        try:
+            live_alma = subprocess.run(
+                [sys.executable, str(ALMA_SANDBOX)],
+                env=alma_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+        finally:
+            t.join(timeout=5.0)
+            srv.close()
+            evil_srv.close()
         assert live_alma.returncode == 0, live_alma.stderr
         obs = json.loads(live_alma.stdout)
+        assert obs["pid"] <= 2, obs
+        assert obs["zshrc_exists"] is False, obs
         assert obs["zshrc"] == "EROFS", obs
         assert obs["herdr_plugins"] == "EROFS", obs
-        assert obs["age_key"] == "" and obs["codex_auth"] == "" and obs["gh_hosts"] == "", obs
-        assert obs["secrets_ls"] == [], obs
+        assert all(obs["absent"].values()), obs["absent"]
         assert obs["transcript"] == '{"role":"assistant"}', obs
         assert obs["herdr_connect"] is True and accepted == [True], (obs, accepted)
+        assert obs["alma_data_dir"] == str(home / ".local/share/dotfiles/alma"), obs
         assert obs["data_write"] is True and (home / ".local/share/dotfiles/alma/probe.json").is_file(), obs
-        assert obs["ssh_auth_sock"] is None and obs["dbus"] is None, obs
+        assert obs["openai_key"] is None and obs["ssh_auth_sock"] is None and obs["dbus"] is None, obs
         assert obs["auto_update"] == "0" and obs["tool_approval"] == "deny", obs
         print("ok       alma-server-sandbox live bwrap enforcement passed")
 

@@ -58,9 +58,11 @@ tests
 # (0700) and must never be added to this public repository.
 .local/share/dotfiles/wg
 
-# Local-only Alma pairing secrets, relay URL, and session data live under
-# ~/.local/share/dotfiles/alma (0700) and must never reach this public repo.
+# Local-only Alma pairing secrets, operator relay URL, and session data live
+# under ~/.local/share/dotfiles/alma and ~/.config/dotfiles/alma (0700) and must
+# never reach this public repo.
 .local/share/dotfiles/alma
+.config/dotfiles/alma
 
 # lazy.nvim's lockfile. It cannot be one shared file: lazy rewrites it whenever
 # a machine updates its plugins, and the plugin set is theme-dependent, so a

@@ -1,4 +1,7 @@
-use crate::doctor::{home_dir, load_chezmoi_data, run_capture, which, xdg_state_home};
+use crate::doctor::{
+    home_dir, load_chezmoi_data, run_capture_timeout, run_capture_timeout_env, which,
+    xdg_config_home, xdg_state_home,
+};
 use crate::host::unit_is_active;
 use crate::ui::Ui;
 use anyhow::{Context, Result, bail};
@@ -10,9 +13,11 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const ALMA_UNIT: &str = "alma-server.service";
 pub const ALMA_DISPLAY_NAME: &str = "Alma Relay";
@@ -20,9 +25,13 @@ pub const ALMA_DEFAULT_PORT: u16 = 23001;
 pub const ALMA_DEFAULT_RELAY_URL: &str = "https://relay.alma.now";
 pub const ALMA_PAYLOAD_BIN_REL: &str = ".local/opt/dotfiles/alma-server/current/bin/alma-server";
 
-const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(120);
+const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(180);
 const RELAY_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+const STATUS_CMD_TIMEOUT: Duration = Duration::from_millis(1200);
+const PAIR_HELP_TIMEOUT: Duration = Duration::from_secs(5);
+const LINGER_CMD_TIMEOUT: Duration = Duration::from_millis(800);
 const MAX_CONFIG_SCAN_BYTES: u64 = 256 * 1024;
+const MAX_SMALL_FILE_BYTES: u64 = 4096;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
 
 #[derive(Subcommand, Debug)]
@@ -41,7 +50,7 @@ pub enum AlmaAction {
     Restart,
     /// Toggle alma-server.service on or off
     Toggle,
-    /// Print, set, or clear the custom Cloudflare alma-relay URL (~/.local/share/dotfiles/alma/relay.url)
+    /// Print, set, or clear the custom Cloudflare alma-relay URL (~/.config/dotfiles/alma/relay.url)
     Relay {
         /// Custom relay URL (e.g. https://relay.example.com)
         url: Option<String>,
@@ -51,7 +60,7 @@ pub enum AlmaAction {
     },
     /// Pair a mobile Alma app via sandboxed alma-server (prints QR code)
     Pair {
-        /// Custom relay URL override (also persisted to relay.url)
+        /// Custom relay URL override (persisted to relay.url after pairing succeeds)
         #[arg(long)]
         relay: Option<String>,
         /// Relay registration key (RELAY_REGISTRATION_KEY) or community relay token
@@ -134,7 +143,9 @@ pub struct AlmaStatusReport {
 
 #[derive(Debug, Clone)]
 pub struct AlmaPaths {
+    pub home: PathBuf,
     pub data_dir: PathBuf,
+    pub config_dir: PathBuf,
     pub state_dir: PathBuf,
     pub enabled_file: PathBuf,
     pub relay_url_file: PathBuf,
@@ -153,7 +164,13 @@ impl AlmaPaths {
         } else {
             home.join(".local/state")
         };
+        let config_root = if use_xdg {
+            xdg_config_home(home)
+        } else {
+            home.join(".config")
+        };
         let data_dir = home.join(".local/share/dotfiles/alma");
+        let config_dir = config_root.join("dotfiles/alma");
         let state_dir = state_root.join("dotfiles/alma");
         let user_systemd = home.join(".config/systemd/user");
         let herdr_socket = if use_xdg {
@@ -176,14 +193,16 @@ impl AlmaPaths {
             home.join(ALMA_PAYLOAD_BIN_REL)
         };
         Self {
+            home: home.to_path_buf(),
             enabled_file: state_dir.join("enabled"),
-            relay_url_file: data_dir.join("relay.url"),
+            relay_url_file: config_dir.join("relay.url"),
             unit_file: user_systemd.join(ALMA_UNIT),
             wants_link: user_systemd.join("default.target.wants").join(ALMA_UNIT),
             sandbox_bin: home.join(".local/libexec/dotfiles/alma-server-sandbox"),
             server_bin,
             herdr_socket,
             data_dir,
+            config_dir,
             state_dir,
         }
     }
@@ -228,14 +247,54 @@ pub fn current_machine_and_alma() -> (String, bool) {
 fn check_linger() -> Option<String> {
     which("loginctl")?;
     let user = env::var("USER").ok().filter(|u| !u.is_empty())?;
-    let (rc, out, _) = run_capture("loginctl", &["show-user", &user, "-p", "Linger"]);
+    let (rc, out, _) =
+        run_capture_timeout("loginctl", &["show-user", &user, "-p", "Linger"], LINGER_CMD_TIMEOUT)?;
     if rc != 0 {
         return None;
     }
     out.strip_prefix("Linger=").map(|v| v.trim().to_string())
 }
 
-fn ensure_private_dir(path: &Path) -> Result<()> {
+fn verify_no_symlink_ancestry(target: &Path, base: &Path) -> Result<()> {
+    let (mut cur, comps): (PathBuf, Vec<Component<'_>>) = match target.strip_prefix(base) {
+        Ok(rel) => (base.to_path_buf(), rel.components().collect()),
+        Err(_) if target.is_absolute() => (
+            PathBuf::from("/"),
+            target
+                .components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .collect(),
+        ),
+        Err(_) => {
+            if let Ok(meta) = fs::symlink_metadata(target)
+                && meta.file_type().is_symlink()
+            {
+                bail!("refusing symlink at {}", target.display());
+            }
+            return Ok(());
+        }
+    };
+    if let Ok(meta) = fs::symlink_metadata(&cur)
+        && meta.file_type().is_symlink()
+    {
+        bail!("refusing symlink at {}", cur.display());
+    }
+    for comp in comps {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                bail!("refusing symlink at {}", cur.display());
+            }
+            if !meta.is_dir() {
+                bail!("refusing non-directory at {}", cur.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_private_dir(path: &Path, base: &Path) -> Result<()> {
+    verify_no_symlink_ancestry(path, base)?;
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             bail!("refusing symlink at {}", path.display());
@@ -246,28 +305,78 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
     } else {
         fs::create_dir_all(path).with_context(|| format!("create {}", path.display()))?;
     }
+    verify_no_symlink_ancestry(path, base)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
         .with_context(|| format!("chmod 0700 {}", path.display()))?;
     Ok(())
 }
 
+/// Read a small regular file safely without following symlinks or blocking on FIFOs.
+pub fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = String::new();
+    file.take(max_bytes).read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn atomic_write_private_file(dir: &Path, base: &Path, dest: &Path, content: &[u8]) -> Result<()> {
+    ensure_private_dir(dir, base)?;
+    if let Ok(meta) = fs::symlink_metadata(dest)
+        && meta.is_dir()
+        && !meta.file_type().is_symlink()
+    {
+        bail!("refusing to overwrite directory {}", dest.display());
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(
+        ".{}.tmp.{}.{stamp}",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("alma"),
+        std::process::id()
+    ));
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .with_context(|| format!("create temp {}", tmp.display()))?;
+    if let Err(err) = f.write_all(content).and_then(|()| f.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("write temp {}", tmp.display()));
+    }
+    drop(f);
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("rename into {}", dest.display()));
+    }
+    Ok(())
+}
+
 fn read_persisted_enabled(paths: &AlmaPaths, machine: &str) -> bool {
-    match fs::read_to_string(&paths.enabled_file) {
-        Ok(raw) => match raw.trim() {
+    match read_bounded_regular_file(&paths.enabled_file, 64) {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "on" => true,
             "0" | "false" | "off" => false,
             _ => default_enabled_for_machine(machine),
         },
-        Err(_) => default_enabled_for_machine(machine),
+        None => default_enabled_for_machine(machine),
     }
 }
 
 pub fn write_persisted_enabled(paths: &AlmaPaths, enable: bool) -> Result<()> {
-    fs::create_dir_all(&paths.state_dir)
-        .with_context(|| format!("create {}", paths.state_dir.display()))?;
-    fs::write(&paths.enabled_file, if enable { "1\n" } else { "0\n" })
-        .with_context(|| format!("write {}", paths.enabled_file.display()))?;
-    Ok(())
+    let payload: &[u8] = if enable { b"1\n" } else { b"0\n" };
+    atomic_write_private_file(&paths.state_dir, &paths.home, &paths.enabled_file, payload)
 }
 
 fn sync_wants_symlink(paths: &AlmaPaths, enable: bool) -> Result<()> {
@@ -371,7 +480,8 @@ pub struct AlmaDiscoveredMeta {
 }
 
 impl AlmaDiscoveredMeta {
-    fn merge(&mut self, other: Self) {
+    /// Merge `other` into `self` where `other` represents the same observation tier.
+    fn merge_same_tier(&mut self, other: Self) {
         if other.paired.is_some() && (self.paired.is_none() || other.paired == Some(true)) {
             self.paired = other.paired;
         }
@@ -382,6 +492,45 @@ impl AlmaDiscoveredMeta {
         for dev in other.clients {
             merge_client(&mut self.clients, dev);
         }
+    }
+}
+
+/// Combine cached disk pairings with authoritative live observations.
+/// Live unpair (`paired == Some(false)`) and live disconnection always override stale disk state.
+pub fn merge_live_over_disk(
+    disk: AlmaDiscoveredMeta,
+    live: AlmaDiscoveredMeta,
+) -> AlmaDiscoveredMeta {
+    let paired = live.paired.or(disk.paired);
+    let relay_url = live.relay_url.or(disk.relay_url);
+    if paired == Some(false) {
+        return AlmaDiscoveredMeta {
+            paired: Some(false),
+            relay_url,
+            clients: Vec::new(),
+            any_client_connected: false,
+        };
+    }
+
+    // Live observations provide authoritative `connected` status; disk entries
+    // contribute only saved (idle) pairings not already reported live.
+    let mut clients = live.clients;
+    for mut saved in disk.clients {
+        saved.connected = false;
+        if !clients
+            .iter()
+            .any(|c| c.host == saved.host && c.name.eq_ignore_ascii_case(&saved.name))
+        {
+            clients.push(saved);
+        }
+    }
+    let any_client_connected =
+        live.any_client_connected || clients.iter().any(|c| c.connected);
+    AlmaDiscoveredMeta {
+        paired,
+        relay_url,
+        clients,
+        any_client_connected,
     }
 }
 
@@ -405,13 +554,20 @@ pub fn merge_client(target: &mut Vec<AlmaClientDevice>, incoming: AlmaClientDevi
 fn normalize_platform(raw: Option<&str>, name_hint: &str) -> String {
     let lower = raw.unwrap_or("").to_ascii_lowercase();
     let name_l = name_hint.to_ascii_lowercase();
-    if lower.contains("ios") || lower.contains("iphone") || lower.contains("ipad")
-        || name_l.contains("iphone") || name_l.contains("ipad")
+    if lower.contains("ios")
+        || lower.contains("iphone")
+        || lower.contains("ipad")
+        || name_l.contains("iphone")
+        || name_l.contains("ipad")
     {
         "ios".to_string()
     } else if lower.contains("android") || name_l.contains("android") {
         "android".to_string()
-    } else if lower.contains("mac") || lower.contains("linux") || lower.contains("win") || lower.contains("desktop") {
+    } else if lower.contains("mac")
+        || lower.contains("linux")
+        || lower.contains("win")
+        || lower.contains("desktop")
+    {
         "desktop".to_string()
     } else if lower.contains("web") || lower.contains("browser") {
         "web".to_string()
@@ -420,7 +576,10 @@ fn normalize_platform(raw: Option<&str>, name_hint: &str) -> String {
     }
 }
 
-fn parse_device_object(obj: &serde_json::Map<String, Value>, default_host: &str) -> Option<AlmaClientDevice> {
+fn parse_device_object(
+    obj: &serde_json::Map<String, Value>,
+    default_host: &str,
+) -> Option<AlmaClientDevice> {
     let name = ["name", "deviceName", "device_name", "label", "model"]
         .iter()
         .find_map(|k| obj.get(*k).and_then(Value::as_str))
@@ -434,9 +593,12 @@ fn parse_device_object(obj: &serde_json::Map<String, Value>, default_host: &str)
         .iter()
         .find_map(|k| obj.get(*k).and_then(Value::as_bool))
         .or_else(|| {
-            obj.get("status")
-                .and_then(Value::as_str)
-                .map(|s| matches!(s.to_ascii_lowercase().as_str(), "connected" | "online" | "active"))
+            obj.get("status").and_then(Value::as_str).map(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "connected" | "online" | "active"
+                )
+            })
         })
         .unwrap_or(false);
     let transport = ["transport", "via", "connectionType", "connection_type"]
@@ -464,11 +626,11 @@ fn parse_device_object(obj: &serde_json::Map<String, Value>, default_host: &str)
 pub fn extract_alma_metadata_from_json(val: &Value, default_host: &str) -> AlmaDiscoveredMeta {
     let mut out = AlmaDiscoveredMeta::default();
     walk_alma_json(val, default_host, &mut out);
-    if !out.clients.is_empty() {
+    if !out.clients.is_empty() && out.paired.is_none() {
         out.paired = Some(true);
-        if out.clients.iter().any(|c| c.connected) {
-            out.any_client_connected = true;
-        }
+    }
+    if out.paired != Some(false) && out.clients.iter().any(|c| c.connected) {
+        out.any_client_connected = true;
     }
     out
 }
@@ -498,6 +660,7 @@ fn walk_alma_json(val: &Value, default_host: &str, out: &mut AlmaDiscoveredMeta)
             for key in ["connectCode", "connect_code", "tokenHash", "token_hash", "routingToken"] {
                 if let Some(Value::String(s)) = map.get(key)
                     && !s.trim().is_empty()
+                    && out.paired.is_none()
                 {
                     out.paired = Some(true);
                 }
@@ -508,7 +671,14 @@ fn walk_alma_json(val: &Value, default_host: &str, out: &mut AlmaDiscoveredMeta)
                     out.paired = Some(true);
                 }
             }
-            for key in ["devices", "pairedDevices", "paired_devices", "clients", "phones", "connectedClients"] {
+            for key in [
+                "devices",
+                "pairedDevices",
+                "paired_devices",
+                "clients",
+                "phones",
+                "connectedClients",
+            ] {
                 if let Some(Value::Array(arr)) = map.get(key) {
                     for item in arr {
                         if let Some(obj) = item.as_object()
@@ -562,7 +732,8 @@ pub fn parse_alma_status_output(text: &str, default_host: &str) -> AlmaDiscovere
                 out.relay_url = Some(valid);
             }
         }
-        if lower.contains("not paired") || lower.contains("unpaired") || lower.contains("relay: off") {
+        if lower.contains("not paired") || lower.contains("unpaired") || lower.contains("relay: off")
+        {
             if out.paired.is_none() {
                 out.paired = Some(false);
             }
@@ -582,7 +753,9 @@ pub fn parse_alma_status_output(text: &str, default_host: &str) -> AlmaDiscovere
                 .unwrap_or(clean)
                 .trim();
             if !dev_name.is_empty() {
-                let connected = (lower.contains("connected") || lower.contains("online") || lower.contains("active"))
+                let connected = (lower.contains("connected")
+                    || lower.contains("online")
+                    || lower.contains("active"))
                     && !lower.contains("disconnected")
                     && !lower.contains("offline");
                 let transport = if lower.contains("lan") || lower.contains("direct") {
@@ -612,54 +785,110 @@ pub fn parse_alma_status_output(text: &str, default_host: &str) -> AlmaDiscovere
     out
 }
 
-fn decode_http_chunked(raw: &str) -> String {
-    let mut out = String::new();
-    let mut rest = raw;
-    while let Some((len_line, after_len)) = rest.split_once("\r\n") {
-        let hex_part = len_line.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
-            break;
-        };
-        if chunk_len == 0 || after_len.len() < chunk_len {
-            break;
-        }
-        out.push_str(&after_len[..chunk_len]);
-        let next = &after_len[chunk_len..];
-        rest = next.strip_prefix("\r\n").unwrap_or(next);
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
     }
-    out
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-pub fn http_get_local(port: u16, path: &str, timeout: Duration) -> Option<(u16, String)> {
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes()).ok()?;
-    let mut buf = Vec::new();
-    let mut limited = stream.take(MAX_HTTP_BODY_BYTES as u64);
-    let _ = limited.read_to_end(&mut buf);
-    let text = String::from_utf8_lossy(&buf);
-    let (head, body_raw) = text.split_once("\r\n\r\n")?;
-    let status = head
-        .lines()
+/// Decode HTTP/1.1 chunked transfer framing strictly on raw bytes before UTF-8 conversion.
+pub fn decode_http_chunked_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    loop {
+        let crlf = find_subslice(rest, b"\r\n")?;
+        let len_line = std::str::from_utf8(&rest[..crlf]).ok()?;
+        let hex_part = len_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16).ok()?;
+        rest = &rest[crlf + 2..];
+        if chunk_len == 0 {
+            // Require trailer/CRLF terminator after the zero chunk.
+            if rest.starts_with(b"\r\n") || find_subslice(rest, b"\r\n\r\n").is_some() {
+                return Some(out);
+            }
+            return None;
+        }
+        if rest.len() < chunk_len + 2 || &rest[chunk_len..chunk_len + 2] != b"\r\n" {
+            return None;
+        }
+        if out.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
+            return None;
+        }
+        out.extend_from_slice(&rest[..chunk_len]);
+        rest = &rest[chunk_len + 2..];
+    }
+}
+
+pub fn parse_http_response_bytes(raw: &[u8]) -> Option<(u16, String)> {
+    let head_end = find_subslice(raw, b"\r\n\r\n")?;
+    let head_bytes = &raw[..head_end];
+    let body_raw = &raw[head_end + 4..];
+    let head_str = std::str::from_utf8(head_bytes).ok()?;
+    let mut lines = head_str.lines();
+    let status = lines
         .next()?
         .split_whitespace()
         .nth(1)?
         .parse::<u16>()
         .ok()?;
-    let is_chunked = head
-        .lines()
-        .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
-    let body = if is_chunked {
-        decode_http_chunked(body_raw)
+    let mut is_chunked = false;
+    let mut content_len: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vl = v.trim();
+            if kl == "transfer-encoding" && vl.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            } else if kl == "content-length"
+                && let Ok(n) = vl.parse::<usize>()
+            {
+                content_len = Some(n);
+            }
+        }
+    }
+    let body_bytes = if is_chunked {
+        decode_http_chunked_bytes(body_raw)?
+    } else if let Some(expected) = content_len {
+        if body_raw.len() < expected {
+            return None;
+        }
+        body_raw[..expected].to_vec()
     } else {
-        body_raw.to_string()
+        body_raw.to_vec()
     };
-    Some((status, body))
+    Some((status, String::from_utf8_lossy(&body_bytes).into_owned()))
+}
+
+pub fn http_get_local(port: u16, path: &str, timeout: Duration) -> Option<(u16, String)> {
+    let deadline = Instant::now() + timeout;
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let rem = deadline.checked_duration_since(Instant::now())?;
+    let _ = stream.set_write_timeout(Some(rem));
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept: application/json\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    while raw.len() < MAX_HTTP_BODY_BYTES {
+        let rem = deadline.checked_duration_since(Instant::now())?;
+        if rem.is_zero() {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(MAX_HTTP_BODY_BYTES - raw.len());
+                raw.extend_from_slice(&tmp[..take]);
+            }
+            Err(_) => return None,
+        }
+    }
+    parse_http_response_bytes(&raw)
 }
 
 pub fn probe_local_health(port: u16) -> (bool, bool) {
@@ -678,7 +907,7 @@ fn discover_local_api_metadata(port: u16, machine: &str) -> AlmaDiscoveredMeta {
             && (200..300).contains(&status)
             && let Ok(json) = serde_json::from_str::<Value>(&body)
         {
-            meta.merge(extract_alma_metadata_from_json(&json, machine));
+            meta.merge_same_tier(extract_alma_metadata_from_json(&json, machine));
         }
     }
     meta
@@ -692,17 +921,17 @@ fn discover_data_dir_metadata(paths: &AlmaPaths, machine: &str) -> AlmaDiscovere
             .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
             .collect();
         candidates.sort();
-        for path in candidates {
-            let Ok(md) = fs::metadata(&path) else {
-                continue;
-            };
-            if !md.is_file() || md.len() > MAX_CONFIG_SCAN_BYTES {
-                continue;
-            }
-            if let Ok(text) = fs::read_to_string(&path)
+        for path in candidates.into_iter().take(16) {
+            if let Some(text) = read_bounded_regular_file(&path, MAX_CONFIG_SCAN_BYTES)
                 && let Ok(json) = serde_json::from_str::<Value>(&text)
             {
-                meta.merge(extract_alma_metadata_from_json(&json, machine));
+                let mut extracted = extract_alma_metadata_from_json(&json, machine);
+                // Disk files only hold saved pairings, never live active sockets.
+                extracted.any_client_connected = false;
+                for c in &mut extracted.clients {
+                    c.connected = false;
+                }
+                meta.merge_same_tier(extracted);
             }
         }
     }
@@ -713,13 +942,11 @@ fn data_dir_has_state_files(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
-    entries
-        .filter_map(|e| e.ok())
-        .any(|ent| ent.file_name().to_str() != Some("relay.url"))
+    entries.filter_map(|e| e.ok()).next().is_some()
 }
 
 pub fn discover_relay_url(paths: &AlmaPaths) -> Option<String> {
-    if let Ok(raw) = fs::read_to_string(&paths.relay_url_file)
+    if let Some(raw) = read_bounded_regular_file(&paths.relay_url_file, MAX_SMALL_FILE_BYTES)
         && let Some(url) = parse_relay_url_file(&raw)
     {
         return Some(url);
@@ -742,11 +969,26 @@ pub fn parse_relay_tcp_target(relay_url: &str) -> Option<(String, u16)> {
     Some((host.to_string(), port_opt.unwrap_or(default_port)))
 }
 
+/// Probe TCP RTT to a relay URL within one shared wall-clock deadline (DNS + connect).
 pub fn probe_alma_relay_rtt_ms(relay_url: &str) -> Option<f64> {
     let (host, port) = parse_relay_tcp_target(relay_url)?;
-    let addrs: Vec<SocketAddr> = (host.as_str(), port).to_socket_addrs().ok()?.collect();
+    let deadline = Instant::now() + RELAY_PROBE_TIMEOUT;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let resolved: Vec<SocketAddr> = (host.as_str(), port)
+            .to_socket_addrs()
+            .map(|iter| iter.take(4).collect())
+            .unwrap_or_default();
+        let _ = tx.send(resolved);
+    });
+    let rem_dns = deadline.checked_duration_since(Instant::now())?;
+    let addrs = rx.recv_timeout(rem_dns).ok()?;
     for addr in addrs {
-        if let Some(ms) = probe_tcp_addr_rtt_ms(addr, RELAY_PROBE_TIMEOUT) {
+        let rem = deadline.checked_duration_since(Instant::now())?;
+        if rem.is_zero() {
+            break;
+        }
+        if let Some(ms) = probe_tcp_addr_rtt_ms(addr, rem) {
             return Some(ms);
         }
     }
@@ -836,7 +1078,7 @@ pub fn local_provider_summary(machine: &str, report: &AlmaStatusReport) -> AlmaP
     }
 }
 
-/// Zero-subprocess bootstrap Alma status for instant TUI first paint (<0.5 ms).
+/// Zero-subprocess, bounded-IO bootstrap Alma status for instant TUI first paint (<0.5 ms).
 pub fn collect_alma_bootstrap(machine: &str, alma_flag: bool) -> Option<AlmaStatusReport> {
     if !alma_flag {
         return None;
@@ -848,14 +1090,8 @@ pub fn collect_alma_bootstrap(machine: &str, alma_flag: bool) -> Option<AlmaStat
     let herdr_socket_present = paths.herdr_socket.exists();
     let enabled = read_persisted_enabled(&paths, machine);
     let role = role_for_machine(machine).to_string();
-    let disk_meta = discover_data_dir_metadata(&paths, machine);
-    let file_relay = fs::read_to_string(&paths.relay_url_file)
-        .ok()
+    let relay_url = read_bounded_regular_file(&paths.relay_url_file, MAX_SMALL_FILE_BYTES)
         .and_then(|raw| parse_relay_url_file(&raw));
-    let relay_url = disk_meta
-        .relay_url
-        .or(file_relay)
-        .or_else(|| (disk_meta.paired == Some(true)).then(|| ALMA_DEFAULT_RELAY_URL.to_string()));
     let state = if !binary_present {
         "uninstalled"
     } else if enabled {
@@ -883,12 +1119,12 @@ pub fn collect_alma_bootstrap(machine: &str, alma_flag: bool) -> Option<AlmaStat
         port: configured_port(),
         local_listening: false,
         health_ok: false,
-        paired: disk_meta.paired,
+        paired: None,
         herdr_socket_present,
         linger: None,
         relay_url,
         rtt_ms: None,
-        clients: disk_meta.clients,
+        clients: Vec::new(),
         providers: Vec::new(),
         detail,
     };
@@ -915,28 +1151,40 @@ pub fn collect_alma(machine: &str, alma_flag: bool, live_probe: bool) -> Option<
         (false, false)
     };
 
-    let mut meta = discover_data_dir_metadata(&paths, machine);
-    if health_ok {
-        meta.merge(discover_local_api_metadata(port, machine));
-    }
+    let disk_meta = discover_data_dir_metadata(&paths, machine);
+    let mut live_meta = if health_ok {
+        discover_local_api_metadata(port, machine)
+    } else {
+        AlmaDiscoveredMeta::default()
+    };
     if live_probe
         && health_ok
-        && (meta.paired.is_none() || meta.clients.is_empty())
+        && (live_meta.paired.is_none() || live_meta.clients.is_empty())
         && sandbox_present
         && binary_present
     {
         let sandbox_str = paths.sandbox_bin.to_string_lossy().into_owned();
-        let (rc, out, _) = run_capture(&sandbox_str, &["--", "status"]);
-        if rc == 0 && !out.trim().is_empty() {
-            meta.merge(parse_alma_status_output(&out, machine));
+        if let Some((rc, out, _)) =
+            run_capture_timeout(&sandbox_str, &["--", "status"], STATUS_CMD_TIMEOUT)
+            && rc == 0
+            && !out.trim().is_empty()
+        {
+            live_meta.merge_same_tier(parse_alma_status_output(&out, machine));
+        }
+    }
+
+    let mut meta = merge_live_over_disk(disk_meta, live_meta);
+    if !active || !health_ok {
+        meta.any_client_connected = false;
+        for c in &mut meta.clients {
+            c.connected = false;
         }
     }
     if meta.paired.is_none() && health_ok && !data_dir_has_state_files(&paths.data_dir) {
         meta.paired = Some(false);
     }
 
-    let file_relay = fs::read_to_string(&paths.relay_url_file)
-        .ok()
+    let file_relay = read_bounded_regular_file(&paths.relay_url_file, MAX_SMALL_FILE_BYTES)
         .and_then(|raw| parse_relay_url_file(&raw));
     let relay_url = meta
         .relay_url
@@ -1013,33 +1261,42 @@ pub fn collect_alma(machine: &str, alma_flag: bool, live_probe: bool) -> Option<
 
 pub fn ensure_relay_url_file_for_edit() -> Result<PathBuf> {
     let paths = AlmaPaths::from_env();
-    ensure_private_dir(&paths.data_dir)?;
-    if !paths.relay_url_file.exists() {
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&paths.relay_url_file)
-            .with_context(|| format!("create {}", paths.relay_url_file.display()))?;
-        f.write_all(
-            b"# Cloudflare Workers alma-relay URL (one https:// URL, no trailing slash)\n\
-              # Example: https://relay.example.com\n",
-        )?;
+    ensure_relay_url_file_for_edit_at(&paths)
+}
+
+pub fn ensure_relay_url_file_for_edit_at(paths: &AlmaPaths) -> Result<PathBuf> {
+    ensure_private_dir(&paths.config_dir, &paths.home)?;
+    match fs::symlink_metadata(&paths.relay_url_file) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                bail!(
+                    "refusing non-regular file at {}",
+                    paths.relay_url_file.display()
+                );
+            }
+        }
+        Err(_) => {
+            atomic_write_private_file(
+                &paths.config_dir,
+                &paths.home,
+                &paths.relay_url_file,
+                b"# Cloudflare Workers alma-relay URL (one https:// URL, no trailing slash)\n\
+                  # Example: https://relay.example.com\n",
+            )?;
+        }
     }
-    Ok(paths.relay_url_file)
+    Ok(paths.relay_url_file.clone())
 }
 
 pub fn write_relay_url_file(paths: &AlmaPaths, url: &str) -> Result<String> {
     let valid = validate_relay_url(url)?;
-    ensure_private_dir(&paths.data_dir)?;
-    let mut f = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(&paths.relay_url_file)
-        .with_context(|| format!("write {}", paths.relay_url_file.display()))?;
-    writeln!(f, "{valid}")?;
+    let line = format!("{valid}\n");
+    atomic_write_private_file(
+        &paths.config_dir,
+        &paths.home,
+        &paths.relay_url_file,
+        line.as_bytes(),
+    )?;
     Ok(valid)
 }
 
@@ -1094,17 +1351,40 @@ pub fn restart_alma_inline() -> Result<()> {
     Ok(())
 }
 
+pub fn redact_cli_args(args: &[String]) -> String {
+    let mut out = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for arg in args {
+        if redact_next {
+            out.push("<redacted>".to_string());
+            redact_next = false;
+            continue;
+        }
+        if arg == "--token" || arg == "-t" {
+            out.push(arg.clone());
+            redact_next = true;
+        } else if arg.starts_with("--token=") {
+            out.push("--token=<redacted>".to_string());
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    out.join(" ")
+}
+
 fn probe_pair_relay_flag(sandbox_bin: &Path, server_bin: &Path) -> Option<&'static str> {
-    let out = Command::new(sandbox_bin)
-        .args(["--", "pair", "--help"])
-        .env("ALMA_SERVER_BIN", server_bin)
-        .output()
-        .ok()?;
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let sandbox_str = sandbox_bin.to_string_lossy().into_owned();
+    let server_str = server_bin.to_string_lossy().into_owned();
+    let (rc, out, err) = run_capture_timeout_env(
+        &sandbox_str,
+        &["--", "pair", "--help"],
+        &[("ALMA_SERVER_BIN", &server_str)],
+        PAIR_HELP_TIMEOUT,
+    )?;
+    if rc != 0 && out.is_empty() && err.is_empty() {
+        return None;
+    }
+    let combined = format!("{out}\n{err}");
     if combined.contains("--relay-url") {
         Some("--relay-url")
     } else if combined.contains("--relay") {
@@ -1116,24 +1396,22 @@ fn probe_pair_relay_flag(sandbox_bin: &Path, server_bin: &Path) -> Option<&'stat
 
 fn run_sandboxed_alma_command(paths: &AlmaPaths, sub_args: &[String]) -> Result<i32> {
     if !is_executable_file(&paths.sandbox_bin) {
-        bail!(
-            "~/.local/libexec/dotfiles/alma-server-sandbox is missing (run `dotfiles sync`)"
-        );
+        bail!("~/.local/libexec/dotfiles/alma-server-sandbox is missing (run `dotfiles sync`)");
     }
     if !is_executable_file(&paths.server_bin) {
         bail!("alma-server is not installed yet (run `dotfiles fetch sync`)");
     }
+    let safe_summary = redact_cli_args(sub_args);
     let status = Command::new(&paths.sandbox_bin)
         .arg("--")
         .args(sub_args)
         .env("ALMA_SERVER_BIN", &paths.server_bin)
-        .env("ALMA_DATA_DIR", &paths.data_dir)
         .env("ALMA_PORT", configured_port().to_string())
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .status()
-        .with_context(|| format!("run {} {}", paths.sandbox_bin.display(), sub_args.join(" ")))?;
+        .with_context(|| format!("run {} {}", paths.sandbox_bin.display(), safe_summary))?;
     Ok(status.code().unwrap_or(1))
 }
 
@@ -1268,7 +1546,7 @@ pub fn cmd_alma(action: Option<AlmaAction>) -> Result<i32> {
         AlmaAction::Relay { url, clear } => {
             let paths = AlmaPaths::from_env();
             if clear {
-                if paths.relay_url_file.exists() {
+                if fs::symlink_metadata(&paths.relay_url_file).is_ok() {
                     fs::remove_file(&paths.relay_url_file)?;
                 }
                 u.print_ok("alma relay cleared", None);
@@ -1311,24 +1589,28 @@ pub fn cmd_alma(action: Option<AlmaAction>) -> Result<i32> {
                 return Ok(1);
             }
             let paths = AlmaPaths::from_env();
-            let effective_relay = if let Some(raw) = relay {
-                match write_relay_url_file(&paths, &raw) {
-                    Ok(saved) => Some(saved),
+            let validated_explicit_relay = match relay {
+                Some(raw) => match validate_relay_url(&raw) {
+                    Ok(valid) => Some(valid),
                     Err(err) => {
                         uerr.print_err_stderr(&format!("{err:#}"), None);
                         return Ok(1);
                     }
-                }
-            } else {
-                fs::read_to_string(&paths.relay_url_file)
-                    .ok()
-                    .and_then(|raw| parse_relay_url_file(&raw))
+                },
+                None => None,
             };
+            let effective_relay = validated_explicit_relay.clone().or_else(|| {
+                read_bounded_regular_file(&paths.relay_url_file, MAX_SMALL_FILE_BYTES)
+                    .and_then(|raw| parse_relay_url_file(&raw))
+            });
 
             let mut sub_args = vec!["pair".to_string()];
-            let has_extra_relay = extra
-                .iter()
-                .any(|a| a == "--relay" || a == "--relay-url" || a.starts_with("--relay="));
+            let has_extra_relay = extra.iter().any(|a| {
+                a == "--relay"
+                    || a == "--relay-url"
+                    || a.starts_with("--relay=")
+                    || a.starts_with("--relay-url=")
+            });
             if let Some(url) = &effective_relay
                 && !has_extra_relay
             {
@@ -1336,13 +1618,14 @@ pub fn cmd_alma(action: Option<AlmaAction>) -> Result<i32> {
                     sub_args.push(flag.to_string());
                     sub_args.push(url.clone());
                 } else {
-                    uerr.print_note_stderr(
-                        "custom relay URL not accepted by `alma-server pair`",
+                    uerr.print_err_stderr(
+                        "refusing to run `alma-server pair` without honoring configured custom relay URL",
                         Some(&format!(
-                            "configure {url} in http://127.0.0.1:{} (Settings -> Remote Access)",
+                            "installed `alma-server pair --help` does not advertise --relay/--relay-url for {url}; configure the relay first in http://127.0.0.1:{} (Settings -> Remote Access) or pass `--clear` if switching to relay.alma.now",
                             configured_port()
                         )),
                     );
+                    return Ok(1);
                 }
             }
             if let Some(tok) = token {
@@ -1355,7 +1638,19 @@ pub fn cmd_alma(action: Option<AlmaAction>) -> Result<i32> {
             sub_args.extend(extra);
 
             match run_sandboxed_alma_command(&paths, &sub_args) {
-                Ok(code) => Ok(code),
+                Ok(code) => {
+                    if code == 0
+                        && let Some(explicit_url) = &validated_explicit_relay
+                        && let Err(err) = write_relay_url_file(&paths, explicit_url)
+                    {
+                        uerr.print_err_stderr(
+                            &format!("pairing succeeded, but failed to persist relay.url: {err:#}"),
+                            None,
+                        );
+                        return Ok(1);
+                    }
+                    Ok(code)
+                }
                 Err(err) => {
                     uerr.print_err_stderr(&format!("{err:#}"), None);
                     Ok(1)
@@ -1383,7 +1678,6 @@ pub fn cmd_alma(action: Option<AlmaAction>) -> Result<i32> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
-    use std::thread;
 
     #[test]
     fn parses_and_validates_relay_urls() {
@@ -1406,25 +1700,52 @@ mod tests {
             parse_relay_tcp_target("http://localhost:8787"),
             Some(("localhost".to_string(), 8787))
         );
+        assert_eq!(
+            redact_cli_args(&[
+                "pair".to_string(),
+                "--relay".to_string(),
+                "https://relay.example.com".to_string(),
+                "--token".to_string(),
+                "super-secret".to_string(),
+                "--token=also-secret".to_string(),
+            ]),
+            "pair --relay https://relay.example.com --token <redacted> --token=<redacted>"
+        );
     }
 
     #[test]
-    fn machine_defaults_roles_and_persisted_state_work_in_temp_home() {
-        assert!(default_enabled_for_machine("workstation"));
-        assert!(!default_enabled_for_machine("laptop"));
-        assert!(!default_enabled_for_machine("vps"));
-        assert_eq!(role_for_machine("workstation"), "always-on");
-        assert_eq!(role_for_machine("laptop"), "on-demand");
-
+    fn relay_url_writes_atomically_and_never_follows_symlinks() {
         let base =
-            std::env::temp_dir().join(format!("dotfiles-alma-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("dotfiles-alma-symlink-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let paths = AlmaPaths::from_home(&base);
         assert!(
             paths
+                .relay_url_file
+                .ends_with(".config/dotfiles/alma/relay.url")
+        );
+        assert!(
+            paths
                 .server_bin
                 .ends_with(".local/opt/dotfiles/alma-server/current/bin/alma-server")
+        );
+
+        let victim = base.join("victim.txt");
+        fs::write(&victim, "KEEP_ME\n").unwrap();
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        symlink(&victim, &paths.relay_url_file).unwrap();
+
+        // Editor prep refuses a symlinked relay.url.
+        assert!(ensure_relay_url_file_for_edit_at(&paths).is_err());
+        // Atomic write replaces the symlink itself without modifying victim.txt.
+        let saved = write_relay_url_file(&paths, "https://relay.example.net/").unwrap();
+        assert_eq!(saved, "https://relay.example.net");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP_ME\n");
+        assert!(!fs::symlink_metadata(&paths.relay_url_file).unwrap().file_type().is_symlink());
+        assert_eq!(
+            discover_relay_url(&paths).as_deref(),
+            Some("https://relay.example.net")
         );
 
         assert!(!read_persisted_enabled(&paths, "laptop"));
@@ -1433,19 +1754,89 @@ mod tests {
         write_persisted_enabled(&paths, false).unwrap();
         assert!(!read_persisted_enabled(&paths, "workstation"));
 
-        let saved = write_relay_url_file(&paths, "https://relay.example.net/").unwrap();
-        assert_eq!(saved, "https://relay.example.net");
-        assert_eq!(
-            discover_relay_url(&paths).as_deref(),
-            Some("https://relay.example.net")
-        );
-
         sync_wants_symlink(&paths, true).unwrap();
         assert!(paths.wants_link.is_symlink());
         sync_wants_symlink(&paths, false).unwrap();
         assert!(fs::symlink_metadata(&paths.wants_link).is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn decodes_multibyte_utf8_split_across_http_chunks_without_panicking() {
+        let json_body = "{\"paired\":true,\"devices\":[{\"name\":\"测试的 iPhone\",\"platform\":\"ios\",\"connected\":true}]}";
+        let bytes = json_body.as_bytes();
+        // Split right inside the 3-byte UTF-8 sequence of '测'.
+        let split_at = json_body.find('测').unwrap() + 1;
+        let part1 = &bytes[..split_at];
+        let part2 = &bytes[split_at..];
+        let mut resp = Vec::new();
+        resp.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        );
+        resp.extend_from_slice(format!("{:x}\r\n", part1.len()).as_bytes());
+        resp.extend_from_slice(part1);
+        resp.extend_from_slice(b"\r\n");
+        resp.extend_from_slice(format!("{:x}\r\n", part2.len()).as_bytes());
+        resp.extend_from_slice(part2);
+        resp.extend_from_slice(b"\r\n0\r\n\r\n");
+
+        let (status, decoded) = parse_http_response_bytes(&resp).expect("valid chunked response");
+        assert_eq!(status, 200);
+        assert_eq!(decoded, json_body);
+
+        // Truncated chunked body must be rejected cleanly.
+        assert!(parse_http_response_bytes(&resp[..resp.len() - 5]).is_none());
+    }
+
+    #[test]
+    fn live_disconnect_and_unpair_override_stale_disk_cache() {
+        let disk = AlmaDiscoveredMeta {
+            paired: Some(true),
+            relay_url: Some("https://relay.example.com".to_string()),
+            clients: vec![AlmaClientDevice {
+                name: "Demo iPhone".to_string(),
+                platform: "ios".to_string(),
+                connected: true,
+                transport: Some("relay".to_string()),
+                host: Some("workstation".to_string()),
+            }],
+            any_client_connected: true,
+        };
+        let live_disconnected = AlmaDiscoveredMeta {
+            paired: Some(true),
+            relay_url: None,
+            clients: vec![AlmaClientDevice {
+                name: "Demo iPhone".to_string(),
+                platform: "ios".to_string(),
+                connected: false,
+                transport: Some("relay".to_string()),
+                host: Some("workstation".to_string()),
+            }],
+            any_client_connected: false,
+        };
+        let merged = merge_live_over_disk(disk.clone(), live_disconnected);
+        assert_eq!(merged.paired, Some(true));
+        assert!(!merged.any_client_connected);
+        assert!(!merged.clients[0].connected);
+        assert_eq!(
+            derive_alma_state(true, true, "active", true, true, merged.paired, merged.any_client_connected).0,
+            "standby"
+        );
+
+        let live_unpaired = AlmaDiscoveredMeta {
+            paired: Some(false),
+            relay_url: None,
+            clients: Vec::new(),
+            any_client_connected: false,
+        };
+        let merged_unpaired = merge_live_over_disk(disk, live_unpaired);
+        assert_eq!(merged_unpaired.paired, Some(false));
+        assert!(merged_unpaired.clients.is_empty());
+        assert_eq!(
+            derive_alma_state(true, true, "active", true, true, merged_unpaired.paired, false).0,
+            "unpaired"
+        );
     }
 
     #[test]

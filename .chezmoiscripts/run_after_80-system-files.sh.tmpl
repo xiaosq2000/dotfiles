@@ -63,7 +63,16 @@ This runs before 90-downloads, which has to run last.
 {{-     end -}}
 {{-   end -}}
 {{-   $desiredPaths := keys $byDst | sortAlpha -}}
+{{-   $logindDigestParts := list -}}
 {{-   $manifestLines := list "# Managed by dotfiles (chezmoi system/)" -}}
+{{-   range $dst := $desiredPaths -}}
+{{-     if hasPrefix "/etc/systemd/logind.conf.d/" $dst -}}
+{{-       $logindDigestParts = append $logindDigestParts (printf "%s=%s" $dst (include (index $byDst $dst).src | sha256sum)) -}}
+{{-     end -}}
+{{-   end -}}
+{{-   if $logindDigestParts -}}
+{{-     $manifestLines = append $manifestLines (printf "# logind-sha256: %s" (join "," $logindDigestParts | sha256sum)) -}}
+{{-   end -}}
 {{-   range $dst := $desiredPaths -}}
 {{-     $manifestLines = append $manifestLines $dst -}}
 {{-   end -}}
@@ -91,7 +100,7 @@ This runs before 90-downloads, which has to run last.
 {{-   $pruneMap := dict -}}
 {{-   $sysctlFiles := list -}}
 {{-   $systemd := false -}}
-{{-   $logindConf := false -}}
+{{-   $logindConf := and $manifestNeedsWrite (not (empty $logindDigestParts)) -}}
 {{-   $udev := false -}}
 {{-   $modprobe := false -}}
 {{-   $initramfs := false -}}
@@ -378,6 +387,21 @@ if [ -f /usr/lib/dotfiles/libopenconnect-keepalive.so ]; then
     echo "system-files: removed /usr/lib/dotfiles/libopenconnect-keepalive.so"
 fi
 {{-     end }}
+{{-     if $systemd }}
+
+sudo -n systemctl daemon-reload
+{{-     end }}
+{{-     if $logindConf }}
+
+if systemctl is-active --quiet systemd-logind.service 2>/dev/null; then
+    if sudo -n systemctl kill --kill-who=main -s HUP systemd-logind.service; then
+        echo "system-files: reloaded systemd-logind configuration"
+    else
+        echo "system-files: failed to reload systemd-logind configuration" >&2
+        exit 1
+    fi
+fi
+{{-     end }}
 {{-     if $manifestNeedsWrite }}
 
 manifest_tmp="$(mktemp)"
@@ -390,17 +414,6 @@ if sudo -n install -D -o root -g root -m 0644 "$manifest_tmp" {{ $manifestPath |
 else
     rm -f "$manifest_tmp"
     exit 1
-fi
-{{-     end }}
-{{-     if $systemd }}
-
-sudo -n systemctl daemon-reload
-{{-     end }}
-{{-     if $logindConf }}
-
-if systemctl is-active --quiet systemd-logind.service 2>/dev/null; then
-    sudo -n systemctl kill --kill-who=main -s HUP systemd-logind.service 2>/dev/null || true
-    echo "system-files: reloaded systemd-logind configuration"
 fi
 {{-     end }}
 {{-     range $units }}

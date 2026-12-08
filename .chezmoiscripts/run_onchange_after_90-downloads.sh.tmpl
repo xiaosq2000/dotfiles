@@ -29,5 +29,5 @@ if [ -L "$HOME/.config/systemd/user/default.target.wants/alma-server.service" ] 
    command -v systemctl >/dev/null 2>&1 && \
    systemctl --user show-environment >/dev/null 2>&1 && \
    ! systemctl --user is-active --quiet alma-server.service; then
-    systemctl --user start --no-block alma-server.service || true
+    systemctl --user start alma-server.service
 fi

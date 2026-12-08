@@ -38,6 +38,7 @@ FORBIDDEN_MANAGED_PREFIXES = (
     ".agents/skills/machines",
     ".local/share/dotfiles/wg",
     ".local/share/dotfiles/alma",
+    ".config/dotfiles/alma",
     ".config/dotfiles/wireguard",
 )
 

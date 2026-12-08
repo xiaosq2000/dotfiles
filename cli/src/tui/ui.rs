@@ -1730,6 +1730,40 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
         .alma
         .as_ref()
         .is_some_and(|a| matches!(a.state.as_str(), "starting" | "degraded" | "unpaired"));
+    let find_alma_prov_state = |host: &str| -> Option<&str> {
+        let a = net.alma.as_ref()?;
+        if let Some(pr) = a.providers.iter().find(|pr| pr.machine == host) {
+            return Some(pr.state.as_str());
+        }
+        (machine == host).then_some(a.state.as_str())
+    };
+    let ws_prov_st = find_alma_prov_state("workstation");
+    let lap_prov_st = find_alma_prov_state("laptop");
+    let ws_ready = matches!(ws_prov_st, Some("on" | "standby"));
+    let ws_warn = matches!(ws_prov_st, Some("starting" | "degraded" | "unpaired"));
+    let lap_ready = matches!(lap_prov_st, Some("on" | "standby"));
+    let lap_warn = matches!(lap_prov_st, Some("starting" | "degraded" | "unpaired"));
+    let any_prov_ready = ws_ready
+        || lap_ready
+        || alma_ready
+        || net.alma.as_ref().is_some_and(|a| {
+            a.providers
+                .iter()
+                .any(|pr| matches!(pr.state.as_str(), "on" | "standby"))
+        });
+    let any_prov_warn = ws_warn
+        || lap_warn
+        || alma_warn
+        || net.alma.as_ref().is_some_and(|a| {
+            a.providers
+                .iter()
+                .any(|pr| matches!(pr.state.as_str(), "starting" | "degraded" | "unpaired"))
+        });
+    let any_prov_unpaired = matches!(ws_prov_st, Some("unpaired"))
+        || matches!(lap_prov_st, Some("unpaired"))
+        || net.alma.as_ref().is_some_and(|a| {
+            a.state == "unpaired" || a.providers.iter().any(|pr| pr.state == "unpaired")
+        });
 
     let find_peer = |name: &str| net.peers.iter().find(|pr| pr.name == name);
 
@@ -1776,7 +1810,7 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
             if tunnel_active {
                 active_channels.push("ssh tunnel");
             }
-            if alma_ready {
+            if any_prov_ready {
                 active_channels.push("alma relay");
             }
             if !active_channels.is_empty() {
@@ -1990,24 +2024,6 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
                 .and_then(|s| s.stats().latest_ms)
                 .or(a.rtt_ms)
         });
-    let find_alma_prov_state = |host: &str| -> Option<&str> {
-        let a = net.alma.as_ref()?;
-        if let Some(pr) = a.providers.iter().find(|pr| pr.machine == host) {
-            return Some(pr.state.as_str());
-        }
-        (machine == host).then_some(a.state.as_str())
-    };
-    let ws_prov_st = find_alma_prov_state("workstation");
-    let lap_prov_st = find_alma_prov_state("laptop");
-    let ws_ready = matches!(ws_prov_st, Some("on" | "standby"));
-    let ws_warn = matches!(ws_prov_st, Some("starting" | "degraded" | "unpaired"));
-    let lap_ready = matches!(lap_prov_st, Some("on" | "standby"));
-    let lap_warn = matches!(lap_prov_st, Some("starting" | "degraded" | "unpaired"));
-    let any_prov_ready = ws_ready || lap_ready || alma_ready;
-    let any_prov_warn = ws_warn || lap_warn || alma_warn;
-    let any_prov_unpaired = matches!(ws_prov_st, Some("unpaired"))
-        || matches!(lap_prov_st, Some("unpaired"))
-        || net.alma.as_ref().is_some_and(|a| a.state == "unpaired");
 
     let all_clients: Vec<&crate::alma::AlmaClientDevice> = net
         .alma
@@ -2635,6 +2651,20 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                         other => other,
                     })
                     .collect();
+                let remote_active_hosts: Vec<&str> = a
+                    .providers
+                    .iter()
+                    .filter(|pr| !pr.is_local && matches!(pr.state.as_str(), "on" | "standby"))
+                    .map(|pr| match pr.machine.as_str() {
+                        "workstation" => "ws",
+                        "laptop" => "lap",
+                        other => other,
+                    })
+                    .collect();
+                let remote_on = a
+                    .providers
+                    .iter()
+                    .any(|pr| !pr.is_local && pr.state == "on");
                 let host_tag = if active_hosts.is_empty() {
                     a.role.clone()
                 } else {
@@ -2678,12 +2708,54 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                         "degraded".to_string(),
                         "herdr bridge · check unit".to_string(),
                     ),
+                    "uninstalled" if !remote_active_hosts.is_empty() => {
+                        let remote_tag = remote_active_hosts.join("+");
+                        if remote_on || live_first.is_some() {
+                            (
+                                app.glyphs.on,
+                                p.ok,
+                                format!("{remote_tag}:on"),
+                                match live_first {
+                                    Some(name) => format!("local unsynced · {remote_tag} · {name}"),
+                                    None => format!("local unsynced · {remote_tag} active"),
+                                },
+                            )
+                        } else {
+                            (
+                                app.glyphs.ok,
+                                p.info,
+                                format!("{remote_tag}:idle"),
+                                format!("local unsynced · {remote_tag} standby"),
+                            )
+                        }
+                    }
                     "uninstalled" => (
                         app.glyphs.off,
                         p.border,
                         "not synced".to_string(),
                         "herdr bridge · run fetch sync".to_string(),
                     ),
+                    _ if !remote_active_hosts.is_empty() => {
+                        let remote_tag = remote_active_hosts.join("+");
+                        if remote_on || live_first.is_some() {
+                            (
+                                app.glyphs.on,
+                                p.ok,
+                                format!("{remote_tag}:on"),
+                                match live_first {
+                                    Some(name) => format!("local off · {remote_tag} · {name}"),
+                                    None => format!("local off · {remote_tag} active"),
+                                },
+                            )
+                        } else {
+                            (
+                                app.glyphs.ok,
+                                p.info,
+                                format!("{remote_tag}:idle"),
+                                format!("local off · {remote_tag} standby"),
+                            )
+                        }
+                    }
                     _ => (
                         app.glyphs.off,
                         p.border,
@@ -3019,7 +3091,7 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                 lines.push(kv(
                     "Sandbox",
                     if a.sandbox_present {
-                        "bwrap ro-home · key-guard (ALMA_TOOL_APPROVAL=deny)"
+                        "bwrap pid+allowlist · key-guard (ALMA_TOOL_APPROVAL=deny)"
                     } else {
                         "missing (run `dotfiles sync`)"
                     },

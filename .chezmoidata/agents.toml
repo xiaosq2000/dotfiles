@@ -65,6 +65,8 @@ deny = [
     "Read(~/.local/share/dotfiles/vpn/**)",
     "Read(~/.local/share/um-vpn/**)",
     "Read(~/.local/share/dotfiles/wg/**)",
+    "Read(~/.local/share/dotfiles/alma/**)",
+    "Read(~/.config/dotfiles/alma/**)",
     "Read(~/.config/gh/hosts.yml)",
     "Read(~/.aws/credentials)",
     "Read(~/.netrc)",

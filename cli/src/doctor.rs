@@ -7,10 +7,12 @@ use crate::model::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
+use std::time::{Duration, Instant};
 
 pub fn home_dir() -> PathBuf {
     env::var_os("HOME")
@@ -90,6 +92,70 @@ pub fn run_capture(prog: &str, args: &[&str]) -> (i32, String, String) {
         ),
         Err(err) => (127, String::new(), err.to_string()),
     }
+}
+
+pub fn run_capture_timeout(
+    prog: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<(i32, String, String)> {
+    run_capture_timeout_env(prog, args, &[], timeout)
+}
+
+pub fn run_capture_timeout_env(
+    prog: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+) -> Option<(i32, String, String)> {
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let mut stderr_pipe = child.stderr.take()?;
+    let h_out = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let h_err = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let out_bytes = h_out.join().unwrap_or_default();
+    let err_bytes = h_err.join().unwrap_or_default();
+    Some((
+        status.code().unwrap_or(1),
+        String::from_utf8_lossy(&out_bytes).trim().to_string(),
+        String::from_utf8_lossy(&err_bytes).trim().to_string(),
+    ))
 }
 
 pub fn load_chezmoi_data() -> Result<ChezmoiData, String> {
@@ -623,6 +689,16 @@ fn load_fetch_items(home: &Path, bundles: &[String], data: Option<&ChezmoiData>)
                     selected_ids.insert(id.clone());
                 }
             }
+        }
+        let active_machine = env::var("DOTFILES_MACHINE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| d.machine.clone());
+        if d.machines
+            .get(active_machine.trim())
+            .is_some_and(|m| m.alma)
+        {
+            selected_ids.insert("alma-server".to_string());
         }
     }
     let opt_root = home.join(".local/opt/dotfiles");
@@ -2093,10 +2169,10 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_nested_chezmoidata, warning_footer_hint};
+    use super::{find_nested_chezmoidata, load_fetch_items, warning_footer_hint};
     use crate::model::{
-        AgentsCheck, ChezmoiCheck, DoctorChecks, SecretsCheck, ShellGitCheck, SystemCheck,
-        ToolchainCheck, WgDoctorCheck,
+        AgentsCheck, ChezmoiCheck, ChezmoiData, DoctorChecks, MachineSpec, SecretsCheck,
+        ShellGitCheck, SystemCheck, ToolchainCheck, WgDoctorCheck,
     };
     use std::collections::BTreeMap;
     use std::fs;
@@ -2311,5 +2387,49 @@ umask = 0o022
             "build_bootstrap_snapshot() took {}ms (expected <50ms)",
             elapsed.as_millis()
         );
+    }
+
+    #[test]
+    fn load_fetch_items_selects_alma_server_on_alma_enabled_hosts() {
+        let mut data = ChezmoiData {
+            machine: "workstation".to_string(),
+            ..ChezmoiData::default()
+        };
+        data.machines.insert(
+            "workstation".to_string(),
+            MachineSpec {
+                alma: true,
+                ..MachineSpec::default()
+            },
+        );
+        data.machines.insert(
+            "vps".to_string(),
+            MachineSpec {
+                alma: false,
+                ..MachineSpec::default()
+            },
+        );
+        data.downloads.insert(
+            "alma-server".to_string(),
+            crate::model::DownloadSpec {
+                github: Some("yetone/alma-releases".to_string()),
+                ..crate::model::DownloadSpec::default()
+            },
+        );
+        let tmp = std::env::temp_dir();
+        let ws_items = load_fetch_items(&tmp, &[], Some(&data));
+        let alma_ws = ws_items
+            .iter()
+            .find(|i| i.id == "alma-server")
+            .expect("alma-server fetch item");
+        assert!(alma_ws.selected);
+
+        data.machine = "vps".to_string();
+        let vps_items = load_fetch_items(&tmp, &[], Some(&data));
+        let alma_vps = vps_items
+            .iter()
+            .find(|i| i.id == "alma-server")
+            .expect("alma-server fetch item");
+        assert!(!alma_vps.selected);
     }
 }

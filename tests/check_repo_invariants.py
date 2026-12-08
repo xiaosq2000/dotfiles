@@ -246,6 +246,8 @@ def check_encrypted_files_and_policy(tracked: list[tuple[str, str]], policy: dic
                 fail(f"{rel}: encrypted file does not start with an age header")
         elif in_protected:
             fail(f"{rel}: plaintext file under protected_source_dirs; use chezmoi add --encrypt")
+        if re.match(r"^(?:private_)?dot_(?:local/share|config)/dotfiles/(?:private_)?alma(?:/|$)", rel):
+            fail(f"{rel}: Alma runtime/operator state must never be tracked in this public repository")
 
 
 def _lint_script_by_shebang(rel: str, full: Path, shellcheck_bin: str | None) -> None:
@@ -552,6 +554,11 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
             fail(f"machines.{m_name}.wg must be a boolean")
         if "alma" in spec and not isinstance(spec["alma"], bool):
             fail(f"machines.{m_name}.alma must be a boolean")
+        if spec.get("alma", False) and (not spec.get("manageSystem", False) or spec.get("virtual", False)):
+            fail(
+                f"machines.{m_name}: alma may only be enabled on personal single-user hosts "
+                "with manageSystem=true (shared hosts expose 127.0.0.1:23001 across local UIDs)"
+            )
         pixi = spec.get("pixi", {})
         cache_dir = bool(pixi.get("cacheDir", "").strip())
         detached = bool(pixi.get("detachedEnvironments", "").strip())
@@ -588,6 +595,13 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
             fail(f"downloads.{dl_id}: missing source (github, url, or manifest)")
         if dl_spec.get("extract") is False and not dl_spec.get("filename"):
             fail(f"downloads.{dl_id}: extract=false requires filename")
+        if "verify" in dl_spec:
+            verify_list = dl_spec["verify"]
+            if not isinstance(verify_list, list) or not all(
+                isinstance(p, str) and p.strip() and not p.startswith("/") and ".." not in Path(p).parts
+                for p in verify_list
+            ):
+                fail(f"downloads.{dl_id}.verify must be a list of safe relative paths")
 
     # Theme files schema & zathura coverage.
     schemes: dict = {}

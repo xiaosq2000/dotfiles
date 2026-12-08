@@ -25,6 +25,12 @@ Renders to nothing once all required directories exist with mode 0700.
 {{-   if not $almaOk -}}
 {{-     $needed = append $needed $almaDir -}}
 {{-   end -}}
+{{-   $almaCfgDir := joinPath .chezmoi.homeDir ".config/dotfiles/alma" -}}
+{{-   $almaCfgLstat := lstat $almaCfgDir -}}
+{{-   $almaCfgOk := and $almaCfgLstat (eq $almaCfgLstat.type "dir") (eq (int $almaCfgLstat.perm) 448) -}}
+{{-   if not $almaCfgOk -}}
+{{-     $needed = append $needed $almaCfgDir -}}
+{{-   end -}}
 {{- end -}}
 {{- if $vpns -}}
 {{-   $vpnDir := joinPath .chezmoi.homeDir ".local/share/dotfiles/vpn" -}}

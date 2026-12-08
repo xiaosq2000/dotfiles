@@ -214,8 +214,13 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     assert json.loads(alma_res.stdout) is None, alma_res.stdout
 
     # On workstation profile override, `dotfiles network alma status --json` emits structured report
-    # and `relay` subcommand persists/clears `~/.local/share/dotfiles/alma/relay.url`.
-    ws_env = {**test_env, "DOTFILES_MACHINE": "workstation"}
+    # and `relay` subcommand persists/clears `~/.config/dotfiles/alma/relay.url` (mode 0600, symlink-safe).
+    ws_env = {
+        k: v
+        for k, v in test_env.items()
+        if k not in ("HERDR_SOCKET_PATH", "HERDR_SOCKET")
+    }
+    ws_env["DOTFILES_MACHINE"] = "workstation"
     ws_set_relay = subprocess.run(
         [*CMD, "network", "alma", "relay", "https://relay.example.com/"],
         env=ws_env,
@@ -224,6 +229,35 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         check=True,
     )
     assert "https://relay.example.com" in ws_set_relay.stdout, ws_set_relay.stdout
+    relay_cfg = home / ".config/dotfiles/alma/relay.url"
+    assert relay_cfg.is_file() and not relay_cfg.is_symlink(), relay_cfg
+    assert (relay_cfg.stat().st_mode & 0o777) == 0o600, oct(relay_cfg.stat().st_mode)
+    assert not (home / ".local/share/dotfiles/alma/relay.url").exists()
+
+    # Symlink-defense: replacing relay.url with a symlink must never clobber the symlink target.
+    victim = home / "relay-symlink-victim.txt"
+    victim.write_text("SAFE\n", encoding="utf-8")
+    relay_cfg.unlink()
+    relay_cfg.symlink_to(victim)
+    subprocess.run(
+        [*CMD, "network", "alma", "relay", "https://relay2.example.com/"],
+        env=ws_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert victim.read_text(encoding="utf-8") == "SAFE\n", victim.read_text(encoding="utf-8")
+    assert relay_cfg.is_file() and not relay_cfg.is_symlink()
+    assert relay_cfg.read_text(encoding="utf-8") == "https://relay2.example.com\n"
+    assert (relay_cfg.stat().st_mode & 0o777) == 0o600
+    subprocess.run(
+        [*CMD, "network", "alma", "relay", "https://relay.example.com/"],
+        env=ws_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+
     ws_alma_res = subprocess.run(
         [*CMD, "network", "alma", "status", "--json"],
         env=ws_env,
@@ -238,31 +272,79 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     assert ws_alma["relay_url"] == "https://relay.example.com", ws_alma
     assert ws_alma["state"] == "uninstalled", ws_alma
 
-    # Verify `dotfiles network alma pair` runs via alma-server-sandbox with stored relay.url & ALMA_DATA_DIR.
-    sandbox_dst = home / ".local/libexec/dotfiles/alma-server-sandbox"
-    sandbox_dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(ROOT / "dot_local/libexec/dotfiles/executable_alma-server-sandbox", sandbox_dst)
-    fake_alma = home / ".local/opt/dotfiles/alma-server/current/bin/alma-server"
-    fake_alma.parent.mkdir(parents=True, exist_ok=True)
-    fake_alma.write_text(
-        '#!/bin/sh\n'
-        'if [ "$1" = "pair" ] && [ "$2" = "--help" ]; then\n'
-        '  echo "Usage: alma-server pair [--relay <url>] [--token <key>] [--new-code]"\n'
-        '  exit 0\n'
-        'fi\n'
-        'printf "DATA=%s AUTO=%s APPROVE=%s ARGS=%s\\n" "$ALMA_DATA_DIR" "$ALMA_AUTO_UPDATE" "$ALMA_TOOL_APPROVAL" "$*"\n'
-    )
-    fake_alma.chmod(0o755)
-    pair_res = subprocess.run(
-        [*CMD, "network", "alma", "pair", "--token", "demo-token"],
-        env={**ws_env, "DOTFILES_ALMA_NO_SANDBOX": "1"},
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    assert f"DATA={home / '.local/share/dotfiles/alma'}" in pair_res.stdout, pair_res.stdout
-    assert "AUTO=0 APPROVE=deny" in pair_res.stdout, pair_res.stdout
-    assert "ARGS=pair --relay https://relay.example.com --token demo-token" in pair_res.stdout, pair_res.stdout
+    # Verify `dotfiles network alma pair` runs via real bwrap alma-server-sandbox (no bypass),
+    # fails closed when custom `--relay` is unsupported, and never leaks `--token` in errors.
+    bwrap_alma_ok = bool(shutil.which("bwrap")) and subprocess.run(
+        [
+            "bwrap",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--",
+            "/bin/true",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    ).returncode == 0
+    if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and not bwrap_alma_ok:
+        raise AssertionError("DOTFILES_REQUIRE_BWRAP=1 but bwrap --unshare-pid is unavailable")
+
+    if bwrap_alma_ok:
+        sandbox_dst = home / ".local/libexec/dotfiles/alma-server-sandbox"
+        sandbox_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "dot_local/libexec/dotfiles/executable_alma-server-sandbox", sandbox_dst)
+        fake_alma = home / ".local/opt/dotfiles/alma-server/current/bin/alma-server"
+        fake_alma.parent.mkdir(parents=True, exist_ok=True)
+
+        # 1) Fail-closed when `pair --help` omits `--relay`, and redact `--token` on error.
+        ran_marker = home / ".local/share/dotfiles/alma/ran-pair"
+        fake_alma.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "pair" ] && [ "$2" = "--help" ]; then\n'
+            '  echo "Usage: alma-server pair [--token <key>] [--new-code]"\n'
+            '  exit 0\n'
+            'fi\n'
+            'touch "$ALMA_DATA_DIR/ran-pair"\n'
+            'exit 0\n'
+        )
+        fake_alma.chmod(0o755)
+        bad_pair = subprocess.run(
+            [*CMD, "network", "alma", "pair", "--token", "super-secret-reg-key"],
+            env=ws_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert bad_pair.returncode != 0, bad_pair
+        assert not ran_marker.exists(), "pair must fail closed before executing when --relay is unsupported"
+        assert "super-secret-reg-key" not in (bad_pair.stdout + bad_pair.stderr), bad_pair
+
+        # 2) Positive sandboxed pair through real bwrap with stored relay.url & pinned ALMA_DATA_DIR.
+        fake_alma.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "pair" ] && [ "$2" = "--help" ]; then\n'
+            '  echo "Usage: alma-server pair [--relay <url>] [--token <key>] [--new-code]"\n'
+            '  exit 0\n'
+            'fi\n'
+            'printf "DATA=%s AUTO=%s APPROVE=%s ARGS=%s\\n" "$ALMA_DATA_DIR" "$ALMA_AUTO_UPDATE" "$ALMA_TOOL_APPROVAL" "$*"\n'
+        )
+        fake_alma.chmod(0o755)
+        pair_res = subprocess.run(
+            [*CMD, "network", "alma", "pair", "--token", "demo-token"],
+            env=ws_env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert f"DATA={home / '.local/share/dotfiles/alma'}" in pair_res.stdout, pair_res.stdout
+        assert "AUTO=0 APPROVE=deny" in pair_res.stdout, pair_res.stdout
+        assert "ARGS=pair --relay https://relay.example.com --token demo-token" in pair_res.stdout, pair_res.stdout
 
     subprocess.run(
         [*CMD, "network", "alma", "relay", "--clear"],
