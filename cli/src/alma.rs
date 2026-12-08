@@ -789,6 +789,18 @@ fn walk_alma_json(val: &Value, default_host: &str, out: &mut AlmaDiscoveredMeta)
     }
 }
 
+fn parse_english_or_digit_count(tok: &str) -> Option<usize> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "no" | "none" | "zero" | "0" => Some(0),
+        "one" | "a" | "1" => Some(1),
+        "two" | "2" => Some(2),
+        "three" | "3" => Some(3),
+        "four" | "4" => Some(4),
+        "five" | "5" => Some(5),
+        other => other.parse::<usize>().ok(),
+    }
+}
+
 pub fn parse_alma_status_output(text: &str, default_host: &str) -> AlmaDiscoveredMeta {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -819,7 +831,91 @@ pub fn parse_alma_status_output(text: &str, default_host: &str) -> AlmaDiscovere
                 out.relay_url = Some(valid);
             }
         }
-        if lower.contains("not paired") || lower.contains("unpaired") || lower.contains("relay: off")
+
+        let mut split_ws = lower.split_whitespace();
+        let first_col = split_ws.next().unwrap_or("").trim_end_matches(':');
+        let col_rest = lower
+            .split_once(char::is_whitespace)
+            .map(|(_, r)| r.trim())
+            .unwrap_or("");
+
+        if first_col == "account" {
+            continue;
+        }
+        if first_col == "relay" {
+            if col_rest.contains("not paired")
+                || col_rest.contains("unpaired")
+                || col_rest.contains("disconnected")
+                || col_rest.contains("not connected")
+                || col_rest.contains("disabled")
+                || col_rest == "off"
+            {
+                if out.paired.is_none() {
+                    out.paired = Some(false);
+                }
+            } else if col_rest.contains("connected") {
+                out.paired = Some(true);
+            }
+        } else if first_col == "phones" {
+            let mut connected_phones: Option<usize> = None;
+            let mut registered_phones: Option<usize> = None;
+            for clause in col_rest.split([';', ',']) {
+                let c = clause.trim();
+                if c.is_empty() {
+                    continue;
+                }
+                let lead = c.split_whitespace().next().unwrap_or("");
+                if c.contains("connected") && !c.contains("disconnected") {
+                    connected_phones = parse_english_or_digit_count(lead);
+                } else if c.contains("registered") || c.contains("paired") {
+                    registered_phones = parse_english_or_digit_count(lead);
+                }
+            }
+            if connected_phones.unwrap_or(0) > 0 || registered_phones.unwrap_or(0) > 0 {
+                out.paired = Some(true);
+            } else if connected_phones == Some(0)
+                && registered_phones.unwrap_or(0) == 0
+                && out.paired.is_none()
+            {
+                out.paired = Some(false);
+            }
+            if let Some(c) = connected_phones
+                && c > 0
+            {
+                out.any_client_connected = true;
+                if out.clients.is_empty() {
+                    out.clients.push(AlmaClientDevice {
+                        name: if c == 1 {
+                            "iPhone".to_string()
+                        } else {
+                            format!("{c} iPhones")
+                        },
+                        platform: "ios".to_string(),
+                        connected: true,
+                        transport: Some("relay".to_string()),
+                        host: Some(default_host.to_string()),
+                    });
+                }
+            } else if connected_phones == Some(0)
+                && let Some(r) = registered_phones
+                && r > 0
+                && out.clients.is_empty()
+            {
+                out.clients.push(AlmaClientDevice {
+                    name: if r == 1 {
+                        "iPhone".to_string()
+                    } else {
+                        format!("{r} iPhones")
+                    },
+                    platform: "ios".to_string(),
+                    connected: false,
+                    transport: Some("relay".to_string()),
+                    host: Some(default_host.to_string()),
+                });
+            }
+        } else if lower.contains("not paired")
+            || lower.contains("unpaired")
+            || lower.contains("relay: off")
         {
             if out.paired.is_none() {
                 out.paired = Some(false);
@@ -2232,6 +2328,34 @@ Paired devices:
         assert_eq!(parsed.clients[0].name, "Demo iPhone");
         assert_eq!(parsed.clients[0].platform, "ios");
         assert_eq!(parsed.clients[0].host.as_deref(), Some("laptop"));
+
+        // Real alma-server v0.4.x tabular output (live connected & standby).
+        let tabular_live = "\
+Server   running on http://127.0.0.1:23001
+Relay    connected via https://relay.alma.now, end-to-end encrypted
+Account  demo@example.com
+Phones   one connected now; 1 registered for notifications
+";
+        let live_tab = parse_alma_status_output(tabular_live, "workstation");
+        assert_eq!(live_tab.paired, Some(true));
+        assert_eq!(live_tab.relay_url.as_deref(), Some("https://relay.alma.now"));
+        assert!(live_tab.any_client_connected);
+        assert_eq!(live_tab.clients.len(), 1);
+        assert_eq!(live_tab.clients[0].name, "iPhone");
+        assert!(live_tab.clients[0].connected);
+        assert_eq!(live_tab.clients[0].transport.as_deref(), Some("relay"));
+        assert_eq!(live_tab.clients[0].host.as_deref(), Some("workstation"));
+
+        let tabular_idle = "\
+Server   running on http://127.0.0.1:23001
+Relay    connected via https://relay.alma.now, end-to-end encrypted
+Phones   none connected now; 1 registered for notifications
+";
+        let idle_tab = parse_alma_status_output(tabular_idle, "laptop");
+        assert_eq!(idle_tab.paired, Some(true));
+        assert!(!idle_tab.any_client_connected);
+        assert_eq!(idle_tab.clients.len(), 1);
+        assert!(!idle_tab.clients[0].connected);
     }
 
     #[test]

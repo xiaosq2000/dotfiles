@@ -260,6 +260,23 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
                             app.user_interacted = true;
                             app.set_tab(tab);
                         }
+                    } else if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                        && app.tab == Tab::Network
+                        && app.topology_rect.height > 0
+                        && mouse.row == app.topology_rect.y
+                        && mouse.column >= app.topology_rect.x
+                        && mouse.column < app.topology_rect.x + app.topology_rect.width
+                    {
+                        app.user_interacted = true;
+                        app.topology_view = app.topology_view.toggle();
+                        app.status_msg = Some(match app.topology_view {
+                            crate::tui::app::TopologyView::Layered => {
+                                "Topology view: global layered".to_string()
+                            }
+                            crate::tui::app::TopologyView::Local => {
+                                "Topology view: local routes".to_string()
+                            }
+                        });
                     } else if mouse.kind == MouseEventKind::ScrollDown {
                         app.user_interacted = true;
                         if app.inspector_rect.contains(pos) {
@@ -504,6 +521,15 @@ fn handle_key(
                 "IP privacy mask: ON".to_string()
             } else {
                 "IP privacy mask: OFF".to_string()
+            });
+        }
+        KeyCode::Char('v') if app.tab == Tab::Network => {
+            app.topology_view = app.topology_view.toggle();
+            app.status_msg = Some(match app.topology_view {
+                crate::tui::app::TopologyView::Layered => {
+                    "Topology view: global layered".to_string()
+                }
+                crate::tui::app::TopologyView::Local => "Topology view: local routes".to_string(),
             });
         }
         KeyCode::Char('e') if app.tab == Tab::Network => {
@@ -1667,19 +1693,68 @@ mod tests {
         app.network_idx = 0;
 
         let screen = render_text(&mut app, 110, 42);
+        assert!(screen.contains("NETWORK TOPOLOGY · GLOBAL"), "{screen}");
+        assert!(screen.contains("[v] local routes"), "{screen}");
         assert!(screen.contains("CONNECTIONS"), "{screen}");
         assert!(screen.contains("Alma Relay"), "{screen}");
-        assert!(screen.contains("┼ relay ▼"), "{screen}");
+        assert!(screen.contains("alma relay"), "{screen}");
+        assert!(!screen.contains("┼ relay ▼"), "{screen}");
         assert!(screen.contains("Demo's iPhone"), "{screen}");
         assert!(screen.contains("ALMA MOBILE RELAY"), "{screen}");
         assert!(screen.contains("Service Providers (Fleet)"), "{screen}");
         assert!(screen.contains("Paired & Connected Clients"), "{screen}");
         assert!(screen.contains("https://relay.secret.example.com/private/path"), "{screen}");
         let footer = screen.lines().last().unwrap_or("");
-        assert!(footer.contains("toggle") && footer.contains("restart") && footer.contains("relay url"), "{footer}");
+        assert!(
+            footer.contains("toggle")
+                && footer.contains("restart")
+                && footer.contains("relay url")
+                && footer.contains("view"),
+            "{footer}"
+        );
+
+        // Toggle 'v' switches from Global Layered (Plan B) to Local Routes (Plan A) and back.
+        let mut refresh_rx = None;
+        let mut probe_rx = None;
+        let mut herdr_probe_rx = None;
+        handle_key(
+            &mut app,
+            KeyCode::Char('v'),
+            KeyModifiers::NONE,
+            &mut refresh_rx,
+            &mut probe_rx,
+            &mut herdr_probe_rx,
+        );
+        assert_eq!(app.topology_view, crate::tui::app::TopologyView::Local);
+        let local_screen = render_text(&mut app, 110, 42);
+        assert!(local_screen.contains("NETWORK TOPOLOGY · LOCAL"), "{local_screen}");
+        assert!(local_screen.contains("[v] global map"), "{local_screen}");
+        assert!(local_screen.contains("workstation"), "{local_screen}");
+        assert!(local_screen.contains("alma relay"), "{local_screen}");
+        assert!(local_screen.contains("Demo's iPhone"), "{local_screen}");
+        assert!(local_screen.contains("egress:"), "{local_screen}");
+
+        // Narrow (78 cols) width renders cleanly in both Local and Global views without panic.
+        let narrow_local = render_text(&mut app, 82, 24);
+        assert!(narrow_local.contains("NETWORK TOPOLOGY · LOCAL"), "{narrow_local}");
 
         app.mask_ips = true;
+        let masked_local = render_text(&mut app, 110, 42);
+        assert!(masked_local.contains("NETWORK TOPOLOGY · LOCAL · MASKED"), "{masked_local}");
+        assert!(!masked_local.contains("Demo's iPhone"), "{masked_local}");
+        assert!(masked_local.contains("iPhone #1"), "{masked_local}");
+
+        handle_key(
+            &mut app,
+            KeyCode::Char('v'),
+            KeyModifiers::NONE,
+            &mut refresh_rx,
+            &mut probe_rx,
+            &mut herdr_probe_rx,
+        );
+        assert_eq!(app.topology_view, crate::tui::app::TopologyView::Layered);
         let masked_screen = render_text(&mut app, 110, 42);
+        assert!(masked_screen.contains("NETWORK TOPOLOGY · GLOBAL · MASKED"), "{masked_screen}");
         assert!(!masked_screen.contains("relay.secret.example.com"), "{masked_screen}");
         assert!(!masked_screen.contains("/private/path"), "{masked_screen}");
         assert!(!masked_screen.contains("Demo's iPhone"), "{masked_screen}");
@@ -1687,7 +1762,7 @@ mod tests {
         assert!(masked_screen.contains("iPhone #1"), "{masked_screen}");
 
         // When local workstation is off and remote laptop is serving multibyte + multi-client devices,
-        // wide topology, compact topology, and left list stay consistent.
+        // wide topology (both Global & Local), compact topology, and left list stay consistent.
         app.mask_ips = false;
         let lap_alma = app.snapshot.network.alma.as_mut().unwrap();
         lap_alma.state = "off".to_string();
@@ -1717,12 +1792,16 @@ mod tests {
         lap_alma.clients = remote_clients;
 
         let lap_screen = render_text(&mut app, 110, 42);
-        assert!(lap_screen.contains("lap"), "{lap_screen}");
-        assert!(lap_screen.contains("relay"), "{lap_screen}");
+        assert!(lap_screen.contains("alma relay"), "{lap_screen}");
         assert!(lap_screen.contains("lap:on"), "{lap_screen}");
         assert!(lap_screen.contains("local off · lap"), "{lap_screen}");
         assert!(lap_screen.contains("+1"), "{lap_screen}");
-        assert!(!lap_screen.contains("┼ relay ▼"), "{lap_screen}");
+        assert!(lap_screen.contains("╰"), "{lap_screen}");
+
+        app.topology_view = crate::tui::app::TopologyView::Local;
+        let lap_local_screen = render_text(&mut app, 110, 42);
+        assert!(lap_local_screen.contains("alma via laptop"), "{lap_local_screen}");
+        app.topology_view = crate::tui::app::TopologyView::Layered;
 
         let compact_screen = render_text(&mut app, 70, 16);
         assert!(compact_screen.contains("alma relay"), "{compact_screen}");

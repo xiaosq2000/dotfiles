@@ -152,6 +152,7 @@ tests
 {{ $alma := get (index .machines .machine) "alma" | default false -}}
 {{ if not $alma -}}
 .config/systemd/user/alma-server.service
+.local/bin/alma-server
 .local/libexec/dotfiles/alma-server-sandbox
 {{ end -}}
 

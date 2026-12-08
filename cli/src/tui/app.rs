@@ -128,6 +128,22 @@ pub enum HostControlKind {
     Logid,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TopologyView {
+    #[default]
+    Layered,
+    Local,
+}
+
+impl TopologyView {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Layered => Self::Local,
+            Self::Local => Self::Layered,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkItemKind {
     LocalHost,
@@ -181,6 +197,7 @@ pub struct App {
     pub network_items: Vec<NetworkItemKind>,
     pub latency_history: BTreeMap<String, LatencySeries>,
     pub iface_rates: BTreeMap<String, InterfaceRateState>,
+    pub topology_view: TopologyView,
     pub mask_ips: bool,
     pub probe_in_flight: bool,
     pub herdr_probe_in_flight: bool,
@@ -229,6 +246,7 @@ impl App {
             network_items: Vec::new(),
             latency_history: BTreeMap::new(),
             iface_rates: BTreeMap::new(),
+            topology_view: TopologyView::Layered,
             mask_ips: false,
             probe_in_flight: false,
             herdr_probe_in_flight: false,
