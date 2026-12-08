@@ -269,6 +269,24 @@ This runs before 90-downloads, which has to run last.
 {{-     end -}}
 {{-   end -}}
 {{-   $dropinDirs := keys $dropinDirMap | sortAlpha -}}
+{{-   if $logindConf -}}
+{{-     $manifestNeedsWrite = true -}}
+{{-   end -}}
+{{-   $pendingManifest := "" -}}
+{{-   if $logindConf -}}
+{{-     $pendingPathMap := dict -}}
+{{-     range $p := $desiredPaths -}}
+{{-       $_ := set $pendingPathMap $p true -}}
+{{-     end -}}
+{{-     range $p := $manifestEntries -}}
+{{-       $_ := set $pendingPathMap $p true -}}
+{{-     end -}}
+{{-     $pendingLines := list "# Managed by dotfiles (chezmoi system/)" "# logind-sha256: pending" -}}
+{{-     range $p := (keys $pendingPathMap | sortAlpha) -}}
+{{-       $pendingLines = append $pendingLines $p -}}
+{{-     end -}}
+{{-     $pendingManifest = printf "%s\n" (join "\n" $pendingLines) -}}
+{{-   end -}}
 {{-   $missingPkgs := list -}}
 {{-   range $pkgId := $selection.system_packages -}}
 {{-     $spec := index $.system_packages $pkgId -}}
@@ -327,6 +345,19 @@ if [ "${DOTFILES_SKIP_SYSTEM:-0}" = "1" ] || ! sudo -n true 2>/dev/null; then
     echo "system-files: run 'dotfiles sync' (or 'sudo -v && chezmoi apply') to apply them" >&2
     exit 0
 fi
+{{-     if $logindConf }}
+
+manifest_pending_tmp="$(mktemp)"
+cat <<'DOTFILES_MANIFEST_PENDING_EOF' >"$manifest_pending_tmp"
+{{ $pendingManifest -}}
+DOTFILES_MANIFEST_PENDING_EOF
+if sudo -n install -D -o root -g root -m 0644 "$manifest_pending_tmp" {{ $manifestPath | squote }}; then
+    rm -f "$manifest_pending_tmp"
+else
+    rm -f "$manifest_pending_tmp"
+    exit 1
+fi
+{{-     end }}
 {{-     range $files }}
 {{-       if eq .dst "/usr/bin/openconnect" }}
 if command -v dpkg-query >/dev/null 2>&1 && dpkg-query -S /usr/bin/openconnect >/dev/null 2>&1; then

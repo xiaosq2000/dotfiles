@@ -61,10 +61,10 @@ pub enum AlmaAction {
     /// Pair a mobile Alma app via sandboxed alma-server (prints QR code)
     Pair {
         /// Custom relay URL override (persisted to relay.url after pairing succeeds)
-        #[arg(long)]
+        #[arg(short = 'r', long)]
         relay: Option<String>,
         /// Relay registration key (RELAY_REGISTRATION_KEY) or community relay token
-        #[arg(long)]
+        #[arg(short = 't', long)]
         token: Option<String>,
         /// Rotate the pairing connect code and sign out previously paired phones
         #[arg(long)]
@@ -150,6 +150,7 @@ pub struct AlmaPaths {
     pub enabled_file: PathBuf,
     pub relay_url_file: PathBuf,
     pub legacy_relay_url_file: PathBuf,
+    pub xdg_legacy_relay_url_file: Option<PathBuf>,
     pub unit_file: PathBuf,
     pub wants_link: PathBuf,
     pub sandbox_bin: PathBuf,
@@ -159,6 +160,15 @@ pub struct AlmaPaths {
 
 impl AlmaPaths {
     pub fn from_home(home: &Path) -> Self {
+        let xdg_cfg = (home == home_dir())
+            .then(|| env::var_os("XDG_CONFIG_HOME"))
+            .flatten()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::from_home_with_xdg(home, xdg_cfg.as_deref())
+    }
+
+    pub fn from_home_with_xdg(home: &Path, xdg_config_override: Option<&Path>) -> Self {
         let use_xdg = home == home_dir();
         let state_root = if use_xdg {
             xdg_state_home(home)
@@ -169,6 +179,12 @@ impl AlmaPaths {
         // Always pin operator relay.url to canonical ~/.config/dotfiles/alma so CLI
         // and static policy.toml / agents.toml / agent-jail masks protect the exact same path.
         let config_dir = home.join(".config/dotfiles/alma");
+        let relay_url_file = config_dir.join("relay.url");
+        let legacy_relay_url_file = data_dir.join("relay.url");
+        let xdg_legacy_relay_url_file = xdg_config_override
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("dotfiles/alma/relay.url"))
+            .filter(|p| p != &relay_url_file && p != &legacy_relay_url_file);
         let state_dir = state_root.join("dotfiles/alma");
         let user_systemd = home.join(".config/systemd/user");
         let herdr_socket = if use_xdg {
@@ -193,8 +209,9 @@ impl AlmaPaths {
         Self {
             home: home.to_path_buf(),
             enabled_file: state_dir.join("enabled"),
-            relay_url_file: config_dir.join("relay.url"),
-            legacy_relay_url_file: data_dir.join("relay.url"),
+            relay_url_file,
+            legacy_relay_url_file,
+            xdg_legacy_relay_url_file,
             unit_file: user_systemd.join(ALMA_UNIT),
             wants_link: user_systemd.join("default.target.wants").join(ALMA_UNIT),
             sandbox_bin: home.join(".local/libexec/dotfiles/alma-server-sandbox"),
@@ -479,6 +496,46 @@ pub enum RelayConfigState {
     LegacyUntrusted(PathBuf),
 }
 
+fn inspect_legacy_relay_candidates(paths: &AlmaPaths) -> RelayConfigState {
+    for cand in std::iter::once(&paths.legacy_relay_url_file)
+        .chain(paths.xdg_legacy_relay_url_file.iter())
+    {
+        match fs::symlink_metadata(cand) {
+            Ok(_) => return RelayConfigState::LegacyUntrusted(cand.clone()),
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                return RelayConfigState::Invalid(format!(
+                    "cannot inspect legacy relay path {}: {err}",
+                    cand.display()
+                ));
+            }
+        }
+    }
+    RelayConfigState::Absent
+}
+
+fn remove_file_if_present(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                bail!("refusing to remove directory {}", path.display());
+            }
+            fs::remove_file(path).with_context(|| format!("remove {}", path.display()))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("inspect {}", path.display())),
+    }
+}
+
+fn remove_legacy_relay_files(paths: &AlmaPaths) -> Result<()> {
+    for cand in std::iter::once(&paths.legacy_relay_url_file)
+        .chain(paths.xdg_legacy_relay_url_file.iter())
+    {
+        remove_file_if_present(cand)?;
+    }
+    Ok(())
+}
+
 pub fn inspect_operator_relay_config(paths: &AlmaPaths) -> RelayConfigState {
     if paths.relay_url_file.starts_with(&paths.data_dir)
         || paths.config_dir.starts_with(&paths.data_dir)
@@ -521,19 +578,9 @@ pub fn inspect_operator_relay_config(paths: &AlmaPaths) -> RelayConfigState {
                     )),
                 };
             }
-            if fs::symlink_metadata(&paths.legacy_relay_url_file).is_ok() {
-                RelayConfigState::LegacyUntrusted(paths.legacy_relay_url_file.clone())
-            } else {
-                RelayConfigState::Absent
-            }
+            inspect_legacy_relay_candidates(paths)
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            if fs::symlink_metadata(&paths.legacy_relay_url_file).is_ok() {
-                RelayConfigState::LegacyUntrusted(paths.legacy_relay_url_file.clone())
-            } else {
-                RelayConfigState::Absent
-            }
-        }
+        Err(err) if err.kind() == ErrorKind::NotFound => inspect_legacy_relay_candidates(paths),
         Err(err) => RelayConfigState::Invalid(format!(
             "cannot inspect {}: {err}",
             paths.relay_url_file.display()
@@ -1294,7 +1341,7 @@ pub fn collect_alma(machine: &str, alma_flag: bool, live_probe: bool) -> Option<
             }
             RelayConfigState::LegacyUntrusted(legacy) => {
                 detail = Some(format!(
-                    "legacy {} found in sandbox data dir; re-enter via `dotfiles network alma relay <url>` or `--clear`",
+                    "legacy {} found; re-enter via `dotfiles network alma relay <url>` or `--clear`",
                     legacy.display()
                 ));
             }
@@ -1399,9 +1446,7 @@ pub fn write_relay_url_file(paths: &AlmaPaths, url: &str) -> Result<String> {
         &paths.relay_url_file,
         line.as_bytes(),
     )?;
-    if fs::symlink_metadata(&paths.legacy_relay_url_file).is_ok() {
-        let _ = fs::remove_file(&paths.legacy_relay_url_file);
-    }
+    remove_legacy_relay_files(paths)?;
     Ok(valid)
 }
 
@@ -1456,6 +1501,34 @@ pub fn restart_alma_inline() -> Result<()> {
     Ok(())
 }
 
+const SENSITIVE_LONG_FLAGS: &[&str] = &[
+    "--token",
+    "--registration-key",
+    "--password",
+    "--secret",
+    "--key",
+];
+
+const RESERVED_PAIR_LONG_FLAGS: &[&str] = &[
+    "--relay",
+    "--relay-url",
+    "--token",
+    "--registration-key",
+    "--password",
+    "--secret",
+    "--key",
+];
+
+fn is_reserved_pair_extra_arg(arg: &str) -> bool {
+    if RESERVED_PAIR_LONG_FLAGS
+        .iter()
+        .any(|f| arg == *f || arg.starts_with(&format!("{f}=")))
+    {
+        return true;
+    }
+    !arg.starts_with("--") && (arg.starts_with("-t") || arg.starts_with("-r"))
+}
+
 pub fn redact_cli_args(args: &[String]) -> String {
     let mut out = Vec::with_capacity(args.len());
     let mut redact_next = false;
@@ -1465,11 +1538,18 @@ pub fn redact_cli_args(args: &[String]) -> String {
             redact_next = false;
             continue;
         }
-        if arg == "--token" || arg == "-t" {
+        if arg == "-t" || SENSITIVE_LONG_FLAGS.contains(&arg.as_str()) {
             out.push(arg.clone());
             redact_next = true;
-        } else if arg.starts_with("--token=") {
-            out.push("--token=<redacted>".to_string());
+        } else if let Some(flag) = SENSITIVE_LONG_FLAGS
+            .iter()
+            .find(|f| arg.starts_with(&format!("{f}=")))
+        {
+            out.push(format!("{flag}=<redacted>"));
+        } else if arg.starts_with("-t=") {
+            out.push("-t=<redacted>".to_string());
+        } else if !arg.starts_with("--") && arg.starts_with("-t") && arg.len() > 2 {
+            out.push("-t<redacted>".to_string());
         } else {
             out.push(arg.clone());
         }
@@ -1651,11 +1731,8 @@ pub fn cmd_alma(action: Option<AlmaAction>) -> Result<i32> {
         AlmaAction::Relay { url, clear } => {
             let paths = AlmaPaths::from_env();
             if clear {
-                for target in [&paths.relay_url_file, &paths.legacy_relay_url_file] {
-                    if fs::symlink_metadata(target).is_ok() {
-                        fs::remove_file(target)?;
-                    }
-                }
+                remove_file_if_present(&paths.relay_url_file)?;
+                remove_legacy_relay_files(&paths)?;
                 u.print_ok("alma relay cleared", None);
                 return Ok(0);
             }
@@ -1685,10 +1762,7 @@ pub fn cmd_alma(action: Option<AlmaAction>) -> Result<i32> {
                 }
                 RelayConfigState::LegacyUntrusted(legacy) => {
                     uerr.print_err_stderr(
-                        &format!(
-                            "legacy relay.url found in untrusted sandbox data dir ({})",
-                            legacy.display()
-                        ),
+                        &format!("legacy relay.url found at {}", legacy.display()),
                         Some("re-enter explicitly via `dotfiles network alma relay <https://...>` or `--clear`"),
                     );
                     Ok(1)
@@ -1719,14 +1793,7 @@ pub fn cmd_alma(action: Option<AlmaAction>) -> Result<i32> {
                 uerr.print_err_stderr("alma is not enabled on this host profile", None);
                 return Ok(1);
             }
-            if extra.iter().any(|a| {
-                a == "--relay"
-                    || a == "--relay-url"
-                    || a.starts_with("--relay=")
-                    || a.starts_with("--relay-url=")
-                    || a == "--token"
-                    || a.starts_with("--token=")
-            }) {
+            if extra.iter().any(|a| is_reserved_pair_extra_arg(a)) {
                 uerr.print_err_stderr(
                     "pass `--relay <url>` and `--token <key>` directly to `dotfiles network alma pair`, not as trailing extra arguments",
                     None,
@@ -1761,7 +1828,7 @@ pub fn cmd_alma(action: Option<AlmaAction>) -> Result<i32> {
                     }
                     RelayConfigState::LegacyUntrusted(legacy) => {
                         uerr.print_err_stderr(
-                            "refusing to pair while untrusted legacy relay.url exists in sandbox data dir",
+                            "refusing to pair while legacy relay.url exists outside canonical ~/.config/dotfiles/alma",
                             Some(&format!(
                                 "found {} from an older layout; re-confirm explicitly with `dotfiles network alma relay <https://...>`, `--relay <https://...>`, or `dotfiles network alma relay --clear`",
                                 legacy.display()
@@ -1868,9 +1935,35 @@ mod tests {
                 "--token".to_string(),
                 "super-secret".to_string(),
                 "--token=also-secret".to_string(),
+                "-t".to_string(),
+                "short-secret".to_string(),
+                "-t=eq-secret".to_string(),
+                "-tattached-secret".to_string(),
+                "--password=pw-secret".to_string(),
+                "--secret".to_string(),
+                "sec-val".to_string(),
             ]),
-            "pair --relay https://relay.example.com --token <redacted> --token=<redacted>"
+            "pair --relay https://relay.example.com --token <redacted> --token=<redacted> -t <redacted> -t=<redacted> -t<redacted> --password=<redacted> --secret <redacted>"
         );
+        for bad in [
+            "-t",
+            "-t=secret",
+            "-tsecret",
+            "-r",
+            "-r=https://x.example",
+            "-rhttps://x.example",
+            "--relay",
+            "--relay-url=https://x.example",
+            "--token",
+            "--password=abc",
+            "--secret",
+            "--registration-key=xyz",
+            "--key",
+        ] {
+            assert!(is_reserved_pair_extra_arg(bad), "{bad} must be rejected");
+        }
+        assert!(!is_reserved_pair_extra_arg("--verbose"));
+        assert!(!is_reserved_pair_extra_arg("--timeout"));
     }
 
     #[test]
@@ -2166,6 +2259,36 @@ Paired devices:
         fs::write(&paths.relay_url_file, "ftp://bad.example.com\n").unwrap();
         assert!(matches!(
             inspect_operator_relay_config(&paths),
+            RelayConfigState::Invalid(_)
+        ));
+        fs::remove_file(&paths.relay_url_file).unwrap();
+
+        // Non-default XDG_CONFIG_HOME legacy file => LegacyUntrusted, removed on write.
+        let custom_xdg = base.join("custom-xdg");
+        let xdg_paths = AlmaPaths::from_home_with_xdg(&base, Some(&custom_xdg));
+        let xdg_legacy = xdg_paths
+            .xdg_legacy_relay_url_file
+            .clone()
+            .expect("custom XDG legacy path");
+        fs::create_dir_all(xdg_legacy.parent().unwrap()).unwrap();
+        fs::write(&xdg_legacy, "https://xdg-legacy.example.com\n").unwrap();
+        assert_eq!(
+            inspect_operator_relay_config(&xdg_paths),
+            RelayConfigState::LegacyUntrusted(xdg_legacy.clone())
+        );
+        write_relay_url_file(&xdg_paths, "https://canonical.example.com").unwrap();
+        assert!(!xdg_legacy.exists());
+        assert_eq!(
+            inspect_operator_relay_config(&xdg_paths),
+            RelayConfigState::Configured("https://canonical.example.com".to_string())
+        );
+
+        // Non-NotFound legacy stat error (ENOTDIR via regular file as parent) => Invalid.
+        fs::remove_file(&xdg_paths.relay_url_file).unwrap();
+        fs::remove_dir_all(&xdg_paths.data_dir).unwrap();
+        fs::write(&xdg_paths.data_dir, "not-a-directory\n").unwrap();
+        assert!(matches!(
+            inspect_operator_relay_config(&xdg_paths),
             RelayConfigState::Invalid(_)
         ));
 

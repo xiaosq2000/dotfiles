@@ -332,93 +332,225 @@ class ChezmoiChecks(unittest.TestCase):
                 logind_retry_rendered,
             )
 
+            # Repairing on-disk drift of an already-converged logind drop-in must write
+            # `# logind-sha256: pending` BEFORE installing/HUP so a failed HUP retries.
+            converged_manifest = root / "laptop-converged-manifest"
+            converged_manifest.write_text(m_man.group(1) + "\n", encoding="utf-8")
+            converged_manifest.chmod(0o644)
+            drifted_lid = root / "etc/systemd/logind.conf.d/10-dotfiles-lid.conf"
+            drifted_lid.parent.mkdir(parents=True, exist_ok=True)
+            drifted_lid.write_text("# drifted\n", encoding="utf-8")
+            drifted_lid.chmod(0o644)
+            drift_override = {
+                "machine": "laptop",
+                "system_policy": {
+                    "manifest_path": str(converged_manifest),
+                    "allowed_prune_prefixes": [],
+                    "superseded_files": [],
+                    "test_root_prefix": str(root),
+                },
+            }
+            drift_rendered = subprocess.check_output(
+                [
+                    "chezmoi", "--source", str(ROOT), "--no-tty",
+                    "--override-data", json.dumps(drift_override),
+                    "execute-template", "--file",
+                    str(ROOT / ".chezmoiscripts/run_after_80-system-files.sh.tmpl"),
+                ],
+                text=True,
+            )
+            subprocess.run(["sh", "-n"], input=drift_rendered, text=True, check=True)
+            subprocess.run(["shellcheck", "--severity=warning", "-"], input=drift_rendered, text=True, check=True)
+            idx_pending = drift_rendered.index("# logind-sha256: pending")
+            idx_install_lid = drift_rendered.index("'/etc/systemd/logind.conf.d/10-dotfiles-lid.conf'")
+            idx_hup = drift_rendered.index("sudo -n systemctl kill --kill-who=main -s HUP systemd-logind.service")
+            idx_final = drift_rendered.index(f"# logind-sha256: {expected_logind_sha}")
+            self.assertTrue(
+                idx_pending < idx_install_lid < idx_hup < idx_final,
+                (idx_pending, idx_install_lid, idx_hup, idx_final),
+            )
+
+            # Re-rendering after the file was repaired on disk while manifest still says
+            # `# logind-sha256: pending` (prior HUP failed) must still emit SIGHUP.
+            drifted_lid.write_bytes(lid_bytes)
+            drifted_lid.chmod(0o644)
+            converged_manifest.write_text(
+                m_man.group(1).replace(f"# logind-sha256: {expected_logind_sha}", "# logind-sha256: pending") + "\n",
+                encoding="utf-8",
+            )
+            pending_retry_rendered = subprocess.check_output(
+                [
+                    "chezmoi", "--source", str(ROOT), "--no-tty",
+                    "--override-data", json.dumps(drift_override),
+                    "execute-template", "--file",
+                    str(ROOT / ".chezmoiscripts/run_after_80-system-files.sh.tmpl"),
+                ],
+                text=True,
+            )
+            self.assertIn(
+                "sudo -n systemctl kill --kill-who=main -s HUP systemd-logind.service",
+                pending_retry_rendered,
+            )
+            self.assertIn(f"# logind-sha256: {expected_logind_sha}", pending_retry_rendered)
+
     def test_alma_user_units_convergence(self):
         with tempfile.TemporaryDirectory(prefix="dotfiles-alma-units-") as tmp:
-            home = Path(tmp) / "home"
-            xdg_state = Path(tmp) / "custom-state"
+            root = Path(tmp)
+            home = root / "home"
+            xdg_state = root / "custom-state"
+            stub_bin = root / "stub-bin"
             home.mkdir()
             xdg_state.mkdir()
+            stub_bin.mkdir()
+
+            sc_log = root / "systemctl.log"
+            sc_active = root / "alma.active"
+            stub_sc = stub_bin / "systemctl"
+            stub_sc.write_text(
+                "#!/bin/sh\n"
+                f"LOG={str(sc_log)!r}\n"
+                f"ACTIVE={str(sc_active)!r}\n"
+                "printf '%s\\n' \"$*\" >> \"$LOG\"\n"
+                "case \"$*\" in\n"
+                "  *'show-environment'*) exit 0 ;;\n"
+                "  *'list-units'*)\n"
+                "    if [ -f \"$ACTIVE\" ]; then echo 'alma-server.service loaded active running Alma'; fi\n"
+                "    exit 0 ;;\n"
+                "  *'is-active --quiet alma-server.service'*)\n"
+                "    [ -f \"$ACTIVE\" ] && exit 0 || exit 3 ;;\n"
+                "  *'is-active --quiet'*)\n"
+                "    exit 3 ;;\n"
+                "  *'start alma-server.service'*|*'restart alma-server.service'*)\n"
+                "    : > \"$ACTIVE\"; exit 0 ;;\n"
+                "  *'stop alma-server.service'*)\n"
+                "    rm -f \"$ACTIVE\"; exit 0 ;;\n"
+                "  *) exit 0 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            stub_sc.chmod(0o755)
+
             env = {
                 **os.environ,
                 "HOME": str(home),
                 "XDG_STATE_HOME": str(xdg_state),
                 "XDG_CONFIG_HOME": str(home / ".config"),
+                "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}",
             }
             override = {"machine": "workstation"}
 
-            def render_units():
+            def render_script(rel_path):
                 return subprocess.check_output(
                     [
                         "chezmoi", "--source", str(ROOT), "--destination", str(home), "--no-tty",
                         "--override-data", json.dumps(override),
                         "execute-template", "--file",
-                        str(ROOT / ".chezmoiscripts/run_after_85-user-units.sh.tmpl"),
+                        str(ROOT / rel_path),
                     ],
                     env=env,
                     text=True,
                 )
 
-            # 1) Fresh install before payload exists: must not start missing binary, records alma-bin=absent.
-            r1 = render_units()
+            # 1) Execute rendered hook 85 before payload exists: must not start missing binary,
+            #    must record alma-bin=absent and create default.target.wants symlink.
+            r1 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
             subprocess.run(["sh", "-n"], input=r1, text=True, check=True)
             subprocess.run(["shellcheck", "--severity=warning", "-"], input=r1, text=True, check=True)
             self.assertIn("alma-bin=absent", r1)
             self.assertNotIn("systemctl --user start alma-server.service", r1)
             self.assertNotIn("systemctl --user restart --no-block alma-server.service", r1)
+            subprocess.run(["sh", "-s"], input=r1, env=env, text=True, check=True)
 
-            # Simulate converged on-disk links + state written by hook 85, then hook 90 installing
-            # the payload and updating alma-bin=<size>:<mtime> in user-units.state.
-            m_state = re.search(
-                r"cat <<'DOTFILES_USER_UNITS_EOF' >\"\$state_file\"\n(.*?)\nDOTFILES_USER_UNITS_EOF",
-                r1,
-                re.DOTALL,
-            )
-            self.assertIsNotNone(m_state)
-            wants = home / ".config/systemd/user/default.target.wants"
-            wants.mkdir(parents=True)
-            (wants / "ssh-tunnel@imrl.service").symlink_to("../ssh-tunnel@.service")
-            (wants / "alma-server.service").symlink_to("../alma-server.service")
-            (home / ".local/share/dotfiles/wg").mkdir(parents=True)
-            (home / ".local/share/dotfiles/alma").mkdir(parents=True)
-            alma_bin = home / ".local/opt/dotfiles/alma-server/current/bin/alma-server"
-            alma_bin.parent.mkdir(parents=True)
-            alma_bin.write_text("#!/bin/sh\necho v1\n", encoding="utf-8")
-            alma_bin.chmod(0o755)
-            st1 = alma_bin.stat()
-            bin_id1 = f"{st1.st_size}:{int(st1.st_mtime)}"
             state_file = home / ".local/state/dotfiles/user-units.state"
-            state_file.parent.mkdir(parents=True)
-            state_file.write_text(
-                m_state.group(1).replace("alma-bin=absent", f"alma-bin={bin_id1}") + "\n",
+            wants = home / ".config/systemd/user/default.target.wants"
+            self.assertTrue((wants / "alma-server.service").is_symlink())
+            self.assertIn("alma-bin=absent\n", state_file.read_text(encoding="utf-8"))
+            self.assertFalse(sc_active.exists())
+
+            # 2) Execute rendered hook 90 with stub dotfiles-fetch installing v1 payload (fixed mtime).
+            fake_fetch = home / ".local/libexec/dotfiles/dotfiles-fetch"
+            fake_fetch.parent.mkdir(parents=True, exist_ok=True)
+            alma_bin = home / ".local/opt/dotfiles/alma-server/current/bin/alma-server"
+            fake_fetch.write_text(
+                "import os, shutil, sys\n"
+                "from pathlib import Path\n"
+                "dst = Path(os.environ['HOME']) / '.local/opt/dotfiles/alma-server/current/bin/alma-server'\n"
+                "dst.parent.mkdir(parents=True, exist_ok=True)\n"
+                "shutil.copyfile(os.environ['FAKE_ALMA_SRC'], dst)\n"
+                "dst.chmod(0o755)\n"
+                "os.utime(dst, (1700000000, 1700000000))\n",
                 encoding="utf-8",
             )
+            r90 = render_script(".chezmoiscripts/run_onchange_after_90-downloads.sh.tmpl")
+            subprocess.run(["bash", "-n"], input=r90, text=True, check=True)
+            subprocess.run(["shellcheck", "--severity=warning", "-"], input=r90, text=True, check=True)
 
-            # 2) Immediate second apply after fetch sync must render empty (zero second restart).
-            r2 = render_units()
+            v1_src = root / "alma-v1"
+            v2_src = root / "alma-v2"
+            v3_src = root / "alma-v3"
+            v1_src.write_text("#!/bin/sh\necho ver1\n", encoding="utf-8")
+            v2_src.write_text("#!/bin/sh\necho ver2\n", encoding="utf-8")
+            v3_src.write_text("#!/bin/sh\necho ver3\n", encoding="utf-8")
+            self.assertEqual(v1_src.stat().st_size, v2_src.stat().st_size)
+            self.assertEqual(v1_src.stat().st_size, v3_src.stat().st_size)
+
+            # Pre-plant a victim file + symlink with a predictable temp name to confirm mkstemp never clobbers it.
+            victim = root / "symlink-victim"
+            victim.write_text("SAFE\n", encoding="utf-8")
+            bait = state_file.with_name(".user-units.state.tmp.bait")
+            bait.symlink_to(victim)
+
+            sc_log.write_text("", encoding="utf-8")
+            subprocess.run(["bash", "-s"], input=r90, env={**env, "FAKE_ALMA_SRC": str(v1_src)}, text=True, check=True)
+            self.assertTrue(sc_active.exists())
+            self.assertIn("--user start alma-server.service", sc_log.read_text(encoding="utf-8"))
+            v1_sha = hashlib.sha256(v1_src.read_bytes()).hexdigest()
+            self.assertIn(f"alma-bin=sha256:{v1_sha}\n", state_file.read_text(encoding="utf-8"))
+            self.assertEqual(state_file.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "SAFE\n")
+
+            # Immediate second hook-85 render after hook 90 must be empty (zero duplicate restart).
+            r2 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
             self.assertEqual(r2.strip(), "", f"expected empty second render, got:\n{r2}")
 
-            # 3) Replacing payload version changes size:mtime and triggers synchronous restart.
-            alma_bin.write_text("#!/bin/sh\necho v2-upgraded\n", encoding="utf-8")
-            r3 = render_units()
-            self.assertIn("systemctl --user restart alma-server.service", r3)
-            self.assertNotIn("--no-block alma-server.service", r3)
+            # 3) Replacing payload via hook 90 with SAME byte length and SAME whole-second mtime
+            #    must still trigger synchronous restart and sync sha256 state cleanly.
+            sc_log.write_text("", encoding="utf-8")
+            subprocess.run(["bash", "-s"], input=r90, env={**env, "FAKE_ALMA_SRC": str(v2_src)}, text=True, check=True)
+            log_v2 = sc_log.read_text(encoding="utf-8")
+            self.assertIn("--user restart alma-server.service", log_v2)
+            self.assertNotIn("--no-block alma-server.service", log_v2)
+            v2_sha = hashlib.sha256(v2_src.read_bytes()).hexdigest()
+            self.assertIn(f"alma-bin=sha256:{v2_sha}\n", state_file.read_text(encoding="utf-8"))
+            r3 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
+            self.assertEqual(r3.strip(), "", f"expected empty render after v2 sync, got:\n{r3}")
 
-            # 4) Explicit off under relocated XDG_STATE_HOME stops Alma and converges on second pass.
+            # 4) Out-of-band replacement with SAME byte length and SAME mtime also triggers hook 85 restart.
+            alma_bin.write_bytes(v3_src.read_bytes())
+            alma_bin.chmod(0o755)
+            os.utime(alma_bin, (1700000000, 1700000000))
+            sc_log.write_text("", encoding="utf-8")
+            r4 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
+            self.assertIn("systemctl --user restart alma-server.service", r4)
+            self.assertNotIn("--no-block alma-server.service", r4)
+            subprocess.run(["sh", "-s"], input=r4, env=env, text=True, check=True)
+            self.assertIn("--user restart alma-server.service", sc_log.read_text(encoding="utf-8"))
+            r5 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
+            self.assertEqual(r5.strip(), "", f"expected empty render after hook 85 v3 restart, got:\n{r5}")
+
+            # 5) Explicit off under relocated XDG_STATE_HOME stops Alma and converges on second pass.
             off_flag = xdg_state / "dotfiles/alma/enabled"
             off_flag.parent.mkdir(parents=True)
             off_flag.write_text("0\n", encoding="utf-8")
-            r4 = render_units()
-            self.assertIn("systemctl --user stop alma-server.service", r4)
-            m_off = re.search(
-                r"cat <<'DOTFILES_USER_UNITS_EOF' >\"\$state_file\"\n(.*?)\nDOTFILES_USER_UNITS_EOF",
-                r4,
-                re.DOTALL,
-            )
-            self.assertIsNotNone(m_off)
-            (wants / "alma-server.service").unlink()
-            state_file.write_text(m_off.group(1) + "\n", encoding="utf-8")
-            r5 = render_units()
-            self.assertEqual(r5.strip(), "", f"expected empty converged off render, got:\n{r5}")
+            sc_log.write_text("", encoding="utf-8")
+            r6 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
+            self.assertIn("systemctl --user stop alma-server.service", r6)
+            subprocess.run(["sh", "-s"], input=r6, env=env, text=True, check=True)
+            self.assertFalse(sc_active.exists())
+            self.assertFalse((wants / "alma-server.service").exists())
+            self.assertIn("--user stop alma-server.service", sc_log.read_text(encoding="utf-8"))
+            r7 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
+            self.assertEqual(r7.strip(), "", f"expected empty converged off render, got:\n{r7}")
 
     def test_git_xdg_config(self):
         _run_script([sys.executable, str(TESTS / "check_git_difftastic.py")])

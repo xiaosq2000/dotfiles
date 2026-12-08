@@ -354,16 +354,22 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         assert "AUTO=0 APPROVE=deny" in pair_res.stdout, pair_res.stdout
         assert "ARGS=pair --relay https://relay.example.com --token demo-token" in pair_res.stdout, pair_res.stdout
 
-        # 3) Trailing `-- --relay` in extra arguments must be refused before invoking alma-server.
-        extra_relay_bad = subprocess.run(
-            [*CMD, "network", "alma", "pair", "--", "--relay", "https://evil.example.com"],
-            env=ws_env,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        assert extra_relay_bad.returncode != 0, extra_relay_bad
-        assert "ARGS=" not in extra_relay_bad.stdout, extra_relay_bad
+        # 3) Trailing relay/token options in extra arguments must be refused before invoking alma-server.
+        for bad_extra in (
+            ["--", "--relay", "https://evil.example.com"],
+            ["--", "-t", "trailing-short-tok"],
+            ["--", "-ttrailing-attached-tok"],
+            ["--", "-r", "https://evil.example.com"],
+        ):
+            extra_bad = subprocess.run(
+                [*CMD, "network", "alma", "pair", *bad_extra],
+                env=ws_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert extra_bad.returncode != 0, (bad_extra, extra_bad)
+            assert "ARGS=" not in extra_bad.stdout, (bad_extra, extra_bad)
 
         # 4) Legacy relay.url in sandbox-writable data dir without new operator file must fail closed.
         relay_cfg.unlink()
@@ -381,6 +387,31 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         assert "ARGS=" not in legacy_pair.stdout, legacy_pair
         assert "legacy-secret-tok" not in (legacy_pair.stdout + legacy_pair.stderr), legacy_pair
         legacy_relay.unlink()
+
+        # 4b) Non-default XDG_CONFIG_HOME legacy relay.url must also fail closed on `-t <tok>`
+        #     and be cleaned up by `relay --clear`.
+        xdg_legacy_relay = alt_xdg_cfg / "dotfiles/alma/relay.url"
+        xdg_legacy_relay.parent.mkdir(parents=True, exist_ok=True)
+        xdg_legacy_relay.write_text("https://xdg-legacy.example.com\n", encoding="utf-8")
+        xdg_ws_env = {**ws_env, "XDG_CONFIG_HOME": str(alt_xdg_cfg)}
+        xdg_legacy_pair = subprocess.run(
+            [*CMD, "network", "alma", "pair", "-t", "xdg-legacy-secret"],
+            env=xdg_ws_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert xdg_legacy_pair.returncode != 0, xdg_legacy_pair
+        assert "ARGS=" not in xdg_legacy_pair.stdout, xdg_legacy_pair
+        assert "xdg-legacy-secret" not in (xdg_legacy_pair.stdout + xdg_legacy_pair.stderr), xdg_legacy_pair
+        subprocess.run(
+            [*CMD, "network", "alma", "relay", "--clear"],
+            env=xdg_ws_env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert not xdg_legacy_relay.exists(), "relay --clear must remove legacy XDG_CONFIG_HOME relay.url"
 
         # 5) Malformed operator relay.url must also fail closed rather than falling back to default relay.
         relay_cfg.write_text("ftp://invalid-relay.example.com\n", encoding="utf-8")

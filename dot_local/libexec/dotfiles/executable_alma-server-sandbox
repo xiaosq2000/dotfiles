@@ -5,23 +5,25 @@ Enforces defense-in-depth isolation aligned with .chezmoidata/policy.toml
 (deployed to ~/.config/dotfiles/policy.json):
   - Private PID namespace (`--unshare-pid`) hides host `/proc` processes.
   - System root `/` is mounted read-only (`--ro-bind / /`), `/run`, `/var/tmp`,
-    `/mnt`, and `/media` are replaced with empty tmpfs mounts (re-binding ONLY
-    the resolved regular DNS stub file for `/etc/resolv.conf` if it resides
-    under `/run/`, cutting off system D-Bus, Docker, user systemd D-Bus, GNOME
-    Keyring, GPG agent, and SSH agent sockets), and `$HOME` is replaced with an
-    empty `--tmpfs $HOME`.
+    `/mnt`, and `/media` are replaced with empty tmpfs mounts (recreating any
+    intermediate `/etc/resolv.conf` symlinks via `--symlink` and binding ONLY
+    the verified final regular DNS file via `--ro-bind-fd`, cutting off system
+    D-Bus, Docker, user systemd D-Bus, GNOME Keyring, GPG agent, and SSH agent
+    sockets), and `$HOME` is replaced with an empty `--tmpfs $HOME`.
   - Only an explicit allowlist of read-only subtrees inside `$HOME` is bound
     back in (alma-server payload, Herdr socket directory `~/.config/herdr`,
     agent transcript subtrees, and read-only project roots). Any allowlisted
-    parent overlapping a configured `policy.secrets` path is excluded up front
-    so secrets created after launch can never become visible.
+    parent overlapping a configured `policy.secrets` path (lexical or resolved
+    symlink target) is excluded up front so secrets created after launch can
+    never become visible.
   - The ONLY persistent writable host path is the pinned `~/.local/share/dotfiles/alma`
     directory, opened segment-by-segment with `O_DIRECTORY | O_NOFOLLOW`,
-    `fchmod(0700)`, bound via `/proc/self/fd/<fd>` (no pathname TOCTOU race),
-    and closed before exec'ing `alma-server`.
+    `fchmod(0700)`, and passed natively to `bwrap --bind-fd` (no pathname
+    TOCTOU race and no shell wrapper; `bwrap` verifies the mounted inode and
+    closes the descriptor before exec'ing `alma-server`).
   - Caller environment is built from a strict allowlist (never leaking exported
-    API keys or credential-bearing proxy URLs), with `ALMA_AUTO_UPDATE=0` and
-    `ALMA_TOOL_APPROVAL=deny`.
+    API keys or credential/path/query-bearing proxy URLs), with
+    `ALMA_AUTO_UPDATE=0` and `ALMA_TOOL_APPROVAL=deny`.
 """
 
 from __future__ import annotations
@@ -68,11 +70,20 @@ ALLOWED_ENV_VARS = (
 )
 
 SENSITIVE_CLI_FLAGS = (
+    "-t",
     "--token",
     "--registration-key",
     "--password",
     "--secret",
     "--key",
+)
+
+TMPFS_WIPED_ROOTS = (
+    Path("/run"),
+    Path("/var/tmp"),
+    Path("/tmp"),
+    Path("/mnt"),
+    Path("/media"),
 )
 
 # Read-only allowlist of $HOME subtrees needed for Herdr bridge, agent
@@ -162,6 +173,8 @@ def redact_argv(argv: list[str]) -> list[str]:
             if arg.startswith(prefix):
                 replaced = f"{prefix}<REDACTED>"
                 break
+        if replaced is None and not arg.startswith("--") and arg.startswith("-t") and len(arg) > 2:
+            replaced = "-t<REDACTED>"
         out.append(replaced if replaced is not None else arg)
     return out
 
@@ -254,24 +267,138 @@ def _is_verified_owned_socket(path: Path) -> bool:
     return stat.S_ISSOCK(st.st_mode) and st.st_uid == os.getuid()
 
 
-def _resolve_run_dns_file() -> Path | None:
-    """Return the resolved regular file under /run/ backing /etc/resolv.conf, if any."""
-    resolv = Path("/etc/resolv.conf")
+def _open_parent_dir_nofollow(path: Path) -> int:
+    """Walk `path.parent` from `/` with O_RDONLY|O_DIRECTORY|O_NOFOLLOW and return dir fd."""
+    if not path.is_absolute() or ".." in path.parts or len(path.parts) < 2:
+        raise OSError(f"invalid path: {path}")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent_fd = os.open("/", dir_flags)
     try:
-        resolved = Path(os.path.realpath(resolv))
+        for part in path.parts[1:-1]:
+            child_fd = os.open(part, dir_flags, dir_fd=parent_fd)
+            os.close(parent_fd)
+            parent_fd = child_fd
+        return parent_fd
+    except BaseException:
+        os.close(parent_fd)
+        raise
+
+
+def open_verified_owned_socket_fd(path: Path) -> int | None:
+    """Open `path` symlink-free via O_PATH|O_NOFOLLOW, verify owned AF_UNIX socket, return inheritable fd."""
+    uid = os.getuid()
+    o_path = getattr(os, "O_PATH", 0x200000)
+    try:
+        parent_fd = _open_parent_dir_nofollow(path)
     except OSError:
         return None
-    if not _path_is_under(resolved, Path("/run")):
-        return None
-    if _has_symlink_ancestor(resolved):
-        return None
     try:
-        st = os.lstat(resolved)
+        sock_fd = os.open(path.parts[-1], o_path | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except OSError:
+        os.close(parent_fd)
+        return None
+    os.close(parent_fd)
+    try:
+        st = os.fstat(sock_fd)
+        if not stat.S_ISSOCK(st.st_mode) or st.st_uid != uid:
+            os.close(sock_fd)
+            return None
+        os.set_inheritable(sock_fd, True)
+        return sock_fd
+    except BaseException:
+        os.close(sock_fd)
+        raise
+
+
+def open_verified_regular_file_fd(path: Path) -> int | None:
+    """Open `path` symlink-free via O_RDONLY|O_NOFOLLOW|O_NONBLOCK, verify S_ISREG, return inheritable fd."""
+    try:
+        parent_fd = _open_parent_dir_nofollow(path)
     except OSError:
         return None
-    if not stat.S_ISREG(st.st_mode):
+    try:
+        file_fd = os.open(
+            path.parts[-1],
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=parent_fd,
+        )
+    except OSError:
+        os.close(parent_fd)
         return None
-    return resolved
+    os.close(parent_fd)
+    try:
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(file_fd)
+            return None
+        os.set_inheritable(file_fd, True)
+        return file_fd
+    except BaseException:
+        os.close(file_fd)
+        raise
+
+
+def trace_resolv_chain(
+    resolv_path: Path = Path("/etc/resolv.conf"),
+    max_hops: int = 16,
+    wiped_roots: tuple[Path, ...] = TMPFS_WIPED_ROOTS,
+) -> tuple[list[tuple[str, Path]], Path | None]:
+    """Walk `resolv_path` (including symlinked intermediate dirs) up to `max_hops`.
+
+    Returns `(symlinks, final_file)` where `symlinks` are `(raw_target, link_path)`
+    entries residing under `wiped_roots` to recreate via `bwrap --symlink`, and
+    `final_file` is the canonical regular file under `wiped_roots` to bind via
+    `--ro-bind-fd` (or `None` if it lives outside `wiped_roots` or is invalid).
+    """
+    def under_wiped(p: Path) -> bool:
+        return any(_path_is_under(p, root) and p != root for root in wiped_roots)
+
+    cur = Path(os.path.normpath(str(resolv_path)))
+    if not cur.is_absolute():
+        return ([], None)
+    symlinks: list[tuple[str, Path]] = []
+    recorded_links: set[Path] = set()
+    hops = 0
+    while hops <= max_hops:
+        parts = cur.parts[1:]
+        acc = Path("/")
+        followed_symlink = False
+        for idx, part in enumerate(parts):
+            acc = acc / part
+            try:
+                st = os.lstat(acc)
+            except OSError:
+                return ([], None)
+            if stat.S_ISLNK(st.st_mode):
+                hops += 1
+                if hops > max_hops:
+                    return ([], None)
+                try:
+                    raw_target = os.readlink(acc)
+                except OSError:
+                    return ([], None)
+                if under_wiped(acc) and acc not in recorded_links:
+                    symlinks.append((raw_target, acc))
+                    recorded_links.add(acc)
+                resolved_base = (
+                    Path(raw_target) if os.path.isabs(raw_target) else (acc.parent / raw_target)
+                )
+                remainder = parts[idx + 1 :]
+                next_path = resolved_base.joinpath(*remainder) if remainder else resolved_base
+                cur = Path(os.path.normpath(str(next_path)))
+                if not cur.is_absolute():
+                    return ([], None)
+                followed_symlink = True
+                break
+        if not followed_symlink:
+            try:
+                st = os.lstat(cur)
+            except OSError:
+                return ([], None)
+            if not stat.S_ISREG(st.st_mode):
+                return ([], None)
+            return (symlinks, cur if under_wiped(cur) else None)
+    return ([], None)
 
 
 def open_verified_private_data_dir(home: Path, data_dir: Path) -> int:
@@ -319,29 +446,38 @@ def validate_port(raw: str | None) -> str:
 
 
 def validate_proxy_env_var(key: str, raw: str) -> str | None:
-    """Validate proxy URLs and fail closed on embedded credentials without printing the value."""
+    """Allow only scheme://host[:port] proxies; fail closed without printing the value."""
     val = raw.strip()
     if not val:
         return None
-    if any(ord(ch) < 32 or ch.isspace() for ch in val):
+    if any(ord(ch) < 32 or ch.isspace() for ch in val) or any(ch in val for ch in ("?", "#", ";")):
         raise SystemExit(f"alma-server-sandbox: refusing invalid proxy variable {key}")
     authority_prefix = val.split("://", 1)[-1].split("/", 1)[0]
     try:
         parsed = urllib.parse.urlsplit(val)
+        port = parsed.port
     except ValueError as exc:
         raise SystemExit(f"alma-server-sandbox: refusing invalid proxy variable {key}") from exc
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname
     if (
-        parsed.scheme.lower() not in ALLOWED_PROXY_SCHEMES
-        or not parsed.hostname
+        scheme not in ALLOWED_PROXY_SCHEMES
+        or not host
         or parsed.username is not None
         or parsed.password is not None
         or "@" in parsed.netloc
         or "@" in authority_prefix
+        or parsed.path not in ("", "/")
+        or parsed.query != ""
+        or parsed.fragment != ""
+        or (port is not None and not (1 <= port <= 65535))
     ):
         raise SystemExit(
             f"alma-server-sandbox: refusing invalid or credential-bearing proxy variable {key}"
         )
-    return val
+    host_fmt = f"[{host}]" if ":" in host else host
+    port_fmt = f":{port}" if port is not None else ""
+    return f"{scheme}://{host_fmt}{port_fmt}"
 
 
 def resolve_herdr_socket(home: Path, raw_env: dict[str, str]) -> Path:
@@ -428,17 +564,36 @@ def collect_plan(
         cleaned = rel.strip().strip("/")
         if not cleaned or cleaned == ALMA_OWN_DATA_REL:
             continue
-        configured_secret_paths.append(home / cleaned)
+        lex = home / cleaned
+        configured_secret_paths.append(lex)
+        try:
+            real = Path(os.path.realpath(lex))
+        except OSError:
+            real = None
+        if real is not None and real != lex:
+            configured_secret_paths.append(real)
 
     # Collect existing non-symlink allowlisted read-only subtrees under $HOME,
-    # excluding any subtree that overlaps a configured secret path (existing or
-    # future) so secrets created after daemon startup can never become visible.
+    # excluding any subtree that overlaps a configured secret path (lexical or
+    # symlink-resolved) so secrets created after daemon startup can never leak.
     ro_home_binds: list[Path] = []
     excluded_ro_home_binds: list[Path] = []
     for rel in HOME_RO_ALLOWLIST:
         p = home / rel
+        candidates_p = [p]
+        try:
+            p_real = Path(os.path.realpath(p))
+        except OSError:
+            p_real = None
+        if p_real is not None and p_real != p:
+            candidates_p.append(p_real)
         overlap = next(
-            (sec for sec in configured_secret_paths if _path_is_under(sec, p) or _path_is_under(p, sec)),
+            (
+                sec
+                for cand in candidates_p
+                for sec in configured_secret_paths
+                if _path_is_under(sec, cand) or _path_is_under(cand, sec)
+            ),
             None,
         )
         if overlap is not None:
@@ -497,6 +652,8 @@ def collect_plan(
             str(alma_data_dir),
         ]
 
+    run_dns_symlinks, run_dns_file = trace_resolv_chain()
+
     return {
         "backend": "bwrap",
         "home": home,
@@ -504,7 +661,8 @@ def collect_plan(
         "alma_data_dir": alma_data_dir,
         "alma_port": str(alma_port),
         "herdr_socket": herdr_socket,
-        "run_dns_file": _resolve_run_dns_file(),
+        "run_dns_file": run_dns_file,
+        "run_dns_symlinks": run_dns_symlinks,
         "ro_home_binds": dedupe(ro_home_binds),
         "excluded_ro_home_binds": dedupe(excluded_ro_home_binds),
         "writable_dirs": [alma_data_dir, Path("/tmp")],
@@ -522,7 +680,13 @@ def collect_plan(
     }
 
 
-def build_bwrap_argv(plan: dict, data_dir_fd: int | None = None) -> list[str]:
+def build_bwrap_argv(
+    plan: dict,
+    data_dir_fd: int | None = None,
+    dns_file_fd: int | None = None,
+    herdr_sock_fd: int | None = None,
+) -> list[str]:
+    live_mode = data_dir_fd is not None
     argv = [
         "bwrap",
         "--die-with-parent",
@@ -539,14 +703,19 @@ def build_bwrap_argv(plan: dict, data_dir_fd: int | None = None) -> list[str]:
     ]
 
     # Isolate /run (system D-Bus, Docker, user systemd D-Bus, GNOME Keyring,
-    # GPG/SSH agent), /var/tmp, /mnt, and /media, re-binding ONLY the resolved
-    # regular DNS file backing /etc/resolv.conf if it resides under /run/.
+    # GPG/SSH agent), /var/tmp, /mnt, and /media, preserving only the verified
+    # /etc/resolv.conf chain (intermediate --symlink + final regular --ro-bind-fd).
     for tmpfs_dir in ("/run", "/var/tmp", "/mnt", "/media"):
         if Path(tmpfs_dir).is_dir():
             argv.extend(["--tmpfs", tmpfs_dir])
     run_dns_file: Path | None = plan.get("run_dns_file")
     if run_dns_file is not None:
-        argv.extend(["--ro-bind", str(run_dns_file), str(run_dns_file)])
+        if dns_file_fd is not None:
+            argv.extend(["--ro-bind-fd", str(dns_file_fd), str(run_dns_file)])
+        elif not live_mode:
+            argv.extend(["--ro-bind", str(run_dns_file), str(run_dns_file)])
+    for raw_target, link_path in plan.get("run_dns_symlinks") or []:
+        argv.extend(["--symlink", raw_target, str(link_path)])
 
     for path in plan["hide_system_dirs"]:
         argv.extend(["--tmpfs", str(path)])
@@ -572,12 +741,11 @@ def build_bwrap_argv(plan: dict, data_dir_fd: int | None = None) -> list[str]:
 
     # Only bind an external /tmp Herdr socket if verified symlink-free and user-owned AF_UNIX.
     herdr_sock: Path = plan["herdr_socket"]
-    if (
-        _path_is_under(herdr_sock, Path("/tmp"))
-        and not _path_is_under(herdr_sock, home)
-        and _is_verified_owned_socket(herdr_sock)
-    ):
-        argv.extend(["--ro-bind", str(herdr_sock), str(herdr_sock)])
+    if _path_is_under(herdr_sock, Path("/tmp")) and not _path_is_under(herdr_sock, home):
+        if herdr_sock_fd is not None:
+            argv.extend(["--ro-bind-fd", str(herdr_sock_fd), str(herdr_sock)])
+        elif not live_mode and _is_verified_owned_socket(herdr_sock):
+            argv.extend(["--ro-bind", str(herdr_sock), str(herdr_sock)])
 
     for path in plan["masked_dirs"]:
         argv.extend(["--tmpfs", str(path)])
@@ -588,25 +756,12 @@ def build_bwrap_argv(plan: dict, data_dir_fd: int | None = None) -> list[str]:
     # The ONLY persistent writable host path inside the sandbox; lock the empty
     # $HOME tmpfs read-only so stray writes under $HOME fail with EROFS too.
     alma_data_dir: Path = plan["alma_data_dir"]
-    bind_src = f"/proc/self/fd/{data_dir_fd}" if data_dir_fd is not None else str(alma_data_dir)
-    argv.extend(["--bind", bind_src, str(alma_data_dir)])
-    argv.extend(["--remount-ro", str(home)])
-
     if data_dir_fd is not None:
-        argv.extend(
-            [
-                "--chdir",
-                str(home),
-                "--",
-                "/bin/sh",
-                "-c",
-                f'exec {data_dir_fd}<&-; exec "$@"',
-                "alma-sandbox",
-                *plan["command"],
-            ]
-        )
+        argv.extend(["--bind-fd", str(data_dir_fd), str(alma_data_dir)])
     else:
-        argv.extend(["--chdir", str(home), "--", *plan["command"]])
+        argv.extend(["--bind", str(alma_data_dir), str(alma_data_dir)])
+    argv.extend(["--remount-ro", str(home)])
+    argv.extend(["--chdir", str(home), "--", *plan["command"]])
     return argv
 
 
@@ -666,6 +821,7 @@ def main() -> int:
             "alma_port": plan["alma_port"],
             "herdr_socket": str(plan["herdr_socket"]),
             "run_dns_file": str(plan["run_dns_file"]) if plan["run_dns_file"] else None,
+            "run_dns_symlinks": [[tgt, str(link)] for tgt, link in plan["run_dns_symlinks"]],
             "ro_home_binds": [str(p) for p in plan["ro_home_binds"]],
             "excluded_ro_home_binds": [str(p) for p in plan["excluded_ro_home_binds"]],
             "writable_dirs": [str(p) for p in plan["writable_dirs"]],
@@ -694,12 +850,37 @@ def main() -> int:
         )
         return 1
 
-    data_dir_fd = open_verified_private_data_dir(home, plan["alma_data_dir"])
+    opened_fds: list[int] = []
     try:
-        argv = build_bwrap_argv(plan, data_dir_fd=data_dir_fd)
+        data_dir_fd = open_verified_private_data_dir(home, plan["alma_data_dir"])
+        opened_fds.append(data_dir_fd)
+
+        dns_file_fd: int | None = None
+        if plan["run_dns_file"] is not None:
+            dns_file_fd = open_verified_regular_file_fd(plan["run_dns_file"])
+            if dns_file_fd is not None:
+                opened_fds.append(dns_file_fd)
+
+        herdr_sock_fd: int | None = None
+        herdr_sock: Path = plan["herdr_socket"]
+        if _path_is_under(herdr_sock, Path("/tmp")) and not _path_is_under(herdr_sock, home):
+            herdr_sock_fd = open_verified_owned_socket_fd(herdr_sock)
+            if herdr_sock_fd is not None:
+                opened_fds.append(herdr_sock_fd)
+
+        argv = build_bwrap_argv(
+            plan,
+            data_dir_fd=data_dir_fd,
+            dns_file_fd=dns_file_fd,
+            herdr_sock_fd=herdr_sock_fd,
+        )
         os.execvpe("bwrap", argv, env)
     except BaseException:
-        os.close(data_dir_fd)
+        for fd in opened_fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         raise
 
 

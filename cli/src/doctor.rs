@@ -8,14 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const MAX_CAPTURE_BYTES: u64 = 512 * 1024;
+const MAX_CAPTURE_BYTES: usize = 512 * 1024;
 
 pub fn home_dir() -> PathBuf {
     env::var_os("HOME")
@@ -105,6 +105,47 @@ pub fn run_capture_timeout(
     run_capture_timeout_env(prog, args, &[], timeout)
 }
 
+fn set_nonblocking(fd: std::os::fd::RawFd) -> bool {
+    // SAFETY: `fd` is a valid open pipe descriptor owned by this process.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return false;
+        }
+        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
+    }
+}
+
+fn drain_nonblocking<R: Read>(slot: &mut Option<R>, buf: &mut Vec<u8>) {
+    let mut chunk = [0u8; 4096];
+    let mut close = false;
+    if let Some(reader) = slot.as_mut() {
+        loop {
+            if buf.len() >= MAX_CAPTURE_BYTES {
+                close = true;
+                break;
+            }
+            let max_read = (MAX_CAPTURE_BYTES - buf.len()).min(chunk.len());
+            match reader.read(&mut chunk[..max_read]) {
+                Ok(0) => {
+                    close = true;
+                    break;
+                }
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    close = true;
+                    break;
+                }
+            }
+        }
+    }
+    if close {
+        *slot = None;
+    }
+}
+
 pub fn run_capture_timeout_env(
     prog: &str,
     args: &[&str],
@@ -120,53 +161,95 @@ pub fn run_capture_timeout_env(
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().ok()?;
-    let stdout_pipe = child.stdout.take()?;
-    let stderr_pipe = child.stderr.take()?;
-    let (tx_out, rx_out) = mpsc::channel();
-    let (tx_err, rx_err) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
-        let _ = tx_out.send(buf);
-    });
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
-        let _ = tx_err.send(buf);
-    });
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_ok = stdout_pipe
+        .as_ref()
+        .is_some_and(|p| set_nonblocking(p.as_raw_fd()));
+    let stderr_ok = stderr_pipe
+        .as_ref()
+        .is_some_and(|p| set_nonblocking(p.as_raw_fd()));
+    if !stdout_ok || !stderr_ok {
+        drop(stdout_pipe);
+        drop(stderr_pipe);
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
 
+    let mut out_bytes = Vec::new();
+    let mut err_bytes = Vec::new();
     let deadline = Instant::now() + timeout;
-    let status = loop {
+    loop {
+        drain_nonblocking(&mut stdout_pipe, &mut out_bytes);
+        drain_nonblocking(&mut stderr_pipe, &mut err_bytes);
+
         match child.try_wait() {
-            Ok(Some(st)) => break st,
+            Ok(Some(status)) => {
+                // One final non-blocking drain captures buffered child output; dropping
+                // both pipes immediately guarantees zero leaked fds/threads even if a
+                // detached grandchild inherited the pipe write ends.
+                drain_nonblocking(&mut stdout_pipe, &mut out_bytes);
+                drain_nonblocking(&mut stderr_pipe, &mut err_bytes);
+                drop(stdout_pipe);
+                drop(stderr_pipe);
+                return Some((
+                    status.code().unwrap_or(1),
+                    String::from_utf8_lossy(&out_bytes).trim().to_string(),
+                    String::from_utf8_lossy(&err_bytes).trim().to_string(),
+                ));
+            }
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    drop(stdout_pipe);
+                    drop(stderr_pipe);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                };
+                if rem.is_zero() {
+                    drop(stdout_pipe);
+                    drop(stderr_pipe);
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;
                 }
-                thread::sleep(Duration::from_millis(10));
+                let mut fds = [
+                    libc::pollfd {
+                        fd: -1,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    2
+                ];
+                let mut nfds: libc::nfds_t = 0;
+                if let Some(p) = stdout_pipe.as_ref() {
+                    fds[nfds as usize].fd = p.as_raw_fd();
+                    nfds += 1;
+                }
+                if let Some(p) = stderr_pipe.as_ref() {
+                    fds[nfds as usize].fd = p.as_raw_fd();
+                    nfds += 1;
+                }
+                if nfds > 0 {
+                    let wait_ms = rem.as_millis().clamp(1, 15) as libc::c_int;
+                    // SAFETY: `fds` holds `nfds` valid open pipe descriptors.
+                    unsafe {
+                        let _ = libc::poll(fds.as_mut_ptr(), nfds, wait_ms);
+                    }
+                } else {
+                    thread::sleep(rem.min(Duration::from_millis(15)));
+                }
             }
             Err(_) => {
+                drop(stdout_pipe);
+                drop(stderr_pipe);
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
             }
         }
-    };
-    let drain_budget = deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(25));
-    let out_bytes = rx_out.recv_timeout(drain_budget).unwrap_or_default();
-    let err_budget = deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(25));
-    let err_bytes = rx_err.recv_timeout(err_budget).unwrap_or_default();
-    Some((
-        status.code().unwrap_or(1),
-        String::from_utf8_lossy(&out_bytes).trim().to_string(),
-        String::from_utf8_lossy(&err_bytes).trim().to_string(),
-    ))
+    }
 }
 
 pub fn load_chezmoi_data() -> Result<ChezmoiData, String> {
@@ -814,9 +897,9 @@ pub fn sha256_hex(data: &[u8]) -> String {
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut w = [0u32; 64];
-    for chunk in msg.chunks_exact(64) {
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+    for chunk in msg.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -2717,17 +2800,44 @@ umask = 0o022
 
     #[test]
     fn run_capture_timeout_does_not_hang_when_grandchild_inherits_pipes() {
+        const ITERS: usize = 20;
+        let count_pipe_fds = || -> usize {
+            fs::read_dir("/proc/self/fd")
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|ent| {
+                            fs::read_link(ent.path())
+                                .ok()
+                                .is_some_and(|p| p.to_string_lossy().starts_with("pipe:"))
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let pipes_before = count_pipe_fds();
         let t0 = std::time::Instant::now();
-        let res = super::run_capture_timeout(
-            "sh",
-            &["-c", "(sleep 5) >/dev/stdout 2>/dev/stderr & echo done; exit 0"],
-            std::time::Duration::from_millis(200),
-        );
+        for _ in 0..ITERS {
+            let res = super::run_capture_timeout(
+                "sh",
+                &["-c", "(sleep 2) >/dev/stdout 2>/dev/stderr & echo done; exit 0"],
+                std::time::Duration::from_millis(250),
+            );
+            let (rc, out, _err) = res.expect("child exited cleanly before deadline");
+            assert_eq!(rc, 0);
+            assert_eq!(out, "done");
+        }
         let elapsed = t0.elapsed();
-        assert!(res.is_some(), "child exited cleanly before deadline");
+        let pipes_after = count_pipe_fds();
         assert!(
-            elapsed < std::time::Duration::from_millis(900),
+            elapsed < std::time::Duration::from_millis(1200),
             "run_capture_timeout hung waiting on grandchild pipe: {elapsed:?}"
+        );
+        // 20 calls leaking 1-2 pipes each would keep +20..+40 pipe fds open for 2s;
+        // single-threaded non-blocking poll drops both pipes immediately on child exit.
+        assert!(
+            pipes_after < pipes_before + ITERS,
+            "pipe fds leaked across {ITERS} calls: before={pipes_before}, after={pipes_after}"
         );
     }
 }

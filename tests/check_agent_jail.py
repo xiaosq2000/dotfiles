@@ -316,6 +316,10 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     jail_mod = importlib.util.module_from_spec(jail_mod_spec)
     jail_mod_spec.loader.exec_module(jail_mod)
     has_landlock_net = jail_mod.landlock_abi_version() >= 4
+    if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and not has_landlock_net:
+        raise AssertionError(
+            f"DOTFILES_REQUIRE_BWRAP=1 requires Landlock ABI v4+ (got v{jail_mod.landlock_abi_version()})"
+        )
     blocked_srv = allowed_srv = None
     blocked_port = allowed_port = None
     if has_landlock_net:
@@ -391,6 +395,10 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
 
         # 3. Live Landlock enforcement (when active in kernel).
         probe_ll = run_jail("--backend", "landlock", "--", "/bin/true")
+        if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and probe_ll.returncode != 0:
+            raise AssertionError(
+                f"DOTFILES_REQUIRE_BWRAP=1 requires live Landlock backend, got rc={probe_ll.returncode}: {probe_ll.stderr}"
+            )
         if probe_ll.returncode == 0:
             r = run_jail("--backend", "landlock", "--", "/bin/cat", str(home / ".ssh/id_ed25519"))
             assert r.returncode != 0 and "SECRET_SSH_KEY" not in r.stdout, r
@@ -448,6 +456,43 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     for entry in alma_mod.DEFAULT_POLICY["secrets"]["masked_files"]:
         assert entry in merged_policy["secrets"]["masked_files"], merged_policy
 
+    # Symlinked masked dir pointing into ~/Projects must exclude ~/Projects even
+    # when policy.json only lists the lexical symlink path.
+    (home / "Projects/vault").mkdir(parents=True, exist_ok=True)
+    linked_vault = home / ".linked-vault"
+    linked_vault.symlink_to(home / "Projects/vault")
+    symlink_policy = json.loads(json.dumps(POLICY))
+    symlink_policy["secrets"]["masked_dirs"].append(".linked-vault")
+    sym_env = alma_mod.sanitize_env(home, {"PATH": os.environ.get("PATH", "")})
+    sym_plan = alma_mod.collect_plan(home, sym_env, symlink_policy, str(home / alma_mod.ALMA_PAYLOAD_BIN_REL), [])
+    assert (home / "Projects") in sym_plan["excluded_ro_home_binds"], sym_plan
+    assert (home / "Projects") not in sym_plan["ro_home_binds"], sym_plan
+    linked_vault.unlink()
+
+    # Multi-hop /etc/resolv.conf chain under a tmpfs-wiped root preserves
+    # intermediate symlinks and final regular file; loops fail closed cleanly.
+    dns_root = base / "dns-chain"
+    (dns_root / "run/systemd/resolve").mkdir(parents=True)
+    (dns_root / "run/resolvconf").mkdir(parents=True)
+    (dns_root / "etc").mkdir(parents=True)
+    dns_stub = dns_root / "run/systemd/resolve/stub.conf"
+    dns_stub.write_text("nameserver 127.0.0.53\n")
+    (dns_root / "run/resolvconf/resolv.conf").symlink_to("../systemd/resolve/stub.conf")
+    (dns_root / "run/current").symlink_to("resolvconf")
+    (dns_root / "etc/resolv.conf").symlink_to("../run/current/resolv.conf")
+    dns_links, dns_final = alma_mod.trace_resolv_chain(
+        dns_root / "etc/resolv.conf",
+        wiped_roots=(dns_root / "run",),
+    )
+    assert dns_final == dns_stub, (dns_links, dns_final)
+    assert ("resolvconf", dns_root / "run/current") in dns_links, dns_links
+    assert ("../systemd/resolve/stub.conf", dns_root / "run/resolvconf/resolv.conf") in dns_links, dns_links
+    loop_a = dns_root / "run/loop_a"
+    loop_b = dns_root / "run/loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    assert alma_mod.trace_resolv_chain(loop_a, wiped_roots=(dns_root / "run",)) == ([], None)
+
     # Add a not-yet-existing secret inside ~/Projects to policy.json to verify
     # overlapping allowlisted parents are excluded before launch.
     (home / "Projects").mkdir(parents=True, exist_ok=True)
@@ -469,16 +514,30 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         "ALMA_DATA_DIR": str(base / "hijack-alma"),
     })
     alma_dry = subprocess.run(
-        [sys.executable, str(ALMA_SANDBOX), "--dry-run", "--", "pair", "--token", "dry-run-tok", "--registration-key=reg-secret-2"],
+        [
+            sys.executable,
+            str(ALMA_SANDBOX),
+            "--dry-run",
+            "--",
+            "pair",
+            "--token",
+            "dry-run-tok",
+            "--registration-key=reg-secret-2",
+            "-t",
+            "short-tok-3",
+            "-tshort-tok-4",
+        ],
         env=alma_env,
         text=True,
         capture_output=True,
         check=False,
     )
     assert alma_dry.returncode == 0, alma_dry.stderr
-    assert "dry-run-tok" not in alma_dry.stdout and "reg-secret-2" not in alma_dry.stdout, alma_dry.stdout
+    for leaked in ("dry-run-tok", "reg-secret-2", "short-tok-3", "short-tok-4"):
+        assert leaked not in alma_dry.stdout, (leaked, alma_dry.stdout)
     alma_plan = json.loads(alma_dry.stdout)
-    assert "<REDACTED>" in alma_plan["command"] and "<REDACTED>" in alma_plan["bwrap_argv"], alma_plan
+    assert "<REDACTED>" in alma_plan["command"] and "-t<REDACTED>" in alma_plan["command"], alma_plan
+    assert "<REDACTED>" in alma_plan["bwrap_argv"] and "-t<REDACTED>" in alma_plan["bwrap_argv"], alma_plan
     assert alma_plan["alma_data_dir"] == str(home / ".local/share/dotfiles/alma"), alma_plan
     assert alma_plan["writable_dirs"] == [str(home / ".local/share/dotfiles/alma"), "/tmp"], alma_plan
     assert alma_plan["env_overrides"]["ALMA_AUTO_UPDATE"] == "0", alma_plan
@@ -500,16 +559,21 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         f"HOME must never be mounted writable in alma-server-sandbox: {bwrap_argv}"
     )
 
-    # Credential-bearing proxy env vars must fail closed without printing the secret value.
-    bad_proxy = subprocess.run(
-        [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
-        env={**alma_env, "HTTPS_PROXY": "http://alice:proxy-secret-99@proxy.example.com:8080"},
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert bad_proxy.returncode != 0, bad_proxy
-    assert "proxy-secret-99" not in (bad_proxy.stdout + bad_proxy.stderr), bad_proxy
+    # Credential-, path-, and query-bearing proxy env vars must fail closed without printing the value.
+    for proxy_val, secret_tok in (
+        ("http://alice:proxy-secret-99@proxy.example.com:8080", "proxy-secret-99"),
+        ("http://proxy.example.com:8080/path-secret-token", "path-secret-token"),
+        ("http://proxy.example.com:8080?key=query-secret-token", "query-secret-token"),
+    ):
+        bad_proxy = subprocess.run(
+            [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
+            env={**alma_env, "HTTPS_PROXY": proxy_val},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert bad_proxy.returncode != 0, (proxy_val, bad_proxy)
+        assert secret_tok not in (bad_proxy.stdout + bad_proxy.stderr), (proxy_val, bad_proxy)
 
     # A non-socket regular file or symlink under /tmp must never be bound as HERDR_SOCKET_PATH.
     fake_tmp_sock = base / "not-a-socket.txt"
@@ -653,6 +717,59 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         assert obs["data_write"] is True and (home / ".local/share/dotfiles/alma/probe.json").is_file(), obs
         assert obs["openai_key"] is None and obs["ssh_auth_sock"] is None and obs["dbus"] is None, obs
         assert obs["auto_update"] == "0" and obs["tool_approval"] == "deny", obs
+
+        # Live high-fd (>= 15) --bind-fd + verified external /tmp AF_UNIX --ro-bind-fd check.
+        ext_sock = base / "ext-herdr.sock"
+        ext_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        ext_srv.bind(str(ext_sock))
+        ext_srv.listen(1)
+        ext_accepted = []
+
+        def accept_ext():
+            try:
+                ext_srv.settimeout(8.0)
+                conn, _ = ext_srv.accept()
+                conn.sendall(b"HERDR_TMP_OK")
+                ext_accepted.append(True)
+                conn.close()
+            except OSError:
+                pass
+
+        t_ext = threading.Thread(target=accept_ext, daemon=True)
+        t_ext.start()
+        highfd_bin = home / ".local/opt/dotfiles/alma-server/current/bin/alma-server"
+        highfd_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import os, socket\n"
+            "from pathlib import Path\n"
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "s.connect(os.environ['HERDR_SOCKET_PATH'])\n"
+            "msg = s.recv(32).decode()\n"
+            "s.close()\n"
+            "assert msg == 'HERDR_TMP_OK', msg\n"
+            "(Path(os.environ['ALMA_DATA_DIR']) / 'highfd.ok').write_text(msg)\n"
+            "print(msg)\n"
+        )
+        highfd_bin.chmod(0o755)
+        dummy_fds = [os.open("/dev/null", os.O_RDONLY) for _ in range(12)]
+        try:
+            highfd_res = subprocess.run(
+                [sys.executable, str(ALMA_SANDBOX)],
+                env={**alma_env, "HERDR_SOCKET_PATH": str(ext_sock)},
+                pass_fds=dummy_fds,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+        finally:
+            for fd in dummy_fds:
+                os.close(fd)
+            t_ext.join(timeout=5.0)
+            ext_srv.close()
+        assert highfd_res.returncode == 0, highfd_res.stderr
+        assert highfd_res.stdout.strip() == "HERDR_TMP_OK", highfd_res
+        assert ext_accepted == [True], ext_accepted
+        assert (home / ".local/share/dotfiles/alma/highfd.ok").read_text() == "HERDR_TMP_OK"
         print("ok       alma-server-sandbox live bwrap enforcement passed")
 
 print("ok       agent-jail policy unification and sandbox checks passed")

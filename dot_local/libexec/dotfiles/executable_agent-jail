@@ -599,10 +599,16 @@ def _add_landlock_net_port_denylist(libc, ruleset_fd, blocked_ports):
             raise OSError(err, f"landlock_add_rule(net port {port}) failed: {os.strerror(err)}")
 
 
-def try_apply_landlock_net_denylist(blocked_ports):
-    """Best-effort kernel TCP connect() denylist for bwrap children on Linux 6.7+ (ABI v4+)."""
-    if not blocked_ports or landlock_abi_version() < 4:
-        return False
+def enforce_landlock_net_denylist(blocked_ports):
+    """Fail-closed kernel TCP connect() denylist for bwrap children on Linux 6.7+ (ABI v4+)."""
+    if not blocked_ports:
+        return
+    abi = landlock_abi_version()
+    if abi < 4:
+        raise RuntimeError(
+            f"Linux Landlock ABI v4+ is required to block TCP ports {sorted(blocked_ports)} "
+            f"(kernel reports ABI v{abi})"
+        )
     libc = _libc()
     attr_buf = ctypes.create_string_buffer(struct.pack("<QQ", 0, LL_NET_CONNECT_TCP))
     ruleset_fd = libc.syscall(
@@ -612,20 +618,20 @@ def try_apply_landlock_net_denylist(blocked_ports):
         ctypes.c_uint32(0),
     )
     if ruleset_fd < 0:
-        return False
+        err = ctypes.get_errno()
+        raise OSError(err, f"landlock_create_ruleset(net) failed: {os.strerror(err)}")
     try:
         _add_landlock_net_port_denylist(libc, ruleset_fd, blocked_ports)
         if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-            return False
+            err = ctypes.get_errno()
+            raise OSError(err, f"prctl(PR_SET_NO_NEW_PRIVS) failed: {os.strerror(err)}")
         if libc.syscall(
             ctypes.c_long(SYS_LANDLOCK_RESTRICT_SELF),
             ctypes.c_int(ruleset_fd),
             ctypes.c_uint32(0),
         ) != 0:
-            return False
-        return True
-    except OSError:
-        return False
+            err = ctypes.get_errno()
+            raise OSError(err, f"landlock_restrict_self(net) failed: {os.strerror(err)}")
     finally:
         os.close(ruleset_fd)
 
@@ -647,7 +653,12 @@ def apply_landlock_and_exec(plan, cmd, env):
     rw_file_access = LL_EXECUTE | LL_READ_FILE | LL_WRITE_FILE | (LL_TRUNCATE if abi >= 3 else 0)
 
     blocked_ports = plan.get("blocked_tcp_ports") or []
-    use_net_block = abi >= 4 and bool(blocked_ports)
+    if blocked_ports and abi < 4:
+        raise RuntimeError(
+            f"Linux Landlock ABI v4+ is required to block TCP ports {sorted(blocked_ports)} "
+            f"(kernel reports ABI v{abi})"
+        )
+    use_net_block = bool(blocked_ports)
     libc = _libc()
     if use_net_block:
         attr_buf = ctypes.create_string_buffer(struct.pack("<QQ", handled, LL_NET_CONNECT_TCP))
@@ -830,16 +841,31 @@ def main():
         if not bwrap_bin:
             sys.stderr.write("agent-jail: error: bwrap not found on PATH\n")
             return 1
-        try:
-            is_setuid = bool(os.stat(bwrap_bin).st_mode & 0o4000)
-        except OSError:
-            is_setuid = True
-        if not is_setuid and plan["blocked_tcp_ports"]:
-            try_apply_landlock_net_denylist(plan["blocked_tcp_ports"])
+        if plan["blocked_tcp_ports"]:
+            try:
+                st = os.stat(bwrap_bin)
+            except OSError as exc:
+                sys.stderr.write(f"agent-jail: error: cannot stat bwrap: {exc}\n")
+                return 1
+            if st.st_mode & 0o4000:
+                sys.stderr.write(
+                    "agent-jail: error: setuid bwrap cannot inherit Landlock TCP port blocks for "
+                    f"{plan['blocked_tcp_ports']} (use non-setuid bwrap or --backend landlock)\n"
+                )
+                return 1
+            try:
+                enforce_landlock_net_denylist(plan["blocked_tcp_ports"])
+            except (OSError, RuntimeError) as exc:
+                sys.stderr.write(f"agent-jail: error: {exc}\n")
+                return 1
         argv = build_bwrap_argv(plan, cmd, env)
         os.execvpe(bwrap_bin, argv, env)
 
-    apply_landlock_and_exec(plan, cmd, env)
+    try:
+        apply_landlock_and_exec(plan, cmd, env)
+    except (OSError, RuntimeError) as exc:
+        sys.stderr.write(f"agent-jail: error: {exc}\n")
+        return 1
     return 0
 
 

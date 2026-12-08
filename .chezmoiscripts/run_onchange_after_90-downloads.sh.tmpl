@@ -24,10 +24,17 @@ fi
 
 alma_bin_id() {
     python3 -c '
-import os, sys
+import hashlib, sys
 try:
-    st = os.stat(sys.argv[1])
-    print(f"{st.st_size}:{int(st.st_mtime)}")
+    with open(sys.argv[1], "rb") as fh:
+        if hasattr(hashlib, "file_digest"):
+            digest = hashlib.file_digest(fh, "sha256").hexdigest()
+        else:
+            h = hashlib.sha256()
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+            digest = h.hexdigest()
+    print(f"sha256:{digest}")
 except OSError:
     print("absent")
 ' "$HOME/.local/opt/dotfiles/alma-server/current/bin/alma-server"
@@ -61,11 +68,11 @@ fi
 # apply does not trigger a second restart.
 if [ "$alma_reconciled" -eq 1 ]; then
     python3 -c '
-import os, sys
+import os, sys, tempfile
 from pathlib import Path
 state_path = Path(sys.argv[1])
 new_id = sys.argv[2]
-if not state_path.is_file() or state_path.is_symlink():
+if state_path.parent.is_symlink() or state_path.is_symlink() or not state_path.is_file():
     raise SystemExit(0)
 lines = state_path.read_text(encoding="utf-8").splitlines()
 updated = False
@@ -77,8 +84,22 @@ for line in lines:
     else:
         out.append(line)
 if updated:
-    tmp = state_path.with_name(f".{state_path.name}.tmp.{os.getpid()}")
-    tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
-    os.replace(tmp, state_path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(state_path.parent),
+        prefix=f".{state_path.name}.tmp.",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(out) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+            os.fchmod(fh.fileno(), 0o600)
+        os.replace(tmp_name, state_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 ' "$HOME/.local/state/dotfiles/user-units.state" "$new_alma_id"
 fi

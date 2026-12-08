@@ -53,7 +53,7 @@ declared under `machines.<host>.vpns`, and WireGuard mesh service/drop-in under
 {{- $almaBinPresent := and (not (empty $almaBinStat)) (not $almaBinStat.isDir) -}}
 {{- $almaBinId := "absent" -}}
 {{- if $almaBinPresent -}}
-{{-   $almaBinId = printf "%d:%d" $almaBinStat.size $almaBinStat.modTime -}}
+{{-   $almaBinId = printf "sha256:%s" (trimPrefix "\\" ((splitList " " (output "sha256sum" $almaBinPath | trim)) | first)) -}}
 {{- end -}}
 {{- $almaStateEnabledPath := joinPath $xdgStateHome "dotfiles/alma/enabled" -}}
 {{- $almaDesiredEnabled := false -}}
