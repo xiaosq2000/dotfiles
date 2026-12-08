@@ -488,6 +488,12 @@ pub fn cmd_complete(kind: &str) -> Result<i32> {
                 println!("{id}:{desc}");
             }
         }
+        "herdr-machines" => {
+            for (name, desc) in crate::herdr::completion_candidates(Some(&data)) {
+                let desc = desc.replace(':', "\\:");
+                println!("{name}:{desc}");
+            }
+        }
         _ => {}
     }
     Ok(0)

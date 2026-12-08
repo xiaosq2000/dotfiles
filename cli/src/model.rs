@@ -69,6 +69,8 @@ pub struct MachineSpec {
     pub vpns: Vec<String>,
     #[serde(default)]
     pub wg: bool,
+    #[serde(rename = "herdrMachines", default)]
+    pub herdr_machines: Vec<String>,
     #[serde(rename = "virtual", default)]
     pub is_virtual: bool,
     #[serde(default)]
@@ -291,6 +293,22 @@ pub struct DoctorChecks {
     pub system: SystemCheck,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wg: Option<WgDoctorCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub herdr: Option<HerdrDoctorCheck>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HerdrDoctorCheck {
+    pub status: String,
+    pub installed: bool,
+    pub local_bin_symlink_ok: bool,
+    pub plugin_ok: bool,
+    pub declared_count: usize,
+    pub saved_count: usize,
+    pub enabled_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_declared: Vec<String>,
+    pub issues: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -442,4 +460,5 @@ pub struct FullSnapshot {
     pub fetch_items: Vec<FetchItemStatus>,
     pub host: crate::host::HostReport,
     pub network: crate::network::NetworkReport,
+    pub herdr: crate::herdr::HerdrReport,
 }

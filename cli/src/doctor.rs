@@ -1257,6 +1257,11 @@ fn parse_machines_toml(text: &str) -> BTreeMap<String, MachineSpec> {
                     spec.wg = b;
                 }
             }
+            "herdrMachines" => {
+                if let Some(arr) = parse_toml_string_array(v) {
+                    spec.herdr_machines = arr;
+                }
+            }
             "virtual" => {
                 if let Some(b) = parse_toml_bool_val(v) {
                     spec.is_virtual = b;
@@ -1495,6 +1500,7 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
     let (secrets, policy) = check_secrets(&home, data.as_ref());
     let host = crate::host::collect_bootstrap_report(&bundles);
     let network = crate::network::collect_bootstrap_report(data.as_ref());
+    let herdr = crate::herdr::collect_bootstrap_report(data.as_ref());
 
     let active_jail = if env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1") {
         env::var("DOTFILES_AGENT_JAIL_BACKEND")
@@ -1562,6 +1568,7 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
             agents,
             system,
             wg: None,
+            herdr: None,
         },
     };
 
@@ -1572,6 +1579,7 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
         fetch_items: Vec::new(),
         host,
         network,
+        herdr,
     }
 }
 
@@ -1728,6 +1736,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         host,
         network,
         wg,
+        herdr_rep,
     ) = thread::scope(|scope| {
         let home_ref = &home;
         let bundles_ref = &bundles;
@@ -1748,6 +1757,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         });
         let h_agents = scope.spawn(move || check_agents(home_ref, bundles_ref));
         let h_system = scope.spawn(move || check_system(chezmoi_ref, data_ref));
+        let h_herdr = scope.spawn(move || crate::herdr::collect_report_from_data(data_ref, false));
 
         if for_doctor_cli {
             let h_wg = scope.spawn(move || {
@@ -1757,6 +1767,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
             let ag = h_agents.join().expect("agents thread");
             let sys = h_system.join().expect("system thread");
             let wg_check = h_wg.join().ok().flatten();
+            let herdr_rep = h_herdr.join().unwrap_or_default();
             (
                 sec_pol,
                 tc,
@@ -1766,6 +1777,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
                 crate::host::collect_bootstrap_report(bundles_ref),
                 crate::network::NetworkReport::default(),
                 wg_check,
+                herdr_rep,
             )
         } else {
             let h_host = scope.spawn(move || crate::host::collect_report(bundles_ref));
@@ -1778,9 +1790,22 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
             let host_rep = h_host.join().expect("host thread");
             let net_rep = h_net.join().expect("network thread");
             let wg_check = net_rep.wg.as_ref().map(crate::wg::evaluate_wg_doctor);
-            (sec_pol, tc, fetch, ag, sys, host_rep, net_rep, wg_check)
+            let herdr_rep = h_herdr.join().unwrap_or_default();
+            (
+                sec_pol,
+                tc,
+                fetch,
+                ag,
+                sys,
+                host_rep,
+                net_rep,
+                wg_check,
+                herdr_rep,
+            )
         }
     });
+
+    let herdr_check = crate::herdr::evaluate_herdr_doctor(&herdr_rep);
 
     let mut statuses = vec![
         chezmoi.status.as_str(),
@@ -1792,6 +1817,9 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
     ];
     if let Some(wg_check) = &wg {
         statuses.push(wg_check.status.as_str());
+    }
+    if let Some(hc) = &herdr_check {
+        statuses.push(hc.status.as_str());
     }
     let overall = if statuses.contains(&"error") {
         "error"
@@ -1812,6 +1840,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
             agents,
             system,
             wg,
+            herdr: herdr_check,
         },
     };
 
@@ -1822,6 +1851,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         fetch_items,
         host,
         network,
+        herdr: herdr_rep,
     }
 }
 
@@ -1842,7 +1872,11 @@ pub fn warning_footer_hint(checks: &DoctorChecks) -> &'static str {
         || checks
             .wg
             .as_ref()
-            .is_some_and(|w| w.issues.iter().any(|i| i.contains("dotfiles sync")));
+            .is_some_and(|w| w.issues.iter().any(|i| i.contains("dotfiles sync")))
+        || checks
+            .herdr
+            .as_ref()
+            .is_some_and(|h| h.issues.iter().any(|i| i.contains("dotfiles sync")));
     if sync_reconcilable {
         "run `dotfiles sync` to reconcile"
     } else {
@@ -2045,6 +2079,45 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
         }
     }
 
+    // herdr
+    if let Some(hc) = &report.checks.herdr {
+        let mut h_parts = Vec::new();
+        h_parts.push(if hc.installed && hc.local_bin_symlink_ok {
+            u.green("bin ok")
+        } else if !hc.installed {
+            u.yellow("missing")
+        } else {
+            u.yellow("symlink missing")
+        });
+        h_parts.push(if hc.plugin_ok {
+            u.green("plugin ok")
+        } else {
+            u.yellow("plugin drift")
+        });
+        if hc.declared_count > 0 || hc.saved_count > 0 {
+            let fed = if hc.missing_declared.is_empty() {
+                format!("{}/{} enabled", hc.enabled_count, hc.saved_count)
+            } else {
+                format!(
+                    "{} saved, {} missing",
+                    hc.saved_count,
+                    hc.missing_declared.len()
+                )
+            };
+            h_parts.push(if hc.missing_declared.is_empty() {
+                u.dim(&fed)
+            } else {
+                u.yellow(&fed)
+            });
+        } else {
+            h_parts.push(u.dim("no peers declared"));
+        }
+        u.print_status_row(&hc.status, "herdr", &h_parts.join(&sep));
+        for issue in &hc.issues {
+            u.print_detail(&hc.status, issue);
+        }
+    }
+
     if report.status != "ok" {
         let mut statuses = vec![
             cz.status.as_str(),
@@ -2056,6 +2129,9 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
         ];
         if let Some(wg) = &report.checks.wg {
             statuses.push(wg.status.as_str());
+        }
+        if let Some(hc) = &report.checks.herdr {
+            statuses.push(hc.status.as_str());
         }
         let errors = statuses.iter().filter(|&&s| s == "error").count();
         let warns = statuses.iter().filter(|&&s| s == "warn").count();
@@ -2167,6 +2243,7 @@ mod tests {
                 issues: vec![],
             },
             wg: None,
+            herdr: None,
         }
     }
 
@@ -2208,6 +2285,40 @@ mod tests {
         chezmoi_drift.chezmoi.status = "warn".to_string();
         assert_eq!(
             warning_footer_hint(&chezmoi_drift),
+            "run `dotfiles sync` to reconcile"
+        );
+
+        let mut herdr_missing_peer = clean_checks();
+        herdr_missing_peer.herdr = Some(crate::model::HerdrDoctorCheck {
+            status: "warn".to_string(),
+            installed: true,
+            local_bin_symlink_ok: true,
+            plugin_ok: true,
+            declared_count: 1,
+            saved_count: 0,
+            enabled_count: 0,
+            missing_declared: vec!["imrl".to_string()],
+            issues: vec!["missing declared Herdr machine(s): imrl (run `dotfiles herdr sync`)".to_string()],
+        });
+        assert_eq!(
+            warning_footer_hint(&herdr_missing_peer),
+            "inspect findings above"
+        );
+
+        let mut herdr_missing_symlink = clean_checks();
+        herdr_missing_symlink.herdr = Some(crate::model::HerdrDoctorCheck {
+            status: "warn".to_string(),
+            installed: true,
+            local_bin_symlink_ok: false,
+            plugin_ok: true,
+            declared_count: 0,
+            saved_count: 0,
+            enabled_count: 0,
+            missing_declared: vec![],
+            issues: vec!["~/.local/bin/herdr symlink missing or broken (run `dotfiles sync`)".to_string()],
+        });
+        assert_eq!(
+            warning_footer_hint(&herdr_missing_symlink),
             "run `dotfiles sync` to reconcile"
         );
     }
@@ -2256,7 +2367,13 @@ umask = 0o022
         let laptop = machines.get("laptop").expect("laptop machine");
         assert!(laptop.wg);
         assert_eq!(laptop.vpns, vec!["um".to_string()]);
+        assert_eq!(
+            laptop.herdr_machines,
+            vec!["workstation".to_string(), "imrl".to_string()]
+        );
         assert!(laptop.bundles.iter().any(|b| b == "laptop"));
+        let workstation = machines.get("workstation").expect("workstation machine");
+        assert_eq!(workstation.herdr_machines, vec!["imrl".to_string()]);
         assert!(machines.get("container").is_some_and(|c| c.is_virtual));
 
         let vpns = parse_vpns_toml(
