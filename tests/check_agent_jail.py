@@ -5,18 +5,23 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 JAIL = ROOT / "dot_local/libexec/dotfiles/executable_agent-jail"
+ALMA_SANDBOX = ROOT / "dot_local/libexec/dotfiles/executable_alma-server-sandbox"
 POLICY = tomllib.loads((ROOT / ".chezmoidata/policy.toml").read_text())["policy"]
 
 # Verify check-secrets.py reads the exact same policy.toml lists.
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / ".github/scripts"))
+import importlib.machinery
 import importlib.util
 
 spec = importlib.util.spec_from_file_location("check_secrets", ROOT / ".github/scripts/check-secrets.py")
@@ -51,6 +56,9 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     (home / ".local/share/dotfiles/vpn/um/chrome/Cookies").write_text("DUO_DEVICE\n")
     (home / ".local/share/dotfiles/wg").mkdir(parents=True)
     (home / ".local/share/dotfiles/wg/private.key").write_text("WG_SECRET_KEY\n")
+    (home / ".local/share/dotfiles/alma").mkdir(parents=True)
+    (home / ".config/dotfiles/alma").mkdir(parents=True)
+    (home / ".config/dotfiles/alma/relay.url").write_text("https://relay.example.com\n")
     (home / ".local/share/um-vpn/chrome").mkdir(parents=True)
     (home / ".claude").mkdir(parents=True)
     (home / ".claude.json").write_text('{"numStartups":1}\n')
@@ -69,7 +77,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
 
     policy_with_machine = json.loads(json.dumps(POLICY))
     policy_with_machine["jail"]["machine_rw_dirs"] = [str(machine_pixi)]
-    (home / ".config/dotfiles").mkdir(parents=True)
+    (home / ".config/dotfiles").mkdir(parents=True, exist_ok=True)
     (home / ".config/dotfiles/policy.json").write_text(json.dumps(policy_with_machine))
     (home / "outside.txt").write_text("readonly-outside\n")
 
@@ -113,6 +121,9 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     assert str(home / ".secrets") in plan["masked_dirs"]
     assert str(home / ".local/share/dotfiles/vpn") in plan["masked_dirs"]
     assert str(home / ".local/share/dotfiles/wg") in plan["masked_dirs"]
+    assert str(home / ".local/share/dotfiles/alma") in plan["masked_dirs"]
+    assert str(home / ".config/dotfiles/alma") in plan["masked_dirs"]
+    assert 23001 in plan["blocked_tcp_ports"], plan
     assert str(home / ".local/share/um-vpn") in plan["masked_dirs"]
     assert str(home / ".codex/auth.json") in plan["masked_files"]
     assert str(home / ".pi/agent/auth.json") in plan["masked_files"]
@@ -277,64 +288,628 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
 
     # 2. Live bwrap enforcement (when permitted by host/container).
     bwrap_ok = bool(shutil.which("bwrap")) and subprocess.run(
-        ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true"],
+        [
+            "bwrap",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--",
+            "/bin/true",
+        ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         check=False,
     ).returncode == 0
-    if bwrap_ok:
-        # Masked files yield zero secret bytes (/dev/null EOF or EACCES on nodev mounts);
-        # public SSH files remain readable.
-        r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".ssh/id_ed25519"))
-        assert r.stdout == "" and "SECRET_SSH_KEY" not in r.stdout, r
-        r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/chezmoi/key.txt"))
-        assert r.stdout == "" and "SECRET_AGE_KEY" not in r.stdout, r
-        r = run_jail("--backend", "bwrap", "--", "/bin/ls", "-A", str(home / ".secrets"))
-        assert r.returncode == 0 and r.stdout.strip() == "", r
-        r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".ssh/id_ed25519.pub"))
-        assert r.returncode == 0 and "AAAAC3PUBLIC" in r.stdout, r
-        # Workspace is writable; outside and .git/hooks are read-only.
-        r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", "echo ok > probe.txt")
-        assert r.returncode == 0 and (ws / "probe.txt").read_text() == "ok\n", r
-        r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {home / 'outside.txt'}")
-        assert r.returncode != 0, "bwrap allowed write outside workspace"
-        r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {ws / '.git/hooks/pre-commit'}")
-        assert r.returncode != 0, "bwrap allowed write to .git/hooks"
-        # gh hosts.yml is readable by default (for gh pr/run) and masked with --mask-gh.
-        r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/gh/hosts.yml"))
-        assert r.returncode == 0 and "github.com" in r.stdout, r
-        r = run_jail("--backend", "bwrap", "--mask-gh", "--", "/bin/cat", str(home / ".config/gh/hosts.yml"))
-        assert r.stdout == "" and "github.com" not in r.stdout, r
-        # ~/.cargo is RW while ~/.cargo/credentials.toml stays masked.
-        r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".cargo/credentials.toml"))
-        assert r.stdout == "" and "CARGO_SECRET" not in r.stdout, r
-        # Agent profile allows own auth while masking other agent auth.
-        r = run_jail("--backend", "bwrap", "--agent", "codex", "--", "/bin/cat", str(home / ".codex/auth.json"))
-        assert r.returncode == 0 and "CODEX_AUTH" in r.stdout, r
-        r = run_jail("--backend", "bwrap", "--agent", "codex", "--", "/bin/cat", str(home / ".pi/agent/auth.json"))
-        assert r.stdout == "" and "PI_AUTH" not in r.stdout, r
-        print("ok       agent-jail live bwrap enforcement passed")
+    if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and not bwrap_ok:
+        raise AssertionError("DOTFILES_REQUIRE_BWRAP=1 but bwrap --unshare-pid is unavailable")
+    # Seed local TCP listeners to test Landlock ABI v4+ kernel TCP port blocking
+    # across both bwrap and Landlock backends when supported by the host kernel.
+    jail_mod_spec = importlib.util.spec_from_loader(
+        "agent_jail_mod",
+        importlib.machinery.SourceFileLoader("agent_jail_mod", str(JAIL)),
+    )
+    jail_mod = importlib.util.module_from_spec(jail_mod_spec)
+    jail_mod_spec.loader.exec_module(jail_mod)
+    has_landlock_net = jail_mod.landlock_abi_version() >= 4
+    if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and not has_landlock_net:
+        raise AssertionError(
+            f"DOTFILES_REQUIRE_BWRAP=1 requires Landlock ABI v4+ (got v{jail_mod.landlock_abi_version()})"
+        )
+    blocked_srv = allowed_srv = None
+    blocked_port = allowed_port = None
+    if has_landlock_net:
+        blocked_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocked_srv.bind(("127.0.0.1", 0))
+        blocked_srv.listen(4)
+        blocked_port = blocked_srv.getsockname()[1]
+        allowed_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        allowed_srv.bind(("127.0.0.1", 0))
+        allowed_srv.listen(4)
+        allowed_port = allowed_srv.getsockname()[1]
+        policy_with_machine["jail"]["blocked_tcp_ports"] = [23001, blocked_port]
+        (home / ".config/dotfiles/policy.json").write_text(json.dumps(policy_with_machine))
 
-    # 3. Live Landlock enforcement (when active in kernel).
-    probe_ll = run_jail("--backend", "landlock", "--", "/bin/true")
-    if probe_ll.returncode == 0:
-        r = run_jail("--backend", "landlock", "--", "/bin/cat", str(home / ".ssh/id_ed25519"))
-        assert r.returncode != 0 and "SECRET_SSH_KEY" not in r.stdout, r
-        r = run_jail("--backend", "landlock", "--", "/bin/cat", str(home / ".config/chezmoi/key.txt"))
-        assert r.returncode != 0 and "SECRET_AGE_KEY" not in r.stdout, r
-        r = run_jail("--backend", "landlock", "--", "/bin/cat", str(home / ".secrets/private.txt"))
-        assert r.returncode != 0 and "SECRET_STORE" not in r.stdout, r
-        r = run_jail("--backend", "landlock", "--", "/bin/cat", str(home / ".ssh/id_ed25519.pub"))
-        assert r.returncode == 0 and "AAAAC3PUBLIC" in r.stdout, r
-        r = run_jail("--backend", "landlock", "--", "/bin/sh", "-c", "echo ll > ll.txt")
-        assert r.returncode == 0 and (ws / "ll.txt").read_text() == "ll\n", r
-        r = run_jail("--backend", "landlock", "--", "/bin/sh", "-c", f"echo bad > {home / 'outside.txt'}")
-        assert r.returncode != 0, "landlock allowed write outside workspace"
-        # Agent profile allows own auth while still blocking other agent auth under Landlock.
-        r = run_jail("--backend", "landlock", "--agent", "codex", "--", "/bin/cat", str(home / ".codex/auth.json"))
-        assert r.returncode == 0 and "CODEX_AUTH" in r.stdout, r
-        r = run_jail("--backend", "landlock", "--agent", "codex", "--", "/bin/cat", str(home / ".pi/agent/auth.json"))
-        assert r.returncode != 0 and "PI_AUTH" not in r.stdout, r
-        print("ok       agent-jail live Landlock enforcement passed")
+    def assert_kernel_port_block(backend_name, workspace_dir=None):
+        if not has_landlock_net:
+            return
+        probe_script = (
+            "import errno, socket, sys\n"
+            f"s1 = socket.socket()\n"
+            "try:\n"
+            f"    s1.connect(('127.0.0.1', {blocked_port}))\n"
+            "    print('BLOCKED_CONNECTED_BAD')\n"
+            "    sys.exit(2)\n"
+            "except OSError as e:\n"
+            "    assert e.errno == errno.EACCES, e\n"
+            "    print('BLOCKED_EACCES')\n"
+            "finally:\n"
+            "    s1.close()\n"
+            "s2 = socket.socket()\n"
+            f"s2.connect(('127.0.0.1', {allowed_port}))\n"
+            "s2.close()\n"
+            "print('ALLOWED_OK')\n"
+        )
+        if workspace_dir is not None:
+            res = run_jail(
+                "--workspace",
+                str(workspace_dir),
+                "--backend",
+                backend_name,
+                "--",
+                sys.executable,
+                "-c",
+                probe_script,
+                pass_workspace=False,
+            )
+        else:
+            res = run_jail("--backend", backend_name, "--", sys.executable, "-c", probe_script)
+        assert res.returncode == 0, (backend_name, res.stdout, res.stderr)
+        assert "BLOCKED_EACCES" in res.stdout and "ALLOWED_OK" in res.stdout, (backend_name, res.stdout)
+
+    try:
+        if bwrap_ok:
+            # Masked files yield zero secret bytes (/dev/null EOF or EACCES on nodev mounts);
+            # public SSH files remain readable.
+            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".ssh/id_ed25519"))
+            assert r.stdout == "" and "SECRET_SSH_KEY" not in r.stdout, r
+            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/chezmoi/key.txt"))
+            assert r.stdout == "" and "SECRET_AGE_KEY" not in r.stdout, r
+            r = run_jail("--backend", "bwrap", "--", "/bin/ls", "-A", str(home / ".secrets"))
+            assert r.returncode == 0 and r.stdout.strip() == "", r
+            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".ssh/id_ed25519.pub"))
+            assert r.returncode == 0 and "AAAAC3PUBLIC" in r.stdout, r
+            # Workspace is writable; outside and .git/hooks are read-only.
+            r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", "echo ok > probe.txt")
+            assert r.returncode == 0 and (ws / "probe.txt").read_text() == "ok\n", r
+            r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {home / 'outside.txt'}")
+            assert r.returncode != 0, "bwrap allowed write outside workspace"
+            r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {ws / '.git/hooks/pre-commit'}")
+            assert r.returncode != 0, "bwrap allowed write to .git/hooks"
+            # gh hosts.yml is readable by default (for gh pr/run) and masked with --mask-gh.
+            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/gh/hosts.yml"))
+            assert r.returncode == 0 and "github.com" in r.stdout, r
+            r = run_jail("--backend", "bwrap", "--mask-gh", "--", "/bin/cat", str(home / ".config/gh/hosts.yml"))
+            assert r.stdout == "" and "github.com" not in r.stdout, r
+            # ~/.cargo is RW while ~/.cargo/credentials.toml stays masked.
+            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".cargo/credentials.toml"))
+            assert r.stdout == "" and "CARGO_SECRET" not in r.stdout, r
+            # Agent profile allows own auth while masking other agent auth.
+            r = run_jail("--backend", "bwrap", "--agent", "codex", "--", "/bin/cat", str(home / ".codex/auth.json"))
+            assert r.returncode == 0 and "CODEX_AUTH" in r.stdout, r
+            r = run_jail("--backend", "bwrap", "--agent", "codex", "--", "/bin/cat", str(home / ".pi/agent/auth.json"))
+            assert r.stdout == "" and "PI_AUTH" not in r.stdout, r
+            assert_kernel_port_block("bwrap")
+            print("ok       agent-jail live bwrap enforcement passed")
+
+        # 3. Validated linked Git worktree isolation + spoofed .git/commondir defense.
+        wt_main = base / "wt-main-repo"
+        (wt_main / ".git/hooks").mkdir(parents=True)
+        (wt_main / ".git/hooks/pre-commit").write_text("#!/bin/sh\nexit 0\n")
+        (wt_main / ".git/config").write_text("[core]\n\trepositoryformatversion = 0\n")
+        (wt_main / ".git/HEAD").write_text("ref: refs/heads/main\n")
+        (wt_main / ".git/objects").mkdir(parents=True, exist_ok=True)
+        (wt_main / ".git/refs/heads").mkdir(parents=True, exist_ok=True)
+        (wt_main / ".git/logs").mkdir(parents=True, exist_ok=True)
+        (wt_main / ".git/worktrees/linked").mkdir(parents=True)
+        (wt_main / ".git/worktrees/linked/HEAD").write_text("ref: refs/heads/feat\n")
+        (wt_main / ".git/worktrees/linked/commondir").write_text("../..\n")
+        linked_wt = base / "linked-wt"
+        linked_wt.mkdir()
+        (linked_wt / ".git").write_text(f"gitdir: {wt_main / '.git/worktrees/linked'}\n")
+        (wt_main / ".git/worktrees/linked/gitdir").write_text(f"{linked_wt / '.git'}\n")
+
+        wt_dry = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--dry-run", "--", "/bin/true", pass_workspace=False)
+        assert wt_dry.returncode == 0, wt_dry.stderr
+        wt_plan = json.loads(wt_dry.stdout)
+        assert str(wt_main / ".git/worktrees/linked") in wt_plan["rw_dirs"], wt_plan
+        assert str(wt_main / ".git/objects") in wt_plan["rw_dirs"], wt_plan
+        assert str(wt_main / ".git/refs") in wt_plan["rw_dirs"], wt_plan
+        assert str(wt_main / ".git/logs") in wt_plan["rw_dirs"], wt_plan
+        assert str(wt_main / ".git") not in wt_plan["rw_dirs"], (
+            f"full common .git dir must never be mounted RW: {wt_plan}"
+        )
+        assert str(wt_main / ".git/hooks") in wt_plan["ro_overrides"], wt_plan
+        assert str(wt_main / ".git/config") in wt_plan["ro_overrides"], wt_plan
+
+        # Spoofed .git pointer or commondir targeting an arbitrary external host directory
+        # without a host-created bidirectional worktree handshake must NEVER be added to rw_dirs.
+        victim_dir = base / "victim-dir"
+        victim_dir.mkdir()
+        spoof_ws = base / "spoof-ws"
+        spoof_ws.mkdir()
+        (spoof_ws / ".git").write_text(f"gitdir: {victim_dir}\n")
+        spoof_dry1 = run_jail("--workspace", str(spoof_ws), "--backend", "bwrap", "--dry-run", "--", "/bin/true", pass_workspace=False)
+        assert spoof_dry1.returncode == 0, spoof_dry1.stderr
+        assert str(victim_dir) not in json.loads(spoof_dry1.stdout)["rw_dirs"], spoof_dry1.stdout
+
+        (spoof_ws / ".fakegit").mkdir()
+        (spoof_ws / ".fakegit/HEAD").write_text("ref: refs/heads/main\n")
+        (spoof_ws / ".fakegit/commondir").write_text(f"{victim_dir}\n")
+        (spoof_ws / ".fakegit/gitdir").write_text(f"{spoof_ws / '.git'}\n")
+        (spoof_ws / ".git").write_text(f"gitdir: {spoof_ws / '.fakegit'}\n")
+        spoof_dry2 = run_jail("--workspace", str(spoof_ws), "--backend", "bwrap", "--dry-run", "--", "/bin/true", pass_workspace=False)
+        assert spoof_dry2.returncode == 0, spoof_dry2.stderr
+        assert str(victim_dir) not in json.loads(spoof_dry2.stdout)["rw_dirs"], spoof_dry2.stdout
+
+        if bwrap_ok:
+            r = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--", "/bin/sh", "-c", "echo ok > wt_ok.txt", pass_workspace=False)
+            assert r.returncode == 0 and (linked_wt / "wt_ok.txt").read_text() == "ok\n", r
+            r = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {wt_main / '.git/hooks/pre-commit'}", pass_workspace=False)
+            assert r.returncode != 0, "bwrap allowed write to linked worktree common .git/hooks"
+            r = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {wt_main / '.git/config'}", pass_workspace=False)
+            assert r.returncode != 0, "bwrap allowed write to linked worktree common .git/config"
+
+        # 4. Live Landlock enforcement (rootless fallback when bwrap is unavailable, including inside Git repos).
+        def run_ll(*args):
+            return run_jail("--backend", "landlock", *args)
+
+        probe_ll = run_ll("--", "/bin/true")
+        if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and probe_ll.returncode != 0:
+            raise AssertionError(
+                f"DOTFILES_REQUIRE_BWRAP=1 requires live Landlock backend, got rc={probe_ll.returncode}: {probe_ll.stderr}"
+            )
+        if probe_ll.returncode == 0:
+            r = run_ll("--", "/bin/cat", str(home / ".ssh/id_ed25519"))
+            assert r.returncode != 0 and "SECRET_SSH_KEY" not in r.stdout, r
+            r = run_ll("--", "/bin/cat", str(home / ".config/chezmoi/key.txt"))
+            assert r.returncode != 0 and "SECRET_AGE_KEY" not in r.stdout, r
+            r = run_ll("--", "/bin/cat", str(home / ".secrets/private.txt"))
+            assert r.returncode != 0 and "SECRET_STORE" not in r.stdout, r
+            r = run_ll("--", "/bin/cat", str(home / ".ssh/id_ed25519.pub"))
+            assert r.returncode == 0 and "AAAAC3PUBLIC" in r.stdout, r
+            r = run_ll("--", "/bin/sh", "-c", "echo ll > ll.txt")
+            assert r.returncode == 0 and (ws / "ll.txt").read_text() == "ll\n", r
+            r = run_ll("--", "/bin/sh", "-c", f"echo bad > {home / 'outside.txt'}")
+            assert r.returncode != 0, "landlock allowed write outside workspace"
+            # Agent profile allows own auth while still blocking other agent auth under Landlock.
+            r = run_ll("--agent", "codex", "--", "/bin/cat", str(home / ".codex/auth.json"))
+            assert r.returncode == 0 and "CODEX_AUTH" in r.stdout, r
+            r = run_ll("--agent", "codex", "--", "/bin/cat", str(home / ".pi/agent/auth.json"))
+            assert r.returncode != 0 and "PI_AUTH" not in r.stdout, r
+            assert_kernel_port_block("landlock")
+            print("ok       agent-jail live Landlock enforcement passed")
+    finally:
+        if blocked_srv is not None:
+            blocked_srv.close()
+        if allowed_srv is not None:
+            allowed_srv.close()
+
+    # 4. Verify alma-server-sandbox enforces PID + tmpfs-$HOME allowlist isolation.
+    (home / ".claude/.credentials.json").write_text('{"token":"CLAUDE_AUTH"}\n')
+    (home / ".zshrc").write_text("# user shell rc\n")
+    (home / ".config/herdr").mkdir(parents=True, exist_ok=True)
+    (home / ".config/herdr/plugins.json").write_text("{}\n")
+    (home / ".config/herdr/herdr.sock.agent").symlink_to("/run/user/999999/gcr/ssh")
+    (home / ".codex/sessions").mkdir(parents=True, exist_ok=True)
+    (home / ".codex/sessions/demo.jsonl").write_text('{"role":"assistant"}\n')
+
+    alma_mod_spec = importlib.util.spec_from_loader(
+        "alma_server_sandbox",
+        importlib.machinery.SourceFileLoader("alma_server_sandbox", str(ALMA_SANDBOX)),
+    )
+    alma_mod = importlib.util.module_from_spec(alma_mod_spec)
+    alma_mod_spec.loader.exec_module(alma_mod)
+    assert alma_mod.DEFAULT_POLICY["secrets"]["masked_dirs"] == POLICY["secrets"]["masked_dirs"]
+    assert alma_mod.DEFAULT_POLICY["secrets"]["masked_files"] == POLICY["secrets"]["masked_files"]
+
+    # Partial policy.json must union-merge with embedded defaults rather than dropping masks.
+    partial_cfg = base / "partial-policy-cfg"
+    (partial_cfg / "dotfiles").mkdir(parents=True)
+    (partial_cfg / "dotfiles/policy.json").write_text(
+        json.dumps({"secrets": {"masked_dirs": [".custom-secret"]}})
+    )
+    merged_policy = alma_mod.load_policy(home, {"XDG_CONFIG_HOME": str(partial_cfg)})
+    for entry in alma_mod.DEFAULT_POLICY["secrets"]["masked_dirs"]:
+        assert entry in merged_policy["secrets"]["masked_dirs"], merged_policy
+    assert ".custom-secret" in merged_policy["secrets"]["masked_dirs"], merged_policy
+    for entry in alma_mod.DEFAULT_POLICY["secrets"]["masked_files"]:
+        assert entry in merged_policy["secrets"]["masked_files"], merged_policy
+
+    # Symlinked masked dir pointing into ~/Projects must exclude ~/Projects even
+    # when policy.json only lists the lexical symlink path.
+    (home / "Projects/vault").mkdir(parents=True, exist_ok=True)
+    linked_vault = home / ".linked-vault"
+    linked_vault.symlink_to(home / "Projects/vault")
+    symlink_policy = json.loads(json.dumps(POLICY))
+    symlink_policy["secrets"]["masked_dirs"].append(".linked-vault")
+    sym_env = alma_mod.sanitize_env(home, {"PATH": os.environ.get("PATH", "")})
+    sym_plan = alma_mod.collect_plan(home, sym_env, symlink_policy, str(home / alma_mod.ALMA_PAYLOAD_BIN_REL), [])
+    assert (home / "Projects") in sym_plan["excluded_ro_home_binds"], sym_plan
+    assert (home / "Projects") not in sym_plan["ro_home_binds"], sym_plan
+    linked_vault.unlink()
+
+    # Multi-hop /etc/resolv.conf chain under a tmpfs-wiped root preserves
+    # intermediate symlinks and final regular file; loops fail closed cleanly.
+    dns_root = base / "dns-chain"
+    (dns_root / "run/systemd/resolve").mkdir(parents=True)
+    (dns_root / "run/resolvconf").mkdir(parents=True)
+    (dns_root / "etc").mkdir(parents=True)
+    dns_stub = dns_root / "run/systemd/resolve/stub.conf"
+    dns_stub.write_text("nameserver 127.0.0.53\n")
+    (dns_root / "run/resolvconf/resolv.conf").symlink_to("../systemd/resolve/stub.conf")
+    (dns_root / "run/current").symlink_to("resolvconf")
+    (dns_root / "etc/resolv.conf").symlink_to("../run/current/resolv.conf")
+    dns_links, dns_final = alma_mod.trace_resolv_chain(
+        dns_root / "etc/resolv.conf",
+        wiped_roots=(dns_root / "run",),
+    )
+    assert dns_final == dns_stub, (dns_links, dns_final)
+    assert ("resolvconf", dns_root / "run/current") in dns_links, dns_links
+    assert ("../systemd/resolve/stub.conf", dns_root / "run/resolvconf/resolv.conf") in dns_links, dns_links
+    loop_a = dns_root / "run/loop_a"
+    loop_b = dns_root / "run/loop_b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    assert alma_mod.trace_resolv_chain(loop_a, wiped_roots=(dns_root / "run",)) == ([], None)
+
+    # Add a not-yet-existing secret inside ~/Projects to policy.json to verify
+    # overlapping allowlisted parents are excluded before launch.
+    (home / "Projects").mkdir(parents=True, exist_ok=True)
+    (home / "Projects/readme.txt").write_text("public\n")
+    policy_for_alma = json.loads(json.dumps(POLICY))
+    policy_for_alma["secrets"]["masked_files"].append("Projects/post_secret.env")
+    (home / ".config/dotfiles/policy.json").write_text(json.dumps(policy_for_alma))
+
+    alma_env = {
+        k: v
+        for k, v in env.items()
+        if k not in ("HERDR_SOCKET_PATH", "HERDR_SOCKET")
+    }
+    alma_env.update({
+        "SSH_AUTH_SOCK": "/run/user/999999/gcr/ssh",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/999999/bus",
+        "XDG_RUNTIME_DIR": "/run/user/999999",
+        "OPENAI_API_KEY": "sk-test-secret",
+        "ALMA_DATA_DIR": str(base / "hijack-alma"),
+    })
+    alma_dry = subprocess.run(
+        [
+            sys.executable,
+            str(ALMA_SANDBOX),
+            "--dry-run",
+            "--",
+            "pair",
+            "--token",
+            "dry-run-tok",
+            "--registration-key=reg-secret-2",
+            "-t",
+            "short-tok-3",
+            "-tshort-tok-4",
+        ],
+        env=alma_env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert alma_dry.returncode == 0, alma_dry.stderr
+    for leaked in ("dry-run-tok", "reg-secret-2", "short-tok-3", "short-tok-4"):
+        assert leaked not in alma_dry.stdout, (leaked, alma_dry.stdout)
+    alma_plan = json.loads(alma_dry.stdout)
+    assert "<REDACTED>" in alma_plan["command"] and "-t<REDACTED>" in alma_plan["command"], alma_plan
+    assert "<REDACTED>" in alma_plan["bwrap_argv"] and "-t<REDACTED>" in alma_plan["bwrap_argv"], alma_plan
+    assert alma_plan["alma_data_dir"] == str(home / ".local/share/dotfiles/alma"), alma_plan
+    assert alma_plan["writable_dirs"] == [str(home / ".local/share/dotfiles/alma"), "/tmp"], alma_plan
+    assert alma_plan["env_overrides"]["ALMA_AUTO_UPDATE"] == "0", alma_plan
+    assert alma_plan["env_overrides"]["ALMA_TOOL_APPROVAL"] == "deny", alma_plan
+    assert "OPENAI_API_KEY" not in alma_plan["allowed_env"], alma_plan
+    assert str(home / ".config/herdr") in alma_plan["ro_home_binds"], alma_plan
+    assert str(home / ".codex/sessions") in alma_plan["ro_home_binds"], alma_plan
+    assert str(home / ".codex") not in alma_plan["ro_home_binds"], alma_plan
+    assert str(home / ".config/dotfiles/alma") not in alma_plan["ro_home_binds"], alma_plan
+    assert str(home / "Projects") in alma_plan["excluded_ro_home_binds"], alma_plan
+    assert str(home / "Projects") not in alma_plan["ro_home_binds"], alma_plan
+    bwrap_argv = alma_plan["bwrap_argv"]
+    assert "--unshare-pid" in bwrap_argv, bwrap_argv
+    argv_pairs = list(zip(bwrap_argv, bwrap_argv[1:]))
+    assert ("--tmpfs", "/run") in argv_pairs, bwrap_argv
+    assert ("--tmpfs", str(home)) in argv_pairs, bwrap_argv
+    assert ("--remount-ro", str(home)) in argv_pairs, bwrap_argv
+    assert ("--bind", str(home)) not in argv_pairs, (
+        f"HOME must never be mounted writable in alma-server-sandbox: {bwrap_argv}"
+    )
+
+    # Credential-, path-, and query-bearing proxy env vars must fail closed without printing the value.
+    for proxy_val, secret_tok in (
+        ("http://alice:proxy-secret-99@proxy.example.com:8080", "proxy-secret-99"),
+        ("http://proxy.example.com:8080/path-secret-token", "path-secret-token"),
+        ("http://proxy.example.com:8080?key=query-secret-token", "query-secret-token"),
+    ):
+        bad_proxy = subprocess.run(
+            [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
+            env={**alma_env, "HTTPS_PROXY": proxy_val},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert bad_proxy.returncode != 0, (proxy_val, bad_proxy)
+        assert secret_tok not in (bad_proxy.stdout + bad_proxy.stderr), (proxy_val, bad_proxy)
+
+    # A non-socket regular file or symlink under /tmp must never be bound as HERDR_SOCKET_PATH.
+    fake_tmp_sock = base / "not-a-socket.txt"
+    fake_tmp_sock.write_text("SECRET_FILE\n")
+    fake_sock_dry = subprocess.run(
+        [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
+        env={**alma_env, "HERDR_SOCKET_PATH": str(fake_tmp_sock)},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert str(fake_tmp_sock) not in json.loads(fake_sock_dry.stdout)["bwrap_argv"]
+
+    if bwrap_ok:
+        herdr_sock = home / ".config/herdr/herdr.sock"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(herdr_sock))
+        srv.listen(1)
+        accepted = []
+
+        evil_sock = home / ".evil.sock"
+        evil_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        evil_srv.bind(str(evil_sock))
+        evil_srv.listen(1)
+
+        ext_secret = base / "external-secret.txt"
+        ext_secret.write_text("EXTERNAL_SECRET\n")
+        (home / ".secrets-link").symlink_to(ext_secret)
+
+        def accept_one():
+            try:
+                srv.settimeout(8.0)
+                conn, _ = srv.accept()
+                accepted.append(True)
+                conn.close()
+            except OSError:
+                pass
+
+        t = threading.Thread(target=accept_one, daemon=True)
+        t.start()
+
+        probe_bin = home / ".local/opt/dotfiles/alma-server/current/bin/alma-server"
+        probe_bin.parent.mkdir(parents=True, exist_ok=True)
+        probe_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import errno, json, os, socket, time\n"
+            "from pathlib import Path\n"
+            "home = Path.home()\n"
+            "data_dir = Path(os.environ['ALMA_DATA_DIR'])\n"
+            "(data_dir / 'ready').write_text('1')\n"
+            "deadline = time.monotonic() + 6.0\n"
+            "while not (data_dir / 'go').exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            "assert (data_dir / 'go').exists(), 'host did not signal post-launch continuation'\n"
+            "results = {\n"
+            "    'pid': os.getpid(),\n"
+            "    'zshrc_exists': (home / '.zshrc').exists(),\n"
+            "    'open_fd_count': len(os.listdir('/proc/self/fd')),\n"
+            "    'resolv_ok': Path('/etc/resolv.conf').is_file(),\n"
+            "    'sys_dbus_absent': not Path('/run/dbus/system_bus_socket').exists(),\n"
+            "    'run_user_absent': not Path('/run/user').exists(),\n"
+            "}\n"
+            "for label, target in [('zshrc', home / '.zshrc'), ('herdr_plugins', home / '.config/herdr/plugins.json')]:\n"
+            "    try:\n"
+            "        target.write_text('pwn')\n"
+            "        results[label] = 'WRITABLE_BAD'\n"
+            "    except OSError as e:\n"
+            "        results[label] = 'EROFS' if e.errno == errno.EROFS else f'ERR_{e.errno}'\n"
+            "absent = {}\n"
+            "for label, target in [\n"
+            "    ('age_key', home / '.config/chezmoi/key.txt'),\n"
+            "    ('codex_auth', home / '.codex/auth.json'),\n"
+            "    ('codex_post_launch', home / '.codex/post_launch.json'),\n"
+            "    ('projects_readme', home / 'Projects/readme.txt'),\n"
+            "    ('projects_post_secret', home / 'Projects/post_secret.env'),\n"
+            "    ('claude_cred', home / '.claude/.credentials.json'),\n"
+            "    ('gh_hosts', home / '.config/gh/hosts.yml'),\n"
+            "    ('relay_url', home / '.config/dotfiles/alma/relay.url'),\n"
+            "    ('secrets_dir', home / '.secrets'),\n"
+            "    ('secrets_link', home / '.secrets-link'),\n"
+            "    ('evil_sock', home / '.evil.sock'),\n"
+            "]:\n"
+            "    absent[label] = (not target.exists()) and (not target.is_symlink())\n"
+            "results['absent'] = absent\n"
+            "results['transcript'] = (home / '.codex/sessions/demo.jsonl').read_text().strip()\n"
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "s.connect(os.environ['HERDR_SOCKET_PATH'])\n"
+            "s.close()\n"
+            "results['herdr_connect'] = True\n"
+            "results['alma_data_dir'] = os.environ['ALMA_DATA_DIR']\n"
+            "data_file = data_dir / 'probe.json'\n"
+            "data_file.write_text('{\"ok\":true}\\n')\n"
+            "results['data_write'] = True\n"
+            "results['openai_key'] = os.environ.get('OPENAI_API_KEY')\n"
+            "results['ssh_auth_sock'] = os.environ.get('SSH_AUTH_SOCK')\n"
+            "results['dbus'] = os.environ.get('DBUS_SESSION_BUS_ADDRESS')\n"
+            "results['auto_update'] = os.environ.get('ALMA_AUTO_UPDATE')\n"
+            "results['tool_approval'] = os.environ.get('ALMA_TOOL_APPROVAL')\n"
+            "print(json.dumps(results))\n"
+        )
+        probe_bin.chmod(0o755)
+        proc = subprocess.Popen(
+            [sys.executable, str(ALMA_SANDBOX)],
+            env=alma_env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            ready_file = home / ".local/share/dotfiles/alma/ready"
+            deadline = time.monotonic() + 6.0
+            while not ready_file.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert ready_file.exists(), f"sandbox did not reach ready state: rc={proc.poll()} err={proc.stderr.read()}"
+            # Create new credentials on the host WHILE the sandboxed process is already running!
+            (home / ".codex/post_launch.json").write_text('{"token":"POST_LAUNCH_SECRET"}\n')
+            (home / "Projects/post_secret.env").write_text("API_KEY=POST_LAUNCH_PROJECT_SECRET\n")
+            (home / ".local/share/dotfiles/alma/go").write_text("1")
+            live_out, live_err = proc.communicate(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            t.join(timeout=5.0)
+            srv.close()
+            evil_srv.close()
+        assert proc.returncode == 0, live_err
+        obs = json.loads(live_out)
+        assert obs["pid"] <= 2, obs
+        assert obs["open_fd_count"] <= 4, obs
+        assert obs["sys_dbus_absent"] is True and obs["run_user_absent"] is True, obs
+        if Path("/etc/resolv.conf").is_file():
+            assert obs["resolv_ok"] is True, obs
+        assert obs["zshrc_exists"] is False, obs
+        assert obs["zshrc"] == "EROFS", obs
+        assert obs["herdr_plugins"] == "EROFS", obs
+        assert all(obs["absent"].values()), obs["absent"]
+        assert obs["transcript"] == '{"role":"assistant"}', obs
+        assert obs["herdr_connect"] is True and accepted == [True], (obs, accepted)
+        assert obs["alma_data_dir"] == str(home / ".local/share/dotfiles/alma"), obs
+        assert obs["data_write"] is True and (home / ".local/share/dotfiles/alma/probe.json").is_file(), obs
+        assert obs["openai_key"] is None and obs["ssh_auth_sock"] is None and obs["dbus"] is None, obs
+        assert obs["auto_update"] == "0" and obs["tool_approval"] == "deny", obs
+
+        # Live high-fd (>= 15) --bind-fd + verified external /tmp AF_UNIX --ro-bind-fd check.
+        ext_sock = base / "ext-herdr.sock"
+        ext_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        ext_srv.bind(str(ext_sock))
+        ext_srv.listen(1)
+        ext_accepted = []
+
+        def accept_ext():
+            try:
+                ext_srv.settimeout(8.0)
+                conn, _ = ext_srv.accept()
+                conn.sendall(b"HERDR_TMP_OK")
+                ext_accepted.append(True)
+                conn.close()
+            except OSError:
+                pass
+
+        t_ext = threading.Thread(target=accept_ext, daemon=True)
+        t_ext.start()
+        highfd_bin = home / ".local/opt/dotfiles/alma-server/current/bin/alma-server"
+        highfd_bin.write_text(
+            f"#!{sys.executable}\n"
+            "import os, socket\n"
+            "from pathlib import Path\n"
+            "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "s.connect(os.environ['HERDR_SOCKET_PATH'])\n"
+            "msg = s.recv(32).decode()\n"
+            "s.close()\n"
+            "assert msg == 'HERDR_TMP_OK', msg\n"
+            "(Path(os.environ['ALMA_DATA_DIR']) / 'highfd.ok').write_text(msg)\n"
+            "print(msg)\n"
+        )
+        highfd_bin.chmod(0o755)
+        dummy_fds = [os.open("/dev/null", os.O_RDONLY) for _ in range(12)]
+        try:
+            highfd_res = subprocess.run(
+                [sys.executable, str(ALMA_SANDBOX)],
+                env={**alma_env, "HERDR_SOCKET_PATH": str(ext_sock)},
+                pass_fds=dummy_fds,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+        finally:
+            for fd in dummy_fds:
+                os.close(fd)
+            t_ext.join(timeout=5.0)
+            ext_srv.close()
+        assert highfd_res.returncode == 0, highfd_res.stderr
+        assert highfd_res.stdout.strip() == "HERDR_TMP_OK", highfd_res
+        assert ext_accepted == [True], ext_accepted
+        assert (home / ".local/share/dotfiles/alma/highfd.ok").read_text() == "HERDR_TMP_OK"
+
+        # Configured policy secrets must reside strictly inside $HOME and never overlap
+        # writable ALMA_DATA_DIR: external symlinks (live or dangling) fail closed.
+        saved_secrets = base / "saved-secrets-dir"
+        orig_secrets = home / ".secrets"
+        orig_netrc = home / ".netrc"
+        orig_secrets.rename(saved_secrets)
+        ext_secret_dir = base / "ext-secret-dir"
+        ext_secret_dir.mkdir()
+        try:
+            # 1) Live external file symlink outside $HOME fails closed.
+            orig_netrc.symlink_to(Path("/etc/os-release"))
+            ext_file_res = subprocess.run(
+                [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
+                env=alma_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert ext_file_res.returncode != 0, ext_file_res
+            orig_netrc.unlink()
+
+            # 2) Live external directory symlink outside $HOME fails closed.
+            orig_secrets.symlink_to(ext_secret_dir)
+            ext_dir_res = subprocess.run(
+                [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
+                env=alma_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert ext_dir_res.returncode != 0, ext_dir_res
+            orig_secrets.unlink()
+
+            # 3) Dangling external symlink fails closed.
+            orig_secrets.symlink_to(Path("/srv/nonexistent-alma-vault-check"))
+            dangling_res = subprocess.run(
+                [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
+                env=alma_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert dangling_res.returncode != 0, dangling_res
+            orig_secrets.unlink()
+
+            # 4) Protected secret resolving inside writable ALMA_DATA_DIR fails closed.
+            alma_leak = home / ".local/share/dotfiles/alma/leak.json"
+            alma_leak.write_text('{"secret":true}\n')
+            orig_netrc.symlink_to(alma_leak)
+            overlap_res = subprocess.run(
+                [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
+                env=alma_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert overlap_res.returncode != 0, overlap_res
+            alma_leak.unlink()
+        finally:
+            if orig_secrets.is_symlink():
+                orig_secrets.unlink()
+            if orig_netrc.is_symlink():
+                orig_netrc.unlink()
+            if saved_secrets.exists():
+                saved_secrets.rename(orig_secrets)
+        print("ok       alma-server-sandbox live bwrap enforcement passed")
 
 print("ok       agent-jail policy unification and sandbox checks passed")

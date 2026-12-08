@@ -206,6 +206,12 @@ def payload(identifier, spec, version, directory):
                    "Zotero_linux-x86_64/icons/icon128.png": b"icon"}, "xz")
     elif identifier == "agy":
         tar(path, {"antigravity": script(f"agy {version}")}, "gz")
+    elif identifier == "alma-server":
+        tar(
+            path,
+            {f"alma-server-{version}-linux-x64/bin/alma-server": script(f"alma-server {version}")},
+            "gz",
+        )
     elif spec.get("extract") is False:
         zip_(path, {"manifest.json": json.dumps({"version": version}).encode()})
     elif path.suffix == ".ttf":
@@ -314,6 +320,15 @@ def fixtures(box, catalog):
     for command in ["kitty", "kitten", "zotero", "agy"]:
         output = subprocess.run([str(store / "bin" / command)], capture_output=True, text=True, check=True).stdout
         assert output == f"{command} 1\n", (command, output)
+    alma_payload_bin = store / "alma-server/current/bin/alma-server"
+    assert subprocess.run([str(alma_payload_bin)], capture_output=True, text=True, check=True).stdout == "alma-server 1\n"
+    assert not (store / "bin/alma-server").exists(), "raw alma-server must not be exposed on PATH"
+    # Removing a verified private payload binary while keeping `current/` triggers missing-files repair.
+    alma_payload_bin.unlink()
+    assert "missing files" in box.fetch("status").stdout
+    box.fetch("sync")
+    assert alma_payload_bin.is_file() and os.access(alma_payload_bin, os.X_OK)
+    assert subprocess.run([str(alma_payload_bin)], capture_output=True, text=True, check=True).stdout == "alma-server 1\n"
     assert json.loads((store / "zotero/current/distribution/policies.json").read_text()) == {"policies": {"DisableAppUpdate": True}}
     # XPI is a zip package, but Zotero needs the archive itself.
     for xpi_id, spec in catalog.items():

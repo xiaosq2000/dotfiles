@@ -7,10 +7,15 @@ use crate::model::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
+use std::time::{Duration, Instant};
+
+const MAX_CAPTURE_BYTES: usize = 512 * 1024;
 
 pub fn home_dir() -> PathBuf {
     env::var_os("HOME")
@@ -89,6 +94,161 @@ pub fn run_capture(prog: &str, args: &[&str]) -> (i32, String, String) {
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
         ),
         Err(err) => (127, String::new(), err.to_string()),
+    }
+}
+
+pub fn run_capture_timeout(
+    prog: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<(i32, String, String)> {
+    run_capture_timeout_env(prog, args, &[], timeout)
+}
+
+fn set_nonblocking(fd: std::os::fd::RawFd) -> bool {
+    // SAFETY: `fd` is a valid open pipe descriptor owned by this process.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return false;
+        }
+        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
+    }
+}
+
+fn drain_nonblocking<R: Read>(slot: &mut Option<R>, buf: &mut Vec<u8>) {
+    let mut chunk = [0u8; 4096];
+    let mut close = false;
+    if let Some(reader) = slot.as_mut() {
+        loop {
+            if buf.len() >= MAX_CAPTURE_BYTES {
+                close = true;
+                break;
+            }
+            let max_read = (MAX_CAPTURE_BYTES - buf.len()).min(chunk.len());
+            match reader.read(&mut chunk[..max_read]) {
+                Ok(0) => {
+                    close = true;
+                    break;
+                }
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    close = true;
+                    break;
+                }
+            }
+        }
+    }
+    if close {
+        *slot = None;
+    }
+}
+
+pub fn run_capture_timeout_env(
+    prog: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+) -> Option<(i32, String, String)> {
+    let mut cmd = Command::new(prog);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_ok = stdout_pipe
+        .as_ref()
+        .is_some_and(|p| set_nonblocking(p.as_raw_fd()));
+    let stderr_ok = stderr_pipe
+        .as_ref()
+        .is_some_and(|p| set_nonblocking(p.as_raw_fd()));
+    if !stdout_ok || !stderr_ok {
+        drop(stdout_pipe);
+        drop(stderr_pipe);
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+
+    let mut out_bytes = Vec::new();
+    let mut err_bytes = Vec::new();
+    let deadline = Instant::now() + timeout;
+    loop {
+        drain_nonblocking(&mut stdout_pipe, &mut out_bytes);
+        drain_nonblocking(&mut stderr_pipe, &mut err_bytes);
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // One final non-blocking drain captures buffered child output; dropping
+                // both pipes immediately guarantees zero leaked fds/threads even if a
+                // detached grandchild inherited the pipe write ends.
+                drain_nonblocking(&mut stdout_pipe, &mut out_bytes);
+                drain_nonblocking(&mut stderr_pipe, &mut err_bytes);
+                drop(stdout_pipe);
+                drop(stderr_pipe);
+                return Some((
+                    status.code().unwrap_or(1),
+                    String::from_utf8_lossy(&out_bytes).trim().to_string(),
+                    String::from_utf8_lossy(&err_bytes).trim().to_string(),
+                ));
+            }
+            Ok(None) => {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    drop(stdout_pipe);
+                    drop(stderr_pipe);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                };
+                if rem.is_zero() {
+                    drop(stdout_pipe);
+                    drop(stderr_pipe);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                let mut fds = [
+                    libc::pollfd {
+                        fd: -1,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    2
+                ];
+                let mut nfds: libc::nfds_t = 0;
+                if let Some(p) = stdout_pipe.as_ref() {
+                    fds[nfds as usize].fd = p.as_raw_fd();
+                    nfds += 1;
+                }
+                if let Some(p) = stderr_pipe.as_ref() {
+                    fds[nfds as usize].fd = p.as_raw_fd();
+                    nfds += 1;
+                }
+                if nfds > 0 {
+                    let wait_ms = rem.as_millis().clamp(1, 15) as libc::c_int;
+                    // SAFETY: `fds` holds `nfds` valid open pipe descriptors.
+                    unsafe {
+                        let _ = libc::poll(fds.as_mut_ptr(), nfds, wait_ms);
+                    }
+                } else {
+                    thread::sleep(rem.min(Duration::from_millis(15)));
+                }
+            }
+            Err(_) => {
+                drop(stdout_pipe);
+                drop(stderr_pipe);
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
     }
 }
 
@@ -511,7 +671,16 @@ fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
         let jail_str = jail_bin.to_string_lossy().into_owned();
         let (rc, _, _) = run_capture(
             "python3",
-            &[&jail_str, "--force", "--backend", "landlock", "--", "/bin/true"],
+            &[
+                &jail_str,
+                "--force",
+                "--workspace",
+                "/tmp",
+                "--backend",
+                "landlock",
+                "--",
+                "/bin/true",
+            ],
         );
         if rc == 0 {
             jail_backends.push("landlock".to_string());
@@ -624,6 +793,16 @@ fn load_fetch_items(home: &Path, bundles: &[String], data: Option<&ChezmoiData>)
                 }
             }
         }
+        let active_machine = env::var("DOTFILES_MACHINE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| d.machine.clone());
+        if d.machines
+            .get(active_machine.trim())
+            .is_some_and(|m| m.alma)
+        {
+            selected_ids.insert("alma-server".to_string());
+        }
     }
     let opt_root = home.join(".local/opt/dotfiles");
     let font_root = home.join(".local/share/fonts/dotfiles");
@@ -700,11 +879,114 @@ pub fn parse_manifest_entries(contents: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn format_expected_manifest(desired_paths: &[String]) -> String {
-    let mut lines = Vec::with_capacity(desired_paths.len() + 1);
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in msg.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{word:08x}");
+    }
+    out
+}
+
+pub fn compute_logind_manifest_sha256(entries: &[(&str, &[u8])]) -> Option<String> {
+    let mut parts: Vec<(&str, String)> = entries
+        .iter()
+        .filter(|(dst, _)| dst.starts_with("/etc/systemd/logind.conf.d/"))
+        .map(|(dst, bytes)| (*dst, format!("{dst}={}", sha256_hex(bytes))))
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    parts.sort_by(|a, b| a.0.cmp(b.0));
+    let joined: Vec<String> = parts.into_iter().map(|(_, s)| s).collect();
+    Some(sha256_hex(joined.join(",").as_bytes()))
+}
+
+pub fn format_expected_manifest_with_logind(
+    desired_paths: &[String],
+    logind_sha256: Option<&str>,
+) -> String {
+    let mut lines = Vec::with_capacity(desired_paths.len() + 2);
     lines.push("# Managed by dotfiles (chezmoi system/)".to_string());
+    if let Some(hex) = logind_sha256 {
+        lines.push(format!("# logind-sha256: {hex}"));
+    }
     lines.extend(desired_paths.iter().cloned());
     format!("{}\n", lines.join("\n"))
+}
+
+#[cfg(test)]
+pub fn format_expected_manifest(desired_paths: &[String]) -> String {
+    format_expected_manifest_with_logind(desired_paths, None)
 }
 
 pub fn path_triggers_initramfs(path: &str) -> bool {
@@ -833,7 +1115,18 @@ fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemChe
 
     let desired_paths: Vec<String> = merged.keys().cloned().collect();
     let desired_set: BTreeSet<String> = desired_paths.iter().cloned().collect();
-    let expected_manifest = format_expected_manifest(&desired_paths);
+    let logind_blobs: Vec<(String, Vec<u8>)> = merged
+        .iter()
+        .filter(|(dst, _)| dst.starts_with("/etc/systemd/logind.conf.d/"))
+        .filter_map(|(dst, (src, _))| fs::read(src).ok().map(|bytes| (dst.clone(), bytes)))
+        .collect();
+    let logind_refs: Vec<(&str, &[u8])> = logind_blobs
+        .iter()
+        .map(|(dst, bytes)| (dst.as_str(), bytes.as_slice()))
+        .collect();
+    let logind_sha = compute_logind_manifest_sha256(&logind_refs);
+    let expected_manifest =
+        format_expected_manifest_with_logind(&desired_paths, logind_sha.as_deref());
 
     let (manifest_needs_update, manifest_entries) =
         match (fs::metadata(&manifest_path), fs::read_to_string(&manifest_path)) {
@@ -1255,6 +1548,11 @@ fn parse_machines_toml(text: &str) -> BTreeMap<String, MachineSpec> {
             "wg" => {
                 if let Some(b) = parse_toml_bool_val(v) {
                     spec.wg = b;
+                }
+            }
+            "alma" => {
+                if let Some(b) = parse_toml_bool_val(v) {
+                    spec.alma = b;
                 }
             }
             "herdrMachines" => {
@@ -2164,10 +2462,10 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_nested_chezmoidata, warning_footer_hint};
+    use super::{find_nested_chezmoidata, load_fetch_items, warning_footer_hint};
     use crate::model::{
-        AgentsCheck, ChezmoiCheck, DoctorChecks, SecretsCheck, ShellGitCheck, SystemCheck,
-        ToolchainCheck, WgDoctorCheck,
+        AgentsCheck, ChezmoiCheck, ChezmoiData, DoctorChecks, MachineSpec, SecretsCheck,
+        ShellGitCheck, SystemCheck, ToolchainCheck, WgDoctorCheck,
     };
     use std::collections::BTreeMap;
     use std::fs;
@@ -2366,6 +2664,7 @@ umask = 0o022
         );
         let laptop = machines.get("laptop").expect("laptop machine");
         assert!(laptop.wg);
+        assert!(laptop.alma);
         assert_eq!(laptop.vpns, vec!["um".to_string()]);
         assert_eq!(
             laptop.herdr_machines,
@@ -2373,7 +2672,9 @@ umask = 0o022
         );
         assert!(laptop.bundles.iter().any(|b| b == "laptop"));
         let workstation = machines.get("workstation").expect("workstation machine");
+        assert!(workstation.alma);
         assert_eq!(workstation.herdr_machines, vec!["imrl".to_string()]);
+        assert!(machines.get("vps").is_some_and(|v| !v.alma));
         assert!(machines.get("container").is_some_and(|c| c.is_virtual));
 
         let vpns = parse_vpns_toml(
@@ -2419,6 +2720,133 @@ umask = 0o022
             elapsed.as_millis() < 50,
             "build_bootstrap_snapshot() took {}ms (expected <50ms)",
             elapsed.as_millis()
+        );
+    }
+
+    #[test]
+    fn load_fetch_items_selects_alma_server_on_alma_enabled_hosts() {
+        let mut data = ChezmoiData {
+            machine: "workstation".to_string(),
+            ..ChezmoiData::default()
+        };
+        data.machines.insert(
+            "workstation".to_string(),
+            MachineSpec {
+                alma: true,
+                ..MachineSpec::default()
+            },
+        );
+        data.machines.insert(
+            "vps".to_string(),
+            MachineSpec {
+                alma: false,
+                ..MachineSpec::default()
+            },
+        );
+        data.downloads.insert(
+            "alma-server".to_string(),
+            crate::model::DownloadSpec {
+                github: Some("yetone/alma-releases".to_string()),
+                ..crate::model::DownloadSpec::default()
+            },
+        );
+        let tmp = std::env::temp_dir();
+        let ws_items = load_fetch_items(&tmp, &[], Some(&data));
+        let alma_ws = ws_items
+            .iter()
+            .find(|i| i.id == "alma-server")
+            .expect("alma-server fetch item");
+        assert!(alma_ws.selected);
+
+        data.machine = "vps".to_string();
+        let vps_items = load_fetch_items(&tmp, &[], Some(&data));
+        let alma_vps = vps_items
+            .iter()
+            .find(|i| i.id == "alma-server")
+            .expect("alma-server fetch item");
+        assert!(!alma_vps.selected);
+    }
+
+    #[test]
+    fn sha256_and_logind_manifest_match_chezmoi_template_format() {
+        assert_eq!(
+            super::sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            super::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let lid_src = repo_root.join("system/laptop/etc/systemd/logind.conf.d/10-dotfiles-lid.conf");
+        let lid_bytes = fs::read(&lid_src).expect("read 10-dotfiles-lid.conf");
+        let digest = super::compute_logind_manifest_sha256(&[(
+            "/etc/systemd/logind.conf.d/10-dotfiles-lid.conf",
+            lid_bytes.as_slice(),
+        )])
+        .expect("logind digest");
+        let expected_digest = super::sha256_hex(
+            format!(
+                "/etc/systemd/logind.conf.d/10-dotfiles-lid.conf={}",
+                super::sha256_hex(&lid_bytes)
+            )
+            .as_bytes(),
+        );
+        assert_eq!(digest, expected_digest);
+
+        let manifest = super::format_expected_manifest_with_logind(
+            &["/etc/systemd/logind.conf.d/10-dotfiles-lid.conf".to_string()],
+            Some(&digest),
+        );
+        assert!(manifest.contains(&format!("# logind-sha256: {digest}\n")));
+        assert_eq!(
+            super::parse_manifest_entries(&manifest),
+            vec!["/etc/systemd/logind.conf.d/10-dotfiles-lid.conf".to_string()]
+        );
+        assert!(!super::format_expected_manifest(&["/etc/foo".to_string()]).contains("logind-sha256"));
+    }
+
+    #[test]
+    fn run_capture_timeout_does_not_hang_when_grandchild_inherits_pipes() {
+        const ITERS: usize = 20;
+        let count_pipe_fds = || -> usize {
+            fs::read_dir("/proc/self/fd")
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|ent| {
+                            fs::read_link(ent.path())
+                                .ok()
+                                .is_some_and(|p| p.to_string_lossy().starts_with("pipe:"))
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        let pipes_before = count_pipe_fds();
+        let t0 = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let res = super::run_capture_timeout(
+                "sh",
+                &["-c", "(sleep 2) >/dev/stdout 2>/dev/stderr & echo done; exit 0"],
+                std::time::Duration::from_millis(250),
+            );
+            let (rc, out, _err) = res.expect("child exited cleanly before deadline");
+            assert_eq!(rc, 0);
+            assert_eq!(out, "done");
+        }
+        let elapsed = t0.elapsed();
+        let pipes_after = count_pipe_fds();
+        assert!(
+            elapsed < std::time::Duration::from_millis(1200),
+            "run_capture_timeout hung waiting on grandchild pipe: {elapsed:?}"
+        );
+        // 20 calls leaking 1-2 pipes each would keep +20..+40 pipe fds open for 2s;
+        // single-threaded non-blocking poll drops both pipes immediately on child exit.
+        assert!(
+            pipes_after < pipes_before + ITERS,
+            "pipe fds leaked across {ITERS} calls: before={pipes_before}, after={pipes_after}"
         );
     }
 }

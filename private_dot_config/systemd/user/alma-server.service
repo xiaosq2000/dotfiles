@@ -1,0 +1,20 @@
+[Unit]
+Description=Alma headless mobile relay server (bwrap-sandboxed)
+After=network-online.target
+Wants=network-online.target
+ConditionFileIsExecutable=%h/.local/opt/dotfiles/alma-server/current/bin/alma-server
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=ALMA_PORT=23001
+Environment=ALMA_DATA_DIR=%h/.local/share/dotfiles/alma
+Environment=HERDR_SOCKET_PATH=%h/.config/herdr/herdr.sock
+Environment=ALMA_AUTO_UPDATE=0
+Environment=ALMA_TOOL_APPROVAL=deny
+ExecStart=%h/.local/libexec/dotfiles/alma-server-sandbox
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=default.target

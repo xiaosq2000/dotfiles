@@ -387,6 +387,14 @@ def bin_entries(spec):
     return [(PurePosixPath(path).name, path) for path in raw]
 
 
+def verify_entries(spec):
+    """Return private payload-relative executable paths verified without PATH symlinks."""
+    raw = spec.get("verify") or []
+    if isinstance(raw, str):
+        return [raw]
+    return list(raw)
+
+
 def rmtree(path):
     if path.is_symlink() or path.is_file():
         path.unlink()
@@ -747,7 +755,16 @@ def installed(identifier, spec, entry):
                 return False
         except (Failure, KeyError, OSError):
             return False
-    return all((BIN / name).exists() for name, _ in bin_entries(spec))
+    if not all((BIN / name).exists() for name, _ in bin_entries(spec)):
+        return False
+    for relative in verify_entries(spec):
+        try:
+            target = inside(payload(identifier), relative)
+            if not target.is_file() or not os.access(target, os.X_OK):
+                return False
+        except (Failure, OSError):
+            return False
+    return True
 
 
 def _validator_fields(target, http_meta=None):
@@ -849,13 +866,14 @@ def install(identifier, spec, entry, target, scratch, platform=None, progress=No
     archive.unlink()
 
     bins = bin_entries(spec)
+    verified = verify_entries(spec)
     for relative, contents in spec.get("write", {}).items():
         replace_file(inside(unpacked, relative), lambda p, c=contents: p.write_text(c + "\n"))
-    for relative in [rel for _, rel in bins] + list(spec.get("copy", {}).values()):
+    for relative in [rel for _, rel in bins] + verified + list(spec.get("copy", {}).values()):
         if not inside(unpacked, relative).is_file():
             raise Failure(f"{relative} is not in the download")
     # A lone executable has no archive mode bits; declared commands must run.
-    for _, relative in bins:
+    for relative in [rel for _, rel in bins] + verified:
         inside(unpacked, relative).chmod(0o755)
 
     if "fonts" in spec:

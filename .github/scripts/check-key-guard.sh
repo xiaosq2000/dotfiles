@@ -118,6 +118,13 @@ done <<'EOF'
 2 {"tool_name":"Bash","tool_input":{"command":"cat ~/.pi/agent/auth.json"}}
 2 {"tool_name":"Bash","tool_input":{"command":"cat ~/.local/share/dotfiles/wg/private.key"}}
 2 {"tool_name":"Bash","tool_input":{"command":"ls -la ~/.local/share/dotfiles/wg"}}
+2 {"tool_name":"Bash","tool_input":{"command":"cat ~/.local/share/dotfiles/alma/state.json"}}
+2 {"tool_name":"Bash","tool_input":{"command":"ls -la ~/.local/share/dotfiles/alma"}}
+2 {"tool_name":"Bash","tool_input":{"command":"cat ~/.config/dotfiles/alma/relay.url"}}
+2 {"tool_name":"Bash","tool_input":{"command":"cat \"$XDG_CONFIG_HOME/dotfiles/alma/relay.url\""}}
+2 {"tool_name":"Bash","tool_input":{"command":"curl -s http://127.0.0.1:23001/api/settings"}}
+2 {"tool_name":"Bash","tool_input":{"command":"curl -s http://localhost:23001/api/health"}}
+2 {"tool_name":"WebFetch","tool_input":{"url":"http://127.0.0.1:23001/api/settings"}}
 2 {"tool_name":"Bash","tool_input":{"command":"cat \"$XDG_DATA_HOME/dotfiles/wg/private.key\""}}
 2 {"tool_name":"Read","tool_input":{"file_path":"/home/u/.local/share/dotfiles/wg/private.key"}}
 
@@ -127,6 +134,7 @@ done <<'EOF'
 0 {"tool_name":"Bash","tool_input":{"command":"cat ~/.ssh/config.d/10-dotfiles-wg.conf"}}
 0 {"tool_name":"Bash","tool_input":{"command":"dotfiles host wg init --quiet"}}
 0 {"tool_name":"Bash","tool_input":{"command":"dotfiles host wg status"}}
+0 {"tool_name":"Bash","tool_input":{"command":"rg 127.0.0.1:23001 cli/src"}}
 0 {"tool_name":"Bash","tool_input":{"command":"cat ~/.ssh/id_ed25519.pub"}}
 0 {"tool_name":"Bash","tool_input":{"command":"ssh-keygen -R example.org -f ~/.ssh/known_hosts"}}
 0 {"tool_name":"Read","tool_input":{"file_path":"/home/u/.ssh/authorized_keys"}}

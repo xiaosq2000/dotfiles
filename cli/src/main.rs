@@ -1,3 +1,4 @@
+mod alma;
 mod commands;
 mod doctor;
 mod herdr;

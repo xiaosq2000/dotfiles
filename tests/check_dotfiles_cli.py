@@ -61,7 +61,7 @@ for removed in ("fans", "tunnel", "vpn", "wg"):
 
 for net_cmd in ("network", "net"):
     net_help = subprocess.run([*CMD, net_cmd, "--help"], text=True, capture_output=True, check=True)
-    for sub in ("status", "tui", "vpn", "wg", "tunnel", "mux"):
+    for sub in ("status", "tui", "vpn", "wg", "tunnel", "alma", "mux"):
         assert sub in net_help.stdout, net_help.stdout
 
 vpn_help = subprocess.run([*CMD, "network", "vpn", "--help"], text=True, capture_output=True, check=True)
@@ -71,6 +71,10 @@ for sub in ("status", "on", "off", "toggle", "remember", "forget", "logs"):
 wg_help = subprocess.run([*CMD, "network", "wg", "--help"], text=True, capture_output=True, check=True)
 for sub in ("status", "init", "bootstrap", "run", "on", "off", "toggle", "restart"):
     assert sub in wg_help.stdout, wg_help.stdout
+
+alma_help = subprocess.run([*CMD, "network", "alma", "--help"], text=True, capture_output=True, check=True)
+for sub in ("status", "on", "off", "restart", "toggle", "relay", "pair", "unpair"):
+    assert sub in alma_help.stdout, alma_help.stdout
 
 # 2. Unknown subcommand exits 2.
 bad_res = subprocess.run([*CMD, "no-such-cmd"], text=True, capture_output=True, check=False)
@@ -203,6 +207,237 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     )
     jail_plan = json.loads(jail_res.stdout)
     assert jail_plan["command"] == ["codex", "-s", "danger-full-access", "--no-daemon", "resume", "--last"], jail_plan
+
+    # `dotfiles network alma status --json` succeeds cleanly (null on container profile).
+    alma_res = subprocess.run(
+        [*CMD, "network", "alma", "status", "--json"],
+        env=test_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert json.loads(alma_res.stdout) is None, alma_res.stdout
+
+    # On workstation profile override, `dotfiles network alma status --json` emits structured report
+    # and `relay` subcommand persists/clears `~/.config/dotfiles/alma/relay.url` (mode 0600, symlink-safe).
+    ws_env = {
+        k: v
+        for k, v in test_env.items()
+        if k not in ("HERDR_SOCKET_PATH", "HERDR_SOCKET")
+    }
+    ws_env["DOTFILES_MACHINE"] = "workstation"
+    # Must always land in canonical ~/.config/dotfiles/alma/relay.url even under custom XDG_CONFIG_HOME.
+    alt_xdg_cfg = home / "alt-xdg-config"
+    ws_set_relay = subprocess.run(
+        [*CMD, "network", "alma", "relay", "https://relay.example.com/"],
+        env={**ws_env, "XDG_CONFIG_HOME": str(alt_xdg_cfg)},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "https://relay.example.com" in ws_set_relay.stdout, ws_set_relay.stdout
+    relay_cfg = home / ".config/dotfiles/alma/relay.url"
+    assert relay_cfg.is_file() and not relay_cfg.is_symlink(), relay_cfg
+    assert (relay_cfg.stat().st_mode & 0o777) == 0o600, oct(relay_cfg.stat().st_mode)
+    assert not (alt_xdg_cfg / "dotfiles/alma/relay.url").exists()
+    assert not (home / ".local/share/dotfiles/alma/relay.url").exists()
+
+    # Symlink-defense: replacing relay.url with a symlink must never clobber the symlink target.
+    victim = home / "relay-symlink-victim.txt"
+    victim.write_text("SAFE\n", encoding="utf-8")
+    relay_cfg.unlink()
+    relay_cfg.symlink_to(victim)
+    subprocess.run(
+        [*CMD, "network", "alma", "relay", "https://relay2.example.com/"],
+        env=ws_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert victim.read_text(encoding="utf-8") == "SAFE\n", victim.read_text(encoding="utf-8")
+    assert relay_cfg.is_file() and not relay_cfg.is_symlink()
+    assert relay_cfg.read_text(encoding="utf-8") == "https://relay2.example.com\n"
+    assert (relay_cfg.stat().st_mode & 0o777) == 0o600
+    subprocess.run(
+        [*CMD, "network", "alma", "relay", "https://relay.example.com/"],
+        env=ws_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+
+    ws_alma_res = subprocess.run(
+        [*CMD, "network", "alma", "status", "--json"],
+        env=ws_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    ws_alma = json.loads(ws_alma_res.stdout)
+    assert ws_alma["configured"] is True, ws_alma
+    assert ws_alma["role"] == "always-on", ws_alma
+    assert ws_alma["enabled"] is True, ws_alma
+    assert ws_alma["relay_url"] == "https://relay.example.com", ws_alma
+    assert ws_alma["state"] == "uninstalled", ws_alma
+
+    # Verify `dotfiles network alma pair` runs via real bwrap alma-server-sandbox (no bypass),
+    # fails closed when custom `--relay` is unsupported, and never leaks `--token` in errors.
+    bwrap_alma_ok = bool(shutil.which("bwrap")) and subprocess.run(
+        [
+            "bwrap",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--",
+            "/bin/true",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    ).returncode == 0
+    if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and not bwrap_alma_ok:
+        raise AssertionError("DOTFILES_REQUIRE_BWRAP=1 but bwrap --unshare-pid is unavailable")
+
+    if bwrap_alma_ok:
+        sandbox_dst = home / ".local/libexec/dotfiles/alma-server-sandbox"
+        sandbox_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "dot_local/libexec/dotfiles/executable_alma-server-sandbox", sandbox_dst)
+        fake_alma = home / ".local/opt/dotfiles/alma-server/current/bin/alma-server"
+        fake_alma.parent.mkdir(parents=True, exist_ok=True)
+
+        # 1) Fail-closed when `pair --help` omits `--relay`, and redact `--token` on error.
+        ran_marker = home / ".local/share/dotfiles/alma/ran-pair"
+        fake_alma.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "pair" ] && [ "$2" = "--help" ]; then\n'
+            '  echo "Usage: alma-server pair [--token <key>] [--new-code]"\n'
+            '  exit 0\n'
+            'fi\n'
+            'touch "$ALMA_DATA_DIR/ran-pair"\n'
+            'exit 0\n'
+        )
+        fake_alma.chmod(0o755)
+        bad_pair = subprocess.run(
+            [*CMD, "network", "alma", "pair", "--token", "super-secret-reg-key"],
+            env=ws_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert bad_pair.returncode != 0, bad_pair
+        assert not ran_marker.exists(), "pair must fail closed before executing when --relay is unsupported"
+        assert "super-secret-reg-key" not in (bad_pair.stdout + bad_pair.stderr), bad_pair
+
+        # 1b) Nonzero `pair --help` mentioning `--relay` in stderr/stdout error diagnostics must fail closed.
+        fake_alma.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "pair" ] && [ "$2" = "--help" ]; then\n'
+            '  echo "error: unknown option --relay" >&2\n'
+            '  echo "error: unknown option --relay"\n'
+            '  exit 2\n'
+            'fi\n'
+            'touch "$ALMA_DATA_DIR/ran-pair"\n'
+            'exit 0\n'
+        )
+        fake_alma.chmod(0o755)
+        err_help_pair = subprocess.run(
+            [*CMD, "network", "alma", "pair", "--token", "err-help-secret"],
+            env=ws_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert err_help_pair.returncode != 0, err_help_pair
+        assert not ran_marker.exists(), "nonzero help output mentioning --relay must fail closed"
+        assert "err-help-secret" not in (err_help_pair.stdout + err_help_pair.stderr), err_help_pair
+
+        # 2) Positive sandboxed pair through real bwrap with stored relay.url & pinned ALMA_DATA_DIR.
+        fake_alma.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "pair" ] && [ "$2" = "--help" ]; then\n'
+            '  echo "Usage: alma-server pair [--relay <url>] [--token <key>] [--new-code]"\n'
+            '  exit 0\n'
+            'fi\n'
+            'printf "DATA=%s AUTO=%s APPROVE=%s ARGS=%s\\n" "$ALMA_DATA_DIR" "$ALMA_AUTO_UPDATE" "$ALMA_TOOL_APPROVAL" "$*"\n'
+        )
+        fake_alma.chmod(0o755)
+        pair_res = subprocess.run(
+            [*CMD, "network", "alma", "pair", "--token", "demo-token"],
+            env=ws_env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert f"DATA={home / '.local/share/dotfiles/alma'}" in pair_res.stdout, pair_res.stdout
+        assert "AUTO=0 APPROVE=deny" in pair_res.stdout, pair_res.stdout
+        assert "ARGS=pair --relay https://relay.example.com --token demo-token" in pair_res.stdout, pair_res.stdout
+
+        # 3) Trailing relay/token options in extra arguments must be refused before invoking alma-server.
+        for bad_extra in (
+            ["--", "--relay", "https://evil.example.com"],
+            ["--", "-t", "trailing-short-tok"],
+            ["--", "-ttrailing-attached-tok"],
+            ["--", "-r", "https://evil.example.com"],
+        ):
+            extra_bad = subprocess.run(
+                [*CMD, "network", "alma", "pair", *bad_extra],
+                env=ws_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert extra_bad.returncode != 0, (bad_extra, extra_bad)
+            assert "ARGS=" not in extra_bad.stdout, (bad_extra, extra_bad)
+
+        # 4) Legacy relay.url in sandbox-writable data dir without new operator file must fail closed.
+        relay_cfg.unlink()
+        legacy_relay = home / ".local/share/dotfiles/alma/relay.url"
+        legacy_relay.parent.mkdir(parents=True, exist_ok=True)
+        legacy_relay.write_text("https://legacy.example.com\n", encoding="utf-8")
+        legacy_pair = subprocess.run(
+            [*CMD, "network", "alma", "pair", "--token", "legacy-secret-tok"],
+            env=ws_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert legacy_pair.returncode != 0, legacy_pair
+        assert "ARGS=" not in legacy_pair.stdout, legacy_pair
+        assert "legacy-secret-tok" not in (legacy_pair.stdout + legacy_pair.stderr), legacy_pair
+        subprocess.run(
+            [*CMD, "network", "alma", "relay", "--clear"],
+            env=ws_env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert not legacy_relay.exists(), "relay --clear must remove legacy data_dir relay.url"
+
+        # 5) Malformed operator relay.url must also fail closed rather than falling back to default relay.
+        relay_cfg.write_text("ftp://invalid-relay.example.com\n", encoding="utf-8")
+        malformed_pair = subprocess.run(
+            [*CMD, "network", "alma", "pair", "--token", "malformed-secret-tok"],
+            env=ws_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert malformed_pair.returncode != 0, malformed_pair
+        assert "ARGS=" not in malformed_pair.stdout, malformed_pair
+        assert "malformed-secret-tok" not in (malformed_pair.stdout + malformed_pair.stderr), malformed_pair
+
+    subprocess.run(
+        [*CMD, "network", "alma", "relay", "--clear"],
+        env=ws_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
     assert str(home / ".config/gh/hosts.yml") in jail_plan["masked_files"], jail_plan
 
     # `dotfiles host status --json` and `dotfiles host keymap status --json` succeed cleanly.

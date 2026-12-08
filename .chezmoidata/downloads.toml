@@ -26,6 +26,8 @@
 #   filename  destination name for a lone file; required if extract is false
 #   bin       payload paths to link into ~/.local/opt/dotfiles/bin, or a table
 #             mapping command link names to payload paths
+#   verify    payload executable paths verified and chmodded 0755 without
+#             linking into ~/.local/opt/dotfiles/bin ($PATH)
 #   fonts     globs matched against archive paths; `*` also matches `/`.
 #             Matching files are installed flat, and nothing else is kept.
 #   write     payload-relative path = contents, written after extraction
@@ -87,6 +89,17 @@ filename = "arxiv-workflow.xpi"
 [downloads.agy]
 manifest = { linux-amd64 = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json", linux-arm64 = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64.json" }
 bin = { agy = "antigravity" }
+
+# Headless Alma server for iOS remote access over E2EE relay + local herdr.sock.
+# Unpacks to ~/.local/opt/dotfiles/alma-server/current/bin/alma-server and is
+# intentionally omitted from ~/.local/opt/dotfiles/bin ($PATH) so every run goes
+# through alma-server-sandbox / `dotfiles network alma` with ALMA_DATA_DIR set.
+# Checked on 2026-12-07.
+[downloads.alma-server]
+github = "yetone/alma-releases"
+asset = { linux-amd64 = "alma-server-*-linux-x64.tar.gz", linux-arm64 = "alma-server-*-linux-arm64.tar.gz" }
+strip = 1
+verify = ["bin/alma-server"]
 
 ################################################################################
 # Fonts

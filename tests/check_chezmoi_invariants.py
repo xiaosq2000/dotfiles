@@ -37,6 +37,8 @@ FORBIDDEN_MANAGED_PREFIXES = (
     ".ssh/config.d/10-dotfiles-wg.conf",
     ".agents/skills/machines",
     ".local/share/dotfiles/wg",
+    ".local/share/dotfiles/alma",
+    ".config/dotfiles/alma",
     ".config/dotfiles/wireguard",
 )
 
@@ -108,6 +110,15 @@ def main() -> int:
             want_wg_unit = bool(machines[machine].get("wg", False))
             assert has_wg_unit == want_wg_unit, (
                 f"machine={machine}: wg.service managed={has_wg_unit}, expected {want_wg_unit}"
+            )
+            has_alma_unit = ".config/systemd/user/alma-server.service" in managed
+            has_alma_sandbox = ".local/libexec/dotfiles/alma-server-sandbox" in managed
+            want_alma = bool(machines[machine].get("alma", False))
+            assert has_alma_unit == want_alma, (
+                f"machine={machine}: alma-server.service managed={has_alma_unit}, expected {want_alma}"
+            )
+            assert has_alma_sandbox == want_alma, (
+                f"machine={machine}: alma-server-sandbox managed={has_alma_sandbox}, expected {want_alma}"
             )
 
         # 3. Verify run_onchange_before_00-age-identity.sh.tmpl re-renders when rbw arrives

@@ -23,6 +23,10 @@
 {{-   $systemPackages = concat $systemPackages (get $spec "system_packages" | default list) -}}
 {{-   $config = concat $config (get $spec "config" | default list) -}}
 {{- end -}}
+{{- if (get (index .machines .machine) "alma" | default false) -}}
+{{-   $downloads = append $downloads "alma-server" -}}
+{{-   $config = append $config ".local/libexec/dotfiles/alma-server-sandbox" -}}
+{{- end -}}
 {{- range $id := $mise -}}
 {{-   if not (hasKey $.mise $id) -}}
 {{-     fail (printf "a bundle selects mise tool %q, which is not in .chezmoidata/mise.toml" $id) -}}

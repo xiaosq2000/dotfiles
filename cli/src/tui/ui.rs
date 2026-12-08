@@ -1,7 +1,7 @@
 use crate::network::{
     InterfaceInfo, InterfaceRateState, LatencySeries, MuxState, PeerStatus, SparkSampleKind,
-    format_bytes, format_ms, format_rate, mask_sensitive_addr, semantic_route_label,
-    tunnel_is_running_or_retrying, tunnel_state_label,
+    format_bytes, format_ms, format_rate, mask_client_device_name, mask_sensitive_addr,
+    semantic_route_label, tunnel_is_running_or_retrying, tunnel_state_label,
 };
 use crate::tui::app::{
     AGENT_NAMES, App, HostControlKind, MachineItemKind, NetworkItemKind, Tab,
@@ -1884,6 +1884,7 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
     let sel_vpn = matches!(selected, Some(NetworkItemKind::Vpn));
     let sel_wg = matches!(selected, Some(NetworkItemKind::Wg));
     let sel_tunnel = matches!(selected, Some(NetworkItemKind::Tunnel));
+    let sel_alma = matches!(selected, Some(NetworkItemKind::Alma));
     let sel_peer = |name: &str| matches!(selected, Some(NetworkItemKind::Peer(n)) if n == name);
 
     let machine = if net.machine.is_empty() {
@@ -1920,6 +1921,48 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
     let vpn_active = machine == "laptop" && vpn_state == "on";
     let laptop_on_campus = machine == "laptop" && vpn_state == "standby";
     let campus_active = on_campus_host || vpn_active || laptop_on_campus;
+    let alma_ready = net
+        .alma
+        .as_ref()
+        .is_some_and(|a| matches!(a.state.as_str(), "on" | "standby"));
+    let alma_warn = net
+        .alma
+        .as_ref()
+        .is_some_and(|a| matches!(a.state.as_str(), "starting" | "degraded" | "unpaired"));
+    let find_alma_prov_state = |host: &str| -> Option<&str> {
+        let a = net.alma.as_ref()?;
+        if let Some(pr) = a.providers.iter().find(|pr| pr.machine == host) {
+            return Some(pr.state.as_str());
+        }
+        (machine == host).then_some(a.state.as_str())
+    };
+    let ws_prov_st = find_alma_prov_state("workstation");
+    let lap_prov_st = find_alma_prov_state("laptop");
+    let ws_ready = matches!(ws_prov_st, Some("on" | "standby"));
+    let ws_warn = matches!(ws_prov_st, Some("starting" | "degraded" | "unpaired"));
+    let lap_ready = matches!(lap_prov_st, Some("on" | "standby"));
+    let lap_warn = matches!(lap_prov_st, Some("starting" | "degraded" | "unpaired"));
+    let any_prov_ready = ws_ready
+        || lap_ready
+        || alma_ready
+        || net.alma.as_ref().is_some_and(|a| {
+            a.providers
+                .iter()
+                .any(|pr| matches!(pr.state.as_str(), "on" | "standby"))
+        });
+    let any_prov_warn = ws_warn
+        || lap_warn
+        || alma_warn
+        || net.alma.as_ref().is_some_and(|a| {
+            a.providers
+                .iter()
+                .any(|pr| matches!(pr.state.as_str(), "starting" | "degraded" | "unpaired"))
+        });
+    let any_prov_unpaired = matches!(ws_prov_st, Some("unpaired"))
+        || matches!(lap_prov_st, Some("unpaired"))
+        || net.alma.as_ref().is_some_and(|a| {
+            a.state == "unpaired" || a.providers.iter().any(|pr| pr.state == "unpaired")
+        });
 
     let find_peer = |name: &str| net.peers.iter().find(|pr| pr.name == name);
 
@@ -1965,6 +2008,9 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
             }
             if tunnel_active {
                 active_channels.push("ssh tunnel");
+            }
+            if any_prov_ready {
+                active_channels.push("alma relay");
             }
             if !active_channels.is_empty() {
                 compact.push(Line::from(Span::styled(
@@ -2167,6 +2213,101 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
     let direct_st = Style::default().fg(direct_col);
     let is_laptop = machine == "laptop";
 
+    let alma_rtt = net
+        .alma
+        .as_ref()
+        .filter(|a| a.active)
+        .and_then(|a| {
+            app.latency_history
+                .get("alma-relay")
+                .and_then(|s| s.stats().latest_ms)
+                .or(a.rtt_ms)
+        });
+
+    let all_clients: Vec<&crate::alma::AlmaClientDevice> = net
+        .alma
+        .as_ref()
+        .map(|a| a.clients.iter().collect())
+        .unwrap_or_default();
+    let live_clients: Vec<&crate::alma::AlmaClientDevice> = all_clients
+        .iter()
+        .copied()
+        .filter(|c| c.connected)
+        .collect();
+
+    let (alma_dot, alma_col, alma_name, alma_r) = if !live_clients.is_empty() {
+        let first = mask_client_device_name(&live_clients[0].name, 0, app.mask_ips);
+        let label = if live_clients.len() > 1 {
+            format!("{} +{}", truncate_to_width(&first, 10), live_clients.len() - 1)
+        } else {
+            truncate_to_width(&first, 13)
+        };
+        (
+            g.on,
+            p.ok,
+            label,
+            alma_rtt.map(format_ms).unwrap_or_default(),
+        )
+    } else if any_prov_ready {
+        let label = if let Some(first) = all_clients.first() {
+            truncate_to_width(&mask_client_device_name(&first.name, 0, app.mask_ips), 12)
+        } else {
+            "ios · standby".to_string()
+        };
+        (
+            g.ok,
+            p.info,
+            label,
+            alma_rtt.map(format_ms).unwrap_or_else(|| "idle".to_string()),
+        )
+    } else if any_prov_warn {
+        let label = if any_prov_unpaired {
+            "alma · unpaired".to_string()
+        } else {
+            "ios · alma".to_string()
+        };
+        (g.warn, p.warn, label, String::new())
+    } else {
+        (g.off, p.border, "ios · alma".to_string(), String::new())
+    };
+    let alma_bc = if sel_alma { p.primary } else { alma_col };
+    let alma_tc = if sel_alma {
+        p.primary
+    } else if !live_clients.is_empty() || any_prov_ready || any_prov_warn {
+        p.fg_bright
+    } else {
+        p.fg
+    };
+    let alma_l = format!("{alma_dot} {alma_name}");
+
+    let ws_link = ws_ready || ws_warn || (!lap_ready && !lap_warn);
+    let lap_link = lap_ready || lap_warn || (sel_alma && machine == "laptop" && !ws_ready);
+    let ws_edge_col = if sel_alma && ws_link {
+        p.primary
+    } else if ws_ready {
+        if !live_clients.is_empty() { p.ok } else { p.info }
+    } else if ws_warn {
+        p.warn
+    } else {
+        p.border
+    };
+    let ws_edge_st = Style::default()
+        .fg(ws_edge_col)
+        .add_modifier(if sel_alma { Modifier::BOLD } else { Modifier::empty() });
+    let lap_edge_col = if sel_alma && lap_link {
+        p.primary
+    } else if lap_ready {
+        if !live_clients.is_empty() { p.ok } else { p.info }
+    } else if lap_warn {
+        p.warn
+    } else {
+        p.border
+    };
+    let lap_edge_st = Style::default()
+        .fg(lap_edge_col)
+        .add_modifier(if sel_alma { Modifier::BOLD } else { Modifier::empty() });
+    let lap_ch = if lap_ready { '━' } else { '╌' };
+
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(7);
 
     // R0: top borders of laptop, imrl, workstation
@@ -2228,13 +2369,28 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
     }
     let tun_mid_w = stem3.saturating_sub(stem2 + 1);
     let tun_ch = if tunnel_active { '─' } else { '╌' };
-    r3.push(Span::styled(
-        format!("└{}╯", fill_labeled("ssh tunnel", tun_mid_w, tun_ch)),
-        tun_st,
-    ));
+    if ws_link {
+        r3.push(Span::styled(
+            format!("└{}", fill_labeled("ssh tunnel", tun_mid_w, tun_ch)),
+            tun_st,
+        ));
+        let ws_relay_lbl = if ws_ready {
+            "┼ relay ▼"
+        } else if ws_warn {
+            "┼ relay !"
+        } else {
+            "┼ relay ▽"
+        };
+        r3.push(Span::styled(ws_relay_lbl, ws_edge_st));
+    } else {
+        r3.push(Span::styled(
+            format!("└{}╯", fill_labeled("ssh tunnel", tun_mid_w, tun_ch)),
+            tun_st,
+        ));
+    }
     lines.push(Line::from(r3));
 
-    // R4: top borders of vps (left) and sicc (center) + quiet `campus lan` label along pipe
+    // R4: top borders of vps (left), sicc (center), and dynamic iOS client box (right)
     let campus_lbl = "campus lan ";
     let campus_lbl_w = display_width(campus_lbl);
     let pre_campus = tee_off.saturating_sub(campus_lbl_w);
@@ -2249,20 +2405,37 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
     r4.push(Span::styled(campus_v, campus_st));
     r4.push(Span::raw("   "));
     r4.push(render_box_top(w2, sicc_bc, sicc_b, false));
+    r4.push(Span::raw(" ".repeat(e2)));
+    r4.push(render_box_top(w3, alma_bc, sel_alma, ws_link));
     lines.push(Line::from(r4));
 
-    // R5: vps (left) + campus elbow into sicc (center)
+    // R5: vps (left) + campus elbow into sicc (center) + optional laptop relay arrow into iOS box (right)
     let mut r5 = render_box_mid(w1, &vps_l, &vps_r, vps_bc, vps_tc, vps_b);
     r5.push(Span::raw(" ".repeat(tee_off)));
     r5.push(Span::styled(campus_tee_bot, campus_st));
     r5.extend(render_box_mid(w2, &sicc_l, &sicc_r, sicc_bc, sicc_tc, sicc_b));
+    if lap_link {
+        r5.push(Span::raw("  "));
+        r5.push(Span::styled(
+            format!(
+                "lap{}▶",
+                fill_labeled("relay", e2.saturating_sub(6), lap_ch)
+            ),
+            lap_edge_st,
+        ));
+    } else {
+        r5.push(Span::raw(" ".repeat(e2)));
+    }
+    r5.extend(render_box_mid(w3, &alma_l, &alma_r, alma_bc, alma_tc, sel_alma));
     lines.push(Line::from(r5));
 
-    // R6: bottom borders of vps and sicc
+    // R6: bottom borders of vps, sicc, and ios · alma
     lines.push(Line::from(vec![
         render_box_bot(w1, vps_bc, vps_b, false),
         Span::raw(" ".repeat(e1)),
         render_box_bot(w2, sicc_bc, sicc_b, false),
+        Span::raw(" ".repeat(e2)),
+        render_box_bot(w3, alma_bc, sel_alma, false),
     ]));
 
     frame.render_widget(Paragraph::new(lines).style(ctx.base_style()), body);
@@ -2654,6 +2827,164 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                 };
                 (ic, c, lbl.to_string(), "SSH Tunnel".to_string(), sub)
             }
+            NetworkItemKind::Alma => {
+                let a = net.alma.as_ref().expect("alma present");
+                let rtt = app
+                    .latency_history
+                    .get("alma-relay")
+                    .and_then(|s| s.stats().latest_ms)
+                    .or(a.rtt_ms);
+                let live_first = a
+                    .clients
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| c.connected)
+                    .map(|(i, c)| mask_client_device_name(&c.name, i, app.mask_ips));
+                let active_hosts: Vec<&str> = a
+                    .providers
+                    .iter()
+                    .filter(|pr| matches!(pr.state.as_str(), "on" | "standby"))
+                    .map(|pr| match pr.machine.as_str() {
+                        "workstation" => "ws",
+                        "laptop" => "lap",
+                        other => other,
+                    })
+                    .collect();
+                let remote_active_hosts: Vec<&str> = a
+                    .providers
+                    .iter()
+                    .filter(|pr| !pr.is_local && matches!(pr.state.as_str(), "on" | "standby"))
+                    .map(|pr| match pr.machine.as_str() {
+                        "workstation" => "ws",
+                        "laptop" => "lap",
+                        other => other,
+                    })
+                    .collect();
+                let remote_on = a
+                    .providers
+                    .iter()
+                    .any(|pr| !pr.is_local && pr.state == "on");
+                let host_tag = if active_hosts.is_empty() {
+                    a.role.clone()
+                } else {
+                    active_hosts.join("+")
+                };
+                let (ic, c, lbl, sub) = match a.state.as_str() {
+                    "on" => (
+                        app.glyphs.on,
+                        p.ok,
+                        rtt.map(format_ms).unwrap_or_else(|| "on".to_string()),
+                        match live_first {
+                            Some(name) => format!("{host_tag} · {name}"),
+                            None => format!("{host_tag} · herdr bridge"),
+                        },
+                    ),
+                    "standby" if remote_on || live_first.is_some() => {
+                        let remote_tag = if remote_active_hosts.is_empty() {
+                            host_tag.clone()
+                        } else {
+                            remote_active_hosts.join("+")
+                        };
+                        let badge = if remote_active_hosts.is_empty() {
+                            rtt.map(format_ms).unwrap_or_else(|| "on".to_string())
+                        } else {
+                            format!("{remote_tag}:on")
+                        };
+                        (
+                            app.glyphs.on,
+                            p.ok,
+                            badge,
+                            match live_first {
+                                Some(name) => format!("local idle · {remote_tag} · {name}"),
+                                None => format!("local idle · {remote_tag} active"),
+                            },
+                        )
+                    }
+                    "standby" => (
+                        app.glyphs.ok,
+                        p.info,
+                        rtt.map(format_ms).unwrap_or_else(|| "standby".to_string()),
+                        if !a.clients.is_empty() {
+                            format!("{host_tag} · {} paired (idle)", a.clients.len())
+                        } else {
+                            format!("{host_tag} · herdr bridge")
+                        },
+                    ),
+                    "unpaired" => (
+                        app.glyphs.warn,
+                        p.warn,
+                        "unpaired".to_string(),
+                        "run `dotfiles net alma pair`".to_string(),
+                    ),
+                    "starting" => (
+                        app.glyphs.warn,
+                        p.warn,
+                        "starting".to_string(),
+                        "herdr bridge · starting".to_string(),
+                    ),
+                    "degraded" => (
+                        app.glyphs.warn,
+                        p.warn,
+                        "degraded".to_string(),
+                        "herdr bridge · check unit".to_string(),
+                    ),
+                    "uninstalled" if !remote_active_hosts.is_empty() => {
+                        let remote_tag = remote_active_hosts.join("+");
+                        if remote_on || live_first.is_some() {
+                            (
+                                app.glyphs.on,
+                                p.ok,
+                                format!("{remote_tag}:on"),
+                                match live_first {
+                                    Some(name) => format!("local unsynced · {remote_tag} · {name}"),
+                                    None => format!("local unsynced · {remote_tag} active"),
+                                },
+                            )
+                        } else {
+                            (
+                                app.glyphs.ok,
+                                p.info,
+                                format!("{remote_tag}:idle"),
+                                format!("local unsynced · {remote_tag} standby"),
+                            )
+                        }
+                    }
+                    "uninstalled" => (
+                        app.glyphs.off,
+                        p.border,
+                        "not synced".to_string(),
+                        "herdr bridge · run fetch sync".to_string(),
+                    ),
+                    _ if !remote_active_hosts.is_empty() => {
+                        let remote_tag = remote_active_hosts.join("+");
+                        if remote_on || live_first.is_some() {
+                            (
+                                app.glyphs.on,
+                                p.ok,
+                                format!("{remote_tag}:on"),
+                                match live_first {
+                                    Some(name) => format!("local off · {remote_tag} · {name}"),
+                                    None => format!("local off · {remote_tag} active"),
+                                },
+                            )
+                        } else {
+                            (
+                                app.glyphs.ok,
+                                p.info,
+                                format!("{remote_tag}:idle"),
+                                format!("local off · {remote_tag} standby"),
+                            )
+                        }
+                    }
+                    _ => (
+                        app.glyphs.off,
+                        p.border,
+                        String::new(),
+                        format!("{} · stopped", a.role),
+                    ),
+                };
+                (ic, c, lbl, crate::alma::ALMA_DISPLAY_NAME.to_string(), sub)
+            }
             NetworkItemKind::Peer(name) => {
                 if let Some(peer) = net.peers.iter().find(|pr| pr.name == *name) {
                     let (st, rtt) = classify_peer_visual(app, peer);
@@ -2755,6 +3086,19 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                 net.underlay.default_iface.as_deref().unwrap_or("none"),
                 p,
             ));
+            if let Some(a) = &net.alma {
+                let live_cnt = a
+                    .clients
+                    .iter()
+                    .filter(|c| c.connected && c.host.as_deref().unwrap_or(machine) == machine)
+                    .count();
+                let alma_summary = if live_cnt > 0 {
+                    format!("{} · {} · {live_cnt} client(s) connected", a.role, a.state)
+                } else {
+                    format!("{} · {}", a.role, a.state)
+                };
+                lines.push(kv("Alma Service", &alma_summary, p));
+            }
             lines.push(Line::raw(""));
             lines.push(section_heading("Interfaces & Live Throughput (/proc/net/dev)", p));
             if net.underlay.interfaces.is_empty() {
@@ -2947,6 +3291,159 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
             }
             "REVERSE SSH TUNNEL".to_string()
         }
+        Some(NetworkItemKind::Alma) => {
+            if let Some(a) = &net.alma {
+                lines.push(kv(
+                    "Service",
+                    &format!(
+                        "{} ({} · {} · {} · boot {})",
+                        crate::alma::ALMA_UNIT,
+                        a.role,
+                        a.state,
+                        a.service_state,
+                        if a.enabled { "enabled" } else { "disabled" }
+                    ),
+                    p,
+                ));
+                if let Some(linger) = &a.linger {
+                    lines.push(kv("Linger", linger, p));
+                }
+                lines.push(kv(
+                    "Sandbox",
+                    if a.sandbox_present {
+                        "bwrap pid+allowlist · key-guard (ALMA_TOOL_APPROVAL=deny)"
+                    } else {
+                        "missing (run `dotfiles sync`)"
+                    },
+                    p,
+                ));
+                lines.push(kv(
+                    "Binary",
+                    if a.binary_present {
+                        "~/.local/opt/dotfiles/alma-server/current/bin/alma-server"
+                    } else {
+                        "missing (run `dotfiles fetch sync`)"
+                    },
+                    p,
+                ));
+                lines.push(kv(
+                    "Local Health",
+                    &format!(
+                        "http://127.0.0.1:{}/api/health ({})",
+                        a.port,
+                        if a.health_ok {
+                            "healthy"
+                        } else if a.local_listening {
+                            "listening"
+                        } else {
+                            "stopped"
+                        }
+                    ),
+                    p,
+                ));
+                lines.push(kv(
+                    "Herdr Socket",
+                    if a.herdr_socket_present {
+                        "~/.config/herdr/herdr.sock (bridge ready)"
+                    } else {
+                        "absent (start herdr to bridge panes)"
+                    },
+                    p,
+                ));
+                lines.push(kv(
+                    "Relay Endpoint",
+                    &a.relay_url
+                        .as_deref()
+                        .map(|u| mask_sensitive_addr(u, app.mask_ips))
+                        .unwrap_or_else(|| {
+                            "unconfigured (press e to set custom relay URL)".to_string()
+                        }),
+                    p,
+                ));
+                if let Some(note) = &a.detail {
+                    lines.push(Line::from(Span::styled(
+                        format!("{}  {note}", app.glyphs.warn),
+                        Style::default().fg(p.warn),
+                    )));
+                }
+
+                lines.push(Line::raw(""));
+                lines.push(section_heading("Service Providers (Fleet)", p));
+                if a.providers.is_empty() {
+                    lines.push(kv(
+                        machine,
+                        &format!("{} · {} · local", a.role, a.state),
+                        p,
+                    ));
+                } else {
+                    for prov in &a.providers {
+                        let source = if prov.is_local {
+                            "local"
+                        } else if prov.state == "unknown" {
+                            "no active ssh mux"
+                        } else {
+                            "via ssh mux"
+                        };
+                        let sock = if prov.herdr_socket_present {
+                            " · herdr.sock"
+                        } else {
+                            ""
+                        };
+                        lines.push(kv(
+                            &format!("{} ({})", prov.machine, prov.role),
+                            &format!("{}{sock} · {source}", prov.state),
+                            p,
+                        ));
+                    }
+                }
+
+                lines.push(Line::raw(""));
+                lines.push(section_heading("Paired & Connected Clients", p));
+                if a.clients.is_empty() {
+                    let msg = if a.paired == Some(true) {
+                        "  paired on relay · no mobile client details yet"
+                    } else {
+                        "  none paired — run `dotfiles network alma pair`"
+                    };
+                    lines.push(Line::from(Span::styled(msg, Style::default().fg(p.fg))));
+                } else {
+                    for (idx, dev) in a.clients.iter().enumerate() {
+                        let disp_name = mask_client_device_name(&dev.name, idx, app.mask_ips);
+                        let st_lbl = if dev.connected {
+                            "connected"
+                        } else {
+                            "paired (idle)"
+                        };
+                        let mut meta = vec![st_lbl.to_string(), dev.platform.clone()];
+                        if let Some(tr) = &dev.transport {
+                            meta.push(format!("via {tr}"));
+                        }
+                        if let Some(h) = &dev.host {
+                            meta.push(format!("on {h}"));
+                        }
+                        lines.push(kv(&disp_name, &meta.join(" · "), p));
+                    }
+                }
+
+                let paused_note = if !a.binary_present {
+                    Some("alma-server not synced — run `dotfiles fetch sync`".to_string())
+                } else if !a.active {
+                    Some("Alma Relay stopped — press Space to start".to_string())
+                } else if a.relay_url.is_none() {
+                    Some("No relay URL set — press e to configure Cloudflare Workers URL".to_string())
+                } else {
+                    None
+                };
+                push_latency_block(
+                    &mut lines,
+                    "Relay TCP RTT (:443)",
+                    app.latency_history.get("alma-relay"),
+                    paused_note.as_deref(),
+                    p,
+                );
+            }
+            "ALMA MOBILE RELAY".to_string()
+        }
         Some(NetworkItemKind::Peer(name)) => {
             if let Some(peer) = net.peers.iter().find(|pr| pr.name == *name) {
                 lines.push(kv("SSH Alias", &peer.alias, p));
@@ -2968,6 +3465,19 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                 }
                 if let Some(fb) = &peer.fallback_alias {
                     lines.push(kv("Fallback Alias", fb, p));
+                }
+                if let Some(prov) = net
+                    .alma
+                    .as_ref()
+                    .and_then(|a| a.providers.iter().find(|pr| pr.machine == peer.name))
+                {
+                    let live_cnt = prov.clients.iter().filter(|c| c.connected).count();
+                    let alma_str = if live_cnt > 0 {
+                        format!("{} · {} · {live_cnt} client(s) connected", prov.role, prov.state)
+                    } else {
+                        format!("{} · {}", prov.role, prov.state)
+                    };
+                    lines.push(kv("Alma Service", &alma_str, p));
                 }
 
                 let paused_note = if peer.is_campus && net.underlay.mode == "off-campus" {
@@ -3351,6 +3861,11 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                         dynamic_pairs.push(("Space", "toggle"));
                         dynamic_pairs.push(("R", "restart"));
                     }
+                    Some(NetworkItemKind::Alma) => {
+                        dynamic_pairs.push(("Space", "toggle"));
+                        dynamic_pairs.push(("R", "restart"));
+                        dynamic_pairs.push(("e", "relay url"));
+                    }
                     Some(NetworkItemKind::LocalHost | NetworkItemKind::Peer(_)) | None => {
                         dynamic_pairs.push(("Space", "probe"));
                         if app.selected_peer_has_mux() {
@@ -3485,7 +4000,7 @@ fn render_help_modal(frame: &mut Frame, ctx: RenderCtx, area: Rect) {
         kv("r", "Async refresh doctor, host & network state", p),
         kv("s / u / d / c", "Overview: sync / update / chezmoi diff / mise check", p),
         kv("Space / R / r", "Network: toggle or probe / restart / refresh", p),
-        kv("x / m / e", "Network: reset SSH mux / privacy mask / edit VPN", p),
+        kv("x / m / e", "Network: reset SSH mux / privacy mask / edit config", p),
         kv("Space / R / e / a", "Host: toggle / reload / edit config / dotfiles sync", p),
         kv("Enter / x / S", "Agents: jail dry-run / skills", p),
         kv("U / u / f", "Toolchain: upgrade dry-run / fetch outdated / fetch sync", p),

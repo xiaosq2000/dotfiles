@@ -5,6 +5,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -62,9 +63,10 @@ assert "Read(~/.claude/.credentials.json)" not in strict_out["permissions"]["den
 assert "Bash(gh api:*)" in strict_out["permissions"]["ask"]
 assert any(
     h["command"] == AGENTS["hooks"]["key_guard"]
+    and re.fullmatch(g.get("matcher", ""), "WebFetch") is not None
     for g in strict_out["hooks"]["PreToolUse"]
     for h in g["hooks"]
-)
+), strict_out["hooks"]["PreToolUse"]
 assert any(
     h["command"] == "other-hook"
     for g in strict_out["hooks"]["PreToolUse"]

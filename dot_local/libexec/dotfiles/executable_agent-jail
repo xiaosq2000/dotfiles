@@ -16,7 +16,9 @@ Enforces the secret-protection policy declared in .chezmoidata/policy.toml
 Backends:
   bwrap     Linux bubblewrap mount namespace (default when available and permitted)
   landlock  Linux Landlock LSM (ABI v1+, rootless fallback for HPC login nodes
-            where unprivileged user namespaces are disabled)
+            where unprivileged user namespaces are disabled; enforces RO /, RW
+            workspace, secret denial, and ABI v4+ TCP port blocks, while
+            negative mount overrides like .git/hooks require bwrap)
 """
 
 import argparse
@@ -25,6 +27,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -46,6 +49,8 @@ DEFAULT_POLICY = {
             ".local/share/dotfiles/vpn",
             ".local/share/um-vpn",
             ".local/share/dotfiles/wg",
+            ".local/share/dotfiles/alma",
+            ".config/dotfiles/alma",
         ],
         "masked_files": [
             ".config/chezmoi/key.txt",
@@ -63,6 +68,7 @@ DEFAULT_POLICY = {
     },
     "jail": {
         "hide_system_dirs": ["/etc/ssh/ssh_config.d"],
+        "blocked_tcp_ports": [23001],
         "common_rw_dirs": [".cache", ".local/state", ".local/share/pnpm", ".cargo"],
         "machine_rw_dirs": [],
         "agents": {
@@ -259,21 +265,99 @@ def detect_agent(cmd, explicit):
     return AGENT_ALIASES.get(Path(cmd[0]).name.lower())
 
 
+def _is_within(path, root):
+    return path == root or str(path).startswith(str(root) + os.sep)
+
+
 def resolve_git_dir(workspace):
+    return resolve_git_dirs(workspace)[0]
+
+
+def resolve_git_dirs(workspace):
+    """Return validated `(git_dir, common_dir)` for standard repos and linked Git worktrees.
+
+    External linked worktrees are accepted ONLY when the host-created bidirectional
+    handshake holds (`<common>/worktrees/<name>/gitdir` points back to `<workspace>/.git`),
+    so an untrusted repository cannot trick agent-jail into bind-mounting arbitrary host dirs.
+    """
+    workspace = workspace.resolve()
     dot_git = workspace / ".git"
-    if dot_git.is_dir():
-        return dot_git
-    if dot_git.is_file():
+    try:
+        st_dot = os.lstat(dot_git)
+    except OSError:
+        return None, None
+    if stat.S_ISLNK(st_dot.st_mode):
+        return None, None
+    if stat.S_ISDIR(st_dot.st_mode):
+        return dot_git, dot_git
+    if not stat.S_ISREG(st_dot.st_mode):
+        return None, None
+
+    try:
+        first = dot_git.read_text(encoding="utf-8").splitlines()[0].strip()
+    except (OSError, IndexError):
+        return None, None
+    if not first.startswith("gitdir:"):
+        return None, None
+    raw_target = first.split(":", 1)[1].strip()
+    if not raw_target:
+        return None, None
+    raw_path = Path(raw_target)
+    cand_input = raw_path if raw_path.is_absolute() else (workspace / raw_path)
+    try:
+        cand_git = Path(os.path.realpath(cand_input, strict=True))
+    except OSError:
+        return None, None
+    if not cand_git.is_dir():
+        return None, None
+
+    if _is_within(cand_git, workspace):
+        commondir_file = cand_git / "commondir"
         try:
-            first = dot_git.read_text(encoding="utf-8").strip()
-            if first.startswith("gitdir:"):
-                target = Path(first.split(":", 1)[1].strip())
-                if not target.is_absolute():
-                    target = (workspace / target).resolve()
-                return target
+            if stat.S_ISREG(os.lstat(commondir_file).st_mode):
+                rel = commondir_file.read_text(encoding="utf-8").strip()
+                if rel:
+                    rel_path = Path(rel)
+                    c_in = rel_path if rel_path.is_absolute() else (cand_git / rel_path)
+                    cand_common = Path(os.path.realpath(c_in, strict=True))
+                    if cand_common.is_dir() and _is_within(cand_common, workspace):
+                        return cand_git, cand_common
         except OSError:
             pass
-    return None
+        return cand_git, cand_git
+
+    # External linked Git worktree: verify all 4 bidirectional worktree invariants.
+    try:
+        commondir_file = cand_git / "commondir"
+        if not stat.S_ISREG(os.lstat(commondir_file).st_mode):
+            return None, None
+        rel = commondir_file.read_text(encoding="utf-8").strip()
+        if not rel:
+            return None, None
+        rel_path = Path(rel)
+        c_in = rel_path if rel_path.is_absolute() else (cand_git / rel_path)
+        cand_common = Path(os.path.realpath(c_in, strict=True))
+        if not cand_common.is_dir():
+            return None, None
+        if cand_git.parent != cand_common / "worktrees":
+            return None, None
+        if not (cand_common / "HEAD").is_file() or not (cand_git / "HEAD").is_file():
+            return None, None
+        backptr_file = cand_git / "gitdir"
+        if not stat.S_ISREG(os.lstat(backptr_file).st_mode):
+            return None, None
+        back_raw = backptr_file.read_text(encoding="utf-8").strip()
+        if not back_raw:
+            return None, None
+        back_path = Path(back_raw)
+        b_in = back_path if back_path.is_absolute() else (cand_git / back_path)
+        back_real = Path(os.path.realpath(b_in, strict=True))
+        dot_git_real = Path(os.path.realpath(dot_git, strict=True))
+        if back_real != dot_git_real:
+            return None, None
+    except OSError:
+        return None, None
+    return cand_git, cand_common
 
 
 def collect_plan(home, workspace, extra_rw, agent, policy, mask_gh=False):
@@ -306,18 +390,28 @@ def collect_plan(home, workspace, extra_rw, agent, policy, mask_gh=False):
         if p.exists() and not p.is_dir():
             rw_files.append(p)
 
-    # Protect workspace .git/hooks and .git/config from tampering.
+    # Protect workspace .git/hooks and .git/config (including common dir for linked worktrees).
     ro_overrides = []
-    git_dir = resolve_git_dir(workspace)
+    git_dir, git_common_dir = resolve_git_dirs(workspace)
     if git_dir and git_dir.is_dir():
-        if git_dir != workspace / ".git":
-            # Git worktree: the shared gitdir sits outside workspace; allow git
-            # metadata writes there while still keeping hooks/config read-only.
+        if not _is_within(git_dir, workspace):
+            # Validated linked Git worktree: mount the per-worktree gitdir and ONLY
+            # shared writable metadata subtrees (never the full common dir, keeping
+            # common hooks/config/HEAD/index and sibling worktrees read-only).
             rw_dirs.append(git_dir)
-        for name in ("hooks", "config"):
-            target = git_dir / name
-            if target.exists():
-                ro_overrides.append(target)
+            if git_common_dir and git_common_dir.is_dir():
+                for sub in ("objects", "refs", "logs"):
+                    sub_dir = git_common_dir / sub
+                    if sub_dir.is_dir() and not sub_dir.is_symlink():
+                        rw_dirs.append(sub_dir)
+        git_meta_dirs = [git_dir]
+        if git_common_dir and git_common_dir != git_dir:
+            git_meta_dirs.append(git_common_dir)
+        for gdir in git_meta_dirs:
+            for name in ("hooks", "config", "config.worktree"):
+                target = gdir / name
+                if target.exists():
+                    ro_overrides.append(target)
 
     # Sensitive files and directories to mask at the OS level.
     masked_dirs = []
@@ -357,6 +451,17 @@ def collect_plan(home, workspace, extra_rw, agent, policy, mask_gh=False):
 
     hide_system_dirs = [Path(p) for p in (jail.get("hide_system_dirs") or []) if Path(p).is_dir()]
 
+    blocked_tcp_ports = set()
+    for raw_port in [
+        *(DEFAULT_POLICY["jail"].get("blocked_tcp_ports") or []),
+        *(jail.get("blocked_tcp_ports") or []),
+    ]:
+        if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1 <= raw_port <= 65535:
+            blocked_tcp_ports.add(raw_port)
+    env_alma_port = (os.environ.get("ALMA_PORT") or "").strip()
+    if env_alma_port.isdigit() and 1 <= int(env_alma_port) <= 65535:
+        blocked_tcp_ports.add(int(env_alma_port))
+
     # Deduplicate preserving order.
     def dedupe(items):
         seen, out = set(), []
@@ -377,6 +482,7 @@ def collect_plan(home, workspace, extra_rw, agent, policy, mask_gh=False):
         "masked_dirs": dedupe(masked_dirs),
         "masked_files": dedupe(masked_files),
         "hide_system_dirs": dedupe(hide_system_dirs),
+        "blocked_tcp_ports": sorted(blocked_tcp_ports),
     }
 
 
@@ -461,6 +567,7 @@ SYS_LANDLOCK_RESTRICT_SELF = 446
 PR_SET_NO_NEW_PRIVS = 38
 LANDLOCK_CREATE_RULESET_VERSION = 1
 LANDLOCK_RULE_PATH_BENEATH = 1
+LANDLOCK_RULE_NET_PORT = 2
 
 LL_EXECUTE = 1 << 0
 LL_WRITE_FILE = 1 << 1
@@ -469,6 +576,7 @@ LL_READ_DIR = 1 << 3
 LL_REFER = 1 << 13
 LL_TRUNCATE = 1 << 14
 LL_ABI_V1_ALL = (1 << 13) - 1
+LL_NET_CONNECT_TCP = 1 << 1
 
 
 def _libc():
@@ -563,6 +671,62 @@ def compute_landlock_rules(plan):
     return rules
 
 
+def _add_landlock_net_port_denylist(libc, ruleset_fd, blocked_ports):
+    blocked = {int(p) for p in blocked_ports if 1 <= int(p) <= 65535}
+    rule_buf = ctypes.create_string_buffer(16)
+    for port in range(1, 65536):
+        if port in blocked:
+            continue
+        struct.pack_into("<QQ", rule_buf, 0, LL_NET_CONNECT_TCP, port)
+        rc = libc.syscall(
+            ctypes.c_long(SYS_LANDLOCK_ADD_RULE),
+            ctypes.c_int(ruleset_fd),
+            ctypes.c_int(LANDLOCK_RULE_NET_PORT),
+            rule_buf,
+            ctypes.c_uint32(0),
+        )
+        if rc < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"landlock_add_rule(net port {port}) failed: {os.strerror(err)}")
+
+
+def enforce_landlock_net_denylist(blocked_ports):
+    """Fail-closed kernel TCP connect() denylist for bwrap children on Linux 6.7+ (ABI v4+)."""
+    if not blocked_ports:
+        return
+    abi = landlock_abi_version()
+    if abi < 4:
+        raise RuntimeError(
+            f"Linux Landlock ABI v4+ is required to block TCP ports {sorted(blocked_ports)} "
+            f"(kernel reports ABI v{abi})"
+        )
+    libc = _libc()
+    attr_buf = ctypes.create_string_buffer(struct.pack("<QQ", 0, LL_NET_CONNECT_TCP))
+    ruleset_fd = libc.syscall(
+        ctypes.c_long(SYS_LANDLOCK_CREATE_RULESET),
+        attr_buf,
+        ctypes.c_size_t(16),
+        ctypes.c_uint32(0),
+    )
+    if ruleset_fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"landlock_create_ruleset(net) failed: {os.strerror(err)}")
+    try:
+        _add_landlock_net_port_denylist(libc, ruleset_fd, blocked_ports)
+        if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"prctl(PR_SET_NO_NEW_PRIVS) failed: {os.strerror(err)}")
+        if libc.syscall(
+            ctypes.c_long(SYS_LANDLOCK_RESTRICT_SELF),
+            ctypes.c_int(ruleset_fd),
+            ctypes.c_uint32(0),
+        ) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"landlock_restrict_self(net) failed: {os.strerror(err)}")
+    finally:
+        os.close(ruleset_fd)
+
+
 def apply_landlock_and_exec(plan, cmd, env):
     abi = landlock_abi_version()
     if abi < 1:
@@ -579,12 +743,24 @@ def apply_landlock_and_exec(plan, cmd, env):
     rw_dir_access = handled
     rw_file_access = LL_EXECUTE | LL_READ_FILE | LL_WRITE_FILE | (LL_TRUNCATE if abi >= 3 else 0)
 
+    blocked_ports = plan.get("blocked_tcp_ports") or []
+    if blocked_ports and abi < 4:
+        raise RuntimeError(
+            f"Linux Landlock ABI v4+ is required to block TCP ports {sorted(blocked_ports)} "
+            f"(kernel reports ABI v{abi})"
+        )
+    use_net_block = bool(blocked_ports)
     libc = _libc()
-    attr_buf = ctypes.create_string_buffer(struct.pack("<Q", handled))
+    if use_net_block:
+        attr_buf = ctypes.create_string_buffer(struct.pack("<QQ", handled, LL_NET_CONNECT_TCP))
+        attr_size = 16
+    else:
+        attr_buf = ctypes.create_string_buffer(struct.pack("<Q", handled))
+        attr_size = 8
     ruleset_fd = libc.syscall(
         ctypes.c_long(SYS_LANDLOCK_CREATE_RULESET),
         attr_buf,
-        ctypes.c_size_t(8),
+        ctypes.c_size_t(attr_size),
         ctypes.c_uint32(0),
     )
     if ruleset_fd < 0:
@@ -617,6 +793,9 @@ def apply_landlock_and_exec(plan, cmd, env):
                     raise OSError(err, f"landlock_add_rule({path}) failed: {os.strerror(err)}")
             finally:
                 os.close(fd)
+
+        if use_net_block:
+            _add_landlock_net_port_denylist(libc, ruleset_fd, blocked_ports)
 
         if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
             err = ctypes.get_errno()
@@ -717,13 +896,20 @@ def main():
     if backend == "auto":
         if bwrap_available():
             backend = "bwrap"
-        elif landlock_abi_version() >= 1:
+        elif landlock_abi_version() >= (4 if plan["blocked_tcp_ports"] else 1):
             backend = "landlock"
         else:
-            sys.stderr.write(
-                "agent-jail: error: neither bwrap nor Linux Landlock is available "
-                "(bypass with DOTFILES_NO_JAIL=1 or unjail)\n"
-            )
+            if plan["blocked_tcp_ports"]:
+                sys.stderr.write(
+                    "agent-jail: error: neither bwrap nor Linux Landlock ABI v4+ "
+                    f"(required to block TCP ports {plan['blocked_tcp_ports']}) is available "
+                    "(bypass with DOTFILES_NO_JAIL=1 or unjail)\n"
+                )
+            else:
+                sys.stderr.write(
+                    "agent-jail: error: neither bwrap nor Linux Landlock is available "
+                    "(bypass with DOTFILES_NO_JAIL=1 or unjail)\n"
+                )
             return 1
 
     env = os.environ.copy()
@@ -740,6 +926,7 @@ def main():
             "ro_overrides": [str(p) for p in plan["ro_overrides"]],
             "masked_dirs": [str(p) for p in plan["masked_dirs"]],
             "masked_files": [str(p) for p in plan["masked_files"]],
+            "blocked_tcp_ports": plan["blocked_tcp_ports"],
             "command": cmd,
         }
         if backend == "bwrap":
@@ -752,10 +939,31 @@ def main():
         if not bwrap_bin:
             sys.stderr.write("agent-jail: error: bwrap not found on PATH\n")
             return 1
+        if plan["blocked_tcp_ports"]:
+            try:
+                st = os.stat(bwrap_bin)
+            except OSError as exc:
+                sys.stderr.write(f"agent-jail: error: cannot stat bwrap: {exc}\n")
+                return 1
+            if st.st_mode & 0o4000:
+                sys.stderr.write(
+                    "agent-jail: error: setuid bwrap cannot inherit Landlock TCP port blocks for "
+                    f"{plan['blocked_tcp_ports']} (use non-setuid bwrap or --backend landlock)\n"
+                )
+                return 1
+            try:
+                enforce_landlock_net_denylist(plan["blocked_tcp_ports"])
+            except (OSError, RuntimeError) as exc:
+                sys.stderr.write(f"agent-jail: error: {exc}\n")
+                return 1
         argv = build_bwrap_argv(plan, cmd, env)
         os.execvpe(bwrap_bin, argv, env)
 
-    apply_landlock_and_exec(plan, cmd, env)
+    try:
+        apply_landlock_and_exec(plan, cmd, env)
+    except (OSError, RuntimeError) as exc:
+        sys.stderr.write(f"agent-jail: error: {exc}\n")
+        return 1
     return 0
 
 

@@ -7,6 +7,7 @@ Renders to nothing once all required directories exist with mode 0700.
 */ -}}
 {{- $m := index .machines .machine -}}
 {{- $hasWg := get $m "wg" | default false -}}
+{{- $hasAlma := get $m "alma" | default false -}}
 {{- $vpns := get $m "vpns" | default list -}}
 {{- $needed := list -}}
 {{- if $hasWg -}}
@@ -15,6 +16,20 @@ Renders to nothing once all required directories exist with mode 0700.
 {{-   $wgOk := and $wgLstat (eq $wgLstat.type "dir") (eq (int $wgLstat.perm) 448) -}}
 {{-   if not $wgOk -}}
 {{-     $needed = append $needed $wgDir -}}
+{{-   end -}}
+{{- end -}}
+{{- if $hasAlma -}}
+{{-   $almaDir := joinPath .chezmoi.homeDir ".local/share/dotfiles/alma" -}}
+{{-   $almaLstat := lstat $almaDir -}}
+{{-   $almaOk := and $almaLstat (eq $almaLstat.type "dir") (eq (int $almaLstat.perm) 448) -}}
+{{-   if not $almaOk -}}
+{{-     $needed = append $needed $almaDir -}}
+{{-   end -}}
+{{-   $almaCfgDir := joinPath .chezmoi.homeDir ".config/dotfiles/alma" -}}
+{{-   $almaCfgLstat := lstat $almaCfgDir -}}
+{{-   $almaCfgOk := and $almaCfgLstat (eq $almaCfgLstat.type "dir") (eq (int $almaCfgLstat.perm) 448) -}}
+{{-   if not $almaCfgOk -}}
+{{-     $needed = append $needed $almaCfgDir -}}
 {{-   end -}}
 {{- end -}}
 {{- if $vpns -}}

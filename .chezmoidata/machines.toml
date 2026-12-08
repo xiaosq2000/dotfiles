@@ -30,6 +30,9 @@
 #                          supervised when active by `vpn@<id>.service`
 #   wg                     whether this host participates in the L3 WireGuard
 #                          mesh via `wg.service` and `dotfiles network wg`
+#   alma                   whether this host supervises the bwrap-sandboxed
+#                          `alma-server.service` mobile relay user unit
+#                          (`dotfiles network alma`)
 #   herdrMachines          SSH machine aliases federated into Herdr on this host
 #                          via `dotfiles herdr sync` (non-destructive; excludes
 #                          rotating login nodes such as `sicc`)
@@ -59,6 +62,7 @@ sudo = true
 manageSystem = true
 tunnels = ["imrl"]
 wg = true
+alma = true
 herdrMachines = ["imrl"]
 docs = ".agents/skills/machines/references/workstation.md"
 # Home is on a local NVMe with room to spare, so pixi's defaults are right.
@@ -75,6 +79,7 @@ sudo = true
 manageSystem = true
 vpns = ["um"]
 wg = true
+alma = true
 herdrMachines = ["workstation", "imrl"]
 docs = ".agents/skills/machines/references/laptop.md"
 # One 468 GB volume holds home, the checkout and the environments. Worth

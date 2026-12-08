@@ -58,6 +58,12 @@ tests
 # (0700) and must never be added to this public repository.
 .local/share/dotfiles/wg
 
+# Local-only Alma pairing secrets, operator relay URL, and session data live
+# under ~/.local/share/dotfiles/alma and ~/.config/dotfiles/alma (0700) and must
+# never reach this public repo.
+.local/share/dotfiles/alma
+.config/dotfiles/alma
+
 # lazy.nvim's lockfile. It cannot be one shared file: lazy rewrites it whenever
 # a machine updates its plugins, and the plugin set is theme-dependent, so a
 # machine on a Rosé Pine variant has no catppuccin entry at all. Managing it
@@ -142,6 +148,11 @@ tests
 {{ if not $wg -}}
 .config/systemd/user/wg.service
 .config/dotfiles/wireguard
+{{ end -}}
+{{ $alma := get (index .machines .machine) "alma" | default false -}}
+{{ if not $alma -}}
+.config/systemd/user/alma-server.service
+.local/libexec/dotfiles/alma-server-sandbox
 {{ end -}}
 
 # Configuration a machine's bundles do not select, from the `config` lists in
