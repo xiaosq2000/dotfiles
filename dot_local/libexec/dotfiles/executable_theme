@@ -298,12 +298,75 @@ fi
 
 chezmoi apply
 
+reload_kitty() {
+    local theme_file="$HOME/.config/kitty/current-theme.conf"
+    [ -r "$theme_file" ] || return 1
+    command -v kitten >/dev/null 2>&1 || return 1
+
+    if [ -n "${KITTY_WINDOW_ID:-}" ]; then
+        kitten @ set-colors --all --configured "$theme_file" 2>/dev/null
+        return $?
+    fi
+
+    # Inside local Herdr/tmux, KITTY_WINDOW_ID is unset; probe live local
+    # Kitty sockets (never touch a desk Kitty from an SSH session).
+    [ -z "${SSH_CONNECTION:-}" ] && [ -z "${SSH_TTY:-}" ] || return 1
+
+    local ptr="" addr="" sock_path="" reloaded=1
+    local -a candidates=() seen=()
+
+    if [ -n "${KITTY_LISTEN_ON:-}" ]; then
+        candidates+=("$KITTY_LISTEN_ON")
+    fi
+    if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+        ptr="$XDG_RUNTIME_DIR/dotfiles-kitty-socket"
+    else
+        ptr="${XDG_STATE_HOME:-$HOME/.local/state}/dotfiles/kitty-socket"
+    fi
+    if [ -r "$ptr" ]; then
+        IFS= read -r addr <"$ptr" || true
+        [ -n "$addr" ] && candidates+=("$addr")
+    fi
+    for sock_path in /tmp/kitty /tmp/kitty-*; do
+        if [ -S "$sock_path" ] && [ -O "$sock_path" ]; then
+            candidates+=("unix:$sock_path")
+        fi
+    done
+
+    [ "${#candidates[@]}" -gt 0 ] || return 1
+
+    local cand dup
+    for cand in "${candidates[@]}"; do
+        case "$cand" in
+        unix:*)
+            sock_path="${cand#unix:}"
+            [ -S "$sock_path" ] && [ -O "$sock_path" ] || continue
+            ;;
+        *)
+            continue
+            ;;
+        esac
+        dup=false
+        for addr in ${seen[@]+"${seen[@]}"}; do
+            if [ "$addr" = "$cand" ]; then
+                dup=true
+                break
+            fi
+        done
+        [ "$dup" = true ] && continue
+        seen+=("$cand")
+        if kitten @ --to "$cand" set-colors --all --configured "$theme_file" 2>/dev/null; then
+            reloaded=0
+        fi
+    done
+    return "$reloaded"
+}
+
 # Nudge the running programs that can reload without a restart. Each is
 # optional: a missing binary or a terminal without remote control enabled is
 # not an error, the new colours just arrive with the next start.
-if [ -n "${KITTY_WINDOW_ID:-}" ] && command -v kitten >/dev/null 2>&1; then
-    kitten @ set-colors --all --configured "$HOME/.config/kitty/current-theme.conf" 2>/dev/null &&
-        printf '  %s%s%s %sreloaded kitty%s\n' "${GREEN}" "${ICON_SUCCESS:-✓}" "${RESET}" "${DIM}" "${RESET}" || true
+if reload_kitty; then
+    printf '  %s%s%s %sreloaded kitty%s\n' "${GREEN}" "${ICON_SUCCESS:-✓}" "${RESET}" "${DIM}" "${RESET}"
 fi
 
 if command -v herdr >/dev/null 2>&1; then

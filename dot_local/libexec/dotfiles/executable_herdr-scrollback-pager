@@ -6,14 +6,20 @@ set -eu
 
 marker=""
 tmpfile="${HERDR_SCROLLBACK_FILE:-}"
+unwrapped_tmpfile="${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}"
 delete_tmpfile="${HERDR_SCROLLBACK_DELETE_FILE:-0}"
 
 cleanup() {
     if [ -n "$marker" ]; then
         rm -f "$marker"
     fi
-    if [ "$delete_tmpfile" = "1" ] && [ -n "$tmpfile" ]; then
-        rm -f "$tmpfile"
+    if [ "$delete_tmpfile" = "1" ]; then
+        if [ -n "$tmpfile" ]; then
+            rm -f "$tmpfile"
+        fi
+        if [ -n "$unwrapped_tmpfile" ]; then
+            rm -f "$unwrapped_tmpfile"
+        fi
     fi
 }
 trap cleanup EXIT INT TERM HUP
@@ -57,12 +63,14 @@ while [ "$#" -gt 0 ]; do
             fi
             pane_id="$2"
             tmpfile=""
+            unwrapped_tmpfile=""
             delete_tmpfile=0
             shift 2
             ;;
         --plain)
             format="text"
             tmpfile=""
+            unwrapped_tmpfile=""
             delete_tmpfile=0
             shift
             ;;
@@ -81,18 +89,24 @@ fi
 herdr_bin="${HERDR_BIN_PATH:-herdr}"
 if [ -z "$tmpfile" ] || [ ! -r "$tmpfile" ]; then
     tmpfile=$(mktemp "${TMPDIR:-/tmp}/herdr-scrollback.XXXXXX")
+    unwrapped_tmpfile=$(mktemp "${TMPDIR:-/tmp}/herdr-scrollback-unwrapped.XXXXXX")
     delete_tmpfile=1
     if [ "$format" = "ansi" ]; then
-        if ! "$herdr_bin" pane read "$pane_id" --source recent-unwrapped --ansi --lines "$lines" >"$tmpfile" 2>/dev/null; then
-            "$herdr_bin" pane read "$pane_id" --source recent-unwrapped --lines "$lines" >"$tmpfile"
+        if ! "$herdr_bin" pane read "$pane_id" --source recent --ansi --lines "$lines" >"$tmpfile" 2>/dev/null; then
+            "$herdr_bin" pane read "$pane_id" --source recent --lines "$lines" >"$tmpfile"
         fi
     else
-        "$herdr_bin" pane read "$pane_id" --source recent-unwrapped --lines "$lines" >"$tmpfile"
+        "$herdr_bin" pane read "$pane_id" --source recent --lines "$lines" >"$tmpfile"
+    fi
+    if ! "$herdr_bin" pane read "$pane_id" --source recent-unwrapped --lines "$lines" >"$unwrapped_tmpfile" 2>/dev/null; then
+        rm -f "$unwrapped_tmpfile"
+        unwrapped_tmpfile=""
     fi
 fi
 
 HERDR_SCROLLBACK_PAGER=1 \
 HERDR_SCROLLBACK_FILE="$tmpfile" \
+HERDR_SCROLLBACK_UNWRAPPED_FILE="$unwrapped_tmpfile" \
 HERDR_SCROLLBACK_PANE_ID="$pane_id" \
 HERDR_SCROLLBACK_BIN="$herdr_bin" \
 HERDR_SCROLLBACK_SEARCH="$search" \

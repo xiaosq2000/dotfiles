@@ -25,9 +25,12 @@ return {
 		lazy = false,
 		priority = 1000,
 		config = function()
+{{- if eq $s.nvimName "catppuccin" }}
+			require("catppuccin").setup({ term_colors = true })
+{{- end }}
 			vim.cmd.colorscheme("{{ $t.nvim }}")
 		end,
 	},
 {{ range $scheme, $other := .schemes }}{{ if ne $scheme $t.scheme }}	-- {{ $scheme }}: installed so switching to it needs no download.
-	{ "{{ $other.nvimRepo }}", name = "{{ $other.nvimName }}", lazy = true },
+	{ "{{ $other.nvimRepo }}", name = "{{ $other.nvimName }}", lazy = true{{ if eq $other.nvimName "catppuccin" }}, opts = { term_colors = true }{{ end }} },
 {{ end }}{{ end }}}

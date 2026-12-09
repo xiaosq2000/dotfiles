@@ -12,20 +12,38 @@ vim.g.loaded_netrwPlugin = 1
 --------------------------------------------------------------------------------
 ------------------------------------- ui ---------------------------------------
 --------------------------------------------------------------------------------
+local scrollback_pager = require("core.env").scrollback_pager
 vim.o.cmdheight = 0
 vim.o.winborder = "rounded"
-vim.o.number = true
-vim.o.relativenumber = true
 vim.o.termguicolors = true
 vim.o.updatetime = 300
--- views can only be fully collapsed with the global statusline
-vim.o.laststatus = 3
+if scrollback_pager then
+	-- Apply frozen-screen pager defaults before VimEnter to avoid a 1-frame
+	-- flash of line numbers, global statusline, or `~` end-of-buffer markers.
+	vim.o.number = false
+	vim.o.relativenumber = false
+	vim.o.signcolumn = "no"
+	vim.o.foldcolumn = "0"
+	vim.o.laststatus = 0
+	vim.o.showmode = false
+	vim.o.ruler = false
+	vim.o.wrap = false
+	vim.o.scrolloff = 0
+	vim.opt.fillchars:append({ eob = " " })
+	vim.opt.shortmess:append("AI")
+else
+	vim.o.number = true
+	vim.o.relativenumber = true
+	-- views can only be fully collapsed with the global statusline
+	vim.o.laststatus = 3
+end
 
 --------------------------------------------------------------------------------
 ------------------------------------ indent ------------------------------------
 --------------------------------------------------------------------------------
-vim.o.tabstop = 4
-vim.o.softtabstop = 4
+local tab_width = scrollback_pager and 8 or 4
+vim.o.tabstop = tab_width
+vim.o.softtabstop = tab_width
 vim.o.shiftwidth = 4
 vim.o.expandtab = true
 vim.o.smartindent = true

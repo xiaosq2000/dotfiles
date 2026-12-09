@@ -115,6 +115,17 @@ with tempfile.TemporaryDirectory(prefix="herdr-theme-") as temporary:
             subprocess.run([herdr_check_bin, "config", "check"], check=True,
                            env={**os.environ, "HERDR_CONFIG_PATH": str(target)}, capture_output=True)
 
+        # Rendered Neovim colorscheme must enable catppuccin term_colors so ANSI 16
+        # scrollback spans never fall back to a stale palette.
+        cs_rendered = subprocess.check_output(
+            command + ["execute-template", "--file", str(ROOT / "private_dot_config/nvim/lua/plugins/ui/colorscheme.lua.tmpl")],
+            text=True,
+        )
+        if variant.startswith("catppuccin-"):
+            assert 'require("catppuccin").setup({ term_colors = true })' in cs_rendered, (variant, cs_rendered)
+        else:
+            assert "opts = { term_colors = true }" in cs_rendered, (variant, cs_rendered)
+
     script = subprocess.check_output(command + ["execute-template", "--file",
         str(ROOT / "private_dot_config/herdr/modify_config.toml.tmpl")], text=True)
 
@@ -217,12 +228,19 @@ test "$*" = "server reload-config" || exit 2
 echo reload >> "$THEME_TEST_LOG"
 exit "${THEME_TEST_RELOAD_STATUS:-0}"
 ''')
+    (stubs / "kitten").write_text('''#!/bin/sh
+printf 'kitten:%s\\n' "$*" >> "$THEME_TEST_LOG"
+exit 0
+''')
     for stub in stubs.iterdir():
         stub.chmod(0o755)
     log = base / "theme.log"
     environment = {**os.environ, "HOME": str(home), "CHEZMOI_CONFIG_FILE": str(config),
                    "PATH": str(stubs) + os.pathsep + os.environ["PATH"], "THEME_TEST_LOG": str(log)}
     environment.pop("KITTY_WINDOW_ID", None)
+    environment.pop("KITTY_LISTEN_ON", None)
+    environment.pop("SSH_CONNECTION", None)
+    environment.pop("SSH_TTY", None)
     for status in ("0", "1"):
         config.write_text('[data]\ntheme = "rose-pine"\n')
         log.write_text("")
@@ -231,6 +249,51 @@ exit "${THEME_TEST_RELOAD_STATUS:-0}"
                                 text=True, capture_output=True, check=True)
         assert log.read_text().splitlines() == ["apply", "reload"]
         assert ("reloaded herdr" in result.stdout) == (status == "0")
+
+    # Running `dotfiles theme` inside Herdr (KITTY_WINDOW_ID unset) must still
+    # live-reload Kitty via the local socket pointer file, but never over SSH.
+    kitty_theme_file = home / ".config/kitty/current-theme.conf"
+    kitty_theme_file.parent.mkdir(parents=True, exist_ok=True)
+    kitty_theme_file.write_text("background #1e1e2e\n", encoding="utf-8")
+    fake_runtime = base / "xdg-runtime"
+    fake_runtime.mkdir()
+    live_kitty_sock_path = fake_runtime / "kitty-live.sock"
+    live_kitty_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    live_kitty_srv.bind(str(live_kitty_sock_path))
+    live_kitty_srv.listen(1)
+    try:
+        (fake_runtime / "dotfiles-kitty-socket").write_text(f"unix:{live_kitty_sock_path}\n", encoding="utf-8")
+        config.write_text('[data]\ntheme = "rose-pine"\n')
+        log.write_text("")
+        res_kitty = subprocess.run(
+            ["bash", str(ROOT / "dot_local/libexec/dotfiles/executable_theme"), "catppuccin-mocha"],
+            env={**environment, "XDG_RUNTIME_DIR": str(fake_runtime), "THEME_TEST_RELOAD_STATUS": "0"},
+            text=True, capture_output=True, check=True,
+        )
+        lines_kitty = log.read_text().splitlines()
+        assert f"kitten:@ --to unix:{live_kitty_sock_path} set-colors --all --configured {kitty_theme_file}" in lines_kitty, lines_kitty
+        assert "reloaded kitty" in res_kitty.stdout, res_kitty.stdout
+
+        # Over SSH without KITTY_WINDOW_ID, never probe local Kitty sockets.
+        config.write_text('[data]\ntheme = "rose-pine"\n')
+        log.write_text("")
+        res_ssh = subprocess.run(
+            ["bash", str(ROOT / "dot_local/libexec/dotfiles/executable_theme"), "catppuccin-mocha"],
+            env={
+                **environment,
+                "XDG_RUNTIME_DIR": str(fake_runtime),
+                "SSH_CONNECTION": "127.0.0.1 1 127.0.0.1 22",
+                "THEME_TEST_RELOAD_STATUS": "0",
+            },
+            text=True, capture_output=True, check=True,
+        )
+        assert not any(line.startswith("kitten:") for line in log.read_text().splitlines()), log.read_text()
+        assert "reloaded kitty" not in res_ssh.stdout, res_ssh.stdout
+    finally:
+        live_kitty_srv.close()
+        live_kitty_sock_path.unlink(missing_ok=True)
+    kitty_theme_file.unlink()
+
     config.write_text('[data]\ntheme = "rose-pine"\n')
     log.write_text("")
     subprocess.run(["bash", str(ROOT / "dot_local/libexec/dotfiles/executable_theme"), "--dry-run", "catppuccin-mocha"],
@@ -259,10 +322,13 @@ fi
 printf 'HERDR:%s\\n' "$*" >> "$HELPER_LOG"
 ''')
     (helper_stubs / "nvim").write_text('''#!/bin/sh
-printf 'NVIM:pager=%s:search=%s:pane=%s:exists=%s:args=%s\\n' \
+printf 'NVIM:pager=%s:search=%s:pane=%s:exists=%s:unwrapped=%s:args=%s\\n' \
     "$HERDR_SCROLLBACK_PAGER" "$HERDR_SCROLLBACK_SEARCH" "$HERDR_SCROLLBACK_PANE_ID" \
-    "$(test -f "$HERDR_SCROLLBACK_FILE" && echo 1 || echo 0)" "$*" >> "$HELPER_LOG"
+    "$(test -f "$HERDR_SCROLLBACK_FILE" && echo 1 || echo 0)" \
+    "$(test -n "${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}" && test -f "$HERDR_SCROLLBACK_UNWRAPPED_FILE" && echo 1 || echo 0)" \
+    "$*" >> "$HELPER_LOG"
 printf 'TMPFILE:%s\\n' "$HERDR_SCROLLBACK_FILE" >> "$HELPER_LOG"
+printf 'UNWRAPPED:%s\\n' "${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}" >> "$HELPER_LOG"
 ''')
     for stub in helper_stubs.iterdir():
         stub.chmod(0o755)
@@ -377,19 +443,24 @@ printf 'TMPFILE:%s\\n' "$HERDR_SCROLLBACK_FILE" >> "$HELPER_LOG"
     helper_log.write_text("")
     subprocess.run([scrollback_action, "--search", "--lines", "4321"], env=sb_action_env, check=True)
     action_lines = helper_log.read_text().splitlines()
-    assert action_lines[0] == "READ:pane read w1:p2 --source recent-unwrapped --ansi --lines 4321", action_lines
-    assert action_lines[1].startswith(
+    assert action_lines[0] == "READ:pane read w1:p2 --source recent --ansi --lines 4321", action_lines
+    assert action_lines[1] == "READ:pane read w1:p2 --source recent-unwrapped --lines 4321", action_lines
+    assert action_lines[2].startswith(
         "OPEN:plugin pane open --plugin dotfiles.herdr-nav --entrypoint scrollback --placement overlay --focus "
     ), action_lines
-    assert "--env HERDR_SCROLLBACK_PANE_ID=w1:p2" in action_lines[1], action_lines
-    assert "--env HERDR_SCROLLBACK_SEARCH=1" in action_lines[1], action_lines
-    assert "--env HERDR_SCROLLBACK_DELETE_FILE=1" in action_lines[1], action_lines
+    assert "--env HERDR_SCROLLBACK_PANE_ID=w1:p2" in action_lines[2], action_lines
+    assert "--env HERDR_SCROLLBACK_SEARCH=1" in action_lines[2], action_lines
+    assert "--env HERDR_SCROLLBACK_DELETE_FILE=1" in action_lines[2], action_lines
     captured_file = Path(
-        next(tok.split("=", 1)[1] for tok in action_lines[1].split() if tok.startswith("HERDR_SCROLLBACK_FILE="))
+        next(tok.split("=", 1)[1] for tok in action_lines[2].split() if tok.startswith("HERDR_SCROLLBACK_FILE="))
+    )
+    captured_unwrapped = Path(
+        next(tok.split("=", 1)[1] for tok in action_lines[2].split() if tok.startswith("HERDR_SCROLLBACK_UNWRAPPED_FILE="))
     )
     assert captured_file.exists(), captured_file
+    assert captured_unwrapped.exists(), captured_unwrapped
 
-    # Hand off pre-captured file into --pager mode (no duplicate pane read; cleans up file + PID marker).
+    # Hand off pre-captured files into --pager mode (no duplicate pane read; cleans up both files + PID marker).
     helper_log.write_text("")
     pager_from_action_env = {
         **helper_env,
@@ -397,17 +468,19 @@ printf 'TMPFILE:%s\\n' "$HERDR_SCROLLBACK_FILE" >> "$HELPER_LOG"
         "HERDR_PLUGIN_STATE_DIR": str(sb_state_dir),
         "HERDR_SCROLLBACK_PANE_ID": "w1:p2",
         "HERDR_SCROLLBACK_FILE": str(captured_file),
+        "HERDR_SCROLLBACK_UNWRAPPED_FILE": str(captured_unwrapped),
         "HERDR_SCROLLBACK_DELETE_FILE": "1",
         "HERDR_SCROLLBACK_SEARCH": "1",
         "HERDR_SCROLLBACK_LINES": "4321",
     }
     subprocess.run([scrollback_action, "--pager"], env=pager_from_action_env, check=True)
     pager_handoff_lines = helper_log.read_text().splitlines()
-    assert pager_handoff_lines[0] == "NVIM:pager=1:search=1:pane=w1:p2:exists=1:args=-n -i NONE", pager_handoff_lines
+    assert pager_handoff_lines[0] == "NVIM:pager=1:search=1:pane=w1:p2:exists=1:unwrapped=1:args=-n -i NONE", pager_handoff_lines
     assert not captured_file.exists(), f"pre-captured file leaked: {captured_file}"
+    assert not captured_unwrapped.exists(), f"pre-captured unwrapped file leaked: {captured_unwrapped}"
     assert not (sb_state_dir / "pager-w1_p9.pid").exists(), "pager PID marker leaked"
 
-    # Failed `plugin pane open` must delete its pre-captured temp file immediately.
+    # Failed `plugin pane open` must delete both pre-captured temp files immediately.
     helper_log.write_text("")
     fail_res = subprocess.run(
         [scrollback_action],
@@ -419,9 +492,13 @@ printf 'TMPFILE:%s\\n' "$HERDR_SCROLLBACK_FILE" >> "$HELPER_LOG"
     assert fail_res.returncode != 0
     fail_lines = helper_log.read_text().splitlines()
     failed_file = Path(
-        next(tok.split("=", 1)[1] for tok in fail_lines[1].split() if tok.startswith("HERDR_SCROLLBACK_FILE="))
+        next(tok.split("=", 1)[1] for tok in fail_lines[2].split() if tok.startswith("HERDR_SCROLLBACK_FILE="))
+    )
+    failed_unwrapped = Path(
+        next(tok.split("=", 1)[1] for tok in fail_lines[2].split() if tok.startswith("HERDR_SCROLLBACK_UNWRAPPED_FILE="))
     )
     assert not failed_file.exists(), f"failed open leaked temp file: {failed_file}"
+    assert not failed_unwrapped.exists(), f"failed open leaked unwrapped temp file: {failed_unwrapped}"
 
     # Nesting guard: live PID marker skips opening a second overlay; stale PID is purged.
     live_marker = sb_state_dir / "pager-w1_p2.pid"
@@ -433,13 +510,17 @@ printf 'TMPFILE:%s\\n' "$HERDR_SCROLLBACK_FILE" >> "$HELPER_LOG"
     helper_log.write_text("")
     subprocess.run([scrollback_action], env=sb_action_env, check=True)
     stale_lines = helper_log.read_text().splitlines()
-    assert len(stale_lines) == 2 and not live_marker.exists(), stale_lines
+    assert len(stale_lines) == 3 and not live_marker.exists(), stale_lines
     stale_file = Path(
-        next(tok.split("=", 1)[1] for tok in stale_lines[1].split() if tok.startswith("HERDR_SCROLLBACK_FILE="))
+        next(tok.split("=", 1)[1] for tok in stale_lines[2].split() if tok.startswith("HERDR_SCROLLBACK_FILE="))
+    )
+    stale_unwrapped = Path(
+        next(tok.split("=", 1)[1] for tok in stale_lines[2].split() if tok.startswith("HERDR_SCROLLBACK_UNWRAPPED_FILE="))
     )
     stale_file.unlink(missing_ok=True)
+    stale_unwrapped.unlink(missing_ok=True)
 
-    # Standalone scrollback pager still captures ANSI output itself and cleans up its temp file.
+    # Standalone scrollback pager still captures both visual + unwrapped files and cleans up both.
     helper_log.write_text("")
     subprocess.run(
         [str(ROOT / "dot_local/libexec/dotfiles/executable_herdr-scrollback-pager"), "--search", "--lines", "1234"],
@@ -447,10 +528,13 @@ printf 'TMPFILE:%s\\n' "$HERDR_SCROLLBACK_FILE" >> "$HELPER_LOG"
         check=True,
     )
     pager_lines = helper_log.read_text().splitlines()
-    assert pager_lines[0] == "READ:pane read w1:p2 --source recent-unwrapped --ansi --lines 1234", pager_lines
-    assert pager_lines[1] == "NVIM:pager=1:search=1:pane=w1:p2:exists=1:args=-n -i NONE", pager_lines
-    tmp_path = Path(pager_lines[2].removeprefix("TMPFILE:"))
+    assert pager_lines[0] == "READ:pane read w1:p2 --source recent --ansi --lines 1234", pager_lines
+    assert pager_lines[1] == "READ:pane read w1:p2 --source recent-unwrapped --lines 1234", pager_lines
+    assert pager_lines[2] == "NVIM:pager=1:search=1:pane=w1:p2:exists=1:unwrapped=1:args=-n -i NONE", pager_lines
+    tmp_path = Path(pager_lines[3].removeprefix("TMPFILE:"))
+    unwrapped_path = Path(pager_lines[4].removeprefix("UNWRAPPED:"))
     assert not tmp_path.exists(), f"scrollback temp file leaked: {tmp_path}"
+    assert not unwrapped_path.exists(), f"scrollback unwrapped temp file leaked: {unwrapped_path}"
 
     # Verify Neovim Lua scrollback engine via `nvim -l` (nonzero exit on any assertion failure)
     # with stubbed clipboards and a live Unix-socket mock server.
@@ -548,6 +632,43 @@ printf 'TMPFILE:%s\\n' "$HERDR_SCROLLBACK_FILE" >> "$HELPER_LOG"
             bridge.record_live_kitty_socket(f"unix:{fake_kitty_sock}", pointer_path=kitty_sock_ptr)
             assert kitty_sock_ptr.read_text(encoding="utf-8").strip() == f"unix:{fake_kitty_sock}"
             assert (kitty_sock_ptr.stat().st_mode & 0o777) == 0o600
+
+            # Live Kitty ColorProfile + viewport extraction for transparent scrollback.
+            class _SharpColor:
+                def __init__(self, sharp):
+                    self.as_sharp = sharp
+
+            class _FakeProfile:
+                default_bg = _SharpColor("#eff1f5")
+                default_fg = _SharpColor("#4c4f69")
+                highlight_bg = _SharpColor("#acb0be")
+                highlight_fg = _SharpColor("#4c4f69")
+
+                def as_dict(self):
+                    return {f"color{i}": (0x101010 + i * 0x050505) for i in range(16)}
+
+            class _FakeCursor:
+                x = 7
+                y = 4
+
+            class _FakeScreen:
+                color_profile = _FakeProfile()
+                cursor = _FakeCursor()
+                lines = 40
+                columns = 120
+                scrolled_by = 3
+
+            class _FakeWindow:
+                screen = _FakeScreen()
+
+            extracted_colors = bridge.extract_kitty_colors(_FakeWindow())
+            assert extracted_colors["bg"] == "#eff1f5"
+            assert extracted_colors["fg"] == "#4c4f69"
+            assert extracted_colors["sel_bg"] == "#acb0be"
+            assert extracted_colors["c0"] == "#101010"
+            assert extracted_colors["c15"] == "#5b5b5b"
+            extracted_vp = bridge.extract_kitty_viewport(_FakeWindow())
+            assert extracted_vp == {"lines": 40, "columns": 120, "scrolled_by": 3, "cursor_x": 7, "cursor_y": 4}
             received_requests.clear()
 
             # Stub `kitten` for testing Kitty scrollback paste-back (--stdin).
@@ -758,6 +879,134 @@ assert_yank(3, 0, "<C-v>2k$", "abcdef\\n1234567890\\nxyz")
 assert_yank(1, 0, "<C-v>3j$", "abcdef\\n1234567890\\nxyz\\n你好世界!")
 assert_yank(1, 0, "Vj$", "abcdef\\n1234567890")
 vim.fn.delete(sb_tmp)
+
+-- Verify 1:1 frozen-screen options, transparent Normal bg, and corner badge float.
+assert(vim.wo.wrap == false, "expected nowrap in visual scrollback mode")
+assert(vim.bo.tabstop == 8, "expected terminal 8-col tabstop")
+assert(vim.wo.scrolloff == 0, "expected scrolloff=0")
+assert(vim.wo.winbar == "", "expected empty winbar")
+assert(vim.o.laststatus == 0, "expected laststatus=0")
+local norm_hl = vim.api.nvim_get_hl(0, {{ name = "Normal", link = false }})
+assert(norm_hl.bg == nil, "expected transparent Normal bg, got: " .. vim.inspect(norm_hl))
+assert(sb._active_pager and sb._active_pager.badge_win and vim.api.nvim_win_is_valid(sb._active_pager.badge_win))
+local badge_text = vim.api.nvim_buf_get_lines(sb._active_pager.badge_buf, 0, -1, false)[1] or ""
+assert(badge_text:find("g%? help") ~= nil, "expected g? help hint in badge, got: " .. badge_text)
+assert(badge_text:find("ALL") == nil, "single-screen badge should omit ALL, got: " .. badge_text)
+
+-- Verify Kitty wrap-marker parsing (\\r soft-wrap vs \\r\\n hard break, trailing blank rows).
+local kw_lines, kw_wraps = sb.split_kitty_wrapped("\\27[mAAA\\r\\27[mBBB\\r\\n\\27[mCCC\\r\\n\\r\\n\\r")
+assert(#kw_lines == 5, vim.inspect(kw_lines))
+assert(kw_wraps[1] == true and kw_wraps[2] == false and kw_wraps[3] == false and kw_wraps[4] == false and kw_wraps[5] == false, vim.inspect(kw_wraps))
+
+-- Verify Herdr bottom-up soft-wrap alignment (wrapped URL, CJK trailing-space wrap,
+-- top truncation extra history, and 1-line tail output race).
+local vis_sample = {{
+  "https://example.com/very/",
+  "long/path/page",
+  "123456789 ",
+  "中文结尾",
+  "hard-line",
+  "race-extra-tail",
+}}
+local unwrap_sample = {{
+  "older-truncated-top-line",
+  "https://example.com/very/long/path/page",
+  "123456789中文结尾",
+  "hard-line",
+}}
+local det = sb.detect_soft_wraps(vis_sample, unwrap_sample)
+assert(det[1] == true and det[2] == false, vim.inspect(det))
+assert(det[3] == true and det[4] == false, vim.inspect(det))
+assert(det[5] == false and det[6] == false, vim.inspect(det))
+
+-- Verify soft-wrapped visual yank (v/V joins soft wraps, <C-v> keeps block, yy copies full logical line),
+-- wrapped URL hint extraction, `gw` view toggle, and `g?` help popup.
+local wrap_tmp = vim.fn.tempname()
+local unwrap_tmp = vim.fn.tempname()
+vim.fn.writefile({{
+  "\\27[34msee https://herdr.dev/very/\\27[0m",
+  "\\27[34mlong/wrapped/url\\27[0m end",
+  "second-hard-line",
+}}, wrap_tmp)
+vim.fn.writefile({{
+  "see https://herdr.dev/very/long/wrapped/url end",
+  "second-hard-line",
+}}, unwrap_tmp)
+vim.env.HERDR_SCROLLBACK_FILE = wrap_tmp
+vim.env.HERDR_SCROLLBACK_UNWRAPPED_FILE = unwrap_tmp
+vim.env.DOTFILES_SCROLLBACK_COLORS = vim.json.encode({{
+  bg = "#eff1f5",
+  fg = "#4c4f69",
+  sel_bg = "#acb0be",
+  sel_fg = "#4c4f69",
+  c4 = "#1e66f5",
+}})
+sb.open()
+local pal = sb.resolve_palette()
+assert(pal.is_light == true and pal.ansi[4] == "#1e66f5" and pal.sel_bg == "#acb0be", vim.inspect(pal))
+local vis_hl = vim.api.nvim_get_hl(0, {{ name = "DotfilesScrollbackVisual", link = false }})
+assert(vis_hl.bg == 0xacb0be, vim.inspect(vis_hl))
+
+-- Linewise visual across wrapped rows joins row 1 + row 2 without newline, keeps hard newline before row 3.
+assert_yank(1, 0, "Vj", "see https://herdr.dev/very/long/wrapped/url end")
+assert_yank(1, 0, "V2j", "see https://herdr.dev/very/long/wrapped/url end\\nsecond-hard-line")
+-- Visual-Block across wrapped rows stays rectangular (keeps newline).
+assert_yank(1, 0, "<C-v>j3l", "see \\nlong")
+-- Normal `yy` on row 2 copies the entire logical unwrapped line (row 1 + row 2).
+vim.fn.setreg('"', "")
+vim.api.nvim_win_set_cursor(0, {{ 2, 0 }})
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("yy", true, false, true), "tx", false)
+assert(vim.fn.getreg('"') == "see https://herdr.dev/very/long/wrapped/url end", vim.fn.getreg('"'))
+
+-- Hints extraction on wrapped URL returns the complete unwrapped URL.
+local wrapped_hint = sb.extract_flash_match(
+  vim.api.nvim_get_current_buf(),
+  {{ pos = {{ 1, 4 }}, end_pos = {{ 1, 26 }} }},
+  sb._active_pager
+)
+assert(wrapped_hint == "https://herdr.dev/very/long/wrapped/url", wrapped_hint)
+
+-- `gw` toggles to unwrapped logical view (2 lines, wrap=true) and back (3 lines, wrap=false).
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("gw", true, false, true), "tx", false)
+assert(sb._active_pager.view_mode == "unwrapped" and vim.wo.wrap == true and vim.api.nvim_buf_line_count(0) == 2)
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("gw", true, false, true), "tx", false)
+assert(sb._active_pager.view_mode == "visual" and vim.wo.wrap == false and vim.api.nvim_buf_line_count(0) == 3)
+
+-- `g?` opens and closes the keymap cheatsheet popup without closing the pager.
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("g?", true, false, true), "tx", false)
+assert(sb._active_pager.help_win and vim.api.nvim_win_is_valid(sb._active_pager.help_win))
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("g?", true, false, true), "tx", false)
+assert(sb._active_pager.help_win == nil)
+
+-- Light background fallback without Kitty colors or terminal_color_N must NOT fall back to dark Rose Pine.
+vim.env.DOTFILES_SCROLLBACK_COLORS = nil
+for i = 0, 15 do vim.g["terminal_color_" .. i] = nil end
+vim.o.background = "light"
+local light_pal = sb.resolve_palette()
+assert(light_pal.is_light == true and light_pal.ansi[0] ~= "#1f1d2e", vim.inspect(light_pal))
+
+-- Tall scrollable buffer shows BOTTOM at bottom and TOP at top (never BOT/ALL).
+local tall_tmp = vim.fn.tempname()
+local tall_lines = {{}}
+for i = 1, 80 do
+  table.insert(tall_lines, "line-" .. i)
+end
+vim.fn.writefile(tall_lines, tall_tmp)
+vim.env.HERDR_SCROLLBACK_FILE = tall_tmp
+vim.env.HERDR_SCROLLBACK_UNWRAPPED_FILE = nil
+sb.open()
+local bot_badge = vim.api.nvim_buf_get_lines(sb._active_pager.badge_buf, 0, -1, false)[1] or ""
+assert(bot_badge:find("BOTTOM") ~= nil and bot_badge:find("ALL") == nil, "expected BOTTOM badge, got: " .. bot_badge)
+vim.fn.winrestview({{ topline = 1, lnum = 1, col = 0 }})
+vim.api.nvim_exec_autocmds("WinScrolled", {{}})
+vim.wait(20, function() return false end)
+local top_badge = vim.api.nvim_buf_get_lines(sb._active_pager.badge_buf, 0, -1, false)[1] or ""
+assert(top_badge:find("TOP") ~= nil, "expected TOP badge, got: " .. top_badge)
+vim.fn.delete(tall_tmp)
+
+vim.fn.delete(wrap_tmp)
+vim.fn.delete(unwrap_tmp)
+vim.env.HERDR_SCROLLBACK_UNWRAPPED_FILE = nil
 assert(type(nav.setup) == "function")
 """, encoding="utf-8")
 

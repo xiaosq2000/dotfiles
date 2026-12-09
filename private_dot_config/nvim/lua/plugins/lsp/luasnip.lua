@@ -2,6 +2,7 @@
 return {
 	{
 		"L3MON4D3/LuaSnip",
+		cond = not require("core.env").scrollback_pager,
 		version = "v2.*",
 		build = "make install_jsregexp",
 		config = function()

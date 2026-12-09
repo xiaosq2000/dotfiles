@@ -248,12 +248,71 @@ def _forward_key(window: Any, key_code: int, mods: int) -> None:
         window.write_to_child(seq.encode("ascii"))
 
 
+def _color_to_hex(value: Any) -> str | None:
+    if value is None:
+        return None
+    sharp = getattr(value, "as_sharp", None)
+    if isinstance(sharp, str) and sharp.startswith("#"):
+        return sharp.lower()
+    if isinstance(value, int) and 0 <= value <= 0xFFFFFF:
+        return f"#{value:06x}"
+    if isinstance(value, str) and value.startswith("#"):
+        return value.lower()
+    return None
+
+
+def extract_kitty_colors(window: Any) -> dict[str, str]:
+    """Read the active Kitty window's live ColorProfile (bg/fg/selection/0..15)."""
+    screen = getattr(window, "screen", None)
+    profile = getattr(screen, "color_profile", None)
+    if profile is None:
+        return {}
+    colors: dict[str, str] = {}
+    for attr, key in (
+        ("default_bg", "bg"),
+        ("default_fg", "fg"),
+        ("highlight_bg", "sel_bg"),
+        ("highlight_fg", "sel_fg"),
+    ):
+        hex_val = _color_to_hex(getattr(profile, attr, None))
+        if hex_val:
+            colors[key] = hex_val
+    as_dict = getattr(profile, "as_dict", None)
+    table = as_dict() if callable(as_dict) else {}
+    if isinstance(table, dict):
+        for idx in range(16):
+            hex_val = _color_to_hex(table.get(f"color{idx}"))
+            if hex_val:
+                colors[f"c{idx}"] = hex_val
+    return colors
+
+
+def extract_kitty_viewport(window: Any) -> dict[str, int]:
+    """Read the active Kitty screen geometry, scroll offset, and cursor position."""
+    screen = getattr(window, "screen", None)
+    if screen is None:
+        return {}
+    cursor = getattr(screen, "cursor", None)
+    viewport: dict[str, int] = {}
+    for src, attr, key in (
+        (screen, "lines", "lines"),
+        (screen, "columns", "columns"),
+        (screen, "scrolled_by", "scrolled_by"),
+        (cursor, "x", "cursor_x"),
+        (cursor, "y", "cursor_y"),
+    ):
+        val = getattr(src, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool):
+            viewport[key] = val
+    return viewport
+
+
 def _launch_kitty_scrollback(boss: Any, window: Any, search: bool) -> None:
-    text = window.as_text(as_ansi=True, add_history=True)
+    text = window.as_text(as_ansi=True, add_history=True, add_wrap_markers=True)
     fd, tmp_path = tempfile.mkstemp(prefix="kitty-scrollback-", suffix=".ansi")
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace", newline="") as fh:
             fh.write(text)
     except OSError:
         try:
@@ -263,15 +322,26 @@ def _launch_kitty_scrollback(boss: Any, window: Any, search: bool) -> None:
         return
 
     listen_on = getattr(boss, "listening_on", "") or ""
+    colors = extract_kitty_colors(window)
+    viewport = extract_kitty_viewport(window)
     launch_args = [
         "--type=overlay",
         "--cwd=current",
         "--env=DOTFILES_SCROLLBACK_PAGER=1",
         "--env=DOTFILES_SCROLLBACK_BACKEND=kitty",
         f"--env=DOTFILES_SCROLLBACK_FILE={tmp_path}",
+        "--env=DOTFILES_SCROLLBACK_WRAP_MARKERS=1",
         f"--env=DOTFILES_SCROLLBACK_SEARCH={'1' if search else '0'}",
         f"--env=DOTFILES_SCROLLBACK_KITTY_WINDOW_ID={window.id}",
     ]
+    if colors:
+        launch_args.append(
+            f"--env=DOTFILES_SCROLLBACK_COLORS={json.dumps(colors, separators=(',', ':'))}"
+        )
+    if viewport:
+        launch_args.append(
+            f"--env=DOTFILES_SCROLLBACK_VIEWPORT={json.dumps(viewport, separators=(',', ':'))}"
+        )
     if listen_on:
         launch_args.append(f"--env=KITTY_LISTEN_ON={listen_on}")
     overlay_cmd = (
@@ -331,6 +401,7 @@ def handle_result(args: list[str], _answer: str, target_window_id: int, boss: An
     if action == "scrollback":
         search = "--search" in args[2:]
         if kind == "herdr":
+            record_live_kitty_socket(listen_on)
             from kitty.fast_data_types import GLFW_MOD_ALT, GLFW_MOD_CONTROL
 
             key_code = ord("/") if search else ord("h")

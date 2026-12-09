@@ -1,5 +1,6 @@
 return {
 	"nvim-lualine/lualine.nvim",
+	cond = not require("core.env").scrollback_pager,
 	dependencies = { "nvim-tree/nvim-web-devicons" },
 	config = function()
 		-- The colours come from highlight groups every colorscheme sets, so the
