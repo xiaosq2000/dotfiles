@@ -6,6 +6,7 @@
 --- logical lines.
 local env = require("core.env")
 local herdr_clipboard = require("core.herdr_clipboard")
+local nav = require("core.nav")
 
 local M = {}
 
@@ -953,7 +954,7 @@ function M.send_to_active_pane(text)
 		return false
 	end
 
-	local herdr_bin = vim.env.HERDR_SCROLLBACK_BIN or vim.env.HERDR_BIN_PATH or "herdr"
+	local herdr_bin = nav.resolve_herdr_bin(vim.env.HERDR_SCROLLBACK_BIN)
 	local res = vim.system({ herdr_bin, "pane", "send-text", pane_id, text }):wait(3000)
 	if res.code ~= 0 then
 		vim.notify("Herdr send-text failed: " .. vim.trim(res.stderr or ""), vim.log.levels.ERROR)
@@ -1570,7 +1571,7 @@ local function deep_reload(pager)
 	if not pane_id or pane_id == "" then
 		return
 	end
-	local herdr_bin = vim.env.HERDR_SCROLLBACK_BIN or vim.env.HERDR_BIN_PATH or "herdr"
+	local herdr_bin = nav.resolve_herdr_bin(vim.env.HERDR_SCROLLBACK_BIN)
 	local lines = vim.env.HERDR_SCROLLBACK_LINES or "50000"
 	local res = vim.system({
 		herdr_bin,

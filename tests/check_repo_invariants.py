@@ -889,6 +889,55 @@ def check_rust_passive_ssh_calls() -> None:
                 )
 
 
+def check_herdr_bin_path_validation(tracked: list[tuple[str, str]]) -> None:
+    """Reject blind trust of HERDR_BIN_PATH (stale/deleted /proc/self/exe after upgrades)."""
+    read_re = re.compile(
+        r"\$HERDR_BIN_PATH\b"
+        r"|\$\{HERDR_BIN_PATH\b"
+        r"|\bvim\.env\.HERDR_BIN_PATH\b"
+        r"|\bos\.getenv\(\s*[\"']HERDR_BIN_PATH[\"']"
+        r"|\bos\.environ(?:\.get)?\s*[\[(]\s*[\"']HERDR_BIN_PATH[\"']"
+        r"|\benv::var(?:_os)?\(\s*\"HERDR_BIN_PATH\"\s*\)"
+    )
+    blind_re = re.compile(
+        r"\$\{HERDR_BIN_PATH:?-+\s*[^}\s]"
+        r"|vim\.env\.HERDR_BIN_PATH\s+or\b"
+        r"|os\.(?:environ\.get|getenv)\(\s*[\"']HERDR_BIN_PATH[\"'][^)]*\)\s+or\b"
+    )
+    liveness_re = re.compile(
+        r"\[[^\]]*-x\s|test\s+-x\s|is_executable_file\b|vim\.fn\.executable\b"
+        r"|os\.X_OK\b|resolve_herdr_bin\b|detect_stale_env_bin\b"
+    )
+    comment_re = re.compile(r"^\s*(?:#|--|//)")
+    for _mode, rel in tracked:
+        if rel.startswith(("tests/", "docs/")) or rel.endswith((".md", ".age")):
+            continue
+        path = ROOT / rel
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if "HERDR_BIN_PATH" not in text:
+            continue
+        lines = text.splitlines()
+        for idx, line in enumerate(lines):
+            if rel.endswith(".rs") and line.strip() == "#[cfg(test)]":
+                break
+            if comment_re.match(line) or not read_re.search(line):
+                continue
+            if blind_re.search(line):
+                fail(
+                    f"{rel}:{idx + 1}: unvalidated HERDR_BIN_PATH fallback "
+                    "(verify executable liveness and fall back to ~/.local/bin/herdr then PATH)"
+                )
+                continue
+            window = "\n".join(lines[max(0, idx - 6) : min(len(lines), idx + 14)])
+            if not liveness_re.search(window):
+                fail(
+                    f"{rel}:{idx + 1}: HERDR_BIN_PATH used without nearby executable liveness check"
+                )
+
+
 def main() -> int:
     tracked = tracked_files_with_modes()
     policy = tomllib.loads((ROOT / ".chezmoidata/policy.toml").read_text(encoding="utf-8"))["policy"]
@@ -905,6 +954,7 @@ def main() -> int:
     check_laptop_sshd_loopback_policy()
     check_rust_remote_shell_snippets()
     check_rust_passive_ssh_calls()
+    check_herdr_bin_path_validation(tracked)
     check_dot_local_scripts(tracked)
     check_chezmoidata_invariants(machines, tools, downloads, vpns)
     check_skills_and_agent_links()

@@ -2018,6 +2018,7 @@ mod tests {
             plugin_enabled: true,
             plugin_scrollback_overlay: true,
             plugin_version: Some("0.2.0".to_string()),
+            stale_env_bin: None,
             list_error: None,
         };
         snap.herdr.entries = build_federation_entries(&declared, &saved, &[]);

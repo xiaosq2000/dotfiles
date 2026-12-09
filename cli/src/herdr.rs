@@ -113,6 +113,8 @@ pub struct HerdrLocalHealth {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_env_bin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub list_error: Option<String>,
 }
 
@@ -182,6 +184,17 @@ fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
 }
 
+fn detect_stale_env_bin(herdr_env: Option<&str>, bin_path: Option<&str>) -> Option<String> {
+    if herdr_env != Some("1") {
+        return None;
+    }
+    let raw = bin_path?.trim();
+    if raw.is_empty() || is_executable_file(Path::new(raw)) {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
 fn inspect_plugin_registry(path: &Path) -> (bool, bool, bool, Option<String>) {
     let Ok(raw) = fs::read_to_string(path) else {
         return (false, false, false, None);
@@ -210,6 +223,10 @@ pub fn inspect_local_health(home: &Path, binary: Option<String>) -> HerdrLocalHe
     let registry_path = xdg_config_home(home).join("herdr/plugins.json");
     let (plugin_linked, plugin_enabled, plugin_scrollback_overlay, plugin_version) =
         inspect_plugin_registry(&registry_path);
+    let stale_env_bin = detect_stale_env_bin(
+        std::env::var("HERDR_ENV").ok().as_deref(),
+        std::env::var("HERDR_BIN_PATH").ok().as_deref(),
+    );
 
     HerdrLocalHealth {
         installed: binary.is_some(),
@@ -220,6 +237,7 @@ pub fn inspect_local_health(home: &Path, binary: Option<String>) -> HerdrLocalHe
         plugin_enabled,
         plugin_scrollback_overlay,
         plugin_version,
+        stale_env_bin,
         list_error: None,
     }
 }
@@ -609,6 +627,11 @@ pub fn evaluate_herdr_doctor(report: &HerdrReport) -> Option<HerdrDoctorCheck> {
         if let Some(err) = &h.list_error {
             issues.push(format!("`herdr machine list --json` failed: {err}"));
         }
+    }
+    if let Some(stale) = &h.stale_env_bin {
+        issues.push(format!(
+            "running herdr server has stale HERDR_BIN_PATH ({stale}); restart `herdr server` when convenient"
+        ));
     }
 
     let missing_declared: Vec<String> = report
@@ -1168,6 +1191,7 @@ mod tests {
                 plugin_enabled: true,
                 plugin_scrollback_overlay: true,
                 plugin_version: Some("0.2.0".to_string()),
+                stale_env_bin: None,
                 list_error: None,
             },
             declared: declared.clone(),
@@ -1195,9 +1219,48 @@ mod tests {
                 .any(|i| i.contains("dotfiles network herdr sync"))
         );
 
+        // Stale HERDR_BIN_PATH from a long-lived server triggers warn without suggesting `dotfiles sync`.
+        let mut report_stale = report_ok.clone();
+        report_stale.health.stale_env_bin = Some("/opt/herdr/v0.9.5/herdr (deleted)".to_string());
+        let chk_stale = evaluate_herdr_doctor(&report_stale).expect("dev selected");
+        assert_eq!(chk_stale.status, "warn");
+        assert!(
+            chk_stale
+                .issues
+                .iter()
+                .any(|i| i.contains("stale HERDR_BIN_PATH") && !i.contains("dotfiles sync")),
+            "{:?}",
+            chk_stale.issues
+        );
+
         // Non-dev host returns None.
         let mut report_non_dev = report_ok;
         report_non_dev.dev_selected = false;
         assert!(evaluate_herdr_doctor(&report_non_dev).is_none());
+    }
+
+    #[test]
+    fn detect_stale_env_bin_checks_herdr_env_and_executability() {
+        let dir = std::env::temp_dir().join(format!("herdr-stale-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let live_bin = dir.join("herdr");
+        fs::write(&live_bin, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&live_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dead = "/nonexistent/herdr/v0.9.5/herdr (deleted)";
+        assert_eq!(detect_stale_env_bin(None, Some(dead)), None);
+        assert_eq!(detect_stale_env_bin(Some("0"), Some(dead)), None);
+        assert_eq!(detect_stale_env_bin(Some("1"), None), None);
+        assert_eq!(
+            detect_stale_env_bin(Some("1"), Some(live_bin.to_str().unwrap())),
+            None
+        );
+        assert_eq!(
+            detect_stale_env_bin(Some("1"), Some(dead)),
+            Some(dead.to_string())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

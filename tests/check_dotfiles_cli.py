@@ -97,6 +97,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         "XDG_CACHE_HOME": str(home / ".cache"),
         "GIT_CONFIG_NOSYSTEM": "1",
     }
+    env.pop("HERDR_ENV", None)
+    env.pop("HERDR_BIN_PATH", None)
     subprocess.run(
         [
             "chezmoi", "--source", str(ROOT), "--destination", str(home),

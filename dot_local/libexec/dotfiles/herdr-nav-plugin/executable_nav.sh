@@ -14,7 +14,15 @@ case "${1:-}" in
         ;;
 esac
 
-herdr_bin="${HERDR_BIN_PATH:-herdr}"
+# Validate HERDR_BIN_PATH before use: long-lived Herdr servers whose binary was
+# replaced/removed expose a dead "... (deleted)" /proc/self/exe path.
+if [ -n "${HERDR_BIN_PATH:-}" ] && [ -x "$HERDR_BIN_PATH" ] && [ ! -d "$HERDR_BIN_PATH" ]; then
+    herdr_bin="$HERDR_BIN_PATH"
+elif [ -n "${HOME:-}" ] && [ -x "${HOME}/.local/bin/herdr" ] && [ ! -d "${HOME}/.local/bin/herdr" ]; then
+    herdr_bin="${HOME}/.local/bin/herdr"
+else
+    herdr_bin="herdr"
+fi
 pane_id="${HERDR_ACTIVE_PANE_ID:-${HERDR_PANE_ID:-}}"
 if [ -z "$pane_id" ]; then
     exec "$herdr_bin" pane focus --direction "$dir"

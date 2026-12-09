@@ -392,6 +392,50 @@ printf 'UNWRAPPED:%s\\n' "${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}" >> "$HELPER_LOG"
         subprocess.run([nav_script, "right"], env={**plugin_env, "STUB_PROCESS_INFO": fg_json}, check=True)
         assert helper_log.read_text().splitlines() == ["HERDR:pane focus --pane w1:p2 --direction right"], fg_json
 
+    # Poisoned HERDR_BIN_PATH (e.g. long-lived server whose binary was deleted after
+    # migration/upgrade) must fall back to ~/.local/bin/herdr even on a bare PATH,
+    # and then to `herdr` on PATH when ~/.local/bin/herdr is absent.
+    dead_herdr_path = "/nonexistent/herdr/v0.9.5/herdr (deleted)"
+    fallback_home = base / "fallback-home"
+    (fallback_home / ".local/bin").mkdir(parents=True)
+    (fallback_home / ".local/bin/herdr").symlink_to(helper_stubs / "herdr")
+    bare_path = "/usr/bin:/bin"
+    poisoned_local_bin_env = {
+        **plugin_env,
+        "HOME": str(fallback_home),
+        "PATH": bare_path,
+        "HERDR_BIN_PATH": dead_herdr_path,
+    }
+    helper_log.write_text("")
+    subprocess.run(
+        [nav_script, "left"],
+        env={**poisoned_local_bin_env, "STUB_PROCESS_INFO": '{"result":{"process_info":{"foreground_processes":[{"name":"nvim"}]}}}'},
+        check=True,
+    )
+    assert helper_log.read_text().splitlines() == ["HERDR:pane send-keys w1:p2 ctrl+h"]
+    helper_log.write_text("")
+    subprocess.run(
+        [nav_script, "right"],
+        env={**poisoned_local_bin_env, "STUB_PROCESS_INFO": '{"result":{"process_info":{"foreground_processes":[{"name":"zsh"}]}}}'},
+        check=True,
+    )
+    assert helper_log.read_text().splitlines() == ["HERDR:pane focus --pane w1:p2 --direction right"]
+
+    empty_home = base / "empty-home"
+    empty_home.mkdir()
+    poisoned_path_fallback_env = {
+        **plugin_env,
+        "HOME": str(empty_home),
+        "HERDR_BIN_PATH": dead_herdr_path,
+    }
+    helper_log.write_text("")
+    subprocess.run(
+        [nav_script, "up"],
+        env={**poisoned_path_fallback_env, "STUB_PROCESS_INFO": '{"result":{"process_info":{"foreground_processes":[{"name":"zsh"}]}}}'},
+        check=True,
+    )
+    assert helper_log.read_text().splitlines() == ["HERDR:pane focus --pane w1:p2 --direction up"]
+
     # Validate the real herdr-plugin.toml manifest via `herdr plugin link` in an isolated HOME,
     # and confirm run_after_93-herdr-plugins.sh.tmpl renders empty once linked so `chezmoi verify`
     # and `dotfiles doctor` report zero drift.
@@ -563,6 +607,29 @@ printf 'UNWRAPPED:%s\\n' "${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}" >> "$HELPER_LOG"
     unwrapped_path = Path(pager_lines[4].removeprefix("UNWRAPPED:"))
     assert not tmp_path.exists(), f"scrollback temp file leaked: {tmp_path}"
     assert not unwrapped_path.exists(), f"scrollback unwrapped temp file leaked: {unwrapped_path}"
+
+    # Poisoned HERDR_BIN_PATH must also fall back cleanly in scrollback.sh and standalone pager.
+    helper_log.write_text("")
+    subprocess.run(
+        [scrollback_action, "--lines", "321"],
+        env={**sb_action_env, "HOME": str(fallback_home), "PATH": bare_path, "HERDR_BIN_PATH": dead_herdr_path},
+        check=True,
+    )
+    poisoned_sb_lines = helper_log.read_text().splitlines()
+    assert poisoned_sb_lines[0] == "READ:pane read w1:p2 --source recent --ansi --lines 321", poisoned_sb_lines
+    for tok in poisoned_sb_lines[2].split():
+        if tok.startswith(("HERDR_SCROLLBACK_FILE=", "HERDR_SCROLLBACK_UNWRAPPED_FILE=")):
+            Path(tok.split("=", 1)[1]).unlink(missing_ok=True)
+
+    helper_log.write_text("")
+    subprocess.run(
+        [str(ROOT / "dot_local/libexec/dotfiles/executable_herdr-scrollback-pager"), "--lines", "321"],
+        env={**helper_env, "HOME": str(fallback_home), "HERDR_BIN_PATH": dead_herdr_path},
+        check=True,
+    )
+    poisoned_pager_lines = helper_log.read_text().splitlines()
+    assert poisoned_pager_lines[0] == "READ:pane read w1:p2 --source recent --ansi --lines 321", poisoned_pager_lines
+    assert poisoned_pager_lines[2] == "NVIM:pager=1:search=0:pane=w1:p2:exists=1:unwrapped=1:args=-n -i NONE", poisoned_pager_lines
 
     # Verify Neovim Lua scrollback engine via `nvim -l` (nonzero exit on any assertion failure)
     # with stubbed clipboards and a live Unix-socket mock server.
@@ -879,6 +946,23 @@ local ptr = {json.dumps(str(kitty_sock_ptr))}
 assert(nav.read_fresh_kitty_socket(2, ptr) == {json.dumps(f"unix:{fake_kitty_sock}")})
 assert(nav.read_fresh_kitty_socket(-1, ptr) == nil)
 assert(nav.read_fresh_kitty_socket(2, ptr .. ".missing") == nil)
+
+-- Verify core.nav.resolve_herdr_bin rejects stale/deleted HERDR_BIN_PATH and falls back cleanly.
+local prev_home, prev_hbin = vim.env.HOME, vim.env.HERDR_BIN_PATH
+local valid_herdr = {json.dumps(str(helper_stubs / "herdr"))}
+local fb_home = {json.dumps(str(fallback_home))}
+local empty_h = {json.dumps(str(empty_home))}
+local dead_h = {json.dumps(dead_herdr_path)}
+vim.env.HOME = fb_home
+vim.env.HERDR_BIN_PATH = valid_herdr
+assert(nav.resolve_herdr_bin() == valid_herdr)
+vim.env.HERDR_BIN_PATH = dead_h
+assert(nav.resolve_herdr_bin() == fb_home .. "/.local/bin/herdr")
+assert(nav.resolve_herdr_bin(dead_h) == fb_home .. "/.local/bin/herdr")
+assert(nav.resolve_herdr_bin(valid_herdr) == valid_herdr)
+vim.env.HOME = empty_h
+assert(nav.resolve_herdr_bin() == "herdr")
+vim.env.HOME, vim.env.HERDR_BIN_PATH = prev_home, prev_hbin
 
 -- Verify Visual-Block (<C-v>) + $ preserves full trailing characters on longer lines,
 -- and Shift+V preserves full lines without a stray trailing newline.

@@ -50,6 +50,38 @@ function M.read_fresh_kitty_socket(max_age_s, pointer_path)
 	return listen_on
 end
 
+local function is_executable_file(path)
+	if type(path) ~= "string" or path == "" then
+		return false
+	end
+	local st = vim.uv.fs_stat(path)
+	return st ~= nil and st.type == "file" and vim.fn.executable(path) == 1
+end
+
+--- Resolve a live executable `herdr` binary, rejecting stale daemon paths such
+--- as `/proc/self/exe` "... (deleted)" values inherited from long-lived servers.
+---@param preferred string?
+---@return string
+function M.resolve_herdr_bin(preferred)
+	local candidates = {}
+	if preferred and preferred ~= "" then
+		table.insert(candidates, preferred)
+	end
+	if vim.env.HERDR_BIN_PATH and vim.env.HERDR_BIN_PATH ~= "" then
+		table.insert(candidates, vim.env.HERDR_BIN_PATH)
+	end
+	local home = vim.env.HOME
+	if home and home ~= "" then
+		table.insert(candidates, home .. "/.local/bin/herdr")
+	end
+	for _, candidate in ipairs(candidates) do
+		if is_executable_file(candidate) then
+			return candidate
+		end
+	end
+	return "herdr"
+end
+
 local function focus_kitty_neighbor(kitty_dir, sock)
 	local cmd = { "kitten", "@" }
 	if sock and sock ~= "" then
@@ -76,7 +108,7 @@ local function navigate(dir)
 	end
 
 	if env.in_herdr then
-		local herdr_bin = vim.env.HERDR_BIN_PATH or "herdr"
+		local herdr_bin = M.resolve_herdr_bin()
 		local cmd = { herdr_bin, "pane", "focus" }
 		local pane_id = vim.env.HERDR_PANE_ID
 		if pane_id and pane_id ~= "" then
