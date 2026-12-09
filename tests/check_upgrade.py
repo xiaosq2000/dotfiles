@@ -63,6 +63,86 @@ def test_mise_friendly_names_and_parsers():
     ], changes
 
 
+def test_toml_fallback_without_tomllib():
+    mise_toml_text = (ROOT / ".chezmoidata/mise.toml").read_text(encoding="utf-8")
+    parsed_fallback = mod._parse_simple_toml(mise_toml_text)
+    fallback_map = {
+        spec["tool"]: tool_id
+        for tool_id, spec in (parsed_fallback.get("mise") or {}).items()
+        if isinstance(spec, dict) and isinstance(spec.get("tool"), str)
+    }
+    assert fallback_map.get("aqua:cli/cli") == "gh", fallback_map
+    assert fallback_map.get("aqua:mvdan/sh") == "shfmt", fallback_map
+    assert fallback_map.get("aqua:ip7z/7zip") == "7zip", fallback_map
+    assert fallback_map.get("github:xiaosq2000/dotfiles") == "dotfiles-cli", fallback_map
+    if mod.tomllib is not None:
+        stdlib_data = mod.tomllib.loads(mise_toml_text)
+        stdlib_map = {
+            spec["tool"]: tool_id
+            for tool_id, spec in (stdlib_data.get("mise") or {}).items()
+            if isinstance(spec, dict) and isinstance(spec.get("tool"), str)
+        }
+        assert fallback_map == stdlib_map
+
+    sample_lock = '''
+version = "0.8.5" # inline comment
+
+[[plugins]] # array entry
+name = "fzf-tab" # keep # inside comment out
+source_dir = "/opt/sheldon/repos/Aloxaf/fzf-tab"
+files = [
+    "/opt/sheldon/repos/Aloxaf/fzf-tab/fzf-tab.plugin.zsh",
+    "[[plugins]]",
+]
+
+[plugins.hooks]
+name = "decoy-inside-subtable"
+pre = """
+[[plugins]]
+name = "decoy-inside-multiline"
+source_dir = "/opt/decoy"
+"""
+
+[[plugins]]
+name = 'zsh-vi-mode'
+source_dir = '/opt/sheldon/repos/jeffreytse/zsh-vi-mode'
+single_line_triple = """ok"""
+
+[templates]
+source = """
+source "{{ file }}"
+"""
+'''
+    parsed_lock = mod._parse_simple_toml(sample_lock)
+    plugins = [(p["name"], p["source_dir"]) for p in parsed_lock["plugins"]]
+    assert plugins == [
+        ("fzf-tab", "/opt/sheldon/repos/Aloxaf/fzf-tab"),
+        ("zsh-vi-mode", "/opt/sheldon/repos/jeffreytse/zsh-vi-mode"),
+    ], plugins
+    if mod.tomllib is not None:
+        stdlib_lock = mod.tomllib.loads(sample_lock)
+        assert plugins == [(p["name"], p["source_dir"]) for p in stdlib_lock["plugins"]]
+
+    # Verify load_mise_friendly_names and _load_sheldon_plugins work with tomllib absent.
+    orig_tomllib = mod.tomllib
+    try:
+        mod.tomllib = None
+        friendly = mod.load_mise_friendly_names({"HOME": "/nonexistent"})
+        assert friendly == fallback_map
+        with tempfile.TemporaryDirectory(prefix="dotfiles-upgrade-toml-") as tmp:
+            fake_home = Path(tmp)
+            lock_path = fake_home / ".local/share/sheldon/plugins.lock"
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path.write_text(sample_lock, encoding="utf-8")
+            loaded = mod._load_sheldon_plugins(fake_home)
+            assert loaded == [
+                ("fzf-tab", Path("/opt/sheldon/repos/Aloxaf/fzf-tab")),
+                ("zsh-vi-mode", Path("/opt/sheldon/repos/jeffreytse/zsh-vi-mode")),
+            ], loaded
+    finally:
+        mod.tomllib = orig_tomllib
+
+
 def test_pixi_parser():
     sample = (
         "\x1b[35mchezmoi\x1b[0m \x1b[2m2.74.2\x1b[0m\n"
@@ -465,6 +545,7 @@ print("VERBOSE DOCTOR FULL OUTPUT")
 if __name__ == "__main__":
     test_parse_only()
     test_mise_friendly_names_and_parsers()
+    test_toml_fallback_without_tomllib()
     test_pixi_parser()
     test_doctor_issue_extraction()
     test_end_to_end_structured_diff_and_flags()

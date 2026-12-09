@@ -20,7 +20,14 @@ import subprocess
 import sys
 import threading
 import time
-import tomllib
+
+try:
+    import tomllib
+except ImportError:
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ImportError:
+        tomllib = None
 
 ALL_LAYERS = ("mise", "pixi", "fetch", "sheldon", "pi")
 LAYER_DESCS = {
@@ -410,6 +417,253 @@ def _run_cmd(cmd, env, cwd=None, verbose=False, spinner=None, progress_fd_env=No
 
 
 # --------------------------------------------------------------------------
+# TOML loading (stdlib tomllib on 3.11+, tomli, or pure-Python fallback)
+
+_TOML_ESCAPES = {
+    "b": "\b",
+    "t": "\t",
+    "n": "\n",
+    "f": "\f",
+    "r": "\r",
+    '"': '"',
+    "\\": "\\",
+}
+_TOML_BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _parse_toml_quoted(text, start):
+    """Parse a single-line TOML basic (\"...\") or literal ('...') string."""
+    quote = text[start]
+    if quote == "'":
+        end = text.find("'", start + 1)
+        if end == -1:
+            raise ValueError("unterminated TOML literal string")
+        return text[start + 1 : end], end + 1
+    if quote != '"':
+        raise ValueError("expected TOML string quote")
+    out = []
+    i = start + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            return "".join(out), i + 1
+        if ch == "\\":
+            i += 1
+            if i >= n:
+                raise ValueError("unterminated TOML escape")
+            esc = text[i]
+            if esc in _TOML_ESCAPES:
+                out.append(_TOML_ESCAPES[esc])
+                i += 1
+            elif esc in ("u", "U"):
+                width = 4 if esc == "u" else 8
+                hex_part = text[i + 1 : i + 1 + width]
+                if len(hex_part) != width:
+                    raise ValueError("short TOML unicode escape")
+                out.append(chr(int(hex_part, 16)))
+                i += 1 + width
+            else:
+                raise ValueError(f"invalid TOML escape \\{esc}")
+            continue
+        out.append(ch)
+        i += 1
+    raise ValueError("unterminated TOML basic string")
+
+
+def _parse_toml_key_path(text, start=0, stop_chars=()):
+    """Parse a TOML bare/quoted/dotted key path and return (parts, next_index)."""
+    keys = []
+    i = start
+    n = len(text)
+    while True:
+        while i < n and text[i] in " \t":
+            i += 1
+        if i >= n:
+            raise ValueError("empty TOML key segment")
+        if text[i] in ('"', "'"):
+            part, i = _parse_toml_quoted(text, i)
+            keys.append(part)
+        else:
+            match = _TOML_BARE_KEY_RE.match(text, i)
+            if not match:
+                raise ValueError(f"invalid TOML key near {text[i:]!r}")
+            keys.append(match.group(0))
+            i = match.end()
+        while i < n and text[i] in " \t":
+            i += 1
+        if i < n and text[i] == ".":
+            i += 1
+            continue
+        if i >= n or text[i] in stop_chars:
+            return keys, i
+        raise ValueError(f"unexpected character {text[i]!r} in TOML key")
+
+
+def _find_closing_multiline(text, start, delim):
+    """Return index just after closing triple-quote delimiter, or -1 if unclosed."""
+    q = delim[0]
+    n = len(text)
+    if q == "'":
+        idx = text.find(delim, start)
+        if idx == -1:
+            return -1
+        end = idx + 3
+        while end < n and text[end] == "'" and end - (idx + 3) < 2:
+            end += 1
+        return end
+    i = start
+    while i < n:
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text.startswith(delim, i):
+            end = i + 3
+            while end < n and text[end] == '"' and end - (i + 3) < 2:
+                end += 1
+            return end
+        i += 1
+    return -1
+
+
+def _scan_array_fragment(text, start, depth):
+    """Advance array nesting depth across one line, returning (depth, multiline_delim)."""
+    i = start
+    n = len(text)
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch == "#":
+            break
+        if text.startswith(('"""', "'''"), i):
+            delim = text[i : i + 3]
+            end = _find_closing_multiline(text, i + 3, delim)
+            if end == -1:
+                return depth, delim
+            i = end
+            continue
+        if ch in ('"', "'"):
+            _, i = _parse_toml_quoted(text, i)
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        i += 1
+    return depth, None
+
+
+def _ensure_toml_table(root, keys, array=False):
+    """Navigate/create nested TOML tables and arrays-of-tables under root."""
+    node = root
+    for key in keys[:-1]:
+        child = node.get(key)
+        if child is None:
+            child = {}
+            node[key] = child
+        elif isinstance(child, list):
+            if not child or not isinstance(child[-1], dict):
+                raise ValueError(f"invalid TOML array-of-tables {key!r}")
+            child = child[-1]
+        elif not isinstance(child, dict):
+            raise ValueError(f"TOML key {key!r} is not a table")
+        node = child
+    last = keys[-1]
+    if array:
+        arr = node.get(last)
+        if arr is None:
+            arr = []
+            node[last] = arr
+        elif not isinstance(arr, list):
+            raise ValueError(f"TOML key {last!r} is not an array of tables")
+        entry = {}
+        arr.append(entry)
+        return entry
+    child = node.get(last)
+    if child is None:
+        child = {}
+        node[last] = child
+    elif isinstance(child, list):
+        if not child or not isinstance(child[-1], dict):
+            raise ValueError(f"invalid TOML array-of-tables {last!r}")
+        child = child[-1]
+    elif not isinstance(child, dict):
+        raise ValueError(f"TOML key {last!r} is not a table")
+    return child
+
+
+def _parse_simple_toml(text):
+    """Minimal TOML subset parser (tables, array-of-tables, string values) for Python < 3.11."""
+    text = text.removeprefix("\ufeff")
+    root = {}
+    current = root
+    multiline_delim = None
+    array_depth = 0
+
+    for raw_line in text.splitlines():
+        if multiline_delim is not None:
+            end = _find_closing_multiline(raw_line, 0, multiline_delim)
+            if end == -1:
+                continue
+            multiline_delim = None
+            if array_depth > 0:
+                array_depth, multiline_delim = _scan_array_fragment(raw_line, end, array_depth)
+            continue
+
+        if array_depth > 0:
+            array_depth, multiline_delim = _scan_array_fragment(raw_line, 0, array_depth)
+            continue
+
+        line = raw_line.lstrip(" \t")
+        if not line or line.startswith("#"):
+            continue
+
+        if line.startswith("["):
+            is_array = line.startswith("[[")
+            close_tok = "]]" if is_array else "]"
+            keys, idx = _parse_toml_key_path(line, 2 if is_array else 1, stop_chars=("]",))
+            if not line.startswith(close_tok, idx):
+                raise ValueError(f"unclosed TOML table header: {line!r}")
+            rest = line[idx + len(close_tok) :].lstrip(" \t")
+            if rest and not rest.startswith("#"):
+                raise ValueError(f"unexpected trailing TOML header tokens: {rest!r}")
+            current = _ensure_toml_table(root, keys, array=is_array)
+            continue
+
+        keys, eq_idx = _parse_toml_key_path(line, 0, stop_chars=("=",))
+        if eq_idx >= len(line) or line[eq_idx] != "=":
+            raise ValueError(f"expected '=' in TOML assignment: {line!r}")
+        rhs = line[eq_idx + 1 :].lstrip(" \t")
+        if not rhs or rhs.startswith("#"):
+            raise ValueError(f"missing TOML value: {line!r}")
+        if rhs.startswith(('"""', "'''")):
+            delim = rhs[:3]
+            if _find_closing_multiline(rhs, 3, delim) == -1:
+                multiline_delim = delim
+            continue
+        if rhs.startswith("["):
+            array_depth, multiline_delim = _scan_array_fragment(rhs, 1, 1)
+            continue
+        if rhs.startswith(('"', "'")):
+            val, end = _parse_toml_quoted(rhs, 0)
+            rest = rhs[end:].lstrip(" \t")
+            if rest and not rest.startswith("#"):
+                raise ValueError(f"unexpected trailing TOML tokens: {rest!r}")
+            target = _ensure_toml_table(current, keys[:-1]) if len(keys) > 1 else current
+            target[keys[-1]] = val
+
+    if multiline_delim is not None or array_depth != 0:
+        raise ValueError("unterminated TOML multiline value")
+    return root
+
+
+def _loads_toml(text):
+    """Parse TOML via stdlib tomllib (3.11+), tomli, or minimal subset fallback."""
+    if tomllib is not None:
+        return tomllib.loads(text)
+    return _parse_simple_toml(text)
+
+
+# --------------------------------------------------------------------------
 # Friendly names & layer snapshots
 
 
@@ -425,8 +679,8 @@ def load_mise_friendly_names(env):
         if not path.is_file():
             continue
         try:
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError):
+            data = _loads_toml(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             continue
         mapping = {}
         for tool_id, spec in (data.get("mise") or {}).items():
@@ -601,8 +855,8 @@ def _load_sheldon_plugins(home):
     if not lock_path.is_file():
         return []
     try:
-        data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
+        data = _loads_toml(lock_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return []
     plugins = []
     for entry in data.get("plugins") or []:
