@@ -119,6 +119,10 @@ tool = "aqua:pnpm/pnpm"
 [mise.deno]
 tool = "deno"
 
+[mise.rust]
+tool = "rust"
+bin = "cargo"
+
 [mise.prettierd]
 tool = "npm:@fsouza/prettierd"
 

@@ -28,6 +28,7 @@
 description = "Shell, editor, navigation, and dotfiles CLI. Every machine, including VPS and login nodes."
 packages = [
     "chezmoi",
+    "git",
     "mise",
     "zsh",
     "mosh",
@@ -96,6 +97,7 @@ mise = [
     "node",
     "pnpm",
     "deno",
+    "rust",
     "prettierd",
     "cmake",
     "ninja",
@@ -226,6 +228,10 @@ exposed = ["hf", "huggingface-cli", "tiny-agents"]
 [packages.zsh]
 # The package also ships a zsh-5.9 binary; expose only `zsh` so upgrades keep matching.
 exposed = ["zsh"]
+
+[packages.git]
+# Expose only `git`; subcommands resolve through git-exec-path inside the pixi env.
+exposed = ["git"]
 
 ################################################################################
 # Distribution system packages (sudo hosts only)
