@@ -39,6 +39,16 @@ WANT_KEYS_BASE = {
     "copy_mode": ["prefix+[", "prefix+esc"],
     "clear_pane": "prefix+ctrl+l",
     "edit_scrollback": "",
+    "detach": ["prefix+d", "prefix+q"],
+    "previous_workspace": ["prefix+{", "prefix+("],
+    "next_workspace": ["prefix+}", "prefix+)"],
+    "last_pane": "prefix+;",
+    "navigate_workspace_up": ["k", "up"],
+    "navigate_workspace_down": ["j", "down"],
+    "navigate_pane_left": "shift+h",
+    "navigate_pane_down": "shift+j",
+    "navigate_pane_up": "shift+k",
+    "navigate_pane_right": "shift+l",
 }
 WANT_COMMANDS_BASE = [
     {
@@ -174,32 +184,39 @@ def chord_list(value):
     return []
 
 
+def is_navigate_key(name):
+    return name.startswith("navigate_")
+
+
 def collect_user_chords(keys_table):
-    used = set()
+    global_used = set()
+    navigate_used = set()
     if not isinstance(keys_table, dict):
-        return used
+        return global_used, navigate_used
     for k, v in keys_table.items():
         if k in ("prefix", "extra_prefixes", "command", "indexed") or k in WANT_KEYS_BASE:
             continue
+        bucket = navigate_used if is_navigate_key(k) else global_used
         for c in chord_list(v):
-            used.add(norm_chord(c))
+            bucket.add(norm_chord(c))
     for cmd in keys_table.get("command", []):
         if isinstance(cmd, dict) and not is_managed_command(cmd):
             for c in chord_list(cmd.get("key")):
-                used.add(norm_chord(c))
-    return used
+                global_used.add(norm_chord(c))
+    return global_used, navigate_used
 
 
 def resolve_managed_bindings(before_keys):
-    user_chords = collect_user_chords(before_keys)
+    user_global_chords, user_navigate_chords = collect_user_chords(before_keys)
     skipped = []
 
     want_keys = {}
     for k, val in WANT_KEYS_BASE.items():
+        used = user_navigate_chords if is_navigate_key(k) else user_global_chords
         if isinstance(val, list):
             kept_chords = []
             for c in val:
-                if norm_chord(c) in user_chords:
+                if norm_chord(c) in used:
                     skipped.append((c, f"keys.{k}"))
                 else:
                     kept_chords.append(c)
@@ -208,8 +225,9 @@ def resolve_managed_bindings(before_keys):
             else:
                 want_keys[k] = ""
         elif isinstance(val, str) and val:
-            if norm_chord(val) in user_chords:
+            if norm_chord(val) in used:
                 skipped.append((val, f"keys.{k}"))
+                want_keys[k] = ""
             else:
                 want_keys[k] = val
         else:
@@ -220,7 +238,7 @@ def resolve_managed_bindings(before_keys):
         chords = chord_list(entry["key"])
         kept_chords = []
         for c in chords:
-            if norm_chord(c) in user_chords:
+            if norm_chord(c) in user_global_chords:
                 skipped.append((c, entry["description"]))
             else:
                 kept_chords.append(c)

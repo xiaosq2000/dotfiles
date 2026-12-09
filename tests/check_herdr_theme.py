@@ -26,6 +26,16 @@ EXPECTED_MANAGED_KEYS = {
     "copy_mode": ["prefix+[", "prefix+esc"],
     "clear_pane": "prefix+ctrl+l",
     "edit_scrollback": "",
+    "detach": ["prefix+d", "prefix+q"],
+    "previous_workspace": ["prefix+{", "prefix+("],
+    "next_workspace": ["prefix+}", "prefix+)"],
+    "last_pane": "prefix+;",
+    "navigate_workspace_up": ["k", "up"],
+    "navigate_workspace_down": ["j", "down"],
+    "navigate_pane_left": "shift+h",
+    "navigate_pane_down": "shift+j",
+    "navigate_pane_up": "shift+k",
+    "navigate_pane_right": "shift+l",
 }
 EXPECTED_MANAGED_DESCRIPTIONS = [
     "dotfiles: scrollback pager",
@@ -154,9 +164,12 @@ with tempfile.TemporaryDirectory(prefix="herdr-theme-") as temporary:
             assert parsed["keys"]["command"][0] == USER_COMMAND, (raw, parsed["keys"]["command"])
 
     # User shortcut conflicts must preserve user bindings, skip conflicting managed chords,
-    # report what was skipped, and still pass real `herdr config check`.
+    # isolate navigate-mode keys from global chords, report what was skipped, and still pass
+    # real `herdr config check`.
     conflict_raw = '''[keys]
 prefix = "ctrl+a"
+close_pane = "prefix+d"
+last_pane = "prefix+;"
 [[keys.command]]
 key = "ctrl+h"
 type = "shell"
@@ -165,14 +178,29 @@ command = "echo custom-left"
 key = "prefix+e"
 type = "popup"
 command = "echo custom-edit"
+[[keys.command]]
+key = "prefix+;"
+type = "shell"
+command = "echo custom-semi"
+[[keys.command]]
+key = "up"
+type = "shell"
+command = "echo custom-global-up"
 '''
     conflict_res = subprocess.run(["sh", "-c", script], input=conflict_raw, text=True, capture_output=True, check=True)
     assert "skipped managed shortcut" in conflict_res.stderr, conflict_res.stderr
     conflict_parsed = tomllib.loads(conflict_res.stdout)
-    conflict_cmds = conflict_parsed["keys"]["command"]
+    conflict_keys = conflict_parsed["keys"]
+    assert conflict_keys["close_pane"] == "prefix+d", conflict_keys
+    assert conflict_keys["detach"] == "prefix+q", conflict_keys
+    assert conflict_keys["last_pane"] == "", conflict_keys
+    assert conflict_keys["navigate_workspace_up"] == ["k", "up"], conflict_keys
+    conflict_cmds = conflict_keys["command"]
     assert conflict_cmds[0]["command"] == "echo custom-left"
     assert conflict_cmds[1]["command"] == "echo custom-edit"
-    managed_conflict_cmds = {c["description"]: c for c in conflict_cmds[2:]}
+    assert conflict_cmds[2]["command"] == "echo custom-semi"
+    assert conflict_cmds[3]["command"] == "echo custom-global-up"
+    managed_conflict_cmds = {c["description"]: c for c in conflict_cmds[4:]}
     assert "dotfiles: focus pane or nvim left" not in managed_conflict_cmds
     assert managed_conflict_cmds["dotfiles: scrollback pager"]["key"] == "ctrl+alt+h"
     if herdr_check_bin:
