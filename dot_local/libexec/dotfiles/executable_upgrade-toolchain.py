@@ -8,18 +8,25 @@ without modifying git-tracked dotfiles, highlights exact version transitions
 """
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
 from dataclasses import dataclass, field
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
+import socketserver
+import ssl
+import struct
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 try:
     import tomllib
@@ -38,7 +45,17 @@ LAYER_DESCS = {
     "pi": "Pi extensions",
     "doctor": "Verifying host state",
 }
-PROXY_KEYS = ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY")
+PROXY_KEYS = (
+    "https_proxy",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "HTTP_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "socks_proxy",
+    "SOCKS_PROXY",
+)
+NO_PROXY_KEYS = ("no_proxy", "NO_PROXY")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 SHELDON_UPDATED_RE = re.compile(r"Updated\s+(\S+)\s+\(([0-9a-fA-F]+)\s+to\s+([0-9a-fA-F]+)\)")
 LAYER_COL_WIDTH = 8
@@ -67,6 +84,7 @@ class LayerResult:
     notes: list[str] = field(default_factory=list)
     issues: list[tuple[str, str]] = field(default_factory=list)  # (severity, text)
     error_output: str = ""
+    rx_bytes: int | None = None
 
 
 def _color_enabled(stream):
@@ -122,7 +140,7 @@ def _paint(code, text, stream=sys.stdout):
 
 
 def _glyphs(stream=sys.stdout):
-    if _nerd_font_enabled(stream) and _can_encode(stream, "│·→"):
+    if _nerd_font_enabled(stream) and _can_encode(stream, "│·→↓"):
         return {
             "brand": "",
             "step": "",
@@ -133,8 +151,9 @@ def _glyphs(stream=sys.stdout):
             "bar": "│",
             "sep": " · ",
             "arrow": "→",
+            "dl": "↓",
         }
-    if _can_encode(stream, "◈▸✓▲✗●│·→"):
+    if _can_encode(stream, "◈▸✓▲✗●│·→↓"):
         return {
             "brand": "◈",
             "step": "▸",
@@ -145,6 +164,7 @@ def _glyphs(stream=sys.stdout):
             "bar": "│",
             "sep": " · ",
             "arrow": "→",
+            "dl": "↓",
         }
     return {
         "brand": "*",
@@ -156,6 +176,7 @@ def _glyphs(stream=sys.stdout):
         "bar": "|",
         "sep": " / ",
         "arrow": "->",
+        "dl": "dl",
     }
 
 
@@ -169,15 +190,36 @@ def _format_duration(seconds):
     return f"{seconds:.1f}s"
 
 
+def _format_bytes(num_bytes):
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    if num_bytes < 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MB"
+    return f"{num_bytes / (1024 * 1024 * 1024):.2f} GB"
+
+
+def _format_dl(num_bytes, g):
+    return f"{g['dl']} {_format_bytes(num_bytes)}"
+
+
+def _format_layer_meta(elapsed, rx_bytes, g):
+    if rx_bytes is not None and rx_bytes > 0:
+        return f"{_format_dl(rx_bytes, g)}{g['sep']}{elapsed}"
+    return elapsed
+
+
 class LayerSpinner:
     """Transient stderr spinner for a running upgrade layer."""
 
     FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
     ASCII_FRAMES = ("-", "\\", "|", "/")
 
-    def __init__(self, layer, detail, enabled=True):
+    def __init__(self, layer, detail, enabled=True, rx_counter=None):
         self._layer = layer
         self._detail = detail
+        self._rx_counter = rx_counter
         self._started = time.monotonic()
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -191,6 +233,7 @@ class LayerSpinner:
             and os.environ.get("TERM") not in ("", "dumb")
         )
         self._color = _color_enabled(sys.stderr)
+        self._glyphs = _glyphs(sys.stderr)
         self._frames = self.FRAMES if _can_encode(sys.stderr, "".join(self.FRAMES)) else self.ASCII_FRAMES
 
     def set_detail(self, detail):
@@ -203,15 +246,17 @@ class LayerSpinner:
             with self._lock:
                 detail = self._detail
                 elapsed = _format_duration(time.monotonic() - self._started)
+                rx = self._rx_counter() if self._rx_counter is not None else 0
+                meta = _format_layer_meta(elapsed, rx, self._glyphs)
                 frame = self._frames[idx % len(self._frames)]
                 label = f"{self._layer:<{LAYER_COL_WIDTH}}"
                 if self._color:
                     line = (
                         f"\r\033[2K  \033[36m{frame}\033[0m \033[1m{label}\033[0m "
-                        f"\033[2m{detail}  ({elapsed})\033[0m"
+                        f"\033[2m{detail}  ({meta})\033[0m"
                     )
                 else:
-                    line = f"\r\033[2K  {frame} {label} {detail}  ({elapsed})"
+                    line = f"\r\033[2K  {frame} {label} {detail}  ({meta})"
                 sys.stderr.write(line)
                 sys.stderr.flush()
                 self._active = True
@@ -278,6 +323,715 @@ def active_proxy_summary(env):
             seen.add(key.lower())
             found.append(key)
     return ", ".join(found) if found else None
+
+
+# --------------------------------------------------------------------------
+# Local counting proxy (measures exact download traffic per upgrade layer)
+
+
+@dataclass(frozen=True)
+class _UpstreamProxy:
+    scheme: str  # http | https | socks5 | socks5h
+    host: str
+    port: int
+    username: str | None = None
+    password: str | None = None
+
+    def basic_auth_header(self):
+        if self.username is None:
+            return None
+        creds = f"{self.username}:{self.password or ''}".encode("utf-8")
+        return f"Basic {base64.b64encode(creds).decode('ascii')}"
+
+
+def _parse_proxy_url(raw_url):
+    """Parse an upstream proxy URL from env into _UpstreamProxy, or None."""
+    if not raw_url:
+        return None
+    text = raw_url.strip()
+    if not text:
+        return None
+    if "://" not in text:
+        text = f"http://{text}"
+    parsed = urllib.parse.urlsplit(text)
+    scheme = (parsed.scheme or "http").lower()
+    if scheme == "socks":
+        scheme = "socks5"
+    if scheme not in ("http", "https", "socks5", "socks5h"):
+        return None
+    host = parsed.hostname
+    if not host:
+        return None
+    default_ports = {"http": 80, "https": 443, "socks5": 1080, "socks5h": 1080}
+    try:
+        port = parsed.port or default_ports[scheme]
+    except ValueError:
+        return None
+    username = urllib.parse.unquote(parsed.username) if parsed.username is not None else None
+    password = urllib.parse.unquote(parsed.password) if parsed.password is not None else None
+    return _UpstreamProxy(scheme=scheme, host=host, port=port, username=username, password=password)
+
+
+def _parse_host_port(authority, default_port):
+    """Parse 'host:port', '[::1]:443', or 'host' into (host, port)."""
+    text = authority.strip()
+    if not text:
+        raise ValueError("empty authority")
+    if text.startswith("["):
+        end = text.find("]")
+        if end == -1:
+            raise ValueError(f"unclosed IPv6 literal: {authority!r}")
+        host = text[1:end]
+        rest = text[end + 1 :]
+        if not rest:
+            return host, default_port
+        if not rest.startswith(":"):
+            raise ValueError(f"invalid IPv6 authority: {authority!r}")
+        return host, int(rest[1:])
+    if text.count(":") == 1:
+        host, port_str = text.rsplit(":", 1)
+        return host, int(port_str)
+    return text, default_port
+
+
+def _matches_no_proxy(host, port, no_proxy):
+    """Return True if (host, port) should bypass upstream proxies per NO_PROXY."""
+    if not no_proxy or not host:
+        return False
+    target_host = host.strip("[]").rstrip(".").lower()
+    target_ip = None
+    with contextlib.suppress(ValueError):
+        target_ip = ipaddress.ip_address(target_host)
+
+    for raw_entry in no_proxy.split(","):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        if entry == "*":
+            return True
+
+        entry_port = None
+        if entry.startswith("["):
+            end = entry.find("]")
+            if end == -1:
+                continue
+            pat_host = entry[1:end]
+            rest = entry[end + 1 :]
+            if rest.startswith(":"):
+                try:
+                    entry_port = int(rest[1:])
+                except ValueError:
+                    continue
+        elif entry.count(":") == 1:
+            pat_host, port_str = entry.rsplit(":", 1)
+            try:
+                entry_port = int(port_str)
+            except ValueError:
+                continue
+        else:
+            pat_host = entry
+
+        if entry_port is not None and port != entry_port:
+            continue
+
+        pat_norm = pat_host.rstrip(".").lower()
+        if not pat_norm:
+            continue
+
+        if "/" in pat_norm:
+            if target_ip is not None:
+                with contextlib.suppress(ValueError):
+                    if target_ip in ipaddress.ip_network(pat_norm, strict=False):
+                        return True
+            continue
+
+        if target_ip is not None:
+            with contextlib.suppress(ValueError):
+                if target_ip == ipaddress.ip_address(pat_norm):
+                    return True
+
+        clean = pat_norm.lstrip(".")
+        if clean and (target_host == clean or target_host.endswith("." + clean)):
+            return True
+    return False
+
+
+def _resolve_upstream_proxy(env, scheme, host, port):
+    """Resolve the upstream _UpstreamProxy for (scheme, host, port), or None for direct."""
+    no_proxy = env.get("no_proxy") or env.get("NO_PROXY") or ""
+    if _matches_no_proxy(host, port, no_proxy):
+        return None
+    if scheme == "https":
+        keys = ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "socks_proxy", "SOCKS_PROXY")
+    else:
+        keys = ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY", "socks_proxy", "SOCKS_PROXY")
+    for key in keys:
+        val = env.get(key)
+        if val:
+            proxy = _parse_proxy_url(val)
+            if proxy is not None:
+                return proxy
+    return None
+
+
+def _read_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("unexpected EOF")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _socks5_connect(proxy, target_host, target_port, timeout=30.0):
+    """Open a TCP connection to (target_host, target_port) via a SOCKS5 upstream proxy."""
+    sock = socket.create_connection((proxy.host, proxy.port), timeout=timeout)
+    try:
+        methods = [0x00, 0x02] if proxy.username is not None else [0x00]
+        sock.sendall(bytes([0x05, len(methods), *methods]))
+        ver, chosen = _read_exact(sock, 2)
+        if ver != 0x05 or chosen == 0xFF:
+            raise OSError("SOCKS5 greeting rejected")
+        if chosen == 0x02:
+            user_b = (proxy.username or "").encode("utf-8")
+            pass_b = (proxy.password or "").encode("utf-8")
+            if len(user_b) > 255 or len(pass_b) > 255:
+                raise OSError("SOCKS5 credentials too long")
+            sock.sendall(bytes([0x01, len(user_b)]) + user_b + bytes([len(pass_b)]) + pass_b)
+            _aver, status = _read_exact(sock, 2)
+            if status != 0x00:
+                raise OSError("SOCKS5 authentication failed")
+        elif chosen != 0x00:
+            raise OSError(f"unsupported SOCKS5 auth method {chosen}")
+
+        clean_host = target_host.strip("[]")
+        ip_obj = None
+        with contextlib.suppress(ValueError):
+            ip_obj = ipaddress.ip_address(clean_host)
+        if ip_obj is not None and ip_obj.version == 4:
+            atyp, addr = 0x01, ip_obj.packed
+        elif ip_obj is not None and ip_obj.version == 6:
+            atyp, addr = 0x04, ip_obj.packed
+        else:
+            host_b = clean_host.encode("idna")
+            if len(host_b) > 255:
+                raise OSError("SOCKS5 target hostname too long")
+            atyp, addr = 0x03, bytes([len(host_b)]) + host_b
+
+        sock.sendall(bytes([0x05, 0x01, 0x00, atyp]) + addr + struct.pack("!H", target_port))
+        rver, rep, _rsv, ratyp = _read_exact(sock, 4)
+        if rver != 0x05 or rep != 0x00:
+            raise OSError(f"SOCKS5 CONNECT failed (rep={rep})")
+        if ratyp == 0x01:
+            _read_exact(sock, 6)
+        elif ratyp == 0x04:
+            _read_exact(sock, 18)
+        elif ratyp == 0x03:
+            domain_len = _read_exact(sock, 1)[0]
+            _read_exact(sock, domain_len + 2)
+        else:
+            raise OSError(f"invalid SOCKS5 reply address type {ratyp}")
+        sock.settimeout(None)
+        return sock
+    except BaseException:
+        with contextlib.suppress(OSError):
+            sock.close()
+        raise
+
+
+def _open_http_proxy_socket(proxy, timeout=30.0):
+    sock = socket.create_connection((proxy.host, proxy.port), timeout=timeout)
+    if proxy.scheme == "https":
+        try:
+            ctx = ssl.create_default_context()
+            sock = ctx.wrap_socket(sock, server_hostname=proxy.host)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                sock.close()
+            raise
+    return sock
+
+
+def _read_http_head(sock, max_bytes=65536):
+    buf = bytearray()
+    while True:
+        idx = buf.find(b"\r\n\r\n")
+        if idx != -1:
+            return bytes(buf[: idx + 4]), bytes(buf[idx + 4 :])
+        if len(buf) >= max_bytes:
+            raise ValueError("HTTP header too large")
+        chunk = sock.recv(8192)
+        if not chunk:
+            if not buf:
+                return b"", b""
+            raise EOFError("incomplete HTTP header")
+        buf.extend(chunk)
+
+
+class _CountingReader:
+    """Buffered socket reader that counts every raw byte received exactly once."""
+
+    def __init__(self, sock, on_bytes=None, initial=b""):
+        self._sock = sock
+        self._on_bytes = on_bytes
+        self._buf = bytearray(initial)
+
+    def _fill(self, size=65536):
+        chunk = self._sock.recv(size)
+        if chunk:
+            if self._on_bytes is not None:
+                self._on_bytes(len(chunk))
+            self._buf.extend(chunk)
+        return len(chunk)
+
+    def read_until(self, delim, max_bytes=65536):
+        while True:
+            idx = self._buf.find(delim)
+            if idx != -1:
+                end = idx + len(delim)
+                out = bytes(self._buf[:end])
+                del self._buf[:end]
+                return out
+            if len(self._buf) >= max_bytes:
+                raise ValueError("HTTP delimiter search exceeded limit")
+            if self._fill(8192) == 0:
+                if not self._buf:
+                    return b""
+                raise EOFError("unexpected EOF before delimiter")
+
+    def readline(self, max_bytes=16384):
+        return self.read_until(b"\r\n", max_bytes=max_bytes)
+
+    def forward_exact(self, dst, count, on_tx=None):
+        remaining = count
+        while remaining > 0:
+            if self._buf:
+                take = min(remaining, len(self._buf))
+                chunk = bytes(self._buf[:take])
+                del self._buf[:take]
+            else:
+                chunk = self._sock.recv(min(65536, remaining))
+                if not chunk:
+                    raise EOFError("unexpected EOF in fixed-length body")
+                if self._on_bytes is not None:
+                    self._on_bytes(len(chunk))
+            dst.sendall(chunk)
+            if on_tx is not None:
+                on_tx(len(chunk))
+            remaining -= len(chunk)
+
+    def forward_chunked(self, dst, on_tx=None):
+        while True:
+            size_line = self.readline()
+            if not size_line:
+                raise EOFError("unexpected EOF in chunked header")
+            dst.sendall(size_line)
+            if on_tx is not None:
+                on_tx(len(size_line))
+            size_tok = size_line.split(b";", 1)[0].strip()
+            chunk_size = int(size_tok, 16)
+            if chunk_size == 0:
+                while True:
+                    trailer = self.readline()
+                    if not trailer:
+                        raise EOFError("unexpected EOF in chunked trailer")
+                    dst.sendall(trailer)
+                    if on_tx is not None:
+                        on_tx(len(trailer))
+                    if trailer == b"\r\n":
+                        return
+            self.forward_exact(dst, chunk_size + 2, on_tx=on_tx)
+
+    def forward_until_eof(self, dst, on_tx=None):
+        if self._buf:
+            chunk = bytes(self._buf)
+            self._buf.clear()
+            dst.sendall(chunk)
+            if on_tx is not None:
+                on_tx(len(chunk))
+        while True:
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                return
+            if self._on_bytes is not None:
+                self._on_bytes(len(chunk))
+            dst.sendall(chunk)
+            if on_tx is not None:
+                on_tx(len(chunk))
+
+
+def _relay_bidirectional(client_sock, upstream_sock, add_rx, add_tx):
+    """Relay TCP bytes both ways for an established CONNECT tunnel."""
+    client_sock.settimeout(None)
+    upstream_sock.settimeout(None)
+
+    def _pump(src, dst, on_bytes):
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                if on_bytes is not None:
+                    on_bytes(len(data))
+                dst.sendall(data)
+            with contextlib.suppress(OSError):
+                dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            with contextlib.suppress(OSError):
+                src.close()
+            with contextlib.suppress(OSError):
+                dst.close()
+
+    up_thread = threading.Thread(
+        target=_pump,
+        args=(client_sock, upstream_sock, add_tx),
+        daemon=True,
+    )
+    up_thread.start()
+    try:
+        _pump(upstream_sock, client_sock, add_rx)
+    finally:
+        up_thread.join(timeout=2.0)
+
+
+def _send_proxy_error(sock, status_line):
+    body = f"HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode("ascii")
+    with contextlib.suppress(OSError):
+        sock.sendall(body)
+
+
+def _parse_header_lines(raw_head):
+    """Split raw HTTP head bytes into (start_line_str, [(name, value), ...])."""
+    lines = raw_head.split(b"\r\n")
+    start_line = lines[0].decode("iso-8859-1")
+    headers = []
+    for raw in lines[1:]:
+        if not raw:
+            break
+        if b":" not in raw:
+            continue
+        k, v = raw.split(b":", 1)
+        headers.append((k.decode("iso-8859-1").strip(), v.decode("iso-8859-1").strip()))
+    return start_line, headers
+
+
+class _TrafficTCPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, server_address, handler_cls, proxy_owner):
+        self.proxy_owner = proxy_owner
+        super().__init__(server_address, handler_cls)
+
+
+class _TrafficProxyHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        owner = self.server.proxy_owner
+        client = self.request
+        with contextlib.suppress(OSError):
+            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        client.settimeout(30.0)
+        try:
+            raw_head, leftover = _read_http_head(client)
+            if not raw_head:
+                return
+            start_line, headers = _parse_header_lines(raw_head)
+            parts = start_line.split(" ", 2)
+            if len(parts) != 3:
+                _send_proxy_error(client, "400 Bad Request")
+                return
+            method, target, version = parts
+            if method.upper() == "CONNECT":
+                self._handle_connect(owner, client, target, leftover)
+            else:
+                self._handle_http(owner, client, method, target, version, headers, leftover)
+        except (OSError, ValueError, EOFError):
+            pass
+
+    def _handle_connect(self, owner, client, target, leftover):
+        try:
+            host, port = _parse_host_port(target, 443)
+        except ValueError:
+            _send_proxy_error(client, "400 Bad Request")
+            return
+        if owner.is_self(host, port):
+            _send_proxy_error(client, "400 Bad Request")
+            return
+
+        upstream_proxy = owner.resolve_upstream("https", host, port)
+        upstream = None
+        upstream_leftover = b""
+        try:
+            if upstream_proxy is None:
+                upstream = socket.create_connection((host, port), timeout=30.0)
+            elif upstream_proxy.scheme in ("socks5", "socks5h"):
+                upstream = _socks5_connect(upstream_proxy, host, port, timeout=30.0)
+            else:
+                upstream = _open_http_proxy_socket(upstream_proxy, timeout=30.0)
+                authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+                req_lines = [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]
+                auth = upstream_proxy.basic_auth_header()
+                if auth:
+                    req_lines.append(f"Proxy-Authorization: {auth}")
+                req_bytes = ("\r\n".join(req_lines) + "\r\n\r\n").encode("iso-8859-1")
+                upstream.sendall(req_bytes)
+                resp_head, upstream_leftover = _read_http_head(upstream)
+                if not resp_head:
+                    _send_proxy_error(client, "502 Bad Gateway")
+                    return
+                resp_start, _ = _parse_header_lines(resp_head)
+                resp_parts = resp_start.split(" ", 2)
+                try:
+                    status_code = int(resp_parts[1])
+                except (IndexError, ValueError):
+                    _send_proxy_error(client, "502 Bad Gateway")
+                    return
+                if not (200 <= status_code < 300):
+                    client.sendall(resp_head)
+                    return
+
+            with contextlib.suppress(OSError):
+                upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            if leftover:
+                owner.add_tx(len(leftover))
+                upstream.sendall(leftover)
+            if upstream_leftover:
+                owner.add_rx(len(upstream_leftover))
+                client.sendall(upstream_leftover)
+            _relay_bidirectional(client, upstream, owner.add_rx, owner.add_tx)
+        except (OSError, ValueError, EOFError):
+            _send_proxy_error(client, "502 Bad Gateway")
+        finally:
+            if upstream is not None:
+                with contextlib.suppress(OSError):
+                    upstream.close()
+
+    def _handle_http(self, owner, client, method, target, version, headers, leftover):
+        parsed = urllib.parse.urlsplit(target)
+        scheme = (parsed.scheme or "http").lower()
+        host_header = ""
+        for k, v in headers:
+            if k.lower() == "host":
+                host_header = v
+                break
+
+        if parsed.hostname:
+            host = parsed.hostname
+            try:
+                port = parsed.port or (443 if scheme == "https" else 80)
+            except ValueError:
+                _send_proxy_error(client, "400 Bad Request")
+                return
+            abs_target = target
+        elif host_header:
+            try:
+                host, port = _parse_host_port(host_header, 80)
+            except ValueError:
+                _send_proxy_error(client, "400 Bad Request")
+                return
+            origin = target if target.startswith("/") else f"/{target}"
+            abs_target = f"http://{host_header}{origin}"
+        else:
+            _send_proxy_error(client, "400 Bad Request")
+            return
+
+        if owner.is_self(host, port):
+            _send_proxy_error(client, "400 Bad Request")
+            return
+
+        upstream_proxy = owner.resolve_upstream(scheme, host, port)
+        use_http_proxy = upstream_proxy is not None and upstream_proxy.scheme in ("http", "https")
+
+        req_lines = []
+        if use_http_proxy:
+            req_lines.append(f"{method} {abs_target} {version}")
+        else:
+            origin_path = parsed.path or "/"
+            if parsed.query:
+                origin_path = f"{origin_path}?{parsed.query}"
+            req_lines.append(f"{method} {origin_path} {version}")
+
+        content_length = None
+        req_chunked = False
+        has_host = False
+        expect_continue = False
+        auth_header = upstream_proxy.basic_auth_header() if use_http_proxy else None
+        for k, v in headers:
+            kl = k.lower()
+            if kl in ("connection", "proxy-connection"):
+                continue
+            if kl == "expect" and "100-continue" in v.lower():
+                expect_continue = True
+                continue
+            if kl == "proxy-authorization":
+                if not use_http_proxy or auth_header is not None:
+                    continue
+            if kl == "host":
+                has_host = True
+            elif kl == "content-length":
+                with contextlib.suppress(ValueError):
+                    content_length = int(v)
+            elif kl == "transfer-encoding" and "chunked" in v.lower():
+                req_chunked = True
+            req_lines.append(f"{k}: {v}")
+
+        if not has_host:
+            default_port = 443 if scheme == "https" else 80
+            host_fmt = f"[{host}]" if ":" in host else host
+            host_val = host_fmt if port == default_port else f"{host_fmt}:{port}"
+            req_lines.append(f"Host: {host_val}")
+        if auth_header is not None:
+            req_lines.append(f"Proxy-Authorization: {auth_header}")
+        req_lines.append("Connection: close")
+        if use_http_proxy:
+            req_lines.append("Proxy-Connection: close")
+
+        req_bytes = ("\r\n".join(req_lines) + "\r\n\r\n").encode("iso-8859-1")
+
+        upstream = None
+        try:
+            if upstream_proxy is None:
+                upstream = socket.create_connection((host, port), timeout=30.0)
+            elif upstream_proxy.scheme in ("socks5", "socks5h"):
+                upstream = _socks5_connect(upstream_proxy, host, port, timeout=30.0)
+            else:
+                upstream = _open_http_proxy_socket(upstream_proxy, timeout=30.0)
+
+            with contextlib.suppress(OSError):
+                upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            upstream.settimeout(None)
+            client.settimeout(None)
+
+            owner.add_tx(len(req_bytes))
+            upstream.sendall(req_bytes)
+
+            if expect_continue and not leftover:
+                client.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+
+            client_reader = _CountingReader(client, initial=leftover)
+            if req_chunked:
+                client_reader.forward_chunked(upstream, on_tx=owner.add_tx)
+            elif content_length is not None and content_length > 0:
+                client_reader.forward_exact(upstream, content_length, on_tx=owner.add_tx)
+
+            up_reader = _CountingReader(upstream, on_bytes=owner.add_rx)
+            while True:
+                resp_head = up_reader.read_until(b"\r\n\r\n")
+                if not resp_head:
+                    return
+                resp_start, resp_headers = _parse_header_lines(resp_head)
+                resp_parts = resp_start.split(" ", 2)
+                try:
+                    status_code = int(resp_parts[1])
+                except (IndexError, ValueError):
+                    client.sendall(resp_head)
+                    return
+                client.sendall(resp_head)
+                if 100 <= status_code < 200 and status_code != 101:
+                    continue
+                break
+
+            if method.upper() == "HEAD" or status_code in (204, 304):
+                return
+
+            resp_chunked = False
+            resp_len = None
+            for k, v in resp_headers:
+                kl = k.lower()
+                if kl == "transfer-encoding" and "chunked" in v.lower():
+                    resp_chunked = True
+                elif kl == "content-length":
+                    with contextlib.suppress(ValueError):
+                        resp_len = int(v)
+
+            if resp_chunked:
+                up_reader.forward_chunked(client)
+            elif resp_len is not None:
+                if resp_len > 0:
+                    up_reader.forward_exact(client, resp_len)
+            else:
+                up_reader.forward_until_eof(client)
+        except (OSError, ValueError, EOFError):
+            _send_proxy_error(client, "502 Bad Gateway")
+        finally:
+            if upstream is not None:
+                with contextlib.suppress(OSError):
+                    upstream.close()
+
+
+class TrafficProxy:
+    """Ephemeral loopback HTTP/CONNECT proxy that counts upgrade download bytes."""
+
+    def __init__(self, base_env):
+        self._base_env = dict(base_env)
+        self._lock = threading.Lock()
+        self._rx_bytes = 0
+        self._tx_bytes = 0
+        self._server = _TrafficTCPServer(("127.0.0.1", 0), _TrafficProxyHandler, self)
+        self.port = self._server.server_address[1]
+        self._thread = threading.Thread(
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
+        )
+        self._thread.start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.port}"
+
+    @property
+    def rx_bytes(self):
+        with self._lock:
+            return self._rx_bytes
+
+    @property
+    def tx_bytes(self):
+        with self._lock:
+            return self._tx_bytes
+
+    def add_rx(self, count):
+        if count > 0:
+            with self._lock:
+                self._rx_bytes += count
+
+    def add_tx(self, count):
+        if count > 0:
+            with self._lock:
+                self._tx_bytes += count
+
+    def is_self(self, host, port):
+        return port == self.port and host.strip("[]").lower() in ("127.0.0.1", "localhost", "::1")
+
+    def resolve_upstream(self, scheme, host, port):
+        return _resolve_upstream_proxy(self._base_env, scheme, host, port)
+
+    def child_env(self, env):
+        """Return a subprocess env routed through this counting proxy."""
+        out = dict(env)
+        for key in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
+            out[key] = self.url
+        for key in ("all_proxy", "ALL_PROXY", "socks_proxy", "SOCKS_PROXY", *NO_PROXY_KEYS):
+            out.pop(key, None)
+        return out
+
+    def close(self):
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
 
 def build_env(base_env=None):
@@ -1041,7 +1795,7 @@ def snapshot_pi(home):
 # Layer runners
 
 
-def upgrade_mise(args, env, friendly_map):
+def upgrade_mise(args, env, friendly_map, rx_counter=None):
     """Check or upgrade global mise tools (latest / configured tracks)."""
     started = time.monotonic()
     if args.verbose:
@@ -1063,7 +1817,7 @@ def upgrade_mise(args, env, friendly_map):
                 "ok" if rc == 0 else "warn",
                 time.monotonic() - started,
             )
-        with LayerSpinner("mise", "checking outdated tools...", enabled=not args.verbose):
+        with LayerSpinner("mise", "checking outdated tools...", enabled=not args.verbose, rx_counter=rx_counter):
             rc, out, err = _run_cmd([mise_bin, "outdated", "--json"], env=mise_env, cwd=home)
         elapsed = time.monotonic() - started
         if rc != 0:
@@ -1073,7 +1827,7 @@ def upgrade_mise(args, env, friendly_map):
 
     upgrade_env = {**mise_env, "MISE_YES": "1"}
     before = snapshot_mise(mise_bin, upgrade_env, home, friendly_map)
-    with LayerSpinner("mise", "upgrading tools...", enabled=not args.verbose) as spinner:
+    with LayerSpinner("mise", "upgrading tools...", enabled=not args.verbose, rx_counter=rx_counter) as spinner:
         rc, out, err = _run_cmd([mise_bin, "upgrade"], env=upgrade_env, cwd=home, verbose=args.verbose)
         if rc != 0:
             return LayerResult(
@@ -1093,7 +1847,7 @@ def upgrade_mise(args, env, friendly_map):
     return LayerResult("mise", "ok", elapsed, changes=changes)
 
 
-def upgrade_pixi(args, env, _friendly_map=None):
+def upgrade_pixi(args, env, _friendly_map=None, rx_counter=None):
     """Upgrade global pixi environments via `pixi global update`."""
     started = time.monotonic()
     if args.verbose:
@@ -1114,7 +1868,7 @@ def upgrade_pixi(args, env, _friendly_map=None):
         )
 
     before = snapshot_pixi(pixi_bin, env)
-    with LayerSpinner("pixi", "updating global environments...", enabled=not args.verbose):
+    with LayerSpinner("pixi", "updating global environments...", enabled=not args.verbose, rx_counter=rx_counter):
         rc, out, err = _run_cmd([pixi_bin, "global", "update"], env=env, verbose=args.verbose)
     after = snapshot_pixi(pixi_bin, env)
     elapsed = time.monotonic() - started
@@ -1124,7 +1878,7 @@ def upgrade_pixi(args, env, _friendly_map=None):
     return LayerResult("pixi", "ok", elapsed, changes=changes)
 
 
-def upgrade_fetch(args, env, _friendly_map=None):
+def upgrade_fetch(args, env, _friendly_map=None, rx_counter=None):
     """Upgrade dotfiles-fetch downloads (GUI apps, fonts, Zotero plugins, agy)."""
     started = time.monotonic()
     if args.verbose:
@@ -1141,7 +1895,7 @@ def upgrade_fetch(args, env, _friendly_map=None):
         if args.verbose:
             rc, _, _ = _run_cmd([fetch_bin, "outdated"], env=env, verbose=True)
             return LayerResult("fetch", "ok" if rc == 0 else "warn", time.monotonic() - started)
-        with LayerSpinner("fetch", "checking downloads...", enabled=not args.verbose) as spinner:
+        with LayerSpinner("fetch", "checking downloads...", enabled=not args.verbose, rx_counter=rx_counter) as spinner:
             rc, out, err = _run_cmd(
                 [fetch_bin, "outdated", "--json"],
                 env=env,
@@ -1191,7 +1945,7 @@ def upgrade_fetch(args, env, _friendly_map=None):
         return LayerResult("fetch", "ok", elapsed, changes=changes, notes=notes)
 
     before = snapshot_fetch(home)
-    with LayerSpinner("fetch", "checking downloads...", enabled=not args.verbose) as spinner:
+    with LayerSpinner("fetch", "checking downloads...", enabled=not args.verbose, rx_counter=rx_counter) as spinner:
         rc, out, err = _run_cmd(
             [fetch_bin, "update"],
             env=env,
@@ -1207,7 +1961,7 @@ def upgrade_fetch(args, env, _friendly_map=None):
     return LayerResult("fetch", "ok", elapsed, changes=changes)
 
 
-def upgrade_sheldon(args, env, _friendly_map=None):
+def upgrade_sheldon(args, env, _friendly_map=None, rx_counter=None):
     """Upgrade Zsh plugins via `sheldon --non-interactive lock --update`."""
     started = time.monotonic()
     if args.verbose:
@@ -1220,7 +1974,7 @@ def upgrade_sheldon(args, env, _friendly_map=None):
     home = Path(env.get("HOME") or Path.home())
 
     if args.dry_run:
-        with LayerSpinner("sheldon", "checking git remotes...", enabled=not args.verbose):
+        with LayerSpinner("sheldon", "checking git remotes...", enabled=not args.verbose, rx_counter=rx_counter):
             changes, warnings = probe_sheldon_outdated(home, env)
         elapsed = time.monotonic() - started
         if args.verbose:
@@ -1239,7 +1993,7 @@ def upgrade_sheldon(args, env, _friendly_map=None):
         return LayerResult("sheldon", "ok", elapsed, changes=changes)
 
     before = snapshot_sheldon(home, env)
-    with LayerSpinner("sheldon", "updating zsh plugins...", enabled=not args.verbose):
+    with LayerSpinner("sheldon", "updating zsh plugins...", enabled=not args.verbose, rx_counter=rx_counter):
         rc, out, err = _run_cmd(
             [sheldon_bin, "--non-interactive", "lock", "--update"],
             env=env,
@@ -1255,7 +2009,7 @@ def upgrade_sheldon(args, env, _friendly_map=None):
     return LayerResult("sheldon", "ok", elapsed, changes=changes)
 
 
-def upgrade_pi(args, env, _friendly_map=None):
+def upgrade_pi(args, env, _friendly_map=None, rx_counter=None):
     """Upgrade Pi npm extensions via `pi update --extensions` (mise owns pi itself)."""
     started = time.monotonic()
     if args.verbose:
@@ -1282,7 +2036,7 @@ def upgrade_pi(args, env, _friendly_map=None):
         "PI_TELEMETRY": "0",
     }
     before = snapshot_pi(home)
-    with LayerSpinner("pi", "updating extensions...", enabled=not args.verbose):
+    with LayerSpinner("pi", "updating extensions...", enabled=not args.verbose, rx_counter=rx_counter):
         rc, out, err = _run_cmd([pi_bin, "update", "--extensions"], env=pi_env, cwd=home, verbose=args.verbose)
     after = snapshot_pi(home)
     elapsed = time.monotonic() - started
@@ -1405,12 +2159,15 @@ def _render_change_rows(changes, g):
 def render_layer_result(result, dry_run=False, verbose=False):
     """Print one completed layer row plus its version diff / issues / error tail."""
     g = _glyphs(sys.stdout)
+    elapsed = _format_duration(result.elapsed)
     if verbose:
         if result.changes:
             _render_change_rows(result.changes, g)
+        if result.rx_bytes is not None and result.rx_bytes > 0:
+            _print_detail(f"{_format_dl(result.rx_bytes, g)} ({elapsed})")
         return
 
-    elapsed = _format_duration(result.elapsed)
+    meta = _format_layer_meta(elapsed, result.rx_bytes, g)
     label = f"{result.layer:<{LAYER_COL_WIDTH}}"
 
     if result.status == "skipped":
@@ -1429,14 +2186,14 @@ def render_layer_result(result, dry_run=False, verbose=False):
         icon = _paint("31", g["err"])
         summary = result.summary or "failed"
         print(
-            f"  {icon} {_paint('1;31', label)} {_paint('31', summary)}  {_paint('2', f'({elapsed})')}",
+            f"  {icon} {_paint('1;31', label)} {_paint('31', summary)}  {_paint('2', f'({meta})')}",
             flush=True,
         )
     elif result.status == "warn":
         icon = _paint("33", g["warn"])
         summary = result.summary or (_summarize_changes(result.changes, dry_run=dry_run) if result.changes else "warnings")
         print(
-            f"  {icon} {_paint('1;33', label)} {_paint('33', summary)}  {_paint('2', f'({elapsed})')}",
+            f"  {icon} {_paint('1;33', label)} {_paint('33', summary)}  {_paint('2', f'({meta})')}",
             flush=True,
         )
     else:
@@ -1452,7 +2209,7 @@ def render_layer_result(result, dry_run=False, verbose=False):
             icon = _paint("32", g["ok"])
             styled_summary = _paint("2", summary)
         print(
-            f"  {icon} {_paint('1', label)} {styled_summary}  {_paint('2', f'({elapsed})')}",
+            f"  {icon} {_paint('1', label)} {styled_summary}  {_paint('2', f'({meta})')}",
             flush=True,
         )
 
@@ -1551,15 +2308,33 @@ def main(argv=None):
     had_error = False
     had_warn = False
     all_changes = []
+    total_rx = None
 
-    for layer in layers:
-        result = runners[layer](args, env, friendly_map)
-        render_layer_result(result, dry_run=args.dry_run, verbose=args.verbose)
-        all_changes.extend(result.changes)
-        if result.status == "error":
-            had_error = True
-        elif result.status == "warn":
-            had_warn = True
+    proxy = None
+    try:
+        proxy = TrafficProxy(env)
+    except OSError:
+        proxy = None
+
+    try:
+        layer_env = proxy.child_env(env) if proxy is not None else env
+        for layer in layers:
+            start_rx = proxy.rx_bytes if proxy is not None else 0
+            rx_counter = (lambda s=start_rx, p=proxy: p.rx_bytes - s) if proxy is not None else None
+            result = runners[layer](args, layer_env, friendly_map, rx_counter=rx_counter)
+            if proxy is not None:
+                result.rx_bytes = max(0, proxy.rx_bytes - start_rx)
+            render_layer_result(result, dry_run=args.dry_run, verbose=args.verbose)
+            all_changes.extend(result.changes)
+            if result.status == "error":
+                had_error = True
+            elif result.status == "warn":
+                had_warn = True
+        if proxy is not None:
+            total_rx = proxy.rx_bytes
+    finally:
+        if proxy is not None:
+            proxy.close()
 
     if not args.dry_run and not args.no_doctor:
         doc_result = run_doctor(args, env)
@@ -1572,26 +2347,30 @@ def main(argv=None):
     change_summary = _summarize_changes(all_changes, dry_run=args.dry_run)
     if change_summary == "up to date":
         change_summary = "all up to date"
+    dl_summary = _format_dl(total_rx, g) if total_rx is not None else None
 
     if had_error:
+        meta = f"{dl_summary}{g['sep']}{elapsed}" if dl_summary else elapsed
         print(
             f"\n  {_paint('31', g['err'])} {_paint('1;31', 'upgrade finished with errors')}  "
-            f"{_paint('2', f'({elapsed})')}",
+            f"{_paint('2', f'({meta})')}",
             flush=True,
         )
         return 1
     if had_warn:
         label = "dry-run completed with warnings" if args.dry_run else "upgrade completed with warnings"
+        meta = f"{dl_summary}{g['sep']}{elapsed}" if dl_summary else elapsed
         print(
             f"\n  {_paint('33', g['warn'])} {_paint('1;33', label)}  "
-            f"{_paint('2', f'({elapsed})')}",
+            f"{_paint('2', f'({meta})')}",
             flush=True,
         )
         return 1
     done_label = "dry-run complete" if args.dry_run else "upgrade complete"
+    tail = f"{change_summary}{g['sep']}{dl_summary} ({elapsed})" if dl_summary else f"{change_summary} ({elapsed})"
     print(
         f"\n  {_paint('32', g['ok'])} {_paint('1;32', done_label)}  "
-        f"{_paint('2', f'{change_summary} ({elapsed})')}",
+        f"{_paint('2', tail)}",
         flush=True,
     )
     return 0
