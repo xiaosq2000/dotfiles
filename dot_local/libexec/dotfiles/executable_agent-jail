@@ -1,24 +1,34 @@
 #!/usr/bin/env python3
 """Run a coding agent or shell command inside an OS-level capability sandbox.
 
-Enforces the secret-protection policy declared in .chezmoidata/policy.toml
-(deployed to ~/.config/dotfiles/policy.json):
-  - Filesystem root is read-only; only the workspace (--workspace, default $PWD),
-    /tmp, common caches, and the invoked agent's own state directory are writable.
-  - Workspace .git/hooks and .git/config remain read-only.
-  - SSH private keys (~/.ssh/* except config, known_hosts*, authorized_keys*,
-    config.d, and *.pub), the chezmoi age identity (~/.config/chezmoi/key.txt),
-    ~/.secrets, cloud/CLI credential files, and OTHER agents' auth files are
-    masked at the OS level so no subprocess or runtime-computed path can read them.
-  - SSH_AUTH_SOCK (if set) is passed through so ssh / git push continue working
-    via ssh-agent without exposing private key files.
+Enforces the deny-by-default $HOME allowlist and secret-protection policy
+declared in .chezmoidata/policy.toml (deployed to ~/.config/dotfiles/policy.json):
+  - Filesystem root is read-only; $HOME is hidden by default (empty tmpfs under
+    bwrap; no base grant under Landlock), exposing ONLY the current workspace
+    (--workspace, default $PWD), validated linked Git worktree metadata,
+    declared read-only toolchains/configs/skills, common caches (with nested
+    secrets re-masked), and the invoked agent's own state directory.
+  - Workspace .git/hooks, .git/config, and .git/config.worktree remain read-only
+    under bwrap so prompt-injected agents cannot plant core.fsmonitor or hook
+    triggers for host shells.
+  - Personal ~/.config/gh is never exposed; when ~/.config/gh-agent exists (and
+    --mask-gh is not set), it is mounted RO and exported as GH_CONFIG_DIR for
+    server-side Fine-Grained PAT least privilege (fail-closed when absent).
+  - High-privilege sockets (HERDR_SOCKET_PATH, SSH_AUTH_SOCK) and $XDG_RUNTIME_DIR
+    (including D-Bus `bus` / GNOME Keyring and `rbw` sockets) are denied by
+    default. Opt in explicitly with --allow-herdr (DOTFILES_JAIL_ALLOW_HERDR=1)
+    or --allow-ssh (DOTFILES_JAIL_ALLOW_SSH=1).
+  - Localhost TCP port 23001 (Alma control API) is blocked via Linux Landlock
+    ABI v4+ while all other localhost ports remain open for torchrun/DDP,
+    wandb-core, Zotero MCP (23119), and unit tests.
 
 Backends:
   bwrap     Linux bubblewrap mount namespace (default when available and permitted)
   landlock  Linux Landlock LSM (ABI v1+, rootless fallback for HPC login nodes
-            where unprivileged user namespaces are disabled; enforces RO /, RW
-            workspace, secret denial, and ABI v4+ TCP port blocks, while
-            negative mount overrides like .git/hooks require bwrap)
+            where unprivileged user namespaces are disabled; enforces RO /,
+            deny-by-default $HOME allowlist, RW workspace, nested secret denial,
+            and ABI v4+ TCP port blocks; negative mount overrides like
+            .git/hooks require bwrap)
 """
 
 import argparse
@@ -51,6 +61,9 @@ DEFAULT_POLICY = {
             ".local/share/dotfiles/wg",
             ".local/share/dotfiles/alma",
             ".config/dotfiles/alma",
+            ".config/rbw",
+            ".cache/rbw",
+            ".local/share/rbw",
         ],
         "masked_files": [
             ".config/chezmoi/key.txt",
@@ -69,7 +82,45 @@ DEFAULT_POLICY = {
     "jail": {
         "hide_system_dirs": ["/etc/ssh/ssh_config.d"],
         "blocked_tcp_ports": [23001],
-        "common_rw_dirs": [".cache", ".local/state", ".local/share/pnpm", ".cargo"],
+        "gh_agent_dir": ".config/gh-agent",
+        "home_ro_dirs": [
+            ".pixi",
+            ".local/share/mise",
+            ".local/opt/dotfiles",
+            ".local/bin",
+            ".local/libexec/dotfiles",
+            ".local/texlive",
+            ".local/share/sbc",
+            ".local/share/sheldon",
+            ".config/dotfiles",
+            ".config/git",
+            ".config/mise",
+            ".config/pixi",
+            ".config/tex-fmt",
+            ".config/sheldon",
+            ".config/starship",
+            ".sh_utils",
+            ".agents",
+            ".terminfo",
+        ],
+        "home_ro_files": [
+            ".bashrc",
+            ".zshenv",
+            ".zshrc",
+            ".profile",
+            ".latexmkrc",
+            ".dircolors",
+            ".config/starship.toml",
+            ".config/chezmoi/chezmoi.toml",
+        ],
+        "common_rw_dirs": [
+            ".cache",
+            ".local/state",
+            ".local/share/pnpm",
+            ".local/share/uv",
+            ".cargo",
+            ".npm",
+        ],
         "machine_rw_dirs": [],
         "agents": {
             "claude": {
@@ -269,6 +320,26 @@ def _is_within(path, root):
     return path == root or str(path).startswith(str(root) + os.sep)
 
 
+def _dedupe_paths(items):
+    seen, out = set(), []
+    for item in items:
+        key = str(item)
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+def _detect_runtime_dir(env):
+    raw = env.get("XDG_RUNTIME_DIR")
+    if raw and Path(raw).is_dir():
+        return Path(raw).resolve()
+    fallback = Path(f"/run/user/{os.getuid()}")
+    if fallback.is_dir():
+        return fallback.resolve()
+    return None
+
+
 def resolve_git_dir(workspace):
     return resolve_git_dirs(workspace)[0]
 
@@ -360,18 +431,64 @@ def resolve_git_dirs(workspace):
     return cand_git, cand_common
 
 
-def collect_plan(home, workspace, extra_rw, agent, policy, mask_gh=False):
+def collect_plan(
+    home,
+    workspace,
+    extra_rw,
+    agent,
+    policy,
+    mask_gh=False,
+    allow_herdr=False,
+    allow_ssh=False,
+    env=None,
+):
+    raw_env = os.environ if env is None else env
     secrets = policy["secrets"]
     jail = policy["jail"]
     agent_cfg = (jail.get("agents") or {}).get(agent) or {}
     own_auth = {home / rel for rel in agent_cfg.get("own_auth_files") or []}
+
+    # Explicit read-only $HOME allowlist (everything else under $HOME is hidden).
+    ro_dirs = []
+    for rel in jail.get("home_ro_dirs", DEFAULT_POLICY["jail"]["home_ro_dirs"]):
+        p = home / rel
+        if p.is_dir():
+            ro_dirs.append(p)
+
+    ro_files = []
+    for rel in jail.get("home_ro_files", DEFAULT_POLICY["jail"]["home_ro_files"]):
+        p = home / rel
+        if p.exists() and not p.is_dir():
+            ro_files.append(p)
+
+    # Dedicated scoped GitHub CLI config (~/.config/gh-agent), fail-closed.
+    gh_agent_rel = jail.get("gh_agent_dir") or DEFAULT_POLICY["jail"]["gh_agent_dir"]
+    gh_agent_path = home / gh_agent_rel
+    gh_agent_active = False
+    if not mask_gh and gh_agent_path.is_dir():
+        ro_dirs.append(gh_agent_path)
+        gh_agent_active = True
+
+    # Public ~/.ssh files are mounted RO ONLY when --allow-ssh is opted in.
+    ssh_dir = home / ".ssh"
+    public_names = set(secrets.get("ssh_public_names") or DEFAULT_POLICY["secrets"]["ssh_public_names"])
+    public_dirs = set(secrets.get("ssh_public_dirs") or DEFAULT_POLICY["secrets"]["ssh_public_dirs"])
+    if allow_ssh and ssh_dir.is_dir():
+        try:
+            for child in sorted(ssh_dir.iterdir()):
+                if child.is_dir() and child.name in public_dirs:
+                    ro_dirs.append(child)
+                elif not child.is_dir() and (child.name in public_names or child.name.endswith(".pub")):
+                    ro_files.append(child)
+        except OSError:
+            pass
 
     rw_dirs = [workspace]
     for path in extra_rw:
         p = Path(path).expanduser().resolve()
         if p.exists():
             rw_dirs.append(p)
-    for rel in jail.get("common_rw_dirs") or []:
+    for rel in jail.get("common_rw_dirs", DEFAULT_POLICY["jail"]["common_rw_dirs"]):
         p = home / rel
         if p.exists():
             rw_dirs.append(p)
@@ -404,6 +521,14 @@ def collect_plan(home, workspace, extra_rw, agent, policy, mask_gh=False):
                     sub_dir = git_common_dir / sub
                     if sub_dir.is_dir() and not sub_dir.is_symlink():
                         rw_dirs.append(sub_dir)
+                for ro_sub in ("info",):
+                    ro_sub_dir = git_common_dir / ro_sub
+                    if ro_sub_dir.is_dir() and not ro_sub_dir.is_symlink():
+                        ro_dirs.append(ro_sub_dir)
+                for ro_name in ("HEAD", "config", "packed-refs"):
+                    ro_f = git_common_dir / ro_name
+                    if ro_f.is_file() and not ro_f.is_symlink():
+                        ro_files.append(ro_f)
         git_meta_dirs = [git_dir]
         if git_common_dir and git_common_dir != git_dir:
             git_meta_dirs.append(git_common_dir)
@@ -413,17 +538,23 @@ def collect_plan(home, workspace, extra_rw, agent, policy, mask_gh=False):
                 if target.exists():
                     ro_overrides.append(target)
 
-    # Sensitive files and directories to mask at the OS level.
+    # Sensitive files and directories to re-mask whenever they sit inside a
+    # mounted tree (such as .cache/rbw, .cache/huggingface/token,
+    # .config/dotfiles/alma, .cargo/credentials*, or when workspace == home).
     masked_dirs = []
-    for rel in secrets.get("masked_dirs") or []:
+    for rel in list(DEFAULT_POLICY["secrets"]["masked_dirs"]) + list(secrets.get("masked_dirs") or []):
         p = home / rel
         if p.is_dir():
             masked_dirs.append(p)
+    # Personal ~/.config/gh is always treated as sensitive (never exposed).
+    personal_gh = home / ".config/gh"
+    if personal_gh.is_dir():
+        masked_dirs.append(personal_gh)
 
     masked_files = []
-    mask_list = list(secrets.get("masked_files") or [])
-    if mask_gh and ".config/gh/hosts.yml" not in mask_list:
-        mask_list.append(".config/gh/hosts.yml")
+    mask_list = list(DEFAULT_POLICY["secrets"]["masked_files"]) + list(secrets.get("masked_files") or [])
+    if mask_gh:
+        mask_list.append(f"{gh_agent_rel}/hosts.yml")
     for rel in mask_list:
         p = home / rel
         if p in own_auth:
@@ -432,9 +563,6 @@ def collect_plan(home, workspace, extra_rw, agent, policy, mask_gh=False):
             masked_files.append(p)
 
     # Every non-public file under ~/.ssh/ is treated as a private key.
-    ssh_dir = home / ".ssh"
-    public_names = set(secrets.get("ssh_public_names") or [])
-    public_dirs = set(secrets.get("ssh_public_dirs") or [])
     if ssh_dir.is_dir():
         try:
             for child in sorted(ssh_dir.iterdir()):
@@ -449,6 +577,24 @@ def collect_plan(home, workspace, extra_rw, agent, policy, mask_gh=False):
         except OSError:
             pass
 
+    # Runtime sockets: hide $XDG_RUNTIME_DIR wholesale (blocking D-Bus `bus`,
+    # GNOME Keyring, and `rbw` agent sockets) and re-expose ONLY allowed sockets.
+    runtime_dir = _detect_runtime_dir(raw_env)
+    allowed_sockets = []
+    wayland_disp = raw_env.get("WAYLAND_DISPLAY")
+    if wayland_disp and runtime_dir:
+        w_sock = Path(wayland_disp) if Path(wayland_disp).is_absolute() else (runtime_dir / wayland_disp)
+        if w_sock.exists():
+            allowed_sockets.append(w_sock)
+    if allow_ssh:
+        ssh_sock = raw_env.get("SSH_AUTH_SOCK")
+        if ssh_sock and Path(ssh_sock).exists():
+            allowed_sockets.append(Path(ssh_sock))
+    if allow_herdr:
+        herdr_sock = raw_env.get("HERDR_SOCKET_PATH")
+        if herdr_sock and Path(herdr_sock).exists():
+            allowed_sockets.append(Path(herdr_sock))
+
     hide_system_dirs = [Path(p) for p in (jail.get("hide_system_dirs") or []) if Path(p).is_dir()]
 
     blocked_tcp_ports = set()
@@ -458,32 +604,52 @@ def collect_plan(home, workspace, extra_rw, agent, policy, mask_gh=False):
     ]:
         if isinstance(raw_port, int) and not isinstance(raw_port, bool) and 1 <= raw_port <= 65535:
             blocked_tcp_ports.add(raw_port)
-    env_alma_port = (os.environ.get("ALMA_PORT") or "").strip()
+    env_alma_port = (raw_env.get("ALMA_PORT") or "").strip()
     if env_alma_port.isdigit() and 1 <= int(env_alma_port) <= 65535:
         blocked_tcp_ports.add(int(env_alma_port))
-
-    # Deduplicate preserving order.
-    def dedupe(items):
-        seen, out = set(), []
-        for item in items:
-            key = str(item)
-            if key not in seen:
-                seen.add(key)
-                out.append(item)
-        return out
 
     return {
         "home": home,
         "workspace": workspace,
+        "home_allowlist": workspace != home,
         "agent": agent,
-        "rw_dirs": dedupe(rw_dirs),
-        "rw_files": dedupe(rw_files),
-        "ro_overrides": dedupe(ro_overrides),
-        "masked_dirs": dedupe(masked_dirs),
-        "masked_files": dedupe(masked_files),
-        "hide_system_dirs": dedupe(hide_system_dirs),
+        "ro_dirs": _dedupe_paths(ro_dirs),
+        "ro_files": _dedupe_paths(ro_files),
+        "rw_dirs": _dedupe_paths(rw_dirs),
+        "rw_files": _dedupe_paths(rw_files),
+        "ro_overrides": _dedupe_paths(ro_overrides),
+        "masked_dirs": _dedupe_paths(masked_dirs),
+        "masked_files": _dedupe_paths(masked_files),
+        "hide_system_dirs": _dedupe_paths(hide_system_dirs),
+        "runtime_dir": runtime_dir,
+        "allowed_sockets": _dedupe_paths(allowed_sockets),
+        "allow_herdr": bool(allow_herdr),
+        "allow_ssh": bool(allow_ssh),
+        "gh_agent_dir": gh_agent_path,
+        "gh_agent_active": gh_agent_active,
         "blocked_tcp_ports": sorted(blocked_tcp_ports),
     }
+
+
+def prepare_sandbox_env(plan, base_env):
+    """Build the child process environment enforcing socket and GitHub isolation."""
+    env = base_env.copy()
+    env["DOTFILES_AGENT_JAIL"] = "1"
+    # Always point gh at the scoped Fine-Grained PAT directory (fail-closed if absent).
+    env["GH_CONFIG_DIR"] = str(plan["gh_agent_dir"])
+    if not plan["allow_herdr"]:
+        env.pop("HERDR_SOCKET_PATH", None)
+    if not plan["allow_ssh"]:
+        env.pop("SSH_AUTH_SOCK", None)
+        env.pop("SSH_AGENT_PID", None)
+    # Never leak a session bus address or Bitwarden session key into the sandbox.
+    env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    env.pop("BW_SESSION", None)
+    return env
+
+
+def _is_under_any(path, roots):
+    return any(_is_within(path, root) for root in roots)
 
 
 def build_bwrap_argv(plan, cmd, env):
@@ -496,28 +662,28 @@ def build_bwrap_argv(plan, cmd, env):
         "--tmpfs", "/tmp",
     ]
 
-    # Re-expose runtime sockets that live under /tmp (e.g., ssh-agent, Herdr).
-    for sock_var in ("SSH_AUTH_SOCK", "HERDR_SOCKET_PATH"):
-        raw = env.get(sock_var)
-        if not raw:
-            continue
-        sock = Path(raw)
-        if sock.exists() and str(sock).startswith("/tmp/"):
-            argv.extend(["--bind", str(sock), str(sock)])
+    # Hide $XDG_RUNTIME_DIR (blocks D-Bus `bus`, GNOME Keyring, `rbw-agent`, etc.).
+    runtime_dir = plan.get("runtime_dir")
+    if runtime_dir and Path(runtime_dir).is_dir():
+        argv.extend(["--tmpfs", str(runtime_dir)])
 
     # Allow X11/XWayland socket connections (read-only dir) when DISPLAY is set.
     if env.get("DISPLAY") and Path("/tmp/.X11-unix").is_dir():
         argv.extend(["--ro-bind", "/tmp/.X11-unix", "/tmp/.X11-unix"])
 
-    # When HOME lives under /tmp (e.g., disposable test homes), re-bind it RO
-    # after `--tmpfs /tmp` so masks and workspace binds inside it take effect.
-    if str(plan["home"]).startswith("/tmp/"):
-        argv.extend(["--ro-bind", str(plan["home"]), str(plan["home"])])
+    # Hide the entire real $HOME behind an empty tmpfs (deny-by-default) unless
+    # workspace == home, in which case home is mounted with explicit masks on top.
+    home = plan["home"]
+    if plan["home_allowlist"]:
+        argv.extend(["--tmpfs", str(home)])
+    elif str(home).startswith("/tmp/"):
+        argv.extend(["--ro-bind", str(home), str(home)])
 
-    # Ensure XDG_RUNTIME_DIR sockets (ssh-agent, dbus, wayland) remain reachable.
-    runtime_dir = env.get("XDG_RUNTIME_DIR")
-    if runtime_dir and Path(runtime_dir).is_dir():
-        argv.extend(["--bind", runtime_dir, runtime_dir])
+    for path in plan["ro_dirs"]:
+        argv.extend(["--ro-bind", str(path), str(path)])
+
+    for path in plan["ro_files"]:
+        argv.extend(["--ro-bind", str(path), str(path)])
 
     for path in plan["rw_dirs"]:
         argv.extend(["--bind", str(path), str(path)])
@@ -525,17 +691,26 @@ def build_bwrap_argv(plan, cmd, env):
     for path in plan["rw_files"]:
         argv.extend(["--bind", str(path), str(path)])
 
+    for sock in plan["allowed_sockets"]:
+        if sock.exists():
+            argv.extend(["--bind", str(sock), str(sock)])
+
     for path in plan["ro_overrides"]:
         argv.extend(["--ro-bind", str(path), str(path)])
 
     for path in plan["hide_system_dirs"]:
         argv.extend(["--tmpfs", str(path)])
 
+    # Re-mask any sensitive dir/file that falls inside a mounted tree (e.g.,
+    # .cache/rbw, .cache/huggingface/token, .config/dotfiles/alma, .cargo/credentials*).
+    mounted_trees = [*plan["ro_dirs"], *plan["rw_dirs"]]
     for path in plan["masked_dirs"]:
-        argv.extend(["--tmpfs", str(path)])
+        if not plan["home_allowlist"] or _is_under_any(path, mounted_trees):
+            argv.extend(["--tmpfs", str(path)])
 
     for path in plan["masked_files"]:
-        argv.extend(["--ro-bind", "/dev/null", str(path)])
+        if not plan["home_allowlist"] or _is_under_any(path, mounted_trees):
+            argv.extend(["--ro-bind", "/dev/null", str(path)])
 
     argv.extend(["--chdir", str(plan["workspace"]), "--", *cmd])
     return argv
@@ -615,27 +790,36 @@ def _ancestors(path):
 def compute_landlock_rules(plan):
     """Return [(path, mode), ...] where mode is 'ro' or 'rw'.
 
-    Walks from / downward, expanding only ancestor directories of any masked or
-    differently-permissioned target so forbidden files/dirs receive zero rules.
+    Walks from / downward:
+      - Outside $HOME and $XDG_RUNTIME_DIR: default 'ro', with /tmp and /dev 'rw'.
+      - Under $HOME (when home_allowlist is True): default None (deny-by-default),
+        granting ONLY explicit ro_dirs/ro_files/rw_dirs/rw_files and allowed_sockets,
+        and skipping any nested forbidden secret paths.
+      - Under $XDG_RUNTIME_DIR: default None (deny D-Bus / rbw sockets), granting
+        ONLY explicit allowed_sockets (e.g. Wayland display, or opted-in SSH/Herdr).
     """
     forbidden = {p.resolve() for p in plan["masked_dirs"] + plan["masked_files"]}
-    rw_roots = {p.resolve() for p in plan["rw_dirs"] + plan["rw_files"]}
+    ro_roots = {p.resolve() for p in plan["ro_dirs"] + plan["ro_files"]}
+    rw_roots = {p.resolve() for p in plan["rw_dirs"] + plan["rw_files"] + plan["allowed_sockets"]}
     for extra in (Path("/tmp"), Path("/dev")):
         if extra.exists():
             rw_roots.add(extra.resolve())
-    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime_dir and Path(runtime_dir).is_dir():
-        rw_roots.add(Path(runtime_dir).resolve())
 
-    # Landlock rules are purely additive (no negative mount overrides), so
-    # ro_overrides inside rw_roots (like workspace/.git/hooks) are enforced by
-    # the bwrap backend; Landlock still enforces RO root, RW workspace, and full
-    # secret-file/directory read denial.
     home_resolved = plan["home"].resolve()
-    special = forbidden | rw_roots | {home_resolved}
+    runtime_resolved = plan["runtime_dir"].resolve() if plan.get("runtime_dir") else None
+
+    deny_roots = set()
+    if plan["home_allowlist"]:
+        deny_roots.add(home_resolved)
+    if runtime_resolved is not None:
+        deny_roots.add(runtime_resolved)
+
+    special = forbidden | ro_roots | rw_roots | deny_roots | {home_resolved}
     expand_dirs = set()
     for target in special:
         expand_dirs |= _ancestors(target)
+    # Ensure deny_roots themselves expand so allowlisted children inside them are visited.
+    expand_dirs |= deny_roots
 
     rules = []
 
@@ -648,15 +832,16 @@ def compute_landlock_rules(plan):
             return
 
         mode = inherited_mode
-        if resolved == home_resolved:
+        if resolved in deny_roots:
+            mode = None
+        elif resolved == home_resolved:
+            mode = "ro"
+        if resolved in ro_roots:
             mode = "ro"
         if resolved in rw_roots:
             mode = "rw"
 
         if resolved in expand_dirs and path.is_dir() and not path.is_symlink():
-            # Allow directory listing only when no forbidden child sits directly inside
-            # (or wait: listing ~/.ssh or ~/.config is fine, reading private keys is denied;
-            # never grant READ_DIR on a forbidden dir itself, which already returned above).
             try:
                 children = sorted(path.iterdir())
             except OSError:
@@ -665,7 +850,8 @@ def compute_landlock_rules(plan):
                 walk(child, mode)
             return
 
-        rules.append((path, mode))
+        if mode is not None:
+            rules.append((path, mode))
 
     walk(Path("/"), "ro")
     return rules
@@ -813,7 +999,7 @@ def apply_landlock_and_exec(plan, cmd, env):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Run a coding agent or command inside an OS-level sandbox (bwrap or Landlock)."
+        description="Run a coding agent or command inside an OS-level capability sandbox (bwrap or Landlock)."
     )
     parser.add_argument("--workspace", default=None, help="Writable workspace directory (default: current directory)")
     parser.add_argument("--rw", action="append", default=[], help="Additional writable directory (repeatable)")
@@ -839,7 +1025,17 @@ def main():
     parser.add_argument(
         "--mask-gh",
         action="store_true",
-        help="Also mask ~/.config/gh/hosts.yml inside the sandbox (or set DOTFILES_JAIL_MASK_GH=1)",
+        help="Disable scoped ~/.config/gh-agent access inside the sandbox (or set DOTFILES_JAIL_MASK_GH=1)",
+    )
+    parser.add_argument(
+        "--allow-herdr",
+        action="store_true",
+        help="Expose HERDR_SOCKET_PATH inside the sandbox (or set DOTFILES_JAIL_ALLOW_HERDR=1; high-privilege)",
+    )
+    parser.add_argument(
+        "--allow-ssh",
+        action="store_true",
+        help="Expose SSH_AUTH_SOCK and public ~/.ssh metadata inside the sandbox (or set DOTFILES_JAIL_ALLOW_SSH=1)",
     )
     parser.add_argument(
         "--force",
@@ -889,8 +1085,19 @@ def main():
 
     policy = load_policy(args.policy)
     mask_gh = bool(args.mask_gh or os.environ.get("DOTFILES_JAIL_MASK_GH") == "1")
+    allow_herdr = bool(args.allow_herdr or os.environ.get("DOTFILES_JAIL_ALLOW_HERDR") == "1")
+    allow_ssh = bool(args.allow_ssh or os.environ.get("DOTFILES_JAIL_ALLOW_SSH") == "1")
     cmd = adapt_agent_cmd(cmd, jailed=True, wrap_mode=wrap_mode)
-    plan = collect_plan(home, workspace, extra_rw, agent, policy, mask_gh=mask_gh)
+    plan = collect_plan(
+        home,
+        workspace,
+        extra_rw,
+        agent,
+        policy,
+        mask_gh=mask_gh,
+        allow_herdr=allow_herdr,
+        allow_ssh=allow_ssh,
+    )
 
     backend = args.backend
     if backend == "auto":
@@ -912,8 +1119,7 @@ def main():
                 )
             return 1
 
-    env = os.environ.copy()
-    env["DOTFILES_AGENT_JAIL"] = "1"
+    env = prepare_sandbox_env(plan, os.environ)
     env["DOTFILES_AGENT_JAIL_BACKEND"] = backend
 
     if args.dry_run:
@@ -921,11 +1127,18 @@ def main():
             "backend": backend,
             "agent": agent,
             "workspace": str(plan["workspace"]),
+            "home_allowlist": plan["home_allowlist"],
+            "ro_dirs": [str(p) for p in plan["ro_dirs"]],
+            "ro_files": [str(p) for p in plan["ro_files"]],
             "rw_dirs": [str(p) for p in plan["rw_dirs"]],
             "rw_files": [str(p) for p in plan["rw_files"]],
             "ro_overrides": [str(p) for p in plan["ro_overrides"]],
             "masked_dirs": [str(p) for p in plan["masked_dirs"]],
             "masked_files": [str(p) for p in plan["masked_files"]],
+            "allowed_sockets": [str(p) for p in plan["allowed_sockets"]],
+            "allow_herdr": plan["allow_herdr"],
+            "allow_ssh": plan["allow_ssh"],
+            "gh_agent_active": plan["gh_agent_active"],
             "blocked_tcp_ports": plan["blocked_tcp_ports"],
             "command": cmd,
         }

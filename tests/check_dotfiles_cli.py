@@ -185,12 +185,15 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     )
     ag_report = json.loads(ag_res.stdout)
     assert ag_report["agent_tools_selected"] is False, ag_report
-    assert ag_report["agents"]["codex"]["sandbox_profile"] is False, ag_report
+    assert ag_report["gh_agent_configured"] is False, ag_report
+    assert ag_report["agents"]["codex"]["notify_configured"] is False, ag_report
 
-    # Codex sandbox_profile is reported in both JSON and text `dotfiles agent status`.
-    codex_cfg = home / ".codex/config.toml"
-    codex_cfg.parent.mkdir(parents=True, exist_ok=True)
-    codex_cfg.write_text('default_permissions = "key-guard"\n')
+    # Codex notify hook and gh-agent status are reported in both JSON and text `dotfiles agent status`.
+    codex_hooks = home / ".codex/hooks.json"
+    codex_hooks.parent.mkdir(parents=True, exist_ok=True)
+    codex_hooks.write_text('{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"~/.agents/hooks/agent-notify.py"}]}]}}\n')
+    (home / ".config/gh-agent").mkdir(parents=True, exist_ok=True)
+    (home / ".config/gh-agent/hosts.yml").write_text("github.com:\n  user: agent-bot\n")
     ag_txt = subprocess.run(
         [*CMD, "agent", "status"],
         env=test_env,
@@ -198,11 +201,9 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         capture_output=True,
         check=True,
     )
-    assert "codex" in ag_txt.stdout and "sandbox=ok" in ag_txt.stdout, ag_txt.stdout
+    assert "codex" in ag_txt.stdout and "notify=ok" in ag_txt.stdout and "gh-agent ok" in ag_txt.stdout, ag_txt.stdout
 
     # Explicit `dotfiles jail --mask-gh -- codex` injects -s danger-full-access and --no-daemon.
-    (home / ".config/gh").mkdir(parents=True, exist_ok=True)
-    (home / ".config/gh/hosts.yml").write_text("github.com:\n  user: demo\n")
     jail_res = subprocess.run(
         [*CMD, "jail", "--backend", "bwrap", "--mask-gh", "--dry-run", "--", "codex", "resume", "--last"],
         env=test_env,
@@ -212,6 +213,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     )
     jail_plan = json.loads(jail_res.stdout)
     assert jail_plan["command"] == ["codex", "-s", "danger-full-access", "--no-daemon", "resume", "--last"], jail_plan
+    assert jail_plan["gh_agent_active"] is False, jail_plan
 
     # `dotfiles network alma status --json` succeeds cleanly (null on container profile).
     alma_res = subprocess.run(
@@ -443,7 +445,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         capture_output=True,
         check=True,
     )
-    assert str(home / ".config/gh/hosts.yml") in jail_plan["masked_files"], jail_plan
+    assert str(home / ".config/gh-agent/hosts.yml") in jail_plan["masked_files"], jail_plan
 
     # `dotfiles hardware status --json` (+ aliases `hw` & hidden `host`) and keymap succeed cleanly.
     for hw_cmd in ("hardware", "hw", "host"):

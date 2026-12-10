@@ -403,9 +403,9 @@ pub fn cmd_agent_status(json_out: bool) -> Result<i32> {
         jail.push_str(&format!(" ({active} active)"));
     }
     let hooks_summary = format!(
-        "key-guard {} · notify {} · jail {jail}",
-        if agents.key_guard { "ok" } else { "missing" },
-        if agents.agent_notify { "ok" } else { "missing" }
+        "notify {} · gh-agent {} · jail {jail}",
+        if agents.agent_notify { "ok" } else { "missing" },
+        if agents.gh_agent_configured { "ok" } else { "unset" },
     );
     u.print_submeta(&hooks_summary);
     println!();
@@ -415,11 +415,7 @@ pub fn cmd_agent_status(json_out: bool) -> Result<i32> {
         if let Some(info) = agents.agents.get(name) {
             let installed = info.binary.is_some();
             let icon = u.status_icon(if installed { "on" } else { "off" });
-            let guard = if name == "pi" {
-                info.guard_extension.unwrap_or(false)
-            } else {
-                info.key_guard_configured.unwrap_or(false)
-            };
+            let notify_ok = info.notify_configured.unwrap_or(false);
             let ok_flag = |key: &str, ok: bool| -> String {
                 if u.color {
                     format!(
@@ -431,13 +427,10 @@ pub fn cmd_agent_status(json_out: bool) -> Result<i32> {
                     format!("{key}={}", if ok { "ok" } else { "missing" })
                 }
             };
-            let mut traits = vec![
+            let traits = [
                 ok_flag("instructions", info.instructions),
-                ok_flag("guard", guard),
+                ok_flag("notify", notify_ok),
             ];
-            if let Some(sandbox) = info.sandbox_profile {
-                traits.push(ok_flag("sandbox", sandbox));
-            }
             let bin_part = match info.binary.as_deref() {
                 Some(b) => {
                     let short = b

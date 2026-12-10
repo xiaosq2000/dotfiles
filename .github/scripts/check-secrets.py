@@ -18,7 +18,6 @@ _DEFAULT_PROTECTED = (
 )
 _DEFAULT_HOME_EXCEPTIONS = {
     "private_dot_config/btop/modify_btop.conf",
-    ".github/scripts/check-key-guard.sh",
 }
 
 

@@ -651,16 +651,12 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         )
     };
 
-    let guard_ok_count = AGENT_NAMES
+    let notify_ok_count = AGENT_NAMES
         .iter()
         .filter(|name| {
-            ag.agents.get(**name).is_some_and(|e| {
-                if **name == "pi" {
-                    e.guard_extension.unwrap_or(false)
-                } else {
-                    e.key_guard_configured.unwrap_or(false)
-                }
-            })
+            ag.agents
+                .get(**name)
+                .is_some_and(|e| e.notify_configured.unwrap_or(false))
         })
         .count();
     let alma_sandbox_warn = alma.is_some_and(|a| !a.sandbox_present);
@@ -679,11 +675,11 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         };
         if let Some(a) = alma {
             format!(
-                "jail {backends} · {guard_ok_count}/4 guards · alma {}",
+                "jail {backends} · {notify_ok_count}/4 notify · alma {}",
                 if a.sandbox_present { "bwrap" } else { "missing" }
             )
         } else {
-            format!("jail {backends} · {guard_ok_count}/4 guards")
+            format!("jail {backends} · {notify_ok_count}/4 notify")
         }
     };
 
@@ -859,8 +855,16 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     },
                     p,
                 ));
-                lines.push(kv("key-guard.py", if ag.key_guard { "ok" } else { "missing" }, p));
                 lines.push(kv("agent-notify.py", if ag.agent_notify { "ok" } else { "missing" }, p));
+                lines.push(kv(
+                    "gh-agent PAT",
+                    if ag.gh_agent_configured {
+                        "~/.config/gh-agent (ok)"
+                    } else {
+                        "unset (fail-closed)"
+                    },
+                    p,
+                ));
                 if let Some(a) = alma {
                     lines.push(Line::raw(""));
                     lines.push(section_heading("Alma Mobile Relay Sandbox", p));
@@ -880,29 +884,17 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     ));
                 }
                 lines.push(Line::raw(""));
-                lines.push(section_heading("4-Agent Guard Coverage", p));
+                lines.push(section_heading("4-Agent Sandbox Coverage", p));
                 for name in AGENT_NAMES {
                     if let Some(info) = ag.agents.get(name) {
                         let installed = info.binary.is_some();
-                        let guard_ok = if name == "pi" {
-                            info.guard_extension.unwrap_or(false)
-                        } else {
-                            info.key_guard_configured.unwrap_or(false)
-                        };
+                        let notify_ok = info.notify_configured.unwrap_or(false);
                         let dot = if installed { app.glyphs.on } else { app.glyphs.off };
                         let col = if installed { p.ok } else { p.fg };
-                        let guard_lbl = if name == "codex" {
-                            if guard_ok && info.sandbox_profile == Some(true) {
-                                "hook + key-guard profile"
-                            } else if guard_ok {
-                                "hook ok (sandbox profile missing)"
-                            } else {
-                                "guard missing"
-                            }
-                        } else if guard_ok {
-                            "guard ok · agent-jail"
+                        let cov_lbl = if notify_ok {
+                            "agent-jail ($HOME allowlist) · notify ok"
                         } else {
-                            "guard missing"
+                            "agent-jail ($HOME allowlist) · notify missing"
                         };
                         lines.push(Line::from(vec![
                             Span::styled(format!("{dot} "), Style::default().fg(col)),
@@ -911,8 +903,8 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                                 Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
                             ),
                             Span::styled(
-                                guard_lbl.to_string(),
-                                Style::default().fg(if guard_ok { p.vcs } else { p.warn }),
+                                cov_lbl.to_string(),
+                                Style::default().fg(if notify_ok { p.vcs } else { p.warn }),
                             ),
                         ]));
                     }
@@ -1329,11 +1321,7 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     }
                     let entry = ag.agents.get(*name);
                     let installed = entry.and_then(|e| e.binary.as_ref()).is_some();
-                    let guard_ok = if *name == "pi" {
-                        entry.and_then(|e| e.guard_extension).unwrap_or(false)
-                    } else {
-                        entry.and_then(|e| e.key_guard_configured).unwrap_or(false)
-                    };
+                    let notify_ok = entry.and_then(|e| e.notify_configured).unwrap_or(false);
                     let dot = if installed { app.glyphs.on } else { app.glyphs.off };
                     let dot_col = if installed { p.ok } else { p.border };
                     let state_lbl = if installed { "installed" } else { "absent" };
@@ -1344,12 +1332,12 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                             Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
-                            if guard_ok {
-                                format!("guard {}  ", app.glyphs.ok)
+                            if notify_ok {
+                                format!("notify {} ", app.glyphs.ok)
                             } else {
-                                format!("guard {}  ", app.glyphs.err)
+                                format!("notify {} ", app.glyphs.err)
                             },
-                            Style::default().fg(if guard_ok { p.vcs } else { p.warn }),
+                            Style::default().fg(if notify_ok { p.vcs } else { p.warn }),
                         ),
                         Span::styled(
                             state_lbl,
@@ -1418,39 +1406,23 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     if entry.instructions { "linked" } else { "missing" },
                     p,
                 ));
+                lines.push(kv(
+                    "Wrapper",
+                    "agent-jail --wrap ($HOME allowlist; escape: unjail <agent>)",
+                    p,
+                ));
                 if selected_agent == "codex" {
                     lines.push(kv(
-                        "Wrapper",
-                        "none (native key-guard sandbox + app-server)",
+                        "Default Flags",
+                        "-s danger-full-access --no-daemon + gh.rules",
                         p,
                     ));
+                } else if selected_agent == "agy" {
                     lines.push(kv(
-                        "Sandbox Profile",
-                        if entry.sandbox_profile == Some(true) {
-                            "key-guard"
-                        } else {
-                            "missing"
-                        },
+                        "Default Flags",
+                        "--dangerously-skip-permissions inside agent-jail",
                         p,
                     ));
-                    lines.push(kv(
-                        "Explicit Jail",
-                        "dotfiles jail -- codex (-s danger-full-access --no-daemon)",
-                        p,
-                    ));
-                } else {
-                    lines.push(kv(
-                        "Wrapper",
-                        "agent-jail --wrap (escape: unjail <agent>)",
-                        p,
-                    ));
-                    if selected_agent == "agy" {
-                        lines.push(kv(
-                            "Default Flags",
-                            "--dangerously-skip-permissions + key-guard PreToolUse",
-                            p,
-                        ));
-                    }
                 }
             }
 

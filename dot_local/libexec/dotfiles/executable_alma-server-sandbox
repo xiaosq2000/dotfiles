@@ -124,6 +124,9 @@ DEFAULT_POLICY = {
             ".local/share/dotfiles/wg",
             ALMA_OWN_DATA_REL,
             ".config/dotfiles/alma",
+            ".config/rbw",
+            ".cache/rbw",
+            ".local/share/rbw",
         ],
         "masked_files": [
             ".config/chezmoi/key.txt",

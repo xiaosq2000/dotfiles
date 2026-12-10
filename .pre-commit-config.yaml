@@ -88,21 +88,12 @@ repos:
         language: pygrep
       # A /home/<name>/ path is an account name, and this repository is public.
       # Write $HOME in a shell file and {{ .chezmoi.homeDir }} in a template.
-      # The two excluded files hold placeholders only: an upstream comment in
-      # the btop config, and the key-guard test cases.
+      # The excluded file holds an upstream placeholder comment only.
       - id: no-home-paths
         name: no plaintext home paths
         entry: /home/[A-Za-z0-9._-]+/
         language: pygrep
-        exclude: ^(private_dot_config/btop/modify_btop\.conf|\.github/scripts/check-key-guard\.sh)$
-      # The guard that keeps agents from reading private keys, against the calls
-      # it must refuse and the ones it must let through.
-      - id: key-guard
-        name: key guard refuses what it should
-        entry: bash .github/scripts/check-key-guard.sh
-        language: system
-        pass_filenames: false
-        files: ^(private_dot_agents/hooks/executable_key-guard\.py|\.github/scripts/check-key-guard\.sh)$
+        exclude: ^private_dot_config/btop/modify_btop\.conf$
       - id: repo-invariants
         name: repository structural, naming, system/, schema, and skill invariants
         entry: python3 tests/check_repo_invariants.py

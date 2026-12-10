@@ -630,8 +630,8 @@ fn file_contains(path: &Path, needle: &str) -> bool {
 
 fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
     let has_bundle = bundles.iter().any(|b| b == "dev");
-    let key_guard = is_executable(&home.join(".agents/hooks/key-guard.py"));
     let agent_notify = is_executable(&home.join(".agents/hooks/agent-notify.py"));
+    let gh_agent_configured = home.join(".config/gh-agent/hosts.yml").is_file();
     let jail_bin = home.join(".local/libexec/dotfiles/agent-jail");
 
     let active_jail = if env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1") {
@@ -693,12 +693,10 @@ fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
         AgentEntry {
             binary: find_tool(home, "claude"),
             instructions: home.join(".claude/CLAUDE.md").exists(),
-            key_guard_configured: Some(file_contains(
+            notify_configured: Some(file_contains(
                 &home.join(".claude/settings.json"),
-                "key-guard.py",
+                "agent-notify.py",
             )),
-            sandbox_profile: None,
-            guard_extension: None,
         },
     );
     agents.insert(
@@ -706,15 +704,10 @@ fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
         AgentEntry {
             binary: find_tool(home, "codex"),
             instructions: home.join(".codex/AGENTS.md").exists(),
-            key_guard_configured: Some(file_contains(
+            notify_configured: Some(file_contains(
                 &home.join(".codex/hooks.json"),
-                "key-guard.py",
+                "agent-notify.py",
             )),
-            sandbox_profile: Some(file_contains(
-                &home.join(".codex/config.toml"),
-                "default_permissions = \"key-guard\"",
-            )),
-            guard_extension: None,
         },
     );
     agents.insert(
@@ -722,12 +715,10 @@ fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
         AgentEntry {
             binary: find_tool(home, "agy"),
             instructions: home.join(".gemini/AGENTS.md").exists(),
-            key_guard_configured: Some(file_contains(
+            notify_configured: Some(file_contains(
                 &home.join(".gemini/config/hooks.json"),
-                "key-guard.py",
+                "agent-notify.py",
             )),
-            sandbox_profile: None,
-            guard_extension: None,
         },
     );
     agents.insert(
@@ -735,17 +726,12 @@ fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
         AgentEntry {
             binary: find_tool(home, "pi"),
             instructions: home.join(".pi/agent/AGENTS.md").exists(),
-            key_guard_configured: None,
-            sandbox_profile: None,
-            guard_extension: Some(home.join(".pi/agent/extensions/dotfiles-guard.ts").is_file()),
+            notify_configured: Some(home.join(".pi/agent/extensions/dotfiles-notify.ts").is_file()),
         },
     );
 
     let mut issues = Vec::new();
     if has_bundle {
-        if !key_guard {
-            issues.push("key-guard.py missing or not executable".to_string());
-        }
         if !agent_notify {
             issues.push("agent-notify.py missing or not executable".to_string());
         }
@@ -756,17 +742,8 @@ fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
             if info.binary.is_some() && !info.instructions {
                 issues.push(format!("{name}: missing AGENTS/CLAUDE instructions link"));
             }
-            if info.binary.is_some()
-                && matches!(name.as_str(), "claude" | "codex" | "agy")
-                && info.key_guard_configured != Some(true)
-            {
-                issues.push(format!("{name}: key-guard hook not configured"));
-            }
-            if info.binary.is_some() && name == "codex" && info.sandbox_profile != Some(true) {
-                issues.push("codex: key-guard sandbox profile not configured".to_string());
-            }
-            if info.binary.is_some() && name == "pi" && info.guard_extension != Some(true) {
-                issues.push("pi: dotfiles-guard.ts extension missing".to_string());
+            if info.binary.is_some() && info.notify_configured != Some(true) {
+                issues.push(format!("{name}: notification hook/extension missing"));
             }
         }
     }
@@ -774,8 +751,8 @@ fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
     AgentsCheck {
         status: if issues.is_empty() { "ok" } else { "warn" }.to_string(),
         agent_tools_selected: has_bundle,
-        key_guard,
         agent_notify,
+        gh_agent_configured,
         agent_jail_backends: jail_backends,
         active_jail,
         agents,
@@ -1832,8 +1809,8 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
     let agents = AgentsCheck {
         status: "pending".to_string(),
         agent_tools_selected: bundles.iter().any(|b| b == "dev"),
-        key_guard: false,
         agent_notify: false,
+        gh_agent_configured: false,
         agent_jail_backends: Vec::new(),
         active_jail,
         agents: BTreeMap::new(),
@@ -2517,8 +2494,8 @@ mod tests {
             agents: AgentsCheck {
                 status: "ok".to_string(),
                 agent_tools_selected: true,
-                key_guard: true,
                 agent_notify: true,
+                gh_agent_configured: false,
                 agent_jail_backends: vec![],
                 active_jail: None,
                 agents: BTreeMap::new(),

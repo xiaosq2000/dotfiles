@@ -1,12 +1,16 @@
 # Single declarative control plane for the four primary coding agents:
 # Claude Code, Codex, Antigravity CLI (agy), and Pi.
 #
+# OS-level secret isolation ($HOME allowlist, .git/hooks RO, TCP 23001 block,
+# default-deny HERDR/SSH/D-Bus sockets, and scoped ~/.config/gh-agent PAT) is
+# enforced uniformly by dot_local/libexec/dotfiles/executable_agent-jail.
+#
 # dot_local/libexec/dotfiles/executable_agent-reconcile.py reconciles these
 # settings non-destructively into each agent's native config file during
 # `chezmoi apply`, preserving local state (auth, sessions, trusted projects,
 # Herdr hooks, unrelated packages and extensions).
 #
-# Checked on 2026-11-23.
+# Checked on 2026-12-10.
 
 [agents.privacy]
 # Override per machine by adding `claude_profile = "remote-control"` under
@@ -41,37 +45,12 @@ conflicts = [
 ]
 
 [agents.hooks]
-key_guard = "~/.agents/hooks/key-guard.py"
 notify = "~/.agents/hooks/agent-notify.py"
-claude_guard_matcher = "Bash|Monitor|Read|Grep|Glob|WebFetch|mcp__.*"
-codex_guard_matcher = "Bash|mcp__.*"
-# Match read/search/shell/MCP tools in Antigravity CLI without blocking edits
-# to dotfiles documentation or hook test cases that mention protected path names.
-agy_guard_matcher = "run_command|read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir|mcp_.*"
 
 [agents.claude]
-# Default key names and local credential files. A Read(~/.ssh/id_*) glob would
-# also deny .pub files; the key-guard hook covers keys with other names.
+# Belt-and-suspenders guardrails for irreversible GitHub remote side effects
+# (primary boundary is the server-side Fine-Grained PAT in ~/.config/gh-agent).
 deny = [
-    "Read(~/.ssh/id_rsa)",
-    "Read(~/.ssh/id_dsa)",
-    "Read(~/.ssh/id_ecdsa)",
-    "Read(~/.ssh/id_ecdsa_sk)",
-    "Read(~/.ssh/id_ed25519)",
-    "Read(~/.ssh/id_ed25519_sk)",
-    "Read(~/.ssh/id_xmss)",
-    "Read(~/.config/chezmoi/key.txt)",
-    "Read(~/.secrets/**)",
-    "Read(~/.local/share/dotfiles/vpn/**)",
-    "Read(~/.local/share/um-vpn/**)",
-    "Read(~/.local/share/dotfiles/wg/**)",
-    "Read(~/.local/share/dotfiles/alma/**)",
-    "Read(~/.config/dotfiles/alma/**)",
-    "Read(~/.config/gh/hosts.yml)",
-    "Read(~/.aws/credentials)",
-    "Read(~/.netrc)",
-    "Read(~/.git-credentials)",
-    "Read(~/.huggingface/token)",
     "Bash(gh auth token:*)",
     "Bash(gh auth logout:*)",
     "Bash(gh secret:*)",
@@ -86,27 +65,6 @@ ask = [
     "Bash(gh pr close:*)",
     "Bash(gh api:*)",
 ]
-
-[agents.codex]
-profile = "key-guard"
-description = "Workspace and network access without private keys or local credentials. Set by chezmoi."
-extends = ":workspace"
-# Four globs spell "does not end in .pub" without exact paths (Codex creates an
-# empty 0444 placeholder for an exact missing path). agent-reconcile.py also
-# appends existing exact paths from policy.toml (masked_dirs, masked_files
-# excluding Codex's own auth, and custom-named ~/.ssh/ private keys). Checked on 2026-11-23.
-deny_globs = [
-    "~/.ssh/id_*[!b]",
-    "~/.ssh/id_*[!u]b",
-    "~/.ssh/id_*[!p]ub",
-    "~/.ssh/id_*[!.]pub",
-]
-ssh_drop_ins = "/etc/ssh/ssh_config.d"
-
-[agents.codex.workspace_roots]
-".git" = "write"
-".git/hooks" = "read"
-".git/config" = "read"
 
 # Declarative MCP server registry synced to Claude Code, Codex, and agy.
 # Add entries as [agents.mcp.<server-id>] with:
@@ -131,8 +89,6 @@ defaultModel = "gpt-6.1-sol"
 defaultThinkingLevel = "xhigh"
 
 [agents.pi.subagents]
-# Ensure foreground subagent children load the shared key-guard extension.
-defaultSubagentOnlyExtensions = ["~/.pi/agent/extensions/dotfiles-guard.ts"]
 # Builtin subagents inherit both repo instructions and global ~/.pi/agent/AGENTS.md.
 inherit_global_context_agents = [
     "scout",

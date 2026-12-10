@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     (ws / ".git/config").write_text("[core]\n\trepositoryformatversion = 0\n")
     (ws / ".git/hooks/pre-commit").write_text("#!/bin/sh\nexit 0\n")
 
-    # Seed realistic secret fixtures in the disposable home.
+    # Seed realistic secret and allowlisted fixtures in the disposable home.
     (home / ".ssh").mkdir(parents=True)
     (home / ".ssh/id_ed25519").write_text("SECRET_SSH_KEY\n")
     (home / ".ssh/id_ed25519.pub").write_text("ssh-ed25519 AAAAC3PUBLIC\n")
@@ -47,9 +47,20 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     (home / ".config/chezmoi/key.txt").write_text("SECRET_AGE_KEY\n")
     (home / ".config/chezmoi/chezmoi.toml").write_text('[data]\nmachine = "test"\n')
     (home / ".config/gh").mkdir(parents=True)
-    (home / ".config/gh/hosts.yml").write_text("github.com:\n  user: demo\n")
+    (home / ".config/gh/hosts.yml").write_text("github.com:\n  user: personal-full-priv\n")
+    (home / ".config/gh-agent").mkdir(parents=True)
+    (home / ".config/gh-agent/hosts.yml").write_text("github.com:\n  user: scoped-agent-pat\n")
+    (home / ".config/rbw").mkdir(parents=True)
+    (home / ".config/rbw/config.json").write_text('{"email":"rbw-secret"}\n')
+    (home / ".cache/rbw").mkdir(parents=True)
+    (home / ".cache/rbw/db.json").write_text('{"vault":"RBW_CACHE_SECRET"}\n')
+    (home / ".cache/huggingface").mkdir(parents=True)
+    (home / ".cache/huggingface/token").write_text("HF_CACHE_SECRET\n")
+    (home / ".local/share/rbw").mkdir(parents=True)
+    (home / ".config/git").mkdir(parents=True)
+    (home / ".config/git/config").write_text("[user]\n\tname = Test\n")
     (home / ".cargo").mkdir(parents=True)
-    (home / ".cargo/credentials.toml").write_text("[registry]\ntoken = \"CARGO_SECRET\"\n")
+    (home / ".cargo/credentials.toml").write_text('[registry]\ntoken = "CARGO_SECRET"\n')
     (home / ".secrets").mkdir(parents=True)
     (home / ".secrets/private.txt").write_text("SECRET_STORE\n")
     (home / ".local/share/dotfiles/vpn/um/chrome").mkdir(parents=True)
@@ -66,6 +77,16 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     (home / ".codex/auth.json").write_text('{"token":"CODEX_AUTH"}\n')
     (home / ".pi/agent").mkdir(parents=True)
     (home / ".pi/agent/auth.json").write_text('{"token":"PI_AUTH"}\n')
+    # Disposable runtime dir with fake D-Bus, Herdr, and SSH sockets.
+    fake_runtime = base / "runtime"
+    fake_runtime.mkdir(parents=True)
+    fake_dbus = fake_runtime / "bus"
+    fake_dbus.write_text("DBUS_BUS_SENTINEL\n")
+    (home / ".config/herdr").mkdir(parents=True)
+    fake_herdr_sock = home / ".config/herdr/herdr.sock"
+    fake_herdr_sock.write_text("HERDR_SOCK_SENTINEL\n")
+    fake_ssh_sock = fake_runtime / "ssh.sock"
+    fake_ssh_sock.write_text("SSH_SOCK_SENTINEL\n")
     machine_pixi = base / "external-pixi"
     machine_pixi.mkdir(parents=True)
     alt_ws = base / "alt-work"
@@ -79,18 +100,25 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     policy_with_machine["jail"]["machine_rw_dirs"] = [str(machine_pixi)]
     (home / ".config/dotfiles").mkdir(parents=True, exist_ok=True)
     (home / ".config/dotfiles/policy.json").write_text(json.dumps(policy_with_machine))
-    (home / "outside.txt").write_text("readonly-outside\n")
+    (home / "outside.txt").write_text("unlisted-home-file\n")
 
     env = {
         **os.environ,
         "HOME": str(home),
         "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_RUNTIME_DIR": str(fake_runtime),
+        "HERDR_SOCKET_PATH": str(fake_herdr_sock),
+        "SSH_AUTH_SOCK": str(fake_ssh_sock),
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={fake_dbus}",
+        "BW_SESSION": "SHOULD_BE_STRIPPED",
     }
     env.pop("DOTFILES_AGENT_JAIL", None)
     env.pop("DOTFILES_AGENT_JAIL_BACKEND", None)
     env.pop("DOTFILES_NO_JAIL", None)
     env.pop("DOTFILES_JAIL_RW", None)
     env.pop("DOTFILES_JAIL_MASK_GH", None)
+    env.pop("DOTFILES_JAIL_ALLOW_HERDR", None)
+    env.pop("DOTFILES_JAIL_ALLOW_SSH", None)
 
     def run_jail(*args, extra_env=None, pass_workspace=True):
         cmd = [sys.executable, str(JAIL)]
@@ -110,11 +138,18 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     dry_generic = run_jail("--backend", "bwrap", "--dry-run", "--", "/bin/true")
     assert dry_generic.returncode == 0, dry_generic.stderr
     plan = json.loads(dry_generic.stdout)
+    assert plan["home_allowlist"] is True, plan
+    assert plan["allow_herdr"] is False and plan["allow_ssh"] is False, plan
+    assert plan["gh_agent_active"] is True, plan
+    assert str(home / ".config/gh-agent") in plan["ro_dirs"]
+    assert str(home / ".config/gh") not in plan["ro_dirs"]
+    assert str(home / ".config/gh") in plan["masked_dirs"]
+    assert str(home / ".config/rbw") in plan["masked_dirs"]
+    assert str(home / ".cache/rbw") in plan["masked_dirs"]
     assert str(home / ".ssh/id_ed25519") in plan["masked_files"]
-    assert str(home / ".ssh/id_ed25519.pub") not in plan["masked_files"]
-    assert str(home / ".ssh/config") not in plan["masked_files"]
+    assert str(home / ".ssh/id_ed25519.pub") not in plan["ro_files"]
     assert str(home / ".config/chezmoi/key.txt") in plan["masked_files"]
-    assert str(home / ".config/gh/hosts.yml") not in plan["masked_files"]
+    assert str(home / ".config/chezmoi/chezmoi.toml") in plan["ro_files"]
     assert str(home / ".cargo/credentials.toml") in plan["masked_files"]
     assert str(home / ".cargo") in plan["rw_dirs"]
     assert str(machine_pixi) in plan["rw_dirs"]
@@ -129,11 +164,26 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     assert str(home / ".pi/agent/auth.json") in plan["masked_files"]
     assert str(ws / ".git/hooks") in plan["ro_overrides"]
     assert str(ws / ".git/config") in plan["ro_overrides"]
+    assert str(fake_herdr_sock) not in plan["allowed_sockets"]
+    assert str(fake_ssh_sock) not in plan["allowed_sockets"]
 
-    # --mask-gh explicitly masks ~/.config/gh/hosts.yml.
+    # --mask-gh disables ~/.config/gh-agent inside the sandbox.
     dry_mask_gh = run_jail("--backend", "bwrap", "--mask-gh", "--dry-run", "--", "/bin/true")
     assert dry_mask_gh.returncode == 0, dry_mask_gh.stderr
-    assert str(home / ".config/gh/hosts.yml") in json.loads(dry_mask_gh.stdout)["masked_files"]
+    mask_gh_plan = json.loads(dry_mask_gh.stdout)
+    assert mask_gh_plan["gh_agent_active"] is False
+    assert str(home / ".config/gh-agent") not in mask_gh_plan["ro_dirs"]
+
+    # --allow-herdr and --allow-ssh opt in explicitly to their respective sockets + public ~/.ssh.
+    dry_optin = run_jail("--backend", "bwrap", "--allow-herdr", "--allow-ssh", "--dry-run", "--", "/bin/true")
+    assert dry_optin.returncode == 0, dry_optin.stderr
+    optin_plan = json.loads(dry_optin.stdout)
+    assert optin_plan["allow_herdr"] is True and optin_plan["allow_ssh"] is True
+    assert str(fake_herdr_sock) in optin_plan["allowed_sockets"]
+    assert str(fake_ssh_sock) in optin_plan["allowed_sockets"]
+    assert str(home / ".ssh/id_ed25519.pub") in optin_plan["ro_files"]
+    assert str(home / ".ssh/config") in optin_plan["ro_files"]
+    assert str(home / ".ssh/id_ed25519") not in optin_plan["ro_files"]
 
     # Claude profile binds ~/.claude.json RW alongside ~/.claude.
     dry_claude = run_jail("--backend", "bwrap", "--wrap", "claude", "--dry-run")
@@ -198,7 +248,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         assert dry_sub.returncode == 0, dry_sub.stderr
         sub_plan = json.loads(dry_sub.stdout)
         assert sub_plan["command"] == ["codex", "-s", "danger-full-access", "--no-daemon", *subcmd_args], sub_plan
-        assert str(home / ".config/gh/hosts.yml") in sub_plan["masked_files"]
+        assert sub_plan["gh_agent_active"] is False
         assert str(home / ".codex/auth.json") not in sub_plan["masked_files"]
 
     # Codex passthrough subcommands and meta flags receive no injected flags.
@@ -228,7 +278,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     assert r_nested_codex.returncode == 0
     assert r_nested_codex.stdout.strip() == "JAIL=1 ARGS=-s danger-full-access --no-daemon hi", r_nested_codex
 
-    # Verify interactive dot_zshrc and dot_bashrc wrap claude/agy/pi but run codex directly.
+    # Verify interactive dot_zshrc and dot_bashrc wrap all four agents uniformly.
     shell_stub_bin = base / "shell-stub-bin"
     shell_stub_bin.mkdir()
     for name in ("claude", "codex", "agy", "pi"):
@@ -242,8 +292,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
 
     zshrc_text = (ROOT / "dot_zshrc").read_text(encoding="utf-8")
     bashrc_text = (ROOT / "dot_bashrc").read_text(encoding="utf-8")
-    assert "codex()" not in zshrc_text and "codex:" not in zshrc_text
-    assert "codex()" not in bashrc_text and "codex:" not in bashrc_text
+    assert "codex()" in zshrc_text and "codex()" in bashrc_text
 
     # Extract the agent-jail wrapper blocks and run them in real bash and zsh.
     zsh_block_start = zshrc_text.index("unjail()")
@@ -265,17 +314,19 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             has_def,
             block,
             'claude hi',
+            'codex hi',
+            'codex login',
             'agy hi',
             'pi hi',
-            'codex hi',
         ])
         sh_res = subprocess.run([shell_bin, "-c", script], env=shell_env, text=True, capture_output=True, check=True)
         lines = sh_res.stdout.strip().splitlines()
         assert lines == [
             "JAILED:--wrap claude -- hi",
+            "JAILED:--wrap codex -- hi",
+            "DIRECT:codex:login",
             "JAILED:--wrap agy -- hi",
             "JAILED:--wrap pi -- hi",
-            "DIRECT:codex:hi",
         ], (shell_bin, lines, sh_res.stderr)
 
     r_no_jail_agy = run_jail("--wrap", "agy", "--", "hi", extra_env={**stub_env, "DOTFILES_NO_JAIL": "1"})
@@ -373,36 +424,57 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
 
     try:
         if bwrap_ok:
-            # Masked files yield zero secret bytes (/dev/null EOF or EACCES on nodev mounts);
-            # public SSH files remain readable.
-            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".ssh/id_ed25519"))
-            assert r.stdout == "" and "SECRET_SSH_KEY" not in r.stdout, r
-            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/chezmoi/key.txt"))
-            assert r.stdout == "" and "SECRET_AGE_KEY" not in r.stdout, r
-            r = run_jail("--backend", "bwrap", "--", "/bin/ls", "-A", str(home / ".secrets"))
-            assert r.returncode == 0 and r.stdout.strip() == "", r
-            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".ssh/id_ed25519.pub"))
+            # Deny-by-default $HOME allowlist: unlisted files, secrets, rbw, personal gh,
+            # private keys, and runtime D-Bus/Herdr/SSH sockets are all invisible.
+            for hidden_path, needle in (
+                (home / "outside.txt", "unlisted-home-file"),
+                (home / ".ssh/id_ed25519", "SECRET_SSH_KEY"),
+                (home / ".ssh/id_ed25519.pub", "AAAAC3PUBLIC"),
+                (home / ".config/chezmoi/key.txt", "SECRET_AGE_KEY"),
+                (home / ".secrets/private.txt", "SECRET_STORE"),
+                (home / ".config/gh/hosts.yml", "personal-full-priv"),
+                (home / ".config/rbw/config.json", "rbw-secret"),
+                (home / ".cache/rbw/db.json", "RBW_CACHE_SECRET"),
+                (home / ".cache/huggingface/token", "HF_CACHE_SECRET"),
+                (home / ".config/dotfiles/alma/relay.url", "relay.example.com"),
+                (home / ".cargo/credentials.toml", "CARGO_SECRET"),
+                (fake_dbus, "DBUS_BUS_SENTINEL"),
+                (fake_herdr_sock, "HERDR_SOCK_SENTINEL"),
+                (fake_ssh_sock, "SSH_SOCK_SENTINEL"),
+            ):
+                r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(hidden_path))
+                assert needle not in r.stdout, (hidden_path, r)
+            # Allowlisted RO configs and scoped ~/.config/gh-agent remain readable.
+            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/git/config"))
+            assert r.returncode == 0 and "Test" in r.stdout, r
+            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/chezmoi/chezmoi.toml"))
+            assert r.returncode == 0 and 'machine = "test"' in r.stdout, r
+            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/gh-agent/hosts.yml"))
+            assert r.returncode == 0 and "scoped-agent-pat" in r.stdout, r
+            r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", 'printf "%s|%s|%s|%s|%s" "${GH_CONFIG_DIR:-}" "${HERDR_SOCKET_PATH:-}" "${SSH_AUTH_SOCK:-}" "${DBUS_SESSION_BUS_ADDRESS:-}" "${BW_SESSION:-}"')
+            assert r.returncode == 0 and r.stdout == f"{home / '.config/gh-agent'}||||", r
+            # --mask-gh hides ~/.config/gh-agent too.
+            r = run_jail("--backend", "bwrap", "--mask-gh", "--", "/bin/cat", str(home / ".config/gh-agent/hosts.yml"))
+            assert "scoped-agent-pat" not in r.stdout, r
+            # Opt-in --allow-herdr and --allow-ssh expose their sockets and public SSH keys only.
+            r = run_jail("--backend", "bwrap", "--allow-herdr", "--allow-ssh", "--", "/bin/cat", str(fake_herdr_sock))
+            assert r.returncode == 0 and "HERDR_SOCK_SENTINEL" in r.stdout, r
+            r = run_jail("--backend", "bwrap", "--allow-ssh", "--", "/bin/cat", str(home / ".ssh/id_ed25519.pub"))
             assert r.returncode == 0 and "AAAAC3PUBLIC" in r.stdout, r
-            # Workspace is writable; outside and .git/hooks are read-only.
+            r = run_jail("--backend", "bwrap", "--allow-ssh", "--", "/bin/cat", str(home / ".ssh/id_ed25519"))
+            assert "SECRET_SSH_KEY" not in r.stdout, r
+            # Workspace is writable; .git/hooks and .git/config stay read-only.
             r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", "echo ok > probe.txt")
             assert r.returncode == 0 and (ws / "probe.txt").read_text() == "ok\n", r
-            r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {home / 'outside.txt'}")
-            assert r.returncode != 0, "bwrap allowed write outside workspace"
             r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {ws / '.git/hooks/pre-commit'}")
             assert r.returncode != 0, "bwrap allowed write to .git/hooks"
-            # gh hosts.yml is readable by default (for gh pr/run) and masked with --mask-gh.
-            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/gh/hosts.yml"))
-            assert r.returncode == 0 and "github.com" in r.stdout, r
-            r = run_jail("--backend", "bwrap", "--mask-gh", "--", "/bin/cat", str(home / ".config/gh/hosts.yml"))
-            assert r.stdout == "" and "github.com" not in r.stdout, r
-            # ~/.cargo is RW while ~/.cargo/credentials.toml stays masked.
-            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".cargo/credentials.toml"))
-            assert r.stdout == "" and "CARGO_SECRET" not in r.stdout, r
-            # Agent profile allows own auth while masking other agent auth.
+            r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {ws / '.git/config'}")
+            assert r.returncode != 0, "bwrap allowed write to .git/config"
+            # Agent profile allows own auth while hiding other agent auth.
             r = run_jail("--backend", "bwrap", "--agent", "codex", "--", "/bin/cat", str(home / ".codex/auth.json"))
             assert r.returncode == 0 and "CODEX_AUTH" in r.stdout, r
             r = run_jail("--backend", "bwrap", "--agent", "codex", "--", "/bin/cat", str(home / ".pi/agent/auth.json"))
-            assert r.stdout == "" and "PI_AUTH" not in r.stdout, r
+            assert "PI_AUTH" not in r.stdout, r
             assert_kernel_port_block("bwrap")
             print("ok       agent-jail live bwrap enforcement passed")
 
@@ -474,18 +546,26 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
                 f"DOTFILES_REQUIRE_BWRAP=1 requires live Landlock backend, got rc={probe_ll.returncode}: {probe_ll.stderr}"
             )
         if probe_ll.returncode == 0:
-            r = run_ll("--", "/bin/cat", str(home / ".ssh/id_ed25519"))
-            assert r.returncode != 0 and "SECRET_SSH_KEY" not in r.stdout, r
-            r = run_ll("--", "/bin/cat", str(home / ".config/chezmoi/key.txt"))
-            assert r.returncode != 0 and "SECRET_AGE_KEY" not in r.stdout, r
-            r = run_ll("--", "/bin/cat", str(home / ".secrets/private.txt"))
-            assert r.returncode != 0 and "SECRET_STORE" not in r.stdout, r
-            r = run_ll("--", "/bin/cat", str(home / ".ssh/id_ed25519.pub"))
+            for hidden_path, needle in (
+                (home / "outside.txt", "unlisted-home-file"),
+                (home / ".ssh/id_ed25519", "SECRET_SSH_KEY"),
+                (home / ".config/chezmoi/key.txt", "SECRET_AGE_KEY"),
+                (home / ".secrets/private.txt", "SECRET_STORE"),
+                (home / ".config/gh/hosts.yml", "personal-full-priv"),
+                (home / ".config/rbw/config.json", "rbw-secret"),
+                (home / ".cache/rbw/db.json", "RBW_CACHE_SECRET"),
+                (home / ".cargo/credentials.toml", "CARGO_SECRET"),
+                (fake_dbus, "DBUS_BUS_SENTINEL"),
+                (fake_herdr_sock, "HERDR_SOCK_SENTINEL"),
+            ):
+                r = run_ll("--", "/bin/cat", str(hidden_path))
+                assert r.returncode != 0 and needle not in r.stdout, (hidden_path, r)
+            r = run_ll("--", "/bin/cat", str(home / ".config/gh-agent/hosts.yml"))
+            assert r.returncode == 0 and "scoped-agent-pat" in r.stdout, r
+            r = run_ll("--allow-ssh", "--", "/bin/cat", str(home / ".ssh/id_ed25519.pub"))
             assert r.returncode == 0 and "AAAAC3PUBLIC" in r.stdout, r
             r = run_ll("--", "/bin/sh", "-c", "echo ll > ll.txt")
             assert r.returncode == 0 and (ws / "ll.txt").read_text() == "ll\n", r
-            r = run_ll("--", "/bin/sh", "-c", f"echo bad > {home / 'outside.txt'}")
-            assert r.returncode != 0, "landlock allowed write outside workspace"
             # Agent profile allows own auth while still blocking other agent auth under Landlock.
             r = run_ll("--agent", "codex", "--", "/bin/cat", str(home / ".codex/auth.json"))
             assert r.returncode == 0 and "CODEX_AUTH" in r.stdout, r
