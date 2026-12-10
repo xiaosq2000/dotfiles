@@ -743,6 +743,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
 
     if bwrap_ok:
         herdr_sock = home / ".config/herdr/herdr.sock"
+        herdr_sock.unlink(missing_ok=True)
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(str(herdr_sock))
         srv.listen(1)
