@@ -125,14 +125,33 @@ def main() -> int:
                 f"machine={machine}: alma-server-sandbox managed={has_alma_sandbox}, expected {want_alma}"
             )
 
-        # 3. Verify run_onchange_before_00-age-identity.sh.tmpl re-renders when rbw arrives
-        #    and exits 0 both without rbw and with a locked Bitwarden vault.
+        # 3. Verify run_onchange_before_00-age-identity.sh.tmpl:
+        #    - on personal vault hosts (`workstation`), re-renders when rbw arrives and exits 0
+        #      both without rbw and with a locked Bitwarden vault;
+        #    - on non-vault shared hosts (`imrl`), skips rbw and exits 0 with copy instructions.
         tmpl = ROOT / ".chezmoiscripts/run_onchange_before_00-age-identity.sh.tmpl"
-        render_absent = subprocess.check_output(
-            base_cmd + ["execute-template", "--file", str(tmpl)],
+        render_imrl = subprocess.check_output(
+            base_cmd + ["--override-data", json.dumps({"machine": "imrl"}), "execute-template", "--file", str(tmpl)],
             env=env,
             text=True,
         )
+        assert "vault bundle selected: no" in render_imrl
+        res_imrl = subprocess.run(
+            ["bash", "-s"],
+            input=render_imrl,
+            env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert res_imrl.returncode == 0 and "personal vault bundle" in res_imrl.stderr, res_imrl
+
+        render_absent = subprocess.check_output(
+            base_cmd + ["--override-data", json.dumps({"machine": "workstation"}), "execute-template", "--file", str(tmpl)],
+            env=env,
+            text=True,
+        )
+        assert "vault bundle selected: yes" in render_absent
         assert "rbw at apply time: absent" in render_absent
 
         # Run with missing rbw -> must warn and exit 0.
@@ -154,7 +173,7 @@ def main() -> int:
         fake_rbw.chmod(0o755)
 
         render_present = subprocess.check_output(
-            base_cmd + ["execute-template", "--file", str(tmpl)],
+            base_cmd + ["--override-data", json.dumps({"machine": "workstation"}), "execute-template", "--file", str(tmpl)],
             env=env,
             text=True,
         )

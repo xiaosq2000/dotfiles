@@ -674,6 +674,11 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
     vps = machines.get("vps", {})
     if "secrets" in vps.get("bundles", []):
         fail("machines.vps must never select the 'secrets' bundle")
+    if "vault" in vps.get("bundles", []):
+        fail("machines.vps must never select the 'vault' bundle")
+    for shared_host in ("imrl", "sicc"):
+        if "vault" in machines.get(shared_host, {}).get("bundles", []):
+            fail(f"machines.{shared_host} is a shared host and must never select the personal 'vault' bundle")
     if vps.get("manageSystem", False):
         fail("machines.vps must not enable manageSystem")
     if vps.get("wg", False):
