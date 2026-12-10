@@ -59,7 +59,13 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
                 [shell, "-n"], input=entries[name]["contents"],
                 text=True, check=True,
             )
-        tomllib.loads(entries[".config/starship.toml"]["contents"])
+        starship_cfg = tomllib.loads(entries[".config/starship.toml"]["contents"])
+        for removed in ("c", "golang", "nodejs", "rust", "time"):
+            assert removed not in starship_cfg, f"unexpected starship [{removed}] section"
+        assert "substitutions" not in starship_cfg.get("directory", {}), "unexpected directory.substitutions"
+        assert starship_cfg.get("pixi", {}).get("detect_files") == [], starship_cfg.get("pixi")
+        assert starship_cfg.get("python", {}).get("detect_files") == [], starship_cfg.get("python")
+        assert starship_cfg.get("python", {}).get("detect_extensions") == [], starship_cfg.get("python")
         json.loads(entries[".config/dotfiles/policy.json"]["contents"])
         if ".config/mise/config.toml" in entries:
             tomllib.loads(entries[".config/mise/config.toml"]["contents"])

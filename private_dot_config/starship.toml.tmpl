@@ -16,17 +16,12 @@ $directory\
 $git_branch\
 $git_status\
 $container\
-$c\
-$golang\
-$nodejs\
-$rust\
 $pixi\
 $conda\
 $python\
 $fill\
 $cmd_duration\
 $hostname\
-$time\
 $line_break\
 $character\
 """
@@ -41,8 +36,8 @@ palette = "{{ .theme }}"
 {{ $role }} = {{ index $t.starship $role | quote }}
 {{ end }}
 [character]
-success_symbol = "[❯](bold fg:primary) "
-error_symbol = "[❯](bold fg:error) "
+success_symbol = "[❯](bold fg:primary)"
+error_symbol = "[❯](bold fg:error)"
 
 [directory]
 format = "[$path]($style) "
@@ -50,14 +45,8 @@ style = "bold fg:lang"
 truncation_length = 3
 truncation_symbol = "…/"
 
-[directory.substitutions]
-Documents = "󰈙"
-Downloads = " "
-Music = " "
-Pictures = " "
-
 [git_branch]
-format = "[on](dimmed) [$symbol $branch]($style) "
+format = "[$symbol $branch]($style) "
 style = "fg:{{ if eq $t.appearance "light" }}lang{{ else }}vcs{{ end }}"
 symbol = ""
 
@@ -75,69 +64,40 @@ ahead = "⇡${count}"
 behind = "⇣${count}"
 diverged = "⇕⇡${ahead_count}⇣${behind_count}"
 
+[container]
+format = "[$symbol $name]($style) "
+style = "fg:accent"
+
+# Active virtual environments only (no toolchain version numbers or passive file detection).
+
+[pixi]
+style = "fg:lang"
+format = '[(\($environment\) )]($style)'
+detect_extensions = []
+detect_files = []
+detect_folders = []
+
+[conda]
+style = "fg:lang"
+format = '[(\($environment\) )]($style)'
+
+[python]
+style = "fg:lang"
+format = '[(\($virtualenv\) )]($style)'
+detect_extensions = []
+detect_files = []
+detect_folders = []
+detect_env_vars = ["VIRTUAL_ENV"]
+
 [fill]
 symbol = " "
 
 [cmd_duration]
 min_time = 2_000
-format = "[took](dimmed) [$duration](italic fg:accent) "
+format = " [$duration](italic fg:accent)"
 
 [hostname]
 ssh_only = true
 ssh_symbol = "󰒋 "
-format = "[$ssh_symbol$hostname](bold fg:primary) "
+format = " [$ssh_symbol$hostname](bold fg:primary)"
 style = "bold fg:primary"
-
-[time]
-disabled = false
-format = "[󰥔 $time](dimmed fg:accent)"
-time_format = "%H:%M"
-use_12hr = false
-
-[container]
-format = "[in](dimmed) [$symbol $name]($style) "
-style = "fg:accent"
-
-# Active language and environment toolchains
-
-[c]
-style = "fg:lang"
-format = "[via](dimmed) [$symbol$version]($style) "
-disabled = false
-symbol = " "
-
-[golang]
-style = "fg:lang"
-format = "[via](dimmed) [$symbol$version]($style) "
-disabled = false
-symbol = " "
-
-[nodejs]
-style = "fg:lang"
-format = "[via](dimmed) [$symbol$version]($style) "
-disabled = false
-symbol = "󰎙 "
-
-[rust]
-style = "fg:lang"
-format = "[via](dimmed) [$symbol$version]($style) "
-disabled = false
-symbol = " "
-
-[pixi]
-style = "fg:lang"
-format = '[via](dimmed) [$symbol($version )(\($environment\))]($style) '
-disabled = false
-symbol = "󰏗 "
-
-[python]
-style = "fg:lang"
-format = "[via](dimmed) [$symbol$version]($style) "
-disabled = false
-symbol = " "
-
-[conda]
-style = "fg:lang"
-format = "[via](dimmed) [$symbol$environment]($style) "
-disabled = false
-symbol = "🅒 "
