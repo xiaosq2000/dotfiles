@@ -66,8 +66,9 @@ masked_files = [
 hide_system_dirs = ["/etc/ssh/ssh_config.d"]
 # Non-secret $HOME subdirectories hidden from jailed agents even inside a
 # mounted parent (e.g. .cache/zsh holds host zsh completion dumps sourced on
-# future host shell startups).
-hide_home_dirs = [".cache/zsh"]
+# future host shell startups; .cache/pre-commit holds host-executed Git hook
+# environments).
+hide_home_dirs = [".cache/zsh", ".cache/pre-commit"]
 # Localhost control ports blocked from jailed coding agents via Linux Landlock
 # ABI v4+ (LANDLOCK_ACCESS_NET_CONNECT_TCP). All other localhost ports remain
 # open so torchrun/DDP, wandb-core, Zotero MCP (23119), and unit tests work.

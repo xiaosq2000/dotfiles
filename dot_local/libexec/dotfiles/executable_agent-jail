@@ -92,7 +92,7 @@ DEFAULT_POLICY = {
     },
     "jail": {
         "hide_system_dirs": ["/etc/ssh/ssh_config.d"],
-        "hide_home_dirs": [".cache/zsh"],
+        "hide_home_dirs": [".cache/zsh", ".cache/pre-commit"],
         "blocked_tcp_ports": [23001],
         "gh_agent_dir": ".config/gh-agent",
         "home_ro_dirs": [
@@ -331,7 +331,7 @@ def detect_agent(cmd, explicit):
 
 
 def _is_within(path, root):
-    return path == root or str(path).startswith(str(root) + os.sep)
+    return path.is_relative_to(root)
 
 
 def _dedupe_paths(items):
@@ -372,13 +372,15 @@ def _validate_unix_socket(raw_path, must_be_within=None):
     return resolved
 
 
-def _protected_nonwritable_roots(home, secrets, gh_agent_rel):
+def _protected_nonwritable_roots(home, secrets, jail, gh_agent_rel, runtime_dir=None):
     roots = []
     for rel in (
         list(DEFAULT_POLICY["secrets"]["masked_dirs"])
         + list(secrets.get("masked_dirs") or [])
         + list(DEFAULT_POLICY["secrets"]["masked_files"])
         + list(secrets.get("masked_files") or [])
+        + list(jail.get("home_ro_dirs", DEFAULT_POLICY["jail"]["home_ro_dirs"]))
+        + list(jail.get("hide_home_dirs", DEFAULT_POLICY["jail"]["hide_home_dirs"]))
         + [".config/gh", gh_agent_rel, ".ssh"]
     ):
         p = home / rel
@@ -386,6 +388,12 @@ def _protected_nonwritable_roots(home, secrets, gh_agent_rel):
         try:
             if p.exists() or p.is_symlink():
                 roots.append(p.resolve())
+        except OSError:
+            pass
+    if runtime_dir is not None:
+        roots.append(runtime_dir)
+        try:
+            roots.append(runtime_dir.resolve())
         except OSError:
             pass
     return _dedupe_paths(roots)
@@ -555,8 +563,9 @@ def collect_plan(
     agent_cfg = (jail.get("agents") or {}).get(agent) or {}
     own_auth = {home / rel for rel in agent_cfg.get("own_auth_files") or []}
 
+    runtime_dir = _detect_runtime_dir(raw_env)
     gh_agent_rel = jail.get("gh_agent_dir") or DEFAULT_POLICY["jail"]["gh_agent_dir"]
-    protected_roots = _protected_nonwritable_roots(home, secrets, gh_agent_rel)
+    protected_roots = _protected_nonwritable_roots(home, secrets, jail, gh_agent_rel, runtime_dir=runtime_dir)
     _validate_rw_target(workspace, "workspace", home, protected_roots)
 
     validated_extra_rw = []
@@ -580,11 +589,25 @@ def collect_plan(
             ro_files.append(p)
 
     # Dedicated scoped GitHub CLI config (~/.config/gh-agent), fail-closed.
+    # Reject symlinks redirecting gh-agent into personal ~/.config/gh or any secret path.
     gh_agent_path = home / gh_agent_rel
     gh_agent_active = False
+    personal_gh = home / ".config/gh"
+    secret_targets = [personal_gh]
+    for rel in list(DEFAULT_POLICY["secrets"]["masked_dirs"]) + list(secrets.get("masked_dirs") or []):
+        secret_targets.append(home / rel)
     if not mask_gh and gh_agent_path.is_dir():
-        ro_dirs.append(gh_agent_path)
-        gh_agent_active = True
+        try:
+            gh_resolved = gh_agent_path.resolve(strict=True)
+        except OSError:
+            gh_resolved = None
+        if gh_resolved is not None and not any(
+            _is_within(gh_resolved, st.resolve()) or _is_within(st.resolve(), gh_resolved)
+            for st in secret_targets
+            if st.exists() or st == personal_gh
+        ):
+            ro_dirs.append(gh_agent_path)
+            gh_agent_active = True
 
     # Public ~/.ssh files are mounted RO ONLY when --allow-ssh is opted in.
     ssh_dir = home / ".ssh"
@@ -620,20 +643,30 @@ def collect_plan(
         if p.exists() and not p.is_dir():
             rw_files.append(p)
 
-    # Protect workspace .git/hooks, .git/config, .git/config.worktree, and
-    # linked-worktree .git pointer files; support subdirectory launches cleanly.
+    # Protect .git/hooks, .git/config, .git/config.worktree, and linked-worktree
+    # admin pointers across the primary workspace AND any extra --rw checkouts;
+    # support subdirectory launches cleanly.
     ro_overrides = []
     ro_empty_dirs = []
-    repo_root, dot_git_entry, git_dir, git_common_dir = resolve_git_context(workspace, home=home)
-    if repo_root and git_dir and git_dir.is_dir():
-        if repo_root != workspace and not _overlaps_protected(repo_root, home, protected_roots):
+    primary_repo_root = None
+    for idx, checkout_dir in enumerate([workspace, *validated_extra_rw]):
+        repo_root, dot_git_entry, git_dir, git_common_dir = resolve_git_context(checkout_dir, home=home)
+        if idx == 0:
+            primary_repo_root = repo_root
+        if not (repo_root and git_dir and git_dir.is_dir()):
+            continue
+        if repo_root != checkout_dir and not _overlaps_protected(repo_root, home, protected_roots):
             # Subdirectory launch: expose parent repository files RO so `git status`
             # stays accurate without granting writes outside the chosen workspace.
             ro_dirs.append(repo_root)
         is_linked_worktree = dot_git_entry is not None and dot_git_entry.is_file() and not dot_git_entry.is_symlink()
         if is_linked_worktree:
             ro_overrides.append(dot_git_entry)
-        if not _is_within(git_dir, workspace):
+            for admin_ptr in ("commondir", "gitdir"):
+                ptr_file = git_dir / admin_ptr
+                if ptr_file.is_file() and not ptr_file.is_symlink():
+                    ro_overrides.append(ptr_file)
+        if not _is_within(git_dir, checkout_dir):
             if is_linked_worktree and git_common_dir and git_common_dir != git_dir:
                 # Validated linked Git worktree: mount the per-worktree gitdir and ONLY
                 # shared writable metadata subtrees (never the full common dir, keeping
@@ -665,6 +698,7 @@ def collect_plan(
                     ro_overrides.append(target)
                 elif name == "hooks" and gdir == git_dir:
                     ro_empty_dirs.append(target)
+    repo_root = primary_repo_root
 
     # Non-secret host shell caches hidden even inside a mounted parent (e.g. .cache/zsh).
     # Include even if not yet created when parent exists so jailed processes cannot
@@ -717,7 +751,6 @@ def collect_plan(
     # Runtime sockets: hide $XDG_RUNTIME_DIR wholesale (blocking D-Bus `bus`,
     # GNOME Keyring, and `rbw` agent sockets) and re-expose ONLY validated
     # current-user AF_UNIX sockets.
-    runtime_dir = _detect_runtime_dir(raw_env)
     allowed_sockets = []
     wayland_disp = raw_env.get("WAYLAND_DISPLAY")
     if wayland_disp and runtime_dir:
@@ -780,10 +813,13 @@ def prepare_sandbox_env(plan, base_env):
     env["GH_CONFIG_DIR"] = str(plan["gh_agent_dir"])
     for tok_var in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
         env.pop(tok_var, None)
+    # Isolate jailed pre-commit caches from host ~/.cache/pre-commit so host git
+    # hooks can never be poisoned while keeping `pre-commit run` cached in jail.
+    env["PRE_COMMIT_HOME"] = str(plan["home"] / ".cache/dotfiles-agent-pre-commit")
     if plan.get("agent") == "claude":
         # Keep Claude Code state inside RW ~/.claude so atomic rewrites of
         # .claude.json never hit single-file bind-mount EBUSY in tmpfs $HOME.
-        env["CLAUDE_CONFIG_DIR"] = str(plan["home"] / ".claude")
+        env.setdefault("CLAUDE_CONFIG_DIR", str(plan["home"] / ".claude"))
     if not plan["allow_herdr"]:
         env.pop("HERDR_SOCKET_PATH", None)
         env.pop("HERDR_SOCKET", None)
@@ -1052,29 +1088,39 @@ def _add_landlock_net_port_denylist(libc, ruleset_fd, blocked_ports):
             raise OSError(err, f"landlock_add_rule(net port {port}) failed: {os.strerror(err)}")
 
 
-def enforce_landlock_net_denylist(blocked_ports):
-    """Fail-closed kernel TCP connect() denylist for bwrap children on Linux 6.7+ (ABI v4+)."""
-    if not blocked_ports:
-        return
+def enforce_landlock_net_denylist(blocked_ports, scope_abstract_unix=False):
+    """Fail-closed kernel TCP connect() denylist (ABI v4+) and optional abstract
+    AF_UNIX socket scoping (ABI v6+, closing abstract X11 listeners) for bwrap children.
+    """
     abi = landlock_abi_version()
-    if abi < 4:
+    if blocked_ports and abi < 4:
         raise RuntimeError(
             f"Linux Landlock ABI v4+ is required to block TCP ports {sorted(blocked_ports)} "
             f"(kernel reports ABI v{abi})"
         )
+    handled_net = LL_NET_CONNECT_TCP if blocked_ports else 0
+    scoped = LL_SCOPE_ABSTRACT_UNIX_SOCKET if (scope_abstract_unix and abi >= 6) else 0
+    if not handled_net and not scoped:
+        return
     libc = _libc()
-    attr_buf = ctypes.create_string_buffer(struct.pack("<QQ", 0, LL_NET_CONNECT_TCP))
+    if scoped:
+        attr_buf = ctypes.create_string_buffer(struct.pack("<QQQ", 0, handled_net, scoped))
+        attr_size = 24
+    else:
+        attr_buf = ctypes.create_string_buffer(struct.pack("<QQ", 0, handled_net))
+        attr_size = 16
     ruleset_fd = libc.syscall(
         ctypes.c_long(SYS_LANDLOCK_CREATE_RULESET),
         attr_buf,
-        ctypes.c_size_t(16),
+        ctypes.c_size_t(attr_size),
         ctypes.c_uint32(0),
     )
     if ruleset_fd < 0:
         err = ctypes.get_errno()
         raise OSError(err, f"landlock_create_ruleset(net) failed: {os.strerror(err)}")
     try:
-        _add_landlock_net_port_denylist(libc, ruleset_fd, blocked_ports)
+        if handled_net:
+            _add_landlock_net_port_denylist(libc, ruleset_fd, blocked_ports)
         if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
             err = ctypes.get_errno()
             raise OSError(err, f"prctl(PR_SET_NO_NEW_PRIVS) failed: {os.strerror(err)}")
@@ -1365,23 +1411,31 @@ def main():
         if not bwrap_bin:
             sys.stderr.write("agent-jail: error: bwrap not found on PATH\n")
             return 1
-        if plan["blocked_tcp_ports"]:
+        need_landlock_pre = bool(plan["blocked_tcp_ports"]) or (
+            not plan["allow_x11"] and landlock_abi_version() >= 6
+        )
+        if need_landlock_pre:
             try:
                 st = os.stat(bwrap_bin)
             except OSError as exc:
                 sys.stderr.write(f"agent-jail: error: cannot stat bwrap: {exc}\n")
                 return 1
             if st.st_mode & 0o4000:
-                sys.stderr.write(
-                    "agent-jail: error: setuid bwrap cannot inherit Landlock TCP port blocks for "
-                    f"{plan['blocked_tcp_ports']} (use non-setuid bwrap or --backend landlock)\n"
-                )
-                return 1
-            try:
-                enforce_landlock_net_denylist(plan["blocked_tcp_ports"])
-            except (OSError, RuntimeError) as exc:
-                sys.stderr.write(f"agent-jail: error: {exc}\n")
-                return 1
+                if plan["blocked_tcp_ports"]:
+                    sys.stderr.write(
+                        "agent-jail: error: setuid bwrap cannot inherit Landlock TCP port blocks for "
+                        f"{plan['blocked_tcp_ports']} (use non-setuid bwrap or --backend landlock)\n"
+                    )
+                    return 1
+            else:
+                try:
+                    enforce_landlock_net_denylist(
+                        plan["blocked_tcp_ports"],
+                        scope_abstract_unix=not plan["allow_x11"],
+                    )
+                except (OSError, RuntimeError) as exc:
+                    sys.stderr.write(f"agent-jail: error: {exc}\n")
+                    return 1
         argv = build_bwrap_argv(plan, cmd, env)
         os.execvpe(bwrap_bin, argv, env)
 

@@ -194,11 +194,15 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     codex_hooks.parent.mkdir(parents=True, exist_ok=True)
     codex_hooks.write_text('{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"~/.agents/hooks/agent-notify.py"}]}]}}\n')
     (home / ".config/gh-agent").mkdir(parents=True, exist_ok=True)
-    (home / ".config/gh-agent/hosts.yml").write_text("github.com:\n  user: agent-bot\n")
-    ag_keyring_only = json.loads(
-        subprocess.check_output([*CMD, "agent", "status", "--json"], env=test_env, text=True)
-    )
-    assert ag_keyring_only["gh_agent_configured"] is False, ag_keyring_only
+    for bad_hosts in (
+        "github.com:\n  user: agent-bot\n",
+        "github.com:\n  # oauth_token: commented-out\n  oauth_token: \"\"\n",
+    ):
+        (home / ".config/gh-agent/hosts.yml").write_text(bad_hosts)
+        ag_keyring_only = json.loads(
+            subprocess.check_output([*CMD, "agent", "status", "--json"], env=test_env, text=True)
+        )
+        assert ag_keyring_only["gh_agent_configured"] is False, (bad_hosts, ag_keyring_only)
     (home / ".config/gh-agent/hosts.yml").write_text(
         "github.com:\n  user: agent-bot\n  oauth_token: synthetic-local-placeholder\n"
     )

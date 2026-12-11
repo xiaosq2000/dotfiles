@@ -56,6 +56,9 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     (home / ".cache/rbw/db.json").write_text('{"vault":"RBW_CACHE_SECRET"}\n')
     (home / ".cache/zsh").mkdir(parents=True)
     (home / ".cache/zsh/zcompdump-5.9").write_text("# host zsh completion dump\n")
+    (home / ".cache/pre-commit").mkdir(parents=True)
+    (home / ".cache/pre-commit/hook.py").write_text("# host pre-commit hook\n")
+    (home / ".local/libexec/dotfiles").mkdir(parents=True)
     (home / ".cache/huggingface").mkdir(parents=True)
     (home / ".cache/huggingface/token").write_text("HF_CACHE_SECRET\n")
     (home / ".cache/huggingface/stored_tokens").write_text("default:HF_STORED_SECRET\n")
@@ -181,6 +184,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     assert str(home / ".config/rbw") in plan["masked_dirs"]
     assert str(home / ".cache/rbw") in plan["masked_dirs"]
     assert str(home / ".cache/zsh") in plan["hide_home_dirs"]
+    assert str(home / ".cache/pre-commit") in plan["hide_home_dirs"]
     assert str(home / ".local/share/uv/credentials") in plan["masked_dirs"]
     assert str(home / ".cache/huggingface/stored_tokens") in plan["masked_files"]
     assert str(home / ".ssh/id_ed25519") in plan["masked_files"]
@@ -212,13 +216,57 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     assert str(real_herdr_sock) not in plan["allowed_sockets"]
     assert str(real_ssh_sock) not in plan["allowed_sockets"]
 
-    # Fail-closed validation: $HOME, ancestors of $HOME, and protected dirs must be rejected as RW.
-    for bad_ws in (home, home.parent, home / ".ssh", home / ".secrets", home / ".config"):
+    # Fail-closed validation: /, $HOME, ancestors of $HOME, runtime_dir, host RO
+    # executable dirs, and protected secret dirs must ALL be rejected as RW.
+    for bad_ws in (
+        Path("/"),
+        home,
+        home.parent,
+        fake_runtime,
+        home / ".local/libexec/dotfiles",
+        home / ".ssh",
+        home / ".secrets",
+        home / ".config",
+    ):
         bad_res = run_jail("--workspace", str(bad_ws), "--backend", "bwrap", "--dry-run", "--", "/bin/true", pass_workspace=False)
         assert bad_res.returncode != 0, (bad_ws, bad_res)
-    for bad_rw in (home, home.parent, home / ".secrets", home / ".config/gh"):
+    for bad_rw in (
+        Path("/"),
+        home,
+        home.parent,
+        fake_runtime,
+        home / ".local/libexec/dotfiles",
+        home / ".secrets",
+        home / ".config/gh",
+    ):
         bad_res = run_jail("--rw", str(bad_rw), "--backend", "bwrap", "--dry-run", "--", "/bin/true")
         assert bad_res.returncode != 0, (bad_rw, bad_res)
+
+    # A gh-agent directory symlinked to personal ~/.config/gh must fail closed.
+    gh_symlink_home = base / "gh-symlink-home"
+    (gh_symlink_home / ".config/gh").mkdir(parents=True)
+    (gh_symlink_home / ".config/gh/hosts.yml").write_text("github.com:\n  user: personal\n")
+    (gh_symlink_home / ".config/gh-agent").symlink_to(gh_symlink_home / ".config/gh")
+    gh_symlink_ws = gh_symlink_home / "work"
+    gh_symlink_ws.mkdir()
+    gh_sym_dry = run_jail(
+        "--workspace", str(gh_symlink_ws), "--backend", "bwrap", "--dry-run", "--", "/bin/true",
+        extra_env={"HOME": str(gh_symlink_home), "XDG_CONFIG_HOME": str(gh_symlink_home / ".config")},
+        pass_workspace=False,
+    )
+    assert gh_sym_dry.returncode == 0, gh_sym_dry.stderr
+    assert json.loads(gh_sym_dry.stdout)["gh_agent_active"] is False, gh_sym_dry.stdout
+
+    # Extra --rw Git repositories must also receive .git/{hooks,config} RO overrides.
+    extra_repo = base / "extra-git-repo"
+    (extra_repo / ".git/hooks").mkdir(parents=True)
+    (extra_repo / ".git/hooks/pre-commit").write_text("#!/bin/sh\nexit 0\n")
+    (extra_repo / ".git/config").write_text("[core]\n\trepositoryformatversion = 0\n")
+    extra_repo_dry = run_jail("--rw", str(extra_repo), "--backend", "bwrap", "--dry-run", "--", "/bin/true")
+    assert extra_repo_dry.returncode == 0, extra_repo_dry.stderr
+    extra_repo_plan = json.loads(extra_repo_dry.stdout)
+    assert str(extra_repo / ".git/hooks") in extra_repo_plan["ro_overrides"], extra_repo_plan
+    assert str(extra_repo / ".git/config") in extra_repo_plan["ro_overrides"], extra_repo_plan
 
     # Non-socket regular files passed as WAYLAND_DISPLAY / HERDR_SOCKET_PATH must never be bound.
     bad_sock_dry = run_jail(
@@ -512,6 +560,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
                 (home / ".config/rbw/config.json", "rbw-secret"),
                 (home / ".cache/rbw/db.json", "RBW_CACHE_SECRET"),
                 (home / ".cache/zsh/zcompdump-5.9", "host zsh completion dump"),
+                (home / ".cache/pre-commit/hook.py", "host pre-commit hook"),
                 (home / ".cache/huggingface/token", "HF_CACHE_SECRET"),
                 (home / ".cache/huggingface/stored_tokens", "HF_STORED_SECRET"),
                 (home / ".local/share/uv/credentials/credentials.toml", "UV_SECRET"),
@@ -520,9 +569,40 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             ):
                 r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(hidden_path))
                 assert needle not in r.stdout, (hidden_path, r)
-            # Writing into ~/.cache/zsh inside bwrap must hit ephemeral tmpfs, never host ~/.cache/zsh.
+            # Writing into ~/.cache/zsh or ~/.cache/pre-commit inside bwrap must hit
+            # ephemeral tmpfs, never mutating host shell or Git hook caches.
             r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo pwn > {home / '.cache/zsh/zcompdump-5.9'}")
             assert "host zsh completion dump" in (home / ".cache/zsh/zcompdump-5.9").read_text(), r
+            r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo pwn > {home / '.cache/pre-commit/hook.py'}")
+            assert "host pre-commit hook" in (home / ".cache/pre-commit/hook.py").read_text(), r
+            r_pc = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", 'printf "%s" "${PRE_COMMIT_HOME:-}"')
+            assert r_pc.returncode == 0 and r_pc.stdout == str(home / ".cache/dotfiles-agent-pre-commit"), r_pc
+            # Extra --rw Git repo also keeps .git/hooks and .git/config RO under live bwrap.
+            r = run_jail("--rw", str(extra_repo), "--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {extra_repo / '.git/hooks/pre-commit'}")
+            assert r.returncode != 0, "bwrap allowed write to extra --rw repo .git/hooks"
+            # Abstract AF_UNIX listener (e.g. abstract X11) is blocked under bwrap by default
+            # on Landlock ABI v6+ and allowed only with --allow-x11.
+            if jail_mod.landlock_abi_version() >= 6:
+                abs_name = f"\0dotfiles-jail-abstract-{os.getpid()}"
+                abs_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                abs_srv.bind(abs_name)
+                abs_srv.listen(4)
+                try:
+                    abs_probe = (
+                        "import socket, sys\n"
+                        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                        "try:\n"
+                        f"    s.connect({abs_name!r})\n"
+                        "    print('ABSTRACT_CONNECTED')\n"
+                        "finally:\n"
+                        "    s.close()\n"
+                    )
+                    r_abs_deny = run_jail("--backend", "bwrap", "--", sys.executable, "-c", abs_probe)
+                    assert r_abs_deny.returncode != 0 and "ABSTRACT_CONNECTED" not in r_abs_deny.stdout, r_abs_deny
+                    r_abs_allow = run_jail("--backend", "bwrap", "--allow-x11", "--", sys.executable, "-c", abs_probe)
+                    assert r_abs_allow.returncode == 0 and "ABSTRACT_CONNECTED" in r_abs_allow.stdout, r_abs_allow
+                finally:
+                    abs_srv.close()
             # Host PATH bin dirs (~/.cargo/bin, ~/.local/share/pnpm/bin) stay read-only.
             for ro_bin in (home / ".cargo/bin/evil", home / ".local/share/pnpm/bin/evil"):
                 r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo pwn > {ro_bin}")
@@ -621,6 +701,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         assert str(wt_main / ".git/hooks") in wt_plan["ro_overrides"], wt_plan
         assert str(wt_main / ".git/config") in wt_plan["ro_overrides"], wt_plan
         assert str(linked_wt / ".git") in wt_plan["ro_overrides"], wt_plan
+        assert str(wt_main / ".git/worktrees/linked/commondir") in wt_plan["ro_overrides"], wt_plan
+        assert str(wt_main / ".git/worktrees/linked/gitdir") in wt_plan["ro_overrides"], wt_plan
 
         # Spoofed .git pointer or commondir targeting an arbitrary external host directory
         # without a host-created bidirectional worktree handshake must NEVER be added to rw_dirs.
@@ -647,6 +729,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             assert r.returncode == 0 and (linked_wt / "wt_ok.txt").read_text() == "ok\n", r
             r = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {linked_wt / '.git'}", pass_workspace=False)
             assert r.returncode != 0, "bwrap allowed write to linked worktree .git pointer file"
+            r = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {wt_main / '.git/worktrees/linked/commondir'}", pass_workspace=False)
+            assert r.returncode != 0, "bwrap allowed write to linked worktree commondir pointer"
             r = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {wt_main / '.git/hooks/pre-commit'}", pass_workspace=False)
             assert r.returncode != 0, "bwrap allowed write to linked worktree common .git/hooks"
             r = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {wt_main / '.git/config'}", pass_workspace=False)
@@ -671,6 +755,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
                 (home / ".config/rbw/config.json", "rbw-secret"),
                 (home / ".cache/rbw/db.json", "RBW_CACHE_SECRET"),
                 (home / ".cache/zsh/zcompdump-5.9", "host zsh completion dump"),
+                (home / ".cache/pre-commit/hook.py", "host pre-commit hook"),
                 (home / ".cache/huggingface/token", "HF_CACHE_SECRET"),
                 (home / ".cache/huggingface/stored_tokens", "HF_STORED_SECRET"),
                 (home / ".local/share/uv/credentials/credentials.toml", "UV_SECRET"),
