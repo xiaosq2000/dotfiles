@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Trigger Plane-3 runtime reconciliation when declarative manifests or
+# reconciler sources change. Pure static inputs only (zero $HOME runtime probes).
+#
+# reconcile.json sha256: {{ includeTemplate "private_dot_config/dotfiles/reconcile.json.tmpl" . | sha256sum }}
+# dotfiles-reconcile sha256: {{ include "dot_local/libexec/dotfiles/executable_dotfiles-reconcile" | sha256sum }}
+# reconcile modules sha256: {{ range (glob (joinPath .chezmoi.sourceDir "dot_local/libexec/dotfiles/reconcile/*.py")) }}{{ include . | sha256sum }}{{ end }}
+set -eu
+
+if [ "${DOTFILES_SYNC_MANAGED:-0}" = "1" ]; then
+    exit 0
+fi
+
+RECONCILE="$HOME/.local/libexec/dotfiles/dotfiles-reconcile"
+if ! command -v python3 >/dev/null 2>&1 || [ ! -f "$RECONCILE" ]; then
+    echo "dotfiles-reconcile: python3 or helper missing; run 'dotfiles reconcile' once available" >&2
+    exit 0
+fi
+
+exec python3 -B "$RECONCILE" --from-chezmoi

@@ -1,5 +1,5 @@
 // Managed by dotfiles (system/laptop/usr/share/dotfiles/openconnect-keepalive.c).
-// Compiled to /usr/lib/dotfiles/libopenconnect-keepalive.so by run_after_80-system-files
+// Compiled to /usr/lib/dotfiles/libopenconnect-keepalive.so by dotfiles-reconcile
 // and preloaded exclusively by /usr/bin/openconnect.
 //
 // OpenConnect does not enable SO_KEEPALIVE or TCP_USER_TIMEOUT on its outer TLS

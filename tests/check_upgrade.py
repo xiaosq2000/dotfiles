@@ -171,13 +171,15 @@ def test_doctor_issue_extraction():
     mixed = {
         "status": "error",
         "checks": {
-            "chezmoi": {"status": "warn", "drifted_count": 2},
+            "chezmoi": {"status": "warn", "drifted_count": 2, "drifted": ["M .zshrc", "M .bashrc"]},
+            "reconcile": {"status": "warn", "issues": ["alma stale"]},
             "secrets": {"status": "error", "issues": ["age key too open"]},
             "toolchain": {"status": "ok", "issues": []},
         },
     }
     issues = mod.extract_doctor_issues(mixed)
-    assert ("warn", "chezmoi: 2 drifted file(s)") in issues, issues
+    assert ("warn", "chezmoi: 2 drifted/pending target(s): M .zshrc, M .bashrc") in issues, issues
+    assert ("warn", "reconcile: alma stale") in issues, issues
     assert ("error", "secrets: age key too open") in issues, issues
 
 
@@ -612,7 +614,8 @@ def test_end_to_end_structured_diff_and_flags():
             '    fh.write(json.dumps({"cmd": Path(sys.argv[0]).name, "args": sys.argv[1:], '
             '"http_proxy": os.environ.get("http_proxy"), "https_proxy": os.environ.get("https_proxy"), '
             '"all_proxy": os.environ.get("all_proxy"), "socks_proxy": os.environ.get("socks_proxy"), '
-            '"min_age": os.environ.get("MISE_MINIMUM_RELEASE_AGE")}) + "\\n")\n'
+            '"min_age": os.environ.get("MISE_MINIMUM_RELEASE_AGE"), '
+            '"upgrade_batch": os.environ.get("DOTFILES_UPGRADE_BATCH")}) + "\\n")\n'
             "def _download(nbytes):\n"
             '    url = f"{os.environ[\'UPGRADE_FIXTURE_ORIGIN\']}/{nbytes}"\n'
             "    urllib.request.urlopen(url, timeout=5).read()\n"
@@ -722,6 +725,55 @@ else:
 pkg = Path(os.environ["HOME"]) / ".pi/agent/npm/node_modules/pi-subagents/package.json"
 pkg.write_text(json.dumps({"name": "pi-subagents", "version": "0.90.0"}))
 print("updated pi-subagents")
+""",
+        )
+
+        make_stub(
+            home / ".local/libexec/dotfiles/dotfiles-reconcile",
+            """
+args = sys.argv[1:]
+mode = os.environ.get("RECONCILE_MODE", "noop")
+if "--json" in args:
+    if mode == "actions":
+        print(json.dumps({
+            "status": "ok",
+            "trigger": "upgrade",
+            "domains": {"skills": {"status": "ok", "summary": "synced zotero-cli"}},
+            "actions": ["synced zotero-cli skill", "restarted alma-server.service"],
+        }))
+        sys.exit(0)
+    if mode == "deferred":
+        print(json.dumps({
+            "status": "deferred",
+            "trigger": "upgrade",
+            "domains": {
+                "integrations": {
+                    "status": "deferred",
+                    "summary": "zotero deferred (profile_locked)",
+                    "retry_hint": "Close Zotero",
+                    "issues": ["close Zotero to install Better BibTeX"],
+                }
+            },
+            "actions": [],
+        }))
+        sys.exit(0)
+    if mode == "error":
+        print(json.dumps({
+            "status": "error",
+            "trigger": "upgrade",
+            "domains": {
+                "user-services": {
+                    "status": "error",
+                    "summary": "restart failed",
+                    "issues": ["alma-server restart failed"],
+                }
+            },
+            "actions": [],
+        }))
+        sys.exit(1)
+    print(json.dumps({"status": "ok", "trigger": "upgrade", "domains": {}, "actions": []}))
+    sys.exit(0)
+print("VERBOSE RECONCILE OUTPUT")
 """,
         )
 
@@ -839,16 +891,18 @@ print("VERBOSE DOCTOR FULL OUTPUT")
         assert calls
         for call in calls:
             assert call["min_age"] is None, call
-            if call["cmd"] == "dotfiles":
-                # doctor must receive original caller proxy env, not the ephemeral counting proxy.
+            if call["cmd"] in ("dotfiles", "dotfiles-reconcile"):
+                # doctor and reconcile must receive original caller proxy env, not the ephemeral counting proxy.
                 assert call["http_proxy"] == upstream_proxy_url, call
                 assert call["https_proxy"] == upstream_proxy_url, call
                 assert call["socks_proxy"] == "socks5://unused.example:1080", call
+                assert call["upgrade_batch"] is None, call
             else:
                 assert call["http_proxy"].startswith("http://127.0.0.1:"), call
                 assert call["http_proxy"] != upstream_proxy_url, call
                 assert call["https_proxy"] == call["http_proxy"], call
                 assert call["socks_proxy"] is None, call
+                assert call["upgrade_batch"] == "1", call
         invoked = [(c["cmd"], c["args"]) for c in calls]
         assert ("mise", ["upgrade"]) in invoked
         assert ("mise", ["reshim"]) in invoked
@@ -856,7 +910,10 @@ print("VERBOSE DOCTOR FULL OUTPUT")
         assert ("dotfiles-fetch", ["update"]) in invoked
         assert ("sheldon", ["--non-interactive", "lock", "--update"]) in invoked
         assert ("pi", ["update", "--extensions"]) in invoked
-        assert ("dotfiles", ["doctor", "--json"]) in invoked
+        rec_idx = invoked.index(("dotfiles-reconcile", ["--trigger", "upgrade", "--layers", "mise,pixi,fetch,sheldon,pi", "--json"]))
+        doc_idx = invoked.index(("dotfiles", ["doctor", "--json"]))
+        assert rec_idx < doc_idx, invoked
+        assert "reconcile" not in up.stdout, "noop reconcile should stay quiet"
         log_file.unlink()
 
         # 3. Second run with no changes collapses every layer to "up to date" and reports 0 B in footer.
@@ -925,7 +982,41 @@ print("VERBOSE DOCTOR FULL OUTPUT")
             capture_output=True,
             check=True,
         )
-        assert "1 warning" in doc_warn.stdout and "chezmoi: 1 drifted file(s)" in doc_warn.stdout, doc_warn.stdout
+        assert "1 warning" in doc_warn.stdout and "chezmoi: 1 drifted/pending target(s)" in doc_warn.stdout, doc_warn.stdout
+        log_file.unlink()
+
+        # 6b. Reconcile actions, deferred (exit 0), and error (exit 1) rendering.
+        rec_act = subprocess.run(
+            [sys.executable, str(SCRIPT), "--only", "mise,fetch", "--no-doctor"],
+            env={**env, "RECONCILE_MODE": "actions"},
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert "reconcile" in rec_act.stdout and "2 reconciled" in rec_act.stdout, rec_act.stdout
+        assert "synced zotero-cli skill" in rec_act.stdout, rec_act.stdout
+        log_file.unlink()
+
+        rec_def = subprocess.run(
+            [sys.executable, str(SCRIPT), "--only", "fetch", "--no-doctor"],
+            env={**env, "RECONCILE_MODE": "deferred"},
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert "reconcile" in rec_def.stdout and "1 deferred" in rec_def.stdout, rec_def.stdout
+        assert "close Zotero to install Better BibTeX" in rec_def.stdout, rec_def.stdout
+        log_file.unlink()
+
+        rec_err = subprocess.run(
+            [sys.executable, str(SCRIPT), "--only", "fetch", "--no-doctor"],
+            env={**env, "RECONCILE_MODE": "error"},
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert rec_err.returncode == 1
+        assert "alma-server restart failed" in rec_err.stdout, rec_err.stdout
         log_file.unlink()
 
         doc_err = subprocess.run(

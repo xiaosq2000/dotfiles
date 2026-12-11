@@ -7,10 +7,12 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 RECONCILE = ROOT / "dot_local/libexec/dotfiles/executable_agent-reconcile.py"
+RUNTIME_RECONCILE = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"
 NOTIFY = ROOT / "private_dot_agents/hooks/executable_agent-notify.py"
 AGENTS = tomllib.loads((ROOT / ".chezmoidata/agents.toml").read_text())["agents"]
 
@@ -158,32 +160,66 @@ assert "dotfiles-key-guard" not in ah_out
 assert ah_out["dotfiles-agent-notify"]["Stop"][0]["command"] == AGENTS["hooks"]["notify"]
 assert run_reconcile("agy-hooks", ah_res.stdout, base_spec).stdout == ah_res.stdout
 
-# Antigravity RTK plugin hook is wrapped fail-open while keeping all other fields intact
-rtk_hooks_in = json.dumps({
-    "rtk-rewrite": {
-        "enabled": True,
-        "PreToolUse": [
+# Antigravity RTK plugin hook is wrapped fail-open by dotfiles-reconcile (integrations domain)
+# without chezmoi touching ~/.gemini/config/plugins/rtk/hooks.json when RTK is absent.
+with tempfile.TemporaryDirectory(prefix="dotfiles-rtk-hook-") as rtk_tmp:
+    rtk_home = Path(rtk_tmp)
+    rtk_hooks = rtk_home / ".gemini/config/plugins/rtk/hooks.json"
+    rtk_hooks.parent.mkdir(parents=True)
+    rtk_hooks.write_text(
+        json.dumps(
             {
-                "matcher": "run_command",
-                "hooks": [{"type": "command", "command": "rtk hook antigravity", "timeout": 10}],
+                "rtk-rewrite": {
+                    "enabled": True,
+                    "PreToolUse": [
+                        {
+                            "matcher": "run_command",
+                            "hooks": [{"type": "command", "command": "rtk hook antigravity", "timeout": 10}],
+                        }
+                    ],
+                }
             }
-        ],
+        ),
+        encoding="utf-8",
+    )
+    rtk_cfg = rtk_home / "reconcile.json"
+    rtk_cfg.write_text(json.dumps({"machine": "workstation", "bundles": ["dev"]}), encoding="utf-8")
+    rtk_env = {
+        "HOME": str(rtk_home),
+        "XDG_CONFIG_HOME": str(rtk_home / ".config"),
+        "XDG_STATE_HOME": str(rtk_home / ".local/state"),
+        "XDG_DATA_HOME": str(rtk_home / ".local/share"),
+        "PATH": "/usr/bin:/bin",
     }
-})
-rtk_res = run_reconcile("agy-rtk-hooks", rtk_hooks_in, {})
-rtk_out = json.loads(rtk_res.stdout)
-rtk_cmd = rtk_out["rtk-rewrite"]["PreToolUse"][0]["hooks"][0]["command"]
-assert rtk_cmd != "rtk hook antigravity" and "rtk hook antigravity" in rtk_cmd, rtk_cmd
-assert run_reconcile("agy-rtk-hooks", rtk_res.stdout, {}).stdout == rtk_res.stdout
-fallback = subprocess.run(
-    ["sh", "-c", rtk_cmd],
-    env={"PATH": "/usr/bin:/bin"},
-    text=True,
-    capture_output=True,
-    check=True,
-)
-assert json.loads(fallback.stdout) == {"decision": "allow"}, fallback
-assert fallback.stderr == "", fallback
+    subprocess.run(
+        [sys.executable, "-B", str(RUNTIME_RECONCILE), "--domain", "integrations", "--config", str(rtk_cfg)],
+        env=rtk_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    first_rtk = rtk_hooks.read_text(encoding="utf-8")
+    rtk_out = json.loads(first_rtk)
+    rtk_cmd = rtk_out["rtk-rewrite"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert rtk_cmd != "rtk hook antigravity" and "rtk hook antigravity" in rtk_cmd, rtk_cmd
+    # Idempotency on second run
+    subprocess.run(
+        [sys.executable, "-B", str(RUNTIME_RECONCILE), "--domain", "integrations", "--config", str(rtk_cfg)],
+        env=rtk_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert rtk_hooks.read_text(encoding="utf-8") == first_rtk
+    fallback = subprocess.run(
+        ["sh", "-c", rtk_cmd],
+        env={"PATH": "/usr/bin:/bin"},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert json.loads(fallback.stdout) == {"decision": "allow"}, fallback
+    assert fallback.stderr == "", fallback
 
 # Empty MCP config stays valid JSON object when no managed servers apply
 assert run_reconcile("agy-mcp", "", base_spec).stdout == "{}\n"

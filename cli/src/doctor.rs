@@ -1,8 +1,8 @@
 use crate::model::{
     AgentEntry, AgentsCheck, ChezmoiCheck, ChezmoiData, DEFAULT_SYSTEM_MANIFEST_PATH,
     DoctorChecks, DoctorReport, FetchItemStatus, FullSnapshot, LooseKey, MachineSpec, PolicyFile,
-    SchemeSpec, SecretsCheck, ShellGitCheck, SystemCheck, SystemPolicy, ThemeSpec, ToolchainCheck,
-    VpnProfileSpec,
+    ReconcileCheck, ReconcileDomainSummary, SchemeSpec, SecretsCheck, ShellGitCheck, SystemCheck,
+    SystemPolicy, ThemeSpec, ToolchainCheck, VpnProfileSpec,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -808,8 +808,6 @@ fn load_fetch_items(home: &Path, bundles: &[String], data: Option<&ChezmoiData>)
                 } else {
                     format!("github:{gh}")
                 }
-            } else if spec.manifest.is_some() {
-                "manifest".to_string()
             } else {
                 "url".to_string()
             };
@@ -1051,6 +1049,409 @@ fn walk_system_root(root: &Path, cur: &Path, out: &mut BTreeMap<String, (PathBuf
             };
             out.insert(dst, (path, mode));
         }
+    }
+}
+
+fn find_zotero_cli_packaged_skill(home: &Path, xdg_data: &Path) -> Option<PathBuf> {
+    let install_roots = [
+        xdg_data.join("mise/installs"),
+        home.join(".local/share/mise/installs"),
+    ];
+    for root in &install_roots {
+        for tool_rel in [
+            "pypi-zotero-mcp-server/latest",
+            "pipx-zotero-mcp-server/latest",
+        ] {
+            let tool_dir = root.join(tool_rel);
+            for lib_rel in ["zotero-mcp-server/lib", "lib", "venv/lib"] {
+                let lib_dir = tool_dir.join(lib_rel);
+                let Ok(entries) = fs::read_dir(&lib_dir) else {
+                    continue;
+                };
+                let mut py_dirs: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("python"))
+                    })
+                    .collect();
+                py_dirs.sort();
+                for py_dir in py_dirs {
+                    let cand = py_dir.join("site-packages/zotero_mcp/skills/zotero-cli/SKILL.md");
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_zotero_default_profile(home: &Path) -> Option<PathBuf> {
+    let zotero_root = home.join(".zotero/zotero");
+    let raw = fs::read_to_string(zotero_root.join("profiles.ini")).ok()?;
+    let mut section = String::new();
+    let mut profiles: BTreeMap<String, (Option<String>, bool, bool)> = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(hdr) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = hdr.trim().to_string();
+            if section.starts_with("Profile") {
+                profiles.entry(section.clone()).or_insert((None, true, false));
+            }
+            continue;
+        }
+        if !section.starts_with("Profile") {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let entry = profiles.entry(section.clone()).or_insert((None, true, false));
+        match k.trim() {
+            "Path" => entry.0 = Some(v.trim().to_string()),
+            "IsRelative" => entry.1 = v.trim() != "0",
+            "Default" => entry.2 = v.trim() == "1",
+            _ => {}
+        }
+    }
+    let defaults: Vec<&(Option<String>, bool, bool)> =
+        profiles.values().filter(|(_, _, is_def)| *is_def).collect();
+    let chosen = if defaults.len() == 1 {
+        defaults[0]
+    } else if defaults.is_empty() && profiles.len() == 1 {
+        profiles.values().next()?
+    } else {
+        return None;
+    };
+    let path_str = chosen.0.as_deref()?;
+    let resolved = if chosen.1 {
+        zotero_root.join(path_str)
+    } else {
+        PathBuf::from(path_str)
+    };
+    resolved.is_dir().then_some(resolved)
+}
+
+fn check_alma_running_stale(home: &Path) -> Option<String> {
+    let alma_root = home.join(".local/opt/dotfiles/alma-server");
+    let cur_path = alma_root.join("current");
+    if !cur_path.exists() || which("systemctl").is_none() {
+        return None;
+    }
+    let (act_rc, act_out, _) = run_capture_timeout(
+        "systemctl",
+        &["--user", "is-active", "alma-server.service"],
+        Duration::from_secs(2),
+    )?;
+    if act_rc != 0 || act_out.trim() != "active" {
+        return None;
+    }
+
+    let alma_root_real = fs::canonicalize(&alma_root).ok()?;
+    let cur_real = fs::canonicalize(&cur_path).ok()?;
+    let root_prefix = format!(
+        "{}/",
+        alma_root_real.to_string_lossy().trim_end_matches('/')
+    );
+    let want_prefix = format!("{}/", cur_real.to_string_lossy().trim_end_matches('/'));
+    let cur_link_prefix = format!("{}/", cur_path.to_string_lossy().trim_end_matches('/'));
+
+    let (show_rc, show_out, _) = run_capture_timeout(
+        "systemctl",
+        &[
+            "--user",
+            "show",
+            "-p",
+            "ControlGroup",
+            "-p",
+            "MainPID",
+            "alma-server.service",
+        ],
+        Duration::from_secs(2),
+    )?;
+    if show_rc != 0 {
+        return None;
+    }
+
+    let mut cg_rel = String::new();
+    let mut main_pid: u32 = 0;
+    for line in show_out.lines() {
+        if let Some(v) = line.strip_prefix("ControlGroup=") {
+            cg_rel = v.trim().trim_start_matches('/').to_string();
+        } else if let Some(v) = line.strip_prefix("MainPID=") {
+            main_pid = v.trim().parse().unwrap_or(0);
+        }
+    }
+
+    let mut pids = BTreeSet::new();
+    if !cg_rel.is_empty() {
+        for base in ["/sys/fs/cgroup", "/sys/fs/cgroup/systemd"] {
+            let procs = Path::new(base).join(&cg_rel).join("cgroup.procs");
+            if let Ok(txt) = fs::read_to_string(&procs) {
+                for line in txt.lines() {
+                    if let Ok(pid) = line.trim().parse::<u32>()
+                        && pid > 0
+                    {
+                        pids.insert(pid);
+                    }
+                }
+            }
+        }
+    }
+    if pids.is_empty() && main_pid > 0 {
+        pids.insert(main_pid);
+    }
+
+    for pid in pids {
+        if let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) {
+            let target = exe.to_string_lossy();
+            let clean = target.strip_suffix(" (deleted)").unwrap_or(&target);
+            if clean.starts_with(&root_prefix)
+                && (target.ends_with(" (deleted)") || !clean.starts_with(&want_prefix))
+            {
+                return Some(format!(
+                    "alma-server.service pid {pid} running stale binary {target} (expected under {}; run `dotfiles reconcile --domain user-services`)",
+                    cur_real.display()
+                ));
+            }
+        }
+        if let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) {
+            for part in raw.split(|&b| b == 0) {
+                if part.is_empty() {
+                    continue;
+                }
+                let tok = String::from_utf8_lossy(part);
+                if tok.starts_with(&root_prefix)
+                    && !tok.starts_with(&want_prefix)
+                    && !tok.starts_with(&cur_link_prefix)
+                {
+                    return Some(format!(
+                        "alma-server.service pid {pid} running stale payload {tok} (expected under {}; run `dotfiles reconcile --domain user-services`)",
+                        cur_real.display()
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(serde::Deserialize)]
+struct RawReconcileState {
+    #[serde(default)]
+    domains: BTreeMap<String, ReconcileDomainSummary>,
+}
+
+pub fn check_reconcile(
+    home: &Path,
+    bundles: &[String],
+    data: Option<&ChezmoiData>,
+) -> ReconcileCheck {
+    check_reconcile_with_xdg(home, &xdg_state_home(home), &xdg_data_home(home), bundles, data)
+}
+
+pub fn check_reconcile_with_xdg(
+    home: &Path,
+    xdg_state: &Path,
+    xdg_data: &Path,
+    bundles: &[String],
+    data: Option<&ChezmoiData>,
+) -> ReconcileCheck {
+    let in_jail = env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1");
+    let state_dir = xdg_state.join("dotfiles");
+    let state_path = state_dir.join("reconcile-state.json");
+
+    let mut state_present = false;
+    let mut domains: BTreeMap<String, ReconcileDomainSummary> = BTreeMap::new();
+    let mut deferred_domains = Vec::new();
+    let mut error_domains = Vec::new();
+    let mut issues = Vec::new();
+
+    if let Ok(raw) = fs::read_to_string(&state_path)
+        && let Ok(parsed) = serde_json::from_str::<RawReconcileState>(&raw)
+    {
+        state_present = true;
+        domains = parsed.domains;
+        for (name, dom) in &domains {
+            let hint_suffix = dom
+                .retry_hint
+                .as_deref()
+                .filter(|h| !h.is_empty())
+                .map(|h| format!(" ({h})"))
+                .unwrap_or_default();
+            if dom.status == "deferred" {
+                deferred_domains.push(name.clone());
+                let detail = if dom.summary.is_empty() {
+                    "deferred"
+                } else {
+                    dom.summary.as_str()
+                };
+                issues.push(format!("{name}: {detail}{hint_suffix}"));
+            } else if dom.status == "error" {
+                error_domains.push(name.clone());
+                let detail = if dom.summary.is_empty() {
+                    "failed"
+                } else {
+                    dom.summary.as_str()
+                };
+                issues.push(format!("{name}: {detail}{hint_suffix}"));
+            }
+        }
+    }
+
+    let zotero_deferred = state_dir.join("zotero-deferred").is_file();
+    if zotero_deferred && !deferred_domains.iter().any(|d| d == "integrations") {
+        deferred_domains.push("integrations".to_string());
+        issues.push(
+            "zotero plugin sync deferred (close Zotero and relaunch, or run `dotfiles reconcile --domain integrations`)"
+                .to_string(),
+        );
+    }
+
+    let has_desktop = bundles.iter().any(|b| b == "desktop");
+    let has_dev = bundles.iter().any(|b| b == "dev");
+
+    // Physical audit 1: packaged zotero-cli SKILL.md byte parity.
+    let mut zotero_skill_stale = false;
+    if has_desktop
+        && has_dev
+        && let Some(pkg_skill) = find_zotero_cli_packaged_skill(home, xdg_data)
+    {
+        let installed_skill = home.join(".agents/skills/zotero-cli/SKILL.md");
+        let same = match (fs::read(&pkg_skill), fs::read(&installed_skill)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if !same {
+            zotero_skill_stale = true;
+            issues.push(
+                "~/.agents/skills/zotero-cli/SKILL.md is out of sync with zotero-mcp-server (run `dotfiles reconcile --domain skills`)"
+                    .to_string(),
+            );
+        }
+    }
+
+    // Physical audit 2: Zotero .xpi extension parity.
+    let mut zotero_plugins_stale = false;
+    if has_desktop
+        && !zotero_deferred
+        && !in_jail
+        && let Some(profile_dir) = parse_zotero_default_profile(home)
+    {
+        let plugins = [
+            (
+                "better-bibtex@iris-advies.com",
+                "Better BibTeX",
+                ".local/opt/dotfiles/better-bibtex/current/better-bibtex.xpi",
+            ),
+            (
+                "extra-meta@dotfiles.local",
+                "Extra Meta",
+                ".local/opt/dotfiles/extra-meta/current/extra-meta.xpi",
+            ),
+            (
+                "arxiv@allanchain.github.com",
+                "arXiv Workflow",
+                ".local/opt/dotfiles/arxiv-workflow/current/arxiv-workflow.xpi",
+            ),
+        ];
+        for (plugin_id, label, rel_src) in plugins {
+            let src = home.join(rel_src);
+            if !src.is_file() {
+                continue;
+            }
+            let dst = profile_dir.join("extensions").join(format!("{plugin_id}.xpi"));
+            let same = match (fs::read(&src), fs::read(&dst)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            };
+            if !same {
+                zotero_plugins_stale = true;
+                issues.push(format!(
+                    "Zotero plugin {label} differs from downloaded .xpi (run `dotfiles reconcile --domain integrations`)"
+                ));
+            }
+        }
+    }
+
+    // Physical audit 3: live alma-server.service cgroup /proc/<pid>/exe vs current release.
+    let mut alma_running_stale = false;
+    let alma_enabled_host = data.is_some_and(|d| {
+        let active_machine = env::var("DOTFILES_MACHINE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| d.machine.clone());
+        d.machines
+            .get(active_machine.trim())
+            .is_some_and(|m| m.alma)
+    });
+    if alma_enabled_host && let Some(msg) = check_alma_running_stale(home) {
+        alma_running_stale = true;
+        issues.push(msg);
+    }
+
+    // Physical audit 4: generalized ~/.local/opt/dotfiles/bin/* shadowing selected mise tools.
+    let mut selected_mise_bins = BTreeSet::new();
+    if let Some(d) = data {
+        for b in bundles {
+            if let Some(spec) = d.bundles.get(b) {
+                for tool_id in &spec.mise {
+                    let bin_name = d
+                        .mise
+                        .get(tool_id.as_str())
+                        .and_then(|s| s.bin.as_deref())
+                        .unwrap_or(tool_id.as_str());
+                    selected_mise_bins.insert(bin_name.to_string());
+                }
+            }
+        }
+    }
+    let mut shadowed_mise_bins = Vec::new();
+    let fetch_bin_dir = home.join(".local/opt/dotfiles/bin");
+    if let Ok(entries) = fs::read_dir(&fetch_bin_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if selected_mise_bins.contains(&name) && fs::symlink_metadata(entry.path()).is_ok() {
+                shadowed_mise_bins.push(name);
+            }
+        }
+    }
+    shadowed_mise_bins.sort();
+    for bin in &shadowed_mise_bins {
+        if bin != "dotfiles" {
+            issues.push(format!(
+                "~/.local/opt/dotfiles/bin/{bin} shadows mise tool '{bin}' (run `dotfiles reconcile` or remove it)"
+            ));
+        }
+    }
+
+    let status = if !error_domains.is_empty() {
+        "error"
+    } else if !issues.is_empty() {
+        "warn"
+    } else {
+        "ok"
+    }
+    .to_string();
+
+    ReconcileCheck {
+        status,
+        state_present,
+        deferred_domains,
+        error_domains,
+        alma_running_stale,
+        zotero_skill_stale,
+        zotero_plugins_stale,
+        shadowed_mise_bins,
+        domains,
+        issues,
     }
 }
 
@@ -1847,10 +2248,16 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
         issues: Vec::new(),
     };
 
+    let reconcile = ReconcileCheck {
+        status: "pending".to_string(),
+        ..Default::default()
+    };
+
     let report = DoctorReport {
         status: "pending".to_string(),
         checks: DoctorChecks {
             chezmoi,
+            reconcile,
             secrets,
             toolchain,
             shell_git,
@@ -2020,6 +2427,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         (secrets, policy),
         toolchain,
         fetch_items,
+        reconcile,
         agents,
         system,
         host,
@@ -2044,6 +2452,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
             };
             (sec_pol, tc, fetch)
         });
+        let h_reconcile = scope.spawn(move || check_reconcile(home_ref, bundles_ref, data_ref));
         let h_agents = scope.spawn(move || check_agents(home_ref, bundles_ref));
         let h_system = scope.spawn(move || check_system(chezmoi_ref, data_ref));
         let h_herdr = scope.spawn(move || crate::herdr::collect_report_from_data(data_ref, false));
@@ -2053,6 +2462,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
                 crate::wg::check_wg_doctor(machine_ref, wg_enabled, vpns_ref, true)
             });
             let (sec_pol, tc, fetch) = h_sec_tc.join().expect("secrets/toolchain thread");
+            let rec = h_reconcile.join().expect("reconcile thread");
             let ag = h_agents.join().expect("agents thread");
             let sys = h_system.join().expect("system thread");
             let wg_check = h_wg.join().ok().flatten();
@@ -2061,6 +2471,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
                 sec_pol,
                 tc,
                 fetch,
+                rec,
                 ag,
                 sys,
                 crate::host::collect_bootstrap_report(bundles_ref),
@@ -2074,6 +2485,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
                 crate::network::collect_report_from_data(data_ref, false)
             });
             let (sec_pol, tc, fetch) = h_sec_tc.join().expect("secrets/toolchain thread");
+            let rec = h_reconcile.join().expect("reconcile thread");
             let ag = h_agents.join().expect("agents thread");
             let sys = h_system.join().expect("system thread");
             let host_rep = h_host.join().expect("host thread");
@@ -2084,6 +2496,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
                 sec_pol,
                 tc,
                 fetch,
+                rec,
                 ag,
                 sys,
                 host_rep,
@@ -2098,6 +2511,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
 
     let mut statuses = vec![
         chezmoi.status.as_str(),
+        reconcile.status.as_str(),
         secrets.status.as_str(),
         toolchain.status.as_str(),
         shell_git.status.as_str(),
@@ -2123,6 +2537,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         status: overall,
         checks: DoctorChecks {
             chezmoi,
+            reconcile,
             secrets,
             toolchain,
             shell_git,
@@ -2168,6 +2583,8 @@ pub fn warning_footer_hint(checks: &DoctorChecks) -> &'static str {
             .is_some_and(|h| h.issues.iter().any(|i| i.contains("dotfiles sync")));
     if sync_reconcilable {
         "run `dotfiles sync` to reconcile"
+    } else if checks.reconcile.status == "warn" {
+        "run `dotfiles reconcile` to reconcile"
     } else {
         "inspect findings above"
     }
@@ -2213,6 +2630,50 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
     }
     if cz.drifted.len() > 5 {
         u.print_detail("dim", &format!("... ({} more)", cz.drifted.len() - 5));
+    }
+
+    // reconcile
+    let rec = &report.checks.reconcile;
+    let rec_summary = if rec.status == "ok" {
+        if rec.state_present && !rec.domains.is_empty() {
+            u.dim(&format!("clean{sep}{} domains ok", rec.domains.len()))
+        } else {
+            u.dim("clean")
+        }
+    } else {
+        let mut parts = Vec::new();
+        if !rec.error_domains.is_empty() {
+            parts.push(u.red(&format!("{} error", rec.error_domains.len())));
+        }
+        if !rec.deferred_domains.is_empty() {
+            parts.push(u.yellow(&format!("{} deferred", rec.deferred_domains.len())));
+        }
+        if rec.alma_running_stale {
+            parts.push(u.yellow("alma stale"));
+        }
+        if rec.zotero_skill_stale {
+            parts.push(u.yellow("zotero-cli skill stale"));
+        }
+        if rec.zotero_plugins_stale {
+            parts.push(u.yellow("zotero plugins stale"));
+        }
+        let non_df_shadows: Vec<&String> = rec
+            .shadowed_mise_bins
+            .iter()
+            .filter(|b| b.as_str() != "dotfiles")
+            .collect();
+        if !non_df_shadows.is_empty() {
+            parts.push(u.yellow(&format!("{} shadowed bin(s)", non_df_shadows.len())));
+        }
+        if parts.is_empty() {
+            u.yellow(&format!("{} issue(s)", rec.issues.len()))
+        } else {
+            parts.join(&sep)
+        }
+    };
+    u.print_status_row(&rec.status, "reconcile", &rec_summary);
+    for issue in &rec.issues {
+        u.print_detail(&rec.status, issue);
     }
 
     // secrets
@@ -2410,6 +2871,7 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
     if report.status != "ok" {
         let mut statuses = vec![
             cz.status.as_str(),
+            rec.status.as_str(),
             sec.status.as_str(),
             tc.status.as_str(),
             sg.status.as_str(),
@@ -2455,8 +2917,8 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
 mod tests {
     use super::{find_nested_chezmoidata, load_fetch_items, warning_footer_hint};
     use crate::model::{
-        AgentsCheck, ChezmoiCheck, ChezmoiData, DoctorChecks, MachineSpec, SecretsCheck,
-        ShellGitCheck, SystemCheck, ToolchainCheck, WgDoctorCheck,
+        AgentsCheck, ChezmoiCheck, ChezmoiData, DoctorChecks, MachineSpec, ReconcileCheck,
+        SecretsCheck, ShellGitCheck, SystemCheck, ToolchainCheck, WgDoctorCheck,
     };
     use std::collections::BTreeMap;
     use std::fs;
@@ -2476,6 +2938,10 @@ mod tests {
                 drifted_count: 0,
                 drifted: vec![],
                 nested_chezmoidata: vec![],
+            },
+            reconcile: ReconcileCheck {
+                status: "ok".to_string(),
+                ..Default::default()
             },
             secrets: SecretsCheck {
                 status: "ok".to_string(),
@@ -2839,5 +3305,100 @@ umask = 0o022
             pipes_after < pipes_before + ITERS,
             "pipe fds leaked across {ITERS} calls: before={pipes_before}, after={pipes_after}"
         );
+    }
+
+    #[test]
+    fn check_reconcile_detects_physical_staleness_and_ledger_state() {
+        use crate::model::{BundleSpec, MiseToolSpec};
+
+        let base = std::env::temp_dir().join(format!("dotfiles-reconcile-audit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Build minimal ChezmoiData selecting dev + desktop and mise tool `agy`.
+        let mut data = ChezmoiData {
+            machine: "workstation".to_string(),
+            ..Default::default()
+        };
+        data.bundles.insert(
+            "dev".to_string(),
+            BundleSpec {
+                mise: vec!["agy".to_string()],
+                ..Default::default()
+            },
+        );
+        data.mise.insert(
+            "agy".to_string(),
+            MiseToolSpec {
+                tool: "aqua:google-antigravity/antigravity-cli".to_string(),
+                version: "latest".to_string(),
+                bin: Some("agy".to_string()),
+                ..Default::default()
+            },
+        );
+        let bundles = vec!["dev".to_string(), "desktop".to_string()];
+        let xdg_state = base.join(".local/state");
+        let xdg_data = base.join(".local/share");
+
+        // 1. Clean home -> ok.
+        let clean = super::check_reconcile_with_xdg(&base, &xdg_state, &xdg_data, &bundles, Some(&data));
+        assert_eq!(clean.status, "ok", "{clean:?}");
+        assert!(!clean.zotero_skill_stale);
+        assert!(!clean.zotero_plugins_stale);
+        assert!(clean.shadowed_mise_bins.is_empty());
+
+        // 2. Stale zotero-cli SKILL.md + shadowed agy bin + deferred reconcile-state.json.
+        let pkg_skill = base
+            .join(".local/share/mise/installs/pypi-zotero-mcp-server/latest/zotero-mcp-server/lib/python3.13/site-packages/zotero_mcp/skills/zotero-cli/SKILL.md");
+        fs::create_dir_all(pkg_skill.parent().unwrap()).unwrap();
+        fs::write(&pkg_skill, "new skill v0.18.0\n").unwrap();
+        let inst_skill = base.join(".agents/skills/zotero-cli/SKILL.md");
+        fs::create_dir_all(inst_skill.parent().unwrap()).unwrap();
+        fs::write(&inst_skill, "old skill v0.17.5\n").unwrap();
+
+        let shadow_agy = base.join(".local/opt/dotfiles/bin/agy");
+        fs::create_dir_all(shadow_agy.parent().unwrap()).unwrap();
+        fs::write(&shadow_agy, "#!/bin/sh\n").unwrap();
+
+        let state_file = xdg_state.join("dotfiles/reconcile-state.json");
+        fs::create_dir_all(state_file.parent().unwrap()).unwrap();
+        fs::write(
+            &state_file,
+            r#"{"schema_version":1,"domains":{"integrations":{"status":"deferred","summary":"zotero deferred (profile_locked)","retry_hint":"Close Zotero"}}}"#,
+        )
+        .unwrap();
+
+        let audit = super::check_reconcile_with_xdg(&base, &xdg_state, &xdg_data, &bundles, Some(&data));
+        assert_eq!(audit.status, "warn", "{audit:?}");
+        assert!(audit.zotero_skill_stale, "{audit:?}");
+        assert_eq!(audit.shadowed_mise_bins, vec!["agy".to_string()]);
+        assert_eq!(audit.deferred_domains, vec!["integrations".to_string()]);
+        assert!(audit.issues.iter().any(|i| i.contains("zotero-cli/SKILL.md")));
+        assert!(audit.issues.iter().any(|i| i.contains("shadows mise tool 'agy'")));
+
+        // 3. Stale Zotero plugin .xpi when not inside jail.
+        if std::env::var("DOTFILES_AGENT_JAIL").as_deref() != Ok("1") {
+            let zotero_root = base.join(".zotero/zotero");
+            let prof_dir = zotero_root.join("abc.default");
+            fs::create_dir_all(prof_dir.join("extensions")).unwrap();
+            fs::write(
+                zotero_root.join("profiles.ini"),
+                "[Profile0]\nName=default\nIsRelative=1\nPath=abc.default\nDefault=1\n",
+            )
+            .unwrap();
+            let src_xpi = base.join(".local/opt/dotfiles/better-bibtex/current/better-bibtex.xpi");
+            fs::create_dir_all(src_xpi.parent().unwrap()).unwrap();
+            fs::write(&src_xpi, b"new-xpi-bytes").unwrap();
+            fs::write(
+                prof_dir.join("extensions/better-bibtex@iris-advies.com.xpi"),
+                b"old-xpi-bytes",
+            )
+            .unwrap();
+            let audit2 =
+                super::check_reconcile_with_xdg(&base, &xdg_state, &xdg_data, &bundles, Some(&data));
+            assert!(audit2.zotero_plugins_stale, "{audit2:?}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

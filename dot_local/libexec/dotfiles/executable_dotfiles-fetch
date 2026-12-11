@@ -2,8 +2,8 @@
 """Install the downloads this machine's bundles select.
 
 chezmoi renders the selection into ~/.config/dotfiles/downloads.json from
-.chezmoidata/downloads.toml, and runs `dotfiles fetch sync` whenever that file
-changes. This program owns only paths under its own names:
+.chezmoidata/downloads.toml, and `dotfiles-reconcile` runs `dotfiles-fetch sync`
+whenever that file changes. This program owns only paths under its own names:
 
     ~/.local/opt/dotfiles/<id>/<version>   application payloads, and `current`
     ~/.local/opt/dotfiles/bin              command links, on PATH
@@ -29,6 +29,7 @@ GITHUB_TOKEN or GH_TOKEN, or a logged-in `gh`, raises GitHub's API allowance.
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
+import datetime
 import fcntl
 import fnmatch
 import hashlib
@@ -315,13 +316,11 @@ def fingerprint(value):
 
 
 def source_fingerprint(spec):
-    # Preserve existing locks for unpinned downloads. Adding an absent tag,
-    # manifest, or sha256 key would resolve them again and could upgrade them.
+    # Preserve existing locks for unpinned downloads. Adding an absent tag or
+    # sha256 key would resolve them again and could upgrade them.
     values = [spec.get(k) for k in SOURCE_KEYS]
     if "tag" in spec:
         values.append(spec["tag"])
-    if "manifest" in spec:
-        values.append(spec["manifest"])
     if "sha256" in spec:
         values.append(spec["sha256"])
     return fingerprint(values)
@@ -488,13 +487,13 @@ def fetch(url, method=None, extra_headers=None, timeout=60):
 
 def source(spec, platform):
     """The one source field, resolved for this platform, or None."""
-    for key in ("asset", "file", "url", "manifest"):
+    for key in ("asset", "file", "url"):
         if key in spec:
             value = spec[key]
             if isinstance(value, dict):
                 value = value.get(platform)
             return (key, value) if value else None
-    raise Failure("no asset, file, url or manifest")
+    raise Failure("no asset, file or url")
 
 
 def _probe_direct_url(url, entry=None):
@@ -593,18 +592,6 @@ def resolve(spec, platform, latest=False, entry=None):
                 "not_modified": not_modified,
             }
         return _probe_direct_url(value, entry=entry)
-    if kind == "manifest":
-        with fetch(value) as response:
-            manifest = json.load(response)
-        url = manifest.get("url")
-        if not isinstance(url, str) or not url:
-            raise Failure(f"{value}: manifest has no url")
-        return {
-            "url": url,
-            "version": manifest.get("version"),
-            "sha256": manifest.get("sha256"),
-            "sha512": manifest.get("sha512"),
-        }
     repo = spec["github"]
     pin = spec.get("tag") if not latest else None
     endpoint = f"tags/{urllib.parse.quote(pin, safe='')}" if pin else "latest"
@@ -804,7 +791,6 @@ def install(identifier, spec, entry, target, scratch, platform=None, progress=No
         and entry.get("spec") == fingerprint(spec)
         and installed(identifier, spec, entry)
         and not spec.get("github")
-        and not spec.get("manifest")
     )
     try:
         archive, sha256, basename, http_meta = download(
@@ -819,19 +805,13 @@ def install(identifier, spec, entry, target, scratch, platform=None, progress=No
     validators = _validator_fields(target, http_meta)
     pinned_sha256 = spec_sha256(spec, platform)
     expected = target.get("sha256")
-    expected_sha512 = target.get("sha512")
     if pinned_sha256 and sha256 != pinned_sha256:
         archive.unlink(missing_ok=True)
         raise Failure(f"{target['url']}: sha256 {sha256}, expected catalog {pinned_sha256}")
     if expected and sha256 != expected:
         archive.unlink(missing_ok=True)
         raise Failure(f"{target['url']}: sha256 {sha256}, expected {expected}")
-    if expected_sha512:
-        actual_sha512 = digest(archive, "sha512")
-        if actual_sha512 != expected_sha512:
-            archive.unlink(missing_ok=True)
-            raise Failure(f"{target['url']}: sha512 {actual_sha512}, expected {expected_sha512}")
-    if spec.get("tag") and not (pinned_sha256 or expected or expected_sha512):
+    if spec.get("tag") and not (pinned_sha256 or expected):
         archive.unlink(missing_ok=True)
         raise Failure(f"{target['url']}: pinned release has no digest to verify")
     if (
@@ -879,7 +859,7 @@ def install(identifier, spec, entry, target, scratch, platform=None, progress=No
     if "fonts" in spec:
         install_fonts(identifier, spec["fonts"], unpacked)
     else:
-        install_payload(identifier, spec, unpacked, version, entry)
+        install_payload(identifier, spec, unpacked, version, entry, archive_sha256=sha256)
 
     new = {
         "source": source_fingerprint(spec),
@@ -912,7 +892,7 @@ def install_fonts(identifier, globs, unpacked):
     swap(new, FONTS / identifier)
 
 
-def install_payload(identifier, spec, unpacked, version, entry):
+def install_payload(identifier, spec, unpacked, version, entry, archive_sha256=None):
     """Move the payload to <id>/<version>, point `current` at it, link its
     commands, and keep the previous version for a manual rollback."""
     bins = bin_entries(spec)
@@ -920,6 +900,20 @@ def install_payload(identifier, spec, unpacked, version, entry):
         link = BIN / name
         if link.is_symlink() and not os.readlink(link).startswith(f"../{identifier}/"):
             raise Failure(f"{link} already belongs to another download")
+    artifact_meta = {
+        "id": identifier,
+        "version": version,
+        "archive_sha256": archive_sha256 or "",
+        "spec_sha256": fingerprint(spec),
+        "installed_at": datetime.datetime.now(datetime.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z"),
+    }
+    replace_file(
+        unpacked / ".dotfiles-artifact.json",
+        lambda p: p.write_text(json.dumps(artifact_meta, indent=2, sort_keys=True) + "\n"),
+    )
     home = STORE / identifier
     home.mkdir(parents=True, exist_ok=True)
     directory = inside(home, safe_version_name(version))
@@ -1057,7 +1051,7 @@ def _target_matches_installed(identifier, spec, entry, target, same_source):
         return True
     if target.get("commit") and entry.get("commit") == target["commit"]:
         return True
-    if target.get("version") and target["url"] == entry.get("url") and (spec.get("github") or spec.get("manifest")):
+    if target.get("version") and target["url"] == entry.get("url") and spec.get("github"):
         return True
     return False
 
@@ -1102,7 +1096,7 @@ def sync(manifest, lock, update=()):
                 # A release asset is immutable, so a re-download must match.
                 # A branch or rolling URL may have moved on.
                 target = {"url": entry["url"], "version": None, "sha256": None}
-                if spec.get("github") or spec.get("manifest"):
+                if spec.get("github"):
                     target.update(version=entry["version"], sha256=entry["sha256"])
                 to_install[identifier] = (spec, entry, target)
 
@@ -1188,6 +1182,23 @@ def sync(manifest, lock, update=()):
         progress.finish()
         _PROGRESS = None
 
+    xdg_state = os.environ.get("XDG_STATE_HOME")
+    zotero_deferred = (LOCK.parent / "zotero-deferred").is_file() or (
+        bool(xdg_state) and (Path(xdg_state) / "dotfiles/zotero-deferred").is_file()
+    )
+    if (
+        (changed or zotero_deferred)
+        and os.environ.get("DOTFILES_RECONCILE_ACTIVE") != "1"
+        and os.environ.get("DOTFILES_UPGRADE_BATCH") != "1"
+    ):
+        reconcile_bin = HOME / ".local/libexec/dotfiles/dotfiles-reconcile"
+        if reconcile_bin.is_file() and os.access(reconcile_bin, os.X_OK):
+            with contextlib.suppress(OSError):
+                subprocess.run(
+                    [str(reconcile_bin), "--trigger", "fetch", "--quiet"],
+                    check=False,
+                )
+
     if failed:
         warn(f"not installed: {', '.join(sorted(set(failed)))}; the next sync retries")
         return 1
@@ -1200,7 +1211,7 @@ def sync(manifest, lock, update=()):
 
 def _check_outdated_one(identifier, spec, entry, platform):
     """Evaluate a single resource for upstream updates without downloading its payload."""
-    is_direct_url = not spec.get("github") and not spec.get("manifest")
+    is_direct_url = not spec.get("github")
     try:
         target = resolve(spec, platform, latest=True, entry=entry)
     except (Failure, OSError, http.client.HTTPException, KeyError, ValueError) as error:

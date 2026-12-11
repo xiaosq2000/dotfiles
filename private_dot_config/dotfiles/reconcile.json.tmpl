@@ -1,0 +1,56 @@
+{{- /*
+Hermetic declarative manifest for dotfiles-reconcile.
+Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes).
+*/ -}}
+{{- $m := index .machines .machine -}}
+{{- $selection := includeTemplate "software-selection" . | fromJson -}}
+{{- $herdrManifest := include "dot_local/libexec/dotfiles/herdr-nav-plugin/herdr-plugin.toml" | fromToml -}}
+{{- $digests := dict
+      "pixi_global" (includeTemplate "dot_pixi/manifests/pixi-global.toml.tmpl" . | sha256sum)
+      "mise_config" (includeTemplate "private_dot_config/mise/config.toml.tmpl" . | sha256sum)
+      "sheldon_plugins" (include "private_dot_config/sheldon/plugins.toml" | sha256sum)
+      "downloads" (includeTemplate "private_dot_config/dotfiles/downloads.json.tmpl" . | sha256sum)
+      "zotero_user_js" (includeTemplate "private_dot_config/dotfiles/zotero-user.js.tmpl" . | sha256sum)
+      "refresh_unit" (include "private_dot_config/systemd/user/refresh-rate-on-power.service" | sha256sum)
+      "refresh_helper" (include "dot_local/libexec/dotfiles/executable_refresh-rate-on-power" | sha256sum)
+      "tunnel_unit" (include "private_dot_config/systemd/user/ssh-tunnel@.service" | sha256sum)
+      "vpn_unit" (include "private_dot_config/systemd/user/vpn@.service" | sha256sum)
+      "vpns_config" (include ".chezmoidata/vpns.toml" | sha256sum)
+      "wg_unit" (include "private_dot_config/systemd/user/wg.service" | sha256sum)
+      "wg_topology" (include "private_dot_config/dotfiles/private_wireguard/encrypted_private_topology.toml.age" | sha256sum)
+      "ssh_config" (include "private_dot_ssh/encrypted_private_config.age" | sha256sum)
+      "alma_unit" (include "private_dot_config/systemd/user/alma-server.service" | sha256sum)
+      "alma_sandbox" (include "dot_local/libexec/dotfiles/executable_alma-server-sandbox" | sha256sum)
+      "alma_policy" (include ".chezmoidata/policy.toml" | sha256sum)
+      "pre_commit_config" (include ".pre-commit-config.yaml" | sha256sum)
+      "secret_hook" (include ".github/scripts/check-secrets.py" | sha256sum)
+-}}
+{{- $miseBins := dict -}}
+{{- range $id := $selection.mise -}}
+{{-   $spec := index $.mise $id -}}
+{{-   $_ := set $miseBins $id (get $spec "bin" | default $id) -}}
+{{- end -}}
+{{- dict
+      "schema_version" 1
+      "machine" .machine
+      "bundles" (get $m "bundles" | default list)
+      "source_dir" .chezmoi.sourceDir
+      "working_tree" .chezmoi.workingTree
+      "chezmoi_executable" .chezmoi.executable
+      "sudo" (get $m "sudo" | default false)
+      "manage_system" (get $m "manageSystem" | default false)
+      "wg" (get $m "wg" | default false)
+      "alma" (get $m "alma" | default false)
+      "tunnels" (get $m "tunnels" | default list)
+      "vpns" (get $m "vpns" | default list)
+      "pixi" (get $m "pixi" | default dict)
+      "secrets" .secrets
+      "selection" $selection
+      "mise_bins" $miseBins
+      "pi_packages" (get .agents.pi "packages" | default list)
+      "herdr_plugin_manifest" $herdrManifest
+      "dotfiles_cli_version" (index .mise "dotfiles-cli").version
+      "system_policy" (get . "system_policy" | default dict)
+      "system_packages" (get . "system_packages" | default dict)
+      "digests" $digests
+    | toPrettyJson }}

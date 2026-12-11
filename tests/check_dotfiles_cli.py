@@ -43,6 +43,7 @@ assert (
     and "jail" in help_res.stdout
     and "sync" in help_res.stdout
     and "update" in help_res.stdout
+    and "reconcile" in help_res.stdout
     and "upgrade" in help_res.stdout
     and "hardware" in help_res.stdout
     and "network" in help_res.stdout
@@ -139,7 +140,42 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     assert report["checks"]["shell_git"]["env_sh"] is True, report
     assert report["checks"]["shell_git"]["git_xdg_config"] is True, report
     assert report["checks"]["system"]["status"] == "ok", report
+    assert report["checks"]["reconcile"]["status"] == "ok", report
+    assert report["checks"]["reconcile"]["state_present"] is True, report
     assert report["checks"]["toolchain"].get("shadow_dotfiles_bin") is None, report
+
+    # `dotfiles reconcile --help` / `-- --help` and `dotfiles agent skills --dry-run` route through dotfiles-reconcile.
+    rec_clap_help = subprocess.run([*CMD, "reconcile", "--help"], env=test_env, text=True, capture_output=True, check=True)
+    assert "Reconcile" in rec_clap_help.stdout, rec_clap_help.stdout
+    rec_help = subprocess.run([*CMD, "reconcile", "--", "--help"], env=test_env, text=True, capture_output=True, check=True)
+    assert "--domain" in rec_help.stdout and "--trigger" in rec_help.stdout, rec_help.stdout
+    sk_dry = subprocess.run([*CMD, "agent", "skills", "--dry-run"], env=test_env, text=True, capture_output=True, check=True)
+    assert sk_dry.returncode == 0, sk_dry
+
+    # Deferred domain recorded in reconcile-state.json surfaces cleanly in `dotfiles doctor --json`.
+    rec_state_path = home / ".local/state/dotfiles/reconcile-state.json"
+    orig_rec_state = rec_state_path.read_text(encoding="utf-8")
+    rec_state_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "domains": {
+                    "integrations": {
+                        "status": "deferred",
+                        "summary": "zotero deferred (profile_locked)",
+                        "retry_hint": "Close Zotero",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    def_report = json.loads(
+        subprocess.check_output([*CMD, "doctor", "--json"], env=test_env, text=True)
+    )
+    assert def_report["checks"]["reconcile"]["status"] == "warn", def_report["checks"]["reconcile"]
+    assert def_report["checks"]["reconcile"]["deferred_domains"] == ["integrations"], def_report["checks"]["reconcile"]
+    rec_state_path.write_text(orig_rec_state, encoding="utf-8")
 
     # Legacy local ~/.local/opt/dotfiles/bin/dotfiles triggers a doctor shadow warning.
     shadow_bin = home / ".local/opt/dotfiles/bin/dotfiles"

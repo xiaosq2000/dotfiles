@@ -624,6 +624,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let sec = &checks.secrets;
     let ag = &checks.agents;
     let cz = &checks.chezmoi;
+    let rec = &checks.reconcile;
     let sys = &checks.system;
     let sg = &checks.shell_git;
     let tc = &checks.toolchain;
@@ -683,28 +684,45 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         }
     };
 
-    let drift_status = combine_status(cz.status.as_str(), sys.status.as_str());
-    let drift_summary = if cz.status == "pending" || sys.status == "pending" {
-        "checking...".to_string()
-    } else {
-        let home_part = if cz.drifted_count == 0 {
-            "~ clean".to_string()
+    let drift_status = combine_status(
+        combine_status(cz.status.as_str(), rec.status.as_str()),
+        sys.status.as_str(),
+    );
+    let drift_summary =
+        if cz.status == "pending" || rec.status == "pending" || sys.status == "pending" {
+            "checking...".to_string()
         } else {
-            format!("~ {} drift", cz.drifted_count)
+            let home_part = if cz.drifted_count == 0 {
+                "~ clean".to_string()
+            } else {
+                format!("~ {} drift", cz.drifted_count)
+            };
+            let rec_part = if rec.status == "ok" {
+                None
+            } else if !rec.error_domains.is_empty() {
+                Some(format!("reconcile {} err", rec.error_domains.len()))
+            } else if !rec.deferred_domains.is_empty() {
+                Some(format!("reconcile {} deferred", rec.deferred_domains.len()))
+            } else {
+                Some(format!("reconcile {} warn", rec.issues.len().max(1)))
+            };
+            let sys_part = if sys.skipped {
+                "/ unmanaged".to_string()
+            } else if sys.drifted_files.is_empty()
+                && sys.missing_packages.is_empty()
+                && sys.prune_files.is_empty()
+            {
+                format!("/ {} files ok", sys.managed_files)
+            } else {
+                let n =
+                    sys.drifted_files.len() + sys.prune_files.len() + sys.missing_packages.len();
+                format!("/ {n} pending")
+            };
+            match rec_part {
+                Some(r) => format!("{home_part} · {r} · {sys_part}"),
+                None => format!("{home_part} · {sys_part}"),
+            }
         };
-        let sys_part = if sys.skipped {
-            "/ unmanaged".to_string()
-        } else if sys.drifted_files.is_empty()
-            && sys.missing_packages.is_empty()
-            && sys.prune_files.is_empty()
-        {
-            format!("/ {} files ok", sys.managed_files)
-        } else {
-            let n = sys.drifted_files.len() + sys.prune_files.len() + sys.missing_packages.len();
-            format!("/ {n} pending")
-        };
-        format!("{home_part} · {sys_part}")
-    };
 
     let hygiene_status = if tc.shadow_dotfiles_bin.is_some() {
         combine_status(sg.status.as_str(), "warn")
@@ -968,6 +986,54 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     format!("{}  unexpected nested .chezmoidata: {nested}", app.glyphs.warn),
                     Style::default().fg(p.warn),
                 )));
+            }
+
+            lines.push(Line::raw(""));
+            lines.push(section_heading("Runtime Reconciler (dotfiles-reconcile)", p));
+            if rec.status == "pending" {
+                lines.push(Line::from(Span::styled(
+                    "Checking live state...",
+                    Style::default().fg(p.fg),
+                )));
+            } else {
+                lines.push(kv(
+                    "State Ledger",
+                    if rec.state_present { "present" } else { "uninitialized" },
+                    p,
+                ));
+                lines.push(kv(
+                    "Alma Process",
+                    if rec.alma_running_stale { "stale binary" } else { "current / inactive" },
+                    p,
+                ));
+                lines.push(kv(
+                    "zotero-cli Skill",
+                    if rec.zotero_skill_stale { "stale" } else { "in sync" },
+                    p,
+                ));
+                lines.push(kv(
+                    "Zotero Plugins",
+                    if rec.zotero_plugins_stale { "stale" } else { "in sync" },
+                    p,
+                ));
+                if !rec.shadowed_mise_bins.is_empty() {
+                    lines.push(kv("Shadowed Bins", &rec.shadowed_mise_bins.join(", "), p));
+                }
+                if rec.issues.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        format!("{}  Runtime reconciler state and live targets match.", app.glyphs.ok),
+                        Style::default().fg(p.ok),
+                    )));
+                } else {
+                    let col = if rec.status == "error" { p.error } else { p.warn };
+                    let icon = if rec.status == "error" { app.glyphs.err } else { app.glyphs.warn };
+                    for issue in &rec.issues {
+                        lines.push(Line::from(Span::styled(
+                            format!("{icon}  {issue}"),
+                            Style::default().fg(col),
+                        )));
+                    }
+                }
             }
 
             lines.push(Line::raw(""));

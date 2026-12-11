@@ -1,0 +1,36 @@
+{{- /*
+Pre-create private secret directories (0700) before apply using only static
+machine flags (zero $HOME lstat probes). Idempotent and hermetic.
+*/ -}}
+{{- $m := index .machines .machine -}}
+{{- $dirs := list -}}
+{{- if get $m "wg" | default false -}}
+{{-   $dirs = append $dirs ".local/share/dotfiles/wg" -}}
+{{- end -}}
+{{- if get $m "alma" | default false -}}
+{{-   $dirs = append $dirs ".local/share/dotfiles/alma" -}}
+{{-   $dirs = append $dirs ".config/dotfiles/alma" -}}
+{{- end -}}
+{{- if get $m "vpns" | default list -}}
+{{-   $dirs = append $dirs ".local/share/dotfiles/vpn" -}}
+{{- end -}}
+{{- if $dirs -}}
+#!/bin/sh
+# Pre-create 0700 dotfiles secret directories declared for machine {{ .machine }}.
+# dirs: {{ join "," $dirs }}
+set -eu
+{{-   range $rel := $dirs }}
+
+dir={{ joinPath $.chezmoi.homeDir $rel | squote }}
+if [ -L "$dir" ]; then
+    echo "masked-dirs: refusing symlink at $dir" >&2
+    exit 1
+fi
+if [ -e "$dir" ] && [ ! -d "$dir" ]; then
+    echo "masked-dirs: refusing non-directory at $dir" >&2
+    exit 1
+fi
+mkdir -p "$dir"
+chmod 0700 "$dir"
+{{-   end }}
+{{- end -}}

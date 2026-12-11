@@ -187,7 +187,6 @@ def _check_attr_sequence(component: str, *, is_dir: bool, full_path: str) -> Non
 
 def check_chezmoi_naming_and_scripts(tracked: list[tuple[str, str]]) -> None:
     checked_dirs: set[str] = set()
-    age_script_found = False
 
     for _mode, rel in tracked:
         parts = Path(rel).parts
@@ -197,12 +196,8 @@ def check_chezmoi_naming_and_scripts(tracked: list[tuple[str, str]]) -> None:
 
         if top == ".chezmoiscripts":
             name = parts[-1]
-            if not re.match(r"^run_(?:(?:once|onchange)_)?(?:(?:before|after)_)?[A-Za-z0-9._-]+$", name):
-                fail(f"{rel}: invalid .chezmoiscripts filename")
-            if "age-identity" in name:
-                age_script_found = True
-                if not name.startswith("run_onchange_before_"):
-                    fail(f"{rel}: age-identity fetcher must use run_onchange_before_ prefix")
+            if not re.match(r"^run_onchange_(?:before|after)_[A-Za-z0-9._-]+$", name):
+                fail(f"{rel}: .chezmoiscripts entry must use run_onchange_before_ or run_onchange_after_ prefix")
             continue
 
         if top in NON_CHEZMOI_TOP_DIRS or top.startswith("."):
@@ -219,8 +214,151 @@ def check_chezmoi_naming_and_scripts(tracked: list[tuple[str, str]]) -> None:
         # Check file component.
         _check_attr_sequence(parts[-1], is_dir=False, full_path=rel)
 
-    if not age_script_found:
-        fail(".chezmoiscripts/run_onchange_before_00-age-identity.sh.tmpl not found")
+
+def check_chezmoiscripts_surface() -> None:
+    """Invariant 2: Plane 1 keeps at most 2 pure-static run_onchange_ scripts."""
+    scripts_dir = ROOT / ".chezmoiscripts"
+    if not scripts_dir.is_dir():
+        fail(".chezmoiscripts directory missing")
+        return
+    scripts = sorted(p.name for p in scripts_dir.iterdir() if p.is_file() and not p.name.startswith("."))
+    if len(scripts) > 2:
+        fail(f".chezmoiscripts has {len(scripts)} scripts (max 2 allowed): {scripts}")
+    for name in scripts:
+        if not re.match(r"^run_onchange_(?:before|after)_[A-Za-z0-9._-]+$", name):
+            fail(f".chezmoiscripts/{name}: must match ^run_onchange_(before|after)_ (no bare run_before_/run_after_)")
+    for required in ("run_onchange_before_00-masked-dirs.sh.tmpl", "run_onchange_after_10-reconcile.sh.tmpl"):
+        if required not in scripts:
+            fail(f".chezmoiscripts/{required} missing")
+
+
+def check_hermetic_chezmoi_templates(tracked: list[tuple[str, str]]) -> None:
+    """Invariant 1: chezmoi templates must never probe $HOME runtime state (lookPath/output/stat)."""
+    tmpl_comment_re = re.compile(r"\{\{-?\s*/\*.*?\*/\s*-?\}\}", re.DOTALL)
+    tmpl_action_re = re.compile(r"\{\{.*?\}\}", re.DOTALL)
+    age_ignore_allow = re.compile(
+        r"^\{\{-?\s*if\s+not\s+\(stat\s+\(joinPath\s+\.chezmoi\.homeDir\s+\.secrets\.ageIdentity\)\)\s*-?\}\}$"
+    )
+
+    candidates: set[str] = set()
+    for _mode, rel in tracked:
+        if (
+            rel.endswith(".tmpl")
+            or rel in {".chezmoiignore", ".chezmoiexternal.toml"}
+            or rel.startswith(".chezmoitemplates/")
+        ):
+            candidates.add(rel)
+    scripts_dir = ROOT / ".chezmoiscripts"
+    if scripts_dir.is_dir():
+        for p in scripts_dir.iterdir():
+            if p.is_file():
+                candidates.add(p.relative_to(ROOT).as_posix())
+
+    for rel in sorted(candidates):
+        full = ROOT / rel
+        if not full.is_file():
+            continue
+        text = tmpl_comment_re.sub("", full.read_text(encoding="utf-8", errors="replace"))
+        for match in tmpl_action_re.finditer(text):
+            action = match.group(0)
+            if re.search(r"\blookPath\b", action):
+                fail(f"{rel}: forbidden runtime lookPath probe in chezmoi template: {action.strip()}")
+            if re.search(r"\boutput\b", action):
+                fail(f"{rel}: forbidden runtime output probe in chezmoi template: {action.strip()}")
+            if re.search(r"\b(?:stat|lstat|glob|include)\b", action) and any(
+                tok in action for tok in (".chezmoi.homeDir", "XDG_", "$HOME")
+            ):
+                if rel == ".chezmoiignore" and age_ignore_allow.match(action.strip()):
+                    continue
+                fail(f"{rel}: forbidden $HOME/XDG filesystem probe in chezmoi template: {action.strip()}")
+
+
+STATE_FILE_WRITERS: dict[str, tuple[str, ...]] = {
+    "downloads.lock.json": ("dot_local/libexec/dotfiles/executable_dotfiles-fetch",),
+    "reconcile-state.json": ("dot_local/libexec/dotfiles/reconcile/",),
+    "zotero-deferred": ("dot_local/libexec/dotfiles/reconcile/",),
+    "alma/enabled": ("cli/src/alma.rs",),
+}
+
+
+def check_single_writer_state_files(tracked: list[tuple[str, str]]) -> None:
+    """Invariant 3: Each runtime state file has a single authoritative writer module."""
+    write_re = re.compile(
+        r"\b(?:write_text|write_bytes|atomic_write_text|replace_file|save_state|fs::write|OpenOptions|"
+        r"unlink|remove_file|os\.replace)\b|open\([^)]*['\"][wa]"
+    )
+    comment_re = re.compile(r"^\s*(?:#|//|--)")
+
+    for _mode, rel in tracked:
+        if rel.startswith(("tests/", "docs/")) or rel.endswith((".md", ".age", ".toml", ".json")):
+            continue
+        full = ROOT / rel
+        if not full.is_file():
+            continue
+        try:
+            lines = full.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        for fname, allowed_prefixes in STATE_FILE_WRITERS.items():
+            if any(rel == pref or rel.startswith(pref) for pref in allowed_prefixes):
+                continue
+            for idx, line in enumerate(lines):
+                if rel.endswith(".rs") and line.strip() == "#[cfg(test)]":
+                    break
+                if comment_re.match(line) or fname not in line:
+                    continue
+                window = "\n".join(lines[max(0, idx - 2) : min(len(lines), idx + 4)])
+                if write_re.search(window):
+                    fail(
+                        f"{rel}:{idx + 1}: unauthorized write/delete of state file {fname!r} "
+                        f"(single writer: {list(allowed_prefixes)})"
+                    )
+
+
+def check_sandbox_wrapper_isolation(
+    tracked: list[tuple[str, str]],
+    tools: dict,
+    downloads: dict,
+    mise_catalog: dict,
+) -> None:
+    """Invariant 4: Sandboxed wrappers in dot_local/bin/ must never expose raw bins in fetch/mise/pixi."""
+    sandbox_cmds: set[str] = set()
+    for _mode, rel in tracked:
+        if not rel.startswith("dot_local/bin/executable_"):
+            continue
+        name = Path(rel).name.removeprefix("executable_")
+        text = (ROOT / rel).read_text(encoding="utf-8", errors="replace")
+        if any(tok in text for tok in ("-sandbox", "bwrap", "agent-jail")):
+            sandbox_cmds.add(name)
+
+    dl_catalog = downloads.get("downloads", {})
+    dl_bins: set[str] = set()
+    for dl_id, spec in dl_catalog.items():
+        raw_bin = spec.get("bin") or []
+        names = list(raw_bin.keys()) if isinstance(raw_bin, dict) else [Path(p).name for p in raw_bin]
+        for bname in names:
+            dl_bins.add(bname)
+            if bname in sandbox_cmds:
+                fail(
+                    f"downloads.{dl_id}.bin exposes {bname!r} on PATH, bypassing sandbox wrapper dot_local/bin/executable_{bname}"
+                )
+
+    mise_bins: set[str] = set()
+    for tool_id, spec in mise_catalog.items():
+        bname = str(spec.get("bin") or tool_id)
+        mise_bins.add(bname)
+        if tool_id in sandbox_cmds or bname in sandbox_cmds:
+            fail(f"mise.{tool_id} exposes sandbox-wrapped command {bname!r}")
+
+    for pkg_id, spec in (tools.get("packages") or {}).items():
+        exposed = [pkg_id, *(spec.get("exposed") or [])]
+        for bname in exposed:
+            if bname in sandbox_cmds:
+                fail(f"tools.packages.{pkg_id} exposes sandbox-wrapped command {bname!r}")
+
+    overlap = sorted(dl_bins & mise_bins)
+    if overlap:
+        fail(f"command(s) declared in both downloads.toml and mise.toml (PATH shadow conflict): {overlap}")
 
 
 FORBIDDEN_TRACKED_ALMA_PREFIXES = (
@@ -354,12 +492,18 @@ def _lint_script_by_shebang(rel: str, full: Path, shellcheck_bin: str | None) ->
 
 
 def check_dot_local_scripts(tracked: list[tuple[str, str]]) -> None:
-    """Syntax-check and shellcheck every executable_* user script under dot_local/ automatically."""
+    """Syntax-check and shellcheck every executable_* user script and reconcile module under dot_local/."""
     shellcheck_bin = shutil.which("shellcheck")
     for _mode, rel in tracked:
         if not rel.startswith(("dot_local/bin/", "dot_local/libexec/")):
             continue
         name = Path(rel).name
+        if rel.startswith("dot_local/libexec/dotfiles/reconcile/") and name.endswith(".py"):
+            try:
+                ast.parse((ROOT / rel).read_text(encoding="utf-8"), filename=rel)
+            except SyntaxError as exc:
+                fail(f"{rel}: python syntax error: {exc}")
+            continue
         if not name.startswith("executable_") or name.endswith(".tmpl"):
             continue
         _lint_script_by_shebang(rel, ROOT / rel, shellcheck_bin)
@@ -693,8 +837,10 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
             if dl_id not in dl_catalog:
                 fail(f"bundles.{b_name}: unknown download {dl_id!r}")
     for dl_id, dl_spec in dl_catalog.items():
-        if not any(k in dl_spec for k in ("github", "url", "manifest")):
-            fail(f"downloads.{dl_id}: missing source (github, url, or manifest)")
+        if "manifest" in dl_spec:
+            fail(f"downloads.{dl_id}: legacy manifest source was retired; use mise or github/url")
+        if not any(k in dl_spec for k in ("github", "url")):
+            fail(f"downloads.{dl_id}: missing source (github or url)")
         if dl_spec.get("extract") is False and not dl_spec.get("filename"):
             fail(f"downloads.{dl_id}: extract=false requires filename")
         if "verify" in dl_spec:
@@ -949,10 +1095,15 @@ def main() -> int:
     machines = tomllib.loads((ROOT / ".chezmoidata/machines.toml").read_text(encoding="utf-8"))["machines"]
     tools = tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text(encoding="utf-8"))
     downloads = tomllib.loads((ROOT / ".chezmoidata/downloads.toml").read_text(encoding="utf-8"))
+    mise_catalog = tomllib.loads((ROOT / ".chezmoidata/mise.toml").read_text(encoding="utf-8")).get("mise", {})
     vpns = tomllib.loads((ROOT / ".chezmoidata/vpns.toml").read_text(encoding="utf-8")).get("vpns", {})
 
     check_no_nested_chezmoidata()
     check_chezmoi_naming_and_scripts(tracked)
+    check_chezmoiscripts_surface()
+    check_hermetic_chezmoi_templates(tracked)
+    check_single_writer_state_files(tracked)
+    check_sandbox_wrapper_isolation(tracked, tools, downloads, mise_catalog)
     check_encrypted_files_and_policy(tracked, policy)
     check_system_invariants(tracked, machines, tools["bundles"])
     check_systemd_unit_compatibility(tracked, machines)

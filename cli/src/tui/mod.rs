@@ -501,11 +501,11 @@ fn handle_key(
             }
         }
         KeyCode::Char('S') if app.tab == Tab::Tools => {
-            let helper = home_dir().join(".local/libexec/dotfiles/agent-skills.sh");
+            let helper = home_dir().join(".local/libexec/dotfiles/dotfiles-reconcile");
             app.pending_action = Some(PendingAction::RunCommand {
                 label: "agent skills".to_string(),
                 prog: helper.to_string_lossy().into_owned(),
-                args: vec![],
+                args: vec!["skills".to_string()],
                 pause: PauseMode::Always,
             });
         }

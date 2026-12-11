@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import tomllib
@@ -221,21 +222,58 @@ command = "echo custom-global-up"
         in_dev = "dev" in entry["bundles"]
         in_desktop = "desktop" in entry["bundles"]
         assert (".config/herdr/config.toml" in managed) == in_dev, machine
-        assert (".local/bin/herdr" in managed) == in_dev, machine
+        assert ".local/bin/herdr" not in managed, machine
         assert (".local/libexec/dotfiles/herdr-nav-plugin/herdr-plugin.toml" in managed) == in_dev, machine
         assert (".local/libexec/dotfiles/herdr-nav-plugin/nav.sh" in managed) == in_dev, machine
         assert (".local/libexec/dotfiles/herdr-nav-plugin/scrollback.sh" in managed) == in_dev, machine
         assert (".local/libexec/dotfiles/herdr-scrollback-pager" in managed) == in_dev, machine
         assert (".config/kitty/dotfiles_bridge.py" in managed) == in_desktop, machine
 
-    # ~/.local/bin/herdr symlinks to the mise-managed binary so `herdr machine add`
-    # discovers it over non-interactive SSH without duplicating an unmanaged copy.
-    config.write_text('[data]\nmachine = "workstation"\ntheme = "rose-pine"\n')
+    # ~/.local/bin/herdr symlink and plugin link are dynamically managed by dotfiles-reconcile
+    # via `mise which herdr` (so non-interactive SSH discovers herdr without static template assumptions).
+    herdr_install_bin = home / ".local/share/mise/installs/github-herdrdev-herdr/0.9.9/herdr"
+    herdr_install_bin.parent.mkdir(parents=True, exist_ok=True)
+    herdr_plugin_log = base / "herdr-plugin.log"
+    herdr_install_bin.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{herdr_plugin_log}"\n', encoding="utf-8")
+    herdr_install_bin.chmod(0o755)
+    mise_stub_dir = base / "mise-herdr-stub"
+    mise_stub_dir.mkdir()
+    (mise_stub_dir / "mise").write_text(
+        f'#!/bin/sh\nif [ "$1" = "which" ] && [ "$2" = "herdr" ]; then echo "{herdr_install_bin}"; exit 0; fi\nexit 1\n',
+        encoding="utf-8",
+    )
+    (mise_stub_dir / "mise").chmod(0o755)
+    plugin_src_dir = home / ".local/libexec/dotfiles/herdr-nav-plugin"
+    plugin_src_dir.mkdir(parents=True, exist_ok=True)
+    (plugin_src_dir / "herdr-plugin.toml").write_text('name = "herdr-nav"\n', encoding="utf-8")
+    herdr_rec_cfg = base / "reconcile-herdr.json"
+    herdr_rec_cfg.write_text(json.dumps({"machine": "workstation", "bundles": ["dev"]}), encoding="utf-8")
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"),
+            "--trigger",
+            "mise",
+            "--tool",
+            "herdr",
+            "--config",
+            str(herdr_rec_cfg),
+        ],
+        env={
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "PATH": f"{mise_stub_dir}:/usr/bin:/bin",
+        },
+        check=True,
+    )
     herdr_link = home / ".local/bin/herdr"
-    herdr_link.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(command + ["apply", "--exclude", "scripts", "--force", str(herdr_link)], check=True)
     assert herdr_link.is_symlink(), herdr_link
-    assert os.readlink(herdr_link) == "../share/mise/installs/github-herdrdev-herdr/latest/herdr", os.readlink(herdr_link)
+    assert herdr_link.resolve() == herdr_install_bin.resolve(), os.readlink(herdr_link)
+    assert f"plugin link {plugin_src_dir}" in herdr_plugin_log.read_text(encoding="utf-8")
+    herdr_link.unlink()
 
     # Exercise theme reload without contacting a user's running Herdr server.
     stubs = base / "bin"
@@ -436,9 +474,8 @@ printf 'UNWRAPPED:%s\\n' "${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}" >> "$HELPER_LOG"
     )
     assert helper_log.read_text().splitlines() == ["HERDR:pane focus --pane w1:p2 --direction up"]
 
-    # Validate the real herdr-plugin.toml manifest via `herdr plugin link` in an isolated HOME,
-    # and confirm run_after_93-herdr-plugins.sh.tmpl renders empty once linked so `chezmoi verify`
-    # and `dotfiles doctor` report zero drift.
+    # Validate the real herdr-plugin.toml manifest via `dotfiles-reconcile` + `herdr plugin link`
+    # in an isolated HOME, confirming idempotent convergence and self-healing on drifted plugins.json.
     if herdr_check_bin:
         plug_home = base / "plug-home"
         plug_dir = plug_home / ".local/libexec/dotfiles/herdr-nav-plugin"
@@ -448,50 +485,67 @@ printf 'UNWRAPPED:%s\\n' "${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}" >> "$HELPER_LOG"
         shutil.copyfile(ROOT / "dot_local/libexec/dotfiles/herdr-nav-plugin/executable_scrollback.sh", plug_dir / "scrollback.sh")
         (plug_dir / "nav.sh").chmod(0o755)
         (plug_dir / "scrollback.sh").chmod(0o755)
-        iso_env = {"HOME": str(plug_home), "XDG_CONFIG_HOME": str(plug_home / ".config"), "PATH": os.environ["PATH"]}
+        iso_env = {
+            "HOME": str(plug_home),
+            "XDG_CONFIG_HOME": str(plug_home / ".config"),
+            "XDG_STATE_HOME": str(plug_home / ".local/state"),
+            "XDG_DATA_HOME": str(plug_home / ".local/share"),
+            "PATH": os.environ["PATH"],
+        }
         plug_cfg = base / "plug-chezmoi.toml"
         plug_cfg.write_text('[data]\nmachine = "workstation"\ntheme = "rose-pine"\n')
         plug_cz = ["chezmoi", "--source", str(ROOT), "--destination", str(plug_home),
                    "--config", str(plug_cfg), "--persistent-state", str(base / "plug-state.boltdb")]
-        hook_tmpl = str(ROOT / ".chezmoiscripts/run_after_93-herdr-plugins.sh.tmpl")
-
-        # Before linking: template renders the link script.
-        before_render = subprocess.check_output(
-            plug_cz + ["execute-template", "--file", hook_tmpl], env=iso_env, text=True
+        plug_rec_cfg = plug_home / ".config/dotfiles/reconcile.json"
+        plug_rec_cfg.parent.mkdir(parents=True, exist_ok=True)
+        plug_rec_cfg.write_text(
+            subprocess.check_output(
+                plug_cz + ["execute-template", "--file", str(ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl")],
+                env=iso_env,
+                text=True,
+            ),
+            encoding="utf-8",
         )
-        assert "herdr plugin link" in before_render, before_render
+        reconcile_script = str(ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile")
 
-        subprocess.run([herdr_check_bin, "plugin", "link", str(plug_dir)], env=iso_env, check=True, capture_output=True)
-        subprocess.run([herdr_check_bin, "plugin", "link", str(plug_dir)], env=iso_env, check=True, capture_output=True)
+        def run_herdr_rec(*extra_args):
+            res = subprocess.run(
+                [sys.executable, "-B", reconcile_script, "--trigger", "mise", "--tool", "herdr", "--config", str(plug_rec_cfg), "--json", *extra_args],
+                env=iso_env,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            return json.loads(res.stdout)
 
-        # After linking: template renders empty, and chezmoi status reports no pending 93-herdr-plugins.sh.
-        after_render = subprocess.check_output(
-            plug_cz + ["execute-template", "--file", hook_tmpl], env=iso_env, text=True
-        )
-        assert after_render.strip() == "", f"expected empty script once linked, got:\n{after_render}"
+        # Before linking: dry-run plans plugin link.
+        before_plan = run_herdr_rec("--dry-run")
+        assert any("herdr plugin link" in a for a in before_plan["actions"]), before_plan
+
+        # Real run links the plugin cleanly and converges to zero actions on second run.
+        linked_out = run_herdr_rec()
+        assert any("linked herdr navigation plugin" in a for a in linked_out["actions"]), linked_out
+        noop_out = run_herdr_rec()
+        assert not any("herdr" in a and "plugin" in a for a in noop_out["actions"]), noop_out
         status_out = subprocess.check_output(
             plug_cz + ["status", "--include", "scripts"], env=iso_env, text=True
         )
         assert "93-herdr-plugins.sh" not in status_out, status_out
 
-        # Stale registry (disabled or drifted panes) re-arms self-healing.
+        # Stale registry (disabled or drifted panes) triggers self-healing re-link.
         reg_path = plug_home / ".config/herdr/plugins.json"
         reg_orig = reg_path.read_text()
         reg_data = json.loads(reg_orig)
         reg_data[0]["enabled"] = False
         reg_path.write_text(json.dumps(reg_data))
-        stale_render = subprocess.check_output(
-            plug_cz + ["execute-template", "--file", hook_tmpl], env=iso_env, text=True
-        )
-        assert "herdr plugin link" in stale_render, stale_render
+        stale_plan = run_herdr_rec("--dry-run")
+        assert any("herdr plugin link" in a for a in stale_plan["actions"]), stale_plan
 
         reg_data = json.loads(reg_orig)
         reg_data[0]["panes"][0]["placement"] = "popup"
         reg_path.write_text(json.dumps(reg_data))
-        stale_pane_render = subprocess.check_output(
-            plug_cz + ["execute-template", "--file", hook_tmpl], env=iso_env, text=True
-        )
-        assert "herdr plugin link" in stale_pane_render, stale_pane_render
+        stale_pane_plan = run_herdr_rec("--dry-run")
+        assert any("herdr plugin link" in a for a in stale_pane_plan["actions"]), stale_pane_plan
 
     # Scrollback action captures scrollback, opens a native overlay plugin pane,
     # cleans up on open failure, and guards against nested scrollback overlays.

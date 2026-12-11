@@ -67,10 +67,28 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         assert starship_cfg.get("python", {}).get("detect_files") == [], starship_cfg.get("python")
         assert starship_cfg.get("python", {}).get("detect_extensions") == [], starship_cfg.get("python")
         json.loads(entries[".config/dotfiles/policy.json"]["contents"])
+        rec_cfg = json.loads(entries[".config/dotfiles/reconcile.json"]["contents"])
+        assert rec_cfg["machine"] == machine, f"reconcile.json machine mismatch on {machine}"
         if ".config/mise/config.toml" in entries:
-            tomllib.loads(entries[".config/mise/config.toml"]["contents"])
+            mise_cfg = tomllib.loads(entries[".config/mise/config.toml"]["contents"])
+            tools_tbl = mise_cfg.get("tools", {})
+            for hook_tool, mise_key in (
+                ("dotfiles-cli", "github:xiaosq2000/dotfiles"),
+                ("pnpm", "pnpm"),
+                ("zotero-mcp-server", "pipx:zotero-mcp-server"),
+                ("herdr", "github:herdrdev/herdr"),
+            ):
+                if mise_key in tools_tbl:
+                    spec = tools_tbl[mise_key]
+                    assert isinstance(spec, dict) and f"--tool {hook_tool}" in spec.get("postinstall", ""), (
+                        machine,
+                        hook_tool,
+                        spec,
+                    )
         else:
             assert machine == "container", f"unexpected missing mise config on {machine}"
+        script_entries = [p for p, e in entries.items() if e["type"] == "script"]
+        assert len(script_entries) <= 2, f"{machine}: unexpected script count {script_entries}"
 
     # Render every theme variant on the fullest machine and check modify_*.tmpl scripts.
     for theme in sorted(themes):

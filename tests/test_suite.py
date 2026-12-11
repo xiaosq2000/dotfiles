@@ -38,6 +38,8 @@ class UnitChecks(unittest.TestCase):
         for tool_id, spec in catalog.items():
             self.assertIsInstance(spec.get("tool"), str, f"{tool_id} missing tool string")
             self.assertTrue(spec["tool"].strip(), f"{tool_id} has empty tool string")
+            if "reconcile_on_change" in spec:
+                self.assertIsInstance(spec["reconcile_on_change"], bool, f"{tool_id}.reconcile_on_change must be bool")
         for bundle_name, bundle in bundles.items():
             for tool_id in bundle.get("mise", []):
                 self.assertIn(tool_id, catalog, f"bundle {bundle_name} selects unknown mise tool {tool_id}")
@@ -111,6 +113,9 @@ class UnitChecks(unittest.TestCase):
     def test_upgrade_toolchain(self):
         _run_script([sys.executable, str(TESTS / "check_upgrade.py")])
 
+    def test_reconcile_engine(self):
+        _run_script([sys.executable, str(TESTS / "check_reconcile.py")])
+
     def test_zotero_pmlr(self):
         _run_script([sys.executable, str(TESTS / "check_zotero_pmlr.py")])
 
@@ -164,8 +169,26 @@ class ChezmoiChecks(unittest.TestCase):
         _run_script([sys.executable, str(TESTS / "check_render.py")])
 
     def test_system_files_manifest_prune_guardrails(self):
+        reconcile_bin = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"
+        rec_tmpl = ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl"
+
+        def render_sys_cfg(dest: Path, machine: str, system_policy: dict) -> Path:
+            override = {"machine": machine, "system_policy": system_policy}
+            raw = subprocess.check_output(
+                [
+                    "chezmoi", "--source", str(ROOT), "--no-tty",
+                    "--override-data", json.dumps(override),
+                    "execute-template", "--file", str(rec_tmpl),
+                ],
+                text=True,
+            )
+            dest.write_text(raw, encoding="utf-8")
+            return dest
+
         with tempfile.TemporaryDirectory(prefix="dotfiles-sysprune-") as tmp:
             root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
             allowed_dir = root / "allowed"
             blocked_dir = root / "blocked"
             allowed_dir.mkdir()
@@ -186,150 +209,59 @@ class ChezmoiChecks(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            override = {
-                "machine": "workstation",
-                "system_policy": {
+            base_env = {
+                **os.environ,
+                "HOME": str(home),
+                "XDG_CONFIG_HOME": str(home / ".config"),
+                "XDG_STATE_HOME": str(home / ".local/state"),
+                "XDG_DATA_HOME": str(home / ".local/share"),
+            }
+
+            cfg_prune = render_sys_cfg(
+                root / "rec-prune.json",
+                "workstation",
+                {
                     "manifest_path": str(manifest),
                     "allowed_prune_prefixes": [f"{allowed_dir}/"],
                     "superseded_files": [],
                 },
-            }
-            rendered = subprocess.check_output(
-                [
-                    "chezmoi", "--source", str(ROOT), "--no-tty",
-                    "--override-data", json.dumps(override),
-                    "execute-template", "--file",
-                    str(ROOT / ".chezmoiscripts/run_after_80-system-files.sh.tmpl"),
-                ],
-                text=True,
             )
-            subprocess.run(["sh", "-n"], input=rendered, text=True, check=True)
-            subprocess.run(["shellcheck", "--severity=warning", "-"], input=rendered, text=True, check=True)
-            self.assertIn(f"sudo -n rm -f '{safe_stale}'", rendered)
-            self.assertNotIn(str(unsafe_file), rendered)
-            self.assertNotIn("keep.conf", rendered)
+            dry_prune = subprocess.run(
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_prune), "--dry-run", "--json"],
+                env=base_env,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            dry_actions = json.loads(dry_prune.stdout)["actions"]
+            self.assertIn(f"remove {safe_stale}", dry_actions)
+            self.assertFalse(any("keep.conf" in a for a in dry_actions), dry_actions)
 
-            # DOTFILES_SKIP_SYSTEM=1 must exit 0 without modifying files.
+            # DOTFILES_SKIP_SYSTEM=1 must exit 0 (deferred) without modifying files.
             skip_res = subprocess.run(
-                ["sh", "-s"],
-                input=rendered,
-                env={**os.environ, "DOTFILES_SKIP_SYSTEM": "1"},
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_prune), "--json"],
+                env={**base_env, "DOTFILES_SKIP_SYSTEM": "1"},
                 text=True,
                 capture_output=True,
                 check=False,
             )
             self.assertEqual(skip_res.returncode, 0, skip_res.stderr)
+            self.assertEqual(json.loads(skip_res.stdout)["status"], "deferred")
             self.assertTrue(safe_stale.exists())
 
-            # Retiring a loopback sshd policy drop-in when no desired sshd policy remains must
-            # disable the listener rather than enabling an unrestricted default sshd/ssh.socket.
-            retired_sshd_dir = root / "etc/ssh/sshd_config.d"
-            retired_sshd_dir.mkdir(parents=True)
-            retired_sshd = retired_sshd_dir / "10-dotfiles-loopback.conf"
-            retired_sshd.write_text("ListenAddress 127.0.0.1:22\n", encoding="utf-8")
-            retire_manifest = root / "managed-system-files-retire"
-            retire_manifest.write_text(
-                f"# Managed by dotfiles (chezmoi system/)\n{retired_sshd}\n",
-                encoding="utf-8",
-            )
-            retire_override = {
-                "machine": "workstation",
-                "system_policy": {
-                    "manifest_path": str(retire_manifest),
-                    "allowed_prune_prefixes": [f"{retired_sshd_dir}/"],
-                    "superseded_files": [],
-                    "test_root_prefix": str(root),
-                },
-            }
-            retire_rendered = subprocess.check_output(
-                [
-                    "chezmoi", "--source", str(ROOT), "--no-tty",
-                    "--override-data", json.dumps(retire_override),
-                    "execute-template", "--file",
-                    str(ROOT / ".chezmoiscripts/run_after_80-system-files.sh.tmpl"),
-                ],
-                text=True,
-            )
-            subprocess.run(["sh", "-n"], input=retire_rendered, text=True, check=True)
-            subprocess.run(["shellcheck", "--severity=warning", "-"], input=retire_rendered, text=True, check=True)
-            self.assertIn("disabled retired dotfiles ssh listener", retire_rendered)
-            self.assertIn("systemctl disable --now", retire_rendered)
-            for ssh_enable in (
-                "systemctl enable --now ssh.socket",
-                "systemctl enable --now sshd.socket",
-                "systemctl enable --now ssh.service",
-                "systemctl enable --now sshd.service",
-            ):
-                self.assertNotIn(ssh_enable, retire_rendered)
-
-            # Activating laptop loopback sshd policy must run `sshd -t` preflight and reload
-            # socket/service without triggering the retire branch.
-            laptop_override = {
-                "machine": "laptop",
-                "system_policy": {
-                    "manifest_path": str(root / "empty-laptop-manifest"),
-                    "allowed_prune_prefixes": [],
-                    "superseded_files": [],
-                    "test_root_prefix": str(root),
-                },
-            }
-            laptop_rendered = subprocess.check_output(
-                [
-                    "chezmoi", "--source", str(ROOT), "--no-tty",
-                    "--override-data", json.dumps(laptop_override),
-                    "execute-template", "--file",
-                    str(ROOT / ".chezmoiscripts/run_after_80-system-files.sh.tmpl"),
-                ],
-                text=True,
-            )
-            subprocess.run(["sh", "-n"], input=laptop_rendered, text=True, check=True)
-            subprocess.run(["shellcheck", "--severity=warning", "-"], input=laptop_rendered, text=True, check=True)
-            self.assertIn('sudo -n "$SSHD_BIN" -t', laptop_rendered)
-            self.assertIn("systemctl enable --now ssh.socket", laptop_rendered)
-            self.assertNotIn("disabled retired dotfiles ssh listener", laptop_rendered)
-
-            # Verify laptop manifest includes deterministic `# logind-sha256:` matching doctor.rs,
-            # Verify the pending manifest is written after file installation and BEFORE
-            # `systemctl daemon-reload` / `SIGHUP` so a daemon-reload or HUP failure still
-            # preserves ownership and triggers HUP retry on the next run.
-            self.assertIn("DOTFILES_PENDING_MANIFEST_EOF", laptop_rendered)
-            self.assertIn("# logind-sha256: pending\n", laptop_rendered)
-            self.assertLess(
-                laptop_rendered.index("DOTFILES_PENDING_MANIFEST_EOF"),
-                laptop_rendered.index("sudo -n systemctl daemon-reload"),
-            )
-
-            # Live mid-run crash test: execute laptop_rendered up to a failing `systemctl daemon-reload`,
-            # confirm 10-dotfiles-lid.conf was recorded immediately in the manifest with pending HUP,
-            # then deselect laptop (render workstation) and verify 10-dotfiles-lid.conf is pruned + HUPed.
+            # Reusable stub root + sudo harness for live system domain execution.
             crash_root = root / "crash-root"
             crash_stub = root / "crash-stub-bin"
             crash_root.mkdir()
             crash_stub.mkdir()
-            crash_manifest = root / "crash-laptop-manifest"
-            crash_laptop_override = {
-                "machine": "laptop",
-                "system_policy": {
-                    "manifest_path": str(crash_manifest),
-                    "allowed_prune_prefixes": [],
-                    "superseded_files": [],
-                    "test_root_prefix": str(crash_root),
-                },
-            }
-            crash_rendered = subprocess.check_output(
-                [
-                    "chezmoi", "--source", str(ROOT), "--no-tty",
-                    "--override-data", json.dumps(crash_laptop_override),
-                    "execute-template", "--file",
-                    str(ROOT / ".chezmoiscripts/run_after_80-system-files.sh.tmpl"),
-                ],
-                text=True,
-            )
+            sc_log = root / "sys-systemctl.log"
+            sshd_log = root / "sys-sshd.log"
             real_install = shutil.which("install") or "/usr/bin/install"
             real_rm = shutil.which("rm") or "/bin/rm"
             real_rmdir = shutil.which("rmdir") or "/bin/rmdir"
             real_mktemp = shutil.which("mktemp") or "/usr/bin/mktemp"
             real_mv = shutil.which("mv") or "/bin/mv"
+
             (crash_stub / "sudo").write_text(
                 "#!/bin/sh\n"
                 'if [ "$1" = "-n" ]; then shift; fi\n'
@@ -404,6 +336,7 @@ class ChezmoiChecks(unittest.TestCase):
                 '    esac\n'
                 '    ;;\n'
                 '  */sshd|sshd)\n'
+                f'    printf "%s\\n" "$*" >> {str(sshd_log)!r}\n'
                 '    if [ "${2:-}" = "-t" ]; then exit 0; fi\n'
                 '    echo "unexpected sudo sshd command: $*" >&2; exit 99 ;;\n'
                 '  *)\n'
@@ -412,15 +345,13 @@ class ChezmoiChecks(unittest.TestCase):
                 encoding="utf-8",
             )
             (crash_stub / "sudo").chmod(0o755)
-            for noop_cmd in ("apt-get", "dnf", "pacman", "zypper", "nmcli", "keyd", "keyd.rvaiya"):
+            for noop_cmd in ("apt-get", "dnf", "pacman", "zypper", "nmcli", "keyd", "keyd.rvaiya", "sysctl", "udevadm"):
                 (crash_stub / noop_cmd).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
                 (crash_stub / noop_cmd).chmod(0o755)
             (crash_stub / "dpkg-query").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
             (crash_stub / "dpkg-query").chmod(0o755)
-            (crash_stub / "sysctl").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            (crash_stub / "sysctl").chmod(0o755)
-            (crash_stub / "udevadm").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            (crash_stub / "udevadm").chmod(0o755)
+            (crash_stub / "sshd").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (crash_stub / "sshd").chmod(0o755)
             (crash_stub / "cc").write_text(
                 '#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do\n'
                 '  if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi\n'
@@ -428,15 +359,29 @@ class ChezmoiChecks(unittest.TestCase):
                 encoding="utf-8",
             )
             (crash_stub / "cc").chmod(0o755)
+            crash_env = {**base_env, "PATH": f"{crash_stub}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+            # 1) Mid-run daemon-reload crash: 10-dotfiles-lid.conf is installed and recorded
+            #    with `# logind-sha256: pending` BEFORE systemctl daemon-reload fails.
             (crash_stub / "systemctl").write_text(
-                '#!/bin/sh\nif [ "$1" = "daemon-reload" ]; then exit 1; fi\nexit 0\n',
+                f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {str(sc_log)!r}\n"
+                'if [ "$1" = "daemon-reload" ]; then exit 1; fi\nexit 0\n',
                 encoding="utf-8",
             )
             (crash_stub / "systemctl").chmod(0o755)
-            crash_env = {**os.environ, "PATH": f"{crash_stub}{os.pathsep}{os.environ.get('PATH', '')}"}
+            crash_manifest = root / "crash-laptop-manifest"
+            cfg_crash = render_sys_cfg(
+                root / "rec-crash.json",
+                "laptop",
+                {
+                    "manifest_path": str(crash_manifest),
+                    "allowed_prune_prefixes": [],
+                    "superseded_files": [],
+                    "test_root_prefix": str(crash_root),
+                },
+            )
             crash_run = subprocess.run(
-                ["sh", "-s"],
-                input=crash_rendered,
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_crash), "--no-initramfs"],
                 env=crash_env,
                 text=True,
                 capture_output=True,
@@ -448,169 +393,94 @@ class ChezmoiChecks(unittest.TestCase):
             self.assertIn("# logind-sha256: pending\n", crash_manifest_txt)
             self.assertIn("/etc/systemd/logind.conf.d/10-dotfiles-lid.conf\n", crash_manifest_txt)
 
-            deselect_override = {
-                "machine": "workstation",
-                "system_policy": {
-                    "manifest_path": str(crash_manifest),
-                    "allowed_prune_prefixes": ["/etc/systemd/logind.conf.d/"],
-                    "superseded_files": [],
-                    "test_root_prefix": str(crash_root),
-                },
-            }
-            deselect_rendered = subprocess.check_output(
-                [
-                    "chezmoi", "--source", str(ROOT), "--no-tty",
-                    "--override-data", json.dumps(deselect_override),
-                    "execute-template", "--file",
-                    str(ROOT / ".chezmoiscripts/run_after_80-system-files.sh.tmpl"),
-                ],
-                text=True,
-            )
-            subprocess.run(["sh", "-n"], input=deselect_rendered, text=True, check=True)
-            subprocess.run(["shellcheck", "--severity=warning", "-"], input=deselect_rendered, text=True, check=True)
-            self.assertIn("sudo -n mv -fT", deselect_rendered)
-            self.assertIn("sudo -n rm -f '/etc/systemd/logind.conf.d/10-dotfiles-lid.conf'", deselect_rendered)
-            self.assertIn("DOTFILES_PENDING_MANIFEST_EOF", deselect_rendered)
-            self.assertIn("sudo -n systemctl kill --kill-who=main -s HUP systemd-logind.service", deselect_rendered)
-
-            # Execute deselection live against crash_root and verify removal, HUP, and converged manifest.
-            deselect_sc_log = root / "deselect-systemctl.log"
+            # 2) Succeeding laptop run completes HUP, runs sshd -t, enables ssh.socket, and writes final logind sha256.
+            sc_log.write_text("", encoding="utf-8")
+            sshd_log.write_text("", encoding="utf-8")
             (crash_stub / "systemctl").write_text(
-                "#!/bin/sh\n"
-                f"printf '%s\\n' \"$*\" >> {str(deselect_sc_log)!r}\n"
+                f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {str(sc_log)!r}\n"
+                'if [ "$1" = "list-unit-files" ] && [ "$2" = "ssh.socket" ]; then echo "ssh.socket enabled"; exit 0; fi\n'
                 'if [ "$1" = "is-active" ] && [ "$2" = "--quiet" ] && [ "$3" = "systemd-logind.service" ]; then exit 0; fi\n'
                 'if [ "$1" = "is-active" ]; then exit 3; fi\n'
                 "exit 0\n",
                 encoding="utf-8",
             )
             (crash_stub / "systemctl").chmod(0o755)
-            deselect_exec_script = (
-                deselect_rendered
-                .replace(
-                    "[ -f '/etc/systemd/logind.conf.d/10-dotfiles-lid.conf' ] || [ -L '/etc/systemd/logind.conf.d/10-dotfiles-lid.conf' ]",
-                    f"[ -f '{crash_root}/etc/systemd/logind.conf.d/10-dotfiles-lid.conf' ] || [ -L '{crash_root}/etc/systemd/logind.conf.d/10-dotfiles-lid.conf' ]",
-                )
-                .replace(
-                    "[ -d '/etc/systemd/logind.conf.d' ]",
-                    f"[ -d '{crash_root}/etc/systemd/logind.conf.d' ]",
-                )
+            ok_laptop = subprocess.run(
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_crash), "--no-initramfs"],
+                env=crash_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(ok_laptop.returncode, 0, ok_laptop.stderr)
+            sc_laptop = sc_log.read_text(encoding="utf-8")
+            self.assertIn("kill --kill-who=main -s HUP systemd-logind.service", sc_laptop)
+            lid_bytes = (ROOT / "system/laptop/etc/systemd/logind.conf.d/10-dotfiles-lid.conf").read_bytes()
+            lid_part = f"/etc/systemd/logind.conf.d/10-dotfiles-lid.conf={hashlib.sha256(lid_bytes).hexdigest()}"
+            expected_logind_sha = hashlib.sha256(lid_part.encode()).hexdigest()
+            self.assertIn(f"# logind-sha256: {expected_logind_sha}\n", crash_manifest.read_text(encoding="utf-8"))
+
+            # Verify sshd activation on fresh laptop root runs `sshd -t` and enables `ssh.socket`.
+            sc_log.write_text("", encoding="utf-8")
+            sshd_log.write_text("", encoding="utf-8")
+            fresh_lap_root = root / "fresh-lap-root"
+            fresh_lap_root.mkdir()
+            # Point sudo root to fresh_lap_root by testing directly against crash_root after removing sshd drop-in.
+            (crash_root / "etc/ssh/sshd_config.d/10-dotfiles-loopback.conf").unlink()
+            act_run = subprocess.run(
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_crash), "--no-initramfs"],
+                env=crash_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(act_run.returncode, 0, act_run.stderr)
+            self.assertIn("-t", sshd_log.read_text(encoding="utf-8"))
+            self.assertIn("enable --now ssh.socket", sc_log.read_text(encoding="utf-8"))
+
+            # 3) Deselecting laptop (rendering workstation) prunes 10-dotfiles-lid.conf + retires ssh listener + sends HUP.
+            sc_log.write_text("", encoding="utf-8")
+            (crash_stub / "systemctl").write_text(
+                f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {str(sc_log)!r}\n"
+                'if [ "$1" = "is-active" ] && [ "$2" = "--quiet" ] && [ "$3" = "systemd-logind.service" ]; then exit 0; fi\n'
+                'if [ "$1" = "is-enabled" ] && [ "$2" = "--quiet" ] && [ "$3" = "ssh.socket" ]; then exit 0; fi\n'
+                'if [ "$1" = "is-active" ]; then exit 3; fi\n'
+                'if [ "$1" = "is-enabled" ]; then exit 1; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (crash_stub / "systemctl").chmod(0o755)
+            cfg_deselect = render_sys_cfg(
+                root / "rec-deselect.json",
+                "workstation",
+                {
+                    "manifest_path": str(crash_manifest),
+                    "allowed_prune_prefixes": ["/etc/systemd/logind.conf.d/", "/etc/ssh/sshd_config.d/"],
+                    "superseded_files": [],
+                    "test_root_prefix": str(crash_root),
+                },
             )
             deselect_run = subprocess.run(
-                ["sh", "-s"],
-                input=deselect_exec_script,
-                env={**crash_env, "DOTFILES_SKIP_INITRAMFS": "1"},
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_deselect), "--no-initramfs"],
+                env=crash_env,
                 text=True,
                 capture_output=True,
                 check=False,
             )
             self.assertEqual(deselect_run.returncode, 0, deselect_run.stderr)
             self.assertFalse((crash_root / "etc/systemd/logind.conf.d/10-dotfiles-lid.conf").exists())
-            self.assertIn("kill --kill-who=main -s HUP systemd-logind.service", deselect_sc_log.read_text(encoding="utf-8"))
+            sc_deselect = sc_log.read_text(encoding="utf-8")
+            self.assertIn("kill --kill-who=main -s HUP systemd-logind.service", sc_deselect)
+            self.assertIn("disable --now ssh.socket", sc_deselect)
+            self.assertNotIn("enable --now ssh.socket", sc_deselect)
             final_deselect_manifest = crash_manifest.read_text(encoding="utf-8")
             self.assertNotIn("/etc/systemd/logind.conf.d/10-dotfiles-lid.conf", final_deselect_manifest)
             self.assertNotIn("# logind-sha256:", final_deselect_manifest)
 
-            m_man = re.search(
-                r"cat <<'DOTFILES_MANIFEST_EOF' >\"\$manifest_tmp\"\n(.*?)\nDOTFILES_MANIFEST_EOF",
-                laptop_rendered,
-                re.DOTALL,
-            )
-            self.assertIsNotNone(m_man, "laptop manifest heredoc missing")
-            lid_bytes = (ROOT / "system/laptop/etc/systemd/logind.conf.d/10-dotfiles-lid.conf").read_bytes()
-            lid_part = f"/etc/systemd/logind.conf.d/10-dotfiles-lid.conf={hashlib.sha256(lid_bytes).hexdigest()}"
-            expected_logind_sha = hashlib.sha256(lid_part.encode()).hexdigest()
-            self.assertIn(f"# logind-sha256: {expected_logind_sha}\n", m_man.group(1) + "\n")
-
-            logind_retry_manifest = root / "logind-retry-manifest"
-            logind_retry_manifest.write_text(
-                f"# Managed by dotfiles (chezmoi system/)\n# logind-sha256: {expected_logind_sha}\n",
-                encoding="utf-8",
-            )
-            logind_retry_override = {
-                "machine": "workstation",
-                "system_policy": {
-                    "manifest_path": str(logind_retry_manifest),
-                    "allowed_prune_prefixes": [],
-                    "superseded_files": [],
-                    "test_root_prefix": str(root),
-                },
-            }
-            logind_retry_rendered = subprocess.check_output(
-                [
-                    "chezmoi", "--source", str(ROOT), "--no-tty",
-                    "--override-data", json.dumps(logind_retry_override),
-                    "execute-template", "--file",
-                    str(ROOT / ".chezmoiscripts/run_after_80-system-files.sh.tmpl"),
-                ],
-                text=True,
-            )
-            self.assertIn(
-                "sudo -n systemctl kill --kill-who=main -s HUP systemd-logind.service",
-                logind_retry_rendered,
-            )
-
-            # Repairing on-disk drift of an already-converged logind drop-in must install the
-            # file, then write `# logind-sha256: pending` BEFORE HUP so a failed HUP retries.
-            converged_manifest = root / "laptop-converged-manifest"
-            converged_manifest.write_text(m_man.group(1) + "\n", encoding="utf-8")
-            converged_manifest.chmod(0o644)
-            drifted_lid = root / "etc/systemd/logind.conf.d/10-dotfiles-lid.conf"
-            drifted_lid.parent.mkdir(parents=True, exist_ok=True)
-            drifted_lid.write_text("# drifted\n", encoding="utf-8")
-            drifted_lid.chmod(0o644)
-            drift_override = {
-                "machine": "laptop",
-                "system_policy": {
-                    "manifest_path": str(converged_manifest),
-                    "allowed_prune_prefixes": [],
-                    "superseded_files": [],
-                    "test_root_prefix": str(root),
-                },
-            }
-            drift_rendered = subprocess.check_output(
-                [
-                    "chezmoi", "--source", str(ROOT), "--no-tty",
-                    "--override-data", json.dumps(drift_override),
-                    "execute-template", "--file",
-                    str(ROOT / ".chezmoiscripts/run_after_80-system-files.sh.tmpl"),
-                ],
-                text=True,
-            )
-            subprocess.run(["sh", "-n"], input=drift_rendered, text=True, check=True)
-            subprocess.run(["shellcheck", "--severity=warning", "-"], input=drift_rendered, text=True, check=True)
-            idx_pending = drift_rendered.index("# logind-sha256: pending")
-            idx_install_lid = drift_rendered.index("'/etc/systemd/logind.conf.d/10-dotfiles-lid.conf'")
-            idx_hup = drift_rendered.index("sudo -n systemctl kill --kill-who=main -s HUP systemd-logind.service")
-            idx_final = drift_rendered.index(f"# logind-sha256: {expected_logind_sha}")
-            self.assertTrue(
-                idx_install_lid < idx_pending < idx_hup < idx_final,
-                (idx_install_lid, idx_pending, idx_hup, idx_final),
-            )
-
-            # Re-rendering after the file was repaired on disk while manifest still says
-            # `# logind-sha256: pending` (prior HUP failed) must still emit SIGHUP.
-            drifted_lid.write_bytes(lid_bytes)
-            drifted_lid.chmod(0o644)
-            converged_manifest.write_text(
-                m_man.group(1).replace(f"# logind-sha256: {expected_logind_sha}", "# logind-sha256: pending") + "\n",
-                encoding="utf-8",
-            )
-            pending_retry_rendered = subprocess.check_output(
-                [
-                    "chezmoi", "--source", str(ROOT), "--no-tty",
-                    "--override-data", json.dumps(drift_override),
-                    "execute-template", "--file",
-                    str(ROOT / ".chezmoiscripts/run_after_80-system-files.sh.tmpl"),
-                ],
-                text=True,
-            )
-            self.assertIn(
-                "sudo -n systemctl kill --kill-who=main -s HUP systemd-logind.service",
-                pending_retry_rendered,
-            )
-            self.assertIn(f"# logind-sha256: {expected_logind_sha}", pending_retry_rendered)
-
     def test_alma_user_units_convergence(self):
+        reconcile_bin = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"
+        rec_tmpl = ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl"
+
         with tempfile.TemporaryDirectory(prefix="dotfiles-alma-units-") as tmp:
             root = Path(tmp)
             home = root / "home"
@@ -637,6 +507,8 @@ class ChezmoiChecks(unittest.TestCase):
                 "    [ -f \"$ACTIVE\" ] && exit 0 || exit 3 ;;\n"
                 "  *'is-active --quiet'*)\n"
                 "    exit 3 ;;\n"
+                "  *'show -p ControlGroup'*|*'show -p MainPID'*)\n"
+                "    exit 0 ;;\n"
                 "  *'start alma-server.service'*|*'restart alma-server.service'*)\n"
                 "    : > \"$ACTIVE\"; exit 0 ;;\n"
                 "  *'stop alma-server.service'*)\n"
@@ -652,161 +524,123 @@ class ChezmoiChecks(unittest.TestCase):
                 "HOME": str(home),
                 "XDG_STATE_HOME": str(xdg_state),
                 "XDG_CONFIG_HOME": str(home / ".config"),
+                "XDG_DATA_HOME": str(home / ".local/share"),
                 "PATH": f"{stub_bin}{os.pathsep}{os.environ.get('PATH', '')}",
             }
-            override = {"machine": "workstation"}
-
-            def render_script(rel_path):
-                return subprocess.check_output(
+            rec_cfg = home / ".config/dotfiles/reconcile.json"
+            rec_cfg.parent.mkdir(parents=True, exist_ok=True)
+            rec_cfg.write_text(
+                subprocess.check_output(
                     [
                         "chezmoi", "--source", str(ROOT), "--destination", str(home), "--no-tty",
-                        "--override-data", json.dumps(override),
-                        "execute-template", "--file",
-                        str(ROOT / rel_path),
+                        "--override-data", json.dumps({"machine": "workstation"}),
+                        "execute-template", "--file", str(rec_tmpl),
                     ],
                     env=env,
                     text=True,
-                )
-
-            # 1) Execute rendered hook 85 before payload exists: must not start missing binary,
-            #    must record alma-bin=absent and create default.target.wants symlink.
-            r1 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
-            subprocess.run(["sh", "-n"], input=r1, text=True, check=True)
-            subprocess.run(["shellcheck", "--severity=warning", "-"], input=r1, text=True, check=True)
-            self.assertIn("alma-bin=absent", r1)
-            self.assertNotIn("systemctl --user start alma-server.service", r1)
-            self.assertNotIn("systemctl --user restart --no-block alma-server.service", r1)
-            subprocess.run(["sh", "-s"], input=r1, env=env, text=True, check=True)
-
-            state_file = home / ".local/state/dotfiles/user-units.state"
-            wants = home / ".config/systemd/user/default.target.wants"
-            self.assertTrue((wants / "alma-server.service").is_symlink())
-            self.assertIn("alma-bin=absent\n", state_file.read_text(encoding="utf-8"))
-            self.assertFalse(sc_active.exists())
-
-            # 2) Execute rendered hook 90 with stub dotfiles-fetch installing v1 payload (fixed mtime),
-            #    first verifying a damaged FIFO at the payload path never blocks hook 85 or hook 90.
-            fake_fetch = home / ".local/libexec/dotfiles/dotfiles-fetch"
-            fake_fetch.parent.mkdir(parents=True, exist_ok=True)
-            alma_bin = home / ".local/opt/dotfiles/alma-server/current/bin/alma-server"
-            alma_bin.parent.mkdir(parents=True, exist_ok=True)
-            os.mkfifo(alma_bin)
-            r_fifo = subprocess.check_output(
-                [
-                    "chezmoi", "--source", str(ROOT), "--destination", str(home), "--no-tty",
-                    "--override-data", json.dumps(override),
-                    "execute-template", "--file",
-                    str(ROOT / ".chezmoiscripts/run_after_85-user-units.sh.tmpl"),
-                ],
-                env=env,
-                text=True,
-                timeout=5,
-            )
-            self.assertEqual(r_fifo.strip(), "", f"FIFO payload must be treated as absent: {r_fifo}")
-
-            fake_fetch.write_text(
-                "import os, shutil, sys\n"
-                "from pathlib import Path\n"
-                "dst = Path(os.environ['HOME']) / '.local/opt/dotfiles/alma-server/current/bin/alma-server'\n"
-                "dst.parent.mkdir(parents=True, exist_ok=True)\n"
-                "if dst.exists() or dst.is_symlink():\n"
-                "    dst.unlink()\n"
-                "shutil.copyfile(os.environ['FAKE_ALMA_SRC'], dst)\n"
-                "dst.chmod(0o755)\n"
-                "os.utime(dst, (1700000000, 1700000000))\n",
+                ),
                 encoding="utf-8",
             )
-            r90 = render_script(".chezmoiscripts/run_onchange_after_90-downloads.sh.tmpl")
-            subprocess.run(["bash", "-n"], input=r90, text=True, check=True)
-            subprocess.run(["shellcheck", "--severity=warning", "-"], input=r90, text=True, check=True)
 
-            v1_src = root / "alma-v1"
-            v2_src = root / "alma-v2"
-            v3_src = root / "alma-v3"
-            v1_src.write_text("#!/bin/sh\necho ver1\n", encoding="utf-8")
-            v2_src.write_text("#!/bin/sh\necho ver2\n", encoding="utf-8")
-            v3_src.write_text("#!/bin/sh\necho ver3\n", encoding="utf-8")
-            self.assertEqual(v1_src.stat().st_size, v2_src.stat().st_size)
-            self.assertEqual(v1_src.stat().st_size, v3_src.stat().st_size)
+            def run_usvc(trigger="manual"):
+                return subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(reconcile_bin),
+                        "--trigger",
+                        trigger,
+                        "--domain",
+                        "user-services",
+                        "--config",
+                        str(rec_cfg),
+                    ],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                    timeout=5,
+                )
 
-            # Pre-plant a victim file + symlink with a predictable temp name to confirm mkstemp never clobbers it.
-            victim = root / "symlink-victim"
-            victim.write_text("SAFE\n", encoding="utf-8")
-            bait = state_file.with_name(".user-units.state.tmp.bait")
-            bait.symlink_to(victim)
+            state_file = xdg_state / "dotfiles/reconcile-state.json"
+            wants = home / ".config/systemd/user/default.target.wants"
 
+            # 1) Run before payload exists: creates wants symlink, records alma-bin=absent, does NOT start.
+            run_usvc()
+            self.assertTrue((wants / "alma-server.service").is_symlink())
+            st1 = json.loads(state_file.read_text(encoding="utf-8"))["domains"]["user-services"]["state"]
+            self.assertEqual(st1["digests"]["alma-bin"], "absent")
+            self.assertEqual(state_file.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(sc_active.exists())
+            self.assertNotIn("start alma-server.service", sc_log.read_text(encoding="utf-8"))
+
+            # 2) FIFO at payload path must never block and must be treated as absent.
+            alma_dir = home / ".local/opt/dotfiles/alma-server"
+            v1_dir = alma_dir / "v1"
+            (v1_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (alma_dir / "current").symlink_to("v1")
+            os.mkfifo(v1_dir / "bin/alma-server")
             sc_log.write_text("", encoding="utf-8")
-            subprocess.run(
-                ["bash", "-s"],
-                input=r90,
-                env={**env, "FAKE_ALMA_SRC": str(v1_src)},
-                text=True,
-                check=True,
-                timeout=5,
+            run_usvc()
+            self.assertFalse(sc_active.exists())
+
+            # 3) Install v1 launcher + .dotfiles-artifact.json -> starts alma-server.service.
+            (v1_dir / "bin/alma-server").unlink()
+            launcher_bytes = b"#!/bin/sh\nexec \"$(dirname \"$0\")/../node\" server.js\n"
+            (v1_dir / "bin/alma-server").write_bytes(launcher_bytes)
+            (v1_dir / "bin/alma-server").chmod(0o755)
+            (v1_dir / ".dotfiles-artifact.json").write_text(
+                json.dumps({"id": "alma-server", "version": "v1", "archive_sha256": "aaa111"}),
+                encoding="utf-8",
             )
+            sc_log.write_text("", encoding="utf-8")
+            run_usvc("fetch")
             self.assertTrue(sc_active.exists())
             self.assertIn("--user start alma-server.service", sc_log.read_text(encoding="utf-8"))
-            v1_sha = hashlib.sha256(v1_src.read_bytes()).hexdigest()
-            self.assertIn(f"alma-bin=sha256:{v1_sha}\n", state_file.read_text(encoding="utf-8"))
-            self.assertEqual(state_file.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(victim.read_text(encoding="utf-8"), "SAFE\n")
 
-            # Immediate second hook-85 render after hook 90 must be empty (zero duplicate restart).
-            r2 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
-            self.assertEqual(r2.strip(), "", f"expected empty second render, got:\n{r2}")
-
-            # 3) Replacing payload via hook 90 with SAME byte length and SAME whole-second mtime
-            #    must still trigger synchronous restart and sync sha256 state cleanly.
+            # Immediate second run must be a zero-restart no-op.
             sc_log.write_text("", encoding="utf-8")
-            subprocess.run(["bash", "-s"], input=r90, env={**env, "FAKE_ALMA_SRC": str(v2_src)}, text=True, check=True)
+            run_usvc()
+            self.assertNotIn("restart alma-server.service", sc_log.read_text(encoding="utf-8"))
+            self.assertNotIn("start alma-server.service", sc_log.read_text(encoding="utf-8"))
+
+            # 4) Upgrade to v2 with IDENTICAL bin/alma-server launcher bytes (the exact root cause
+            #    of the v0.4.2236 -> v0.4.2421 silent staleness bug!) MUST trigger synchronous restart
+            #    via .dotfiles-artifact.json + current symlink target change!
+            v2_dir = alma_dir / "v2"
+            (v2_dir / "bin").mkdir(parents=True, exist_ok=True)
+            (v2_dir / "bin/alma-server").write_bytes(launcher_bytes)
+            (v2_dir / "bin/alma-server").chmod(0o755)
+            (v2_dir / ".dotfiles-artifact.json").write_text(
+                json.dumps({"id": "alma-server", "version": "v2", "archive_sha256": "bbb222"}),
+                encoding="utf-8",
+            )
+            (alma_dir / "current").unlink()
+            (alma_dir / "current").symlink_to("v2")
+            sc_log.write_text("", encoding="utf-8")
+            run_usvc("fetch")
             log_v2 = sc_log.read_text(encoding="utf-8")
             self.assertIn("--user restart alma-server.service", log_v2)
             self.assertNotIn("--no-block alma-server.service", log_v2)
-            v2_sha = hashlib.sha256(v2_src.read_bytes()).hexdigest()
-            self.assertIn(f"alma-bin=sha256:{v2_sha}\n", state_file.read_text(encoding="utf-8"))
-            r3 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
-            self.assertEqual(r3.strip(), "", f"expected empty render after v2 sync, got:\n{r3}")
 
-            # 4) Out-of-band replacement with SAME byte length and SAME mtime also triggers hook 85 restart.
-            alma_bin.write_bytes(v3_src.read_bytes())
-            alma_bin.chmod(0o755)
-            os.utime(alma_bin, (1700000000, 1700000000))
-            sc_log.write_text("", encoding="utf-8")
-            r4 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
-            self.assertIn("systemctl --user restart alma-server.service", r4)
-            self.assertNotIn("--no-block alma-server.service", r4)
-            subprocess.run(["sh", "-s"], input=r4, env=env, text=True, check=True)
-            self.assertIn("--user restart alma-server.service", sc_log.read_text(encoding="utf-8"))
-            r5 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
-            self.assertEqual(r5.strip(), "", f"expected empty render after hook 85 v3 restart, got:\n{r5}")
-
-            # 5) Explicit off under relocated XDG_STATE_HOME stops Alma and converges on second pass.
+            # 5) Explicit off under relocated XDG_STATE_HOME stops Alma and removes wants symlink.
             off_flag = xdg_state / "dotfiles/alma/enabled"
-            off_flag.parent.mkdir(parents=True)
+            off_flag.parent.mkdir(parents=True, exist_ok=True)
             off_flag.write_text("0\n", encoding="utf-8")
             sc_log.write_text("", encoding="utf-8")
-            r6 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
-            self.assertIn("systemctl --user stop alma-server.service", r6)
-            subprocess.run(["sh", "-s"], input=r6, env=env, text=True, check=True)
+            run_usvc()
             self.assertFalse(sc_active.exists())
             self.assertFalse((wants / "alma-server.service").exists())
             self.assertIn("--user stop alma-server.service", sc_log.read_text(encoding="utf-8"))
-            r7 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
-            self.assertEqual(r7.strip(), "", f"expected empty converged off render, got:\n{r7}")
 
-            # 6) A symlink to a directory at user-units.state must be atomically replaced (mv -fT)
-            #    rather than moving the temp file inside the target directory.
+            # 6) A symlink to a directory at reconcile-state.json is atomically replaced without clobbering target dir.
             dir_target = root / "state-dir-target"
             dir_target.mkdir()
             state_file.unlink()
             state_file.symlink_to(dir_target)
-            r8 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
-            self.assertNotEqual(r8.strip(), "", "symlinked state_file must trigger reconciliation")
-            subprocess.run(["sh", "-s"], input=r8, env=env, text=True, check=True)
+            run_usvc()
             self.assertTrue(state_file.is_file() and not state_file.is_symlink())
-            self.assertEqual(list(dir_target.iterdir()), [], "mv must not drop temp files into symlink target dir")
-            r9 = render_script(".chezmoiscripts/run_after_85-user-units.sh.tmpl")
-            self.assertEqual(r9.strip(), "", f"expected empty render after replacing dir symlink, got:\n{r9}")
+            self.assertEqual(list(dir_target.iterdir()), [])
 
     def test_git_xdg_config(self):
         _run_script([sys.executable, str(TESTS / "check_git_difftastic.py")])

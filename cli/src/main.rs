@@ -107,6 +107,12 @@ enum Commands {
         common: SyncCommonArgs,
     },
 
+    /// Reconcile runtime toolchain, skills, integrations, user services, and /
+    Reconcile {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
     /// Upgrade managed toolchains locally (mise, pixi, fetch, sheldon, pi)
     Upgrade {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -299,6 +305,52 @@ _dotfiles_dynamic_upgrade() {
         _describe -t options 'upgrade option' opts
     fi
 }
+
+_dotfiles_dynamic_reconcile() {
+    local -a opts domains triggers
+    opts=(
+        '--domain:Limit reconciliation to specific domain(s)'
+        '--trigger:Invocation trigger (sync,chezmoi,upgrade,mise,fetch,zotero,manual)'
+        '-n:Report planned changes without modifying disk'
+        '--dry-run:Report planned changes without modifying disk'
+        '--json:Emit machine-readable JSON summary'
+        '-q:Suppress normal progress output'
+        '--quiet:Suppress normal progress output'
+        '-v:Print detailed output'
+        '--verbose:Print detailed output'
+        '--no-sudo:Skip / system reconciliation'
+        '--no-initramfs:Skip initramfs rebuild'
+        '--no-externals:Skip dotfiles-fetch sync'
+        '--no-prune:Do not prune dangling agent skill symlinks'
+    )
+    domains=(
+        'secrets:Bitwarden age identity bootstrap'
+        'toolchain:pixi, mise, sheldon, dotfiles-fetch, and pi packages'
+        'skills:zotero-cli skill sync and shared ~/.agents/skills symlinks'
+        'integrations:pnpm, herdr, Antigravity RTK hooks, source repo, and Zotero profile'
+        'user-services:User systemd units, WG drop-in, and Alma live version'
+        'system:Root-owned / system files, packages, and initramfs'
+    )
+    triggers=(
+        'manual:Full reconciliation'
+        'sync:Triggered from dotfiles sync'
+        'upgrade:Triggered from dotfiles upgrade'
+        'mise:Scoped mise postinstall hook'
+        'fetch:Scoped dotfiles-fetch hook'
+        'zotero:Scoped Zotero launcher flush'
+    )
+    case "${words[CURRENT-1]:-}" in
+        --domain)
+            _describe -t domains 'reconcile domain' domains
+            ;;
+        --trigger)
+            _describe -t triggers 'reconcile trigger' triggers
+            ;;
+        *)
+            _describe -t options 'reconcile option' opts
+            ;;
+    esac
+}
 "#;
 
     let mut out = wire_zsh_subcommand(&base, "theme", "_dotfiles_dynamic_themes");
@@ -306,6 +358,7 @@ _dotfiles_dynamic_upgrade() {
     out = wire_zsh_subcommand(&out, "fetch", "_dotfiles_dynamic_fetch");
     out = wire_zsh_subcommand(&out, "jail", "_dotfiles_dynamic_jail");
     out = wire_zsh_subcommand(&out, "upgrade", "_dotfiles_dynamic_upgrade");
+    out = wire_zsh_subcommand(&out, "reconcile", "_dotfiles_dynamic_reconcile");
     out = out.replace(
         ":target -- SSH target host or alias (e.g. `workstation`, `imrl`, `workstation-imrl`):_default",
         ":target -- SSH target host or alias:_dotfiles_dynamic_herdr_machines",
@@ -357,7 +410,12 @@ fn run() -> anyhow::Result<i32> {
         Some(Commands::Fetch { args }) => commands::exec_helper("dotfiles-fetch", &args),
         Some(Commands::Jail { args }) => commands::exec_helper("agent-jail", &args),
         Some(Commands::Agent { action }) => match action {
-            AgentAction::Skills { args } => commands::exec_helper("agent-skills.sh", &args),
+            AgentAction::Skills { args } => {
+                let mut full_args = Vec::with_capacity(args.len() + 1);
+                full_args.push("skills".to_string());
+                full_args.extend(args);
+                commands::exec_helper("dotfiles-reconcile", &full_args)
+            }
             AgentAction::Status { json } => commands::cmd_agent_status(json),
         },
         Some(Commands::Hardware { action }) => host::cmd_host(action),
@@ -367,6 +425,7 @@ fn run() -> anyhow::Result<i32> {
             commands::cmd_sync(common.into_options(update))
         }
         Some(Commands::Update { common }) => commands::cmd_sync(common.into_options(true)),
+        Some(Commands::Reconcile { args }) => commands::exec_helper("dotfiles-reconcile", &args),
         Some(Commands::Upgrade { args }) => {
             commands::exec_helper("upgrade-toolchain.py", &args)
         }
@@ -619,6 +678,8 @@ mod tests {
         assert!(script.contains("'*::args:_dotfiles_dynamic_fetch'"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_jail'"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_upgrade'"));
+        assert!(script.contains("'*::args:_dotfiles_dynamic_reconcile'"));
+        assert!(script.contains("'reconcile:"));
         assert!(script.contains(":target -- SSH target host or alias:_dotfiles_dynamic_herdr_machines"));
         assert!(script.contains(
             ":target -- Saved machine label, SSH target, or profile ID:_dotfiles_dynamic_herdr_machines"

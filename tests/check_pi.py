@@ -5,10 +5,12 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+RECONCILE = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"
 BASELINE = tomllib.loads((ROOT / ".chezmoidata/agents.toml").read_text())["agents"]["pi"]
 WANTED = {name: f"npm:{name}" for name in BASELINE["packages"]}
 
@@ -27,7 +29,19 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-pi-") as temporary:
                                        env=environment, text=True)
 
     modify = render("private_dot_pi/private_agent/modify_private_settings.json.tmpl")
-    installer = render(".chezmoiscripts/run_after_95-pi-packages.sh.tmpl")
+
+    def render_pi_reconcile_cfg(machine_name):
+        config.write_text(f'[data]\nmachine = "{machine_name}"\ntheme = "rose-pine"\n')
+        raw = render("private_dot_config/dotfiles/reconcile.json.tmpl")
+        data = json.loads(raw)
+        # Keep only pi package reconciliation active so pixi/mise/sheldon/fetch are not invoked here.
+        data["selection"] = {"packages": [], "mise": [], "downloads": []}
+        data["pixi"] = {}
+        cfg_path = base / f"reconcile-{machine_name}.json"
+        cfg_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        return cfg_path
+
+    rec_cfg = render_pi_reconcile_cfg("workstation")
 
     def merge(raw):
         return subprocess.run(["sh", "-c", modify], input=raw, env=environment,
@@ -88,12 +102,31 @@ manifest.write_text(json.dumps({"name": pkg, "version": "1.0.0"}))
         stub = stubs / tool
         stub.write_text("#!/bin/sh\nexit 99\n")
         stub.chmod(0o755)
-    environment.update({"PATH": str(stubs) + os.pathsep + os.environ["PATH"],
-                        "PI_TEST_LOG": str(log), "http_proxy": "http://proxy.example:8080"})
+    environment.update({
+        "PATH": str(stubs) + os.pathsep + os.environ["PATH"],
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_STATE_HOME": str(home / ".local/state"),
+        "XDG_DATA_HOME": str(home / ".local/share"),
+        "PI_TEST_LOG": str(log),
+        "http_proxy": "http://proxy.example:8080",
+    })
 
-    def install(**extra):
-        return subprocess.run(["bash", "-c", installer], env={**environment, **extra},
-                              text=True, capture_output=True, check=True)
+    def install(cfg_path=None, check=True, **extra):
+        return subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(RECONCILE),
+                "--domain",
+                "toolchain",
+                "--config",
+                str(cfg_path or rec_cfg),
+            ],
+            env={**environment, **extra},
+            text=True,
+            capture_output=True,
+            check=check,
+        )
 
     def calls():
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
@@ -113,14 +146,14 @@ manifest.write_text(json.dumps({"name": pkg, "version": "1.0.0"}))
     assert len(calls()) == count
 
     manifest.unlink()
-    install(PI_TEST_FAIL="1")
-    install(PI_TEST_FAIL="1")
+    assert install(check=False, PI_TEST_FAIL="1").returncode != 0
+    assert install(check=False, PI_TEST_FAIL="1").returncode != 0
     assert len(calls()) == count + 2
     install()
     assert calls()[-1]["args"] == ["install", WANTED[name]]
     assert json.loads(manifest.read_text())["name"] == name
 
-    # Invalid settings must not trigger an installation or stop apply.
+    # Invalid settings must not trigger an installation or stop reconcile.
     target.write_text("invalid JSON\n")
     count = len(calls())
     install()
@@ -128,13 +161,12 @@ manifest.write_text(json.dumps({"name": pkg, "version": "1.0.0"}))
     target.write_text(first)
     managed_pi.rename(managed_pi.with_name("pi-disabled"))
     manifest.unlink()
-    install()
+    install(check=False)
     assert len(calls()) == count
 
     # Bundle gating must not install packages in a container profile.
-    config.write_text('[data]\nmachine = "container"\ntheme = "rose-pine"\n')
-    installer = render(".chezmoiscripts/run_after_95-pi-packages.sh.tmpl")
-    install()
+    container_cfg = render_pi_reconcile_cfg("container")
+    install(cfg_path=container_cfg)
     assert len(calls()) == count
 
 print("Pi settings preservation, duplicate removal, unpinned package install and env inheritance pass.")
