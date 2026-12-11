@@ -1,7 +1,6 @@
 {{- /*
-Pre-create masked secret data directories (0700) before modify_ scripts such as
-agent-reconcile.py run, so Codex's [permissions.key-guard.filesystem] profile
-denies them on the very first apply without drift.
+Pre-create masked secret data directories (0700) before apply so
+alma-server-sandbox and dotfiles doctor see stable private directories on first apply.
 
 Renders to nothing once all required directories exist with mode 0700.
 */ -}}

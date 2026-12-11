@@ -3,7 +3,7 @@
 
 Speaks both the Antigravity CLI Stop JSON contract (must print `{}` on stdout)
 and the Claude Code / Codex Stop hook contract, plus direct CLI invocation from
-Pi's dotfiles-guard.ts extension.
+Pi's dotfiles-notify.ts extension.
 
 Suppressed automatically when DOTFILES_AGENT_NOTIFY=0, inside Herdr (which
 provides native pane badges/notifications), on user cancellation, or on
@@ -39,7 +39,7 @@ def send_notification(title, body):
         return
     if (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and shutil.which("notify-send"):
         try:
-            subprocess.run(
+            res = subprocess.run(
                 [
                     "notify-send",
                     "--app-name",
@@ -54,7 +54,8 @@ def send_notification(title, body):
                 timeout=1.5,
                 check=False,
             )
-            return
+            if res.returncode == 0:
+                return
         except (OSError, subprocess.SubprocessError):
             pass
 

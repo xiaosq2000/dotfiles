@@ -7,7 +7,7 @@
 # encrypted machines skill. Filesystem paths below are the deliberate exception
 # deliberate exception: cache locations must work before an age key exists.
 #
-# Checked on 2026-12-08.
+# Checked on 2026-12-10.
 
 ################################################################################
 # Fields
@@ -15,7 +15,7 @@
 #   description            one line, shown by `machine` and in `chezmoi data`
 #   hostnamePattern        regex; supplies the default answer at init only
 #   bundles                names from .chezmoidata/tools.toml (`core`, `secrets`,
-#                          `dev`, `desktop`, `laptop`)
+#                          `vault`, `dev`, `desktop`, `laptop`)
 #   sudo                   whether root is available, for hints rather than for
 #                          anything this repository runs
 #   manageSystem           whether this repository manages root-owned files under
@@ -57,7 +57,7 @@
 [machines.workstation]
 description = "IMRL desktop, Lenovo ThinkStation P3 Tower, one RTX 4080"
 hostnamePattern = "^shuqixiao-ThinkStation-P3-Tower$"
-bundles = ["core", "secrets", "dev", "desktop"]
+bundles = ["core", "secrets", "vault", "dev", "desktop"]
 sudo = true
 manageSystem = true
 tunnels = ["imrl"]
@@ -74,7 +74,7 @@ repodataDir = ""
 [machines.laptop]
 description = "Lenovo Legion Y9000P IAH7H, one RTX 3070 Ti, works off campus"
 hostnamePattern = "^shuqixiao-Legion-Y9000P-IAH7H$"
-bundles = ["core", "secrets", "dev", "desktop", "laptop"]
+bundles = ["core", "secrets", "vault", "dev", "desktop", "laptop"]
 sudo = true
 manageSystem = true
 vpns = ["um"]

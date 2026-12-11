@@ -397,19 +397,15 @@ pub struct AgentEntry {
     pub binary: Option<String>,
     pub instructions: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub key_guard_configured: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sandbox_profile: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub guard_extension: Option<bool>,
+    pub notify_configured: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentsCheck {
     pub status: String,
     pub agent_tools_selected: bool,
-    pub key_guard: bool,
     pub agent_notify: bool,
+    pub gh_agent_configured: bool,
     pub agent_jail_backends: Vec<String>,
     pub active_jail: Option<String>,
     pub agents: BTreeMap<String, AgentEntry>,

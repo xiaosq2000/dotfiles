@@ -585,12 +585,15 @@ fi
 ################################################################################
 ################################# coding agent #################################
 ################################################################################
-# Default-jail `claude`, `agy`, and `pi` using OS-level bwrap / Landlock isolation
-# (policy in ~/.config/dotfiles/policy.json).
-# - `codex` runs directly so it keeps its native `key-guard` bwrap sandbox and host
-#   `app-server` daemon; wrap it explicitly with `dotfiles jail -- codex` (or
-#   `dotfiles jail --mask-gh -- codex`) when reviewing untrusted repos.
-# - `agy` also defaults to `--dangerously-skip-permissions` (guarded by agent-jail + key-guard).
+# Default-jail all four coding agents (`claude`, `codex`, `agy`, `pi`) using
+# OS-level bwrap / Landlock $HOME-allowlist isolation (~/.config/dotfiles/policy.json).
+# - `codex` runs inside agent-jail with `-s danger-full-access --no-daemon` so
+#   outer bwrap/Landlock enforces $HOME allowlist + .git/hooks RO + TCP 23001.
+# - `agy` defaults to `--dangerously-skip-permissions` inside agent-jail.
+# - High-privilege sockets (`HERDR_SOCKET_PATH`, `SSH_AUTH_SOCK`, X11) are
+#   denied by default; opt in with `DOTFILES_JAIL_ALLOW_HERDR=1`,
+#   `DOTFILES_JAIL_ALLOW_SSH=1`, or `DOTFILES_JAIL_ALLOW_X11=1`.
+# - Scoped GitHub auth: `GH_CONFIG_DIR=~/.config/gh-agent` (Fine-Grained PAT).
 # - Escape hatches: `unjail <agent> ...`, `DOTFILES_NO_JAIL=1 <agent> ...`, or `command <agent> ...`.
 # - Extra writable paths: `DOTFILES_JAIL_RW=/path1:/path2 <agent> ...`.
 unjail() {
@@ -610,7 +613,11 @@ if [[ -x "${HOME}/.local/libexec/dotfiles/agent-jail" ]]; then
                 command "$_agent" "$@"
                 return
                 ;;
-            agy:acp|agy:agent|agy:agents|agy:changelog|agy:mic-serve|agy:models|agy:remote-control)
+            codex:agents|codex:apply|codex:archive|codex:completion|codex:debug|codex:delete|codex:features|codex:login|codex:logout|codex:queue|codex:sandbox|codex:unarchive|codex:migrate-*)
+                command "$_agent" "$@"
+                return
+                ;;
+            agy:agent|agy:agents|agy:changelog|agy:mic-serve|agy:models|agy:remote-control)
                 command "$_agent" "$@"
                 return
                 ;;
@@ -622,6 +629,7 @@ if [[ -x "${HOME}/.local/libexec/dotfiles/agent-jail" ]]; then
         "${HOME}/.local/libexec/dotfiles/agent-jail" --wrap "$_agent" -- "$@"
     }
     has claude && claude() { _dotfiles_run_jailed claude "$@"; }
+    has codex  && codex()  { _dotfiles_run_jailed codex "$@"; }
     has agy    && agy()    { _dotfiles_run_jailed agy "$@"; }
     has pi     && pi()     { _dotfiles_run_jailed pi "$@"; }
 fi

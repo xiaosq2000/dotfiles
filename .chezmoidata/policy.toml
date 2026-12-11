@@ -1,10 +1,9 @@
-# Single source of truth for secret protection policy shared by:
+# Single source of truth for secret protection & sandbox policy shared by:
 #   - agent-jail (dot_local/libexec/dotfiles/executable_agent-jail) via ~/.config/dotfiles/policy.json
-#   - agent-reconcile.py (Codex native [permissions.key-guard.filesystem] profile)
-#   - key-guard.py (private_dot_agents/hooks/executable_key-guard.py)
+#   - alma-server-sandbox (dot_local/libexec/dotfiles/executable_alma-server-sandbox)
 #   - Git secret hooks (.github/scripts/check-encrypted.sh and check-secrets.py)
 #
-# Checked on 2026-12-05.
+# Checked on 2026-12-10.
 
 [policy.repo]
 # Source paths (relative to chezmoi source root) where every tracked file MUST
@@ -17,7 +16,6 @@ protected_source_dirs = [
 # Narrow allowlist for files containing placeholder /home/<name>/ paths.
 home_path_exceptions = [
     "private_dot_config/btop/modify_btop.conf",
-    ".github/scripts/check-key-guard.sh",
 ]
 
 [policy.secrets]
@@ -31,6 +29,10 @@ ssh_public_names = [
     "authorized_keys2",
 ]
 ssh_public_dirs = ["config.d"]
+# Protected secret directories masked by alma-server-sandbox and re-masked by
+# agent-jail whenever a parent directory (e.g. .cache or .config/dotfiles) is
+# allowlisted. Everything else under $HOME is already denied by default in
+# agent-jail's $HOME allowlist.
 masked_dirs = [
     ".secrets",
     ".local/share/dotfiles/vpn",
@@ -38,11 +40,11 @@ masked_dirs = [
     ".local/share/dotfiles/wg",
     ".local/share/dotfiles/alma",
     ".config/dotfiles/alma",
+    ".config/rbw",
+    ".cache/rbw",
+    ".local/share/rbw",
+    ".local/share/uv/credentials",
 ]
-# ~/.config/gh/hosts.yml stays readable inside agent-jail so `gh pr` / `gh run`
-# work out of the box; key-guard.py, Codex gh.rules, and Claude deny rules
-# continue to block direct reads of hosts.yml and token/destructive gh commands.
-# Pass `agent-jail --mask-gh` for untrusted repos that should not use gh auth.
 masked_files = [
     ".config/chezmoi/key.txt",
     ".aws/credentials",
@@ -52,33 +54,79 @@ masked_files = [
     ".cargo/credentials.toml",
     ".huggingface/token",
     ".cache/huggingface/token",
+    ".cache/huggingface/stored_tokens",
     ".claude/.credentials.json",
     ".codex/auth.json",
     ".pi/agent/auth.json",
 ]
 
-[policy.secrets.vault_read_commands]
-rbw = ["get", "dump"]
-secret-tool = ["lookup", "search"]
-
 [policy.jail]
 # OpenSSH 10 user-namespace fix: hide /etc/ssh/ssh_config.d inside bwrap so ssh
 # does not abort with "Bad owner or permissions" on root-owned drop-ins.
 hide_system_dirs = ["/etc/ssh/ssh_config.d"]
+# Non-secret $HOME subdirectories hidden from jailed agents even inside a
+# mounted parent (e.g. .cache/zsh holds host zsh completion dumps sourced on
+# future host shell startups; .cache/pre-commit holds host-executed Git hook
+# environments).
+hide_home_dirs = [".cache/zsh", ".cache/pre-commit"]
 # Localhost control ports blocked from jailed coding agents via Linux Landlock
-# ABI v4+ (LANDLOCK_ACCESS_NET_CONNECT_TCP) in addition to key-guard.py.
+# ABI v4+ (LANDLOCK_ACCESS_NET_CONNECT_TCP). All other localhost ports remain
+# open so torchrun/DDP, wandb-core, Zotero MCP (23119), and unit tests work.
 blocked_tcp_ports = [23001]
-# Always writable caches/stores (any masked_files inside them are re-masked on top).
+# Dedicated Fine-Grained PAT config directory mounted RO as GH_CONFIG_DIR inside
+# agent-jail (fail-closed: personal ~/.config/gh is never exposed to agents).
+gh_agent_dir = ".config/gh-agent"
+# Explicit read-only $HOME allowlist for toolchains, configs, and shared skills.
+# Everything under $HOME not listed here (or in common_rw_dirs / agent state /
+# workspace) is invisible inside agent-jail by default.
+home_ro_dirs = [
+    ".pixi",
+    ".local/share/mise",
+    ".local/opt/dotfiles",
+    ".local/bin",
+    ".local/libexec/dotfiles",
+    ".local/texlive",
+    ".local/share/sbc",
+    ".local/share/sheldon",
+    ".local/share/pnpm",
+    ".local/share/uv/python",
+    ".local/share/uv/tools",
+    ".cargo/bin",
+    ".config/dotfiles",
+    ".config/git",
+    ".config/mise",
+    ".config/pixi",
+    ".config/tex-fmt",
+    ".config/sheldon",
+    ".config/starship",
+    ".sh_utils",
+    ".agents",
+    ".terminfo",
+]
+home_ro_files = [
+    ".bashrc",
+    ".zshenv",
+    ".zshrc",
+    ".profile",
+    ".gitconfig",
+    ".latexmkrc",
+    ".dircolors",
+    ".config/starship.toml",
+    ".config/chezmoi/chezmoi.toml",
+]
+# Always writable caches/stores (host PATH bin dirs and shell startup caches
+# stay RO/hidden; nested secrets like .cache/rbw and .cache/huggingface/*tokens*
+# are re-masked on top).
 common_rw_dirs = [
     ".cache",
-    ".local/state",
-    ".local/share/pnpm",
-    ".cargo",
+    ".local/share/pnpm/store",
+    ".cargo/registry",
+    ".cargo/git",
+    ".npm",
 ]
 
 [policy.jail.agents.claude]
 rw_dirs = [".claude"]
-rw_files = [".claude.json"]
 own_auth_files = [".claude/.credentials.json"]
 
 [policy.jail.agents.codex]

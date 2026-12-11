@@ -142,6 +142,10 @@ class SecretHooks(unittest.TestCase):
         self.write("notes.txt", "/" + "home/" + "private-account/" + "project\n")
         self.git("add", "notes.txt")
         self.assert_blocked(self.run_staged(), "home-path")
+        # Bare home path without a trailing slash (e.g., in prose or commit messages).
+        self.write("notes.txt", "see " + "/" + "home/" + "private-account" + " for details.\n")
+        self.git("add", "notes.txt")
+        self.assert_blocked(self.run_staged(), "home-path")
 
     def test_home_path_exception_is_narrow(self):
         path = "private_dot_config/btop/modify_btop.conf"

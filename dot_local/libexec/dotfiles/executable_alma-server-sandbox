@@ -124,6 +124,10 @@ DEFAULT_POLICY = {
             ".local/share/dotfiles/wg",
             ALMA_OWN_DATA_REL,
             ".config/dotfiles/alma",
+            ".config/rbw",
+            ".cache/rbw",
+            ".local/share/rbw",
+            ".local/share/uv/credentials",
         ],
         "masked_files": [
             ".config/chezmoi/key.txt",
@@ -134,6 +138,7 @@ DEFAULT_POLICY = {
             ".cargo/credentials.toml",
             ".huggingface/token",
             ".cache/huggingface/token",
+            ".cache/huggingface/stored_tokens",
             ".claude/.credentials.json",
             ".codex/auth.json",
             ".pi/agent/auth.json",

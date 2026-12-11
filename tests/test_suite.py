@@ -129,9 +129,6 @@ class UnitChecks(unittest.TestCase):
     def test_agent_jail_and_policy(self):
         _run_script([sys.executable, str(TESTS / "check_agent_jail.py")])
 
-    def test_key_guard_cases(self):
-        _run_script(["bash", str(ROOT / ".github/scripts/check-key-guard.sh")])
-
     def test_ste_lint_selftest(self):
         _run_script([
             sys.executable,
@@ -829,8 +826,7 @@ class ChezmoiChecks(unittest.TestCase):
 
 
 class SecretHookChecks(unittest.TestCase):
-    @unittest.skipIf(os.environ.get("SKIP_GITLEAKS") == "1", "Gitleaks binary skipped in CI checks job")
-    def test_secret_hooks(self):
+    def test_secret_hooks_regression(self):
         _run_script([sys.executable, str(TESTS / "check_secrets_tests.py")])
 
 

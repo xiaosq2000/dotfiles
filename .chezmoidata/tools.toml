@@ -11,14 +11,15 @@
 #                    during `sudo -v && chezmoi apply` (skipped on rootless hosts)
 #   config           destination paths deployed only when the bundle is selected
 #
-# Five capability layers cover the entire fleet:
+# Six capability layers cover the entire fleet:
 #   core      universal terminal base (safe on public VPS and unknown hosts)
-#   secrets   identity, encryption, vault, and GitHub auth (never on public VPS)
+#   secrets   encryption and GitHub CLI boundary (trusted dev hosts; never on VPS)
+#   vault     personal Bitwarden CLI (rbw) and keyring tools (solo personal hosts only)
 #   dev       full development, ML, LSPs, 4 coding agents, and Herdr
 #   desktop   GUI apps (kitty, zathura, fcitx5), keyd/logid, 19 font families, and Zotero
 #   laptop    off-campus VPN and battery refresh-rate service
 #
-# Checked on 2026-11-22.
+# Checked on 2026-12-10.
 
 ################################################################################
 # Bundles
@@ -60,16 +61,21 @@ mise = [
 ]
 
 [bundles.secrets]
-description = "Encryption, password vault, and GitHub CLI auth boundary (trusted machines only; never on VPS)."
-packages = [
-    "rbw",
-    "libsecret",
-]
+description = "Encryption and GitHub CLI auth boundary (trusted dev hosts; no full password vault; never on VPS)."
+packages = []
 mise = [
     "age",
     "sops",
     "gh",
 ]
+
+[bundles.vault]
+description = "Personal Bitwarden CLI (rbw) and desktop keyring tools (solo personal hosts only; never on shared servers or VPS)."
+packages = [
+    "rbw",
+    "libsecret",
+]
+mise = []
 
 [bundles.dev]
 description = "Full development, Python/ML, C++/Web/LaTeX, LSPs, 4-agent control plane, and Herdr."

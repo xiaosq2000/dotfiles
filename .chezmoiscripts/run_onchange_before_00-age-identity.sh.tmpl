@@ -22,6 +22,8 @@
 # `chezmoi verify`. So instead this stays `run_onchange_` and the rendered text
 # is made to change exactly when the thing that blocked it goes away:
 #
+#   secrets bundle selected: {{ if has "secrets" (index .machines .machine).bundles }}yes{{ else }}no{{ end }}
+#   vault bundle selected: {{ if has "vault" (index .machines .machine).bundles }}yes{{ else }}no{{ end }}
 #   rbw at apply time: {{ if stat (joinPath .chezmoi.homeDir ".pixi/bin/rbw") }}present{{ else }}absent{{ end }}
 #
 # First apply on a new machine renders `absent`, the script runs and gives up;
@@ -65,7 +67,7 @@ if [ -z "$RECIPIENT" ]; then
     exit 0
 fi
 
-if [ -f "$IDENTITY" ]; then
+if [ -s "$IDENTITY" ]; then
     exit 0
 fi
 
@@ -87,10 +89,24 @@ resolve() {
     fi
 }
 
+HAS_SECRETS={{ if has "secrets" (index .machines .machine).bundles }}1{{ else }}0{{ end }}
+HAS_VAULT={{ if has "vault" (index .machines .machine).bundles }}1{{ else }}0{{ end }}
 RBW="$(resolve rbw)"
 AGE_KEYGEN="$(resolve age-keygen)"
 
-[ -n "$RBW" ] || give_up "rbw not found; it comes from the secrets bundle in .chezmoidata/tools.toml"
+if [ "$HAS_SECRETS" != "1" ]; then
+    exit 0
+fi
+
+if [ "$HAS_VAULT" != "1" ]; then
+    printf 'age-identity: this host does not include the personal vault bundle (no full Bitwarden client).\n' >&2
+    printf 'age-identity: copy ~/.config/chezmoi/key.txt once from a personal vault host (workstation/laptop):\n' >&2
+    printf 'age-identity:   key="$(rbw get "%s")" && printf "%%s\\n" "$key" | grep -q "^AGE-SECRET-KEY-" && printf "%%s\\n" "$key" | ssh <this-host> '\''umask 077 && mkdir -p ~/.config/chezmoi && tmp=$(mktemp ~/.config/chezmoi/key.txt.XXXXXX) && cat > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" ~/.config/chezmoi/key.txt'\''\n' "$ITEM" >&2
+    printf 'age-identity: continuing; encrypted files will not apply until the key is here\n' >&2
+    exit 0
+fi
+
+[ -n "$RBW" ] || give_up "rbw not found; it comes from the vault bundle in .chezmoidata/tools.toml"
 
 # A locked vault cannot be unlocked here. chezmoi runs this from a temporary
 # file with no terminal of its own, so rbw's passphrase prompt would have

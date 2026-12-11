@@ -257,7 +257,9 @@ _dotfiles_dynamic_jail() {
         '--rw:Additional writable directory'
         '--agent:Explicit agent profile (auto|none|claude|codex|agy|pi)'
         '--backend:Sandbox backend (auto|bwrap|landlock)'
-        '--mask-gh:Also mask ~/.config/gh/hosts.yml'
+        '--mask-gh:Disable scoped ~/.config/gh-agent access inside sandbox'
+        '--allow-herdr:Expose HERDR_SOCKET_PATH inside sandbox (high-privilege)'
+        '--allow-ssh:Expose SSH_AUTH_SOCK and public ~/.ssh metadata inside sandbox'
         '--dry-run:Print sandbox plan JSON without executing'
     )
     agents=(

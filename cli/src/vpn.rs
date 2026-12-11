@@ -809,7 +809,7 @@ pub fn parse_rbw_credentials(raw: &str) -> Result<(String, String), VpnError> {
 fn fetch_rbw_sign_in(item: &str) -> Result<(String, String), VpnError> {
     let Some(rbw_bin) = which("rbw") else {
         return Err(VpnError::Message(
-            "rbw not found on PATH; install the `secrets` bundle first".to_string(),
+            "rbw not found on PATH; install the `vault` bundle first".to_string(),
         ));
     };
     let out = Command::new(&rbw_bin)

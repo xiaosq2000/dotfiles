@@ -92,8 +92,7 @@ else
     PS1='\u@\h:\w\$ '
 fi
 
-# Default-jail claude, agy, and pi in interactive bash too (`codex` uses its
-# native `key-guard` sandbox + host daemon; `unjail <agent>` to bypass).
+# Default-jail all four coding agents in interactive bash too (`unjail <agent>` to bypass).
 unjail() {
     DOTFILES_NO_JAIL=1 "$@"
 }
@@ -111,7 +110,11 @@ if [ -x "$HOME/.local/libexec/dotfiles/agent-jail" ]; then
                 command "$_agent" "$@"
                 return
                 ;;
-            agy:acp|agy:agent|agy:agents|agy:changelog|agy:mic-serve|agy:models|agy:remote-control)
+            codex:agents|codex:apply|codex:archive|codex:completion|codex:debug|codex:delete|codex:features|codex:login|codex:logout|codex:queue|codex:sandbox|codex:unarchive|codex:migrate-*)
+                command "$_agent" "$@"
+                return
+                ;;
+            agy:agent|agy:agents|agy:changelog|agy:mic-serve|agy:models|agy:remote-control)
                 command "$_agent" "$@"
                 return
                 ;;
@@ -123,6 +126,7 @@ if [ -x "$HOME/.local/libexec/dotfiles/agent-jail" ]; then
         "$HOME/.local/libexec/dotfiles/agent-jail" --wrap "$_agent" -- "$@"
     }
     if _has claude; then claude() { _dotfiles_run_jailed claude "$@"; }; fi
+    if _has codex; then codex() { _dotfiles_run_jailed codex "$@"; }; fi
     if _has agy; then agy() { _dotfiles_run_jailed agy "$@"; }; fi
     if _has pi; then pi() { _dotfiles_run_jailed pi "$@"; }; fi
 fi

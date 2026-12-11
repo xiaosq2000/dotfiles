@@ -4,3 +4,7 @@
 # Expired vps-sg machine reference pages removed from private_dot_agents/skills/private_machines/references/.
 .agents/skills/machines/references/vps-sg.md
 .agents/skills/machines/references/vps-sg-network.md
+
+# Retired regex key-guard hook and Pi bridge (superseded by $HOME-allowlist agent-jail).
+.agents/hooks/key-guard.py
+.pi/agent/extensions/dotfiles-guard.ts
