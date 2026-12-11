@@ -52,10 +52,12 @@ def _sync_zotero_cli_skill(ctx: ReconcileContext, actions: list[str], warnings: 
     probe = run_cmd(
         [
             py,
+            "-I",
             "-c",
             "import pathlib, zotero_mcp; print(pathlib.Path(zotero_mcp.__file__).resolve().parent / 'skills' / 'zotero-cli')",
         ],
         env=ctx.env,
+        cwd=Path("/"),
         timeout=10,
     )
     if probe.returncode != 0 or not probe.stdout.strip():

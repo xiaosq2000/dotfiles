@@ -414,7 +414,12 @@ class ChezmoiChecks(unittest.TestCase):
             )
             self.assertEqual(ok_laptop.returncode, 0, ok_laptop.stderr)
             sc_laptop = sc_log.read_text(encoding="utf-8")
+            self.assertIn("daemon-reload", sc_laptop)
             self.assertIn("kill --kill-who=main -s HUP systemd-logind.service", sc_laptop)
+            self.assertLess(
+                sc_laptop.index("daemon-reload"),
+                sc_laptop.index("kill --kill-who=main -s HUP systemd-logind.service"),
+            )
             lid_bytes = (ROOT / "system/laptop/etc/systemd/logind.conf.d/10-dotfiles-lid.conf").read_bytes()
             lid_part = f"/etc/systemd/logind.conf.d/10-dotfiles-lid.conf={hashlib.sha256(lid_bytes).hexdigest()}"
             expected_logind_sha = hashlib.sha256(lid_part.encode()).hexdigest()

@@ -350,11 +350,26 @@ def check_sandbox_wrapper_isolation(
         if tool_id in sandbox_cmds or bname in sandbox_cmds:
             fail(f"mise.{tool_id} exposes sandbox-wrapped command {bname!r}")
 
-    for pkg_id, spec in (tools.get("packages") or {}).items():
+    pkg_overrides = tools.get("packages") or {}
+    for pkg_id, spec in pkg_overrides.items():
         exposed = [pkg_id, *(spec.get("exposed") or [])]
         for bname in exposed:
             if bname in sandbox_cmds:
                 fail(f"tools.packages.{pkg_id} exposes sandbox-wrapped command {bname!r}")
+
+    for bundle_name, bspec in (tools.get("bundles") or {}).items():
+        for pkg_id in bspec.get("packages") or []:
+            spec = pkg_overrides.get(pkg_id)
+            exposed = (
+                list(spec.get("exposed") or [])
+                if isinstance(spec, dict) and "exposed" in spec
+                else [pkg_id]
+            )
+            for bname in exposed:
+                if bname in sandbox_cmds:
+                    fail(
+                        f"tools.bundles.{bundle_name}.packages.{pkg_id} exposes sandbox-wrapped command {bname!r}"
+                    )
 
     overlap = sorted(dl_bins & mise_bins)
     if overlap:

@@ -241,8 +241,9 @@ def _reconcile_sheldon(
 
 
 def _cleanup_shadow_fetch_bins(ctx: ReconcileContext, actions: list[str]) -> None:
-    """Remove stale symlinks in ~/.local/opt/dotfiles/bin that shadow selected mise tools."""
+    """Remove stale symlinks in ~/.local/opt/dotfiles/bin once their replacement mise shim exists."""
     bin_dir = ctx.home / ".local/opt/dotfiles/bin"
+    shims_dir = ctx.home / ".local/share/mise/shims"
     if not bin_dir.is_dir():
         return
     mise_bins = ctx.config.get("mise_bins") or {}
@@ -251,6 +252,8 @@ def _cleanup_shadow_fetch_bins(ctx: ReconcileContext, actions: list[str]) -> Non
     selected_downloads = set(selection.get("downloads") or [])
     for entry in sorted(bin_dir.iterdir()):
         if entry.name not in selected_mise_bins:
+            continue
+        if not (shims_dir / entry.name).exists():
             continue
         if entry.is_symlink():
             target = os.readlink(entry)
@@ -264,6 +267,33 @@ def _cleanup_shadow_fetch_bins(ctx: ReconcileContext, actions: list[str]) -> Non
                     with contextlib.suppress(OSError):
                         entry.unlink()
                     actions.append(f"removed stale shadow symlink {entry.name}")
+
+
+def _fetch_would_drop_uninstalled_mise_tools(ctx: ReconcileContext) -> list[str]:
+    """Return migrated download IDs whose replacement mise shim is not yet installed."""
+    lock_path = ctx.state_dir / "downloads.lock.json"
+    if not lock_path.is_file():
+        return []
+    try:
+        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    resources = lock.get("resources") if isinstance(lock, dict) else None
+    if not isinstance(resources, dict):
+        return []
+    selection = ctx.config.get("selection") or {}
+    selected_downloads = set(selection.get("downloads") or [])
+    mise_bins = ctx.config.get("mise_bins") or {}
+    shims_dir = ctx.home / ".local/share/mise/shims"
+    blocked: list[str] = []
+    for dl_id in resources:
+        if dl_id in selected_downloads:
+            continue
+        if dl_id in mise_bins:
+            bname = str(mise_bins[dl_id] or dl_id)
+            if not (shims_dir / bname).exists():
+                blocked.append(str(dl_id))
+    return sorted(blocked)
 
 
 def _reconcile_fetch(
@@ -411,9 +441,16 @@ def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict | None = None) -
     if sheldon_ok and digests.get("sheldon_plugins"):
         new_digests["sheldon_plugins"] = digests["sheldon_plugins"]
 
-    fetch_ok, _ = _reconcile_fetch(ctx, prev_digests, prev_ok, digests, actions, issues)
-    if fetch_ok and not ctx.no_externals and digests.get("downloads"):
-        new_digests["downloads"] = digests["downloads"]
+    blocked_migrations = [] if mise_ok else _fetch_would_drop_uninstalled_mise_tools(ctx)
+    if blocked_migrations:
+        msg = f"downloads: deferred fetch sync until mise installs migrated tool(s): {', '.join(blocked_migrations)}"
+        ctx.warn(msg)
+        issues.append(msg)
+        fetch_ok = False
+    else:
+        fetch_ok, _ = _reconcile_fetch(ctx, prev_digests, prev_ok, digests, actions, issues)
+        if fetch_ok and not ctx.no_externals and digests.get("downloads"):
+            new_digests["downloads"] = digests["downloads"]
 
     pi_ok = _reconcile_pi_packages(ctx, actions, issues)
 

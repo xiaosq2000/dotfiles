@@ -28,13 +28,34 @@ def is_prune_path_allowed(path: str, allowed_prefixes: list[str]) -> bool:
     return False
 
 
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _resolve_trusted_sshd(ctx: ReconcileContext, test_root_prefix: str) -> str | None:
+    if test_root_prefix:
+        return resolve_tool("sshd", ctx.env, ctx.home)
+    for cand in ("/usr/sbin/sshd", "/usr/bin/sshd", "/sbin/sshd"):
+        p = Path(cand)
+        if p.is_file() and os.access(p, os.X_OK):
+            return cand
+    return None
+
+
 def _collect_desired_system_files(
     source_dir: Path,
     machine: str,
     bundles: list[str],
 ) -> dict[str, tuple[Path, int]]:
-    roots: list[Path] = []
+    if not source_dir.is_dir():
+        raise OSError(f"chezmoi source directory unavailable: {source_dir}")
     sys_root = source_dir / "system"
+    if not sys_root.is_dir():
+        raise OSError(f"system source directory unavailable: {sys_root}")
+    # Ensure sys_root itself is readable (fail closed on permission/mount errors).
+    list(sys_root.iterdir())
+
+    roots: list[Path] = []
     for b in bundles:
         if b != machine:
             roots.append(sys_root / b)
@@ -42,9 +63,11 @@ def _collect_desired_system_files(
 
     by_dst: dict[str, tuple[Path, int]] = {}
     for root in roots:
-        if not root.is_dir():
+        if not root.exists():
             continue
-        for dirpath, dirnames, filenames in os.walk(root):
+        if not root.is_dir():
+            raise OSError(f"expected directory at {root}")
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error):
             dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
             for fname in sorted(filenames):
                 if fname.endswith((".pyc", ".pyo")):
@@ -121,7 +144,12 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
     superseded = policy.get("superseded_files") or []
     test_root_prefix = str(policy.get("test_root_prefix") or "").rstrip("/")
 
-    by_dst = _collect_desired_system_files(source_dir, ctx.machine, ctx.bundles)
+    try:
+        by_dst = _collect_desired_system_files(source_dir, ctx.machine, ctx.bundles)
+    except OSError as exc:
+        msg = f"system-files: source scan failed ({exc}); refusing to reconcile or prune"
+        ctx.warn(msg)
+        return DomainOutcome("system", status="error", summary=msg, reason="source_unavailable", issues=[msg])
     desired_paths = sorted(by_dst)
 
     logind_parts = [
@@ -144,13 +172,18 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
                 manifest_needs_write = False
             manifest_entries, cur_logind_sha = _parse_manifest(cur_text)
 
+    if manifest_entries and not any((source_dir / "system").iterdir()):
+        msg = f"system-files: {source_dir / 'system'} is empty while manifest has {len(manifest_entries)} entry(ies); refusing to prune"
+        ctx.warn(msg)
+        return DomainOutcome("system", status="error", summary=msg, reason="source_empty", issues=[msg])
+
     files_to_install: list[tuple[Path, str, int]] = []
     units: list[str] = []
     timers: list[str] = []
     disable_units: list[str] = []
     dropin_dirs: set[str] = set()
     sysctl_files: list[str] = []
-    systemd_reload = False
+    systemd_reload = cur_logind_sha == "pending"
     logind_conf = cur_logind_sha != expected_logind_sha
     udev = False
     modprobe = False
@@ -338,6 +371,12 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
             ctx.warn(msg)
             return DomainOutcome("system", status="error", summary=msg, issues=[msg])
 
+    if logind_conf:
+        pending_paths = sorted(set(manifest_entries) | set(desired_paths))
+        pending_manifest = _build_manifest_text(pending_paths, "pending")
+        if not _publish_manifest(ctx, sudo, manifest_path, pending_manifest):
+            return DomainOutcome("system", status="error", summary="failed to write pending logind manifest", issues=["manifest publish failed"])
+
     for src, dst, mode in files_to_install:
         r = run_cmd([sudo, "-n", "install", "-D", "-o", "root", "-g", "root", "-m", f"{mode:o}", str(src), dst], env=ctx.env)
         if r.returncode != 0:
@@ -412,11 +451,6 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
         run_cmd([sudo, "-n", "rm", "-f", "/usr/lib/dotfiles/libopenconnect-keepalive.so"], env=ctx.env)
         run_cmd([sudo, "-n", "rmdir", "--ignore-fail-on-non-empty", "/usr/lib/dotfiles"], env=ctx.env)
         actions.append("removed /usr/lib/dotfiles/libopenconnect-keepalive.so")
-
-    if logind_conf:
-        pending_manifest = _build_manifest_text(desired_paths, "pending")
-        if not _publish_manifest(ctx, sudo, manifest_path, pending_manifest):
-            return DomainOutcome("system", status="error", summary="failed to write pending logind manifest", issues=["manifest publish failed"])
 
     systemctl = resolve_tool("systemctl", ctx.env, ctx.home)
     if systemd_reload and systemctl:
@@ -532,7 +566,7 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
         actions.append("disabled retired ssh listener")
 
     if sshd_activate and systemctl:
-        sshd_bin = "/usr/sbin/sshd" if Path("/usr/sbin/sshd").is_file() else resolve_tool("sshd", ctx.env, ctx.home)
+        sshd_bin = _resolve_trusted_sshd(ctx, test_root_prefix)
         if sshd_bin:
             r_test = run_cmd([sudo, "-n", sshd_bin, "-t"], env=ctx.env)
             if r_test.returncode != 0:

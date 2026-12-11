@@ -185,12 +185,14 @@ with tempfile.TemporaryDirectory(prefix="zotero-profile-") as directory:
     bbt_target.write_bytes(b"not a zip file")
     assert "installation skipped" in setup().stderr
     assert bbt_target.read_bytes() == b"not a zip file"
+    assert deferred_marker.is_file(), "invalid .xpi failure must preserve zotero-deferred marker"
 
     # Zotero needs a one-time enable and per-plugin auto-update setting for BBT and arXiv Workflow.
     bbt_target.write_bytes(bbt_pkg.read_bytes())
     state = profile / "extensions.json"
     state.write_text(json.dumps({"addons": [{"id": bbt_id, "active": False, "applyBackgroundUpdates": 1}]}))
     result = setup()
+    assert not deferred_marker.exists(), "successful recovery must clear zotero-deferred marker"
     assert "enable Better BibTeX" in result.stderr
     assert "automatic updates to Off" in result.stderr
     state.write_text(

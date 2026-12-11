@@ -110,6 +110,7 @@ def reconcile_secrets(ctx: ReconcileContext) -> DomainOutcome:
     fd, tmp_name = tempfile.mkstemp(dir=str(identity.parent), prefix=".key.txt.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
             os.fchmod(fh.fileno(), 0o600)
             fh.write(content)
             fh.flush()
@@ -140,14 +141,12 @@ def reconcile_secrets(ctx: ReconcileContext) -> DomainOutcome:
                 )
         os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, identity)
-    except BaseException:
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
-        raise
-    else:
-        if Path(tmp_name).exists():
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_name)
 
     ctx.log(f"age-identity: installed {identity}")
     return DomainOutcome(

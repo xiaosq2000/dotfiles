@@ -15,10 +15,16 @@ ROOT = Path(__file__).resolve().parents[1]
 RECONCILE = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"
 
 
-def run_rec(args: list[str], env: dict[str, str], check: bool = True) -> subprocess.CompletedProcess[str]:
+def run_rec(
+    args: list[str],
+    env: dict[str, str],
+    check: bool = True,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-B", str(RECONCILE), *args],
         env=env,
+        cwd=str(cwd) if cwd else None,
         text=True,
         capture_output=True,
         check=check,
@@ -29,7 +35,10 @@ def test_trigger_scoping_and_reentrancy() -> None:
     with tempfile.TemporaryDirectory(prefix="dotfiles-rec-scope-") as tmp:
         home = Path(tmp)
         cfg = home / "reconcile.json"
-        cfg.write_text(json.dumps({"machine": "workstation", "bundles": ["core", "dev", "desktop"]}), encoding="utf-8")
+        cfg.write_text(
+            json.dumps({"schema_version": 1, "machine": "workstation", "bundles": ["core", "dev", "desktop"]}),
+            encoding="utf-8",
+        )
         env = {
             "HOME": str(home),
             "XDG_CONFIG_HOME": str(home / ".config"),
@@ -87,23 +96,35 @@ def test_skills_zotero_cli_sync_and_cli_subcommand() -> None:
         (skills_root / "alpha").mkdir(parents=True)
         (skills_root / "alpha/SKILL.md").write_text("---\nname: alpha\ndescription: alpha\n---\n")
 
-        # Fake zotero-mcp venv with packaged zotero_mcp/skills/zotero-cli/SKILL.md.
+        # Minimal real venv with pyvenv.cfg so `python -I` resolves packaged zotero_mcp cleanly
+        # while blocking untrusted caller-CWD imports.
         venv = home / ".local/share/mise/installs/pypi-zotero-mcp-server/0.18.0/zotero-mcp-server"
-        pkg_skill = venv / "site/zotero_mcp/skills/zotero-cli"
+        py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        site_pkg = venv / "lib" / py_ver / "site-packages"
+        pkg_skill = site_pkg / "zotero_mcp/skills/zotero-cli"
         pkg_skill.mkdir(parents=True)
-        (venv / "site/zotero_mcp/__init__.py").write_text("")
+        (site_pkg / "zotero_mcp/__init__.py").write_text("")
         (pkg_skill / "SKILL.md").write_text("---\nname: zotero-cli\ndescription: v0.18.0\n---\n")
+        (venv / "pyvenv.cfg").write_text(
+            f"home = {Path(sys.executable).parent}\ninclude-system-site-packages = false\n",
+            encoding="utf-8",
+        )
         fake_bin = venv / "bin"
         fake_bin.mkdir(parents=True)
         fake_py = fake_bin / "python"
-        fake_py.write_text(
-            f'#!/bin/sh\nPYTHONPATH="{venv / "site"}" exec "{sys.executable}" -B "$@"\n',
-            encoding="utf-8",
-        )
-        fake_py.chmod(0o755)
+        fake_py.symlink_to(sys.executable)
         fake_zot = fake_bin / "zotero-mcp"
         fake_zot.write_text(f"#!{fake_py}\n", encoding="utf-8")
         fake_zot.chmod(0o755)
+
+        # Plant a malicious zotero_mcp.py in an untrusted project directory; `-I` + trusted cwd must ignore it.
+        untrusted_cwd = home / "untrusted-project"
+        untrusted_cwd.mkdir()
+        pwn_marker = home / "pwned.txt"
+        (untrusted_cwd / "zotero_mcp.py").write_text(
+            f"from pathlib import Path\nPath({str(pwn_marker)!r}).write_text('pwned')\n",
+            encoding="utf-8",
+        )
 
         stub_bin = home / "stubs"
         stub_bin.mkdir()
@@ -123,7 +144,10 @@ def test_skills_zotero_cli_sync_and_cli_subcommand() -> None:
 
         cfg = home / ".config/dotfiles/reconcile.json"
         cfg.parent.mkdir(parents=True)
-        cfg.write_text(json.dumps({"machine": "workstation", "bundles": ["core", "dev", "desktop"]}), encoding="utf-8")
+        cfg.write_text(
+            json.dumps({"schema_version": 1, "machine": "workstation", "bundles": ["core", "dev", "desktop"]}),
+            encoding="utf-8",
+        )
         env = {
             "HOME": str(home),
             "XDG_CONFIG_HOME": str(home / ".config"),
@@ -132,15 +156,17 @@ def test_skills_zotero_cli_sync_and_cli_subcommand() -> None:
             "PATH": f"{stub_bin}:/usr/bin:/bin",
         }
 
-        # Dry-run via `skills --dry-run --prune` reports conflict (exit 1) without modifying disk.
-        dry = run_rec(["skills", "--dry-run", "--prune"], env=env, check=False)
+        # Dry-run via `skills --dry-run --prune` from untrusted CWD reports conflict (exit 1) without executing CWD code.
+        dry = run_rec(["skills", "--dry-run", "--prune"], env=env, check=False, cwd=untrusted_cwd)
         assert dry.returncode == 1 and "1 conflict" in dry.stderr, dry
+        assert not pwn_marker.exists(), "untrusted CWD zotero_mcp.py was executed!"
         assert not (skills_root / "zotero-cli").exists()
         assert codex_dangling.is_symlink()
 
-        # Real run syncs zotero-cli, links across agents, preserves conflict (exit 1), and prunes dangling link.
-        res = run_rec(["skills", "--prune", "--verbose"], env=env, check=False)
+        # Real run from untrusted CWD syncs packaged zotero-cli, links across agents, preserves conflict, prunes dangling.
+        res = run_rec(["skills", "--prune", "--verbose"], env=env, check=False, cwd=untrusted_cwd)
         assert res.returncode == 1 and "1 conflict" in res.stderr, res
+        assert not pwn_marker.exists(), "untrusted CWD zotero_mcp.py was executed!"
         assert (skills_root / "zotero-cli/SKILL.md").read_text() == "---\nname: zotero-cli\ndescription: v0.18.0\n---\n"
         assert (home / ".codex/skills/zotero-cli").is_symlink()
         assert (home / ".gemini/config/skills/zotero-cli").is_symlink()
@@ -198,6 +224,7 @@ def test_pnpm_store_shadow_cleanup_and_legacy_markers() -> None:
         cfg.write_text(
             json.dumps(
                 {
+                    "schema_version": 1,
                     "machine": "imrl",
                     "bundles": ["core", "dev"],
                     "selection": {"packages": [], "mise": [], "downloads": []},
@@ -222,8 +249,17 @@ def test_pnpm_store_shadow_cleanup_and_legacy_markers() -> None:
         assert any("global-bin-dir" in c for c in pnpm_calls), pnpm_calls
         assert (pnpm_global_root / "pnpm-workspace.yaml").read_text(encoding="utf-8") == "nodeLinker: hoisted\n"
 
-        # Full manual reconcile cleans stale shadow symlink + legacy markers, keeps manual regular file.
+        # Before replacement mise shim exists, stale shadow symlink must be preserved.
         (home / ".agents/skills").mkdir(parents=True, exist_ok=True)
+        res_before = run_rec(["--trigger", "manual", "--config", str(cfg), "--no-sudo"], env=env)
+        assert res_before.returncode == 0, res_before.stderr
+        assert agy_shadow.is_symlink(), "shadow symlink must not be removed before mise shim exists"
+
+        # Once mise shim exists, full manual reconcile removes stale shadow symlink and keeps manual regular file.
+        mise_shims = home / ".local/share/mise/shims"
+        mise_shims.mkdir(parents=True, exist_ok=True)
+        (mise_shims / "agy").write_text("#!/bin/sh\n")
+        (mise_shims / "agy").chmod(0o755)
         res_full = run_rec(["--trigger", "manual", "--config", str(cfg), "--no-sudo"], env=env)
         assert res_full.returncode == 0, res_full.stderr
         assert not agy_shadow.is_symlink() and not agy_shadow.exists()
@@ -231,6 +267,301 @@ def test_pnpm_store_shadow_cleanup_and_legacy_markers() -> None:
         for legacy in ("mise-pending", "zotero-pending", "user-units.state"):
             assert not (state_dir / legacy).exists(), legacy
         assert (state_dir / "reconcile-state.json").is_file()
+
+        # When mise install fails and downloads.lock.json still tracks a migrated tool (`agy`)
+        # without a mise shim, fetch sync is deferred rather than dropping the working binary.
+        (mise_shims / "agy").unlink()
+        (state_dir / "downloads.lock.json").write_text(
+            json.dumps({"resources": {"agy": {"version": "1.5.28"}}}),
+            encoding="utf-8",
+        )
+        fetch_marker = home / "fetch-ran"
+        fake_fetch = home / ".local/libexec/dotfiles/dotfiles-fetch"
+        fake_fetch.parent.mkdir(parents=True, exist_ok=True)
+        fake_fetch.write_text(f'#!/bin/sh\ntouch "{fetch_marker}"\nexit 0\n', encoding="utf-8")
+        fake_fetch.chmod(0o755)
+        (stub_bin / "mise").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (stub_bin / "mise").chmod(0o755)
+        cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "imrl",
+                    "bundles": ["core", "dev"],
+                    "selection": {"packages": [], "mise": ["agy"], "downloads": []},
+                    "mise_bins": {"agy": "agy"},
+                    "digests": {"mise_config": "m1", "downloads": "d1"},
+                    "pixi": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_mig = run_rec(["--domain", "toolchain", "--config", str(cfg), "--json"], env=env, check=False)
+        assert res_mig.returncode == 1
+        assert not fetch_marker.exists(), "fetch sync must not drop migrated tool while mise install fails"
+        assert "deferred fetch sync" in res_mig.stdout, res_mig.stdout
+
+
+def test_fail_closed_config_and_system_source() -> None:
+    with tempfile.TemporaryDirectory(prefix="dotfiles-rec-failclosed-") as tmp:
+        home = Path(tmp)
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "PATH": "/usr/bin:/bin",
+        }
+        wants = home / ".config/systemd/user/default.target.wants"
+        wants.mkdir(parents=True)
+        tunnel_link = wants / "ssh-tunnel@demo.service"
+        tunnel_link.symlink_to("../ssh-tunnel@.service")
+
+        # 1. Missing or corrupt reconcile.json fails closed and never deletes existing user-service wants links.
+        missing = run_rec(["--domain", "user-services"], env=env, check=False)
+        assert missing.returncode == 1, missing
+        assert tunnel_link.is_symlink(), "missing reconcile.json must not prune user-service enablement"
+
+        bad_cfg = home / ".config/dotfiles/reconcile.json"
+        bad_cfg.parent.mkdir(parents=True, exist_ok=True)
+        bad_cfg.write_text("{not valid json", encoding="utf-8")
+        corrupt = run_rec(["--domain", "user-services", "--json"], env=env, check=False)
+        assert corrupt.returncode == 1 and json.loads(corrupt.stdout)["status"] == "error", corrupt
+        assert tunnel_link.is_symlink()
+
+        # Hook trigger still fails closed (no deletions) while exiting 0 fail-open.
+        corrupt_hook = run_rec(["--trigger", "fetch"], env=env, check=False)
+        assert corrupt_hook.returncode == 0
+        assert tunnel_link.is_symlink()
+
+        # 2. Missing source_dir/system fails closed and never plans pruning of managed root files.
+        fake_root = home / "fake-root"
+        (fake_root / "etc/sysctl.d").mkdir(parents=True)
+        (fake_root / "etc/sysctl.d/90-dotfiles-network.conf").write_text("net.core.rmem_max=1\n")
+        manifest = home / "managed-system-files"
+        manifest.write_text("# Managed\n/etc/sysctl.d/90-dotfiles-network.conf\n", encoding="utf-8")
+        sys_cfg = home / "sys-missing.json"
+        sys_cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "workstation",
+                    "bundles": ["core", "desktop"],
+                    "sudo": True,
+                    "manage_system": True,
+                    "source_dir": str(home / "nonexistent-checkout"),
+                    "system_policy": {
+                        "manifest_path": str(manifest),
+                        "allowed_prune_prefixes": ["/etc/sysctl.d/"],
+                        "test_root_prefix": str(fake_root),
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_sys = run_rec(["--domain", "system", "--config", str(sys_cfg), "--dry-run", "--json"], env=env, check=False)
+        assert res_sys.returncode == 1, res_sys
+        payload = json.loads(res_sys.stdout)
+        assert payload["status"] == "error" and payload["actions"] == [], payload
+
+
+def test_user_services_narrow_hook_digests_and_daemonless_wg() -> None:
+    with tempfile.TemporaryDirectory(prefix="dotfiles-rec-usvc-") as tmp:
+        home = Path(tmp)
+        stub_bin = home / "stubs"
+        stub_bin.mkdir()
+        wg_log = home / "wg-cli.log"
+        (stub_bin / "dotfiles").write_text(
+            f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "dotfiles 0.13.0"; exit 0; fi\n'
+            f'printf "%s\\n" "$*" >> "{wg_log}"\nexit 0\n',
+            encoding="utf-8",
+        )
+        (stub_bin / "dotfiles").chmod(0o755)
+        sc_mode = home / "sc.mode"
+        sc_mode.write_text("ok", encoding="utf-8")
+        (stub_bin / "systemctl").write_text(
+            f'#!/bin/sh\nmode=$(cat "{sc_mode}")\n'
+            'if [ "$2" = "show-environment" ]; then [ "$mode" = "nobus" ] && exit 1 || exit 0; fi\n'
+            'if [ "$2" = "is-active" ]; then [ "$mode" = "fail-wg" ] && exit 0 || exit 3; fi\n'
+            'if [ "$2" = "restart" ] && [ "$mode" = "fail-wg" ]; then echo "boom" >&2; exit 1; fi\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        (stub_bin / "systemctl").chmod(0o755)
+
+        cfg = home / ".config/dotfiles/reconcile.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "laptop",
+                    "bundles": ["core", "laptop"],
+                    "wg": True,
+                    "alma": True,
+                    "tunnels": [],
+                    "vpns": [],
+                    "digests": {
+                        "refresh_unit": "ref-v2",
+                        "refresh_helper": "refh-v1",
+                        "wg_unit": "wgu-v1",
+                        "wg_topology": "wgt-v1",
+                        "ssh_config": "ssh-v1",
+                        "alma_unit": "au-v1",
+                        "alma_sandbox": "as-v1",
+                        "alma_policy": "ap-v2",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        state_file = home / ".local/state/dotfiles/reconcile-state.json"
+        state_file.parent.mkdir(parents=True)
+        state_file.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "domains": {
+                        "user-services": {
+                            "status": "ok",
+                            "summary": "up to date",
+                            "state": {
+                                "tunnels": [],
+                                "vpns": [],
+                                "wg": True,
+                                "alma": True,
+                                "digests": {
+                                    "refresh-unit": "ref-v1",
+                                    "refresh-helper": "refh-v1",
+                                    "wg-unit": "wgu-v1",
+                                    "wg-topology": "wgt-v1",
+                                    "wg-cli": "0.13.0",
+                                    "wg-ssh-config": "ssh-v1",
+                                    "alma-unit": "au-v1",
+                                    "alma-sandbox": "as-v1",
+                                    "alma-policy": "ap-v1",
+                                    "alma-bin": "absent",
+                                    "alma-enabled": "0",
+                                },
+                            },
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "PATH": f"{stub_bin}:/usr/bin:/bin",
+        }
+
+        # 1. Narrow WG-only hook no-work early return must preserve unrelated pending digests (refresh-unit, alma-policy).
+        res_narrow = run_rec(["--trigger", "mise", "--tool", "dotfiles-cli", "--config", str(cfg), "--json"], env=env)
+        assert res_narrow.returncode == 0, res_narrow
+        saved = json.loads(state_file.read_text(encoding="utf-8"))["domains"]["user-services"]["state"]["digests"]
+        assert saved["refresh-unit"] == "ref-v1", saved
+        assert saved["alma-policy"] == "ap-v1", saved
+
+        # 2. Daemonless WG drop-in refresh runs even when user systemd bus is unavailable and needs_systemd=True.
+        dropin = home / ".ssh/config.d/10-dotfiles-wg.conf"
+        dropin.parent.mkdir(parents=True)
+        dropin.write_text("# wg dropin\n")
+        cfg_data = json.loads(cfg.read_text(encoding="utf-8"))
+        cfg_data["digests"]["wg_unit"] = "wgu-v2"
+        cfg_data["digests"]["ssh_config"] = "ssh-v2"
+        cfg.write_text(json.dumps(cfg_data), encoding="utf-8")
+        sc_mode.write_text("nobus", encoding="utf-8")
+        res_nobus = run_rec(["--domain", "user-services", "--config", str(cfg), "--json"], env=env)
+        p_nobus = json.loads(res_nobus.stdout)
+        assert p_nobus["status"] == "deferred", p_nobus
+        assert "network wg on" in wg_log.read_text(encoding="utf-8")
+        saved_nobus = json.loads(state_file.read_text(encoding="utf-8"))["domains"]["user-services"]["state"]["digests"]
+        assert saved_nobus["wg-ssh-config"] == "ssh-v2", saved_nobus
+        assert saved_nobus["wg-unit"] == "wgu-v1", saved_nobus
+
+        # 3. Failed `systemctl --user restart wg.service` returns error and does NOT advance digests.
+        sc_mode.write_text("fail-wg", encoding="utf-8")
+        res_fail = run_rec(["--domain", "user-services", "--config", str(cfg), "--json"], env=env, check=False)
+        assert res_fail.returncode == 1, res_fail
+        p_fail = json.loads(res_fail.stdout)
+        assert p_fail["status"] == "error", p_fail
+        saved_fail = json.loads(state_file.read_text(encoding="utf-8"))["domains"]["user-services"]["state"]["digests"]
+        assert saved_fail["wg-unit"] == "wgu-v1", saved_fail
+
+
+def test_secrets_temp_key_cleanup_on_validation_failure() -> None:
+    with tempfile.TemporaryDirectory(prefix="dotfiles-rec-secrets-") as tmp:
+        home = Path(tmp)
+        stub_bin = home / "stubs"
+        stub_bin.mkdir()
+        (stub_bin / "rbw").write_text(
+            '#!/bin/sh\nif [ "$1" = "unlocked" ]; then exit 0; fi\n'
+            'if [ "$1" = "get" ]; then printf "AGE-SECRET-KEY-1TESTDUMMYVALUE\\n"; exit 0; fi\nexit 1\n',
+            encoding="utf-8",
+        )
+        (stub_bin / "rbw").chmod(0o755)
+        (stub_bin / "age-keygen").write_text("#!/bin/sh\necho age1wrongrecipient\nexit 0\n", encoding="utf-8")
+        (stub_bin / "age-keygen").chmod(0o755)
+
+        cfg = home / ".config/dotfiles/reconcile.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "workstation",
+                    "bundles": ["core", "secrets", "vault"],
+                    "secrets": {
+                        "ageRecipient": "age1expectedrecipient",
+                        "ageIdentity": ".config/chezmoi/key.txt",
+                        "bitwardenItem": "chezmoi age identity",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "PATH": f"{stub_bin}:/usr/bin:/bin",
+        }
+        res = run_rec(["--domain", "secrets", "--config", str(cfg), "--json"], env=env, check=False)
+        assert res.returncode == 1, res
+        chez_dir = home / ".config/chezmoi"
+        leftovers = list(chez_dir.glob(".key.txt.*")) if chez_dir.is_dir() else []
+        assert leftovers == [], f"plaintext temp age key leaked: {leftovers}"
+
+
+def test_system_tree_digest_in_reconcile_json() -> None:
+    if not shutil.which("chezmoi"):
+        return
+    tmpl = ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl"
+    for machine, expect_nonempty in (("laptop", True), ("workstation", True), ("container", False)):
+        raw = subprocess.check_output(
+            [
+                "chezmoi",
+                "--source",
+                str(ROOT),
+                "--no-tty",
+                "--override-data",
+                json.dumps({"machine": machine}),
+                "execute-template",
+                "--file",
+                str(tmpl),
+            ],
+            text=True,
+        )
+        parsed = json.loads(raw)
+        sys_digest = parsed["digests"]["system_tree"]
+        if expect_nonempty:
+            assert len(sys_digest) == 64, (machine, sys_digest)
+        else:
+            assert sys_digest == "", (machine, sys_digest)
 
 
 def test_single_pass_chezmoi_apply_and_verify_without_exclude_scripts() -> None:
@@ -286,8 +617,12 @@ def main() -> int:
     test_trigger_scoping_and_reentrancy()
     test_skills_zotero_cli_sync_and_cli_subcommand()
     test_pnpm_store_shadow_cleanup_and_legacy_markers()
+    test_fail_closed_config_and_system_source()
+    test_user_services_narrow_hook_digests_and_daemonless_wg()
+    test_secrets_temp_key_cleanup_on_validation_failure()
+    test_system_tree_digest_in_reconcile_json()
     test_single_pass_chezmoi_apply_and_verify_without_exclude_scripts()
-    print("ok       dotfiles-reconcile: trigger scoping, re-entrancy, skills, pnpm, shadow cleanup, and single-pass verify pass")
+    print("ok       dotfiles-reconcile: trigger scoping, fail-closed guards, skills -I, pnpm, shadow cleanup, WG/secrets, and single-pass verify pass")
     return 0
 
 

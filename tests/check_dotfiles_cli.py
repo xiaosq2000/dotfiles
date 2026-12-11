@@ -737,6 +737,66 @@ exit 0
         "update --init --dry-run --verbose --exclude externals",
     ], chezmoi_log.read_text(encoding="utf-8")
 
+    # Live `dotfiles sync --no-sudo --no-initramfs --no-externals` forwards legacy compat env vars
+    # to `chezmoi apply` and automatically runs a follow-up apply+verify if reconcile acquires a new age key.
+    sync_env_home = home / "sync-age-home"
+    sync_env_stubs = sync_env_home / "stubs"
+    sync_env_stubs.mkdir(parents=True)
+    sync_log = sync_env_home / "sync-trace.log"
+    sync_key = sync_env_home / ".config/chezmoi/key.txt"
+    sync_cfg = sync_env_home / ".config/chezmoi/chezmoi.toml"
+    sync_cfg.parent.mkdir(parents=True, exist_ok=True)
+    sync_cfg.write_text('[data]\nmachine = "workstation"\ntheme = "rose-pine"\n', encoding="utf-8")
+    sync_cz = sync_env_stubs / "chezmoi"
+    sync_cz.write_text(
+        f'#!/bin/sh\n'
+        f'if [ "$1" = "data" ]; then\n'
+        f'  exec "{real_chezmoi}" --source "{ROOT}" --destination "{sync_env_home}" --config "{sync_cfg}" --persistent-state "{sync_env_home}/state.boltdb" "$@"\n'
+        f'fi\n'
+        f'if [ "$1" = "source-path" ]; then printf "%s\\n" "{ROOT}"; exit 0; fi\n'
+        f'printf "chezmoi:%s:skip_sys=%s:skip_init=%s\\n" "$*" "${{DOTFILES_SKIP_SYSTEM:-}}" "${{DOTFILES_SKIP_INITRAMFS:-}}" >> "{sync_log}"\n'
+        f'exit 0\n',
+        encoding="utf-8",
+    )
+    sync_cz.chmod(0o755)
+    fake_sync_rec = sync_env_home / ".local/libexec/dotfiles/dotfiles-reconcile"
+    fake_sync_rec.parent.mkdir(parents=True, exist_ok=True)
+    fake_sync_rec.write_text(
+        f'#!/bin/sh\n'
+        f'printf "reconcile:%s\\n" "$*" >> "{sync_log}"\n'
+        f'if [ "$*" = "--trigger sync --domain secrets" ]; then exit 0; fi\n'
+        f'if [ ! -f "{sync_key}" ]; then printf "AGE-SECRET-KEY-1TEST\\n" > "{sync_key}"; fi\n'
+        f'exit 0\n',
+        encoding="utf-8",
+    )
+    fake_sync_rec.chmod(0o755)
+    sync_age_env = {
+        **env,
+        "HOME": str(sync_env_home),
+        "XDG_CONFIG_HOME": str(sync_env_home / ".config"),
+        "XDG_STATE_HOME": str(sync_env_home / ".local/state"),
+        "XDG_DATA_HOME": str(sync_env_home / ".local/share"),
+        "PATH": f"{sync_env_stubs}{os.pathsep}{env['PATH']}",
+    }
+    sync_age_res = subprocess.run(
+        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
+        env=sync_age_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert sync_age_res.returncode == 0, sync_age_res.stderr
+    trace_lines = sync_log.read_text(encoding="utf-8").splitlines()
+    assert trace_lines == [
+        "reconcile:--trigger sync --domain secrets",
+        "chezmoi:apply --exclude externals:skip_sys=1:skip_init=1",
+        "chezmoi:verify --exclude externals:skip_sys=:skip_init=",
+        "reconcile:--trigger sync --no-sudo --no-initramfs --no-externals",
+        "chezmoi:apply --exclude externals:skip_sys=1:skip_init=1",
+        "chezmoi:verify --exclude externals:skip_sys=:skip_init=",
+        "reconcile:--trigger sync --no-sudo --no-initramfs --no-externals",
+    ], trace_lines
+
     # WireGuard CLI tests: wg init (canonical path even under non-default XDG_DATA_HOME),
     # loose private.key detection in doctor, NM kernel wg0 on/off lifecycle for initiator & responder.
     wg_stub_dir = home / "wg-stubs"

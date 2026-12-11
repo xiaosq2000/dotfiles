@@ -1139,6 +1139,32 @@ fn parse_zotero_default_profile(home: &Path) -> Option<PathBuf> {
     resolved.is_dir().then_some(resolved)
 }
 
+fn collect_cgroup_pids(dir: &Path, depth: usize, pids: &mut BTreeSet<u32>) {
+    if depth > 8 {
+        return;
+    }
+    let procs = dir.join("cgroup.procs");
+    if let Ok(txt) = fs::read_to_string(&procs) {
+        for line in txt.lines() {
+            if let Ok(pid) = line.trim().parse::<u32>()
+                && pid > 0
+            {
+                pids.insert(pid);
+            }
+        }
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Ok(ft) = entry.file_type()
+            && ft.is_dir()
+        {
+            collect_cgroup_pids(&entry.path(), depth + 1, pids);
+        }
+    }
+}
+
 fn check_alma_running_stale(home: &Path) -> Option<String> {
     let alma_root = home.join(".local/opt/dotfiles/alma-server");
     let cur_path = alma_root.join("current");
@@ -1193,15 +1219,9 @@ fn check_alma_running_stale(home: &Path) -> Option<String> {
     let mut pids = BTreeSet::new();
     if !cg_rel.is_empty() {
         for base in ["/sys/fs/cgroup", "/sys/fs/cgroup/systemd"] {
-            let procs = Path::new(base).join(&cg_rel).join("cgroup.procs");
-            if let Ok(txt) = fs::read_to_string(&procs) {
-                for line in txt.lines() {
-                    if let Ok(pid) = line.trim().parse::<u32>()
-                        && pid > 0
-                    {
-                        pids.insert(pid);
-                    }
-                }
+            let cg_dir = Path::new(base).join(&cg_rel);
+            if cg_dir.is_dir() {
+                collect_cgroup_pids(&cg_dir, 0, &mut pids);
             }
         }
     }
@@ -1418,7 +1438,7 @@ pub fn check_reconcile_with_xdg(
     if let Ok(entries) = fs::read_dir(&fetch_bin_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if selected_mise_bins.contains(&name) && fs::symlink_metadata(entry.path()).is_ok() {
+            if selected_mise_bins.contains(&name) && is_executable(&entry.path()) {
                 shadowed_mise_bins.push(name);
             }
         }
@@ -3310,6 +3330,7 @@ umask = 0o022
     #[test]
     fn check_reconcile_detects_physical_staleness_and_ledger_state() {
         use crate::model::{BundleSpec, MiseToolSpec};
+        use std::os::unix::fs::PermissionsExt;
 
         let base = std::env::temp_dir().join(format!("dotfiles-reconcile-audit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -3358,7 +3379,21 @@ umask = 0o022
 
         let shadow_agy = base.join(".local/opt/dotfiles/bin/agy");
         fs::create_dir_all(shadow_agy.parent().unwrap()).unwrap();
+        // Dangling symlink and non-executable file must NOT trigger shadow warnings.
+        std::os::unix::fs::symlink(base.join("missing-target"), &shadow_agy).unwrap();
+        let dangling_audit =
+            super::check_reconcile_with_xdg(&base, &xdg_state, &xdg_data, &bundles, Some(&data));
+        assert!(dangling_audit.shadowed_mise_bins.is_empty(), "{dangling_audit:?}");
+        fs::remove_file(&shadow_agy).unwrap();
+
         fs::write(&shadow_agy, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&shadow_agy, fs::Permissions::from_mode(0o644)).unwrap();
+        let nonexec_audit =
+            super::check_reconcile_with_xdg(&base, &xdg_state, &xdg_data, &bundles, Some(&data));
+        assert!(nonexec_audit.shadowed_mise_bins.is_empty(), "{nonexec_audit:?}");
+
+        // Executable file DOES shadow mise tool `agy`.
+        fs::set_permissions(&shadow_agy, fs::Permissions::from_mode(0o755)).unwrap();
 
         let state_file = xdg_state.join("dotfiles/reconcile-state.json");
         fs::create_dir_all(state_file.parent().unwrap()).unwrap();
@@ -3398,6 +3433,22 @@ umask = 0o022
                 super::check_reconcile_with_xdg(&base, &xdg_state, &xdg_data, &bundles, Some(&data));
             assert!(audit2.zotero_plugins_stale, "{audit2:?}");
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_cgroup_pids_walks_child_cgroups_recursively() {
+        let base = std::env::temp_dir().join(format!("dotfiles-cg-walk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let child = base.join("nested/payload");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(base.join("cgroup.procs"), "101\n").unwrap();
+        fs::write(child.join("cgroup.procs"), "202\n303\n").unwrap();
+
+        let mut pids = std::collections::BTreeSet::new();
+        super::collect_cgroup_pids(&base, 0, &mut pids);
+        assert_eq!(pids, std::collections::BTreeSet::from([101, 202, 303]));
 
         let _ = fs::remove_dir_all(&base);
     }

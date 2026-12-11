@@ -5,6 +5,32 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
 {{- $m := index .machines .machine -}}
 {{- $selection := includeTemplate "software-selection" . | fromJson -}}
 {{- $herdrManifest := include "dot_local/libexec/dotfiles/herdr-nav-plugin/herdr-plugin.toml" | fromToml -}}
+{{- $sysParts := list -}}
+{{- if and (get $m "sudo" | default false) (get $m "manageSystem" | default false) -}}
+{{-   $sysRoots := list -}}
+{{-   range $b := (get $m "bundles" | default list) -}}
+{{-     if ne $b $.machine -}}
+{{-       $sysRoots = append $sysRoots $b -}}
+{{-     end -}}
+{{-   end -}}
+{{-   $sysRoots = append $sysRoots $.machine -}}
+{{-   range $root := $sysRoots -}}
+{{-     range $p := (glob (joinPath $.chezmoi.sourceDir "system" $root "**")) -}}
+{{-       $st := stat $p -}}
+{{-       if and $st (not $st.isDir) -}}
+{{-         $rel := trimPrefix $.chezmoi.sourceDir $p -}}
+{{-         if and (not (contains "/__pycache__/" $rel)) (not (hasSuffix ".pyc" $rel)) (not (hasSuffix ".pyo" $rel)) -}}
+{{-           $exec := mod (div $st.mode 64) 2 -}}
+{{-           $sysParts = append $sysParts (printf "%s:%d:%s" $rel $exec (include $p | sha256sum)) -}}
+{{-         end -}}
+{{-       end -}}
+{{-     end -}}
+{{-   end -}}
+{{- end -}}
+{{- $systemTreeDigest := "" -}}
+{{- if $sysParts -}}
+{{-   $systemTreeDigest = (join "\n" $sysParts | sha256sum) -}}
+{{- end -}}
 {{- $digests := dict
       "pixi_global" (includeTemplate "dot_pixi/manifests/pixi-global.toml.tmpl" . | sha256sum)
       "mise_config" (includeTemplate "private_dot_config/mise/config.toml.tmpl" . | sha256sum)
@@ -24,6 +50,7 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
       "alma_policy" (include ".chezmoidata/policy.toml" | sha256sum)
       "pre_commit_config" (include ".pre-commit-config.yaml" | sha256sum)
       "secret_hook" (include ".github/scripts/check-secrets.py" | sha256sum)
+      "system_tree" $systemTreeDigest
 -}}
 {{- $miseBins := dict -}}
 {{- range $id := $selection.mise -}}

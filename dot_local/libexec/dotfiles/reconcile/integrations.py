@@ -499,7 +499,11 @@ def _reconcile_zotero(
             else:
                 ctx.log(f"zotero setup: enable {name} in Zotero's plugin manager if disabled")
         except (OSError, ValueError, KeyError, TypeError, BadZipFile) as exc:
-            ctx.warn(f"zotero setup: {name} installation skipped ({exc})")
+            msg = f"zotero setup: {name} installation skipped ({exc})"
+            ctx.warn(msg)
+            issues.append(msg)
+            deferred_reason = deferred_reason or "install_failed"
+            retry_hint = retry_hint or "Fix or re-fetch Zotero plugin package and run `dotfiles reconcile --domain integrations`"
 
     if not ctx.dry_run:
         if deferred_reason:

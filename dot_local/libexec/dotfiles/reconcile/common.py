@@ -150,15 +150,39 @@ def resolve_tool(name: str, env: dict[str, str], home: Path) -> str | None:
     return shutil.which(name, path=env.get("PATH"))
 
 
-def load_config(xdg_config: Path, config_override: Path | None = None) -> dict[str, Any]:
+class ConfigError(ValueError):
+    """Raised when reconcile.json is missing, unreadable, or malformed."""
+
+
+def validate_config(data: Any, path: Path) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ConfigError(f"{path}: expected JSON object")
+    if data.get("schema_version") != STATE_SCHEMA_VERSION:
+        raise ConfigError(f"{path}: unsupported or missing schema_version (expected {STATE_SCHEMA_VERSION})")
+    machine = data.get("machine")
+    if not isinstance(machine, str) or not machine.strip():
+        raise ConfigError(f"{path}: missing non-empty 'machine' field")
+    if not isinstance(data.get("bundles"), list):
+        raise ConfigError(f"{path}: missing list 'bundles' field")
+    return data
+
+
+def load_config(
+    xdg_config: Path,
+    config_override: Path | None = None,
+    *,
+    required: bool = True,
+) -> dict[str, Any]:
     path = config_override or (xdg_config / "dotfiles/reconcile.json")
     if not path.is_file():
+        if required:
+            raise ConfigError(f"reconcile manifest not found: {path}")
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ConfigError(f"cannot load {path}: {exc}") from exc
+    return validate_config(data, path)
 
 
 def sha256_file(path: Path) -> str:
@@ -265,12 +289,14 @@ def cleanup_legacy_markers(state_dir: Path) -> None:
 
 @contextlib.contextmanager
 def node_lock(env: dict[str, str], nonblocking: bool = False):
-    """Acquire a node-local mutex (safe on NFS $HOME such as sicc)."""
-    runtime_dir = (env.get("XDG_RUNTIME_DIR") or "").strip()
-    if runtime_dir and Path(runtime_dir).is_dir() and os.access(runtime_dir, os.W_OK):
-        lock_root = Path(runtime_dir) / "dotfiles"
-    else:
-        lock_root = Path(tempfile.gettempdir()) / f"dotfiles-{os.getuid()}"
+    """Acquire a deterministic per-UID node-local mutex (safe on NFS $HOME such as sicc)."""
+    del env
+    tmp_base = Path("/tmp")
+    if not (tmp_base.is_dir() and os.access(tmp_base, os.W_OK)):
+        tmp_base = Path(tempfile.gettempdir())
+    lock_root = tmp_base / f"dotfiles-{os.getuid()}"
+    if lock_root.is_symlink():
+        raise OSError(f"refusing symlinked lock directory {lock_root}")
     lock_root.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         os.chmod(lock_root, 0o700)

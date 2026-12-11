@@ -2398,6 +2398,7 @@ def main(argv=None):
     }
     had_error = False
     had_warn = False
+    had_deferred = False
     all_changes = []
     total_rx = None
 
@@ -2434,6 +2435,8 @@ def main(argv=None):
             render_layer_result(rec_result, dry_run=False, verbose=args.verbose)
             if rec_result.status == "error":
                 had_error = True
+            elif rec_result.status == "warn":
+                had_deferred = True
 
     if not args.dry_run and not args.no_doctor:
         doc_result = run_doctor(args, env)
@@ -2465,6 +2468,14 @@ def main(argv=None):
             flush=True,
         )
         return 1
+    if had_deferred:
+        tail = f"{change_summary}{g['sep']}{dl_summary} ({elapsed})" if dl_summary else f"{change_summary} ({elapsed})"
+        print(
+            f"\n  {_paint('33', g['warn'])} {_paint('1;33', 'upgrade complete (pending reconciliation)')}  "
+            f"{_paint('2', tail)}",
+            flush=True,
+        )
+        return 0
     done_label = "dry-run complete" if args.dry_run else "upgrade complete"
     tail = f"{change_summary}{g['sep']}{dl_summary} ({elapsed})" if dl_summary else f"{change_summary} ({elapsed})"
     print(

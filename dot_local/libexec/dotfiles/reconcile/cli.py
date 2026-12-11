@@ -11,6 +11,7 @@ from typing import Any
 
 from .common import (
     ALL_DOMAINS,
+    ConfigError,
     DomainOutcome,
     ReconcileContext,
     build_env,
@@ -143,7 +144,11 @@ def _run_skills_subcommand(argv: list[str]) -> int:
     xdg_state = xdg_dir(env, "XDG_STATE_HOME", ".local/state", home)
     xdg_data = xdg_dir(env, "XDG_DATA_HOME", ".local/share", home)
     xdg_cache = xdg_dir(env, "XDG_CACHE_HOME", ".cache", home)
-    cfg = load_config(xdg_config)
+    try:
+        cfg = load_config(xdg_config, required=False)
+    except ConfigError as exc:
+        print(f"dotfiles-reconcile: {exc}", file=sys.stderr, flush=True)
+        return 1
     ctx = ReconcileContext(
         home=home,
         xdg_config=xdg_config,
@@ -157,7 +162,8 @@ def _run_skills_subcommand(argv: list[str]) -> int:
         verbose=args.verbose,
         prune=args.prune,
     )
-    outcome = reconcile_skills(ctx)
+    with node_lock(env, nonblocking=False):
+        outcome = reconcile_skills(ctx)
     return 0 if outcome.status != "error" else 1
 
 
@@ -183,7 +189,26 @@ def main(argv: list[str] | None = None) -> int:
     xdg_data = xdg_dir(env, "XDG_DATA_HOME", ".local/share", home)
     xdg_cache = xdg_dir(env, "XDG_CACHE_HOME", ".cache", home)
     config_override = Path(args.config) if args.config else None
-    cfg = load_config(xdg_config, config_override)
+    fail_open = trigger in HOOK_TRIGGERS
+    try:
+        cfg = load_config(xdg_config, config_override, required=True)
+    except ConfigError as exc:
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "status": "error",
+                        "trigger": trigger,
+                        "domains": {},
+                        "actions": [],
+                        "error": str(exc),
+                    },
+                    indent=2,
+                )
+            )
+        elif not args.quiet:
+            print(f"dotfiles-reconcile: {exc}", file=sys.stderr, flush=True)
+        return 0 if fail_open else 1
 
     layers = {p.strip().lower() for p in (args.layers or "").split(",") if p.strip()}
     ctx = ReconcileContext(
@@ -210,7 +235,6 @@ def main(argv: list[str] | None = None) -> int:
     if not plan:
         return 0
 
-    fail_open = trigger in HOOK_TRIGGERS
     outcomes: list[DomainOutcome] = []
 
     with node_lock(env, nonblocking=fail_open) as acquired:
@@ -268,7 +292,7 @@ def main(argv: list[str] | None = None) -> int:
             "actions": [a for o in outcomes for a in o.actions],
         }
         print(json.dumps(payload, indent=2))
-    elif not args.quiet and trigger in {"manual", "sync"}:
+    elif not args.quiet and (trigger in {"manual", "sync"} or args.verbose):
         for o in outcomes:
             if o.status == "skipped" and not args.verbose:
                 continue

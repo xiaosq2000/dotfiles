@@ -183,7 +183,10 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-rtk-hook-") as rtk_tmp:
         encoding="utf-8",
     )
     rtk_cfg = rtk_home / "reconcile.json"
-    rtk_cfg.write_text(json.dumps({"machine": "workstation", "bundles": ["dev"]}), encoding="utf-8")
+    rtk_cfg.write_text(
+        json.dumps({"schema_version": 1, "machine": "workstation", "bundles": ["dev"]}),
+        encoding="utf-8",
+    )
     rtk_env = {
         "HOME": str(rtk_home),
         "XDG_CONFIG_HOME": str(rtk_home / ".config"),

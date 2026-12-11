@@ -1006,6 +1006,7 @@ print("VERBOSE DOCTOR FULL OUTPUT")
         )
         assert "reconcile" in rec_def.stdout and "1 deferred" in rec_def.stdout, rec_def.stdout
         assert "close Zotero to install Better BibTeX" in rec_def.stdout, rec_def.stdout
+        assert "upgrade complete (pending reconciliation)" in rec_def.stdout, rec_def.stdout
         log_file.unlink()
 
         rec_err = subprocess.run(

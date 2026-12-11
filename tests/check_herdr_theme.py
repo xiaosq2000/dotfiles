@@ -247,7 +247,10 @@ command = "echo custom-global-up"
     plugin_src_dir.mkdir(parents=True, exist_ok=True)
     (plugin_src_dir / "herdr-plugin.toml").write_text('name = "herdr-nav"\n', encoding="utf-8")
     herdr_rec_cfg = base / "reconcile-herdr.json"
-    herdr_rec_cfg.write_text(json.dumps({"machine": "workstation", "bundles": ["dev"]}), encoding="utf-8")
+    herdr_rec_cfg.write_text(
+        json.dumps({"schema_version": 1, "machine": "workstation", "bundles": ["dev"]}),
+        encoding="utf-8",
+    )
     subprocess.run(
         [
             sys.executable,
