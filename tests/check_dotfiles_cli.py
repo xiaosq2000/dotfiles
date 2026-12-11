@@ -189,11 +189,19 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     assert ag_report["agents"]["codex"]["notify_configured"] is False, ag_report
 
     # Codex notify hook and gh-agent status are reported in both JSON and text `dotfiles agent status`.
+    # A hosts.yml without oauth_token (e.g., stored in hidden GNOME Keyring) stays unset.
     codex_hooks = home / ".codex/hooks.json"
     codex_hooks.parent.mkdir(parents=True, exist_ok=True)
     codex_hooks.write_text('{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"~/.agents/hooks/agent-notify.py"}]}]}}\n')
     (home / ".config/gh-agent").mkdir(parents=True, exist_ok=True)
     (home / ".config/gh-agent/hosts.yml").write_text("github.com:\n  user: agent-bot\n")
+    ag_keyring_only = json.loads(
+        subprocess.check_output([*CMD, "agent", "status", "--json"], env=test_env, text=True)
+    )
+    assert ag_keyring_only["gh_agent_configured"] is False, ag_keyring_only
+    (home / ".config/gh-agent/hosts.yml").write_text(
+        "github.com:\n  user: agent-bot\n  oauth_token: synthetic-local-placeholder\n"
+    )
     ag_txt = subprocess.run(
         [*CMD, "agent", "status"],
         env=test_env,
@@ -201,7 +209,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         capture_output=True,
         check=True,
     )
-    assert "codex" in ag_txt.stdout and "notify=ok" in ag_txt.stdout and "gh-agent ok" in ag_txt.stdout, ag_txt.stdout
+    assert "codex" in ag_txt.stdout and "notify=ok" in ag_txt.stdout and "gh-agent configured" in ag_txt.stdout, ag_txt.stdout
 
     # Explicit `dotfiles jail --mask-gh -- codex` injects -s danger-full-access and --no-daemon.
     jail_res = subprocess.run(

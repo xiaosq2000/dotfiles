@@ -24,11 +24,12 @@ Daily commands: `dotfiles` (TUI), `dotfiles sync` (reconciles `~` and `/`, promp
 Encrypted files (`encrypted_private_*.age`) decrypt via `~/.config/chezmoi/key.txt` (backed up in Bitwarden as `chezmoi age identity`; never deployed to `vps`).
 
 - **Fleet trust boundary**: `vault` (`rbw`, `libsecret`) deploys only on solo personal hosts (`workstation`, `laptop`); shared hosts (`imrl`, `sicc`) take `secrets` (`age`, `sops`, `gh`) without a full Bitwarden client.
-- **Coding-agent sandbox (`agent-jail`)**: all four agents (`claude`, `codex`, `agy`, `pi`) run under `$HOME`-allowlist `bwrap`/`Landlock` isolation with read-only `.git/{hooks,config}`, TCP `23001` blocked, and `HERDR_SOCKET_PATH`/`SSH_AUTH_SOCK`/D-Bus denied by default. Opt in with `DOTFILES_JAIL_ALLOW_HERDR=1` (`--allow-herdr`), `DOTFILES_JAIL_ALLOW_SSH=1` (`--allow-ssh`), or `unjail <agent>`.
-- **Scoped agent GitHub auth**: personal `~/.config/gh` is hidden from jailed agents. Create a Fine-Grained PAT (`Contents`/`Pull requests`/`Issues` only; no repo deletion, secrets, or keys) and sign in once:
+- **Coding-agent sandbox (`agent-jail`)**: all four agents (`claude`, `codex`, `agy`, `pi`) run under `$HOME`-allowlist `bwrap` (`--unshare-pid`) / `Landlock` isolation with read-only `.git/{hooks,config}`, TCP `23001` blocked, host shell caches (`.cache/zsh`) and `PATH` bin dirs protected, and `HERDR_SOCKET_PATH`/`SSH_AUTH_SOCK`/X11/D-Bus denied by default. Opt in with `DOTFILES_JAIL_ALLOW_HERDR=1` (`--allow-herdr`), `DOTFILES_JAIL_ALLOW_SSH=1` (`--allow-ssh`), `DOTFILES_JAIL_ALLOW_X11=1` (`--allow-x11`), or `unjail <agent>`. (On HPC nodes without unprivileged user namespaces, Landlock provides rootless `$HOME`-allowlist + TCP `23001` + ABI v6+ signal/abstract-socket fallback; full PID/mount overrides and pathname AF_UNIX isolation require `bwrap`.)
+- **Scoped agent GitHub auth**: personal `~/.config/gh` is hidden and inherited `GH_TOKEN`/`GITHUB_TOKEN` env vars are stripped. Create a Fine-Grained PAT (`Contents`/`Pull requests`/`Issues` only; no repo deletion, secrets, or keys) and save it to `~/.config/gh-agent/hosts.yml` (mode `0600`, bypassing the hidden system keyring):
 
 ```sh
-GH_CONFIG_DIR=~/.config/gh-agent gh auth login
+umask 077 && mkdir -p ~/.config/gh-agent
+GH_CONFIG_DIR=~/.config/gh-agent gh auth login --insecure-storage
 ```
 
 First-time `rbw` setup on personal `vault` hosts (against `bitwarden.com`, skipping `rbw register` causes HTTP 400 bot-detection errors; on GNOME, switch pinentry so the dialog does not grab the pointer while copying the API key):
@@ -41,10 +42,11 @@ rbw login && rbw unlock
 chezmoi apply  # fetches key; run once more so encrypted targets deploy
 ```
 
-Shared hosts (`imrl`, `sicc`) without `vault`: push `~/.config/chezmoi/key.txt` once from a personal host:
+Shared hosts (`imrl`, `sicc`) without `vault`: validate and push `~/.config/chezmoi/key.txt` atomically once from a personal host:
 
 ```sh
-rbw get "chezmoi age identity" | ssh <host> 'umask 077 && mkdir -p ~/.config/chezmoi && cat > ~/.config/chezmoi/key.txt'
+key="$(rbw get "chezmoi age identity")" && printf '%s\n' "$key" | grep -q '^AGE-SECRET-KEY-' && \
+  printf '%s\n' "$key" | ssh <host> 'umask 077 && mkdir -p ~/.config/chezmoi && tmp=$(mktemp ~/.config/chezmoi/key.txt.XXXXXX) && cat > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" ~/.config/chezmoi/key.txt'
 ```
 
 Key rotation: `age-keygen -o` -> re-encrypt all `encrypted_*` files -> update `ageRecipient` in `.chezmoidata/secrets.toml` and Bitwarden -> `chezmoi init` on every host (keep the old key until all hosts rotate).

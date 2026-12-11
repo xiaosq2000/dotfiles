@@ -631,7 +631,8 @@ fn file_contains(path: &Path, needle: &str) -> bool {
 fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
     let has_bundle = bundles.iter().any(|b| b == "dev");
     let agent_notify = is_executable(&home.join(".agents/hooks/agent-notify.py"));
-    let gh_agent_configured = home.join(".config/gh-agent/hosts.yml").is_file();
+    let gh_agent_configured =
+        file_contains(&home.join(".config/gh-agent/hosts.yml"), "oauth_token:");
     let jail_bin = home.join(".local/libexec/dotfiles/agent-jail");
 
     let active_jail = if env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1") {
@@ -648,42 +649,55 @@ fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
     let mut jail_backends = Vec::new();
     if active_jail.as_deref() == Some("bwrap") {
         jail_backends.push("bwrap".to_string());
-    } else if which("bwrap").is_some() {
-        let (rc, _, _) = run_capture(
-            "bwrap",
-            &[
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--",
-                "/bin/true",
-            ],
-        );
-        if rc == 0 {
-            jail_backends.push("bwrap".to_string());
+    } else if jail_bin.is_file()
+        && let Some(bwrap_path) = which("bwrap")
+    {
+        let is_setuid = fs::metadata(&bwrap_path)
+            .map(|m| (m.permissions().mode() & 0o4000) != 0)
+            .unwrap_or(true);
+        if !is_setuid {
+            let (rc, _, _) = run_capture(
+                "bwrap",
+                &[
+                    "--unshare-pid",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--dev",
+                    "/dev",
+                    "--proc",
+                    "/proc",
+                    "--",
+                    "/bin/true",
+                ],
+            );
+            if rc == 0 {
+                jail_backends.push("bwrap".to_string());
+            }
         }
     }
     if jail_bin.is_file() {
         let jail_str = jail_bin.to_string_lossy().into_owned();
-        let (rc, _, _) = run_capture(
-            "python3",
-            &[
-                &jail_str,
-                "--force",
-                "--workspace",
-                "/tmp",
-                "--backend",
-                "landlock",
-                "--",
-                "/bin/true",
-            ],
-        );
-        if rc == 0 {
-            jail_backends.push("landlock".to_string());
+        let probe_dir = env::temp_dir().join(format!("dotfiles-doctor-probe-{}", std::process::id()));
+        if fs::create_dir_all(&probe_dir).is_ok() {
+            let probe_str = probe_dir.to_string_lossy().into_owned();
+            let (rc, _, _) = run_capture(
+                "python3",
+                &[
+                    &jail_str,
+                    "--force",
+                    "--workspace",
+                    &probe_str,
+                    "--backend",
+                    "landlock",
+                    "--",
+                    "/bin/true",
+                ],
+            );
+            let _ = fs::remove_dir(&probe_dir);
+            if rc == 0 {
+                jail_backends.push("landlock".to_string());
+            }
         }
     }
 

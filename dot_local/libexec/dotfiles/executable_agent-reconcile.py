@@ -519,6 +519,18 @@ def main():
             spec = json.loads(args.spec)
         output = HANDLERS[args.target](raw, spec)
     except Exception as error:
+        retired_markers = (
+            "key-guard.py",
+            "dotfiles-guard.ts",
+            "dotfiles-key-guard",
+            "permissions.key-guard",
+        )
+        if any(marker in raw for marker in retired_markers):
+            warn(
+                args.target,
+                f"reconciliation failed while retired hook references remain (target left unchanged): {error}",
+            )
+            return 1
         warn(args.target, f"left file unchanged: {error}")
         output = raw
     sys.stdout.write(output)

@@ -859,7 +859,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                 lines.push(kv(
                     "gh-agent PAT",
                     if ag.gh_agent_configured {
-                        "~/.config/gh-agent (ok)"
+                        "~/.config/gh-agent/hosts.yml (token present)"
                     } else {
                         "unset (fail-closed)"
                     },
@@ -885,17 +885,24 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                 }
                 lines.push(Line::raw(""));
                 lines.push(section_heading("4-Agent Sandbox Coverage", p));
+                let jail_ready = !ag.agent_jail_backends.is_empty();
                 for name in AGENT_NAMES {
                     if let Some(info) = ag.agents.get(name) {
                         let installed = info.binary.is_some();
                         let notify_ok = info.notify_configured.unwrap_or(false);
                         let dot = if installed { app.glyphs.on } else { app.glyphs.off };
                         let col = if installed { p.ok } else { p.fg };
-                        let cov_lbl = if notify_ok {
-                            "agent-jail ($HOME allowlist) · notify ok"
+                        let jail_lbl = if jail_ready {
+                            "agent-jail ready"
                         } else {
-                            "agent-jail ($HOME allowlist) · notify missing"
+                            "agent-jail unavailable"
                         };
+                        let notify_lbl = if notify_ok {
+                            "notify ok"
+                        } else {
+                            "notify missing"
+                        };
+                        let cov_lbl = format!("{jail_lbl} · {notify_lbl}");
                         lines.push(Line::from(vec![
                             Span::styled(format!("{dot} "), Style::default().fg(col)),
                             Span::styled(
@@ -903,8 +910,8 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                                 Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
                             ),
                             Span::styled(
-                                cov_lbl.to_string(),
-                                Style::default().fg(if notify_ok { p.vcs } else { p.warn }),
+                                cov_lbl,
+                                Style::default().fg(if jail_ready && notify_ok { p.vcs } else { p.warn }),
                             ),
                         ]));
                     }
@@ -3967,7 +3974,7 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                 lines.push(kv(
                     "Sandbox",
                     if a.sandbox_present {
-                        "bwrap pid+allowlist · key-guard (ALMA_TOOL_APPROVAL=deny)"
+                        "bwrap pid+allowlist · ALMA_TOOL_APPROVAL=deny"
                     } else {
                         "missing (run `dotfiles sync`)"
                     },

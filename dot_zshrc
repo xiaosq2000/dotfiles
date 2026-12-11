@@ -590,8 +590,9 @@ fi
 # - `codex` runs inside agent-jail with `-s danger-full-access --no-daemon` so
 #   outer bwrap/Landlock enforces $HOME allowlist + .git/hooks RO + TCP 23001.
 # - `agy` defaults to `--dangerously-skip-permissions` inside agent-jail.
-# - High-privilege sockets (`HERDR_SOCKET_PATH`, `SSH_AUTH_SOCK`) are denied by
-#   default; opt in with `DOTFILES_JAIL_ALLOW_HERDR=1` or `DOTFILES_JAIL_ALLOW_SSH=1`.
+# - High-privilege sockets (`HERDR_SOCKET_PATH`, `SSH_AUTH_SOCK`, X11) are
+#   denied by default; opt in with `DOTFILES_JAIL_ALLOW_HERDR=1`,
+#   `DOTFILES_JAIL_ALLOW_SSH=1`, or `DOTFILES_JAIL_ALLOW_X11=1`.
 # - Scoped GitHub auth: `GH_CONFIG_DIR=~/.config/gh-agent` (Fine-Grained PAT).
 # - Escape hatches: `unjail <agent> ...`, `DOTFILES_NO_JAIL=1 <agent> ...`, or `command <agent> ...`.
 # - Extra writable paths: `DOTFILES_JAIL_RW=/path1:/path2 <agent> ...`.
@@ -616,7 +617,7 @@ if [[ -x "${HOME}/.local/libexec/dotfiles/agent-jail" ]]; then
                 command "$_agent" "$@"
                 return
                 ;;
-            agy:acp|agy:agent|agy:agents|agy:changelog|agy:mic-serve|agy:models|agy:remote-control)
+            agy:agent|agy:agents|agy:changelog|agy:mic-serve|agy:models|agy:remote-control)
                 command "$_agent" "$@"
                 return
                 ;;

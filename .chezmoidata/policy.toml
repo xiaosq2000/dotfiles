@@ -43,6 +43,7 @@ masked_dirs = [
     ".config/rbw",
     ".cache/rbw",
     ".local/share/rbw",
+    ".local/share/uv/credentials",
 ]
 masked_files = [
     ".config/chezmoi/key.txt",
@@ -53,6 +54,7 @@ masked_files = [
     ".cargo/credentials.toml",
     ".huggingface/token",
     ".cache/huggingface/token",
+    ".cache/huggingface/stored_tokens",
     ".claude/.credentials.json",
     ".codex/auth.json",
     ".pi/agent/auth.json",
@@ -62,6 +64,10 @@ masked_files = [
 # OpenSSH 10 user-namespace fix: hide /etc/ssh/ssh_config.d inside bwrap so ssh
 # does not abort with "Bad owner or permissions" on root-owned drop-ins.
 hide_system_dirs = ["/etc/ssh/ssh_config.d"]
+# Non-secret $HOME subdirectories hidden from jailed agents even inside a
+# mounted parent (e.g. .cache/zsh holds host zsh completion dumps sourced on
+# future host shell startups).
+hide_home_dirs = [".cache/zsh"]
 # Localhost control ports blocked from jailed coding agents via Linux Landlock
 # ABI v4+ (LANDLOCK_ACCESS_NET_CONNECT_TCP). All other localhost ports remain
 # open so torchrun/DDP, wandb-core, Zotero MCP (23119), and unit tests work.
@@ -81,6 +87,10 @@ home_ro_dirs = [
     ".local/texlive",
     ".local/share/sbc",
     ".local/share/sheldon",
+    ".local/share/pnpm",
+    ".local/share/uv/python",
+    ".local/share/uv/tools",
+    ".cargo/bin",
     ".config/dotfiles",
     ".config/git",
     ".config/mise",
@@ -97,26 +107,25 @@ home_ro_files = [
     ".zshenv",
     ".zshrc",
     ".profile",
+    ".gitconfig",
     ".latexmkrc",
     ".dircolors",
     ".config/starship.toml",
     ".config/chezmoi/chezmoi.toml",
 ]
-# Always writable caches/stores (any masked_dirs/masked_files inside them such
-# as .cache/rbw, .cache/huggingface/token, and .cargo/credentials* are re-masked
-# on top).
+# Always writable caches/stores (host PATH bin dirs and shell startup caches
+# stay RO/hidden; nested secrets like .cache/rbw and .cache/huggingface/*tokens*
+# are re-masked on top).
 common_rw_dirs = [
     ".cache",
-    ".local/state",
-    ".local/share/pnpm",
-    ".local/share/uv",
-    ".cargo",
+    ".local/share/pnpm/store",
+    ".cargo/registry",
+    ".cargo/git",
     ".npm",
 ]
 
 [policy.jail.agents.claude]
 rw_dirs = [".claude"]
-rw_files = [".claude.json"]
 own_auth_files = [".claude/.credentials.json"]
 
 [policy.jail.agents.codex]

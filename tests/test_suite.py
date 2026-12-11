@@ -825,5 +825,10 @@ class ChezmoiChecks(unittest.TestCase):
         _run_script([sys.executable, str(TESTS / "check_dotfiles_cli.py")])
 
 
+class SecretHookChecks(unittest.TestCase):
+    def test_secret_hooks_regression(self):
+        _run_script([sys.executable, str(TESTS / "check_secrets_tests.py")])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

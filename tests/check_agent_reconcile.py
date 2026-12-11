@@ -236,4 +236,40 @@ claude_stop = subprocess.run(
 )
 assert claude_stop.stdout == ""
 
+# Malformed config containing a retired hook reference must fail non-zero rather
+# than returning exit 0 while .chezmoiremove retires legacy hooks; unrelated
+# malformed configs still leave the file unchanged with a stderr warning.
+bad_retired = subprocess.run(
+    [sys.executable, str(RECONCILE), "claude-settings", "--spec", json.dumps(base_spec)],
+    input='{"hooks": "~/.agents/hooks/key-guard.py" BROKEN',
+    text=True,
+    capture_output=True,
+    check=False,
+)
+assert bad_retired.returncode != 0 and "retired hook references remain" in bad_retired.stderr, bad_retired
+assert bad_retired.stdout == "", bad_retired
+bad_plain = subprocess.run(
+    [sys.executable, str(RECONCILE), "claude-settings", "--spec", json.dumps(base_spec)],
+    input="{not valid json",
+    text=True,
+    capture_output=True,
+    check=False,
+)
+assert bad_plain.returncode == 0 and bad_plain.stdout == "{not valid json" and "unchanged" in bad_plain.stderr, bad_plain
+
+# Pi dotfiles-notify.ts spawns agent-notify.py with stdio: "ignore" (/dev/null);
+# verify it returns immediately without hanging on stdin, even when notify-send fails.
+pi_notify = subprocess.run(
+    [sys.executable, str(NOTIFY), "--agent", "Pi", "--body", "Ready in demo"],
+    stdin=subprocess.DEVNULL,
+    env={"HOME": os.environ["HOME"], "PATH": "/nonexistent", "TERM": "dumb"},
+    text=True,
+    capture_output=True,
+    timeout=1.5,
+    check=True,
+)
+assert pi_notify.stdout == "", pi_notify
+notify_ext = (ROOT / "private_dot_pi/private_agent/extensions/dotfiles-notify.ts").read_text(encoding="utf-8")
+assert 'stdio: "ignore"' in notify_ext and "detached: true" not in notify_ext, notify_ext
+
 print("ok       Agent control plane: Claude, Codex, agy, Pi reconciliation and agent-notify pass")

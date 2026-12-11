@@ -114,7 +114,7 @@ if [ -x "$HOME/.local/libexec/dotfiles/agent-jail" ]; then
                 command "$_agent" "$@"
                 return
                 ;;
-            agy:acp|agy:agent|agy:agents|agy:changelog|agy:mic-serve|agy:models|agy:remote-control)
+            agy:agent|agy:agents|agy:changelog|agy:mic-serve|agy:models|agy:remote-control)
                 command "$_agent" "$@"
                 return
                 ;;

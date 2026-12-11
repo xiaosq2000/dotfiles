@@ -405,7 +405,7 @@ pub fn cmd_agent_status(json_out: bool) -> Result<i32> {
     let hooks_summary = format!(
         "notify {} · gh-agent {} · jail {jail}",
         if agents.agent_notify { "ok" } else { "missing" },
-        if agents.gh_agent_configured { "ok" } else { "unset" },
+        if agents.gh_agent_configured { "configured" } else { "unset" },
     );
     u.print_submeta(&hooks_summary);
     println!();

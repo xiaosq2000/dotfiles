@@ -2,7 +2,7 @@
 // Delegates Pi agent_settled notifications to ~/.agents/hooks/agent-notify.py
 // so Pi shares the same notification behaviour as Claude Code, Codex, and agy.
 
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -21,9 +21,13 @@ export default function (pi: ExtensionAPI) {
     if ((ctx as { mode?: string })?.mode !== "tui") return;
     const project = path.basename(process.cwd());
     const body = project ? `Ready in ${project}` : "Ready for input";
-    const child = execFile("python3", [AGENT_NOTIFY, "--agent", "Pi", "--body", body], {
-      timeout: 2_000,
+    // Ignore stdin so agent-notify.py receives immediate EOF instead of waiting
+    // on an open pipe, while staying attached to the controlling tty so Kitty
+    // OSC 99 fallback can still open /dev/tty when D-Bus is blocked.
+    const child = spawn("python3", [AGENT_NOTIFY, "--agent", "Pi", "--body", body], {
+      stdio: "ignore",
     });
-    child.unref?.();
+    child.on("error", () => {});
+    child.unref();
   });
 }

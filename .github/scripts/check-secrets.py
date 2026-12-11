@@ -38,7 +38,7 @@ def _load_repo_policy():
 PROTECTED, HOME_EXCEPTIONS = _load_repo_policy()
 AGE_HEADERS = (b"-----BEGIN AGE ENCRYPTED FILE-----\n", b"age-encryption.org/v1\n")
 OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
-HOME_PATH = re.compile(rb"/home/[A-Za-z0-9._-]+/")
+HOME_PATH = re.compile(rb"/home/[A-Za-z0-9._-]+(?:/|(?=[^A-Za-z0-9._-]|$))")
 
 
 class Refused(Exception):

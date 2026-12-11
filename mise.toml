@@ -9,6 +9,10 @@ run = "python3 tests/check_render.py"
 description = "Run offline dotfiles-fetch fixture tests"
 run = "python3 tests/check_fetch.py"
 
+[tasks.secrets-test]
+description = "Run offline secret-hook regression tests"
+run = "python3 tests/check_secrets_tests.py"
+
 [tasks.jail-test]
 description = "Run offline and live agent-jail sandbox tests"
 run = "python3 tests/check_agent_jail.py"

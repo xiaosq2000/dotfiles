@@ -66,8 +66,11 @@ tests
 
 # Local-only personal vault (rbw) and scoped agent GitHub CLI credentials.
 .config/rbw
+.config/rbw/**
 .config/gh
+.config/gh/**
 .config/gh-agent
+.config/gh-agent/**
 
 # lazy.nvim's lockfile. It cannot be one shared file: lazy rewrites it whenever
 # a machine updates its plugins, and the plugin set is theme-dependent, so a

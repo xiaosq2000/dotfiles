@@ -44,7 +44,10 @@ unset -f _dotfiles_path_prepend_missing _dotfiles_path_append_missing
 # BASH_ENV automatically when inherited.
 export BASH_ENV="$XDG_CONFIG_HOME/dotfiles/env.sh"
 
-# Coding-agent privacy and auto-update defaults.
+# Coding-agent privacy, state placement, and auto-update defaults.
+# Keeping Claude Code state inside ~/.claude avoids single-file ~/.claude.json
+# atomic-rename EBUSY inside agent-jail's tmpfs $HOME.
+export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 export PI_TELEMETRY=0
 export RTK_TELEMETRY_DISABLED=1
 if [ -L "$HOME/.local/opt/dotfiles/bin/agy" ]; then
