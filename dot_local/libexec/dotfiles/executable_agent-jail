@@ -380,6 +380,7 @@ def _protected_nonwritable_roots(home, secrets, jail, gh_agent_rel, runtime_dir=
         + list(DEFAULT_POLICY["secrets"]["masked_files"])
         + list(secrets.get("masked_files") or [])
         + list(jail.get("home_ro_dirs", DEFAULT_POLICY["jail"]["home_ro_dirs"]))
+        + list(jail.get("home_ro_files", DEFAULT_POLICY["jail"]["home_ro_files"]))
         + list(jail.get("hide_home_dirs", DEFAULT_POLICY["jail"]["hide_home_dirs"]))
         + [".config/gh", gh_agent_rel, ".ssh"]
     ):
@@ -566,6 +567,8 @@ def collect_plan(
     runtime_dir = _detect_runtime_dir(raw_env)
     gh_agent_rel = jail.get("gh_agent_dir") or DEFAULT_POLICY["jail"]["gh_agent_dir"]
     protected_roots = _protected_nonwritable_roots(home, secrets, jail, gh_agent_rel, runtime_dir=runtime_dir)
+    if not workspace.is_dir():
+        raise ValueError(f"workspace must be a directory: {workspace}")
     _validate_rw_target(workspace, "workspace", home, protected_roots)
 
     validated_extra_rw = []
@@ -573,6 +576,8 @@ def collect_plan(
         p = Path(path).expanduser().resolve()
         _validate_rw_target(p, "--rw", home, protected_roots)
         if p.exists():
+            if not p.is_dir():
+                raise ValueError(f"--rw target must be a directory, not a file: {p}")
             validated_extra_rw.append(p)
 
     # Explicit read-only $HOME allowlist (everything else under $HOME is hidden).
@@ -589,25 +594,13 @@ def collect_plan(
             ro_files.append(p)
 
     # Dedicated scoped GitHub CLI config (~/.config/gh-agent), fail-closed.
-    # Reject symlinks redirecting gh-agent into personal ~/.config/gh or any secret path.
+    # Reject symlinked gh-agent directories so an alias can never redirect into
+    # personal ~/.config/gh or a directory containing masked files (e.g. ~/.config/chezmoi).
     gh_agent_path = home / gh_agent_rel
     gh_agent_active = False
-    personal_gh = home / ".config/gh"
-    secret_targets = [personal_gh]
-    for rel in list(DEFAULT_POLICY["secrets"]["masked_dirs"]) + list(secrets.get("masked_dirs") or []):
-        secret_targets.append(home / rel)
-    if not mask_gh and gh_agent_path.is_dir():
-        try:
-            gh_resolved = gh_agent_path.resolve(strict=True)
-        except OSError:
-            gh_resolved = None
-        if gh_resolved is not None and not any(
-            _is_within(gh_resolved, st.resolve()) or _is_within(st.resolve(), gh_resolved)
-            for st in secret_targets
-            if st.exists() or st == personal_gh
-        ):
-            ro_dirs.append(gh_agent_path)
-            gh_agent_active = True
+    if not mask_gh and not gh_agent_path.is_symlink() and gh_agent_path.is_dir():
+        ro_dirs.append(gh_agent_path)
+        gh_agent_active = True
 
     # Public ~/.ssh files are mounted RO ONLY when --allow-ssh is opted in.
     ssh_dir = home / ".ssh"
@@ -700,14 +693,26 @@ def collect_plan(
                     ro_empty_dirs.append(target)
     repo_root = primary_repo_root
 
-    # Non-secret host shell caches hidden even inside a mounted parent (e.g. .cache/zsh).
-    # Include even if not yet created when parent exists so jailed processes cannot
-    # pre-seed host shell startup caches under a writable ~/.cache mount.
+    # Non-secret host shell/hook caches hidden even inside a mounted parent
+    # (e.g. .cache/zsh, .cache/pre-commit, and any custom host PRE_COMMIT_HOME
+    # residing under $HOME). Include even if not yet created when parent exists
+    # so jailed processes cannot pre-seed host startup/hook caches under ~/.cache.
     hide_home_dirs = []
     for rel in jail.get("hide_home_dirs", DEFAULT_POLICY["jail"]["hide_home_dirs"]):
         p = home / rel
         if p.exists() or p.parent.is_dir():
             hide_home_dirs.append(p)
+    host_pc_home = raw_env.get("PRE_COMMIT_HOME")
+    if host_pc_home:
+        pc_path = Path(host_pc_home).expanduser().resolve()
+        agent_pc_path = (home / ".cache/dotfiles-agent-pre-commit").resolve()
+        if (
+            pc_path != home
+            and pc_path != agent_pc_path
+            and _is_within(pc_path, home)
+            and (pc_path.exists() or pc_path.parent.is_dir())
+        ):
+            hide_home_dirs.append(pc_path)
 
     # Sensitive files and directories to re-mask whenever they sit inside a
     # mounted tree (such as .cache/rbw, .cache/huggingface/*tokens*,
@@ -1325,18 +1330,25 @@ def main():
     allow_herdr = bool(args.allow_herdr or os.environ.get("DOTFILES_JAIL_ALLOW_HERDR") == "1")
     allow_ssh = bool(args.allow_ssh or os.environ.get("DOTFILES_JAIL_ALLOW_SSH") == "1")
     allow_x11 = bool(args.allow_x11 or os.environ.get("DOTFILES_JAIL_ALLOW_X11") == "1")
-    if not args.dry_run and agent:
+    if not args.dry_run:
+        # Ensure dedicated jailed pre-commit cache exists before Landlock enumerates ~/.cache.
+        if (home / ".cache").is_dir():
+            try:
+                (home / ".cache/dotfiles-agent-pre-commit").mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
         # Ensure the invoked agent's own state directory exists before mounting
         # so first-run state persists outside bwrap's ephemeral tmpfs $HOME.
-        agent_cfg = (policy["jail"].get("agents") or {}).get(agent) or {}
-        for rel in agent_cfg.get("rw_dirs") or []:
-            state_dir = home / rel
-            if not state_dir.exists():
-                try:
-                    state_dir.mkdir(parents=True, exist_ok=True)
-                    state_dir.chmod(0o700)
-                except OSError:
-                    pass
+        if agent:
+            agent_cfg = (policy["jail"].get("agents") or {}).get(agent) or {}
+            for rel in agent_cfg.get("rw_dirs") or []:
+                state_dir = home / rel
+                if not state_dir.exists():
+                    try:
+                        state_dir.mkdir(parents=True, exist_ok=True)
+                        state_dir.chmod(0o700)
+                    except OSError:
+                        pass
     cmd = adapt_agent_cmd(cmd, jailed=True, wrap_mode=wrap_mode)
     try:
         plan = collect_plan(

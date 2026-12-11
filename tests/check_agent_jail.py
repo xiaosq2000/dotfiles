@@ -238,15 +238,29 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         home / ".local/libexec/dotfiles",
         home / ".secrets",
         home / ".config/gh",
+        home / ".gitconfig",
+        ws / "outside-file.txt",
     ):
+        if bad_rw == ws / "outside-file.txt":
+            bad_rw.write_text("regular file\n")
         bad_res = run_jail("--rw", str(bad_rw), "--backend", "bwrap", "--dry-run", "--", "/bin/true")
         assert bad_res.returncode != 0, (bad_rw, bad_res)
 
-    # A gh-agent directory symlinked to personal ~/.config/gh must fail closed.
+    # Custom host PRE_COMMIT_HOME under ~/.cache is also hidden while jailed PRE_COMMIT_HOME stays isolated.
+    custom_pc = home / ".cache/custom-pre-commit"
+    custom_pc.mkdir(parents=True)
+    custom_pc_dry = run_jail(
+        "--backend", "bwrap", "--dry-run", "--", "/bin/true",
+        extra_env={"PRE_COMMIT_HOME": str(custom_pc)},
+    )
+    assert custom_pc_dry.returncode == 0, custom_pc_dry.stderr
+    assert str(custom_pc.resolve()) in json.loads(custom_pc_dry.stdout)["hide_home_dirs"], custom_pc_dry.stdout
+
+    # Any symlinked gh-agent directory (e.g. pointing to ~/.config/gh or ~/.config/chezmoi) fails closed.
     gh_symlink_home = base / "gh-symlink-home"
-    (gh_symlink_home / ".config/gh").mkdir(parents=True)
-    (gh_symlink_home / ".config/gh/hosts.yml").write_text("github.com:\n  user: personal\n")
-    (gh_symlink_home / ".config/gh-agent").symlink_to(gh_symlink_home / ".config/gh")
+    (gh_symlink_home / ".config/chezmoi").mkdir(parents=True)
+    (gh_symlink_home / ".config/chezmoi/key.txt").write_text("SECRET_AGE_KEY\n")
+    (gh_symlink_home / ".config/gh-agent").symlink_to(gh_symlink_home / ".config/chezmoi")
     gh_symlink_ws = gh_symlink_home / "work"
     gh_symlink_ws.mkdir()
     gh_sym_dry = run_jail(
@@ -776,10 +790,11 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             assert r.returncode == 0 and "AAAAC3PUBLIC" in r.stdout, r
             r = run_ll("--", "/bin/sh", "-c", "echo ll > ll.txt")
             assert r.returncode == 0 and (ws / "ll.txt").read_text() == "ll\n", r
-            # First-run agent state provisioning: missing ~/.gemini is created so writes persist.
+            # First-run agent state + jailed pre-commit cache provisioning work under Landlock.
             assert not (home / ".gemini").exists()
-            r_first = run_ll("--agent", "agy", "--", "/bin/sh", "-c", f"echo init > {home / '.gemini/state.txt'}")
+            r_first = run_ll("--agent", "agy", "--", "/bin/sh", "-c", f"echo init > {home / '.gemini/state.txt'} && echo pc > \"$PRE_COMMIT_HOME/cache.ok\"")
             assert r_first.returncode == 0 and (home / ".gemini/state.txt").read_text() == "init\n", r_first
+            assert (home / ".cache/dotfiles-agent-pre-commit/cache.ok").read_text() == "pc\n", r_first
             # Agent profile allows own auth while still blocking other agent auth under Landlock.
             r = run_ll("--agent", "codex", "--", "/bin/cat", str(home / ".codex/auth.json"))
             assert r.returncode == 0 and "CODEX_AUTH" in r.stdout, r

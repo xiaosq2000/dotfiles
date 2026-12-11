@@ -646,6 +646,29 @@ fn gh_agent_has_token(hosts_path: &Path) -> bool {
     })
 }
 
+fn probe_jail_backend(jail_bin: &Path, probe_dir: &Path, backend: &str) -> bool {
+    if !is_executable(jail_bin) {
+        return false;
+    }
+    Command::new(jail_bin)
+        .env_remove("DOTFILES_NO_JAIL")
+        .args([
+            "--force",
+            "--workspace",
+            &probe_dir.to_string_lossy(),
+            "--backend",
+            backend,
+            "--",
+            "/bin/true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
     let has_bundle = bundles.iter().any(|b| b == "dev");
     let agent_notify = is_executable(&home.join(".agents/hooks/agent-notify.py"));
@@ -665,46 +688,14 @@ fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
 
     let mut jail_backends = Vec::new();
     let probe_dir = env::temp_dir().join(format!("dotfiles-doctor-probe-{}", std::process::id()));
-    let probe_ready = jail_bin.is_file() && fs::create_dir_all(&probe_dir).is_ok();
-    if active_jail.as_deref() == Some("bwrap") {
+    let probe_ready = is_executable(&jail_bin) && fs::create_dir_all(&probe_dir).is_ok();
+    if active_jail.as_deref() == Some("bwrap")
+        || (probe_ready && probe_jail_backend(&jail_bin, &probe_dir, "bwrap"))
+    {
         jail_backends.push("bwrap".to_string());
-    } else if probe_ready {
-        let jail_str = jail_bin.to_string_lossy().into_owned();
-        let probe_str = probe_dir.to_string_lossy().into_owned();
-        let (rc, _, _) = run_capture(
-            "python3",
-            &[
-                &jail_str,
-                "--force",
-                "--workspace",
-                &probe_str,
-                "--backend",
-                "bwrap",
-                "--",
-                "/bin/true",
-            ],
-        );
-        if rc == 0 {
-            jail_backends.push("bwrap".to_string());
-        }
     }
     if probe_ready {
-        let jail_str = jail_bin.to_string_lossy().into_owned();
-        let probe_str = probe_dir.to_string_lossy().into_owned();
-        let (rc, _, _) = run_capture(
-            "python3",
-            &[
-                &jail_str,
-                "--force",
-                "--workspace",
-                &probe_str,
-                "--backend",
-                "landlock",
-                "--",
-                "/bin/true",
-            ],
-        );
-        if rc == 0 {
+        if probe_jail_backend(&jail_bin, &probe_dir, "landlock") {
             jail_backends.push("landlock".to_string());
         }
         let _ = fs::remove_dir(&probe_dir);
