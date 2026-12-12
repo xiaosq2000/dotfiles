@@ -107,7 +107,13 @@ class Sandbox:
         self.home.mkdir()
         self.stubs = base / "stubs"
         self.stubs.mkdir()
-        self.env = dict(os.environ, HOME=str(self.home), GITHUB_TOKEN=os.environ.get("GITHUB_TOKEN", "fixture"))
+        self.env = dict(
+            os.environ,
+            HOME=str(self.home),
+            XDG_STATE_HOME=str(self.home / ".local/state"),
+            XDG_CONFIG_HOME=str(self.home / ".config"),
+            GITHUB_TOKEN=os.environ.get("GITHUB_TOKEN", "fixture"),
+        )
         self.server = None
         if not live:
             self.env["DOTFILES_FETCH_GITHUB_API"] = (base / "api").as_uri()
@@ -204,8 +210,6 @@ def payload(identifier, spec, version, directory):
     elif identifier == "zotero":
         tar(path, {"Zotero_linux-x86_64/zotero": script(f"zotero {version}"),
                    "Zotero_linux-x86_64/icons/icon128.png": b"icon"}, "xz")
-    elif identifier == "agy":
-        tar(path, {"antigravity": script(f"agy {version}")}, "gz")
     elif identifier == "alma-server":
         tar(
             path,
@@ -232,14 +236,6 @@ def publish(box, identifier, spec, version):
     base = box.base
     spec = dict(spec)
     path = payload(identifier, spec, version, base / "assets" / identifier / version)
-    if "manifest" in spec:
-        sha512 = hashlib.sha512(path.read_bytes()).hexdigest()
-        url = f"{box.releases}/{path.relative_to(base).as_posix()}"
-        manifest = base / "manifests" / identifier / "latest.json"
-        manifest.parent.mkdir(parents=True, exist_ok=True)
-        manifest.write_text(json.dumps({"version": version, "url": url, "sha512": sha512}))
-        spec["manifest"] = {platform: manifest.as_uri() for platform in spec["manifest"]}
-        return spec
     if "github" not in spec:
         spec["url"] = path.as_uri()
         return spec
@@ -313,16 +309,24 @@ def fixtures(box, catalog):
     assert set(lock) == set(catalog), set(catalog) ^ set(lock)
     # Existing unpinned locks retain their source fingerprints after this change.
     for identifier, spec in resources.items():
-        if "tag" not in spec and "manifest" not in spec:
+        if "tag" not in spec:
             legacy = hashlib.sha256(json.dumps([spec.get(k) for k in ("github", "asset", "file", "url")],
                                                sort_keys=True).encode()).hexdigest()
             assert lock[identifier]["source"] == legacy, identifier
-    for command in ["kitty", "kitten", "zotero", "agy"]:
+    for command in ["kitty", "kitten", "zotero"]:
         output = subprocess.run([str(store / "bin" / command)], capture_output=True, text=True, check=True).stdout
         assert output == f"{command} 1\n", (command, output)
     alma_payload_bin = store / "alma-server/current/bin/alma-server"
     assert subprocess.run([str(alma_payload_bin)], capture_output=True, text=True, check=True).stdout == "alma-server 1\n"
     assert not (store / "bin/alma-server").exists(), "raw alma-server must not be exposed on PATH"
+    # Every installed payload directory carries a .dotfiles-artifact.json descriptor.
+    for art_id in ("kitty", "zotero", "alma-server", "better-bibtex"):
+        art_path = store / art_id / "current/.dotfiles-artifact.json"
+        assert art_path.is_file(), art_path
+        art = json.loads(art_path.read_text(encoding="utf-8"))
+        assert art["id"] == art_id and art["version"] == lock[art_id]["version"], art
+        assert art["archive_sha256"] == lock[art_id]["sha256"] and art["spec_sha256"] == lock[art_id]["spec"], art
+        assert art["installed_at"].endswith("Z"), art
     # Removing a verified private payload binary while keeping `current/` triggers missing-files repair.
     alma_payload_bin.unlink()
     assert "missing files" in box.fetch("status").stdout
@@ -330,14 +334,14 @@ def fixtures(box, catalog):
     assert alma_payload_bin.is_file() and os.access(alma_payload_bin, os.X_OK)
     assert subprocess.run([str(alma_payload_bin)], capture_output=True, text=True, check=True).stdout == "alma-server 1\n"
     assert json.loads((store / "zotero/current/distribution/policies.json").read_text()) == {"policies": {"DisableAppUpdate": True}}
-    # XPI is a zip package, but Zotero needs the archive itself.
+    # XPI is a zip package, but Zotero needs the archive itself (plus .dotfiles-artifact.json).
     for xpi_id, spec in catalog.items():
         if spec.get("extract") is False and spec.get("filename", "").endswith(".xpi"):
             filename = spec["filename"]
             plugin = store / xpi_id / "current" / filename
             with zipfile.ZipFile(plugin) as package:
                 assert json.loads(package.read("manifest.json"))["version"] == "1"
-            assert sorted(path.name for path in plugin.parent.iterdir()) == [filename]
+            assert sorted(path.name for path in plugin.parent.iterdir()) == [".dotfiles-artifact.json", filename]
     plugin = store / "better-bibtex/current/better-bibtex.xpi"
     for identifier, spec in catalog.items():
         if "fonts" in spec:
@@ -395,13 +399,6 @@ def fixtures(box, catalog):
     zip_(Path(resources["fira"]["url"][len("file://"):]), {"Family/otf/New.otf": b"fira 2"})
     box.fetch("update", "fira")
     assert sorted(p.name for p in (fonts / "fira").iterdir()) == ["New.otf"]
-
-    # A manifest-backed release follows outdated/update and verifies sha512.
-    resources["agy"] = publish(box, "agy", catalog["agy"], "2")
-    assert "agy" in box.fetch("outdated").stdout
-    box.fetch("update", "agy", manifest=everything)
-    assert box.lock()["agy"]["version"] == "2"
-    assert subprocess.run([str(store / "bin/agy")], capture_output=True, text=True, check=True).stdout == "agy 2\n"
 
     # Catalog pins win over the latest release, including explicit update.
     pinned_ids = ("better-bibtex", "extra-meta")
@@ -485,20 +482,49 @@ def fixtures(box, catalog):
     result = box.fetch("sync", manifest=dict(core, resources={"extra-meta": no_digest_spec}), check=False)
     assert result.returncode == 1 and "no digest to verify" in result.stderr
 
-    # A manifest release whose sha512 differs from the downloaded archive is refused.
-    bad_manifest = publish(box, "agy", catalog["agy"], "3")
-    (box.base / "assets/agy/3/agy-3").write_bytes(b"tampered")
-    assert box.fetch("sync", manifest=dict(core, resources={"agy": bad_manifest}), check=False).returncode == 1
-
-    # Unsafe version names from a release manifest are refused before touching the store.
+    # Unsafe version names from a release API are refused before touching the store.
     for bad_version in ("..", "current", ".hidden"):
-        evil = publish(box, "agy", catalog["agy"], "9")
-        manifest_path = Path(evil["manifest"]["linux-amd64"][len("file://"):])
-        manifest_data = json.loads(manifest_path.read_text())
-        manifest_data["version"] = bad_version
-        manifest_path.write_text(json.dumps(manifest_data))
-        result = box.fetch("sync", manifest=dict(core, resources={"agy": evil}), check=False)
+        evil = publish(box, "kitty", catalog["kitty"], "9")
+        rel_path = box.base / "api/repos" / evil["github"] / "releases/latest"
+        rel_data = json.loads(rel_path.read_text())
+        rel_data["tag_name"] = bad_version
+        rel_path.write_text(json.dumps(rel_data))
+        result = box.fetch("sync", manifest=dict(core, resources={"kitty": evil}), check=False)
         assert result.returncode == 1 and "unsafe version name" in result.stderr, bad_version
+
+    # Post-fetch reconcile hook fires on payload change (or zotero-deferred) and is suppressed
+    # by DOTFILES_RECONCILE_ACTIVE=1 and DOTFILES_UPGRADE_BATCH=1.
+    hook_log = home / "reconcile-hook.log"
+    hook_bin = home / ".local/libexec/dotfiles/dotfiles-reconcile"
+    hook_bin.parent.mkdir(parents=True, exist_ok=True)
+    hook_bin.write_text(f'#!/bin/sh\necho "$*" >> "{hook_log}"\n', encoding="utf-8")
+    hook_bin.chmod(0o755)
+    hook_v1 = publish(box, "kitty", catalog["kitty"], "10")
+    box.fetch("sync", manifest=dict(core, resources={"kitty": hook_v1}))
+    assert hook_log.read_text(encoding="utf-8").splitlines() == ["--trigger fetch --quiet"]
+    hook_log.write_text("", encoding="utf-8")
+    # No-op sync does not trigger hook.
+    box.fetch("sync")
+    assert hook_log.read_text(encoding="utf-8") == ""
+    # Suppressed when DOTFILES_RECONCILE_ACTIVE=1 or DOTFILES_UPGRADE_BATCH=1.
+    for guard_var in ("DOTFILES_RECONCILE_ACTIVE", "DOTFILES_UPGRADE_BATCH"):
+        saved = box.env.get(guard_var)
+        box.env[guard_var] = "1"
+        try:
+            box.fetch("sync", manifest=dict(core, resources={"kitty": publish(box, "kitty", catalog["kitty"], f"12-{guard_var}")}))
+            assert hook_log.read_text(encoding="utf-8") == "", guard_var
+        finally:
+            if saved is None:
+                box.env.pop(guard_var, None)
+            else:
+                box.env[guard_var] = saved
+    # zotero-deferred triggers hook even on a no-op sync.
+    zdef = home / ".local/state/dotfiles/zotero-deferred"
+    zdef.write_text("profile_locked\n", encoding="utf-8")
+    box.fetch("sync")
+    assert hook_log.read_text(encoding="utf-8").splitlines() == ["--trigger fetch --quiet"]
+    zdef.unlink()
+    hook_bin.unlink()
 
     # Smart direct-URL validation: Zotero versioned redirect + ETag/304 + codeload commit SHA
     # + legacy lock backfill + outdated --json + progress pipe FD.
@@ -614,7 +640,7 @@ def live(box, catalog):
     store, fonts = box.home / ".local/opt/dotfiles", box.home / ".local/share/fonts/dotfiles"
     box.fetch("sync", manifest={"platform": "linux-amd64", "resources": catalog})
     box.fetch("status")
-    for command in ["kitty", "kitten", "zotero", "agy"]:
+    for command in ["kitty", "kitten", "zotero"]:
         result = subprocess.run([str(store / "bin" / command), "--version"], env=dict(box.env, MOZ_HEADLESS="1"),
                                 capture_output=True, text=True, check=True)
         print(result.stdout.strip())

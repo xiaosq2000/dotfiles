@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Chezmoi-backed behavioral invariants for config, keyless ignore, and age-identity bootstrap.
+"""Chezmoi-backed behavioral invariants for config, keyless ignore, masked dirs, and reconciler domains.
 
 Enforces rules previously kept only in prose:
   - `.chezmoi.toml.tmpl` renders top-level `encryption = "age"` and `useBuiltinAge = true` above `[data]`.
   - Every machine in `.chezmoidata/machines.toml` resolves `chezmoi managed` cleanly without an age key,
     never leaks non-dotfile repo infrastructure into `~`, and never tracks fetch/runtime-owned paths.
-  - `.chezmoiscripts/run_onchange_before_00-age-identity.sh.tmpl` changes rendered output when `rbw`
-    arrives and exits 0 both when `rbw` is missing and when the vault is locked.
+  - `run_onchange_before_00-masked-dirs.sh.tmpl` is 100% static/hermetic and pre-creates 0700 secret dirs.
+  - `dotfiles-reconcile --domain secrets` respects `secrets` vs `vault` bundle gating and fail-open behavior.
+  - `dotfiles-reconcile --domain user-services` migrates legacy `user-units.state` and refreshes WG drop-ins
+    without disrupting active `wg.service` on hub/responder.
 """
 
 from __future__ import annotations
@@ -17,10 +19,12 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+RECONCILE = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"
 
 FORBIDDEN_MANAGED_PREFIXES = (
     ".terminfo",
@@ -40,6 +44,7 @@ FORBIDDEN_MANAGED_PREFIXES = (
     ".local/share/dotfiles/alma",
     ".config/dotfiles/alma",
     ".config/dotfiles/wireguard",
+    ".local/bin/herdr",
 )
 
 
@@ -125,39 +130,52 @@ def main() -> int:
                 f"machine={machine}: alma-server-sandbox managed={has_alma_sandbox}, expected {want_alma}"
             )
 
-        # 3. Verify run_onchange_before_00-age-identity.sh.tmpl:
-        #    - on keyless hosts without `secrets` (`vps`), exits 0 silently without copy instructions;
-        #    - on non-vault shared hosts (`imrl`), skips rbw and exits 0 with quoted atomic copy instructions;
-        #    - on personal vault hosts (`workstation`), re-renders when rbw arrives and exits 0
-        #      both without rbw and with a locked Bitwarden vault.
-        tmpl = ROOT / ".chezmoiscripts/run_onchange_before_00-age-identity.sh.tmpl"
-        render_vps = subprocess.check_output(
-            base_cmd + ["--override-data", json.dumps({"machine": "vps"}), "execute-template", "--file", str(tmpl)],
-            env=env,
-            text=True,
-        )
-        assert "secrets bundle selected: no" in render_vps
+        # 3. Verify `dotfiles-reconcile --domain secrets` with rendered reconcile.json:
+        #    - on keyless hosts without `secrets` (`vps`), skips silently;
+        #    - on non-vault shared hosts (`imrl`), skips rbw and prints atomic copy instructions;
+        #    - on personal vault hosts (`workstation`), exits 0 (deferred) without rbw or when locked,
+        #      and installs mode-0600 key.txt when rbw is unlocked.
+        rec_tmpl = ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl"
+
+        def render_reconcile_cfg(machine: str, dest: Path, target_home: Path | None = None) -> Path:
+            h = target_home or home
+            rendered = subprocess.check_output(
+                [
+                    "chezmoi",
+                    "--source",
+                    str(ROOT),
+                    "--destination",
+                    str(h),
+                    "--config",
+                    str(config),
+                    "--no-tty",
+                    "--override-data",
+                    json.dumps({"machine": machine}),
+                    "execute-template",
+                    "--file",
+                    str(rec_tmpl),
+                ],
+                env={**env, "HOME": str(h)},
+                text=True,
+            )
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(rendered, encoding="utf-8")
+            return dest
+
+        vps_cfg = render_reconcile_cfg("vps", Path(tmp) / "reconcile-vps.json")
         res_vps = subprocess.run(
-            ["bash", "-s"],
-            input=render_vps,
-            env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+            [sys.executable, "-B", str(RECONCILE), "--domain", "secrets", "--config", str(vps_cfg)],
+            env={"HOME": str(home), "PATH": "/usr/bin:/bin", "XDG_STATE_HOME": str(home / ".local/state")},
             text=True,
             capture_output=True,
             check=False,
         )
-        assert res_vps.returncode == 0 and res_vps.stderr == "" and res_vps.stdout == "", res_vps
+        assert res_vps.returncode == 0 and res_vps.stderr == "", res_vps
 
-        render_imrl = subprocess.check_output(
-            base_cmd + ["--override-data", json.dumps({"machine": "imrl"}), "execute-template", "--file", str(tmpl)],
-            env=env,
-            text=True,
-        )
-        assert "secrets bundle selected: yes" in render_imrl
-        assert "vault bundle selected: no" in render_imrl
+        imrl_cfg = render_reconcile_cfg("imrl", Path(tmp) / "reconcile-imrl.json")
         res_imrl = subprocess.run(
-            ["bash", "-s"],
-            input=render_imrl,
-            env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+            [sys.executable, "-B", str(RECONCILE), "--domain", "secrets", "--config", str(imrl_cfg)],
+            env={"HOME": str(home), "PATH": "/usr/bin:/bin", "XDG_STATE_HOME": str(home / ".local/state")},
             text=True,
             capture_output=True,
             check=False,
@@ -165,61 +183,69 @@ def main() -> int:
         assert res_imrl.returncode == 0 and "personal vault bundle" in res_imrl.stderr, res_imrl
         assert 'rbw get "chezmoi age identity"' in res_imrl.stderr and "mktemp" in res_imrl.stderr, res_imrl
 
-        render_absent = subprocess.check_output(
-            base_cmd + ["--override-data", json.dumps({"machine": "workstation"}), "execute-template", "--file", str(tmpl)],
-            env=env,
-            text=True,
-        )
-        assert "vault bundle selected: yes" in render_absent
-        assert "rbw at apply time: absent" in render_absent
-
-        # Run with missing rbw -> must warn and exit 0.
+        ws_cfg = render_reconcile_cfg("workstation", Path(tmp) / "reconcile-ws.json")
         res_missing = subprocess.run(
-            ["bash", "-s"],
-            input=render_absent,
-            env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+            [sys.executable, "-B", str(RECONCILE), "--domain", "secrets", "--config", str(ws_cfg)],
+            env={"HOME": str(home), "PATH": "/usr/bin:/bin", "XDG_STATE_HOME": str(home / ".local/state")},
             text=True,
             capture_output=True,
             check=False,
         )
-        assert res_missing.returncode == 0, f"age-identity before-script failed without rbw: {res_missing.stderr}"
+        assert res_missing.returncode == 0, f"secrets domain failed without rbw: {res_missing.stderr}"
 
-        # Create fake ~/.pixi/bin/rbw that simulates a locked vault -> script must re-render AND exit 0.
         pixi_bin = home / ".pixi/bin"
         pixi_bin.mkdir(parents=True)
         fake_rbw = pixi_bin / "rbw"
-        fake_rbw.write_text("#!/bin/sh\nif [ \"$1\" = unlocked ]; then exit 1; fi\nexit 1\n", encoding="utf-8")
+        fake_rbw.write_text('#!/bin/sh\nif [ "$1" = unlocked ]; then exit 1; fi\nexit 1\n', encoding="utf-8")
         fake_rbw.chmod(0o755)
 
-        render_present = subprocess.check_output(
-            base_cmd + ["--override-data", json.dumps({"machine": "workstation"}), "execute-template", "--file", str(tmpl)],
-            env=env,
-            text=True,
-        )
-        assert "rbw at apply time: present" in render_present
-        assert render_present != render_absent, "age-identity script must change rendered output when rbw arrives"
-
         res_locked = subprocess.run(
-            ["bash", "-s"],
-            input=render_present,
-            env={"HOME": str(home), "PATH": f"{pixi_bin}:/usr/bin:/bin"},
+            [sys.executable, "-B", str(RECONCILE), "--domain", "secrets", "--config", str(ws_cfg)],
+            env={
+                "HOME": str(home),
+                "PATH": f"{pixi_bin}:/usr/bin:/bin",
+                "XDG_STATE_HOME": str(home / ".local/state"),
+            },
             text=True,
             capture_output=True,
             check=False,
         )
-        assert res_locked.returncode == 0, f"age-identity before-script failed on locked vault: {res_locked.stderr}"
+        assert res_locked.returncode == 0, f"secrets domain failed on locked vault: {res_locked.stderr}"
         assert not (home / secrets["ageIdentity"]).exists()
 
-        # 4. Verify run_before_05-masked-dirs.sh.tmpl pre-creates 0700 ~/.local/share/dotfiles/wg
-        #    on wg-enabled hosts and then renders to empty string once converged.
-        wg_before_tmpl = ROOT / ".chezmoiscripts/run_before_05-masked-dirs.sh.tmpl"
+        fake_rbw.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = unlocked ]; then exit 0; fi\n'
+            'if [ "$1" = get ]; then printf "# synthetic\\nAGE-SECRET-KEY-1TESTKEY\\n"; exit 0; fi\n'
+            'exit 1\n',
+            encoding="utf-8",
+        )
+        res_unlocked = subprocess.run(
+            [sys.executable, "-B", str(RECONCILE), "--domain", "secrets", "--config", str(ws_cfg)],
+            env={
+                "HOME": str(home),
+                "PATH": f"{pixi_bin}:/usr/bin:/bin",
+                "XDG_STATE_HOME": str(home / ".local/state"),
+            },
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert res_unlocked.returncode == 0, res_unlocked
+        key_file = home / secrets["ageIdentity"]
+        assert key_file.is_file() and (key_file.stat().st_mode & 0o777) == 0o600
+        key_file.unlink()
+
+        # 4. Verify run_onchange_before_00-masked-dirs.sh.tmpl is 100% static/hermetic:
+        #    renders identically before and after creating 0700 ~/.local/share/dotfiles/wg.
+        wg_before_tmpl = ROOT / ".chezmoiscripts/run_onchange_before_00-masked-dirs.sh.tmpl"
         render_wg = subprocess.check_output(
             base_cmd
             + ["--override-data", json.dumps({"machine": "workstation"}), "execute-template", "--file", str(wg_before_tmpl)],
             env=env,
             text=True,
         )
-        assert render_wg.strip(), "run_before_05-masked-dirs.sh.tmpl should render when wg dir is absent"
+        assert render_wg.strip(), "run_onchange_before_00-masked-dirs.sh.tmpl should render for workstation"
         subprocess.run(["sh", "-s"], input=render_wg, env=env, text=True, check=True)
         wg_dir = home / ".local/share/dotfiles/wg"
         assert wg_dir.is_dir() and (wg_dir.stat().st_mode & 0o777) == 0o700, oct(wg_dir.stat().st_mode)
@@ -229,20 +255,18 @@ def main() -> int:
             env=env,
             text=True,
         )
-        assert render_wg_after.strip() == "", f"run_before_05 should converge to empty: {render_wg_after!r}"
+        assert render_wg_after == render_wg, "run_onchange_before_00-masked-dirs must be 100% hermetic/static"
 
-        # 5. Verify run_after_85-user-units.sh.tmpl refreshes existing 10-dotfiles-wg.conf
-        #    on daemonless initiators (laptop) and on CLI/SSH-config updates without
-        #    disrupting active wg.service on hub/responder.
-        user_units_tmpl = ROOT / ".chezmoiscripts/run_after_85-user-units.sh.tmpl"
-
+        # 5. Verify `dotfiles-reconcile --domain user-services` migrates legacy user-units.state,
+        #    refreshes existing 10-dotfiles-wg.conf on daemonless initiators (laptop) and on CLI/SSH-config
+        #    updates without disrupting active wg.service on hub/responder.
         def run_user_units_case(
             case_name: str,
             machine: str,
             wg_service_active: bool,
             has_dropin: bool,
             seed_state: str,
-        ) -> tuple[list[str], list[str], str]:
+        ) -> tuple[list[str], list[str], dict]:
             case_home = Path(tmp) / f"uu-{case_name}"
             case_home.mkdir()
             stub_bin = case_home / "stub-bin"
@@ -257,6 +281,7 @@ def main() -> int:
                 'if [ "$1" = "--user" ] && [ "$2" = "is-active" ] && [ "$3" = "--quiet" ] && [ "$4" = "wg.service" ]; then\n'
                 f'    exit {0 if wg_service_active else 3}\n'
                 "fi\n"
+                'if [ "$1" = "--user" ] && [ "$2" = "is-active" ] && [ "$3" = "--quiet" ]; then exit 3; fi\n'
                 "exit 0\n",
                 encoding="utf-8",
             )
@@ -265,6 +290,7 @@ def main() -> int:
             mise_shims.mkdir(parents=True)
             (mise_shims / "dotfiles").write_text(
                 "#!/bin/sh\n"
+                'if [ "$1" = "--version" ]; then echo "dotfiles 0.13.0"; exit 0; fi\n'
                 f'printf "%s\\n" "$*" >> "{df_log}"\n'
                 "exit 0\n",
                 encoding="utf-8",
@@ -276,45 +302,46 @@ def main() -> int:
                 dropin_path = case_home / ".ssh/config.d/10-dotfiles-wg.conf"
                 dropin_path.parent.mkdir(parents=True)
                 dropin_path.write_text("# legacy dropin\n", encoding="utf-8")
-            state_file = case_home / ".local/state/dotfiles/user-units.state"
-            state_file.parent.mkdir(parents=True)
-            state_file.write_text(seed_state, encoding="utf-8")
+            state_dir = case_home / ".local/state/dotfiles"
+            state_dir.mkdir(parents=True)
+            (state_dir / "user-units.state").write_text(seed_state, encoding="utf-8")
 
-            case_cfg = Path(tmp) / f"chezmoi-{case_name}.toml"
-            case_env = {"HOME": str(case_home), "PATH": f"{stub_bin}:{os.environ['PATH']}"}
-            case_cmd = [
-                "chezmoi",
-                "--source",
-                str(ROOT),
-                "--destination",
-                str(case_home),
-                "--config",
-                str(case_cfg),
-                "--no-tty",
-            ]
-            subprocess.run(
-                case_cmd + ["init", "--promptString", f"machine={machine}", "--promptString", "theme=rose-pine"],
-                env=case_env,
-                check=True,
-            )
-            rendered = subprocess.check_output(
-                case_cmd + ["execute-template", "--file", str(user_units_tmpl)],
+            rec_cfg = render_reconcile_cfg(machine, case_home / ".config/dotfiles/reconcile.json", case_home)
+            case_env = {
+                "HOME": str(case_home),
+                "XDG_CONFIG_HOME": str(case_home / ".config"),
+                "XDG_STATE_HOME": str(case_home / ".local/state"),
+                "XDG_DATA_HOME": str(case_home / ".local/share"),
+                "PATH": f"{stub_bin}:{os.environ['PATH']}",
+            }
+            res1 = subprocess.run(
+                [sys.executable, "-B", str(RECONCILE), "--domain", "user-services", "--config", str(rec_cfg)],
                 env=case_env,
                 text=True,
+                capture_output=True,
+                check=False,
             )
-            assert rendered.strip(), f"{case_name}: expected run_after_85-user-units.sh.tmpl to render"
-            subprocess.run(["sh", "-s"], input=rendered, env=case_env, text=True, check=True)
-            rerendered = subprocess.check_output(
-                case_cmd + ["execute-template", "--file", str(user_units_tmpl)],
-                env=case_env,
-                text=True,
-            )
-            assert rerendered.strip() == "", f"{case_name}: expected converged empty render, got {rerendered!r}"
+            assert res1.returncode == 0, (case_name, res1.stdout, res1.stderr)
             sc_lines = sc_log.read_text(encoding="utf-8").splitlines() if sc_log.exists() else []
             df_lines = df_log.read_text(encoding="utf-8").splitlines() if df_log.exists() else []
-            return sc_lines, df_lines, state_file.read_text(encoding="utf-8")
 
-        # Seed a pre-fix state (wg-unit + wg-topology present, wg-cli/wg-ssh-config absent).
+            # Immediate second run must be an idempotent no-op (zero extra restarts or wg on calls).
+            sc_log.write_text("", encoding="utf-8")
+            df_log.write_text("", encoding="utf-8")
+            res2 = subprocess.run(
+                [sys.executable, "-B", str(RECONCILE), "--domain", "user-services", "--config", str(rec_cfg)],
+                env=case_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert res2.returncode == 0, (case_name, res2.stdout, res2.stderr)
+            assert not any("restart" in line for line in sc_log.read_text(encoding="utf-8").splitlines()), case_name
+            assert df_log.read_text(encoding="utf-8").strip() == "", case_name
+
+            rec_state = json.loads((state_dir / "reconcile-state.json").read_text(encoding="utf-8"))
+            return sc_lines, df_lines, rec_state["domains"]["user-services"]["state"]
+
         def sha256_rel(rel: str) -> str:
             return hashlib.sha256((ROOT / rel).read_bytes()).hexdigest()
 
@@ -327,7 +354,7 @@ def main() -> int:
         sc_lap, df_lap, st_lap = run_user_units_case("lap-dropin", "laptop", False, True, legacy_wg_state)
         assert not any("restart --no-block wg.service" in line for line in sc_lap), sc_lap
         assert "network wg on" in df_lap, df_lap
-        assert "wg-cli=" in st_lap and "wg-ssh-config=" in st_lap, st_lap
+        assert "wg-cli" in st_lap["digests"] and "wg-ssh-config" in st_lap["digests"], st_lap
 
         # 5b. Hub (imrl) with active wg.service and no drop-in does NOT restart wg.service on dropin-only drift.
         sc_hub, df_hub, _ = run_user_units_case("hub-cli", "imrl", True, False, legacy_wg_state)
@@ -345,7 +372,7 @@ def main() -> int:
         assert not any("restart --no-block wg.service" in line for line in sc_ws_d), sc_ws_d
         assert "network wg on" in df_ws_d, df_ws_d
 
-    print("Chezmoi behavioral invariants (config encryption placement, keyless managed, age-identity fail-open) passed.")
+    print("Chezmoi behavioral invariants (config encryption, keyless managed, hermetic masked-dirs, secrets & user-services reconcile) passed.")
     return 0
 
 

@@ -168,8 +168,6 @@ pub struct DownloadSpec {
     #[serde(default)]
     pub url: Option<serde_json::Value>,
     #[serde(default)]
-    pub manifest: Option<serde_json::Value>,
-    #[serde(default)]
     pub fonts: Option<Vec<String>>,
 }
 
@@ -288,6 +286,7 @@ pub struct DoctorReport {
 #[derive(Debug, Clone, Serialize)]
 pub struct DoctorChecks {
     pub chezmoi: ChezmoiCheck,
+    pub reconcile: ReconcileCheck,
     pub secrets: SecretsCheck,
     pub toolchain: ToolchainCheck,
     pub shell_git: ShellGitCheck,
@@ -297,6 +296,36 @@ pub struct DoctorChecks {
     pub wg: Option<WgDoctorCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub herdr: Option<HerdrDoctorCheck>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ReconcileDomainSummary {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ReconcileCheck {
+    pub status: String,
+    pub state_present: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub error_domains: Vec<String>,
+    pub alma_running_stale: bool,
+    pub zotero_skill_stale: bool,
+    pub zotero_plugins_stale: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadowed_mise_bins: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub domains: BTreeMap<String, ReconcileDomainSummary>,
+    pub issues: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

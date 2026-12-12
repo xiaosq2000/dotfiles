@@ -17,8 +17,7 @@
 #   asset     release asset name, a glob
 #   file      path in the repository at the latest release tag
 #   url       a direct download, instead of github
-#   manifest  a JSON release manifest ({version, url, sha256/sha512})
-#   asset, file, url and manifest take a string, or a table keyed by platform
+#   asset, file, and url take a string, or a table keyed by platform
 #   ("linux-amd64", "linux-arm64"). A platform missing from the table is
 #   skipped with a warning. A plain string applies to every platform.
 #   strip     leading path components to drop from an archive
@@ -63,7 +62,7 @@ bin = ["zotero"]
 write = { "distribution/policies.json" = '{"policies": {"DisableAppUpdate": true}}' }
 
 # Zotero plugins follow latest releases like Zotero itself; GitHub release
-# digests are verified automatically and 96-zotero-profile backs up replaced
+# digests are verified automatically and dotfiles-reconcile backs up replaced
 # copies before installing. Checked on 2026-11-25.
 [downloads.better-bibtex]
 github = "retorquere/zotero-better-bibtex"
@@ -82,13 +81,6 @@ github = "AllanChain/zotero-arxiv-workflow"
 asset = "zotero-arxiv-workflow.xpi"
 extract = false
 filename = "arxiv-workflow.xpi"
-
-# Antigravity CLI publishes per-platform release manifests instead of GitHub
-# Releases, and names the binary `antigravity` inside its archive.
-# Checked on 2026-11-16.
-[downloads.agy]
-manifest = { linux-amd64 = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json", linux-arm64 = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64.json" }
-bin = { agy = "antigravity" }
 
 # Headless Alma server for iOS remote access over E2EE relay + local herdr.sock.
 # Unpacks to ~/.local/opt/dotfiles/alma-server/current/bin/alma-server; the raw

@@ -6,12 +6,13 @@
 # A bundle in .chezmoidata/tools.toml selects entries by id; chezmoi renders
 # ~/.config/mise/config.toml and runs `mise install`.
 # Optional fields:
-#   version         explicit version or track (defaults to "latest"; e.g. "lts")
-#   bin             shim/binary name checked by `dotfiles doctor` (defaults to id)
-#   version_prefix  tag prefix passed through to mise (e.g. "cli-v")
+#   version              explicit version or track (defaults to "latest"; e.g. "lts")
+#   bin                  shim/binary name checked by `dotfiles doctor` (defaults to id)
+#   version_prefix       tag prefix passed through to mise (e.g. "cli-v")
+#   reconcile_on_change  emit per-tool mise postinstall hook calling dotfiles-reconcile
 #
 # Upgrade anytime on any host with `dotfiles upgrade` (or `mise upgrade [tool]`).
-# Checked on 2026-12-06.
+# Checked on 2026-12-11.
 
 ################################################################################
 # Core shell, editor, navigation, and repo guardrails
@@ -19,9 +20,10 @@
 
 [mise.dotfiles-cli]
 tool = "github:xiaosq2000/dotfiles"
-version = "0.12.1"
+version = "0.13.0"
 version_prefix = "cli-v"
 bin = "dotfiles"
+reconcile_on_change = true
 
 [mise.sheldon]
 tool = "aqua:rossmacarthur/sheldon"
@@ -115,6 +117,7 @@ version = "lts"
 
 [mise.pnpm]
 tool = "aqua:pnpm/pnpm"
+reconcile_on_change = true
 
 [mise.deno]
 tool = "deno"
@@ -187,10 +190,14 @@ tool = "aqua:jesseduffield/lazydocker"
 [mise.zotero-mcp-server]
 tool = "pypi:zotero-mcp-server"
 bin = "zotero-cli"
+reconcile_on_change = true
 
 ################################################################################
 # Coding agents and workspaces
 ################################################################################
+
+[mise.agy]
+tool = "aqua:google-antigravity/antigravity-cli"
 
 [mise.codex]
 tool = "aqua:openai/codex"
@@ -207,3 +214,4 @@ tool = "github:rtk-ai/rtk"
 
 [mise.herdr]
 tool = "github:herdrdev/herdr"
+reconcile_on_change = true

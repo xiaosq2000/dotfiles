@@ -50,6 +50,4 @@ export BASH_ENV="$XDG_CONFIG_HOME/dotfiles/env.sh"
 export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 export PI_TELEMETRY=0
 export RTK_TELEMETRY_DISABLED=1
-if [ -L "$HOME/.local/opt/dotfiles/bin/agy" ]; then
-    export AGY_CLI_DISABLE_AUTO_UPDATE=true
-fi
+export AGY_CLI_DISABLE_AUTO_UPDATE=true

@@ -113,8 +113,8 @@ umask = 0o022
 # The recipient is a public key and lives in .chezmoidata/secrets.toml; the
 # identity is the private half and is never committed. A machine without the
 # identity cannot apply an encrypted file at all: chezmoi fails rather than
-# writing anything, which is the behaviour you want. .chezmoiscripts/run_onchange_before_00-age-identity.sh.tmpl
-# fetches the key out of Bitwarden.
+# writing anything, which is the behaviour you want. `dotfiles reconcile --domain secrets`
+# (and `dotfiles sync`) fetches the key out of Bitwarden when `vault` is selected.
 encryption = "age"
 useBuiltinAge = true
 

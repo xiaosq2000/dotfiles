@@ -1,5 +1,5 @@
 # Declarative policy for root-owned files under / managed from system/.
-# Read by both .chezmoiscripts/run_after_80-system-files.sh.tmpl and
+# Read by both dot_local/libexec/dotfiles/reconcile/system.py and
 # cli/src/doctor.rs (via `chezmoi data --format json`) so apply, sync, and
 # doctor share a single source of truth.
 # Checked on 2026-12-06.

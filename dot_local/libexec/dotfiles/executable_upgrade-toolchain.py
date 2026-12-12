@@ -43,6 +43,7 @@ LAYER_DESCS = {
     "fetch": "Managed apps, fonts, and plugins",
     "sheldon": "Zsh plugins",
     "pi": "Pi extensions",
+    "reconcile": "Reconciling runtime integrations",
     "doctor": "Verifying host state",
 }
 PROXY_KEYS = (
@@ -1879,7 +1880,7 @@ def upgrade_pixi(args, env, _friendly_map=None, rx_counter=None):
 
 
 def upgrade_fetch(args, env, _friendly_map=None, rx_counter=None):
-    """Upgrade dotfiles-fetch downloads (GUI apps, fonts, Zotero plugins, agy)."""
+    """Upgrade dotfiles-fetch downloads (GUI apps, fonts, Zotero plugins, alma-server)."""
     started = time.monotonic()
     if args.verbose:
         _print_step("fetch", LAYER_DESCS["fetch"])
@@ -2070,13 +2071,101 @@ def extract_doctor_issues(report):
                 issues.append((sev, f"{label}: {check['detail']}"))
             drifted_count = check.get("drifted_count") or 0
             if drifted_count:
-                issues.append((sev, f"{label}: {drifted_count} drifted file(s)"))
+                drifted_items = [str(item) for item in (check.get("drifted") or []) if item]
+                if drifted_items:
+                    preview = ", ".join(drifted_items[:3])
+                    if len(drifted_items) > 3:
+                        preview += f" (+{len(drifted_items) - 3} more)"
+                    issues.append((sev, f"{label}: {drifted_count} drifted/pending target(s): {preview}"))
+                else:
+                    issues.append((sev, f"{label}: {drifted_count} drifted/pending target(s)"))
             nested = check.get("nested_chezmoidata") or []
             if nested:
                 issues.append((sev, f"{label}: nested .chezmoidata ({len(nested)})"))
         if not any(msg.startswith(f"{label}:") for _, msg in issues):
             issues.append((sev, f"{label}: {sec_status}"))
     return issues
+
+
+def run_reconcile(args, env, layers):
+    """Run batched runtime reconciliation for layers upgraded in this run."""
+    started = time.monotonic()
+    home = Path(env.get("HOME") or Path.home())
+    reconcile_path = home / ".local/libexec/dotfiles/dotfiles-reconcile"
+    if not reconcile_path.is_file():
+        return None
+
+    cmd = [str(reconcile_path), "--trigger", "upgrade", "--layers", ",".join(layers)]
+    if args.verbose:
+        _print_step("reconcile", LAYER_DESCS["reconcile"])
+        rc, _, _ = _run_cmd([*cmd, "--verbose"], env=env, verbose=True)
+        return LayerResult("reconcile", "ok" if rc == 0 else "error", time.monotonic() - started)
+
+    with LayerSpinner("reconcile", "reconciling runtime integrations...", enabled=True):
+        rc, out, err = _run_cmd([*cmd, "--json"], env=env)
+    elapsed = time.monotonic() - started
+
+    payload = None
+    if out.strip():
+        with contextlib.suppress(json.JSONDecodeError):
+            payload = json.loads(out)
+
+    if isinstance(payload, dict) and isinstance(payload.get("status"), str):
+        status = payload["status"].lower()
+        actions = [str(a) for a in (payload.get("actions") or []) if a]
+        domains = payload.get("domains") if isinstance(payload.get("domains"), dict) else {}
+        issues = []
+        notes = list(actions)
+        for dom_name, dom in domains.items():
+            if not isinstance(dom, dict):
+                continue
+            dom_status = str(dom.get("status") or "ok").lower()
+            if dom_status == "error":
+                dom_issues = dom.get("issues") or [dom.get("summary") or "failed"]
+                for msg in dom_issues:
+                    issues.append(("error", f"{dom_name}: {msg}"))
+            elif dom_status == "deferred":
+                dom_issues = dom.get("issues") or [dom.get("summary") or "deferred"]
+                for msg in dom_issues:
+                    issues.append(("warn", f"{dom_name}: {msg}"))
+                hint = dom.get("retry_hint")
+                if hint:
+                    notes.append(f"{dom_name}: {hint}")
+        if status == "error" or rc != 0:
+            err_count = sum(1 for sev, _ in issues if sev == "error")
+            noun = "error" if err_count == 1 else "errors"
+            return LayerResult(
+                "reconcile",
+                "error",
+                elapsed,
+                summary=f"{err_count} {noun}" if err_count else "failed",
+                notes=notes,
+                issues=issues,
+                error_output="" if issues else (err or out),
+            )
+        if status == "deferred":
+            def_count = sum(1 for sev, _ in issues if sev == "warn")
+            return LayerResult(
+                "reconcile",
+                "warn",
+                elapsed,
+                summary=f"{def_count} deferred" if def_count else "deferred",
+                notes=notes,
+                issues=issues,
+            )
+        if not actions:
+            return None
+        return LayerResult(
+            "reconcile",
+            "ok",
+            elapsed,
+            summary=f"{len(actions)} reconciled",
+            notes=notes,
+        )
+
+    if rc == 0:
+        return None
+    return LayerResult("reconcile", "error", elapsed, summary="failed", error_output=err or out)
 
 
 def run_doctor(args, env):
@@ -2198,7 +2287,9 @@ def render_layer_result(result, dry_run=False, verbose=False):
         )
     else:
         summary = result.summary or _summarize_changes(result.changes, dry_run=dry_run)
-        has_updates = any(c.kind in ("updated", "installed", "removed", "available") for c in result.changes)
+        has_updates = any(c.kind in ("updated", "installed", "removed", "available") for c in result.changes) or (
+            result.layer == "reconcile" and bool(result.notes)
+        )
         if dry_run and has_updates:
             icon = _paint("33", g["warn"])
             styled_summary = _paint("36", summary)
@@ -2307,6 +2398,7 @@ def main(argv=None):
     }
     had_error = False
     had_warn = False
+    had_deferred = False
     all_changes = []
     total_rx = None
 
@@ -2317,7 +2409,8 @@ def main(argv=None):
         proxy = None
 
     try:
-        layer_env = proxy.child_env(env) if proxy is not None else env
+        base_layer_env = proxy.child_env(env) if proxy is not None else dict(env)
+        layer_env = {**base_layer_env, "DOTFILES_UPGRADE_BATCH": "1"}
         for layer in layers:
             start_rx = proxy.rx_bytes if proxy is not None else 0
             rx_counter = (lambda s=start_rx, p=proxy: p.rx_bytes - s) if proxy is not None else None
@@ -2335,6 +2428,15 @@ def main(argv=None):
     finally:
         if proxy is not None:
             proxy.close()
+
+    if not args.dry_run:
+        rec_result = run_reconcile(args, env, layers)
+        if rec_result is not None:
+            render_layer_result(rec_result, dry_run=False, verbose=args.verbose)
+            if rec_result.status == "error":
+                had_error = True
+            elif rec_result.status == "warn":
+                had_deferred = True
 
     if not args.dry_run and not args.no_doctor:
         doc_result = run_doctor(args, env)
@@ -2366,6 +2468,14 @@ def main(argv=None):
             flush=True,
         )
         return 1
+    if had_deferred:
+        tail = f"{change_summary}{g['sep']}{dl_summary} ({elapsed})" if dl_summary else f"{change_summary} ({elapsed})"
+        print(
+            f"\n  {_paint('33', g['warn'])} {_paint('1;33', 'upgrade complete (pending reconciliation)')}  "
+            f"{_paint('2', tail)}",
+            flush=True,
+        )
+        return 0
     done_label = "dry-run complete" if args.dry_run else "upgrade complete"
     tail = f"{change_summary}{g['sep']}{dl_summary} ({elapsed})" if dl_summary else f"{change_summary} ({elapsed})"
     print(

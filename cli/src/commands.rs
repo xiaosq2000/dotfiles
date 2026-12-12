@@ -125,12 +125,13 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
     let u = Ui::stdout();
     let uerr = Ui::stderr();
 
-    let (machine, theme) = load_chezmoi_data()
-        .ok()
+    let mut chezmoi_data = load_chezmoi_data().ok();
+    let (machine, theme) = chezmoi_data
+        .as_ref()
         .map(|d| {
             (
-                (!d.machine.is_empty()).then_some(d.machine),
-                (!d.theme.is_empty()).then_some(d.theme),
+                (!d.machine.is_empty()).then(|| d.machine.clone()),
+                (!d.theme.is_empty()).then(|| d.theme.clone()),
             )
         })
         .unwrap_or((None, None));
@@ -216,6 +217,7 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
             if !pull_status.success() {
                 return Ok(pull_status.code().unwrap_or(1));
             }
+            chezmoi_data = load_chezmoi_data().ok();
         }
     }
 
@@ -242,9 +244,31 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         }
         let status = Command::new("chezmoi")
             .args(&args)
+            .env("DOTFILES_SYNC_MANAGED", "1")
             .env("DOTFILES_SKIP_SYSTEM", "1")
             .status()?;
-        return Ok(status.code().unwrap_or(1));
+        if !status.success() {
+            return Ok(status.code().unwrap_or(1));
+        }
+        let reconcile_bin = home_dir().join(".local/libexec/dotfiles/dotfiles-reconcile");
+        if reconcile_bin.is_file() {
+            let mut rec_cmd = Command::new(&reconcile_bin);
+            rec_cmd.args(["--trigger", "sync", "--dry-run"]);
+            if opts.no_sudo {
+                rec_cmd.arg("--no-sudo");
+            }
+            if opts.no_initramfs {
+                rec_cmd.arg("--no-initramfs");
+            }
+            if opts.no_externals {
+                rec_cmd.arg("--no-externals");
+            }
+            let rec_status = rec_cmd.status()?;
+            if !rec_status.success() {
+                return Ok(rec_status.code().unwrap_or(1));
+            }
+        }
+        return Ok(0);
     }
 
     let mut system_will_skip = opts.no_sudo;
@@ -278,40 +302,122 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         }
     }
 
-    let mut apply_cmd = Command::new("chezmoi");
-    apply_cmd.arg("apply");
-    if opts.no_externals {
-        apply_cmd.args(["--exclude", "externals"]);
-    }
-    if opts.no_sudo {
-        apply_cmd.env("DOTFILES_SKIP_SYSTEM", "1");
-    }
-    if opts.no_initramfs {
-        apply_cmd.env("DOTFILES_SKIP_INITRAMFS", "1");
-    }
-    let apply_status = apply_cmd.status()?;
-    if !apply_status.success() {
-        return Ok(apply_status.code().unwrap_or(1));
+    // Pre-apply secrets pass: if the host selects both `secrets` and `vault` and the age key
+    // is not yet present, attempt an unlocked Bitwarden fetch before `chezmoi apply` so
+    // encrypted files converge in a single pass.
+    let reconcile_bin = home_dir().join(".local/libexec/dotfiles/dotfiles-reconcile");
+    let age_path = chezmoi_data.as_ref().and_then(|data| {
+        let m_bundles = data
+            .machines
+            .get(&data.machine)
+            .map(|m| m.bundles.as_slice())
+            .unwrap_or(&[]);
+        if !m_bundles.iter().any(|b| b == "secrets") {
+            return None;
+        }
+        let age_rel = if data.secrets.age_identity.is_empty() {
+            ".config/chezmoi/key.txt"
+        } else {
+            data.secrets.age_identity.as_str()
+        };
+        Some((
+            home_dir().join(age_rel),
+            m_bundles.iter().any(|b| b == "vault"),
+        ))
+    });
+    if reconcile_bin.is_file()
+        && let Some((ref key_path, true)) = age_path
+        && !key_path.is_file()
+    {
+        let _ = Command::new(&reconcile_bin)
+            .args(["--trigger", "sync", "--domain", "secrets"])
+            .status();
     }
 
-    let mut verify_cmd = Command::new("chezmoi");
-    verify_cmd.arg("verify");
-    if system_will_skip && system_pending {
-        if opts.no_externals {
-            verify_cmd.args(["--exclude", "externals,scripts"]);
-        } else {
-            verify_cmd.args(["--exclude", "scripts"]);
+    let age_existed_before_apply = age_path.as_ref().is_some_and(|(p, _)| p.is_file());
+
+    let run_apply_and_verify = || -> Result<Option<i32>> {
+        let mut apply_cmd = Command::new("chezmoi");
+        apply_cmd.arg("apply");
+        apply_cmd.env("DOTFILES_SYNC_MANAGED", "1");
+        if system_will_skip {
+            apply_cmd.env("DOTFILES_SKIP_SYSTEM", "1");
         }
-    } else if opts.no_externals {
-        verify_cmd.args(["--exclude", "externals"]);
+        if opts.no_initramfs {
+            apply_cmd.env("DOTFILES_SKIP_INITRAMFS", "1");
+        }
+        if opts.no_externals {
+            apply_cmd.args(["--exclude", "externals"]);
+        }
+        let apply_status = apply_cmd.status()?;
+        if !apply_status.success() {
+            return Ok(Some(apply_status.code().unwrap_or(1)));
+        }
+
+        let mut verify_cmd = Command::new("chezmoi");
+        verify_cmd.arg("verify");
+        if opts.no_externals {
+            verify_cmd.args(["--exclude", "externals"]);
+        }
+        let verify_status = verify_cmd.status()?;
+        if !verify_status.success() {
+            uerr.print_err_stderr(
+                "verification failed",
+                Some("`chezmoi verify` reported remaining drift"),
+            );
+            return Ok(Some(verify_status.code().unwrap_or(1)));
+        }
+        Ok(None)
+    };
+
+    if let Some(code) = run_apply_and_verify()? {
+        return Ok(code);
     }
-    let verify_status = verify_cmd.status()?;
-    if !verify_status.success() {
-        uerr.print_err_stderr(
-            "verification failed",
-            Some("`chezmoi verify` reported remaining drift"),
+
+    let run_reconcile = || -> Result<Option<i32>> {
+        if !reconcile_bin.is_file() {
+            return Ok(None);
+        }
+        let mut rec_cmd = Command::new(&reconcile_bin);
+        rec_cmd.args(["--trigger", "sync"]);
+        if system_will_skip {
+            rec_cmd.arg("--no-sudo");
+        }
+        if opts.no_initramfs {
+            rec_cmd.arg("--no-initramfs");
+        }
+        if opts.no_externals {
+            rec_cmd.arg("--no-externals");
+        }
+        let rec_status = rec_cmd.status()?;
+        if !rec_status.success() {
+            uerr.print_err_stderr(
+                "reconciliation failed",
+                Some("`dotfiles reconcile` reported errors; run `dotfiles doctor`"),
+            );
+            return Ok(Some(rec_status.code().unwrap_or(1)));
+        }
+        Ok(None)
+    };
+
+    if let Some(code) = run_reconcile()? {
+        return Ok(code);
+    }
+
+    // If reconciliation acquired a brand-new age identity (for instance on first
+    // deployment of dotfiles-reconcile or after pixi installed rbw), apply the
+    // newly decryptable targets and converge dependent domains in the same command.
+    if !age_existed_before_apply && age_path.as_ref().is_some_and(|(p, _)| p.is_file()) {
+        uerr.print_note_stderr(
+            "age identity acquired; applying encrypted targets...",
+            None,
         );
-        return Ok(verify_status.code().unwrap_or(1));
+        if let Some(code) = run_apply_and_verify()? {
+            return Ok(code);
+        }
+        if let Some(code) = run_reconcile()? {
+            return Ok(code);
+        }
     }
 
     let elapsed = format_duration(started.elapsed());

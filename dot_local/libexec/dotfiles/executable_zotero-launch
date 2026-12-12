@@ -1,0 +1,20 @@
+#!/usr/bin/env sh
+# Lightweight Zotero launcher that flushes any deferred plugin update right
+# before Zotero acquires .parentlock, then execs Zotero directly.
+set -eu
+
+STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+DEFERRED="$STATE_HOME/dotfiles/zotero-deferred"
+RECONCILE="$HOME/.local/libexec/dotfiles/dotfiles-reconcile"
+ZOTERO_BIN="$HOME/.local/opt/dotfiles/zotero/current/zotero"
+
+if [ -f "$DEFERRED" ] && [ -x "$RECONCILE" ]; then
+    "$RECONCILE" --trigger zotero --quiet >/dev/null 2>&1 || true
+fi
+
+if [ ! -x "$ZOTERO_BIN" ]; then
+    echo "zotero-launch: $ZOTERO_BIN not found; run 'dotfiles sync'" >&2
+    exit 127
+fi
+
+exec "$ZOTERO_BIN" "$@"

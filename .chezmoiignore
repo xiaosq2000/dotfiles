@@ -14,7 +14,7 @@ README.md
 docs
 
 # Root-owned files for one machine, at their paths under /. They never go into
-# ~: run_after_80-system-files.sh.tmpl installs them with sudo. Without this
+# ~: dotfiles-reconcile (system domain) installs them with sudo. Without this
 # line chezmoi would also deploy them to ~/system.
 system
 
@@ -45,8 +45,12 @@ tests
 # are harmless, so they stay addable.
 .ssh/id_*
 !.ssh/id_*.pub
-# WireGuard SSH drop-in managed by `dotfiles network wg`.
+# WireGuard SSH drop-in managed by `dotfiles network wg`, and fast Herdr link
+# managed by `dotfiles reconcile`.
 .ssh/config.d/10-dotfiles-wg.conf
+.local/bin/herdr
+.local/libexec/dotfiles/reconcile/__pycache__
+.local/libexec/dotfiles/reconcile/__pycache__/**
 
 # .secrets is a separate, local-only repository that happens to live in $HOME.
 # It must never be managed here and must never reach this public repo. chezmoi
@@ -110,7 +114,7 @@ tests
 #
 # Ignoring them instead means the machine applies everything it can have and
 # simply does not have these. The identity arrives via
-# run_onchange_before_00-age-identity.sh, or by hand (rbw get "chezmoi age identity").
+# `dotfiles reconcile --domain secrets` (or `rbw get "chezmoi age identity"`).
 #
 # Add an entry here for every new encrypted_ file. CI checks the result rather
 # than the list: a keyless machine has to apply cleanly, which fails the moment
@@ -124,24 +128,6 @@ tests
 
 # Encrypted WireGuard mesh topology (peer /32 addresses, port, public keys).
 .config/dotfiles/wireguard
-{{ end -}}
-
-{{ if not (or (lookPath "claude") (stat (joinPath .chezmoi.homeDir ".local/share/mise/shims/claude")) (stat (joinPath .chezmoi.homeDir ".claude"))) -}}
-# Claude Code is not installed and ~/.claude is absent.
-# Without this, skipping a deleted ~/.claude leaves the parent directory missing
-# while dot_claude/modify_settings.json still runs and aborts the apply.
-.claude
-.claude/**
-{{ end -}}
-
-{{ if not (stat (joinPath .chezmoi.homeDir ".gemini/config/plugins/rtk/hooks.json")) -}}
-# Only harden an already-installed Antigravity RTK plugin hook; never create it
-# on hosts that did not opt into RTK hooks.
-{{   if not (stat (joinPath .chezmoi.homeDir ".gemini/config/plugins")) -}}
-.gemini/config/plugins
-{{   end -}}
-.gemini/config/plugins/rtk
-.gemini/config/plugins/rtk/**
 {{ end -}}
 
 {{ $tunnels := get (index .machines .machine) "tunnels" | default list -}}

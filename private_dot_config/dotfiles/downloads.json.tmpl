@@ -1,7 +1,7 @@
 {{- /*
    The downloads this machine selects, for dotfiles-fetch. chezmoi only renders
-   this file; run_onchange_after_90-downloads.sh runs `dotfiles-fetch sync`
-   whenever it changes, and nothing here touches the network.
+   this file; dotfiles-reconcile runs `dotfiles-fetch sync` whenever it changes,
+   and nothing here touches the network.
 */ -}}
 {{- $selection := includeTemplate "software-selection" . | fromJson -}}
 {{- $resources := dict -}}
