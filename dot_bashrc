@@ -102,25 +102,33 @@ if [ -x "$HOME/.local/libexec/dotfiles/agent-jail" ]; then
         local _agent="$1"
         shift
         case "$_agent:${1:-}" in
-            *:-h|*:-v|*:-V|*:--help|*:--version|*:help|*:update|*:install|*:mcp|*:plugin|*:plugins|*:doctor)
+            *:-h|*:-v|*:-V|*:--help|*:--version|*:help|*:update|*:install|*:plugin|*:plugins|*:doctor)
                 command "$_agent" "$@"
                 return
                 ;;
-            claude:auth|claude:config|claude:setup-token)
+            claude:auth|claude:config|claude:mcp|claude:setup-token)
                 command "$_agent" "$@"
                 return
                 ;;
-            codex:agents|codex:apply|codex:archive|codex:completion|codex:debug|codex:delete|codex:features|codex:login|codex:logout|codex:queue|codex:sandbox|codex:unarchive|codex:migrate-*)
+            codex:agents|codex:apply|codex:archive|codex:completion|codex:debug|codex:delete|codex:features|codex:login|codex:logout|codex:mcp|codex:queue|codex:sandbox|codex:unarchive|codex:migrate-*)
                 command "$_agent" "$@"
                 return
                 ;;
-            agy:agent|agy:agents|agy:changelog|agy:mic-serve|agy:models|agy:remote-control)
+            agy:agent|agy:agents|agy:changelog|agy:mcp|agy:mic-serve|agy:models|agy:remote-control)
                 command "$_agent" "$@"
                 return
                 ;;
-            pi:remove|pi:list|pi:config)
+            pi:remove|pi:uninstall|pi:list|pi:config|pi:auth)
                 command "$_agent" "$@"
                 return
+                ;;
+            pi:mcp)
+                case "${2:-}" in
+                    add|remove|login|logout|-h|--help)
+                        command "$_agent" "$@"
+                        return
+                        ;;
+                esac
                 ;;
         esac
         "$HOME/.local/libexec/dotfiles/agent-jail" --wrap "$_agent" -- "$@"

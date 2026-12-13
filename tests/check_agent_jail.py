@@ -154,6 +154,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     env.pop("DOTFILES_JAIL_ALLOW_SSH", None)
     env.pop("DOTFILES_JAIL_ALLOW_X11", None)
     env.pop("WAYLAND_DISPLAY", None)
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    env.pop("PI_CODING_AGENT_DIR", None)
 
     def run_jail(*args, extra_env=None, pass_workspace=True):
         cmd = [sys.executable, str(JAIL)]
@@ -403,7 +405,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     # Verify DOTFILES_NO_JAIL=1 and DOTFILES_AGENT_JAIL=1 wrapper semantics with stub binaries.
     stub_bin = base / "stub-bin"
     stub_bin.mkdir()
-    for name in ("codex", "agy"):
+    for name in ("codex", "agy", "pi"):
         stub = stub_bin / name
         stub.write_text("#!/bin/sh\nprintf 'JAIL=%s ARGS=%s\\n' \"${DOTFILES_AGENT_JAIL:-0}\" \"$*\"\n")
         stub.chmod(0o755)
@@ -456,6 +458,10 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             'codex login',
             'agy hi',
             'pi hi',
+            'pi auth check --provider openai',
+            'pi mcp login docs',
+            'pi mcp list',
+            'pi uninstall demo',
         ])
         sh_res = subprocess.run([shell_bin, "-c", script], env=shell_env, text=True, capture_output=True, check=True)
         lines = sh_res.stdout.strip().splitlines()
@@ -465,7 +471,20 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             "DIRECT:codex:login",
             "JAILED:--wrap agy -- hi",
             "JAILED:--wrap pi -- hi",
+            "DIRECT:pi:auth check --provider openai",
+            "DIRECT:pi:mcp login docs",
+            "JAILED:--wrap pi -- mcp list",
+            "DIRECT:pi:uninstall demo",
         ], (shell_bin, lines, sh_res.stderr)
+
+    for pi_sub in (["auth", "check", "--provider", "openai"], ["mcp", "login", "docs"], ["mcp", "add", "docs", "--url", "https://example.com"], ["uninstall", "demo"]):
+        r_pi_pt = run_jail("--wrap", "pi", "--", *pi_sub, extra_env=stub_env)
+        assert r_pi_pt.returncode == 0
+        assert r_pi_pt.stdout.strip() == f"JAIL=0 ARGS={' '.join(pi_sub)}", r_pi_pt
+
+    # `pi mcp list` connects to and spawns enabled stdio MCP servers, so it stays jailed.
+    dry_pi_mcp_list = run_jail("--backend", "bwrap", "--dry-run", "--", "pi", "mcp", "list")
+    assert dry_pi_mcp_list.returncode == 0 and json.loads(dry_pi_mcp_list.stdout)["command"] == ["pi", "mcp", "list"]
 
     r_no_jail_agy = run_jail("--wrap", "agy", "--", "hi", extra_env={**stub_env, "DOTFILES_NO_JAIL": "1"})
     assert r_no_jail_agy.returncode == 0
@@ -640,9 +659,11 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             assert r.returncode == 0 and r.stdout == f"{home / '.config/gh-agent'}|||||||", r
             r_pid = run_jail("--backend", "bwrap", "--", sys.executable, "-c", "import os; print(os.getpid())")
             assert r_pid.returncode == 0 and int(r_pid.stdout.strip()) <= 2, r_pid
-            # Claude profile exports CLAUDE_CONFIG_DIR=~/.claude.
+            # Claude profile exports CLAUDE_CONFIG_DIR=~/.claude; Pi exports PI_CODING_AGENT_DIR=~/.pi/agent.
             r_cc = run_jail("--backend", "bwrap", "--agent", "claude", "--", "/bin/sh", "-c", 'printf "%s" "${CLAUDE_CONFIG_DIR:-}"')
             assert r_cc.returncode == 0 and r_cc.stdout == str(home / ".claude"), r_cc
+            r_pi_dir = run_jail("--backend", "bwrap", "--agent", "pi", "--", "/bin/sh", "-c", 'printf "%s" "${PI_CODING_AGENT_DIR:-}"')
+            assert r_pi_dir.returncode == 0 and r_pi_dir.stdout == str(home / ".pi/agent"), r_pi_dir
             # --mask-gh hides ~/.config/gh-agent too.
             r = run_jail("--backend", "bwrap", "--mask-gh", "--", "/bin/cat", str(home / ".config/gh-agent/hosts.yml"))
             assert "scoped-agent-pat" not in r.stdout, r

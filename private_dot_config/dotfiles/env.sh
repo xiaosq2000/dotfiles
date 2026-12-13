@@ -48,6 +48,6 @@ export BASH_ENV="$XDG_CONFIG_HOME/dotfiles/env.sh"
 # Keeping Claude Code state inside ~/.claude avoids single-file ~/.claude.json
 # atomic-rename EBUSY inside agent-jail's tmpfs $HOME.
 export CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-export PI_TELEMETRY=0
+export PI_CODING_AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 export RTK_TELEMETRY_DISABLED=1
 export AGY_CLI_DISABLE_AUTO_UPDATE=true

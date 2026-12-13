@@ -92,6 +92,7 @@ home_ro_dirs = [
     ".local/share/uv/python",
     ".local/share/uv/tools",
     ".cargo/bin",
+    ".rustup",
     ".config/dotfiles",
     ".config/git",
     ".config/mise",

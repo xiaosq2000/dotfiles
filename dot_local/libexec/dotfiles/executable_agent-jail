@@ -195,8 +195,10 @@ PASSTHROUGH_SUBCOMMANDS = {
         "remote-control",
         "update",
     },
-    "pi": {"config", "doctor", "help", "install", "list", "remove", "update"},
+    "pi": {"auth", "config", "doctor", "help", "install", "list", "remove", "uninstall", "update"},
 }
+
+PI_PASSTHROUGH_MCP_SUBCOMMANDS = {"add", "remove", "login", "logout", "-h", "--help"}
 
 META_FLAGS = {"-h", "--help", "-v", "-V", "--version"}
 
@@ -211,6 +213,8 @@ def is_passthrough(agent, args):
     subs = PASSTHROUGH_SUBCOMMANDS.get(agent) or set()
     if first in subs:
         return True
+    if agent == "pi" and first == "mcp":
+        return len(args) >= 2 and args[1] in PI_PASSTHROUGH_MCP_SUBCOMMANDS
     if agent == "codex" and first.startswith("migrate-"):
         return True
     return False
@@ -825,6 +829,10 @@ def prepare_sandbox_env(plan, base_env):
         # Keep Claude Code state inside RW ~/.claude so atomic rewrites of
         # .claude.json never hit single-file bind-mount EBUSY in tmpfs $HOME.
         env.setdefault("CLAUDE_CONFIG_DIR", str(plan["home"] / ".claude"))
+    if plan.get("agent") == "pi":
+        # Keep Pi extensions (e.g. pi-web-access) reading ~/.pi/agent rather than
+        # $XDG_CONFIG_HOME/pi even in minimal environments where env.sh wasn't sourced.
+        env.setdefault("PI_CODING_AGENT_DIR", str(plan["home"] / ".pi/agent"))
     if not plan["allow_herdr"]:
         env.pop("HERDR_SOCKET_PATH", None)
         env.pop("HERDR_SOCKET", None)
