@@ -18,7 +18,7 @@ Choose task references directly. Links are lookup choices, not required reading.
 | --- | --- |
 | workstation | [storage](references/workstation-storage.md), [drivers and boot](references/workstation-drivers.md) |
 | laptop | [network and browsers](references/laptop-network.md), [hardware](references/laptop-hardware.md), [power and displays](references/laptop-power.md) |
-| imrl | [services](references/imrl-services.md) |
+| imrl | [services](references/imrl-services.md), [nas](references/imrl-nas.md) |
 | sicc | [compute](references/sicc-compute.md), [storage and quota](references/sicc-storage.md) |
 | vps | [services](references/vps-services.md), [manager](references/vps-manager.md), [recovery](references/vps-recovery.md) |
 
