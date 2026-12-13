@@ -30,6 +30,8 @@ Encrypted files (`encrypted_private_*.age`) decrypt via `~/.config/chezmoi/key.t
 ```sh
 umask 077 && mkdir -p ~/.config/gh-agent
 GH_CONFIG_DIR=~/.config/gh-agent gh auth login --insecure-storage -p https
+# Verify hosts.yml directly on the host (point D-Bus at a nonexistent path so gh skips the personal keyring):
+DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent GH_CONFIG_DIR=~/.config/gh-agent gh auth status
 ```
 
 First-time `rbw` setup on personal `vault` hosts (against `bitwarden.com`, skipping `rbw register` causes HTTP 400 bot-detection errors; on GNOME, switch pinentry so the dialog does not grab the pointer while copying the API key):

@@ -628,22 +628,68 @@ fn file_contains(path: &Path, needle: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn gh_agent_has_token(hosts_path: &Path) -> bool {
+struct GhAgentAudit {
+    configured: bool,
+    issues: Vec<String>,
+}
+
+fn audit_gh_agent(hosts_path: &Path) -> GhAgentAudit {
     let Ok(content) = fs::read_to_string(hosts_path) else {
-        return false;
+        return GhAgentAudit {
+            configured: false,
+            issues: vec![
+                "gh-agent: unset (~/.config/gh-agent/hosts.yml missing) — run `umask 077 && mkdir -p ~/.config/gh-agent && GH_CONFIG_DIR=~/.config/gh-agent gh auth login --insecure-storage -p https`"
+                    .to_string(),
+            ],
+        };
     };
-    content.lines().any(|raw| {
+    let mut token: Option<String> = None;
+    for raw in content.lines() {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
-            return false;
+            continue;
         }
-        let Some(rest) = trimmed.strip_prefix("oauth_token:") else {
-            return false;
+        if let Some(rest) = trimmed.strip_prefix("oauth_token:") {
+            let value = rest.split('#').next().unwrap_or("").trim();
+            let unquoted = value.trim_matches(|c| c == '"' || c == '\'').trim();
+            if !unquoted.is_empty() {
+                token = Some(unquoted.to_string());
+                break;
+            }
+        }
+    }
+    let Some(tok) = token else {
+        return GhAgentAudit {
+            configured: false,
+            issues: vec![
+                "gh-agent: no plaintext token in ~/.config/gh-agent/hosts.yml (keyring is hidden inside agent-jail) — run `GH_CONFIG_DIR=~/.config/gh-agent gh auth login --insecure-storage -p https`"
+                    .to_string(),
+            ],
         };
-        let value = rest.split('#').next().unwrap_or("").trim();
-        let unquoted = value.trim_matches(|c| c == '"' || c == '\'').trim();
-        !unquoted.is_empty()
-    })
+    };
+    let mut issues = Vec::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(hosts_path) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                issues.push(format!(
+                    "gh-agent: ~/.config/gh-agent/hosts.yml has mode {mode:04o} (expected 0600) — run `chmod 600 ~/.config/gh-agent/hosts.yml`"
+                ));
+            }
+        }
+    }
+    if tok.starts_with("gho_") {
+        issues.push(
+            "gh-agent: ~/.config/gh-agent/hosts.yml stores a broad personal OAuth token (`gho_`) — replace with a scoped Fine-Grained PAT (`github_pat_`)"
+                .to_string(),
+        );
+    }
+    GhAgentAudit {
+        configured: true,
+        issues,
+    }
 }
 
 fn probe_jail_backend(jail_bin: &Path, probe_dir: &Path, backend: &str) -> bool {
@@ -703,7 +749,8 @@ fn check_pi_shadow_bins(home: &Path) -> Vec<String> {
 fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
     let has_bundle = bundles.iter().any(|b| b == "dev");
     let agent_notify = is_executable(&home.join(".agents/hooks/agent-notify.py"));
-    let gh_agent_configured = gh_agent_has_token(&home.join(".config/gh-agent/hosts.yml"));
+    let gh_audit = audit_gh_agent(&home.join(".config/gh-agent/hosts.yml"));
+    let gh_agent_configured = gh_audit.configured;
     let jail_bin = home.join(".local/libexec/dotfiles/agent-jail");
 
     let active_jail = if env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1") {
@@ -798,6 +845,7 @@ fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
                 pi_shadowed.join(", ")
             ));
         }
+        issues.extend(gh_audit.issues);
     }
 
     AgentsCheck {
@@ -2618,14 +2666,18 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
 }
 
 pub fn warning_footer_hint(checks: &DoctorChecks) -> &'static str {
+    let agents_sync_reconcilable = checks.agents.status == "warn"
+        && checks.agents.issues.iter().any(|i| {
+            !i.starts_with("gh-agent:") && !i.starts_with("pi: stale binary shadows mise")
+        });
     let sync_reconcilable = [
         checks.chezmoi.status.as_str(),
         checks.toolchain.status.as_str(),
         checks.shell_git.status.as_str(),
-        checks.agents.status.as_str(),
         checks.system.status.as_str(),
     ]
     .contains(&"warn")
+        || agents_sync_reconcilable
         || checks
             .secrets
             .issues
@@ -2812,10 +2864,17 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
     if let Some(active) = &ag.active_jail {
         jail_str.push_str(&format!(" {}", u.cyan(&format!("({active} active)"))));
     }
+    let gh_str = if ag.gh_agent_configured {
+        format!("{} {}", u.dim("gh-agent"), u.green("ok"))
+    } else if ag.agent_tools_selected {
+        format!("{} {}", u.dim("gh-agent"), u.yellow("unset"))
+    } else {
+        format!("{} {}", u.dim("gh-agent"), u.dim("unset"))
+    };
     u.print_status_row(
         &ag.status,
         "agents",
-        &format!("{inst_str}{sep}{} {jail_str}", u.dim("jail")),
+        &format!("{inst_str}{sep}{gh_str}{sep}{} {jail_str}", u.dim("jail")),
     );
     for issue in &ag.issues {
         u.print_detail(&ag.status, issue);
@@ -3134,6 +3193,86 @@ mod tests {
             warning_footer_hint(&herdr_missing_symlink),
             "run `dotfiles sync` to reconcile"
         );
+
+        let mut gh_agent_only = clean_checks();
+        gh_agent_only.agents.status = "warn".to_string();
+        gh_agent_only.agents.issues = vec![
+            "gh-agent: unset (~/.config/gh-agent/hosts.yml missing) — run `umask 077 ...`"
+                .to_string(),
+        ];
+        assert_eq!(warning_footer_hint(&gh_agent_only), "inspect findings above");
+
+        let mut agents_missing_hook = clean_checks();
+        agents_missing_hook.agents.status = "warn".to_string();
+        agents_missing_hook.agents.issues =
+            vec!["pi: notification hook/extension missing".to_string()];
+        assert_eq!(
+            warning_footer_hint(&agents_missing_hook),
+            "run `dotfiles sync` to reconcile"
+        );
+    }
+
+    #[test]
+    fn audit_gh_agent_checks_presence_permissions_and_token_prefix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("dotfiles-gh-agent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let hosts = base.join("hosts.yml");
+
+        // 1. Missing file -> unconfigured + setup command.
+        let missing = super::audit_gh_agent(&hosts);
+        assert!(!missing.configured);
+        assert!(missing
+            .issues
+            .iter()
+            .any(|i| i.contains("gh auth login --insecure-storage")));
+
+        // 2. Keyring-only file without oauth_token -> unconfigured + reminder.
+        fs::write(&hosts, "github.com:\n  user: agent-bot\n").unwrap();
+        fs::set_permissions(&hosts, fs::Permissions::from_mode(0o600)).unwrap();
+        let keyring_only = super::audit_gh_agent(&hosts);
+        assert!(!keyring_only.configured);
+        assert!(keyring_only
+            .issues
+            .iter()
+            .any(|i| i.contains("no plaintext token")));
+
+        // 3. Valid Fine-Grained PAT with 0600 -> clean.
+        let pat_val = format!("{}_synthetic_local_placeholder", "github_pat");
+        fs::write(
+            &hosts,
+            format!("github.com:\n  user: agent-bot\n  oauth_token: {pat_val}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&hosts, fs::Permissions::from_mode(0o600)).unwrap();
+        let clean = super::audit_gh_agent(&hosts);
+        assert!(clean.configured);
+        assert!(clean.issues.is_empty(), "{:?}", clean.issues);
+
+        // 4. Loose permissions (0644) -> chmod 600 warning.
+        fs::set_permissions(&hosts, fs::Permissions::from_mode(0o644)).unwrap();
+        let loose = super::audit_gh_agent(&hosts);
+        assert!(loose.configured);
+        assert!(loose.issues.iter().any(|i| i.contains("mode 0644")));
+
+        // 5. Broad personal OAuth token (gho_) -> Fine-Grained PAT warning.
+        let oauth_val = format!("{}_synthetic_local_placeholder", "gho");
+        fs::write(
+            &hosts,
+            format!("github.com:\n  user: agent-bot\n  oauth_token: {oauth_val}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&hosts, fs::Permissions::from_mode(0o600)).unwrap();
+        let broad = super::audit_gh_agent(&hosts);
+        assert!(broad.configured);
+        assert!(broad
+            .issues
+            .iter()
+            .any(|i| i.contains("broad personal OAuth token")));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
