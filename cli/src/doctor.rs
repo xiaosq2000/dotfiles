@@ -669,6 +669,37 @@ fn probe_jail_backend(jail_bin: &Path, probe_dir: &Path, backend: &str) -> bool 
         .unwrap_or(false)
 }
 
+fn check_pi_shadow_bins(home: &Path) -> Vec<String> {
+    let mut shadowed = Vec::new();
+    let mise_pi = home.join(".local/share/mise/shims/pi");
+    if !mise_pi.exists() {
+        return shadowed;
+    }
+    let mut active_targets = Vec::new();
+    if let Ok(canon) = fs::canonicalize(&mise_pi) {
+        active_targets.push(canon);
+    }
+    let latest_pi = home.join(".local/share/mise/installs/github-earendil-works-pi/latest/pi");
+    if let Ok(canon) = fs::canonicalize(&latest_pi) {
+        active_targets.push(canon);
+    }
+    for (rel, label) in [
+        (".pi/agent/bin/pi", "~/.pi/agent/bin/pi"),
+        (".local/bin/pi", "~/.local/bin/pi"),
+    ] {
+        let cand = home.join(rel);
+        if is_executable(&cand) {
+            let matches_active = fs::canonicalize(&cand)
+                .ok()
+                .is_some_and(|p| active_targets.contains(&p));
+            if !matches_active {
+                shadowed.push(label.to_string());
+            }
+        }
+    }
+    shadowed
+}
+
 fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
     let has_bundle = bundles.iter().any(|b| b == "dev");
     let agent_notify = is_executable(&home.join(".agents/hooks/agent-notify.py"));
@@ -759,6 +790,13 @@ fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
             if info.binary.is_some() && info.notify_configured != Some(true) {
                 issues.push(format!("{name}: notification hook/extension missing"));
             }
+        }
+        let pi_shadowed = check_pi_shadow_bins(home);
+        if !pi_shadowed.is_empty() {
+            issues.push(format!(
+                "pi: stale binary shadows mise ({}) — move aside to avoid child PATH mismatch",
+                pi_shadowed.join(", ")
+            ));
         }
     }
 
@@ -3449,6 +3487,54 @@ umask = 0o022
         let mut pids = std::collections::BTreeSet::new();
         super::collect_cgroup_pids(&base, 0, &mut pids);
         assert_eq!(pids, std::collections::BTreeSet::from([101, 202, 303]));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_pi_shadow_bins_detects_stale_managed_install() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("dotfiles-pi-shadow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join(".local/share/mise/shims")).unwrap();
+        fs::create_dir_all(base.join(".pi/agent/bin")).unwrap();
+        fs::create_dir_all(base.join(".local/bin")).unwrap();
+
+        // Without mise shim, no shadow warning.
+        assert!(super::check_pi_shadow_bins(&base).is_empty());
+
+        let mise_shim = base.join(".local/share/mise/shims/pi");
+        fs::write(&mise_shim, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&mise_shim, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::check_pi_shadow_bins(&base).is_empty());
+
+        // Executable ~/.pi/agent/bin/pi and symlink ~/.local/bin/pi -> it are both flagged.
+        let managed = base.join(".pi/agent/bin/pi");
+        fs::write(&managed, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&managed, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&managed, base.join(".local/bin/pi")).unwrap();
+        assert_eq!(
+            super::check_pi_shadow_bins(&base),
+            vec!["~/.pi/agent/bin/pi", "~/.local/bin/pi"]
+        );
+
+        // Moving managed binary aside and repointing ~/.local/bin/pi to an obsolete
+        // mise install must STILL warn; repointing either candidate to the active shim
+        // or latest install clears the warning.
+        fs::remove_file(&managed).unwrap();
+        fs::remove_file(base.join(".local/bin/pi")).unwrap();
+        let old_mise = base.join(".local/share/mise/installs/github-earendil-works-pi/1.1.0/pi");
+        fs::create_dir_all(old_mise.parent().unwrap()).unwrap();
+        fs::write(&old_mise, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&old_mise, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&old_mise, base.join(".local/bin/pi")).unwrap();
+        assert_eq!(super::check_pi_shadow_bins(&base), vec!["~/.local/bin/pi"]);
+
+        fs::remove_file(base.join(".local/bin/pi")).unwrap();
+        std::os::unix::fs::symlink(&mise_shim, base.join(".local/bin/pi")).unwrap();
+        std::os::unix::fs::symlink(&mise_shim, &managed).unwrap();
+        assert!(super::check_pi_shadow_bins(&base).is_empty());
 
         let _ = fs::remove_dir_all(&base);
     }

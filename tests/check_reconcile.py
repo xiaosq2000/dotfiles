@@ -67,6 +67,72 @@ def test_trigger_scoping_and_reentrancy() -> None:
         payload_zot = json.loads(res_zot.stdout)
         assert list(payload_zot["domains"]) == ["skills"], payload_zot
 
+        # mise hook scoping: rtk only runs integrations domain and installs Pi rtk.ts idempotently.
+        (home / ".pi/agent").mkdir(parents=True)
+        rtk_stub_dir = home / "rtk-bin"
+        rtk_stub_dir.mkdir()
+        rtk_stub = rtk_stub_dir / "rtk"
+        rtk_stub.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" != "init" ] || [ "$2" != "-g" ] || [ "$3" != "--agent" ] || [ "$4" != "pi" ]; then\n'
+            '  echo "unexpected args: $*" >&2; exit 2\n'
+            'fi\n'
+            'ext="$HOME/.pi/agent/extensions/rtk.ts"\n'
+            'dry=0\n'
+            'for a in "$@"; do [ "$a" = "--dry-run" ] && dry=1; done\n'
+            'if [ -f "$ext" ]; then\n'
+            '  if [ "$dry" = "1" ]; then echo "[dry-run] Nothing written."; else echo "RTK Pi extension already up to date:"; fi\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [ "$dry" = "1" ]; then echo "[dry-run] would create Pi extension"; exit 0; fi\n'
+            'mkdir -p "$(dirname "$ext")" && printf "// rtk\\n" > "$ext"\n'
+            'echo "RTK Pi extension installed:"\n',
+            encoding="utf-8",
+        )
+        rtk_stub.chmod(0o755)
+        rtk_env = {**env, "PATH": f"{rtk_stub_dir}:/usr/bin:/bin"}
+        res_rtk_dry = run_rec(
+            ["--trigger", "mise", "--tool", "rtk", "--config", str(cfg), "--dry-run", "--json"],
+            env=rtk_env,
+        )
+        p_rtk_dry = json.loads(res_rtk_dry.stdout)
+        assert list(p_rtk_dry["domains"]) == ["integrations"], p_rtk_dry
+        assert any("rtk.ts" in a for a in p_rtk_dry["actions"]), p_rtk_dry
+        assert not (home / ".pi/agent/extensions/rtk.ts").exists()
+
+        res_rtk = run_rec(
+            ["--trigger", "mise", "--tool", "rtk", "--config", str(cfg), "--json"],
+            env=rtk_env,
+        )
+        p_rtk = json.loads(res_rtk.stdout)
+        assert list(p_rtk["domains"]) == ["integrations"], p_rtk
+        assert any("rtk.ts" in a for a in p_rtk["actions"]), p_rtk
+        assert (home / ".pi/agent/extensions/rtk.ts").is_file()
+
+        res_rtk_again = run_rec(
+            ["--trigger", "mise", "--tool", "rtk", "--config", str(cfg), "--json"],
+            env=rtk_env,
+        )
+        p_rtk_again = json.loads(res_rtk_again.stdout)
+        assert p_rtk_again["actions"] == [], p_rtk_again
+
+        # Broken/unexec rtk binary records an issue locally without blocking Antigravity hook hardening.
+        agy_hooks = home / ".gemini/config/plugins/rtk/hooks.json"
+        agy_hooks.parent.mkdir(parents=True, exist_ok=True)
+        agy_hooks.write_text(json.dumps({"p": {"PreToolUse": [{"hooks": [{"type": "command", "command": "rtk hook antigravity"}]}]}}))
+        bad_rtk_dir = home / "bad-rtk-bin"
+        bad_rtk_dir.mkdir()
+        bad_rtk = bad_rtk_dir / "rtk"
+        bad_rtk.write_text("#!/nonexistent/interpreter\n", encoding="utf-8")
+        bad_rtk.chmod(0o755)
+        res_bad_rtk = run_rec(
+            ["--trigger", "mise", "--tool", "rtk", "--config", str(cfg), "--json"],
+            env={**env, "PATH": f"{bad_rtk_dir}:/usr/bin:/bin"},
+        )
+        p_bad_rtk = json.loads(res_bad_rtk.stdout)
+        assert any("rtk pi extension:" in i for i in p_bad_rtk["domains"]["integrations"]["issues"]), p_bad_rtk
+        assert "rtk hook antigravity 2>/dev/null" in agy_hooks.read_text(), agy_hooks.read_text()
+
         # fetch hook scoping only runs integrations + user-services.
         res_fetch = run_rec(
             ["--trigger", "fetch", "--config", str(cfg), "--dry-run", "--json"],

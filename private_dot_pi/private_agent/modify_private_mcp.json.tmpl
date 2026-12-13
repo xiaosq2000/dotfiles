@@ -1,0 +1,11 @@
+{{- $spec := dict "agents" .agents "bundles" (index .machines .machine).bundles | toJson -}}
+#!/bin/sh
+# Thin shim delegating ~/.pi/agent/mcp.json reconciliation to agent-reconcile.py.
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "pi mcp: python3 not found; left ~/.pi/agent/mcp.json unchanged" >&2
+    exec cat
+fi
+
+exec python3 {{ joinPath .chezmoi.sourceDir "dot_local/libexec/dotfiles/executable_agent-reconcile.py" | quote }} pi-mcp --spec-file /dev/fd/3 3<<'JSON'
+{{ $spec }}
+JSON

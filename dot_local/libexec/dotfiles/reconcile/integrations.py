@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 from typing import Any
@@ -182,10 +183,44 @@ def _reconcile_herdr(ctx: ReconcileContext, actions: list[str], issues: list[str
         actions.append("linked herdr navigation plugin")
 
 
+def _reconcile_rtk_pi_extension(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> None:
+    """Install or update ~/.pi/agent/extensions/rtk.ts via `rtk init` when rtk and Pi are present."""
+    rtk_bin = resolve_tool("rtk", ctx.env, ctx.home)
+    if not rtk_bin:
+        return
+    pi_agent_dir = ctx.home / ".pi/agent"
+    if not pi_agent_dir.is_dir() and not resolve_tool("pi", ctx.env, ctx.home):
+        return
+
+    cmd = [rtk_bin, "init", "-g", "--agent", "pi", "--hook-only", "--auto-patch"]
+    if ctx.dry_run:
+        cmd.append("--dry-run")
+    try:
+        res = run_cmd(cmd, env=ctx.env, timeout=15)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        msg = f"rtk pi extension: {exc}"
+        ctx.warn(msg)
+        issues.append(msg)
+        return
+    if res.returncode != 0:
+        msg = f"rtk pi extension: {(res.stderr or res.stdout).strip() or f'exit {res.returncode}'}"
+        ctx.warn(msg)
+        issues.append(msg)
+        return
+
+    out = (res.stdout or "").lower()
+    if ctx.dry_run:
+        if out.strip() and "nothing written" not in out and "already up to date" not in out:
+            actions.append("sync ~/.pi/agent/extensions/rtk.ts")
+    elif "already up to date" not in out:
+        actions.append("synced ~/.pi/agent/extensions/rtk.ts")
+
+
 def _reconcile_rtk_hooks(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> None:
-    """Wrap bare `rtk hook antigravity` entries fail-open if the RTK plugin file exists."""
+    """Reconcile Pi RTK extension and wrap bare Antigravity RTK hook entries fail-open."""
     if not ctx.has_bundle("dev"):
         return
+    _reconcile_rtk_pi_extension(ctx, actions, issues)
     gemini_dir = Path(ctx.env.get("GEMINI_CONFIG_DIR") or (ctx.home / ".gemini/config"))
     hooks_path = gemini_dir / "plugins/rtk/hooks.json"
     if not hooks_path.is_file():

@@ -56,7 +56,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--tool",
-        help="Tool id for --trigger mise (zotero-mcp-server, herdr, pnpm, dotfiles-cli)",
+        help="Tool id for --trigger mise (zotero-mcp-server, herdr, pnpm, rtk, dotfiles-cli)",
     )
     parser.add_argument(
         "--layers",
@@ -100,9 +100,11 @@ def _plan_domains(ctx: ReconcileContext, explicit_domains: list[str] | None) -> 
             return [("integrations", {"herdr"})]
         if ctx.tool == "pnpm":
             return [("integrations", {"pnpm"})]
+        if ctx.tool == "rtk":
+            return [("integrations", {"rtk"})]
         if ctx.tool == "dotfiles-cli":
             return [("user-services", {"wg"})]
-        return [("skills", None), ("integrations", {"pnpm", "herdr"}), ("user-services", {"wg"})]
+        return [("skills", None), ("integrations", {"pnpm", "herdr", "rtk"}), ("user-services", {"wg"})]
 
     if ctx.trigger == "fetch":
         return [("integrations", {"zotero"}), ("user-services", {"alma"})]
@@ -118,7 +120,7 @@ def _plan_domains(ctx: ReconcileContext, explicit_domains: list[str] | None) -> 
             plan.append(("skills", None))
         integ: set[str] = set()
         if "mise" in layers:
-            integ.update({"pnpm", "herdr"})
+            integ.update({"pnpm", "herdr", "rtk"})
         if "fetch" in layers:
             integ.add("zotero")
         if integ:

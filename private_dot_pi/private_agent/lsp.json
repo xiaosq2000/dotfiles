@@ -1,0 +1,213 @@
+{
+  "servers": [
+    {
+      "args": [
+        "server"
+      ],
+      "bin": "ty",
+      "cwd": "{root}",
+      "diagnosticsWaitMs": 1500,
+      "enabled": true,
+      "id": "ty",
+      "include": [
+        "**/*.py",
+        "**/*.pyi"
+      ],
+      "initializationOptions": {
+        "diagnosticMode": "workspace"
+      },
+      "languageIdByExtension": {
+        ".py": "python",
+        ".pyi": "python"
+      },
+      "rootMarkers": [
+        "pyproject.toml",
+        "pixi.toml",
+        "setup.py",
+        "requirements.txt",
+        ".git"
+      ],
+      "settings": {
+        "diagnosticMode": "workspace"
+      },
+      "startupTimeoutMs": 30000
+    },
+    {
+      "args": [],
+      "bin": "rust-analyzer",
+      "cwd": "{root}",
+      "diagnosticsWaitMs": 2000,
+      "enabled": true,
+      "id": "rust-analyzer",
+      "include": [
+        "**/*.rs"
+      ],
+      "languageIdByExtension": {
+        ".rs": "rust"
+      },
+      "rootMarkers": [
+        "Cargo.toml"
+      ],
+      "startupTimeoutMs": 45000
+    },
+    {
+      "args": [
+        "--background-index"
+      ],
+      "bin": "clangd",
+      "cwd": "{root}",
+      "diagnosticsWaitMs": 2000,
+      "enabled": true,
+      "id": "clangd",
+      "include": [
+        "**/*.c",
+        "**/*.h",
+        "**/*.cpp",
+        "**/*.hpp",
+        "**/*.cc",
+        "**/*.cxx"
+      ],
+      "languageIdByExtension": {
+        ".c": "c",
+        ".cc": "cpp",
+        ".cpp": "cpp",
+        ".cxx": "cpp",
+        ".h": "c",
+        ".hpp": "cpp"
+      },
+      "rootMarkers": [
+        "compile_commands.json",
+        ".clangd",
+        "CMakeLists.txt"
+      ],
+      "startupTimeoutMs": 45000
+    },
+    {
+      "args": [],
+      "bin": "lua-language-server",
+      "cwd": "{root}",
+      "diagnosticsWaitMs": 1500,
+      "enabled": true,
+      "id": "lua-ls",
+      "include": [
+        "**/*.lua"
+      ],
+      "languageIdByExtension": {
+        ".lua": "lua"
+      },
+      "rootMarkers": [
+        ".luarc.json",
+        ".luarc.jsonc",
+        ".stylua.toml",
+        ".git"
+      ],
+      "startupTimeoutMs": 30000
+    },
+    {
+      "args": [
+        "start"
+      ],
+      "bin": "bash-language-server",
+      "cwd": "{root}",
+      "diagnosticsWaitMs": 1500,
+      "enabled": true,
+      "id": "bashls",
+      "include": [
+        "**/*.sh",
+        "**/*.bash"
+      ],
+      "languageIdByExtension": {
+        ".bash": "shellscript",
+        ".sh": "shellscript"
+      },
+      "rootMarkers": [
+        ".git"
+      ],
+      "settings": {
+        "bashIde": {
+          "shellcheckPath": "shellcheck",
+          "shfmt": {
+            "path": "shfmt"
+          }
+        }
+      },
+      "startupTimeoutMs": 30000
+    },
+    {
+      "args": [
+        "server"
+      ],
+      "bin": "marksman",
+      "cwd": "{root}",
+      "diagnosticsWaitMs": 1500,
+      "enabled": true,
+      "id": "marksman",
+      "include": [
+        "**/*.md"
+      ],
+      "languageIdByExtension": {
+        ".md": "markdown"
+      },
+      "rootMarkers": [
+        ".marksman.toml",
+        ".git"
+      ],
+      "startupTimeoutMs": 30000
+    },
+    {
+      "args": [
+        "--stdio"
+      ],
+      "bin": "yaml-language-server",
+      "cwd": "{root}",
+      "diagnosticsWaitMs": 1500,
+      "enabled": true,
+      "id": "yamlls",
+      "include": [
+        "**/*.yaml",
+        "**/*.yml"
+      ],
+      "languageIdByExtension": {
+        ".yaml": "yaml",
+        ".yml": "yaml"
+      },
+      "rootMarkers": [
+        ".git"
+      ],
+      "settings": {
+        "schemaStore": {
+          "enable": false
+        },
+        "yaml": {
+          "schemaStore": {
+            "enable": false
+          }
+        }
+      },
+      "startupTimeoutMs": 30000
+    },
+    {
+      "args": [
+        "--stdio"
+      ],
+      "bin": "vscode-json-language-server",
+      "cwd": "{root}",
+      "diagnosticsWaitMs": 1500,
+      "enabled": true,
+      "id": "jsonls",
+      "include": [
+        "**/*.json",
+        "**/*.jsonc"
+      ],
+      "languageIdByExtension": {
+        ".json": "json",
+        ".jsonc": "jsonc"
+      },
+      "rootMarkers": [
+        ".git"
+      ],
+      "startupTimeoutMs": 30000
+    }
+  ],
+  "version": 1
+}

@@ -35,6 +35,9 @@ MANAGED_CODEX_COMMENTS = set(CODEX_COMMENT) | {
 
 LEGACY_KEY_GUARD_CMD = "~/.agents/hooks/key-guard.py"
 LEGACY_PI_GUARD_EXT = "~/.pi/agent/extensions/dotfiles-guard.ts"
+PI_SETTINGS_SCHEMA = "https://pi.dev/schemas/settings.schema.json"
+PI_MCP_SCHEMA = "https://pi.dev/schemas/mcp.schema.json"
+PI_MCP_EXTRA_KEYS = ("exposure", "toolExposure", "description", "timeout", "protocol")
 LEGACY_PI_INHERIT_AGENTS = (
     "scout",
     "worker",
@@ -76,6 +79,10 @@ def selected_mcp(spec, target_name):
                 entry["env"] = dict(cfg["env"])
         else:
             continue
+        if target_name == "pi":
+            for extra_key in PI_MCP_EXTRA_KEYS:
+                if extra_key in cfg:
+                    entry[extra_key] = copy.deepcopy(cfg[extra_key])
         out[name] = entry
     return out
 
@@ -400,6 +407,56 @@ def reconcile_agy_mcp(raw, spec):
     return json.dumps(after, indent=2, ensure_ascii=False) + "\n"
 
 
+def _ensure_list_entries(target, field_name, entries):
+    """Ensure every string in entries appears in target[field_name] without dropping local items."""
+    if not entries:
+        return
+    existing = target.get(field_name)
+    if existing is None:
+        merged = []
+    elif isinstance(existing, list):
+        merged = list(existing)
+    else:
+        raise ValueError(f"'{field_name}' must be an array")
+    for item in entries:
+        if item not in merged:
+            merged.append(item)
+    target[field_name] = merged
+
+
+def _deep_merge_dict(target, patch, path=""):
+    """Recursively merge dict keys from patch into target, preserving unrelated local keys."""
+    for key, value in patch.items():
+        key_path = f"{path}.{key}" if path else key
+        existing = target.get(key)
+        if isinstance(value, dict):
+            if existing is None:
+                target[key] = copy.deepcopy(value)
+            elif isinstance(existing, dict):
+                _deep_merge_dict(existing, value, key_path)
+            else:
+                raise ValueError(f"'{key_path}' must be a JSON object")
+        else:
+            target[key] = copy.deepcopy(value)
+
+
+def _merge_role_overrides(target, managed_roles, path):
+    """Merge managed subagent role entries while dropping stale thinking when omitted."""
+    for role, role_cfg in managed_roles.items():
+        role_path = f"{path}.{role}"
+        cur = target.get(role)
+        if cur is None:
+            merged = copy.deepcopy(role_cfg)
+        elif isinstance(cur, dict):
+            merged = copy.deepcopy(cur)
+            if "thinking" not in role_cfg:
+                merged.pop("thinking", None)
+            _deep_merge_dict(merged, role_cfg, role_path)
+        else:
+            raise ValueError(f"'{role_path}' must be a JSON object")
+        target[role] = merged
+
+
 def reconcile_pi_settings(raw, spec):
     pi_cfg = spec["agents"]["pi"]
     before = json.loads(raw) if raw.strip() else {}
@@ -409,6 +466,9 @@ def reconcile_pi_settings(raw, spec):
     if not isinstance(packages, list):
         raise ValueError("packages must be an array")
     after = copy.deepcopy(before)
+
+    if "$schema" not in after:
+        after = {"$schema": PI_SETTINGS_SCHEMA, **after}
 
     wanted = {name: f"npm:{name}" for name in pi_cfg.get("packages", [])}
     merged = []
@@ -435,6 +495,18 @@ def reconcile_pi_settings(raw, spec):
             seen.add(name)
     merged.extend(source for name, source in wanted.items() if name not in seen)
     after["packages"] = merged
+
+    # Preserve explicit empty defaultTools opt-out ([] disables built-in tools;
+    # adding "+codemode" would silently re-enable bash/edit/write).
+    if pi_cfg.get("defaultTools") and after.get("defaultTools") != []:
+        _ensure_list_entries(after, "defaultTools", pi_cfg["defaultTools"])
+    _ensure_list_entries(after, "skills", pi_cfg.get("skills") or [])
+    for replace_key in ("selfUpdateCommand", "enabledModels"):
+        if replace_key in pi_cfg:
+            after[replace_key] = list(pi_cfg[replace_key])
+    for merge_key in ("modelThinkingLevels", "notices", "compaction"):
+        if pi_cfg.get(merge_key):
+            _deep_merge_dict(after, {merge_key: pi_cfg[merge_key]})
 
     sub_policy = pi_cfg.get("subagents") or {}
     sub = after.get("subagents")
@@ -469,6 +541,72 @@ def reconcile_pi_settings(raw, spec):
             if not overrides:
                 sub.pop("agentOverrides", None)
 
+    if "modelScope" in sub_policy:
+        sub = after.setdefault("subagents", {})
+        existing_scope = sub.get("modelScope")
+        if existing_scope is not None and not isinstance(existing_scope, dict):
+            raise ValueError("'subagents.modelScope' must be a JSON object")
+        merged_scope = copy.deepcopy(sub_policy["modelScope"])
+        if isinstance(existing_scope, dict) and "agents" in existing_scope and "agents" not in merged_scope:
+            merged_scope["agents"] = copy.deepcopy(existing_scope["agents"])
+        sub["modelScope"] = merged_scope
+
+    managed_overrides = sub_policy.get("agentOverrides") or {}
+    if managed_overrides:
+        sub = after.setdefault("subagents", {})
+        overrides = sub.setdefault("agentOverrides", {})
+        if not isinstance(overrides, dict):
+            raise ValueError("'subagents.agentOverrides' must be a JSON object")
+        _merge_role_overrides(overrides, managed_overrides, "subagents.agentOverrides")
+
+    managed_by_provider = sub_policy.get("agentOverridesByProvider") or {}
+    if managed_by_provider:
+        sub = after.setdefault("subagents", {})
+        by_prov = sub.setdefault("agentOverridesByProvider", {})
+        if not isinstance(by_prov, dict):
+            raise ValueError("'subagents.agentOverridesByProvider' must be a JSON object")
+        for provider, roles in managed_by_provider.items():
+            prov_map = by_prov.setdefault(provider, {})
+            if not isinstance(prov_map, dict):
+                raise ValueError(f"'subagents.agentOverridesByProvider.{provider}' must be a JSON object")
+            _merge_role_overrides(prov_map, roles, f"subagents.agentOverridesByProvider.{provider}")
+
+    if after == before and raw.strip():
+        return raw
+    return json.dumps(after, indent=2, ensure_ascii=False) + "\n"
+
+
+def _same_mcp_endpoint(existing, managed):
+    if not isinstance(existing, dict) or not isinstance(managed, dict):
+        return False
+    if "url" in managed or "url" in existing:
+        return existing.get("url") == managed.get("url")
+    return existing.get("command") == managed.get("command") and existing.get("args") == managed.get("args")
+
+
+def reconcile_pi_mcp(raw, spec):
+    mcp_want = selected_mcp(spec, "pi")
+    if not mcp_want:
+        if raw.strip():
+            return raw
+        return json.dumps({"$schema": PI_MCP_SCHEMA, "mcpServers": {}}, indent=2, ensure_ascii=False) + "\n"
+    before = json.loads(raw) if raw.strip() else {}
+    if not isinstance(before, dict):
+        raise ValueError("top level is not a JSON object")
+    after = copy.deepcopy(before)
+    if "$schema" not in after:
+        after = {"$schema": PI_MCP_SCHEMA, **after}
+    servers = after.setdefault("mcpServers", {})
+    if not isinstance(servers, dict):
+        raise ValueError("'mcpServers' is not a JSON object")
+    for name, cfg in mcp_want.items():
+        existing = servers.get(name)
+        if _same_mcp_endpoint(existing, cfg):
+            merged = copy.deepcopy(existing)
+            _deep_merge_dict(merged, cfg, f"mcpServers.{name}")
+            servers[name] = merged
+        else:
+            servers[name] = copy.deepcopy(cfg)
     if after == before and raw.strip():
         return raw
     return json.dumps(after, indent=2, ensure_ascii=False) + "\n"
@@ -481,6 +619,7 @@ HANDLERS = {
     "agy-hooks": reconcile_agy_hooks,
     "agy-mcp": reconcile_agy_mcp,
     "pi-settings": reconcile_pi_settings,
+    "pi-mcp": reconcile_pi_mcp,
 }
 
 

@@ -1,0 +1,45 @@
+{
+  "githubClone": {
+    "enabled": false
+  },
+  "openaiSearchModel": "gpt-6.2-sol",
+  "openaiSearchProviders": [
+    "openai"
+  ],
+  "pdf": {
+    "enabled": true,
+    "provider": "unpdf"
+  },
+  "queryRewriteModel": "current",
+  "searchRouting": {
+    "fallbackOn": [
+      "unsupported",
+      "transient",
+      "quota",
+      "network",
+      "invalid-response",
+      "empty"
+    ],
+    "providers": [
+      "openai",
+      "exa"
+    ],
+    "useCurrentModel": true
+  },
+  "ssrf": {
+    "trustEnvProxy": true
+  },
+  "summaryModel": "current",
+  "video": {
+    "enabled": false
+  },
+  "webSearch": {
+    "allowedProviders": [
+      "openai",
+      "exa"
+    ]
+  },
+  "youtube": {
+    "enabled": false
+  }
+}

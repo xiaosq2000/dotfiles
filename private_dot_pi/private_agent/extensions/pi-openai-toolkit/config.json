@@ -4,9 +4,16 @@
       "mode": "remote-compaction",
       "remoteCompaction": {
         "apis": [
+          "openai-responses",
           "openai-codex-responses"
         ]
       }
+    },
+    "responsesWebSocket": {
+      "enabled": true
+    },
+    "webSearch": {
+      "route": "unmanaged"
     }
   },
   "schemaVersion": 2

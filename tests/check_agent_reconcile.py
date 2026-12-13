@@ -236,7 +236,8 @@ assert "skipped" not in am_out["mcpServers"]
 assert run_reconcile("agy-mcp", am_res.stdout, mcp_spec).stdout == am_res.stdout
 
 # 5. Pi settings: preserves interactive model/thinking prefs and local/object packages,
-#    deduplicates pinned specs, sets defaultInheritGlobalContext, and cleans legacy overrides.
+#    deduplicates pinned specs, merges declarative runtime settings, cleans legacy
+#    inherit-only overrides, and enforces subagent modelScope / role overrides.
 pi_wanted = [f"npm:{name}" for name in AGENTS["pi"]["packages"]]
 pi_first_name = AGENTS["pi"]["packages"][0]
 pi_second_name = AGENTS["pi"]["packages"][1]
@@ -249,6 +250,13 @@ pi_in = json.dumps({
     "defaultModel": "gemini-4-neon",
     "defaultThinkingLevel": "medium",
     "npmCommand": ["pnpm"],
+    "defaultTools": ["+grep"],
+    "skills": ["~/.custom-skills"],
+    "notices": {"cacheWarming": True},
+    "compaction": {
+        "keepRecentTokens": 25000,
+        "modelOverrides": {"custom/model": {"reserveTokens": 32000}},
+    },
     "packages": [
         pi_local_pkg,
         f"npm:{pi_first_name}@old",
@@ -261,12 +269,15 @@ pi_in = json.dumps({
         "agentOverrides": {
             "scout": {"inheritProjectContext": True, "inheritGlobalContext": True},
             "worker": {"inheritProjectContext": True, "inheritGlobalContext": False},
-            "reviewer": {"model": "custom/model", "inheritProjectContext": True, "inheritGlobalContext": True},
+            "oracle": {"model": "google-ai-ultra/gemini-4-carbon", "thinking": "high"},
+            "reviewer": {"tools": ["read", "grep"], "inheritProjectContext": True, "inheritGlobalContext": True},
+            "custom-role": {"model": "openai/gpt-6.3-astra"},
         },
     },
 })
 pi_res = run_reconcile("pi-settings", pi_in, base_spec)
 pi_out = json.loads(pi_res.stdout)
+assert pi_out["$schema"] == "https://pi.dev/schemas/settings.schema.json"
 assert pi_out["defaultProvider"] == "google-ai-ultra"
 assert pi_out["defaultModel"] == "gemini-4-neon"
 assert pi_out["defaultThinkingLevel"] == "medium"
@@ -279,19 +290,46 @@ assert pi_out["packages"] == [
     {"source": f"npm:{pi_second_name}", "skills": ["-disabled-skill"]},
     *[src for src in pi_wanted if src not in {f"npm:{pi_first_name}", f"npm:{pi_second_name}"}],
 ], pi_out["packages"]
+assert pi_out["defaultTools"] == ["+grep", *AGENTS["pi"]["defaultTools"]], pi_out["defaultTools"]
+assert pi_out["skills"] == ["~/.custom-skills", *AGENTS["pi"]["skills"]], pi_out["skills"]
+assert pi_out["selfUpdateCommand"] == AGENTS["pi"]["selfUpdateCommand"]
+assert pi_out["enabledModels"] == AGENTS["pi"]["enabledModels"]
+assert pi_out["modelThinkingLevels"] == AGENTS["pi"]["modelThinkingLevels"]
+assert pi_out["notices"]["cacheWarming"] is True
+assert pi_out["notices"]["cacheMisses"] is True
+assert pi_out["compaction"]["keepRecentTokens"] == 25000
+assert pi_out["compaction"]["modelOverrides"]["custom/model"] == {"reserveTokens": 32000}
+for model_key, override in AGENTS["pi"]["compaction"]["modelOverrides"].items():
+    assert pi_out["compaction"]["modelOverrides"][model_key] == override
 assert pi_out["subagents"]["defaultInheritGlobalContext"] is True
 assert pi_out["subagents"]["defaultSubagentOnlyExtensions"] == ["~/.pi/agent/extensions/custom.ts"]
-assert "scout" not in pi_out["subagents"]["agentOverrides"]
+assert pi_out["subagents"]["modelScope"] == AGENTS["pi"]["subagents"]["modelScope"]
+# Legacy inheritProjectContext/inheritGlobalContext pair stripped, managed model/thinking merged,
+# while explicit opt-out (inheritGlobalContext: False) and custom local fields/roles survive.
+assert "inheritGlobalContext" not in pi_out["subagents"]["agentOverrides"]["scout"]
+assert pi_out["subagents"]["agentOverrides"]["scout"] == AGENTS["pi"]["subagents"]["agentOverrides"]["scout"]
+assert pi_out["subagents"]["agentOverrides"]["oracle"] == {"model": "inherit", "thinking": False}
 assert pi_out["subagents"]["agentOverrides"]["worker"] == {
     "inheritProjectContext": True,
     "inheritGlobalContext": False,
+    **AGENTS["pi"]["subagents"]["agentOverrides"]["worker"],
 }
-assert pi_out["subagents"]["agentOverrides"]["reviewer"] == {"model": "custom/model"}
+assert pi_out["subagents"]["agentOverrides"]["reviewer"] == {
+    "tools": ["read", "grep"],
+    **AGENTS["pi"]["subagents"]["agentOverrides"]["reviewer"],
+}
+assert pi_out["subagents"]["agentOverrides"]["custom-role"] == {"model": "openai/gpt-6.3-astra"}
+assert pi_out["subagents"]["agentOverridesByProvider"] == AGENTS["pi"]["subagents"]["agentOverridesByProvider"]
 assert run_reconcile("pi-settings", pi_res.stdout, base_spec).stdout == pi_res.stdout
 compact_pi = json.dumps(pi_out, separators=(",", ":"))
 assert run_reconcile("pi-settings", compact_pi, base_spec).stdout == compact_pi
 
-# Pure legacy agentOverrides (no custom overrides) are dropped completely.
+# Pure legacy agentOverrides (with no managed role overrides) are dropped completely.
+minimal_pi_spec = copy.deepcopy(base_spec)
+minimal_pi_spec["agents"]["pi"] = {
+    "packages": list(AGENTS["pi"]["packages"]),
+    "subagents": {"defaultInheritGlobalContext": True},
+}
 pi_legacy_only = json.dumps({
     "packages": pi_wanted,
     "subagents": {
@@ -301,20 +339,95 @@ pi_legacy_only = json.dumps({
         }
     },
 })
-pi_legacy_out = json.loads(run_reconcile("pi-settings", pi_legacy_only, base_spec).stdout)
+pi_legacy_out = json.loads(run_reconcile("pi-settings", pi_legacy_only, minimal_pi_spec).stdout)
 assert pi_legacy_out["subagents"] == {"defaultInheritGlobalContext": True}, pi_legacy_out
 
-# Empty input seeds shared packages and subagent global context without forcing model settings.
+# Explicit empty defaultTools opt-out and per-agent modelScope.agents are preserved.
+pi_optout_in = json.dumps({
+    "defaultTools": [],
+    "subagents": {
+        "modelScope": {
+            "enforce": True,
+            "agents": {"reviewer": {"allow": ["openai/gpt-6.3-astra"]}},
+        }
+    },
+})
+pi_optout_out = json.loads(run_reconcile("pi-settings", pi_optout_in, base_spec).stdout)
+assert pi_optout_out["defaultTools"] == [], pi_optout_out["defaultTools"]
+assert pi_optout_out["subagents"]["modelScope"]["agents"] == {"reviewer": {"allow": ["openai/gpt-6.3-astra"]}}
+assert pi_optout_out["subagents"]["modelScope"]["allow"] == AGENTS["pi"]["subagents"]["modelScope"]["allow"]
+
+# Empty input seeds shared declarative settings without forcing interactive model prefs.
 pi_empty_out = json.loads(run_reconcile("pi-settings", "", base_spec).stdout)
-assert pi_empty_out == {
-    "packages": pi_wanted,
-    "subagents": {"defaultInheritGlobalContext": True},
-}, pi_empty_out
+for interactive_key in ("defaultProvider", "defaultModel", "defaultThinkingLevel"):
+    assert interactive_key not in pi_empty_out, interactive_key
+assert pi_empty_out["packages"] == pi_wanted
+assert pi_empty_out["defaultTools"] == AGENTS["pi"]["defaultTools"]
+assert pi_empty_out["skills"] == AGENTS["pi"]["skills"]
+assert pi_empty_out["subagents"]["defaultInheritGlobalContext"] is True
+assert pi_empty_out["subagents"]["modelScope"] == AGENTS["pi"]["subagents"]["modelScope"]
 
 # Invalid Pi settings fail open with a warning.
 for bad_pi in ("invalid JSON\n", "[]\n", '{"packages":null}\n'):
     bad_pi_res = run_reconcile("pi-settings", bad_pi, base_spec)
     assert bad_pi_res.stdout == bad_pi and "unchanged" in bad_pi_res.stderr, bad_pi_res
+
+# Pi MCP reconciliation: empty default includes schema, preserves local servers,
+# and propagates Pi-specific exposure/description fields.
+pi_mcp_empty = json.loads(run_reconcile("pi-mcp", "", base_spec).stdout)
+assert pi_mcp_empty == {
+    "$schema": "https://pi.dev/schemas/mcp.schema.json",
+    "mcpServers": {},
+}, pi_mcp_empty
+pi_mcp_spec = copy.deepcopy(base_spec)
+pi_mcp_spec["agents"]["mcp"] = {
+    "docs": {
+        "targets": ["pi"],
+        "bundles": ["desktop"],
+        "url": "https://example.com/mcp",
+        "exposure": "codemode",
+        "description": "Search project docs",
+    },
+    "skipped": {
+        "targets": ["pi"],
+        "bundles": ["nonexistent"],
+        "command": "skip-bin",
+    },
+}
+pi_mcp_in = json.dumps({
+    "mcpServers": {
+        "local-srv": {"command": "local-mcp"},
+        "docs": {
+            "url": "https://example.com/mcp",
+            "enabled": False,
+            "headers": {"X-Local": "keep-on-same-endpoint"},
+        },
+        "moved": {
+            "url": "https://old.example.com/mcp",
+            "headers": {"Authorization": "Bearer stale"},
+        },
+    }
+})
+pi_mcp_spec["agents"]["mcp"]["moved"] = {
+    "targets": ["pi"],
+    "bundles": ["desktop"],
+    "url": "https://new.example.com/mcp",
+}
+pm_res = run_reconcile("pi-mcp", pi_mcp_in, pi_mcp_spec)
+pm_out = json.loads(pm_res.stdout)
+assert pm_out["$schema"] == "https://pi.dev/schemas/mcp.schema.json"
+assert pm_out["mcpServers"]["local-srv"] == {"command": "local-mcp"}
+assert pm_out["mcpServers"]["docs"] == {
+    "url": "https://example.com/mcp",
+    "enabled": False,
+    "headers": {"X-Local": "keep-on-same-endpoint"},
+    "exposure": "codemode",
+    "description": "Search project docs",
+}
+# Endpoint change drops stale credentials/headers rather than carrying them over.
+assert pm_out["mcpServers"]["moved"] == {"url": "https://new.example.com/mcp"}
+assert "skipped" not in pm_out["mcpServers"]
+assert run_reconcile("pi-mcp", pm_res.stdout, pi_mcp_spec).stdout == pm_res.stdout
 
 # 6. agent-notify.py contract: agy Stop ALWAYS prints `{}` and exits 0; Claude/Codex silent exit 0
 quiet_env = {**os.environ, "DOTFILES_AGENT_NOTIFY": "0"}

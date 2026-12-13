@@ -77,6 +77,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
                 ("pnpm", "pnpm"),
                 ("zotero-mcp-server", "pipx:zotero-mcp-server"),
                 ("herdr", "github:herdrdev/herdr"),
+                ("rtk", "github:rtk-ai/rtk"),
             ):
                 if mise_key in tools_tbl:
                     spec = tools_tbl[mise_key]

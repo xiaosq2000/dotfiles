@@ -10,7 +10,7 @@
 # `chezmoi apply`, preserving local state (auth, sessions, trusted projects,
 # Herdr hooks, unrelated packages and extensions).
 #
-# Checked on 2026-12-10.
+# Checked on 2026-12-13.
 
 [agents.privacy]
 # Override per machine by adding `claude_profile = "remote-control"` under
@@ -66,25 +66,82 @@ ask = [
     "Bash(gh api:*)",
 ]
 
-# Declarative MCP server registry synced to Claude Code, Codex, and agy.
+# Declarative MCP server registry synced to Claude Code, Codex, agy, and Pi.
 # Add entries as [agents.mcp.<server-id>] with:
-#   targets = ["claude", "codex", "agy"]
+#   targets = ["claude", "codex", "agy", "pi"]
 #   bundles = []               # optional machine bundle filter
 #   command = "binary"         # stdio transport (with optional args/env)
 #   url = "https://.../mcp"    # streamable HTTP transport
+#   exposure = "codemode"      # optional Pi-only exposure override
 [agents.mcp]
 
 # Shared Pi npm packages (unpinned; auto-installed by Pi on startup and upgraded
-# via `pi update --extensions`, like Neovim's lazy.nvim) and pi-subagents policy.
-# Interactive preferences (defaultProvider, defaultModel, defaultThinkingLevel)
-# stay owned by Pi locally.
+# via `pi update --extensions`, like Neovim's lazy.nvim) and declarative Pi
+# runtime settings. Interactive preferences (defaultProvider, defaultModel,
+# defaultThinkingLevel) stay owned by Pi locally.
 [agents.pi]
 packages = [
     "pi-openai-toolkit",
     "pi-ask-user",
     "pi-subagents",
+    "pi-web-access",
+    "pi-lsp",
 ]
+defaultTools = ["+codemode"]
+selfUpdateCommand = ["mise", "upgrade", "github:earendil-works/pi"]
+# Exclude desktop-synced Claude/Codex app skills that rely on unavailable MCPs.
+skills = ["!~/.agents/skills/synced/**"]
+enabledModels = [
+    "google-ai-ultra/gemini-4-neon",
+    "google-ai-ultra/gemini-4-carbon",
+    "openai/gpt-6.2-sol",
+    "openai/gpt-6.3-astra",
+]
+
+[agents.pi.modelThinkingLevels]
+"google-ai-ultra/gemini-4-neon" = "xhigh"
+"google-ai-ultra/gemini-4-carbon" = "high"
+"openai/gpt-6.2-sol" = "high"
+"openai/gpt-6.3-astra" = "xhigh"
+
+[agents.pi.notices]
+cacheMisses = true
+
+[agents.pi.compaction.modelOverrides]
+# Trigger auto-compaction around ~248K on 1M-context Gemini 4 models so
+# sessions stay below gpt-6.3-astra's 272K window for seamless Ctrl+P switches.
+"google-ai-ultra/gemini-4-neon" = { reserveTokens = 800000, keepRecentTokens = 40000 }
+"google-ai-ultra/gemini-4-carbon" = { reserveTokens = 800000, keepRecentTokens = 40000 }
 
 [agents.pi.subagents]
 # Subagents inherit global ~/.pi/agent/AGENTS.md alongside project instructions.
 defaultInheritGlobalContext = true
+
+[agents.pi.subagents.modelScope]
+enforce = true
+strict = true
+allow = [
+    "google-ai-ultra/gemini-4-neon",
+    "google-ai-ultra/gemini-4-carbon",
+    "openai/gpt-6.2-sol",
+    "openai/gpt-6.3-astra",
+]
+
+# Role split: Sol for codebase recon & web research, Neon for coding & delegated
+# execution, inherited parent model for forked oracle (preserves prompt cache &
+# thinking level), and cross-vendor Astra/Carbon for review, evidence auditing,
+# and top-level architecture/theory (/council with council-astra & council-carbon).
+[agents.pi.subagents.agentOverrides]
+scout = { model = "openai/gpt-6.2-sol", thinking = "high" }
+researcher = { model = "openai/gpt-6.2-sol", thinking = "high" }
+worker = { model = "google-ai-ultra/gemini-4-neon", thinking = "xhigh" }
+delegate = { model = "google-ai-ultra/gemini-4-neon", thinking = "high" }
+oracle = { model = "inherit", thinking = false }
+reviewer = { model = "openai/gpt-6.3-astra", thinking = "xhigh" }
+evidence-auditor = { model = "openai/gpt-6.3-astra", thinking = "xhigh" }
+
+# When the parent session is already on OpenAI (Astra), flip review and
+# evidence-auditing roles to Carbon to preserve cross-vendor independence.
+[agents.pi.subagents.agentOverridesByProvider.openai]
+reviewer = { model = "google-ai-ultra/gemini-4-carbon", thinking = "high" }
+evidence-auditor = { model = "google-ai-ultra/gemini-4-carbon", thinking = "high" }

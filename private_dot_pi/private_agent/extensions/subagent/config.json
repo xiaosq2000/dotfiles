@@ -1,0 +1,22 @@
+{
+  "disabledFeatures": [
+    "panes",
+    "missions",
+    "lane-management",
+    "spawn-budget-grants",
+    "preflight",
+    "lane-metadata",
+    "usage-budgets",
+    "tool-budgets",
+    "control-overrides",
+    "extension-bindings",
+    "external-machines",
+    "session-sharing"
+  ],
+  "missions": {
+    "enabled": false
+  },
+  "scheduledRuns": {
+    "enabled": false
+  }
+}
