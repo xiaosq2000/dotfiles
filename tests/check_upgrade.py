@@ -27,15 +27,21 @@ loader.exec_module(mod)
 
 
 def test_parse_only():
-    assert mod.parse_only(None) == ["mise", "pixi", "fetch", "sheldon", "pi"]
+    assert mod.parse_only(None) == ["mise", "pixi", "fetch", "sheldon"]
     assert mod.parse_only(["sheldon,mise"]) == ["mise", "sheldon"]
-    assert mod.parse_only(["pi", "pixi,fetch"]) == ["pixi", "fetch", "pi"]
+    assert mod.parse_only(["sheldon", "pixi,fetch"]) == ["pixi", "fetch", "sheldon"]
     try:
         mod.parse_only(["unknown"])
     except ValueError:
         pass
     else:
         raise AssertionError("expected ValueError for invalid layer")
+    try:
+        mod.parse_only(["pi"])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for removed pi layer")
 
 
 def test_mise_friendly_names_and_parsers():
@@ -592,17 +598,10 @@ def test_end_to_end_structured_diff_and_flags():
             encoding="utf-8",
         )
 
-        # Initial lock/state files for fetch, pi, mise, pixi.
+        # Initial lock/state files for fetch, mise, pixi.
         fetch_lock = home / ".local/state/dotfiles/downloads.lock.json"
         fetch_lock.parent.mkdir(parents=True, exist_ok=True)
         fetch_lock.write_text(json.dumps({"resources": {"zotero": {"version": "7.0.29"}}}), encoding="utf-8")
-
-        pi_npm = home / ".pi/agent/npm"
-        (pi_npm / "node_modules/pi-subagents").mkdir(parents=True, exist_ok=True)
-        (pi_npm / "package.json").write_text(json.dumps({"dependencies": {"pi-subagents": "^0.89.0"}}), encoding="utf-8")
-        (pi_npm / "node_modules/pi-subagents/package.json").write_text(
-            json.dumps({"name": "pi-subagents", "version": "0.89.0"}), encoding="utf-8"
-        )
 
         (state_dir / "mise_ver").write_text("2.83.0", encoding="utf-8")
         (state_dir / "pixi_ver").write_text("9.0.1", encoding="utf-8")
@@ -720,15 +719,6 @@ else:
         )
 
         make_stub(
-            stubs / "pi",
-            """
-pkg = Path(os.environ["HOME"]) / ".pi/agent/npm/node_modules/pi-subagents/package.json"
-pkg.write_text(json.dumps({"name": "pi-subagents", "version": "0.90.0"}))
-print("updated pi-subagents")
-""",
-        )
-
-        make_stub(
             home / ".local/libexec/dotfiles/dotfiles-reconcile",
             """
 args = sys.argv[1:]
@@ -818,7 +808,7 @@ print("VERBOSE DOCTOR FULL OUTPUT")
             env.pop(k, None)
 
         # 1. Dry-run renders unified A -> B across mise, fetch (with pinned + untracked note),
-        #    and real read-only sheldon git ls-remote, while noting pixi/pi lack dry-run probes,
+        #    and real read-only sheldon git ls-remote, while noting pixi lacks a dry-run probe,
         #    and reports download traffic for dry-run metadata fetches.
         dry = subprocess.run(
             [sys.executable, str(SCRIPT), "--dry-run"],
@@ -851,7 +841,7 @@ print("VERBOSE DOCTOR FULL OUTPUT")
         assert all(c["socks_proxy"] is None for c in dry_calls), dry_calls
         log_file.unlink()
 
-        # 2. Full structured upgrade computes exact A -> B for all 5 layers, reports per-layer
+        # 2. Full structured upgrade computes exact A -> B for all 4 layers, reports per-layer
         #    and total download bytes, collapses healthy doctor, and preserves doctor's original proxy env.
         up = subprocess.run(
             [sys.executable, str(SCRIPT)],
@@ -865,15 +855,14 @@ print("VERBOSE DOCTOR FULL OUTPUT")
             "ffmpeg", "9.0.1", "9.1.0",
             "zotero", "7.0.29", "7.0.30",
             "zsh-vi-mode", old_sha, new_sha,
-            "pi-subagents", "0.89.0", "0.90.0",
             "doctor", "healthy",
-            "5 updated",
+            "4 updated",
         ):
             assert token in up.stdout, f"missing {token!r} in:\n{up.stdout}"
         assert "VERBOSE DOCTOR FULL OUTPUT" not in up.stdout
         assert "\x1b[" not in up.stderr, up.stderr
 
-        # mise (10 KB) and fetch (20 KB) downloaded; pixi/sheldon/pi/doctor did not (0 B omitted).
+        # mise (10 KB) and fetch (20 KB) downloaded; pixi/sheldon/doctor did not (0 B omitted).
         mise_line = next(line for line in up.stdout.splitlines() if "mise" in line and "1 updated" in line)
         fetch_line = next(line for line in up.stdout.splitlines() if "fetch" in line and "1 updated" in line)
         pixi_line = next(line for line in up.stdout.splitlines() if "pixi" in line and "1 updated" in line)
@@ -883,7 +872,7 @@ print("VERBOSE DOCTOR FULL OUTPUT")
         assert "↓" in fetch_line and "KB" in fetch_line, fetch_line
         assert "↓" not in pixi_line, pixi_line
         assert "↓" not in doctor_line, doctor_line
-        assert "5 updated" in footer_line and "↓" in footer_line and "KB" in footer_line, footer_line
+        assert "4 updated" in footer_line and "↓" in footer_line and "KB" in footer_line, footer_line
         assert any(h.endswith("/10240") for h in upstream_hits) and any(h.endswith("/20480") for h in upstream_hits), upstream_hits
         upstream_hits.clear()
 
@@ -909,8 +898,7 @@ print("VERBOSE DOCTOR FULL OUTPUT")
         assert ("pixi", ["global", "update"]) in invoked
         assert ("dotfiles-fetch", ["update"]) in invoked
         assert ("sheldon", ["--non-interactive", "lock", "--update"]) in invoked
-        assert ("pi", ["update", "--extensions"]) in invoked
-        rec_idx = invoked.index(("dotfiles-reconcile", ["--trigger", "upgrade", "--layers", "mise,pixi,fetch,sheldon,pi", "--json"]))
+        rec_idx = invoked.index(("dotfiles-reconcile", ["--trigger", "upgrade", "--layers", "mise,pixi,fetch,sheldon", "--json"]))
         doc_idx = invoked.index(("dotfiles", ["doctor", "--json"]))
         assert rec_idx < doc_idx, invoked
         assert "reconcile" not in up.stdout, "noop reconcile should stay quiet"
@@ -976,7 +964,7 @@ print("VERBOSE DOCTOR FULL OUTPUT")
 
         # 6. Doctor warnings expand cleanly (exit 0); doctor errors expand cleanly (exit 1).
         doc_warn = subprocess.run(
-            [sys.executable, str(SCRIPT), "--only", "pi"],
+            [sys.executable, str(SCRIPT), "--only", "sheldon"],
             env={**env, "DOCTOR_MODE": "warn"},
             text=True,
             capture_output=True,
@@ -1021,7 +1009,7 @@ print("VERBOSE DOCTOR FULL OUTPUT")
         log_file.unlink()
 
         doc_err = subprocess.run(
-            [sys.executable, str(SCRIPT), "--only", "pi"],
+            [sys.executable, str(SCRIPT), "--only", "sheldon"],
             env={**env, "DOCTOR_MODE": "error"},
             text=True,
             capture_output=True,
@@ -1033,7 +1021,7 @@ print("VERBOSE DOCTOR FULL OUTPUT")
 
         # 7. Layer failure continues remaining layers, surfaces stderr inline, and reports partial traffic.
         fail = subprocess.run(
-            [sys.executable, str(SCRIPT), "--only", "pixi,pi", "--no-doctor"],
+            [sys.executable, str(SCRIPT), "--only", "pixi,sheldon", "--no-doctor"],
             env={**env, "FAIL_PIXI": "1"},
             text=True,
             capture_output=True,
@@ -1041,7 +1029,7 @@ print("VERBOSE DOCTOR FULL OUTPUT")
         )
         assert fail.returncode == 1
         assert "pixi network error" in fail.stdout, fail.stdout
-        assert "pi" in fail.stdout and "up to date" in fail.stdout, fail.stdout
+        assert "sheldon" in fail.stdout and "up to date" in fail.stdout, fail.stdout
         assert "upgrade finished with errors" in fail.stdout and "↓" in fail.stdout.splitlines()[-1], fail.stdout
     finally:
         origin_srv.shutdown()

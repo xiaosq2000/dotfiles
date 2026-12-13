@@ -235,24 +235,86 @@ assert am_out["mcpServers"]["demo"]["command"] == "demo-mcp"
 assert "skipped" not in am_out["mcpServers"]
 assert run_reconcile("agy-mcp", am_res.stdout, mcp_spec).stdout == am_res.stdout
 
-# 5. Pi settings: preserves local subagent overrides, strips retired dotfiles-guard.ts extension
+# 5. Pi settings: preserves interactive model/thinking prefs and local/object packages,
+#    deduplicates pinned specs, sets defaultInheritGlobalContext, and cleans legacy overrides.
+pi_wanted = [f"npm:{name}" for name in AGENTS["pi"]["packages"]]
+pi_first_name = AGENTS["pi"]["packages"][0]
+pi_second_name = AGENTS["pi"]["packages"][1]
+pi_local_pkg = {"source": "npm:local-only", "extensions": []}
+pi_filtered_pkg = {"source": f"npm:{pi_second_name}@0.1.0", "skills": ["-disabled-skill"]}
 pi_in = json.dumps({
     "deviceId": "dev-1",
+    "theme": "local-theme",
+    "defaultProvider": "google-ai-ultra",
+    "defaultModel": "gemini-4-neon",
+    "defaultThinkingLevel": "medium",
+    "npmCommand": ["pnpm"],
+    "packages": [
+        pi_local_pkg,
+        f"npm:{pi_first_name}@old",
+        {"source": f"npm:{pi_first_name}@dup", "extensions": []},
+        f"npm:{pi_first_name}-extra",
+        pi_filtered_pkg,
+    ],
     "subagents": {
         "defaultSubagentOnlyExtensions": ["~/.pi/agent/extensions/dotfiles-guard.ts", "~/.pi/agent/extensions/custom.ts"],
-        "agentOverrides": {"reviewer": {"model": "custom/model"}},
+        "agentOverrides": {
+            "scout": {"inheritProjectContext": True, "inheritGlobalContext": True},
+            "worker": {"inheritProjectContext": True, "inheritGlobalContext": False},
+            "reviewer": {"model": "custom/model", "inheritProjectContext": True, "inheritGlobalContext": True},
+        },
     },
 })
 pi_res = run_reconcile("pi-settings", pi_in, base_spec)
 pi_out = json.loads(pi_res.stdout)
-assert pi_out["subagents"]["agentOverrides"]["reviewer"] == {
-    "model": "custom/model",
-    "inheritProjectContext": True,
-    "inheritGlobalContext": True,
-}
-assert pi_out["subagents"]["agentOverrides"]["worker"]["inheritGlobalContext"] is True
+assert pi_out["defaultProvider"] == "google-ai-ultra"
+assert pi_out["defaultModel"] == "gemini-4-neon"
+assert pi_out["defaultThinkingLevel"] == "medium"
+assert pi_out["theme"] == "local-theme"
+assert pi_out["npmCommand"] == ["pnpm"]
+assert pi_out["packages"] == [
+    pi_local_pkg,
+    f"npm:{pi_first_name}",
+    f"npm:{pi_first_name}-extra",
+    {"source": f"npm:{pi_second_name}", "skills": ["-disabled-skill"]},
+    *[src for src in pi_wanted if src not in {f"npm:{pi_first_name}", f"npm:{pi_second_name}"}],
+], pi_out["packages"]
+assert pi_out["subagents"]["defaultInheritGlobalContext"] is True
 assert pi_out["subagents"]["defaultSubagentOnlyExtensions"] == ["~/.pi/agent/extensions/custom.ts"]
+assert "scout" not in pi_out["subagents"]["agentOverrides"]
+assert pi_out["subagents"]["agentOverrides"]["worker"] == {
+    "inheritProjectContext": True,
+    "inheritGlobalContext": False,
+}
+assert pi_out["subagents"]["agentOverrides"]["reviewer"] == {"model": "custom/model"}
 assert run_reconcile("pi-settings", pi_res.stdout, base_spec).stdout == pi_res.stdout
+compact_pi = json.dumps(pi_out, separators=(",", ":"))
+assert run_reconcile("pi-settings", compact_pi, base_spec).stdout == compact_pi
+
+# Pure legacy agentOverrides (no custom overrides) are dropped completely.
+pi_legacy_only = json.dumps({
+    "packages": pi_wanted,
+    "subagents": {
+        "agentOverrides": {
+            "scout": {"inheritProjectContext": True, "inheritGlobalContext": True},
+            "delegate": {"inheritProjectContext": True, "inheritGlobalContext": True},
+        }
+    },
+})
+pi_legacy_out = json.loads(run_reconcile("pi-settings", pi_legacy_only, base_spec).stdout)
+assert pi_legacy_out["subagents"] == {"defaultInheritGlobalContext": True}, pi_legacy_out
+
+# Empty input seeds shared packages and subagent global context without forcing model settings.
+pi_empty_out = json.loads(run_reconcile("pi-settings", "", base_spec).stdout)
+assert pi_empty_out == {
+    "packages": pi_wanted,
+    "subagents": {"defaultInheritGlobalContext": True},
+}, pi_empty_out
+
+# Invalid Pi settings fail open with a warning.
+for bad_pi in ("invalid JSON\n", "[]\n", '{"packages":null}\n'):
+    bad_pi_res = run_reconcile("pi-settings", bad_pi, base_spec)
+    assert bad_pi_res.stdout == bad_pi and "unchanged" in bad_pi_res.stderr, bad_pi_res
 
 # 6. agent-notify.py contract: agy Stop ALWAYS prints `{}` and exits 0; Claude/Codex silent exit 0
 quiet_env = {**os.environ, "DOTFILES_AGENT_NOTIFY": "0"}

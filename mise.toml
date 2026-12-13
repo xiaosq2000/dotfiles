@@ -46,5 +46,5 @@ python3 -m unittest discover -s tests -v
 """
 
 [tasks.upgrade]
-description = "Upgrade managed toolchains locally (mise, pixi, fetch, sheldon, pi)"
+description = "Upgrade managed toolchains locally (mise, pixi, fetch, sheldon)"
 run = "python3 dot_local/libexec/dotfiles/executable_upgrade-toolchain.py"

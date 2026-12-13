@@ -74,7 +74,6 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
       "secrets" .secrets
       "selection" $selection
       "mise_bins" $miseBins
-      "pi_packages" (get .agents.pi "packages" | default list)
       "herdr_plugin_manifest" $herdrManifest
       "dotfiles_cli_version" (index .mise "dotfiles-cli").version
       "system_policy" (get . "system_policy" | default dict)

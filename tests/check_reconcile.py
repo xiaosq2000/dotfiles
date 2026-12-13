@@ -82,11 +82,11 @@ def test_trigger_scoping_and_reentrancy() -> None:
         )
         assert list(json.loads(res_up_fetch.stdout)["domains"]) == ["integrations", "user-services"]
 
-        res_up_pi = run_rec(
-            ["--trigger", "upgrade", "--layers", "pi", "--config", str(cfg), "--dry-run", "--json"],
+        res_up_sheldon = run_rec(
+            ["--trigger", "upgrade", "--layers", "sheldon", "--config", str(cfg), "--dry-run", "--json"],
             env=env,
         )
-        assert res_up_pi.stdout == ""
+        assert res_up_sheldon.stdout == ""
 
 
 def test_skills_zotero_cli_sync_and_cli_subcommand() -> None:

@@ -113,7 +113,7 @@ def _plan_domains(ctx: ReconcileContext, explicit_domains: list[str] | None) -> 
     if ctx.trigger == "upgrade":
         # Reconcile downstream derived state after upgrade layers finish.
         plan: list[tuple[str, set[str] | None]] = []
-        layers = ctx.layers or {"mise", "pixi", "fetch", "sheldon", "pi"}
+        layers = ctx.layers or {"mise", "pixi", "fetch", "sheldon"}
         if "mise" in layers:
             plan.append(("skills", None))
         integ: set[str] = set()

@@ -35,6 +35,15 @@ MANAGED_CODEX_COMMENTS = set(CODEX_COMMENT) | {
 
 LEGACY_KEY_GUARD_CMD = "~/.agents/hooks/key-guard.py"
 LEGACY_PI_GUARD_EXT = "~/.pi/agent/extensions/dotfiles-guard.ts"
+LEGACY_PI_INHERIT_AGENTS = (
+    "scout",
+    "worker",
+    "reviewer",
+    "researcher",
+    "oracle",
+    "delegate",
+    "evidence-auditor",
+)
 LEGACY_CODEX_PROFILE = "key-guard"
 
 
@@ -400,8 +409,6 @@ def reconcile_pi_settings(raw, spec):
     if not isinstance(packages, list):
         raise ValueError("packages must be an array")
     after = copy.deepcopy(before)
-    desired_settings = pi_cfg.get("settings", {})
-    after.update(copy.deepcopy(desired_settings))
 
     wanted = {name: f"npm:{name}" for name in pi_cfg.get("packages", [])}
     merged = []
@@ -419,7 +426,12 @@ def reconcile_pi_settings(raw, spec):
         if name is None:
             merged.append(entry)
         elif name not in seen:
-            merged.append(wanted[name])
+            if isinstance(entry, dict):
+                normalized = copy.deepcopy(entry)
+                normalized["source"] = wanted[name]
+                merged.append(normalized)
+            else:
+                merged.append(wanted[name])
             seen.add(name)
     merged.extend(source for name, source in wanted.items() if name not in seen)
     after["packages"] = merged
@@ -437,19 +449,25 @@ def reconcile_pi_settings(raw, spec):
             sub["defaultSubagentOnlyExtensions"] = cleaned
         else:
             sub.pop("defaultSubagentOnlyExtensions", None)
-    if sub_policy:
+    if "defaultInheritGlobalContext" in sub_policy:
         sub = after.setdefault("subagents", {})
-        inherit_agents = sub_policy.get("inherit_global_context_agents") or []
-        if inherit_agents:
-            overrides = sub.setdefault("agentOverrides", {})
-            if not isinstance(overrides, dict):
-                raise ValueError("'subagents.agentOverrides' must be an object")
-            for agent_name in inherit_agents:
-                entry = overrides.setdefault(agent_name, {})
-                if not isinstance(entry, dict):
-                    raise ValueError(f"'subagents.agentOverrides.{agent_name}' must be an object")
-                entry["inheritProjectContext"] = True
-                entry["inheritGlobalContext"] = True
+        inherit_global = bool(sub_policy["defaultInheritGlobalContext"])
+        sub["defaultInheritGlobalContext"] = inherit_global
+        overrides = sub.get("agentOverrides")
+        if inherit_global and isinstance(overrides, dict):
+            for agent_name in LEGACY_PI_INHERIT_AGENTS:
+                entry = overrides.get(agent_name)
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("inheritProjectContext") is True
+                    and entry.get("inheritGlobalContext") is True
+                ):
+                    entry.pop("inheritProjectContext", None)
+                    entry.pop("inheritGlobalContext", None)
+                    if not entry:
+                        overrides.pop(agent_name, None)
+            if not overrides:
+                sub.pop("agentOverrides", None)
 
     if after == before and raw.strip():
         return raw

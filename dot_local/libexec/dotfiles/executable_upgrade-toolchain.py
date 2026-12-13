@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Upgrade managed toolchains locally (mise, pixi, fetch, sheldon, pi).
+"""Upgrade managed toolchains locally (mise, pixi, fetch, sheldon).
 
 Inherits the caller's environment unconditionally (including any proxy variables
 from the shell or `sbc`), upgrades each selected layer directly on this host
@@ -36,13 +36,12 @@ except ImportError:
     except ImportError:
         tomllib = None
 
-ALL_LAYERS = ("mise", "pixi", "fetch", "sheldon", "pi")
+ALL_LAYERS = ("mise", "pixi", "fetch", "sheldon")
 LAYER_DESCS = {
     "mise": "CLIs, runtimes, LSPs, and agents",
     "pixi": "Global environments",
     "fetch": "Managed apps, fonts, and plugins",
     "sheldon": "Zsh plugins",
-    "pi": "Pi extensions",
     "reconcile": "Reconciling runtime integrations",
     "doctor": "Verifying host state",
 }
@@ -1738,60 +1737,6 @@ def probe_sheldon_outdated(home, env):
     return changes, warnings
 
 
-def _normalize_npm_pkg_name(raw):
-    """Normalize 'npm:@scope/pkg@1.2.3' or 'npm:pkg' into '@scope/pkg' or 'pkg'."""
-    name = raw.removeprefix("npm:").strip()
-    if not name:
-        return ""
-    if name.startswith("@"):
-        parts = name.split("@")
-        # ['@', 'scope/pkg'] or ['@', 'scope/pkg', '1.2.3']
-        return f"@{parts[1]}" if len(parts) >= 2 else name
-    return name.split("@", 1)[0]
-
-
-def snapshot_pi(home):
-    """Snapshot {extension_pkg: installed_version} for configured Pi npm extensions."""
-    npm_dir = home / ".pi/agent/npm"
-    pkg_names = set()
-
-    pkg_json = npm_dir / "package.json"
-    if pkg_json.is_file():
-        try:
-            data = json.loads(pkg_json.read_text(encoding="utf-8"))
-            deps = data.get("dependencies")
-            if isinstance(deps, dict):
-                pkg_names.update(str(k) for k in deps)
-        except (OSError, json.JSONDecodeError):
-            pass
-
-    settings_json = home / ".pi/agent/settings.json"
-    if settings_json.is_file():
-        try:
-            settings = json.loads(settings_json.read_text(encoding="utf-8"))
-            for item in settings.get("packages") or []:
-                if isinstance(item, str) and item.startswith("npm:"):
-                    norm = _normalize_npm_pkg_name(item)
-                    if norm:
-                        pkg_names.add(norm)
-        except (OSError, json.JSONDecodeError):
-            pass
-
-    versions = {}
-    node_modules = npm_dir / "node_modules"
-    for pkg in sorted(pkg_names):
-        meta_path = node_modules / pkg / "package.json"
-        if not meta_path.is_file():
-            continue
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if meta.get("version"):
-            versions[pkg] = str(meta["version"])
-    return versions
-
-
 # --------------------------------------------------------------------------
 # Layer runners
 
@@ -2008,43 +1953,6 @@ def upgrade_sheldon(args, env, _friendly_map=None, rx_counter=None):
     if rc != 0:
         return LayerResult("sheldon", "error", elapsed, changes=changes, error_output=err or out)
     return LayerResult("sheldon", "ok", elapsed, changes=changes)
-
-
-def upgrade_pi(args, env, _friendly_map=None, rx_counter=None):
-    """Upgrade Pi npm extensions via `pi update --extensions` (mise owns pi itself)."""
-    started = time.monotonic()
-    if args.verbose:
-        _print_step("pi", LAYER_DESCS["pi"])
-    pi_bin = shutil.which("pi", path=env.get("PATH"))
-    if not pi_bin:
-        if args.verbose:
-            _print_detail("pi not found on PATH; skipping")
-        return LayerResult("pi", "skipped", time.monotonic() - started, summary="not found on PATH")
-    if args.dry_run:
-        if args.verbose:
-            _print_detail("dry-run: pi update --extensions")
-        return LayerResult(
-            "pi",
-            "unsupported",
-            time.monotonic() - started,
-            summary="no dry-run probe (would run pi update --extensions)",
-        )
-
-    home = Path(env.get("HOME") or Path.home())
-    pi_env = {
-        **env,
-        "PI_CODING_AGENT_DIR": str(home / ".pi/agent"),
-        "PI_TELEMETRY": "0",
-    }
-    before = snapshot_pi(home)
-    with LayerSpinner("pi", "updating extensions...", enabled=not args.verbose, rx_counter=rx_counter):
-        rc, out, err = _run_cmd([pi_bin, "update", "--extensions"], env=pi_env, cwd=home, verbose=args.verbose)
-    after = snapshot_pi(home)
-    elapsed = time.monotonic() - started
-    changes = _diff_snapshots(before, after)
-    if rc != 0:
-        return LayerResult("pi", "error", elapsed, changes=changes, error_output=err or out)
-    return LayerResult("pi", "ok", elapsed, changes=changes)
 
 
 def extract_doctor_issues(report):
@@ -2328,7 +2236,7 @@ def render_layer_result(result, dry_run=False, verbose=False):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="dotfiles upgrade",
-        description="Upgrade managed toolchains locally (mise, pixi, fetch, sheldon, pi) using the caller's environment.",
+        description="Upgrade managed toolchains locally (mise, pixi, fetch, sheldon) using the caller's environment.",
     )
     parser.add_argument(
         "-n",
@@ -2345,7 +2253,7 @@ def build_parser():
         "--only",
         action="append",
         metavar="LAYER",
-        help="Limit to specific layer(s): mise, pixi, fetch, sheldon, pi (comma-separated or repeatable)",
+        help="Limit to specific layer(s): mise, pixi, fetch, sheldon (comma-separated or repeatable)",
     )
     parser.add_argument(
         "-v",
@@ -2394,7 +2302,6 @@ def main(argv=None):
         "pixi": upgrade_pixi,
         "fetch": upgrade_fetch,
         "sheldon": upgrade_sheldon,
-        "pi": upgrade_pi,
     }
     had_error = False
     had_warn = False

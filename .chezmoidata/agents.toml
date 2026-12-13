@@ -74,8 +74,10 @@ ask = [
 #   url = "https://.../mcp"    # streamable HTTP transport
 [agents.mcp]
 
-# Shared Pi settings, npm packages (unpinned; upgraded via `pi update --extensions`
-# or `dotfiles upgrade`), and pi-subagents context policy.
+# Shared Pi npm packages (unpinned; auto-installed by Pi on startup and upgraded
+# via `pi update --extensions`, like Neovim's lazy.nvim) and pi-subagents policy.
+# Interactive preferences (defaultProvider, defaultModel, defaultThinkingLevel)
+# stay owned by Pi locally.
 [agents.pi]
 packages = [
     "pi-openai-toolkit",
@@ -83,19 +85,6 @@ packages = [
     "pi-subagents",
 ]
 
-[agents.pi.settings]
-defaultProvider = "openai-codex"
-defaultModel = "gpt-6.1-sol"
-defaultThinkingLevel = "xhigh"
-
 [agents.pi.subagents]
-# Builtin subagents inherit both repo instructions and global ~/.pi/agent/AGENTS.md.
-inherit_global_context_agents = [
-    "scout",
-    "worker",
-    "reviewer",
-    "researcher",
-    "oracle",
-    "delegate",
-    "evidence-auditor",
-]
+# Subagents inherit global ~/.pi/agent/AGENTS.md alongside project instructions.
+defaultInheritGlobalContext = true

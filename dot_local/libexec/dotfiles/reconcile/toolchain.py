@@ -1,4 +1,4 @@
-"""Toolchain domain: rattler cache, pixi, mise, sheldon, dotfiles-fetch, and pi packages."""
+"""Toolchain domain: rattler cache, pixi, mise, sheldon, and dotfiles-fetch."""
 
 from __future__ import annotations
 
@@ -341,84 +341,8 @@ def _reconcile_fetch(
     return True, True
 
 
-def _reconcile_pi_packages(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> bool:
-    if not ctx.has_bundle("dev"):
-        return True
-    wanted = [str(p) for p in (ctx.config.get("pi_packages") or []) if p]
-    if not wanted:
-        return True
-
-    agent_dir = ctx.home / ".pi/agent"
-    settings_path = agent_dir / "settings.json"
-    pi_shim = ctx.home / ".local/share/mise/shims/pi"
-    pi_bin = str(pi_shim) if (pi_shim.is_file() and os.access(pi_shim, os.X_OK)) else None
-
-    try:
-        settings = json.loads(settings_path.read_text(encoding="utf-8"))
-        configured = settings["packages"]
-        if not isinstance(configured, list):
-            raise ValueError("packages must be an array")
-    except (OSError, ValueError, KeyError, TypeError):
-        ctx.warn("pi packages: settings unavailable or invalid, installation skipped")
-        return True
-
-    pending: list[str] = []
-    for name in wanted:
-        source = f"npm:{name}"
-        if source not in configured:
-            ctx.warn(f"pi packages: shared declaration absent for {name}, installation skipped")
-            continue
-        manifest = agent_dir / "npm/node_modules" / name / "package.json"
-        try:
-            installed = json.loads(manifest.read_text(encoding="utf-8"))
-            if isinstance(installed, dict) and installed.get("name") == name:
-                continue
-        except (OSError, ValueError, AttributeError):
-            pass
-        pending.append(source)
-
-    if not pending:
-        return True
-
-    if ctx.dry_run:
-        for source in pending:
-            actions.append(f"pi install {source}")
-        return True
-
-    if pi_bin is None or not (
-        resolve_tool("node", ctx.env, ctx.home) and resolve_tool("npm", ctx.env, ctx.home)
-    ):
-        ctx.warn("pi packages: managed Pi or Node/npm missing, installation skipped")
-        return False
-
-    pi_env = {
-        **ctx.env,
-        "PI_CODING_AGENT_DIR": str(agent_dir),
-        "PI_TELEMETRY": "0",
-    }
-    all_ok = True
-    for source in pending:
-        ctx.log(f"pi packages: installing {source}")
-        try:
-            res = run_cmd([pi_bin, "install", source], env=pi_env, cwd=ctx.home, timeout=180)
-        except Exception as exc:
-            msg = f"pi packages: installation failed for {source} ({exc})"
-            ctx.warn(msg)
-            issues.append(msg)
-            all_ok = False
-            continue
-        if res.returncode != 0:
-            msg = f"pi packages: installation failed for {source}"
-            ctx.warn(msg)
-            issues.append(msg)
-            all_ok = False
-        else:
-            actions.append(f"pi install {source}")
-    return all_ok
-
-
 def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict | None = None) -> DomainOutcome:
-    """Reconcile rattler cache, pixi, mise, sheldon, downloads, and pi packages."""
+    """Reconcile rattler cache, pixi, mise, sheldon, and downloads."""
     prev_state = (prev_entry or {}).get("state") or {}
     prev_digests = prev_state.get("digests") if isinstance(prev_state.get("digests"), dict) else {}
     prev_ok = (prev_entry or {}).get("status") == "ok"
@@ -452,9 +376,7 @@ def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict | None = None) -
         if fetch_ok and not ctx.no_externals and digests.get("downloads"):
             new_digests["downloads"] = digests["downloads"]
 
-    pi_ok = _reconcile_pi_packages(ctx, actions, issues)
-
-    all_ok = cache_ok and pixi_ok and mise_ok and sheldon_ok and fetch_ok and pi_ok
+    all_ok = cache_ok and pixi_ok and mise_ok and sheldon_ok and fetch_ok
     state_out = {"digests": new_digests}
     if not all_ok:
         return DomainOutcome(

@@ -653,9 +653,6 @@ class ChezmoiChecks(unittest.TestCase):
     def test_herdr_theme_preservation(self):
         _run_script([sys.executable, str(TESTS / "check_herdr_theme.py")])
 
-    def test_pi_settings_and_packages(self):
-        _run_script([sys.executable, str(TESTS / "check_pi.py")])
-
     def test_zotero_profile_setup(self):
         _run_script([sys.executable, str(TESTS / "check_zotero_profile.py")])
 

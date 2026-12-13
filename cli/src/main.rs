@@ -113,7 +113,7 @@ enum Commands {
         args: Vec<String>,
     },
 
-    /// Upgrade managed toolchains locally (mise, pixi, fetch, sheldon, pi)
+    /// Upgrade managed toolchains locally (mise, pixi, fetch, sheldon)
     Upgrade {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -287,7 +287,7 @@ _dotfiles_dynamic_upgrade() {
         '-n:Check upstream versions without modifying anything'
         '--dry-run:Check upstream versions without modifying anything'
         '--now:Bypass mise 24h release-age cooldown for same-day releases'
-        '--only:Limit to specific layer(s) (mise,pixi,fetch,sheldon,pi)'
+        '--only:Limit to specific layer(s) (mise,pixi,fetch,sheldon)'
         '-v:Stream raw tool output and full dotfiles doctor report'
         '--verbose:Stream raw tool output and full dotfiles doctor report'
         '--no-doctor:Skip trailing dotfiles doctor verification'
@@ -297,7 +297,6 @@ _dotfiles_dynamic_upgrade() {
         'pixi:Global pixi environments'
         'fetch:Managed apps, fonts, and Zotero plugins'
         'sheldon:Zsh plugins via sheldon lock --update'
-        'pi:Pi npm extensions via pi update --extensions'
     )
     if [[ "${words[CURRENT-1]:-}" == "--only" ]]; then
         _describe -t layers 'upgrade layer' layers
@@ -325,7 +324,7 @@ _dotfiles_dynamic_reconcile() {
     )
     domains=(
         'secrets:Bitwarden age identity bootstrap'
-        'toolchain:pixi, mise, sheldon, dotfiles-fetch, and pi packages'
+        'toolchain:pixi, mise, sheldon, and dotfiles-fetch'
         'skills:zotero-cli skill sync and shared ~/.agents/skills symlinks'
         'integrations:pnpm, herdr, Antigravity RTK hooks, source repo, and Zotero profile'
         'user-services:User systemd units, WG drop-in, and Alma live version'
