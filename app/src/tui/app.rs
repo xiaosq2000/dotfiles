@@ -1,16 +1,13 @@
-use crate::doctor::home_dir;
 use crate::herdr::{HerdrFederationEntry, HerdrProbeUpdate};
 use crate::model::{FullSnapshot, ThemeSpec};
-use crate::network::{InterfaceRateState, LatencySeries, ProbeUpdate, read_proc_net_dev};
-use crate::tui::docs::{
-    MachineDocAvailability, MachineDocPage, discover_machine_docs, discover_shared_network_docs,
-};
+use crate::network::{InterfaceRateState, LatencySeries, NetDevBytes, ProbeUpdate};
+use crate::tui::docs::{MachineDocAvailability, MachineDocPage};
+use crate::upgrade::CompiledUpgradeCatalog;
 use crate::tui::theme::TuiTheme;
 use crate::ui::Glyphs;
 use ratatui::layout::Rect;
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,27 +309,18 @@ impl App {
             pending_action: None,
             show_help: false,
         };
-        app.rebuild_derived(true);
+        app.rebuild_derived(true, None);
         app
     }
 
-    pub fn update_snapshot(&mut self, snapshot: FullSnapshot) {
+    pub fn update_snapshot(&mut self, snapshot: FullSnapshot, catalog: Option<CompiledUpgradeCatalog>) {
+        let select_defaults = self.initial_hydrating && !self.user_interacted;
         self.snapshot = snapshot;
-        self.refreshing = false;
-        self.initial_hydrating = false;
         self.machine_doc_cache.clear();
-        self.rebuild_derived(false);
+        self.rebuild_derived(select_defaults, catalog);
     }
 
-    pub fn update_snapshot_initial(&mut self, snapshot: FullSnapshot) {
-        self.snapshot = snapshot;
-        self.refreshing = false;
-        self.initial_hydrating = false;
-        self.machine_doc_cache.clear();
-        self.rebuild_derived(!self.user_interacted);
-    }
-
-    fn rebuild_derived(&mut self, select_defaults: bool) {
+    fn rebuild_derived(&mut self, select_defaults: bool, compiled_cat: Option<CompiledUpgradeCatalog>) {
         let active_theme = self
             .snapshot
             .report
@@ -411,7 +399,6 @@ impl App {
 
         let mut rows = Vec::new();
         let tc = &self.snapshot.report.checks.toolchain;
-        let compiled_cat = crate::upgrade::load_compiled_upgrade_catalog();
         for tool_id in &tc.selected_mise_tools {
             let missing = tc.missing_mise_shims.contains(tool_id);
             let spec_info = self
@@ -539,12 +526,9 @@ impl App {
         self.toolchain_rows = rows;
         self.clamp_tools_idx();
 
-        // Build Tab 3 machine catalog (physical hosts, virtual profiles, then shared network docs)
-        // and discover each machine's `machines` skill reference pages.
+        // Physical machines, virtual profiles, then shared network docs.
         let prev_entry = self.machine_entries.get(self.machine_idx).cloned();
         let mut machines = Vec::new();
-        let mut machine_docs = BTreeMap::new();
-        let home = home_dir();
         if let Some(data) = &self.snapshot.data {
             for (name, spec) in &data.machines {
                 if !spec.is_virtual {
@@ -556,12 +540,6 @@ impl App {
                     machines.push(name.clone());
                 }
             }
-            for (name, spec) in &data.machines {
-                machine_docs.insert(
-                    name.clone(),
-                    discover_machine_docs(&home, name, &spec.docs),
-                );
-            }
         }
         let mut entries: Vec<MachineListEntry> = machines
             .iter()
@@ -571,8 +549,6 @@ impl App {
         entries.push(MachineListEntry::SharedNetwork);
         self.machine_names = machines;
         self.machine_entries = entries;
-        self.machine_docs = machine_docs;
-        self.shared_network_docs = discover_shared_network_docs(&home);
         if self.machine_entries.is_empty() {
             self.machine_idx = 0;
         } else if !select_defaults
@@ -692,9 +668,8 @@ impl App {
         }
     }
 
-    pub fn sample_interface_rates(&mut self) {
+    pub fn sample_interface_rates(&mut self, counters: &BTreeMap<String, NetDevBytes>) {
         let now = Instant::now();
-        let counters = read_proc_net_dev();
         for iface in &mut self.snapshot.network.underlay.interfaces {
             if let Some(c) = counters.get(&iface.name) {
                 iface.rx_bytes = c.rx_bytes;
@@ -709,7 +684,6 @@ impl App {
     }
 
     pub fn apply_probe_update(&mut self, upd: ProbeUpdate) {
-        self.probe_in_flight = false;
         self.last_probe_at = Some(Instant::now());
         for (key, rtt) in upd.rtts {
             self.latency_history.entry(key.clone()).or_default().push(rtt);
@@ -774,7 +748,6 @@ impl App {
     }
 
     pub fn apply_herdr_probe_update(&mut self, upd: HerdrProbeUpdate) {
-        self.herdr_probe_in_flight = false;
         if let Some(err) = upd.error {
             self.status_msg = Some(format!("Herdr probe failed: {err}"));
             return;
@@ -795,7 +768,6 @@ impl App {
     }
 
     pub fn apply_upgrade_probe_update(&mut self, upd: UpgradeProbeUpdate) {
-        self.upgrade_probe_in_flight = false;
         let by_key: BTreeMap<(&str, &str), &crate::upgrade::PlanItemDto> = upd
             .items
             .iter()
@@ -891,16 +863,6 @@ impl App {
             self.machine_doc_tab_idx = (self.machine_doc_tab_idx + pages.len() - 1) % pages.len();
             self.inspector_scroll = 0;
         }
-    }
-
-    pub fn read_machine_doc_cached(&mut self, path: &Path) -> Result<String, String> {
-        if let Some(cached) = self.machine_doc_cache.get(path) {
-            return cached.clone();
-        }
-        let res = fs::read_to_string(path).map_err(|e| format!("{e}"));
-        self.machine_doc_cache
-            .insert(path.to_path_buf(), res.clone());
-        res
     }
 
     pub fn filtered_tool_items(&self) -> Vec<ToolItemKind> {

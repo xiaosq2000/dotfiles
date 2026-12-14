@@ -1928,11 +1928,12 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
                 doc_lines.push(kv("Available Pages", &page_names.join(" · "), p));
                 doc_lines.push(kv("Active Source", &active_page.rel_path, p));
             } else {
-                match app.read_machine_doc_cached(&active_page.abs_path) {
-                    Ok(content) => {
-                        doc_lines.extend(render_markdown_lines(&content, p, g));
+                match app.machine_doc_cache.get(&active_page.abs_path) {
+                    None => doc_lines.push(Line::raw("Loading document…")),
+                    Some(Ok(content)) => {
+                        doc_lines.extend(render_markdown_lines(content, p, g));
                     }
-                    Err(err) => {
+                    Some(Err(err)) => {
                         doc_lines.push(Line::from(Span::styled(
                             format!("{}  Failed to read {}: {err}", g.warn, active_page.rel_path),
                             Style::default().fg(p.warn),

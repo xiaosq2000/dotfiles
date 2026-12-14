@@ -2,7 +2,9 @@
 
 mod catalog;
 
-pub use catalog::{completion_candidates_from_catalog, load_compiled_upgrade_catalog};
+pub use catalog::{
+    CompiledUpgradeCatalog, completion_candidates_from_catalog, load_compiled_upgrade_catalog,
+};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]

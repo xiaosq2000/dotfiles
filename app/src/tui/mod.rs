@@ -1,20 +1,16 @@
 pub mod app;
 pub mod docs;
+mod jobs;
 #[cfg(test)]
 mod render_tests;
 pub mod theme;
 pub mod ui;
 
-use crate::doctor::{build_bootstrap_snapshot, build_snapshot, home_dir};
-use crate::herdr::{self, HerdrProbeUpdate};
-use crate::host;
-use crate::keymap;
-use crate::model::FullSnapshot;
-use crate::network::{self, MuxCleanResult, ProbeUpdate};
-use crate::tui::app::{
-    App, HardwareControlKind, NetworkItemKind, PauseMode, PendingAction, Tab, ToolItemKind,
-    UpgradeProbeUpdate,
-};
+use crate::doctor::{build_bootstrap_snapshot, home_dir};
+use crate::{herdr, host, keymap};
+use crate::network::{self, MuxCleanResult};
+use app::{App, HardwareControlKind, NetworkItemKind, PauseMode, PendingAction, Tab, ToolItemKind};
+use jobs::{Jobs, Update};
 use anyhow::Result;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
@@ -31,168 +27,13 @@ use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::mpsc;
-use std::thread;
 use std::time::Duration;
-
-const NET_PROBE_INTERVAL: Duration = Duration::from_millis(2500);
-const NET_RATE_INTERVAL: Duration = Duration::from_secs(1);
-
-fn spawn_network_probe(app: &mut App, probe_rx: &mut Option<mpsc::Receiver<ProbeUpdate>>) {
-    if app.probe_in_flight {
-        return;
-    }
-    let report = app.snapshot.network.clone();
-    let (vpns, vpn_catalog) = app
-        .snapshot
-        .data
-        .as_ref()
-        .map(|d| {
-            let v = d
-                .machines
-                .get(&d.machine)
-                .map(|m| m.vpns.clone())
-                .unwrap_or_default();
-            (v, d.vpns.clone())
-        })
-        .unwrap_or_default();
-    app.probe_in_flight = true;
-    let (tx, rx) = mpsc::channel();
-    *probe_rx = Some(rx);
-    thread::spawn(move || {
-        let upd = network::run_probe_cycle(&report, &vpns, &vpn_catalog);
-        let _ = tx.send(upd);
-    });
-}
-
-fn spawn_herdr_probe(
-    app: &mut App,
-    herdr_probe_rx: &mut Option<mpsc::Receiver<HerdrProbeUpdate>>,
-) {
-    if app.herdr_probe_in_flight {
-        return;
-    }
-    if !app.snapshot.herdr.entries.iter().any(|e| e.saved) {
-        app.status_msg = Some("No saved Herdr machines to probe.".to_string());
-        return;
-    }
-    app.herdr_probe_in_flight = true;
-    app.status_msg = Some("Probing Herdr SSH machines...".to_string());
-    let (tx, rx) = mpsc::channel();
-    *herdr_probe_rx = Some(rx);
-    thread::spawn(move || {
-        let upd = herdr::run_tui_herdr_probe();
-        let _ = tx.send(upd);
-    });
-}
 
 fn current_dotfiles_exe() -> String {
     env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "dotfiles".to_string())
-}
-
-fn spawn_upgrade_probe(
-    app: &mut App,
-    upgrade_probe_rx: &mut Option<mpsc::Receiver<UpgradeProbeUpdate>>,
-) {
-    app.upgrade_probe_in_flight = true;
-    app.status_msg = Some("Probing upstream updates (mise, pixi, fetch, sheldon)...".to_string());
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let helper = home_dir().join(".local/libexec/dotfiles/upgrade-toolchain.py");
-        let output = Command::new(&helper)
-            .args(["--dry-run", "--json"])
-            .output();
-        let upd = match output {
-            Ok(out) => {
-                let raw = String::from_utf8_lossy(&out.stdout);
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    let mut items = Vec::new();
-                    let mut failed_layers = 0usize;
-                    let mut failed_items = 0usize;
-                    let mut probed_layers = 0usize;
-                    if let Some(probes) = val.get("probes").and_then(|v| v.as_object()) {
-                        for (_layer, pval) in probes {
-                            let st = pval.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                            if st != "skipped" {
-                                probed_layers += 1;
-                            }
-                            if st == "error" {
-                                failed_layers += 1;
-                            }
-                            if let Some(f) = pval.get("failed").and_then(|v| v.as_u64()) {
-                                failed_items += f as usize;
-                            }
-                            if let Some(arr) = pval.get("items").and_then(|v| v.as_array()) {
-                                for entry in arr {
-                                    if let Ok(dto) =
-                                        serde_json::from_value::<crate::upgrade::PlanItemDto>(
-                                            entry.clone(),
-                                        )
-                                    {
-                                        items.push(dto);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let report_error = val.get("status").and_then(|v| v.as_str()) == Some("error")
-                        || !out.status.success();
-                    let avail = items.iter().filter(|it| it.default_selected).count();
-                    let held = items.iter().filter(|it| it.is_held()).count();
-                    let summary = if report_error || failed_layers > 0 || failed_items > 0 {
-                        let errs = failed_layers.max(failed_items).max(1);
-                        if avail > 0 {
-                            format!("{avail} upgrade(s) available · {errs} probe failure(s)")
-                        } else {
-                            format!("Upgrade probe finished with {errs} failure(s)")
-                        }
-                    } else if probed_layers == 0 {
-                        "No active toolchain layers to probe.".to_string()
-                    } else if avail == 0 && held == 0 {
-                        format!("All {probed_layers} probed toolchain layer(s) up to date.")
-                    } else if held > 0 {
-                        format!("{avail} upgrade(s) available · {held} held back (press U to upgrade)")
-                    } else {
-                        format!("{avail} upgrade(s) available across toolchains (press U to upgrade)")
-                    };
-                    UpgradeProbeUpdate { items, summary }
-                } else {
-                    UpgradeProbeUpdate {
-                        items: Vec::new(),
-                        summary: format!(
-                            "Upgrade probe failed (exit {})",
-                            out.status.code().unwrap_or(1)
-                        ),
-                    }
-                }
-            }
-            Err(err) => UpgradeProbeUpdate {
-                items: Vec::new(),
-                summary: format!("Upgrade probe failed: {err}"),
-            },
-        };
-        let _ = tx.send(upd);
-    });
-    *upgrade_probe_rx = Some(rx);
-}
-
-fn spawn_refresh() -> mpsc::Receiver<(FullSnapshot, Option<String>)> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send((build_snapshot(), Some("Refreshed host state.".to_string())));
-    });
-    rx
-}
-
-fn spawn_initial_hydration() -> mpsc::Receiver<(FullSnapshot, Option<String>)> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send((build_snapshot(), None));
-    });
-    rx
 }
 
 struct TerminalGuard {
@@ -259,71 +100,12 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
     let mut guard = TerminalGuard::enter()?;
     // Render Frame 1 immediately from pure local bootstrap (<5 ms) before spawning hydration.
     guard.terminal_mut().draw(|f| ui::render(f, &mut app))?;
-    let mut refresh_rx: Option<mpsc::Receiver<(FullSnapshot, Option<String>)>> =
-        Some(spawn_initial_hydration());
-    let mut probe_rx: Option<mpsc::Receiver<ProbeUpdate>> = None;
-    let mut herdr_probe_rx: Option<mpsc::Receiver<HerdrProbeUpdate>> = None;
-    let mut upgrade_probe_rx: Option<mpsc::Receiver<UpgradeProbeUpdate>> = None;
+    let mut jobs = Jobs::default();
+    jobs.refresh(&mut app, None);
 
     let result = loop {
-        if let Some(rx) = &refresh_rx
-            && let Ok((snap, custom_msg)) = rx.try_recv()
-        {
-            if app.initial_hydrating {
-                app.update_snapshot_initial(snap);
-            } else {
-                app.update_snapshot(snap);
-            }
-            if let Some(msg) = custom_msg {
-                app.status_msg = Some(msg);
-            }
-            refresh_rx = None;
-            if app.tab == Tab::Network {
-                app.last_probe_at = None;
-            }
-        }
-
-        if let Some(rx) = &probe_rx
-            && let Ok(upd) = rx.try_recv()
-        {
-            app.apply_probe_update(upd);
-            probe_rx = None;
-        }
-
-        if let Some(rx) = &herdr_probe_rx
-            && let Ok(upd) = rx.try_recv()
-        {
-            app.apply_herdr_probe_update(upd);
-            herdr_probe_rx = None;
-        }
-
-        if let Some(rx) = &upgrade_probe_rx
-            && let Ok(upd) = rx.try_recv()
-        {
-            app.apply_upgrade_probe_update(upd);
-            upgrade_probe_rx = None;
-        }
-
-        if app.request_upgrade_probe && !app.upgrade_probe_in_flight {
-            app.request_upgrade_probe = false;
-            spawn_upgrade_probe(&mut app, &mut upgrade_probe_rx);
-        }
-
-        if app.tab == Tab::Network && !app.refreshing {
-            if app
-                .last_rate_at
-                .is_none_or(|t| t.elapsed() >= NET_RATE_INTERVAL)
-            {
-                app.sample_interface_rates();
-            }
-            if !app.probe_in_flight
-                && app
-                    .last_probe_at
-                    .is_none_or(|t| t.elapsed() >= NET_PROBE_INTERVAL)
-            {
-                spawn_network_probe(&mut app, &mut probe_rx);
-            }
-        }
+        jobs.poll(&mut app);
+        jobs.schedule(&mut app);
 
         if let Err(err) = guard.terminal_mut().draw(|f| ui::render(f, &mut app)) {
             break Err(err.into());
@@ -341,12 +123,10 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
             if mutates_toolchain {
                 // Invalidate pre-mutation upgrade badges so stale "available" indicators never linger
                 app.clear_upgrade_badges();
-                upgrade_probe_rx = None;
                 app.upgrade_probe_in_flight = false;
             }
             app.status_msg = Some(msg);
-            app.refreshing = true;
-            refresh_rx = Some(spawn_refresh());
+            jobs.refresh(&mut app, None);
             continue;
         }
 
@@ -362,9 +142,7 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
                         &mut app,
                         key.code,
                         key.modifiers,
-                        &mut refresh_rx,
-                        &mut probe_rx,
-                        &mut herdr_probe_rx,
+                        &mut jobs,
                     );
                 }
                 Event::Mouse(mouse) => {
@@ -422,9 +200,7 @@ fn handle_key(
     app: &mut App,
     code: KeyCode,
     mods: KeyModifiers,
-    refresh_rx: &mut Option<mpsc::Receiver<(FullSnapshot, Option<String>)>>,
-    probe_rx: &mut Option<mpsc::Receiver<ProbeUpdate>>,
-    herdr_probe_rx: &mut Option<mpsc::Receiver<HerdrProbeUpdate>>,
+    jobs: &mut Jobs,
 ) {
     if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
         app.should_quit = true;
@@ -515,13 +291,8 @@ fn handle_key(
         }
         KeyCode::Char('r') => {
             if !app.refreshing {
-                app.refreshing = true;
-                if app.tab == Tab::Network {
-                    app.sample_interface_rates();
-                    app.last_probe_at = None;
-                }
                 app.status_msg = Some("Refreshing state...".to_string());
-                *refresh_rx = Some(spawn_refresh());
+                jobs.refresh(app, Some("Refreshed host state.".into()));
             }
         }
         _ if app.refreshing => {}
@@ -661,10 +432,10 @@ fn handle_key(
             });
         }
         KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Char('t') if app.tab == Tab::Network => {
-            activate_network_item_in_tui(app, refresh_rx, probe_rx);
+            activate_network_item_in_tui(app, jobs);
         }
         KeyCode::Char('R') if app.tab == Tab::Network => {
-            restart_network_item_in_tui(app, refresh_rx, probe_rx);
+            restart_network_item_in_tui(app, jobs);
         }
         KeyCode::Char('s') if app.tab == Tab::Network => {
             if app.snapshot.herdr.dev_selected
@@ -684,10 +455,10 @@ fn handle_key(
         }
         KeyCode::Char('p') if app.tab == Tab::Network => {
             if app.selected_herdr_entry().is_some() {
-                spawn_herdr_probe(app, herdr_probe_rx);
+                jobs.probe_herdr(app);
             } else {
                 app.status_msg = Some("Probing network peers...".to_string());
-                spawn_network_probe(app, probe_rx);
+                jobs.probe_network(app);
             }
         }
         KeyCode::Char('x') if app.tab == Tab::Network => {
@@ -707,7 +478,7 @@ fn handle_key(
                     pause: PauseMode::Always,
                 });
             } else {
-                clean_mux_in_tui(app);
+                clean_mux_in_tui(app, jobs);
             }
         }
         KeyCode::Char('v') if app.tab == Tab::Network => {
@@ -720,13 +491,13 @@ fn handle_key(
             });
         }
         KeyCode::Char('e') if app.tab == Tab::Network => {
-            edit_network_config_in_tui(app);
+            edit_network_config_in_tui(app, jobs);
         }
         KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Char('t') if app.tab == Tab::Hardware => {
-            activate_hardware_control_in_tui(app);
+            activate_hardware_control_in_tui(app, jobs);
         }
         KeyCode::Char('R') if app.tab == Tab::Hardware => {
-            reload_hardware_control_in_tui(app);
+            reload_hardware_control_in_tui(app, jobs);
         }
         KeyCode::Char('e') if app.tab == Tab::Hardware => {
             edit_hardware_config_in_tui(app);
@@ -765,7 +536,7 @@ fn edit_machine_doc_in_tui(app: &mut App) {
 
 fn activate_herdr_entry_in_tui(
     app: &mut App,
-    refresh_rx: &mut Option<mpsc::Receiver<(FullSnapshot, Option<String>)>>,
+    jobs: &mut Jobs,
 ) {
     let Some(entry) = app.selected_herdr_entry().cloned() else {
         return;
@@ -787,24 +558,18 @@ fn activate_herdr_entry_in_tui(
         return;
     }
 
-    if app.refreshing {
-        return;
-    }
     let Some(profile_id) = entry.profile_id else {
         return;
     };
     let enable = !entry.enabled;
     let name = entry.name;
-    app.refreshing = true;
     app.status_msg = Some(format!(
         "{} Herdr machine '{}'...",
         if enable { "Enabling" } else { "Disabling" },
         name
     ));
-    let (tx, rx) = mpsc::channel();
-    *refresh_rx = Some(rx);
-    thread::spawn(move || {
-        let msg = match herdr::set_machine_enabled(&profile_id, enable) {
+    jobs.change(app, move || {
+        match herdr::set_machine_enabled(&profile_id, enable) {
             Ok(()) => format!(
                 "Herdr machine '{}': {}",
                 name,
@@ -815,36 +580,26 @@ fn activate_herdr_entry_in_tui(
                 if enable { "enable" } else { "disable" },
                 name
             ),
-        };
-        let _ = tx.send((build_snapshot(), Some(msg)));
+        }
     });
-}
-
-fn refresh_host_inline(app: &mut App) {
-    let bundles = app.snapshot.report.checks.chezmoi.bundles.clone();
-    app.snapshot.host = host::collect_report(&bundles);
 }
 
 fn activate_network_item_in_tui(
     app: &mut App,
-    refresh_rx: &mut Option<mpsc::Receiver<(FullSnapshot, Option<String>)>>,
-    probe_rx: &mut Option<mpsc::Receiver<ProbeUpdate>>,
+    jobs: &mut Jobs,
 ) {
     let Some(item) = app.network_items.get(app.network_idx).cloned() else {
         return;
     };
     match item {
         NetworkItemKind::HerdrFederation(_) => {
-            activate_herdr_entry_in_tui(app, refresh_rx);
+            activate_herdr_entry_in_tui(app, jobs);
         }
         NetworkItemKind::LocalHost | NetworkItemKind::Peer(_) => {
             app.status_msg = Some("Probing network peers...".to_string());
-            spawn_network_probe(app, probe_rx);
+            jobs.probe_network(app);
         }
         NetworkItemKind::Tunnel => {
-            if app.refreshing {
-                return;
-            }
             let Some(ts) = &app.snapshot.network.tunnel else {
                 return;
             };
@@ -858,17 +613,14 @@ fn activate_network_item_in_tui(
                 .iter()
                 .any(|e| network::tunnel_is_running_or_retrying(&e.service_state));
             let enable = !any_running;
-            app.refreshing = true;
             app.status_msg = Some(if enable {
                 format!("Starting reverse SSH tunnel(s): {}...", targets.join(", "))
             } else {
                 format!("Stopping reverse SSH tunnel(s): {}...", targets.join(", "))
             });
-            let (tx, rx) = mpsc::channel();
-            *refresh_rx = Some(rx);
-            thread::spawn(move || {
+            jobs.change(app, move || {
                 let ok = matches!(network::set_tunnel_targets(&targets, enable), Ok(true));
-                let msg = if ok {
+                if ok {
                     format!(
                         "Reverse SSH tunnel(s) ({}): {}",
                         targets.join(", "),
@@ -880,14 +632,10 @@ fn activate_network_item_in_tui(
                         if enable { "start" } else { "stop" },
                         targets.join(", ")
                     )
-                };
-                let _ = tx.send((build_snapshot(), Some(msg)));
+                }
             });
         }
         NetworkItemKind::Vpn => {
-            if app.refreshing {
-                return;
-            }
             let Some(vs) = &app.snapshot.network.vpn else {
                 return;
             };
@@ -911,18 +659,14 @@ fn activate_network_item_in_tui(
                 } else {
                     format!("campus VPN ({})", targets.join(", "))
                 };
-                app.refreshing = true;
                 app.status_msg = Some(format!("Disconnecting {display}..."));
-                let (tx, rx) = mpsc::channel();
-                *refresh_rx = Some(rx);
-                thread::spawn(move || {
+                jobs.change(app, move || {
                     let ok = crate::vpn::set_vpn_targets_off(&targets, &catalog);
-                    let msg = if ok {
+                    if ok {
                         format!("{display}: OFF")
                     } else {
                         format!("Failed to disconnect {display}")
-                    };
-                    let _ = tx.send((build_snapshot(), Some(msg)));
+                    }
                 });
             } else {
                 let exe = current_dotfiles_exe();
@@ -938,9 +682,6 @@ fn activate_network_item_in_tui(
             }
         }
         NetworkItemKind::Wg => {
-            if app.refreshing {
-                return;
-            }
             let Some(wg) = &app.snapshot.network.wg else {
                 return;
             };
@@ -954,16 +695,13 @@ fn activate_network_item_in_tui(
             let enable = !(wg.active
                 || wg.enabled
                 || matches!(wg.service_state.as_str(), "activating" | "reloading"));
-            app.refreshing = true;
             app.status_msg = Some(if enable {
                 format!("Enabling {wg_name}...")
             } else {
                 format!("Disabling {wg_name}...")
             });
-            let (tx, rx) = mpsc::channel();
-            *refresh_rx = Some(rx);
-            thread::spawn(move || {
-                let msg = match crate::wg::set_wg_inline(enable) {
+            jobs.change(app, move || {
+                match crate::wg::set_wg_inline(enable) {
                     Ok(title) => {
                         if !enable {
                             format!("{wg_name}: OFF (fallback active)")
@@ -974,14 +712,10 @@ fn activate_network_item_in_tui(
                         }
                     }
                     Err(err) => format!("Failed to toggle {wg_name}: {err:#}"),
-                };
-                let _ = tx.send((build_snapshot(), Some(msg)));
+                }
             });
         }
         NetworkItemKind::Alma => {
-            if app.refreshing {
-                return;
-            }
             let Some(alma) = &app.snapshot.network.alma else {
                 return;
             };
@@ -995,20 +729,16 @@ fn activate_network_item_in_tui(
             let enable = !(alma.active
                 || matches!(alma.service_state.as_str(), "activating" | "reloading"));
             let machine = app.snapshot.network.machine.clone();
-            app.refreshing = true;
             app.status_msg = Some(if enable {
                 format!("Starting {display}...")
             } else {
                 format!("Stopping {display}...")
             });
-            let (tx, rx) = mpsc::channel();
-            *refresh_rx = Some(rx);
-            thread::spawn(move || {
-                let msg = match crate::alma::set_alma_inline(&machine, enable) {
+            jobs.change(app, move || {
+                match crate::alma::set_alma_inline(&machine, enable) {
                     Ok(done) => done,
                     Err(err) => format!("Failed to toggle {display}: {err:#}"),
-                };
-                let _ = tx.send((build_snapshot(), Some(msg)));
+                }
             });
         }
     }
@@ -1016,17 +746,13 @@ fn activate_network_item_in_tui(
 
 fn restart_network_item_in_tui(
     app: &mut App,
-    refresh_rx: &mut Option<mpsc::Receiver<(FullSnapshot, Option<String>)>>,
-    probe_rx: &mut Option<mpsc::Receiver<ProbeUpdate>>,
+    jobs: &mut Jobs,
 ) {
     let Some(item) = app.network_items.get(app.network_idx).cloned() else {
         return;
     };
     match item {
         NetworkItemKind::Tunnel => {
-            if app.refreshing {
-                return;
-            }
             let Some(ts) = &app.snapshot.network.tunnel else {
                 return;
             };
@@ -1035,55 +761,37 @@ fn restart_network_item_in_tui(
                 app.status_msg = Some("No reverse SSH tunnel targets configured.".to_string());
                 return;
             }
-            app.refreshing = true;
             app.status_msg = Some(format!(
                 "Restarting reverse SSH tunnel(s): {}...",
                 targets.join(", ")
             ));
-            let (tx, rx) = mpsc::channel();
-            *refresh_rx = Some(rx);
-            thread::spawn(move || {
+            jobs.change(app, move || {
                 let ok = matches!(network::restart_tunnel_targets(&targets), Ok(true));
-                let msg = if ok {
+                if ok {
                     format!("Restarted reverse SSH tunnel(s): {}.", targets.join(", "))
                 } else {
                     format!("Failed to restart reverse SSH tunnel(s): {}.", targets.join(", "))
-                };
-                let _ = tx.send((build_snapshot(), Some(msg)));
+                }
             });
         }
         NetworkItemKind::Wg => {
-            if app.refreshing {
-                return;
-            }
             let wg_name = crate::wg::WG_NM_CONN_NAME;
-            app.refreshing = true;
             app.status_msg = Some(format!("Restarting {wg_name}..."));
-            let (tx, rx) = mpsc::channel();
-            *refresh_rx = Some(rx);
-            thread::spawn(move || {
-                let msg = match crate::wg::restart_wg_inline() {
+            jobs.change(app, move || {
+                match crate::wg::restart_wg_inline() {
                     Ok(_) => format!("Restarted {wg_name}."),
                     Err(err) => format!("Failed to restart {wg_name}: {err:#}"),
-                };
-                let _ = tx.send((build_snapshot(), Some(msg)));
+                }
             });
         }
         NetworkItemKind::Alma => {
-            if app.refreshing {
-                return;
-            }
             let display = crate::alma::ALMA_DISPLAY_NAME;
-            app.refreshing = true;
             app.status_msg = Some(format!("Restarting {display}..."));
-            let (tx, rx) = mpsc::channel();
-            *refresh_rx = Some(rx);
-            thread::spawn(move || {
-                let msg = match crate::alma::restart_alma_inline() {
+            jobs.change(app, move || {
+                match crate::alma::restart_alma_inline() {
                     Ok(()) => format!("Restarted {display}."),
                     Err(err) => format!("Failed to restart {display}: {err:#}"),
-                };
-                let _ = tx.send((build_snapshot(), Some(msg)));
+                }
             });
         }
         NetworkItemKind::HerdrFederation(_) => {
@@ -1105,60 +813,60 @@ fn restart_network_item_in_tui(
             }
         }
         NetworkItemKind::LocalHost | NetworkItemKind::Vpn | NetworkItemKind::Peer(_) => {
-            app.sample_interface_rates();
-            spawn_network_probe(app, probe_rx);
-            app.status_msg = Some("Refreshed network telemetry.".to_string());
+            app.last_rate_at = None;
+            jobs.probe_network(app);
+            app.status_msg = Some("Refreshing network telemetry...".to_string());
         }
     }
 }
 
-fn clean_mux_in_tui(app: &mut App) {
-    match app.network_items.get(app.network_idx).cloned() {
-        Some(NetworkItemKind::Peer(name)) => {
-            let Some(peer) = app
-                .snapshot
-                .network
-                .peers
-                .iter_mut()
-                .find(|p| p.name == name)
-            else {
-                return;
-            };
-            let Some(cp) = peer.control_path.clone() else {
-                app.status_msg = Some(format!("No SSH ControlPath configured for {name}."));
-                return;
-            };
-            let res = network::clean_mux_socket(&peer.alias, &cp, true);
-            peer.mux_state = network::inspect_control_socket(&peer.alias, &cp);
-            app.status_msg = Some(match res {
-                MuxCleanResult::Closed => format!("Closed SSH mux master for {name}."),
-                MuxCleanResult::RemovedStale => format!("Removed stale SSH mux socket for {name}."),
-                MuxCleanResult::NotPresent => format!("No SSH mux socket present for {name}."),
-                MuxCleanResult::SkippedAlive => format!("Kept active SSH mux for {name}."),
-                MuxCleanResult::Failed => format!("Failed to clean SSH mux socket for {name}."),
-            });
-        }
-        _ => {
-            let mut cleaned = Vec::new();
-            for peer in &mut app.snapshot.network.peers {
-                if let Some(cp) = &peer.control_path {
-                    let res = network::clean_mux_socket(&peer.alias, cp, false);
-                    if res == MuxCleanResult::RemovedStale {
-                        cleaned.push(peer.name.clone());
-                    }
-                    peer.mux_state = network::inspect_control_socket(&peer.alias, cp);
-                }
+fn clean_mux_in_tui(app: &mut App, jobs: &mut Jobs) {
+    // Capture the exact selection before starting work. Only an explicitly selected peer
+    // may have a live session closed; bulk cleanup is always stale-only.
+    let selected = match app.network_items.get(app.network_idx) {
+        Some(NetworkItemKind::Peer(name)) => Some(name.clone()),
+        _ => None,
+    };
+    let targets: Vec<_> = app.snapshot.network.peers.iter()
+        .filter(|peer| selected.as_ref().is_none_or(|name| name == &peer.name))
+        .filter_map(|peer| Some((peer.name.clone(), peer.alias.clone(), peer.control_path.clone()?)))
+        .collect();
+    if let Some(name) = &selected && targets.is_empty() {
+        app.status_msg = Some(format!("No SSH ControlPath configured for {name}."));
+        return;
+    }
+    app.status_msg = Some("Checking SSH mux sockets...".into());
+    jobs.run(app, move || {
+        let mut cleaned = Vec::new();
+        let mut states = Vec::new();
+        for (name, alias, path) in targets {
+            let result = network::clean_mux_socket(&alias, &path, selected.is_some());
+            let state = network::inspect_control_socket(&alias, &path);
+            states.push((name.clone(), state));
+            if selected.is_some() {
+                let message = match result {
+                    MuxCleanResult::Closed => format!("Closed SSH mux master for {name}."),
+                    MuxCleanResult::RemovedStale => format!("Removed stale SSH mux socket for {name}."),
+                    MuxCleanResult::NotPresent => format!("No SSH mux socket present for {name}."),
+                    MuxCleanResult::SkippedAlive => format!("Kept active SSH mux for {name}."),
+                    MuxCleanResult::Failed => format!("Failed to clean SSH mux socket for {name}."),
+                };
+                return Update::Mux(states, message);
             }
-            app.status_msg = Some(if cleaned.is_empty() {
-                "No stale SSH mux sockets found.".to_string()
-            } else {
-                format!("Removed stale SSH mux socket(s): {}.", cleaned.join(", "))
-            });
+            if result == MuxCleanResult::RemovedStale {
+                cleaned.push(name);
+            }
         }
-    }
+        let message = if cleaned.is_empty() {
+            "No stale SSH mux sockets found.".to_string()
+        } else {
+            format!("Removed stale SSH mux socket(s): {}.", cleaned.join(", "))
+        };
+        Update::Mux(states, message)
+    });
 }
 
-fn edit_network_config_in_tui(app: &mut App) {
+fn edit_network_config_in_tui(app: &mut App, jobs: &mut Jobs) {
     let Some(item) = app.network_items.get(app.network_idx) else {
         return;
     };
@@ -1175,37 +883,41 @@ fn edit_network_config_in_tui(app: &mut App) {
                 .unwrap_or_else(|| home_dir().join(".local/share/chezmoi"));
             source_root.join(".chezmoidata/vpns.toml")
         }
-        NetworkItemKind::Alma => match crate::alma::ensure_relay_url_file_for_edit() {
-            Ok(path) => path,
-            Err(err) => {
-                app.status_msg = Some(format!("Failed to prepare Alma relay URL file: {err:#}"));
-                return;
-            }
-        },
+        NetworkItemKind::Alma => {
+            jobs.run(app, || match crate::alma::ensure_relay_url_file_for_edit() {
+                Ok(path) => Update::Foreground(edit_config(path)),
+                Err(err) => Update::Message(format!("Failed to prepare Alma relay URL file: {err:#}")),
+            });
+            return;
+        }
         _ => {
             app.status_msg = Some("No editable plaintext config file for this network item.".to_string());
             return;
         }
     };
+    app.pending_action = Some(edit_config(cfg_src));
+}
+
+fn edit_config(cfg_src: PathBuf) -> PendingAction {
     let editor = env::var("EDITOR")
         .ok()
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "vi".to_string());
-    app.pending_action = Some(PendingAction::RunCommand {
+    PendingAction::RunCommand {
         label: format!("{editor} {}", cfg_src.display()),
         prog: editor,
         args: vec![cfg_src.to_string_lossy().into_owned()],
         pause: PauseMode::Never,
-    });
+    }
 }
 
-fn activate_hardware_control_in_tui(app: &mut App) {
+fn activate_hardware_control_in_tui(app: &mut App, jobs: &mut Jobs) {
     let Some(&kind) = app.hardware_controls.get(app.hardware_idx) else {
         app.status_msg = Some("No hardware controls on this profile.".to_string());
         return;
     };
     match kind {
-        HardwareControlKind::Keymap => toggle_keymap_in_tui(app),
+        HardwareControlKind::Keymap => toggle_keymap_in_tui(app, jobs),
         HardwareControlKind::Dgpu => {
             let Some(dgpu) = &app.snapshot.host.dgpu else {
                 return;
@@ -1264,16 +976,15 @@ fn activate_hardware_control_in_tui(app: &mut App) {
                 .as_ref()
                 .map(|r| !r.active)
                 .unwrap_or(true);
-            if matches!(host::set_refresh_inline(target_on), Ok(true)) {
-                refresh_host_inline(app);
-                app.status_msg = Some(if target_on {
-                    "Refresh service: ON (60 Hz on battery)".to_string()
+            refresh_hardware(app, jobs, move || {
+                if !matches!(host::set_refresh_inline(target_on), Ok(true)) {
+                    "Failed to toggle refresh-rate-on-power.service.".into()
+                } else if target_on {
+                    "Refresh service: ON (60 Hz on battery)".into()
                 } else {
-                    "Refresh service: OFF".to_string()
-                });
-            } else {
-                app.status_msg = Some("Failed to toggle refresh-rate-on-power.service.".to_string());
-            }
+                    "Refresh service: OFF".into()
+                }
+            });
         }
         HardwareControlKind::Logid => {
             app.pending_action = Some(PendingAction::RunCommand {
@@ -1290,19 +1001,20 @@ fn activate_hardware_control_in_tui(app: &mut App) {
     }
 }
 
-fn reload_hardware_control_in_tui(app: &mut App) {
+fn reload_hardware_control_in_tui(app: &mut App, jobs: &mut Jobs) {
     let Some(&kind) = app.hardware_controls.get(app.hardware_idx) else {
         return;
     };
     match kind {
-        HardwareControlKind::Keymap => reload_keymap_in_tui(app),
+        HardwareControlKind::Keymap => reload_keymap_in_tui(app, jobs),
         HardwareControlKind::Refresh => {
-            if matches!(host::restart_refresh_inline(), Ok(true)) {
-                refresh_host_inline(app);
-                app.status_msg = Some("Restarted refresh-rate-on-power.service.".to_string());
-            } else {
-                app.status_msg = Some("Failed to restart refresh-rate-on-power.service.".to_string());
-            }
+            refresh_hardware(app, jobs, || {
+                if matches!(host::restart_refresh_inline(), Ok(true)) {
+                    "Restarted refresh-rate-on-power.service.".into()
+                } else {
+                    "Failed to restart refresh-rate-on-power.service.".into()
+                }
+            });
         }
         HardwareControlKind::Logid => {
             app.pending_action = Some(PendingAction::RunCommand {
@@ -1317,8 +1029,7 @@ fn reload_hardware_control_in_tui(app: &mut App) {
             });
         }
         HardwareControlKind::Dgpu | HardwareControlKind::Battery => {
-            refresh_host_inline(app);
-            app.status_msg = Some("Refreshed hardware telemetry.".to_string());
+            refresh_hardware(app, jobs, || "Refreshed hardware telemetry.".into());
         }
     }
 }
@@ -1345,19 +1056,10 @@ fn edit_hardware_config_in_tui(app: &mut App) {
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".local/share/chezmoi"));
     let cfg_src = source_root.join(rel);
-    let editor = env::var("EDITOR")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "vi".to_string());
-    app.pending_action = Some(PendingAction::RunCommand {
-        label: format!("{editor} {}", cfg_src.display()),
-        prog: editor,
-        args: vec![cfg_src.to_string_lossy().into_owned()],
-        pause: PauseMode::Never,
-    });
+    app.pending_action = Some(edit_config(cfg_src));
 }
 
-fn toggle_keymap_in_tui(app: &mut App) {
+fn toggle_keymap_in_tui(app: &mut App, jobs: &mut Jobs) {
     if !app.snapshot.host.keymap.installed {
         app.status_msg = Some(
             "keyd is not installed — press 'a' to run `dotfiles sync`.".to_string(),
@@ -1374,29 +1076,10 @@ fn toggle_keymap_in_tui(app: &mut App) {
     }
 
     let verb = if target_on { "start" } else { "stop" };
-    if matches!(keymap::try_manage_unit_passwordless(verb), Ok(true)) {
-        app.snapshot.host.keymap = keymap::collect_report();
-        keymap::notify_state(target_on);
-        app.status_msg = Some(if target_on {
-            "Keymap: ON (HHKB remap active)".to_string()
-        } else {
-            "Keymap: OFF (standard keyboard)".to_string()
-        });
-    } else {
-        app.pending_action = Some(PendingAction::RunCommand {
-            label: format!("sudo systemctl {verb} {}", keymap::KEYD_UNIT),
-            prog: "sudo".to_string(),
-            args: vec![
-                "systemctl".to_string(),
-                verb.to_string(),
-                keymap::KEYD_UNIT.to_string(),
-            ],
-            pause: PauseMode::Never,
-        });
-    }
+    manage_keymap(app, jobs, verb);
 }
 
-fn reload_keymap_in_tui(app: &mut App) {
+fn reload_keymap_in_tui(app: &mut App, jobs: &mut Jobs) {
     if !app.snapshot.host.keymap.installed {
         app.status_msg = Some(
             "keyd is not installed — press 'a' to run `dotfiles sync`.".to_string(),
@@ -1408,21 +1091,42 @@ fn reload_keymap_in_tui(app: &mut App) {
             Some("keyd is currently off — press Space/t to enable it first.".to_string());
         return;
     }
-    if matches!(keymap::try_manage_unit_passwordless("restart"), Ok(true)) {
-        app.snapshot.host.keymap = keymap::collect_report();
-        app.status_msg = Some(format!("Reloaded {}.", keymap::KEYD_CONFIG_PATH));
-    } else {
-        app.pending_action = Some(PendingAction::RunCommand {
-            label: format!("sudo systemctl restart {}", keymap::KEYD_UNIT),
-            prog: "sudo".to_string(),
-            args: vec![
-                "systemctl".to_string(),
-                "restart".to_string(),
-                keymap::KEYD_UNIT.to_string(),
-            ],
-            pause: PauseMode::Never,
-        });
-    }
+    manage_keymap(app, jobs, "restart");
+}
+
+fn refresh_hardware(app: &mut App, jobs: &mut Jobs, work: impl FnOnce() -> String + Send + 'static) {
+    let bundles = app.snapshot.report.checks.chezmoi.bundles.clone();
+    jobs.run(app, move || {
+        let message = work();
+        Update::Hardware(Box::new(host::collect_report(&bundles)), message)
+    });
+}
+
+fn manage_keymap(app: &mut App, jobs: &mut Jobs, verb: &'static str) {
+    let mut report = app.snapshot.host.clone();
+    jobs.run(app, move || {
+        if !matches!(keymap::try_manage_unit_passwordless(verb), Ok(true)) {
+            // Interactive elevation still runs in the foreground, after leaving raw mode.
+            return Update::Foreground(PendingAction::RunCommand {
+                label: format!("sudo systemctl {verb} {}", keymap::KEYD_UNIT),
+                prog: "sudo".into(),
+                args: vec!["systemctl".into(), verb.into(), keymap::KEYD_UNIT.into()],
+                pause: PauseMode::Never,
+            });
+        }
+        report.keymap = keymap::collect_report();
+        let message = if verb == "restart" {
+            format!("Reloaded {}.", keymap::KEYD_CONFIG_PATH)
+        } else {
+            keymap::notify_state(verb == "start");
+            if verb == "start" {
+                "Keymap: ON (HHKB remap active)".into()
+            } else {
+                "Keymap: OFF (standard keyboard)".into()
+            }
+        };
+        Update::Hardware(Box::new(report), message)
+    });
 }
 
 fn execute_action(action: PendingAction) -> String {
@@ -1466,23 +1170,21 @@ fn execute_action(action: PendingAction) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::ProbeUpdate;
+    use app::UpgradeProbeUpdate;
 
     #[test]
     fn safety_shortcuts_schedule_update_sync_jail_and_ctrl_u_scrolls() {
         let mut app = App::new(build_bootstrap_snapshot());
         app.set_tab(Tab::Safety);
         app.inspector_scroll = 5;
-        let mut refresh_rx = None;
-        let mut probe_rx = None;
-        let mut herdr_probe_rx = None;
+        let mut jobs = Jobs::default();
 
         handle_key(
             &mut app,
             KeyCode::Char('u'),
             KeyModifiers::CONTROL,
-            &mut refresh_rx,
-            &mut probe_rx,
-            &mut herdr_probe_rx,
+            &mut jobs,
         );
         assert_eq!(app.inspector_scroll, 0);
         assert!(app.pending_action.is_none());
@@ -1491,9 +1193,7 @@ mod tests {
             &mut app,
             KeyCode::Char('u'),
             KeyModifiers::NONE,
-            &mut refresh_rx,
-            &mut probe_rx,
-            &mut herdr_probe_rx,
+            &mut jobs,
         );
         match app.pending_action.take() {
             Some(PendingAction::RunCommand {
@@ -1513,9 +1213,7 @@ mod tests {
             &mut app,
             KeyCode::Char('s'),
             KeyModifiers::NONE,
-            &mut refresh_rx,
-            &mut probe_rx,
-            &mut herdr_probe_rx,
+            &mut jobs,
         );
         match app.pending_action.take() {
             Some(PendingAction::RunCommand {
@@ -1535,9 +1233,7 @@ mod tests {
             &mut app,
             KeyCode::Char('x'),
             KeyModifiers::NONE,
-            &mut refresh_rx,
-            &mut probe_rx,
-            &mut herdr_probe_rx,
+            &mut jobs,
         );
         match app.pending_action.take() {
             Some(PendingAction::RunCommand {
@@ -1620,16 +1316,12 @@ mod tests {
             .position(|k| matches!(k, NetworkItemKind::Vpn))
             .expect("vpn item present");
         app.network_idx = vpn_pos;
-        let mut refresh_rx = None;
-        let mut probe_rx = None;
-        let mut herdr_probe_rx = None;
+        let mut jobs = Jobs::default();
         handle_key(
             &mut app,
             KeyCode::Enter,
             KeyModifiers::NONE,
-            &mut refresh_rx,
-            &mut probe_rx,
-            &mut herdr_probe_rx,
+            &mut jobs,
         );
         match app.pending_action.take() {
             Some(PendingAction::RunCommand {
@@ -1937,16 +1629,12 @@ mod tests {
         );
 
         // Toggle 'v' switches from Global Layered (Plan B) to Local Routes (Plan A) and back.
-        let mut refresh_rx = None;
-        let mut probe_rx = None;
-        let mut herdr_probe_rx = None;
+        let mut jobs = Jobs::default();
         handle_key(
             &mut app,
             KeyCode::Char('v'),
             KeyModifiers::NONE,
-            &mut refresh_rx,
-            &mut probe_rx,
-            &mut herdr_probe_rx,
+            &mut jobs,
         );
         assert_eq!(app.topology_view, crate::tui::app::TopologyView::Local);
         let local_screen = render_text(&mut app, 110, 42);
@@ -1971,9 +1659,7 @@ mod tests {
             &mut app,
             KeyCode::Char('v'),
             KeyModifiers::NONE,
-            &mut refresh_rx,
-            &mut probe_rx,
-            &mut herdr_probe_rx,
+            &mut jobs,
         );
         assert_eq!(app.topology_view, crate::tui::app::TopologyView::Layered);
         let masked_screen = render_text(&mut app, 110, 42);
@@ -2190,16 +1876,12 @@ mod tests {
         assert!(probed_screen.contains("ready"), "{probed_screen}");
 
         // R -> reconnect, x -> remove, s -> sync (under `network herdr`)
-        let mut refresh_rx = None;
-        let mut probe_rx = None;
-        let mut herdr_probe_rx = None;
+        let mut jobs = Jobs::default();
         handle_key(
             &mut app,
             KeyCode::Char('R'),
             KeyModifiers::SHIFT,
-            &mut refresh_rx,
-            &mut probe_rx,
-            &mut herdr_probe_rx,
+            &mut jobs,
         );
         match app.pending_action.take() {
             Some(PendingAction::RunCommand { args, .. }) => {
@@ -2214,9 +1896,7 @@ mod tests {
             &mut app,
             KeyCode::Char('x'),
             KeyModifiers::NONE,
-            &mut refresh_rx,
-            &mut probe_rx,
-            &mut herdr_probe_rx,
+            &mut jobs,
         );
         match app.pending_action.take() {
             Some(PendingAction::RunCommand { args, .. }) => {
@@ -2238,9 +1918,7 @@ mod tests {
             &mut app,
             KeyCode::Char(' '),
             KeyModifiers::NONE,
-            &mut refresh_rx,
-            &mut probe_rx,
-            &mut herdr_probe_rx,
+            &mut jobs,
         );
         match app.pending_action.take() {
             Some(PendingAction::RunCommand { args, .. }) => {
@@ -2256,9 +1934,7 @@ mod tests {
             &mut app,
             KeyCode::Char('s'),
             KeyModifiers::NONE,
-            &mut refresh_rx,
-            &mut probe_rx,
-            &mut herdr_probe_rx,
+            &mut jobs,
         );
         match app.pending_action.take() {
             Some(PendingAction::RunCommand { args, .. }) => {
@@ -2341,6 +2017,9 @@ mod tests {
         });
 
         let mut app = App::new(snap);
+        for path in [&main_doc, &storage_doc] {
+            app.machine_doc_cache.insert(path.clone(), Ok(std::fs::read_to_string(path).unwrap()));
+        }
         app.machine_docs.insert(
             "workstation".to_string(),
             MachineDocAvailability::Available(vec![
@@ -2370,16 +2049,12 @@ mod tests {
         assert!(screen.contains("Overview") && screen.contains("Storage"), "{screen}");
 
         // `]` switches to Storage sub-page; `e` schedules $EDITOR for Storage doc.
-        let mut refresh_rx = None;
-        let mut probe_rx = None;
-        let mut herdr_probe_rx = None;
+        let mut jobs = Jobs::default();
         handle_key(
             &mut app,
             KeyCode::Char(']'),
             KeyModifiers::NONE,
-            &mut refresh_rx,
-            &mut probe_rx,
-            &mut herdr_probe_rx,
+            &mut jobs,
         );
         assert_eq!(app.machine_doc_tab_idx, 1);
         let storage_screen = render_text(&mut app, 120, 34);
@@ -2390,9 +2065,7 @@ mod tests {
             &mut app,
             KeyCode::Char('e'),
             KeyModifiers::NONE,
-            &mut refresh_rx,
-            &mut probe_rx,
-            &mut herdr_probe_rx,
+            &mut jobs,
         );
         match app.pending_action.take() {
             Some(PendingAction::RunCommand { label, args, .. }) => {
@@ -2407,9 +2080,7 @@ mod tests {
             &mut app,
             KeyCode::Char('m'),
             KeyModifiers::NONE,
-            &mut refresh_rx,
-            &mut probe_rx,
-            &mut herdr_probe_rx,
+            &mut jobs,
         );
         assert!(app.mask_ips);
         let masked_screen = render_text(&mut app, 120, 34);
@@ -2422,6 +2093,9 @@ mod tests {
         std::fs::write(&net_doc, "# Shared Routes\n\n- Alma relay overview\n").unwrap();
         std::fs::write(&proxy_doc, "# Shared Proxy\n\n- sbc ai-only route\n").unwrap();
         app.mask_ips = false;
+        for path in [&net_doc, &proxy_doc] {
+            app.machine_doc_cache.insert(path.clone(), Ok(std::fs::read_to_string(path).unwrap()));
+        }
         app.shared_network_docs = MachineDocAvailability::Available(vec![
             MachineDocPage {
                 slug: "network".to_string(),
@@ -2446,9 +2120,7 @@ mod tests {
             &mut app,
             KeyCode::Char(']'),
             KeyModifiers::NONE,
-            &mut refresh_rx,
-            &mut probe_rx,
-            &mut herdr_probe_rx,
+            &mut jobs,
         );
         let shared_proxy_screen = render_text(&mut app, 120, 34);
         assert!(shared_proxy_screen.contains("sbc ai-only route"), "{shared_proxy_screen}");
