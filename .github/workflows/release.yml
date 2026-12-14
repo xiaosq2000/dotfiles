@@ -78,4 +78,4 @@ jobs:
           done
           sha256sum "${archives[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" "${archives[@]}" SHA256SUMS \
-            --verify-tag --title "dotfiles $GITHUB_REF_NAME" --generate-notes
+            --verify-tag --target "$GITHUB_SHA" --title "dotfiles $GITHUB_REF_NAME" --generate-notes

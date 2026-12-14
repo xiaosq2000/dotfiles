@@ -3,13 +3,13 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import re
 import subprocess
 import tarfile
 import tempfile
 import time
 import tomllib
+from pathlib import Path
 
 MAIN = "refs/heads/main"
 
@@ -66,13 +66,28 @@ def verify_archives(directory: Path, tag: str) -> None:
         raise ValueError("published checksums do not match both Linux archives")
 
 
-def verify_release(repo: str, tag: str) -> None:
+def release_for_tag(repo: str, tag: str) -> dict | None:
+    # Include drafts; an existing release can outlive its original Git tag.
+    pages = json.loads(run("gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"))
+    matches = [r for page in pages for r in page if r["tag_name"] == tag]
+    if len(matches) > 1:
+        raise ValueError(f"multiple releases for {tag}")
+    return matches[0] if matches else None
+
+
+def verify_release(repo: str, tag: str, head: str) -> None:
     deadline = time.monotonic() + 30 * 60
+    expected = {"SHA256SUMS", *(f"dotfiles-{tag}-linux-{arch}.tar.gz" for arch in ("amd64", "arm64"))}
     while True:
-        releases = json.loads(run("gh", "release", "list", "-R", repo, "--exclude-drafts",
-                                  "--exclude-pre-releases", "--json", "tagName,name"))
-        if any(r["tagName"] == tag and r["name"] == f"dotfiles {tag}" for r in releases):
-            break
+        release = release_for_tag(repo, tag)
+        if release:
+            if release["target_commitish"] != head or release["name"] != f"dotfiles {tag}" or release["prerelease"]:
+                raise ValueError(f"{tag} does not identify the reviewed release commit {head}")
+            if not release["draft"]:
+                uploaded = {a["name"] for a in release["assets"] if a["state"] == "uploaded"}
+                if not expected <= uploaded:
+                    raise ValueError(f"{tag} published without all three assets")
+                break
         if time.monotonic() >= deadline:
             raise ValueError(f"{tag} not published; check Actions and retry this commit")
         time.sleep(15)
@@ -106,9 +121,11 @@ def publish() -> None:
         raise ValueError(f"{tag} already points elsewhere")
     run("cargo", "check", "--locked", "--manifest-path", "app/Cargo.toml")
     if existing is None:
+        if release_for_tag(repo, tag) is not None:
+            raise ValueError(f"{tag} release exists without its tag; refusing to reuse it")
         git("push", "--no-follow-tags", "origin", f"{head}:{tag_ref}")
     print(f"Waiting for dotfiles {tag} at {head} ...", flush=True)
-    verify_release(repo, tag)
+    verify_release(repo, tag, head)
     if remote_refs(tag_ref) != (base, head):
         raise ValueError("origin/main or release tag changed; not deploying")
     git("push", "--no-follow-tags", "origin", f"{head}:{MAIN}")

@@ -3,10 +3,10 @@
 import hashlib
 import io
 import json
-from pathlib import Path
 import sys
 import tarfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -67,8 +67,16 @@ class Gate(unittest.TestCase):
                     self.pushes.append(refspec)
                     existing = "other" if fault == "tag moved" else "candidate"
                     return ""
-                case ("gh", "release", "list", *_):
-                    return json.dumps([{"name": f"dotfiles {TAG}", "tagName": TAG}])
+                case ("gh", "api", "--paginate", "--slurp", "repos/example/repo/releases?per_page=100"):
+                    if not existing and fault != "orphan":
+                        return "[[]]"
+                    names = ["SHA256SUMS", *(f"dotfiles-{TAG}-linux-{arch}.tar.gz" for arch in ("amd64", "arm64"))]
+                    return json.dumps([[{
+                        "name": f"dotfiles {TAG}", "tag_name": TAG,
+                        "target_commitish": "old" if fault == "stale" else "candidate",
+                        "draft": fault == "orphan", "prerelease": False,
+                        "assets": [{"name": n, "state": "uploaded"} for n in names if fault != "incomplete" or n != "SHA256SUMS"],
+                    }]])
                 case ("gh", "release", "download", tag, "-R", "example/repo", "--dir", tmp, *_):
                     self.assertEqual(tag, TAG)
                     publish_assets(Path(tmp), fault)
@@ -84,6 +92,14 @@ class Gate(unittest.TestCase):
         self.assertEqual(self.pushes, [f"candidate:{REF}", "candidate:refs/heads/main"])
         self.exercise(existing="candidate")
         self.assertEqual(self.pushes, ["candidate:refs/heads/main"])
+
+    def test_release_identity_and_readiness(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/release.yml").read_text()
+        self.assertIn('--verify-tag --target "$GITHUB_SHA"', workflow)
+        for fault in ("stale", "orphan", "incomplete"):
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                self.exercise(fault, existing="" if fault == "orphan" else "candidate")
+            self.assertEqual(self.pushes, [])
 
     def test_failure_never_advances_main(self):
         for fault in ("dirty", "taken", "main moved", "tag moved", "missing", "checksum", "wrong platform"):
