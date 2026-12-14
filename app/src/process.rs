@@ -1,5 +1,5 @@
 //! Subprocess capture for non-interactive commands and bounded status probes.
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -48,22 +48,25 @@ fn set_nonblocking(fd: std::os::fd::RawFd) -> bool {
     }
 }
 
-fn drain_nonblocking<R: Read>(slot: &mut Option<R>, buf: &mut Vec<u8>) {
+fn drain_nonblocking<R: Read>(slot: &mut Option<R>, buf: &mut Vec<u8>, verbose: bool) {
     let mut chunk = [0u8; 4096];
     let mut close = false;
     if let Some(reader) = slot.as_mut() {
-        loop {
-            if buf.len() >= MAX_CAPTURE_BYTES {
-                close = true;
-                break;
-            }
-            let max_read = (MAX_CAPTURE_BYTES - buf.len()).min(chunk.len());
-            match reader.read(&mut chunk[..max_read]) {
+        // Drain excess bytes instead of closing a noisy tool's pipe (SIGPIPE).
+        // Bound each turn so a continuously writable pipe cannot starve the deadline.
+        for _ in 0..MAX_CAPTURE_BYTES / chunk.len() {
+            match reader.read(&mut chunk) {
                 Ok(0) => {
                     close = true;
                     break;
                 }
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    if verbose {
+                        let _ = std::io::stderr().write_all(&chunk[..n]);
+                    }
+                    let keep = n.min(MAX_CAPTURE_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..keep]);
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(_) => {
@@ -93,6 +96,14 @@ pub fn run_capture_timeout_env(
 }
 
 pub fn capture(cmd: &mut Command, timeout: Duration) -> Option<(i32, String, String)> {
+    capture_output(cmd, timeout, false)
+}
+
+pub fn capture_output(
+    cmd: &mut Command,
+    timeout: Duration,
+    verbose: bool,
+) -> Option<(i32, String, String)> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -117,16 +128,16 @@ pub fn capture(cmd: &mut Command, timeout: Duration) -> Option<(i32, String, Str
     let mut err_bytes = Vec::new();
     let deadline = Instant::now() + timeout;
     loop {
-        drain_nonblocking(&mut stdout_pipe, &mut out_bytes);
-        drain_nonblocking(&mut stderr_pipe, &mut err_bytes);
+        drain_nonblocking(&mut stdout_pipe, &mut out_bytes, verbose);
+        drain_nonblocking(&mut stderr_pipe, &mut err_bytes, verbose);
 
         match child.try_wait() {
             Ok(Some(status)) => {
                 // One final non-blocking drain captures buffered child output; dropping
                 // both pipes immediately guarantees zero leaked fds/threads even if a
                 // detached grandchild inherited the pipe write ends.
-                drain_nonblocking(&mut stdout_pipe, &mut out_bytes);
-                drain_nonblocking(&mut stderr_pipe, &mut err_bytes);
+                drain_nonblocking(&mut stdout_pipe, &mut out_bytes, verbose);
+                drain_nonblocking(&mut stderr_pipe, &mut err_bytes, verbose);
                 drop(stdout_pipe);
                 drop(stderr_pipe);
                 return Some((
@@ -188,6 +199,19 @@ pub fn capture(cmd: &mut Command, timeout: Duration) -> Option<(i32, String, Str
 #[cfg(test)]
 mod tests {
     use std::fs;
+
+    #[test]
+    fn large_outputs_are_drained_without_breaking_the_child_pipe() {
+        let (rc, stdout, stderr) = super::run_capture_timeout(
+            "sh",
+            &["-c", "head -c 1048576 /dev/zero && echo done >&2"],
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(rc, 0);
+        assert_eq!(stdout.len(), super::MAX_CAPTURE_BYTES);
+        assert_eq!(stderr, "done");
+    }
 
     #[test]
     fn a_stalled_probe_cannot_hold_the_caller_indefinitely() {
