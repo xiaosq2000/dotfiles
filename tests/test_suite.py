@@ -115,6 +115,9 @@ class UnitChecks(unittest.TestCase):
     def test_shell_invariants(self):
         _run_script([sys.executable, str(TESTS / "check_shell_invariants.py")])
 
+    def test_release(self):
+        _run_script([sys.executable, "tests/check_release.py"])
+
     def test_fetch_offline(self):
         _run_script([sys.executable, str(TESTS / "check_fetch.py")])
 

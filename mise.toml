@@ -45,6 +45,10 @@ description = "Run dotfiles from this checkout"
 dir = "app"
 run = "cargo run --locked --"
 
+[tasks."app:release"]
+description = "Publish a reviewed release commit and fast-forward origin/main"
+run = "python3 app/release.py"
+
 [tasks.check]
 description = "Run all pre-commit hooks and the full offline repository test suite"
 run = """

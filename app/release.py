@@ -1,0 +1,125 @@
+"""Publish a reviewed release commit. No working tree, branch or version edits."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+import tempfile
+import time
+import tomllib
+
+MAIN = "refs/heads/main"
+
+
+def run(*args: str) -> str:
+    return subprocess.check_output(args, text=True).strip()
+
+
+def git(*args: str) -> str:
+    return run("git", *args)
+
+
+def version_at(commit: str) -> str:
+    # The previous release may predate the source directory rename.
+    paths = git("ls-tree", "-r", "--name-only", commit).splitlines()
+    (manifest,) = (p for p in paths if p.count("/") == 1 and p.endswith("/Cargo.toml"))
+    return tomllib.loads(git("show", f"{commit}:{manifest}"))["package"]["version"]
+
+
+def version_pair(version: str) -> tuple[int, int]:
+    if not re.fullmatch(r"0\.(0|[1-9]\d*)\.(0|[1-9]\d*)", version):
+        raise ValueError(f"not a stable 0.x.y version: {version}")
+    _, minor, patch = version.split(".")
+    return int(minor), int(patch)
+
+
+def remote_refs(tag_ref: str) -> tuple[str, str | None]:
+    lines = git("ls-remote", "--refs", "origin", MAIN, tag_ref).splitlines()
+    refs = {ref: sha for sha, ref in (line.split() for line in lines)}
+    if MAIN not in refs:
+        raise ValueError("origin/main is missing")
+    return refs[MAIN], refs.get(tag_ref)
+
+
+def verify_archives(directory: Path, tag: str) -> None:
+    checksums = []
+    for arch, machine in (("amd64", 62), ("arm64", 183)):
+        path = directory / f"dotfiles-{tag}-linux-{arch}.tar.gz"
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        checksums.append(f"{digest}  {path.name}")
+        with tarfile.open(path, "r:gz") as archive:
+            (member,) = archive.getmembers()
+            if member.name != "dotfiles" or not member.isfile() or not member.mode & 0o111:
+                raise ValueError(f"invalid executable in {path.name}")
+            binary = archive.extractfile(member)
+            if binary is None:
+                raise ValueError(f"missing executable in {path.name}")
+            header = binary.read(20)
+            # ELF64 little endian; e_machine identifies the target without running it.
+            if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != machine.to_bytes(2, "little"):
+                raise ValueError(f"wrong architecture in {path.name}")
+    if sorted((directory / "SHA256SUMS").read_text().splitlines()) != sorted(checksums):
+        raise ValueError("published checksums do not match both Linux archives")
+
+
+def verify_release(repo: str, tag: str) -> None:
+    deadline = time.monotonic() + 30 * 60
+    while True:
+        releases = json.loads(run("gh", "release", "list", "-R", repo, "--exclude-drafts",
+                                  "--exclude-pre-releases", "--json", "tagName,name"))
+        if any(r["tagName"] == tag and r["name"] == f"dotfiles {tag}" for r in releases):
+            break
+        if time.monotonic() >= deadline:
+            raise ValueError(f"{tag} not published; check Actions and retry this commit")
+        time.sleep(15)
+    with tempfile.TemporaryDirectory(prefix="dotfiles-release-") as tmp:
+        run("gh", "release", "download", tag, "-R", repo, "--dir", tmp,
+            "--pattern", "SHA256SUMS", "--pattern", f"dotfiles-{tag}-linux-*.tar.gz")
+        verify_archives(Path(tmp), tag)
+
+
+def publish() -> None:
+    head = git("rev-parse", "HEAD")
+    if git("status", "--porcelain"):
+        raise ValueError("release requires a clean checkout")
+    version = version_at(head)
+    tag = f"v{version}"
+    tag_ref = f"refs/tags/{tag}"
+    spec = tomllib.loads(git("show", f"{head}:.chezmoidata/mise.toml"))["mise"]["dotfiles"]
+    repo = spec["tool"].removeprefix("github:")
+    if spec.get("version_prefix") != "v" or "version" in spec:
+        raise ValueError("mise must install the Cargo version with the v tag prefix")
+    for flags in ((), ("--push",)):
+        url = git("remote", "get-url", *flags, "--all", "origin").removesuffix(".git")
+        if url not in (f"git@github.com:{repo}", f"https://github.com/{repo}", f"ssh://git@github.com/{repo}"):
+            raise ValueError("origin must match the dotfiles GitHub repository")
+    base, existing = remote_refs(tag_ref)
+    git("merge-base", "--is-ancestor", base, head)
+    minor, patch = version_pair(version_at(base))
+    if version_pair(version) not in ((minor + 1, 0), (minor, patch + 1)):
+        raise ValueError("prepare a minor or patch release relative to origin/main")
+    if existing is not None and existing != head:
+        raise ValueError(f"{tag} already points elsewhere")
+    run("cargo", "check", "--locked", "--manifest-path", "app/Cargo.toml")
+    if existing is None:
+        git("push", "--no-follow-tags", "origin", f"{head}:{tag_ref}")
+    print(f"Waiting for dotfiles {tag} at {head} ...", flush=True)
+    verify_release(repo, tag)
+    if remote_refs(tag_ref) != (base, head):
+        raise ValueError("origin/main or release tag changed; not deploying")
+    git("push", "--no-follow-tags", "origin", f"{head}:{MAIN}")
+    print(f"Verified and deployed dotfiles {tag}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--publish", action="store_true", required=True, help="publish HEAD and advance origin/main")
+    parser.parse_args()
+    try:
+        publish()
+    except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as exc:
+        raise SystemExit(f"release stopped: {exc}") from exc
