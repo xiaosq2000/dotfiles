@@ -1,7 +1,8 @@
 use crate::alma::{self, AlmaProviderSummary, AlmaStatusReport};
 use crate::doctor::{
-    home_dir, load_chezmoi_data, run_capture, run_capture_timeout_env, which,
+    home_dir, load_chezmoi_data, which,
 };
+use crate::process::{run_probe, run_capture_timeout_env};
 use crate::host::unit_is_active;
 use crate::model::{ChezmoiData, VpnProfileSpec};
 use crate::vpn::{self, VpnStatusReport};
@@ -651,7 +652,7 @@ fn is_tunnel_iface(name: &str) -> bool {
 
 fn read_iface_ipv4_addrs() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    let (rc, text, _) = run_capture("ip", &["-4", "-o", "addr", "show"]);
+    let (rc, text, _) = run_probe("ip", &["-4", "-o", "addr", "show"]);
     if rc != 0 {
         return out;
     }
@@ -836,7 +837,7 @@ fn resolve_ssh_config(alias: &str) -> Option<SshHostConfig> {
 
 fn ip_route_dev(ip: &str) -> Option<String> {
     which("ip")?;
-    let (rc, out, _) = run_capture("ip", &["-4", "route", "get", ip]);
+    let (rc, out, _) = run_probe("ip", &["-4", "route", "get", ip]);
     if rc != 0 {
         return None;
     }
@@ -1075,7 +1076,7 @@ pub struct ProbeTarget {
 
 fn ping_once_timeout(ip: &str, wait_secs: &str) -> Option<f64> {
     let bin = find_ping_bin()?;
-    let (rc, out, _) = run_capture(&bin.to_string_lossy(), &["-n", "-c", "1", "-W", wait_secs, ip]);
+    let (rc, out, _) = run_probe(&bin.to_string_lossy(), &["-n", "-c", "1", "-W", wait_secs, ip]);
     if rc == 0 {
         parse_ping_rtt_ms(&out)
     } else {

@@ -7,15 +7,12 @@ use crate::model::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::io::Read;
-use std::os::fd::AsRawFd;
+use crate::process::{capture, run_capture_timeout, run_probe};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread;
-use std::time::{Duration, Instant};
-
-const MAX_CAPTURE_BYTES: usize = 512 * 1024;
+use std::time::Duration;
 
 pub fn home_dir() -> PathBuf {
     env::var_os("HOME")
@@ -82,181 +79,11 @@ pub fn find_tool(home: &Path, name: &str) -> Option<String> {
     which(name).map(|p| p.to_string_lossy().into_owned())
 }
 
-pub fn run_capture(prog: &str, args: &[&str]) -> (i32, String, String) {
-    match Command::new(prog)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-    {
-        Ok(out) => (
-            out.status.code().unwrap_or(1),
-            String::from_utf8_lossy(&out.stdout).trim().to_string(),
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ),
-        Err(err) => (127, String::new(), err.to_string()),
-    }
-}
-
-pub fn run_capture_timeout(
-    prog: &str,
-    args: &[&str],
-    timeout: Duration,
-) -> Option<(i32, String, String)> {
-    run_capture_timeout_env(prog, args, &[], timeout)
-}
-
-fn set_nonblocking(fd: std::os::fd::RawFd) -> bool {
-    // SAFETY: `fd` is a valid open pipe descriptor owned by this process.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags < 0 {
-            return false;
-        }
-        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
-    }
-}
-
-fn drain_nonblocking<R: Read>(slot: &mut Option<R>, buf: &mut Vec<u8>) {
-    let mut chunk = [0u8; 4096];
-    let mut close = false;
-    if let Some(reader) = slot.as_mut() {
-        loop {
-            if buf.len() >= MAX_CAPTURE_BYTES {
-                close = true;
-                break;
-            }
-            let max_read = (MAX_CAPTURE_BYTES - buf.len()).min(chunk.len());
-            match reader.read(&mut chunk[..max_read]) {
-                Ok(0) => {
-                    close = true;
-                    break;
-                }
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    close = true;
-                    break;
-                }
-            }
-        }
-    }
-    if close {
-        *slot = None;
-    }
-}
-
-pub fn run_capture_timeout_env(
-    prog: &str,
-    args: &[&str],
-    envs: &[(&str, &str)],
-    timeout: Duration,
-) -> Option<(i32, String, String)> {
-    let mut cmd = Command::new(prog);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for &(k, v) in envs {
-        cmd.env(k, v);
-    }
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_ok = stdout_pipe
-        .as_ref()
-        .is_some_and(|p| set_nonblocking(p.as_raw_fd()));
-    let stderr_ok = stderr_pipe
-        .as_ref()
-        .is_some_and(|p| set_nonblocking(p.as_raw_fd()));
-    if !stdout_ok || !stderr_ok {
-        drop(stdout_pipe);
-        drop(stderr_pipe);
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
-
-    let mut out_bytes = Vec::new();
-    let mut err_bytes = Vec::new();
-    let deadline = Instant::now() + timeout;
-    loop {
-        drain_nonblocking(&mut stdout_pipe, &mut out_bytes);
-        drain_nonblocking(&mut stderr_pipe, &mut err_bytes);
-
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                // One final non-blocking drain captures buffered child output; dropping
-                // both pipes immediately guarantees zero leaked fds/threads even if a
-                // detached grandchild inherited the pipe write ends.
-                drain_nonblocking(&mut stdout_pipe, &mut out_bytes);
-                drain_nonblocking(&mut stderr_pipe, &mut err_bytes);
-                drop(stdout_pipe);
-                drop(stderr_pipe);
-                return Some((
-                    status.code().unwrap_or(1),
-                    String::from_utf8_lossy(&out_bytes).trim().to_string(),
-                    String::from_utf8_lossy(&err_bytes).trim().to_string(),
-                ));
-            }
-            Ok(None) => {
-                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                    drop(stdout_pipe);
-                    drop(stderr_pipe);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                };
-                if rem.is_zero() {
-                    drop(stdout_pipe);
-                    drop(stderr_pipe);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                let mut fds = [
-                    libc::pollfd {
-                        fd: -1,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    2
-                ];
-                let mut nfds: libc::nfds_t = 0;
-                if let Some(p) = stdout_pipe.as_ref() {
-                    fds[nfds as usize].fd = p.as_raw_fd();
-                    nfds += 1;
-                }
-                if let Some(p) = stderr_pipe.as_ref() {
-                    fds[nfds as usize].fd = p.as_raw_fd();
-                    nfds += 1;
-                }
-                if nfds > 0 {
-                    let wait_ms = rem.as_millis().clamp(1, 15) as libc::c_int;
-                    // SAFETY: `fds` holds `nfds` valid open pipe descriptors.
-                    unsafe {
-                        let _ = libc::poll(fds.as_mut_ptr(), nfds, wait_ms);
-                    }
-                } else {
-                    thread::sleep(rem.min(Duration::from_millis(15)));
-                }
-            }
-            Err(_) => {
-                drop(stdout_pipe);
-                drop(stderr_pipe);
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-}
-
 pub fn load_chezmoi_data() -> Result<ChezmoiData, String> {
     if which("chezmoi").is_none() {
         return Err("chezmoi not found on PATH".to_string());
     }
-    let (rc, out, err) = run_capture("chezmoi", &["data", "--format", "json"]);
+    let (rc, out, err) = run_probe("chezmoi", &["data", "--format", "json"]);
     if rc != 0 {
         return Err(format!(
             "chezmoi data failed: {}",
@@ -403,7 +230,7 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
         );
     }
     if age_exists && which("chezmoi").is_some() {
-        let (rc, cfg_json, _) = run_capture("chezmoi", &["dump-config", "--format", "json"]);
+        let (rc, cfg_json, _) = run_probe("chezmoi", &["dump-config", "--format", "json"]);
         if rc == 0
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&cfg_json)
             && val.get("useBuiltinAge").and_then(|v| v.as_bool()) == Some(false)
@@ -562,11 +389,11 @@ fn check_shell_and_git(home: &Path) -> ShellGitCheck {
 
     let mut issues = Vec::new();
     let (diff_algo, diff_ext) = if which("git").is_some() {
-        let (_, a, _) = run_capture("git", &["config", "--get", "diff.algorithm"]);
-        let (_, e, _) = run_capture("git", &["config", "--get", "diff.external"]);
+        let (_, a, _) = run_probe("git", &["config", "--get", "diff.algorithm"]);
+        let (_, e, _) = run_probe("git", &["config", "--get", "diff.external"]);
         for url in ["https://github.com", "https://gist.github.com"] {
             let key = format!("credential.{url}.helper");
-            let (rc, helpers, _) = run_capture("git", &["config", "--get-all", &key]);
+            let (rc, helpers, _) = run_probe("git", &["config", "--get-all", &key]);
             if rc == 0 {
                 for line in helpers.lines() {
                     if let Some(msg) = check_git_credential_helper_issue(url, line)
@@ -577,7 +404,7 @@ fn check_shell_and_git(home: &Path) -> ShellGitCheck {
                 }
             }
         }
-        let (lfs_rc, lfs_req, _) = run_capture("git", &["config", "--get", "filter.lfs.required"]);
+        let (lfs_rc, lfs_req, _) = run_probe("git", &["config", "--get", "filter.lfs.required"]);
         if lfs_rc == 0 && lfs_req.eq_ignore_ascii_case("true") {
             issues.push(
                 "git filter.lfs.required=true couples all repos to the git-lfs shim (run `git config --global filter.lfs.required false`)"
@@ -594,7 +421,7 @@ fn check_shell_and_git(home: &Path) -> ShellGitCheck {
 
     let sbc_bin = xdg_data_home(home).join("sbc/cli/sbc");
     let sbc_route = if sbc_bin.is_file() {
-        let (rc, out, _) = run_capture(&sbc_bin.to_string_lossy(), &["route"]);
+        let (rc, out, _) = run_probe(&sbc_bin.to_string_lossy(), &["route"]);
         (rc == 0)
             .then(|| out.lines().next().map(|l| l.trim().to_string()))
             .flatten()
@@ -696,7 +523,8 @@ fn probe_jail_backend(jail_bin: &Path, probe_dir: &Path, backend: &str) -> bool 
     if !is_executable(jail_bin) {
         return false;
     }
-    Command::new(jail_bin)
+    let mut cmd = Command::new(jail_bin);
+    cmd
         .env_remove("DOTFILES_NO_JAIL")
         .args([
             "--force",
@@ -706,13 +534,8 @@ fn probe_jail_backend(jail_bin: &Path, probe_dir: &Path, backend: &str) -> bool 
             backend,
             "--",
             "/bin/true",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        ]);
+    matches!(capture(&mut cmd, Duration::from_secs(10)), Some((0, _, _)))
 }
 
 fn check_pi_shadow_bins(home: &Path) -> Vec<String> {
@@ -1765,7 +1588,7 @@ pub fn inspect_system_plan() -> Result<(SystemCheck, Option<String>, Option<Stri
     let bundles = m_info.map(|m| m.bundles.clone()).unwrap_or_default();
     let sudo = m_info.map(|m| m.sudo).unwrap_or(false);
     let manage_system = m_info.map(|m| m.manage_system).unwrap_or(false);
-    let (src_rc, src_out, _) = run_capture("chezmoi", &["source-path"]);
+    let (src_rc, src_out, _) = run_probe("chezmoi", &["source-path"]);
     let machine = (!data.machine.is_empty()).then(|| data.machine.clone());
     let theme = (!data.theme.is_empty()).then(|| data.theme.clone());
     let chezmoi = ChezmoiCheck {
@@ -2487,14 +2310,14 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         let h_data = scope.spawn(load_chezmoi_data);
         let h_src = scope.spawn(|| {
             if which("chezmoi").is_some() {
-                run_capture("chezmoi", &["source-path"])
+                run_probe("chezmoi", &["source-path"])
             } else {
                 (127, String::new(), String::new())
             }
         });
         let h_st = scope.spawn(|| {
             if which("chezmoi").is_some() {
-                run_capture("chezmoi", &["status", "--exclude", "externals"])
+                run_probe("chezmoi", &["status", "--exclude", "externals"])
             } else {
                 (127, String::new(), String::new())
             }
@@ -3456,49 +3279,6 @@ umask = 0o022
             vec!["/etc/systemd/logind.conf.d/10-dotfiles-lid.conf".to_string()]
         );
         assert!(!super::format_expected_manifest(&["/etc/foo".to_string()]).contains("logind-sha256"));
-    }
-
-    #[test]
-    fn run_capture_timeout_does_not_hang_when_grandchild_inherits_pipes() {
-        const ITERS: usize = 20;
-        let count_pipe_fds = || -> usize {
-            fs::read_dir("/proc/self/fd")
-                .map(|entries| {
-                    entries
-                        .flatten()
-                        .filter(|ent| {
-                            fs::read_link(ent.path())
-                                .ok()
-                                .is_some_and(|p| p.to_string_lossy().starts_with("pipe:"))
-                        })
-                        .count()
-                })
-                .unwrap_or(0)
-        };
-        let pipes_before = count_pipe_fds();
-        let t0 = std::time::Instant::now();
-        for _ in 0..ITERS {
-            let res = super::run_capture_timeout(
-                "sh",
-                &["-c", "(sleep 2) >/dev/stdout 2>/dev/stderr & echo done; exit 0"],
-                std::time::Duration::from_millis(250),
-            );
-            let (rc, out, _err) = res.expect("child exited cleanly before deadline");
-            assert_eq!(rc, 0);
-            assert_eq!(out, "done");
-        }
-        let elapsed = t0.elapsed();
-        let pipes_after = count_pipe_fds();
-        assert!(
-            elapsed < std::time::Duration::from_millis(1200),
-            "run_capture_timeout hung waiting on grandchild pipe: {elapsed:?}"
-        );
-        // 20 calls leaking 1-2 pipes each would keep +20..+40 pipe fds open for 2s;
-        // single-threaded non-blocking poll drops both pipes immediately on child exit.
-        assert!(
-            pipes_after < pipes_before + ITERS,
-            "pipe fds leaked across {ITERS} calls: before={pipes_before}, after={pipes_after}"
-        );
     }
 
     #[test]

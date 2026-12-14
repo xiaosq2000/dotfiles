@@ -1,6 +1,7 @@
 use crate::doctor::{
-    home_dir, load_chezmoi_data, run_capture, which, xdg_data_home, xdg_state_home,
+    home_dir, load_chezmoi_data, which, xdg_data_home, xdg_state_home,
 };
+use crate::process::run_capture;
 use crate::model::VpnProfileSpec;
 use crate::ui::Ui;
 use anyhow::Result;

@@ -1035,7 +1035,7 @@ def check_markdown_links(tracked: list[tuple[str, str]]) -> None:
 def check_rust_passive_ssh_calls() -> None:
     if not (APP_SRC / "main.rs").is_file():
         fail("missing app/src/main.rs: cannot check passive SSH calls")
-    forbidden_re = re.compile(r'\b(?:run_capture|run_command_with_timeout)\(\s*"ssh"')
+    forbidden_re = re.compile(r'\b(?:run_capture|run_probe|run_command_with_timeout)\(\s*"ssh"')
     cmd_re = re.compile(r'Command::new\(\s*"ssh"\s*\)')
     for path in sorted(APP_SRC.rglob("*.rs")):
         rel = path.relative_to(ROOT)

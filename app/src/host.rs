@@ -1,4 +1,5 @@
-use crate::doctor::{run_capture, run_capture_timeout, which};
+use crate::doctor::which;
+use crate::process::{run_probe, run_capture_timeout};
 use crate::keymap::{self, KeymapReport};
 use anyhow::Result;
 use serde::Serialize;
@@ -291,7 +292,7 @@ fn collect_dgpu(laptop_selected: bool) -> Option<DgpuStatus> {
             advice: vec!["Run `dotfiles sync` to install /usr/local/libexec/dgpu-display.".to_string()],
         });
     }
-    let (rc, out, err) = run_capture(DGPU_HELPER_PATH, &["status"]);
+    let (rc, out, err) = run_probe(DGPU_HELPER_PATH, &["status"]);
     if rc != 0 {
         let msg = if err.is_empty() {
             "dgpu-display failed".to_string()

@@ -6,6 +6,7 @@ mod host;
 mod keymap;
 mod model;
 mod network;
+mod process;
 mod tui;
 mod ui;
 mod upgrade;

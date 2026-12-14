@@ -1,6 +1,7 @@
 use crate::doctor::{
-    home_dir, load_chezmoi_data, run_capture, which, xdg_state_home,
+    home_dir, load_chezmoi_data, which, xdg_state_home,
 };
+use crate::process::run_capture;
 use crate::model::WgDoctorCheck;
 use crate::ui::Ui;
 use crate::vpn;

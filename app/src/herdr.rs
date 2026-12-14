@@ -1,4 +1,5 @@
-use crate::doctor::{find_tool, home_dir, load_chezmoi_data, run_capture, which, xdg_config_home};
+use crate::doctor::{find_tool, home_dir, load_chezmoi_data, which, xdg_config_home};
+use crate::process::{run_capture, run_probe};
 use crate::model::{ChezmoiData, HerdrDoctorCheck};
 use crate::ui::{Spinner, Ui};
 use anyhow::{Result, bail};
@@ -271,7 +272,7 @@ fn find_herdr_bin(home: &Path) -> Option<String> {
 }
 
 pub fn list_saved_machines(herdr_bin: &str) -> Result<Vec<SavedHerdrMachine>, String> {
-    let (rc, out, err) = run_capture(herdr_bin, &["machine", "list", "--json"]);
+    let (rc, out, err) = run_probe(herdr_bin, &["machine", "list", "--json"]);
     if rc != 0 {
         let msg = if !err.is_empty() { err } else { out };
         return Err(if msg.is_empty() {
@@ -284,7 +285,7 @@ pub fn list_saved_machines(herdr_bin: &str) -> Result<Vec<SavedHerdrMachine>, St
 }
 
 pub fn probe_saved_machines(herdr_bin: &str) -> Result<Vec<HerdrMachineProbe>, String> {
-    let (rc, out, err) = run_capture(herdr_bin, &["machine", "status", "--json"]);
+    let (rc, out, err) = run_probe(herdr_bin, &["machine", "status", "--json"]);
     if rc != 0 {
         let msg = if !err.is_empty() { err } else { out };
         return Err(if msg.is_empty() {

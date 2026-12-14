@@ -1,4 +1,5 @@
-use crate::doctor::{run_capture, which};
+use crate::doctor::which;
+use crate::process::run_probe;
 use crate::ui::Ui;
 use anyhow::Result;
 use clap::Subcommand;
@@ -88,7 +89,7 @@ fn keyd_service_state() -> String {
     if which("systemctl").is_none() {
         return "unavailable".to_string();
     }
-    let (_, out, _) = run_capture("systemctl", &["is-active", KEYD_UNIT]);
+    let (_, out, _) = run_probe("systemctl", &["is-active", KEYD_UNIT]);
     if out.is_empty() {
         "unknown".to_string()
     } else {
@@ -102,7 +103,7 @@ pub fn keyd_active() -> bool {
 
 fn keyd_enabled() -> Option<bool> {
     which("systemctl")?;
-    let (rc, out, _) = run_capture("systemctl", &["is-enabled", KEYD_UNIT]);
+    let (rc, out, _) = run_probe("systemctl", &["is-enabled", KEYD_UNIT]);
     match out.as_str() {
         "enabled" | "enabled-runtime" => Some(true),
         "disabled" | "masked" | "static" => Some(false),
