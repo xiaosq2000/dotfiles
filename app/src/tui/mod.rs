@@ -46,10 +46,11 @@ impl TerminalGuard {
         let mut stdout = io::stdout();
         if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
             let _ = disable_raw_mode();
+            let _ = execute!(stdout, LeaveAlternateScreen, DisableMouseCapture);
             return Err(err.into());
         }
         let backend = CrosstermBackend::new(stdout);
-        let mut terminal = match Terminal::new(backend) {
+        let terminal = match Terminal::new(backend) {
             Ok(t) => t,
             Err(err) => {
                 let _ = disable_raw_mode();
@@ -58,10 +59,9 @@ impl TerminalGuard {
                 return Err(err.into());
             }
         };
-        terminal.clear()?;
-        Ok(Self {
-            terminal: Some(terminal),
-        })
+        let mut guard = Self { terminal: Some(terminal) };
+        guard.terminal_mut().clear()?;
+        Ok(guard)
     }
 
     fn terminal_mut(&mut self) -> &mut Terminal<CrosstermBackend<io::Stdout>> {
@@ -115,15 +115,15 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
             let mutates_toolchain = matches!(
                 &action,
                 PendingAction::RunCommand { label, .. }
-                    if label.starts_with("dotfiles upgrade") || label.starts_with("dotfiles fetch")
+                    if ["dotfiles upgrade", "dotfiles fetch", "dotfiles sync", "dotfiles reconcile"]
+                        .iter().any(|prefix| label.starts_with(prefix))
             );
             guard.leave();
             let msg = execute_action(action);
             guard = TerminalGuard::enter()?;
             if mutates_toolchain {
                 // Invalidate pre-mutation upgrade badges so stale "available" indicators never linger
-                app.clear_upgrade_badges();
-                app.upgrade_probe_in_flight = false;
+                jobs.invalidate_upgrades(&mut app);
             }
             app.status_msg = Some(msg);
             jobs.refresh(&mut app, None);

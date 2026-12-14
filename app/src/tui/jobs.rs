@@ -80,6 +80,12 @@ fn take<T>(slot: &mut Option<Receiver<T>>, app: &mut App) -> Option<T> {
 }
 
 impl Jobs {
+    pub(super) fn invalidate_upgrades(&mut self, app: &mut App) {
+        self.upgrade = None;
+        app.upgrade_probe_in_flight = false;
+        app.clear_upgrade_badges();
+    }
+
     pub(super) fn run(&mut self, app: &mut App, work: impl FnOnce() -> Update + Send + 'static) {
         app.refreshing = true;
         self.refresh = Some(spawn(work));
@@ -291,6 +297,24 @@ mod tests {
     use super::*;
     use crate::doctor::build_bootstrap_snapshot;
     use crate::tui::docs::MachineDocPage;
+
+    #[test]
+    fn foreground_tool_changes_discard_badges_and_queued_results() {
+        let mut app = App::new(build_bootstrap_snapshot());
+        let mut jobs = Jobs::default();
+        let (tx, rx) = mpsc::channel();
+        jobs.upgrade = Some(rx);
+        app.upgrade_probe_in_flight = true;
+        app.upgrade_probe_summary = Some("old".into());
+        tx.send(UpgradeProbeUpdate {
+            items: vec![],
+            summary: "obsolete".into(),
+        })
+        .unwrap();
+        jobs.invalidate_upgrades(&mut app);
+        jobs.poll(&mut app);
+        assert!(!app.upgrade_probe_in_flight && app.upgrade_probe_summary.is_none());
+    }
 
     #[test]
     fn refresh_invalidates_already_queued_probes_and_document_reads() {

@@ -1,7 +1,7 @@
 use crate::doctor::{
     home_dir, load_chezmoi_data, which, xdg_state_home,
 };
-use crate::process::run_capture;
+use crate::process::{run_capture, run_probe};
 use crate::model::WgDoctorCheck;
 use crate::ui::Ui;
 use crate::vpn;
@@ -333,19 +333,14 @@ fn parse_sing_box_version_output(output: &str) -> Result<((u32, u32, u32), bool,
 }
 
 fn verify_sing_box_binary(bin: &Path) -> Result<()> {
-    let out = Command::new(bin)
-        .arg("version")
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("run {} version", bin.display()))?;
-    if !out.status.success() {
+    let (rc, stdout, stderr) = crate::process::capture(
+        Command::new(bin).arg("version"),
+        Duration::from_secs(10),
+    ).with_context(|| format!("run {} version", bin.display()))?;
+    if rc != 0 {
         bail!("{} version exited non-zero", bin.display());
     }
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let text = format!("{stdout}\n{stderr}");
     let (ver, has_wg, has_gvisor) = parse_sing_box_version_output(&text)?;
     if ver < MIN_SING_BOX_VERSION {
         bail!(
@@ -1232,7 +1227,7 @@ fn current_username() -> String {
     {
         return u;
     }
-    run_capture("id", &["-un"]).1
+    run_probe("id", &["-un"]).1
 }
 
 fn is_safe_gvariant_token(s: &str) -> bool {
@@ -1368,7 +1363,7 @@ fn nm_wg_lookup_managed_uuid_by_id(conn_id: &str, user: &str) -> Result<Option<S
     if which("nmcli").is_none() {
         return Ok(None);
     }
-    let (rc, out, _) = run_capture(
+    let (rc, out, _) = run_probe(
         "nmcli",
         &[
             "-t",
@@ -1602,16 +1597,13 @@ fn resolve_ssh_user_for_host(alias: &str) -> Option<String> {
     }
     which("ssh")?;
     for candidate in [alias, &format!("{alias}-imrl")] {
-        let out = Command::new("ssh")
-            .args(["-G", candidate])
-            .env("DOTFILES_VPN_AUTO", "0")
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
+        let (rc, stdout, _) = crate::process::capture(
+            Command::new("ssh").args(["-G", candidate]).env("DOTFILES_VPN_AUTO", "0"),
+            Duration::from_secs(10),
+        )?;
+        if rc != 0 {
             continue;
         }
-        let stdout = String::from_utf8_lossy(&out.stdout);
         for line in stdout.lines() {
             if let Some(u) = line.strip_prefix("user ") {
                 let u = u.trim();
@@ -2084,13 +2076,13 @@ fn unit_service_state() -> (bool, bool, String) {
     if which("systemctl").is_none() {
         return (false, false, "unavailable".to_string());
     }
-    let (_, out, _) = run_capture("systemctl", &["--user", "is-active", WG_UNIT]);
+    let (_, out, _) = run_probe("systemctl", &["--user", "is-active", WG_UNIT]);
     let state = if out.is_empty() {
         "unknown".to_string()
     } else {
         out
     };
-    let (en_rc, en_out, _) = run_capture("systemctl", &["--user", "is-enabled", WG_UNIT]);
+    let (en_rc, en_out, _) = run_probe("systemctl", &["--user", "is-enabled", WG_UNIT]);
     let enabled = en_rc == 0 && en_out == "enabled";
     (state == "active", enabled, state)
 }
@@ -2111,7 +2103,7 @@ fn systemctl_user(args: &[&str]) -> Result<bool> {
 fn check_linger() -> Option<String> {
     which("loginctl")?;
     let user = env::var("USER").ok().filter(|u| !u.is_empty())?;
-    let (rc, out, _) = run_capture("loginctl", &["show-user", &user, "-p", "Linger"]);
+    let (rc, out, _) = run_probe("loginctl", &["show-user", &user, "-p", "Linger"]);
     if rc != 0 {
         return None;
     }
@@ -2127,7 +2119,7 @@ struct RouteInfo {
 fn route_info(host: &str) -> Option<RouteInfo> {
     which("ip")?;
     let host_only = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
-    let (rc, out, _) = run_capture("ip", &["-4", "-o", "route", "get", host_only]);
+    let (rc, out, _) = run_probe("ip", &["-4", "-o", "route", "get", host_only]);
     if rc != 0 || out.is_empty() {
         return None;
     }
@@ -2181,7 +2173,7 @@ fn known_hosts_has_alias(home: &Path, alias: &str) -> bool {
         return false;
     }
     let kh_str = kh.to_string_lossy();
-    let (rc, out, _) = run_capture("ssh-keygen", &["-F", alias, "-f", &kh_str]);
+    let (rc, out, _) = run_probe("ssh-keygen", &["-F", alias, "-f", &kh_str]);
     rc == 0 && !out.is_empty()
 }
 

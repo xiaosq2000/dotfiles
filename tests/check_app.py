@@ -527,14 +527,29 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
         check=True,
     )
     assert isinstance(json.loads(mux_json.stdout), list)
+    # Both ssh -G and -O must return even if a grandchild retains the pipes.
+    mux_bin = home / "mux-bin"
+    mux_bin.mkdir()
+    mux_ssh = mux_bin / "ssh"
+    mux_ssh.write_text(
+        "#!/bin/sh\n"
+        'test "$DOTFILES_VPN_AUTO" = 0 || exit 2\n'
+        'echo "$*" >> "$HOME/mux-calls"\n'
+        'sleep 8 &\n'
+        'case " $* " in *" -G "*) echo "hostname 127.0.0.1"; echo "controlpath $HOME/.ssh/mux-demo.sock";; *) exit 1;; esac\n'
+    )
+    mux_ssh.chmod(0o755)
     mux_clean = subprocess.run(
         [*CMD, "network", "mux", "clean", "demo-peer"],
-        env=test_env,
+        env={**test_env, "PATH": f"{mux_bin}:{test_env['PATH']}"},
+        timeout=5,
         text=True,
         capture_output=True,
         check=True,
     )
     assert mux_clean.returncode == 0 and not mux_sock.exists(), mux_clean.stdout + mux_clean.stderr
+    calls = (home / "mux-calls").read_text()
+    assert "-G demo-peer" in calls and "-O check demo-peer" in calls, calls
     (home / ".ssh/config").unlink()
 
     km_res = subprocess.run(

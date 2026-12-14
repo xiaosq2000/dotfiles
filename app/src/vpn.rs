@@ -1,7 +1,7 @@
 use crate::doctor::{
     home_dir, load_chezmoi_data, which, xdg_data_home, xdg_state_home,
 };
-use crate::process::run_capture;
+use crate::process::{run_capture, run_probe};
 use crate::model::VpnProfileSpec;
 use crate::ui::Ui;
 use anyhow::Result;
@@ -1101,7 +1101,7 @@ pub fn normalize_chromium_proxy_url(raw: &str) -> Option<(String, String, u16)> 
 
 fn gnome_manual_proxy() -> Option<String> {
     which("gsettings")?;
-    let (rc, mode, _) = run_capture("gsettings", &["get", "org.gnome.system.proxy", "mode"]);
+    let (rc, mode, _) = run_probe("gsettings", &["get", "org.gnome.system.proxy", "mode"]);
     if rc != 0 || mode.trim().trim_matches('\'') != "manual" {
         return None;
     }
@@ -1110,8 +1110,8 @@ fn gnome_manual_proxy() -> Option<String> {
         ("org.gnome.system.proxy.http", "http"),
         ("org.gnome.system.proxy.socks", "socks5"),
     ] {
-        let (rc_h, host_out, _) = run_capture("gsettings", &["get", schema, "host"]);
-        let (rc_p, port_out, _) = run_capture("gsettings", &["get", schema, "port"]);
+        let (rc_h, host_out, _) = run_probe("gsettings", &["get", schema, "host"]);
+        let (rc_p, port_out, _) = run_probe("gsettings", &["get", schema, "port"]);
         if rc_h != 0 || rc_p != 0 {
             continue;
         }
@@ -2114,21 +2114,21 @@ fn nmcli_capture(args: &[&str]) -> Result<(i32, String, String), VpnError> {
 
 pub fn nm_connection_exists(conn_name: &str) -> bool {
     which("nmcli").is_some()
-        && run_capture("nmcli", &["-g", "connection.id", "connection", "show", conn_name]).0 == 0
+        && run_probe("nmcli", &["-g", "connection.id", "connection", "show", conn_name]).0 == 0
 }
 
 fn nm_connection_is_openconnect_vpn(conn_name: &str) -> bool {
     if which("nmcli").is_none() {
         return false;
     }
-    let (rc_type, type_out, _) = run_capture(
+    let (rc_type, type_out, _) = run_probe(
         "nmcli",
         &["-g", "connection.type", "connection", "show", conn_name],
     );
     if rc_type != 0 || type_out.trim() != "vpn" {
         return false;
     }
-    let (rc_svc, svc_out, _) = run_capture(
+    let (rc_svc, svc_out, _) = run_probe(
         "nmcli",
         &["-g", "vpn.service-type", "connection", "show", conn_name],
     );
@@ -2136,7 +2136,7 @@ fn nm_connection_is_openconnect_vpn(conn_name: &str) -> bool {
 }
 
 pub fn nm_connection_state_checked(conn_name: &str) -> Result<Option<String>, VpnError> {
-    let (rc, out, err) = nmcli_capture(&["-t", "-f", "NAME,STATE", "connection", "show", "--active"])?;
+    let (rc, out, err) = run_probe("nmcli", &["-t", "-f", "NAME,STATE", "connection", "show", "--active"]);
     if rc != 0 {
         return Err(VpnError::Message(format!(
             "nmcli active connection query failed: {}",
@@ -2159,7 +2159,7 @@ pub fn nm_connection_state(conn_name: &str) -> Option<String> {
 
 pub fn nm_connection_address(conn_name: &str) -> Option<String> {
     which("nmcli")?;
-    let (rc, out, _) = run_capture("nmcli", &["-g", "IP4.ADDRESS", "connection", "show", conn_name]);
+    let (rc, out, _) = run_probe("nmcli", &["-g", "IP4.ADDRESS", "connection", "show", conn_name]);
     if rc != 0 || out.is_empty() {
         return None;
     }
@@ -2174,7 +2174,7 @@ pub fn nm_connection_dns(conn_name: &str) -> Vec<String> {
     if which("nmcli").is_none() {
         return Vec::new();
     }
-    let (rc, out, _) = run_capture("nmcli", &["-g", "IP4.DNS", "connection", "show", conn_name]);
+    let (rc, out, _) = run_probe("nmcli", &["-g", "IP4.DNS", "connection", "show", conn_name]);
     if rc != 0 || out.is_empty() {
         return Vec::new();
     }
@@ -2190,7 +2190,7 @@ fn current_username() -> String {
     {
         return u;
     }
-    run_capture("id", &["-un"]).1
+    run_probe("id", &["-un"]).1
 }
 
 fn resolve_disable_udp(force_tcp: bool) -> bool {
@@ -2283,7 +2283,7 @@ fn recent_openconnect_log(since_epoch: u64) -> String {
         return String::new();
     }
     let since_arg = format!("--since=@{since_epoch}");
-    let (_, out, _) = run_capture(
+    let (_, out, _) = run_probe(
         "journalctl",
         &[
             "--no-pager",
@@ -2573,7 +2573,7 @@ fn nm_vpn_udp_disabled(conn_name: &str) -> bool {
     if which("nmcli").is_none() {
         return false;
     }
-    let (rc, out, _) = run_capture("nmcli", &["-g", "vpn.data", "connection", "show", conn_name]);
+    let (rc, out, _) = run_probe("nmcli", &["-g", "vpn.data", "connection", "show", conn_name]);
     if rc != 0 {
         return false;
     }
@@ -2596,7 +2596,7 @@ fn parse_nm_vpn_data_field(vpn_data: &str, key: &str) -> Option<String> {
 
 fn nm_vpn_protocol(conn_name: &str) -> Option<String> {
     which("nmcli")?;
-    let (rc, out, _) = run_capture("nmcli", &["-g", "vpn.data", "connection", "show", conn_name]);
+    let (rc, out, _) = run_probe("nmcli", &["-g", "vpn.data", "connection", "show", conn_name]);
     if rc != 0 {
         return None;
     }
@@ -2703,16 +2703,13 @@ fn resolve_ssh_campus_endpoint(ssh_alias: &str) -> Option<String> {
     if ssh_alias.is_empty() || which("ssh").is_none() {
         return None;
     }
-    let out_res = Command::new("ssh")
-        .args(["-G", ssh_alias])
-        .env("DOTFILES_VPN_AUTO", "0")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out_res.status.success() {
+    let (rc, out, _) = crate::process::capture(
+        Command::new("ssh").args(["-G", ssh_alias]).env("DOTFILES_VPN_AUTO", "0"),
+        Duration::from_secs(10),
+    )?;
+    if rc != 0 {
         return None;
     }
-    let out = String::from_utf8_lossy(&out_res.stdout);
     let mut hostname = None;
     let mut port: u16 = 22;
     for line in out.lines() {
@@ -2766,7 +2763,7 @@ fn route_uses_physical_lan(host: &str) -> bool {
         return false;
     }
     let host_only = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
-    let (rc, out, _) = run_capture("ip", &["-4", "-o", "route", "get", host_only]);
+    let (rc, out, _) = run_probe("ip", &["-4", "-o", "route", "get", host_only]);
     if rc != 0 {
         return false;
     }
@@ -2801,7 +2798,7 @@ fn has_non_vpn_default_route() -> bool {
     if which("ip").is_none() {
         return true;
     }
-    let (rc, out, _) = run_capture("ip", &["-4", "route", "show", "default"]);
+    let (rc, out, _) = run_probe("ip", &["-4", "route", "show", "default"]);
     if rc != 0 {
         return true;
     }
@@ -2824,7 +2821,7 @@ fn unit_service_state(id: &str) -> (bool, String) {
         return (false, "unavailable".to_string());
     }
     let unit = vpn_unit_name(id);
-    let (_, out, _) = run_capture("systemctl", &["--user", "is-active", &unit]);
+    let (_, out, _) = run_probe("systemctl", &["--user", "is-active", &unit]);
     let st = if out.is_empty() {
         "unknown".to_string()
     } else {

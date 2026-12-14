@@ -797,19 +797,8 @@ fn expand_tilde(path: &str) -> String {
 }
 
 fn run_ssh_passive(args: &[&str]) -> (i32, String, String) {
-    match Command::new("ssh")
-        .args(args)
-        .env("DOTFILES_VPN_AUTO", "0")
-        .stdin(Stdio::null())
-        .output()
-    {
-        Ok(out) => (
-            out.status.code().unwrap_or(1),
-            String::from_utf8_lossy(&out.stdout).trim().to_string(),
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ),
-        Err(err) => (127, String::new(), err.to_string()),
-    }
+    run_ssh_passive_with_timeout(args, Duration::from_secs(10))
+        .unwrap_or_else(|| (124, String::new(), "ssh probe failed or timed out".into()))
 }
 
 pub fn resolve_control_path(alias: &str) -> Option<String> {
@@ -861,36 +850,10 @@ fn run_ssh_passive_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Option<(i32, String, String)> {
-    let mut child = Command::new("ssh")
-        .args(args)
-        .env("DOTFILES_VPN_AUTO", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                let out = child.wait_with_output().ok()?;
-                return Some((
-                    out.status.code().unwrap_or(1),
-                    String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                    String::from_utf8_lossy(&out.stderr).trim().to_string(),
-                ));
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err(_) => return None,
-        }
-    }
+    crate::process::capture(
+        Command::new("ssh").args(args).env("DOTFILES_VPN_AUTO", "0"),
+        timeout,
+    )
 }
 
 pub fn parse_mux_check_pid(stderr: &str) -> Option<u32> {
