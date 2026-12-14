@@ -11,6 +11,7 @@ use crate::model::FullSnapshot;
 use crate::network::{self, MuxCleanResult, ProbeUpdate};
 use crate::tui::app::{
     App, HardwareControlKind, NetworkItemKind, PauseMode, PendingAction, Tab, ToolItemKind,
+    UpgradeProbeUpdate,
 };
 use anyhow::Result;
 use crossterm::event::{
@@ -88,6 +89,92 @@ fn current_dotfiles_exe() -> String {
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| "dotfiles".to_string())
+}
+
+fn spawn_upgrade_probe(
+    app: &mut App,
+    upgrade_probe_rx: &mut Option<mpsc::Receiver<UpgradeProbeUpdate>>,
+) {
+    app.upgrade_probe_in_flight = true;
+    app.status_msg = Some("Probing upstream updates (mise, pixi, fetch, sheldon)...".to_string());
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let helper = home_dir().join(".local/libexec/dotfiles/upgrade-toolchain.py");
+        let output = Command::new(&helper)
+            .args(["--dry-run", "--json"])
+            .output();
+        let upd = match output {
+            Ok(out) => {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    let mut items = Vec::new();
+                    let mut failed_layers = 0usize;
+                    let mut failed_items = 0usize;
+                    let mut probed_layers = 0usize;
+                    if let Some(probes) = val.get("probes").and_then(|v| v.as_object()) {
+                        for (_layer, pval) in probes {
+                            let st = pval.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                            if st != "skipped" {
+                                probed_layers += 1;
+                            }
+                            if st == "error" {
+                                failed_layers += 1;
+                            }
+                            if let Some(f) = pval.get("failed").and_then(|v| v.as_u64()) {
+                                failed_items += f as usize;
+                            }
+                            if let Some(arr) = pval.get("items").and_then(|v| v.as_array()) {
+                                for entry in arr {
+                                    if let Ok(dto) =
+                                        serde_json::from_value::<crate::upgrade::PlanItemDto>(
+                                            entry.clone(),
+                                        )
+                                    {
+                                        items.push(dto);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let report_error = val.get("status").and_then(|v| v.as_str()) == Some("error")
+                        || !out.status.success();
+                    let avail = items.iter().filter(|it| it.default_selected).count();
+                    let held = items.iter().filter(|it| it.is_held()).count();
+                    let summary = if report_error || failed_layers > 0 || failed_items > 0 {
+                        let errs = failed_layers.max(failed_items).max(1);
+                        if avail > 0 {
+                            format!("{avail} upgrade(s) available · {errs} probe failure(s)")
+                        } else {
+                            format!("Upgrade probe finished with {errs} failure(s)")
+                        }
+                    } else if probed_layers == 0 {
+                        "No active toolchain layers to probe.".to_string()
+                    } else if avail == 0 && held == 0 {
+                        format!("All {probed_layers} probed toolchain layer(s) up to date.")
+                    } else if held > 0 {
+                        format!("{avail} upgrade(s) available · {held} held back (press U to upgrade)")
+                    } else {
+                        format!("{avail} upgrade(s) available across toolchains (press U to upgrade)")
+                    };
+                    UpgradeProbeUpdate { items, summary }
+                } else {
+                    UpgradeProbeUpdate {
+                        items: Vec::new(),
+                        summary: format!(
+                            "Upgrade probe failed (exit {})",
+                            out.status.code().unwrap_or(1)
+                        ),
+                    }
+                }
+            }
+            Err(err) => UpgradeProbeUpdate {
+                items: Vec::new(),
+                summary: format!("Upgrade probe failed: {err}"),
+            },
+        };
+        let _ = tx.send(upd);
+    });
+    *upgrade_probe_rx = Some(rx);
 }
 
 fn spawn_refresh() -> mpsc::Receiver<(FullSnapshot, Option<String>)> {
@@ -174,6 +261,7 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
         Some(spawn_initial_hydration());
     let mut probe_rx: Option<mpsc::Receiver<ProbeUpdate>> = None;
     let mut herdr_probe_rx: Option<mpsc::Receiver<HerdrProbeUpdate>> = None;
+    let mut upgrade_probe_rx: Option<mpsc::Receiver<UpgradeProbeUpdate>> = None;
 
     let result = loop {
         if let Some(rx) = &refresh_rx
@@ -207,6 +295,18 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
             herdr_probe_rx = None;
         }
 
+        if let Some(rx) = &upgrade_probe_rx
+            && let Ok(upd) = rx.try_recv()
+        {
+            app.apply_upgrade_probe_update(upd);
+            upgrade_probe_rx = None;
+        }
+
+        if app.request_upgrade_probe && !app.upgrade_probe_in_flight {
+            app.request_upgrade_probe = false;
+            spawn_upgrade_probe(&mut app, &mut upgrade_probe_rx);
+        }
+
         if app.tab == Tab::Network && !app.refreshing {
             if app
                 .last_rate_at
@@ -228,9 +328,20 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
         }
 
         if let Some(action) = app.pending_action.take() {
+            let mutates_toolchain = matches!(
+                &action,
+                PendingAction::RunCommand { label, .. }
+                    if label.starts_with("dotfiles upgrade") || label.starts_with("dotfiles fetch")
+            );
             guard.leave();
             let msg = execute_action(action);
             guard = TerminalGuard::enter()?;
+            if mutates_toolchain {
+                // Invalidate pre-mutation upgrade badges so stale "available" indicators never linger
+                app.clear_upgrade_badges();
+                upgrade_probe_rx = None;
+                app.upgrade_probe_in_flight = false;
+            }
             app.status_msg = Some(msg);
             app.refreshing = true;
             refresh_rx = Some(spawn_refresh());
@@ -510,20 +621,31 @@ fn handle_key(
             });
         }
         KeyCode::Char('u') if app.tab == Tab::Tools => {
-            let helper = home_dir().join(".local/libexec/dotfiles/dotfiles-fetch");
-            app.pending_action = Some(PendingAction::RunCommand {
-                label: "dotfiles fetch outdated".to_string(),
-                prog: helper.to_string_lossy().into_owned(),
-                args: vec!["outdated".to_string()],
-                pause: PauseMode::Always,
-            });
+            if !app.upgrade_probe_in_flight {
+                app.request_upgrade_probe = true;
+            }
         }
         KeyCode::Char('U') if app.tab == Tab::Tools => {
-            let helper = home_dir().join(".local/libexec/dotfiles/upgrade-toolchain.py");
+            let (label, args) = match app.selected_tool_item() {
+                Some(ToolItemKind::Toolchain(idx))
+                    if app.toolchain_rows.get(idx).is_some() =>
+                {
+                    let row = &app.toolchain_rows[idx];
+                    let target = format!("{}:{}", row.layer, row.id);
+                    (
+                        format!("dotfiles upgrade {target}"),
+                        vec!["upgrade".to_string(), target],
+                    )
+                }
+                _ => (
+                    "dotfiles upgrade -i".to_string(),
+                    vec!["upgrade".to_string(), "-i".to_string()],
+                ),
+            };
             app.pending_action = Some(PendingAction::RunCommand {
-                label: "dotfiles upgrade --dry-run".to_string(),
-                prog: helper.to_string_lossy().into_owned(),
-                args: vec!["--dry-run".to_string()],
+                label,
+                prog: current_dotfiles_exe(),
+                args,
                 pause: PauseMode::Always,
             });
         }
@@ -2378,10 +2500,39 @@ mod tests {
         let tc_footer = tc_screen.lines().last().unwrap_or("");
         assert!(
             tc_footer.contains("upgrade")
-                && tc_footer.contains("outdated")
+                && tc_footer.contains("probe all")
                 && tc_footer.contains("fetch sync"),
             "{tc_footer}"
         );
+
+        // Applying an async upgrade probe paints live badges and enables `outdated` filtering.
+        app.apply_upgrade_probe_update(UpgradeProbeUpdate {
+            items: vec![crate::upgrade::PlanItemDto {
+                key: "mise:ripgrep".to_string(),
+                layer: "mise".to_string(),
+                id: "ripgrep".to_string(),
+                old: Some("14.1.0".to_string()),
+                new: Some("14.1.1".to_string()),
+                status: "available".to_string(),
+                bump: Some("patch".to_string()),
+                size_bytes: None,
+                published_at: None,
+                release_url: None,
+                note: None,
+                default_selected: true,
+            }],
+            summary: "1 upgrade(s) available".to_string(),
+        });
+        let probed_screen = render_text(&mut app, 110, 34);
+        assert!(probed_screen.contains("14.1.1"), "{probed_screen}");
+        app.tools_filter = "outdated".to_string();
+        app.clamp_tools_idx();
+        assert_eq!(app.filtered_tool_items(), vec![ToolItemKind::Toolchain(0)]);
+
+        // Clearing badges after a mutating upgrade removes stale indicators and clamps selection.
+        app.clear_upgrade_badges();
+        assert!(app.filtered_tool_items().is_empty());
+        assert_eq!(app.tools_idx, 0);
 
         // Filter narrows cleanly across both groups.
         app.tools_filter = "ripgrep".to_string();

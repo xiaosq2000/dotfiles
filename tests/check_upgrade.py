@@ -1,1049 +1,1077 @@
 #!/usr/bin/env python3
-"""Offline unit and end-to-end stub tests for `dotfiles upgrade`."""
+"""Comprehensive adversarial verification suite for the modular `upgrade/` engine and CLI."""
 
-import base64
-import http.server
-import importlib.machinery
-import importlib.util
+from __future__ import annotations
+
 import json
 import os
 from pathlib import Path
-import socket
-import socketserver
-import struct
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
-import threading
-import urllib.request
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "dot_local/libexec/dotfiles/executable_upgrade-toolchain.py"
+ROOT = Path(__file__).resolve().parent.parent
+LIBEXEC = ROOT / "dot_local/libexec/dotfiles"
+SCRIPT = LIBEXEC / "executable_upgrade-toolchain.py"
+if str(LIBEXEC) not in sys.path:
+    sys.path.insert(0, str(LIBEXEC))
 
-loader = importlib.machinery.SourceFileLoader("upgrade_toolchain", str(SCRIPT))
-spec = importlib.util.spec_from_loader("upgrade_toolchain", loader)
-mod = importlib.util.module_from_spec(spec)
-loader.exec_module(mod)
-
-
-def test_parse_only():
-    assert mod.parse_only(None) == ["mise", "pixi", "fetch", "sheldon"]
-    assert mod.parse_only(["sheldon,mise"]) == ["mise", "sheldon"]
-    assert mod.parse_only(["sheldon", "pixi,fetch"]) == ["pixi", "fetch", "sheldon"]
-    try:
-        mod.parse_only(["unknown"])
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("expected ValueError for invalid layer")
-    try:
-        mod.parse_only(["pi"])
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("expected ValueError for removed pi layer")
+from upgrade.adapters.pixi import parse_pixi_search_output  # noqa: E402
+from upgrade.adapters.sheldon import apply_sheldon  # noqa: E402
+from upgrade.cache import cache_path, invalidate_cache, save_cached_probes, state_fingerprint  # noqa: E402
+from upgrade.catalog import load_catalog, resolve_filters  # noqa: E402
+from upgrade.model import (  # noqa: E402
+    ApprovedOp,
+    LayerProbe,
+    classify_bump,
+    compare_versions,
+    diff_snapshots,
+    format_age,
+    is_newer_version,
+    parse_human_size,
+)
+from upgrade.runner import upgrade_lock  # noqa: E402
 
 
-def test_mise_friendly_names_and_parsers():
-    friendly = mod.load_mise_friendly_names({"HOME": "/nonexistent"})
-    assert friendly.get("aqua:cli/cli") == "gh", friendly
-    assert friendly.get("aqua:mvdan/sh") == "shfmt", friendly
-    assert friendly.get("github:xiaosq2000/dotfiles") == "dotfiles-cli", friendly
-    assert mod.short_mise_name("aqua:cli/cli", friendly) == "gh"
-    assert mod.short_mise_name("npm:@scope/custom-tool", friendly) == "custom-tool"
-    assert mod.short_mise_name("rust", friendly) == "rust"
-
-    ls_json = json.dumps({
-        "aqua:cli/cli": [
-            {"version": "2.82.0", "installed": True, "active": False},
-            {"version": "2.83.0", "installed": True, "active": True},
-        ],
-        "aqua:BurntSushi/ripgrep": [
-            {"version": "16.0.0", "installed": True, "active": True},
-        ],
-    })
-    parsed = mod.parse_mise_ls_json(ls_json, friendly)
-    assert parsed == {"gh": "2.83.0", "ripgrep": "16.0.0"}, parsed
-
-    outdated_json = json.dumps({
-        "aqua:cli/cli": {"name": "aqua:cli/cli", "current": "2.83.0", "latest": "2.84.0"},
-        "aqua:mvdan/sh": {"name": "aqua:mvdan/sh", "current": "3.11.0", "latest": "3.12.0"},
-    })
-    changes = mod.parse_mise_outdated_json(outdated_json, friendly)
-    assert [(c.name, c.old, c.new, c.kind) for c in changes] == [
-        ("gh", "2.83.0", "2.84.0", "available"),
-        ("shfmt", "3.11.0", "3.12.0", "available"),
-    ], changes
+def _write_exec(path: Path, body: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def test_toml_fallback_without_tomllib():
-    mise_toml_text = (ROOT / ".chezmoidata/mise.toml").read_text(encoding="utf-8")
-    parsed_fallback = mod._parse_simple_toml(mise_toml_text)
-    fallback_map = {
-        spec["tool"]: tool_id
-        for tool_id, spec in (parsed_fallback.get("mise") or {}).items()
-        if isinstance(spec, dict) and isinstance(spec.get("tool"), str)
+def _git_env() -> dict[str, str]:
+    return {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
     }
-    assert fallback_map.get("aqua:cli/cli") == "gh", fallback_map
-    assert fallback_map.get("aqua:mvdan/sh") == "shfmt", fallback_map
-    assert fallback_map.get("aqua:ip7z/7zip") == "7zip", fallback_map
-    assert fallback_map.get("github:xiaosq2000/dotfiles") == "dotfiles-cli", fallback_map
-    if mod.tomllib is not None:
-        stdlib_data = mod.tomllib.loads(mise_toml_text)
-        stdlib_map = {
-            spec["tool"]: tool_id
-            for tool_id, spec in (stdlib_data.get("mise") or {}).items()
-            if isinstance(spec, dict) and isinstance(spec.get("tool"), str)
-        }
-        assert fallback_map == stdlib_map
-
-    sample_lock = '''
-version = "0.8.5" # inline comment
-
-[[plugins]] # array entry
-name = "fzf-tab" # keep # inside comment out
-source_dir = "/opt/sheldon/repos/Aloxaf/fzf-tab"
-files = [
-    "/opt/sheldon/repos/Aloxaf/fzf-tab/fzf-tab.plugin.zsh",
-    "[[plugins]]",
-]
-
-[plugins.hooks]
-name = "decoy-inside-subtable"
-pre = """
-[[plugins]]
-name = "decoy-inside-multiline"
-source_dir = "/opt/decoy"
-"""
-
-[[plugins]]
-name = 'zsh-vi-mode'
-source_dir = '/opt/sheldon/repos/jeffreytse/zsh-vi-mode'
-single_line_triple = """ok"""
-
-[templates]
-source = """
-source "{{ file }}"
-"""
-'''
-    parsed_lock = mod._parse_simple_toml(sample_lock)
-    plugins = [(p["name"], p["source_dir"]) for p in parsed_lock["plugins"]]
-    assert plugins == [
-        ("fzf-tab", "/opt/sheldon/repos/Aloxaf/fzf-tab"),
-        ("zsh-vi-mode", "/opt/sheldon/repos/jeffreytse/zsh-vi-mode"),
-    ], plugins
-    if mod.tomllib is not None:
-        stdlib_lock = mod.tomllib.loads(sample_lock)
-        assert plugins == [(p["name"], p["source_dir"]) for p in stdlib_lock["plugins"]]
-
-    # Verify load_mise_friendly_names and _load_sheldon_plugins work with tomllib absent.
-    orig_tomllib = mod.tomllib
-    try:
-        mod.tomllib = None
-        friendly = mod.load_mise_friendly_names({"HOME": "/nonexistent"})
-        assert friendly == fallback_map
-        with tempfile.TemporaryDirectory(prefix="dotfiles-upgrade-toml-") as tmp:
-            fake_home = Path(tmp)
-            lock_path = fake_home / ".local/share/sheldon/plugins.lock"
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-            lock_path.write_text(sample_lock, encoding="utf-8")
-            loaded = mod._load_sheldon_plugins(fake_home)
-            assert loaded == [
-                ("fzf-tab", Path("/opt/sheldon/repos/Aloxaf/fzf-tab")),
-                ("zsh-vi-mode", Path("/opt/sheldon/repos/jeffreytse/zsh-vi-mode")),
-            ], loaded
-    finally:
-        mod.tomllib = orig_tomllib
 
 
-def test_pixi_parser():
-    sample = (
-        "\x1b[35mchezmoi\x1b[0m \x1b[2m2.74.2\x1b[0m\n"
-        "└── exposed       chezmoi\n\n"
-        "ffmpeg 9.1.0\n"
-        "└── exposed       ffmpeg, ffplay\n\n"
-        "multi\n"
-        "├── tool-a 1.2.0\n"
-        "└── exposed       tool-a\n"
+def _push_commit(work: Path, msg: str, content: str) -> str:
+    env = _git_env()
+    (work / "plugin.zsh").write_text(content, encoding="utf-8")
+    subprocess.run(["git", "-C", str(work), "add", "."], check=True, capture_output=True, env=env)
+    subprocess.run(["git", "-C", str(work), "commit", "-m", msg], check=True, capture_output=True, env=env)
+    subprocess.run(["git", "-C", str(work), "push", "origin", "main"], check=True, capture_output=True, env=env)
+    return subprocess.run(
+        ["git", "-C", str(work), "rev-parse", "HEAD"], check=True, capture_output=True, text=True, env=env
+    ).stdout.strip()
+
+
+def _make_git_plugin(
+    base: Path, name: str, *, detached: bool = False, advance_origin: bool = True
+) -> tuple[Path, Path, Path, str, str]:
+    """Create a bare origin repo + work clone + local checkout (optionally with an unpulled v2 commit)."""
+    origin = base / f"origin-{name}.git"
+    work = base / f"work-{name}"
+    local = base / "sheldon-repos" / name
+    env = _git_env()
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True, env=env)
+    subprocess.run(["git", "clone", str(origin), str(work)], check=True, capture_output=True, env=env)
+    (work / "plugin.zsh").write_text("# v1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(work), "add", "."], check=True, capture_output=True, env=env)
+    subprocess.run(["git", "-C", str(work), "commit", "-m", "v1"], check=True, capture_output=True, env=env)
+    subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, capture_output=True, env=env)
+    sha1 = subprocess.run(
+        ["git", "-C", str(work), "rev-parse", "HEAD"], check=True, capture_output=True, text=True, env=env
+    ).stdout.strip()
+
+    subprocess.run(["git", "clone", str(origin), str(local)], check=True, capture_output=True, env=env)
+    if detached:
+        subprocess.run(["git", "-C", str(local), "checkout", "--detach", sha1], check=True, capture_output=True, env=env)
+
+    sha2 = _push_commit(work, "v2", "# v2\n") if advance_origin else sha1
+    return origin, work, local, sha1, sha2
+
+
+def _make_sandbox(
+    tmp: Path,
+    *,
+    pixi_fail_json: bool = False,
+    detached_sheldon: bool = False,
+    beta_advance: bool = True,
+) -> tuple[dict[str, str], Path, dict[str, Path]]:
+    home = tmp / "home"
+    bin_dir = home / ".local/bin"
+    libexec = home / ".local/libexec/dotfiles"
+    cfg_dir = home / ".config/dotfiles"
+    data_dir = home / ".local/share"
+    state_dir = home / ".local/state/dotfiles"
+    cache_dir = home / ".cache"
+    log_file = tmp / "invocations.jsonl"
+
+    for d in (bin_dir, libexec, cfg_dir, data_dir, state_dir, cache_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Create two real local sheldon git plugins (alpha + beta)
+    _, alpha_work, alpha_dir, _, _ = _make_git_plugin(tmp, "alpha", detached=detached_sheldon, advance_origin=True)
+    _, beta_work, beta_dir, _, _ = _make_git_plugin(tmp, "beta", detached=False, advance_origin=beta_advance)
+
+    sheldon_lock = data_dir / "sheldon/plugins.lock"
+    sheldon_lock.parent.mkdir(parents=True, exist_ok=True)
+    sheldon_lock.write_text(
+        f'[[plugins]]\nname = "alpha"\ndir = "{alpha_dir}"\n\n'
+        f'[[plugins]]\nname = "beta"\ndir = "{beta_dir}"\n',
+        encoding="utf-8",
     )
-    parsed = mod.parse_pixi_global_list(sample)
-    assert parsed == {"chezmoi": "2.74.2", "ffmpeg": "9.1.0", "multi/tool-a": "1.2.0"}, parsed
 
-
-def test_doctor_issue_extraction():
-    ok_report = {"status": "ok", "checks": {"chezmoi": {"status": "ok"}}}
-    assert mod.extract_doctor_issues(ok_report) == []
-
-    mixed = {
-        "status": "error",
-        "checks": {
-            "chezmoi": {"status": "warn", "drifted_count": 2, "drifted": ["M .zshrc", "M .bashrc"]},
-            "reconcile": {"status": "warn", "issues": ["alma stale"]},
-            "secrets": {"status": "error", "issues": ["age key too open"]},
-            "toolchain": {"status": "ok", "issues": []},
+    reconcile_cfg = {
+        "schema_version": 1,
+        "machine": "testbox",
+        "upgrade_catalog": {
+            "schema_version": 1,
+            "mise_release_age": "1d",
+            "targets": [
+                {
+                    "layer": "mise",
+                    "id": "gh",
+                    "backend_id": "aqua:cli/cli",
+                    "kind": "cli",
+                    "policy": "latest",
+                    "requested": "latest",
+                    "aliases": ["aqua:cli/cli", "cli"],
+                    "description": "GitHub CLI",
+                },
+                {
+                    "layer": "mise",
+                    "id": "stylua",
+                    "backend_id": "aqua:JohnnyMorganz/StyLua",
+                    "kind": "cli",
+                    "policy": "latest",
+                    "requested": "latest",
+                    "aliases": ["StyLua"],
+                    "description": "Lua formatter",
+                },
+                {
+                    "layer": "mise",
+                    "id": "dotfiles-cli",
+                    "backend_id": "github:xiaosq2000/dotfiles",
+                    "kind": "cli",
+                    "policy": "exact",
+                    "requested": "0.13.1",
+                    "aliases": ["dotfiles"],
+                    "description": "Dotfiles CLI",
+                },
+                {
+                    "layer": "mise",
+                    "id": "sheldon",
+                    "backend_id": "aqua:rossmacarthur/sheldon",
+                    "kind": "cli",
+                    "policy": "latest",
+                    "requested": "latest",
+                    "aliases": [],
+                    "description": "Zsh plugin manager",
+                },
+                {
+                    "layer": "pixi",
+                    "id": "mise",
+                    "backend_id": "mise",
+                    "kind": "env",
+                    "policy": "latest",
+                    "requested": "*",
+                    "channels": ["conda-forge"],
+                    "git": False,
+                    "aliases": [],
+                    "description": "pixi global environment",
+                },
+                {
+                    "layer": "pixi",
+                    "id": "ffmpeg",
+                    "backend_id": "ffmpeg",
+                    "kind": "env",
+                    "policy": "latest",
+                    "requested": "*",
+                    "channels": ["conda-forge"],
+                    "git": False,
+                    "aliases": ["ffprobe"],
+                    "description": "pixi global environment",
+                },
+                {
+                    "layer": "pixi",
+                    "id": "git-tool",
+                    "backend_id": "git-tool",
+                    "kind": "env",
+                    "policy": "latest",
+                    "requested": "*",
+                    "channels": ["conda-forge"],
+                    "git": True,
+                    "aliases": [],
+                    "description": "git pixi global environment",
+                },
+                {
+                    "layer": "fetch",
+                    "id": "kitty",
+                    "backend_id": "kitty",
+                    "kind": "app",
+                    "policy": "latest",
+                    "requested": "latest",
+                    "aliases": ["kitten"],
+                    "description": "fetch app",
+                },
+                {
+                    "layer": "fetch",
+                    "id": "fira",
+                    "backend_id": "fira",
+                    "kind": "font",
+                    "policy": "latest",
+                    "requested": "latest",
+                    "aliases": [],
+                    "description": "fetch font",
+                },
+                {
+                    "layer": "sheldon",
+                    "id": "alpha",
+                    "backend_id": "alpha",
+                    "kind": "zsh",
+                    "policy": "latest",
+                    "requested": "HEAD",
+                    "aliases": [],
+                    "description": "alpha plugin",
+                },
+                {
+                    "layer": "sheldon",
+                    "id": "beta",
+                    "backend_id": "beta",
+                    "kind": "zsh",
+                    "policy": "latest",
+                    "requested": "HEAD",
+                    "aliases": [],
+                    "description": "beta plugin",
+                },
+            ],
+            "groups": {
+                "mise": {"description": "All mise items", "members": ["mise:gh", "mise:stylua", "mise:dotfiles-cli", "mise:sheldon"]},
+                "pixi": {"description": "All pixi items", "members": ["pixi:mise", "pixi:ffmpeg", "pixi:git-tool"]},
+                "fetch": {"description": "All fetch items", "members": ["fetch:kitty", "fetch:fira"]},
+                "sheldon": {"description": "All sheldon items", "members": ["sheldon:alpha", "sheldon:beta"]},
+                "fonts": {"description": "Fonts", "members": ["fetch:fira"]},
+                "agents": {"description": "Agents", "members": ["mise:gh", "fetch:kitty"]},
+            },
         },
     }
-    issues = mod.extract_doctor_issues(mixed)
-    assert ("warn", "chezmoi: 2 drifted/pending target(s): M .zshrc, M .bashrc") in issues, issues
-    assert ("warn", "reconcile: alma stale") in issues, issues
-    assert ("error", "secrets: age key too open") in issues, issues
+    (cfg_dir / "reconcile.json").write_text(json.dumps(reconcile_cfg, indent=2), encoding="utf-8")
 
-
-def test_traffic_proxy_helpers_and_protocols():
-    assert mod._format_bytes(0) == "0 B"
-    assert mod._format_bytes(512) == "512 B"
-    assert mod._format_bytes(2048) == "2.0 KB"
-    assert mod._format_bytes(5 * 1024 * 1024) == "5.0 MB"
-    assert mod._format_bytes(int(1.5 * 1024 * 1024 * 1024)) == "1.50 GB"
-
-    # no_proxy matching: wildcard, exact/subdomain, port, CIDR, IPv6.
-    assert mod._matches_no_proxy("github.com", 443, "*")
-    assert mod._matches_no_proxy("api.github.com", 443, ".github.com")
-    assert mod._matches_no_proxy("github.com", 443, ".github.com")
-    assert mod._matches_no_proxy("github.com", 443, "github.com:443")
-    assert not mod._matches_no_proxy("github.com", 80, "github.com:443")
-    assert mod._matches_no_proxy("10.1.2.3", 8080, "10.0.0.0/8")
-    assert not mod._matches_no_proxy("192.168.1.1", 8080, "10.0.0.0/8")
-    assert mod._matches_no_proxy("::1", 80, "[::1]:80")
-    assert not mod._matches_no_proxy("::1", 443, "[::1]:80")
-
-    # Upstream proxy parsing & resolution precedence.
-    p = mod._parse_proxy_url("http://alice:s%3Aecret@proxy.local:8080")
-    assert p is not None and p.scheme == "http" and p.host == "proxy.local" and p.port == 8080
-    assert p.username == "alice" and p.password == "s:ecret"
-    assert p.basic_auth_header() == "Basic " + base64.b64encode(b"alice:s:ecret").decode("ascii")
-
-    res = mod._resolve_upstream_proxy(
-        {"https_proxy": "http://h.local:7890", "all_proxy": "socks5://s.local:1080", "no_proxy": "internal.lan"},
-        "https",
-        "github.com",
-        443,
+    # Initial fetch lock
+    lock_file = state_dir / "downloads.lock.json"
+    lock_file.write_text(
+        json.dumps(
+            {
+                "resources": {
+                    "kitty": {"version": "v0.40.0", "sha256": "aaa111"},
+                    "fira": {"version": "v1.0", "sha256": "bbb222"},
+                }
+            }
+        ),
+        encoding="utf-8",
     )
-    assert res is not None and res.host == "h.local" and res.port == 7890
-    assert (
-        mod._resolve_upstream_proxy(
-            {"https_proxy": "http://h.local:7890", "no_proxy": "internal.lan"},
-            "https",
-            "pkg.internal.lan",
-            443,
+
+    # State file for fake mise versions
+    mise_state = tmp / "mise_versions.json"
+    mise_state.write_text(
+        json.dumps(
+            {
+                "aqua:cli/cli": "2.60.0",
+                "aqua:JohnnyMorganz/StyLua": "2.0.0",
+                "github:xiaosq2000/dotfiles": "0.13.1",
+                "aqua:unmanaged/extra": "1.0.0",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Fake mise
+    _write_exec(
+        bin_dir / "mise",
+        f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+LOG = Path({str(log_file)!r})
+STATE = Path({str(mise_state)!r})
+
+def log(argv):
+    with LOG.open("a") as fh:
+        fh.write(json.dumps({{
+            "tool": "mise",
+            "argv": argv,
+            "age": os.environ.get("MISE_MINIMUM_RELEASE_AGE"),
+            "batch": os.environ.get("DOTFILES_UPGRADE_BATCH"),
+        }}) + "\\n")
+
+args = sys.argv[1:]
+log(args)
+vers = json.loads(STATE.read_text())
+
+if args and args[0] == "ls":
+    if os.environ.get("TEST_MISE_LS_FAIL") == "1":
+        sys.exit(1)
+    out = {{k: [{{"version": v, "active": True}}] for k, v in vers.items()}}
+    print(json.dumps(out))
+    sys.exit(0)
+
+if args and args[0] == "outdated":
+    if os.environ.get("TEST_MISE_OUTDATED_FAIL") == "1":
+        sys.stderr.write("network error contacting registry\\n")
+        sys.exit(1)
+    if os.environ.get("TEST_MISE_UP_TO_DATE") == "1":
+        print("{{}}")
+        sys.exit(0)
+    is_bump = "--bump" in args
+    age0 = os.environ.get("MISE_MINIMUM_RELEASE_AGE") == "0"
+    explicit = [a for a in args[1:] if not a.startswith("-")]
+    out = {{}}
+    def want(k):
+        return not explicit or k in explicit
+    if want("aqua:cli/cli") and vers["aqua:cli/cli"] == "2.60.0":
+        out["aqua:cli/cli"] = {{"name": "aqua:cli/cli", "current": "2.60.0", "latest": "2.61.0", "requested": "latest"}}
+    if age0 and want("aqua:JohnnyMorganz/StyLua") and vers["aqua:JohnnyMorganz/StyLua"] == "2.0.0":
+        out["aqua:JohnnyMorganz/StyLua"] = {{"name": "aqua:JohnnyMorganz/StyLua", "current": "2.0.0", "latest": "2.1.0", "requested": "latest"}}
+    if is_bump and want("github:xiaosq2000/dotfiles"):
+        out["github:xiaosq2000/dotfiles"] = {{"name": "github:xiaosq2000/dotfiles", "current": "0.13.1", "latest": "0.14.0", "requested": "0.13.1"}}
+    # Unmanaged tool only appears if caller did not bound backends
+    if not explicit and vers.get("aqua:unmanaged/extra") == "1.0.0":
+        out["aqua:unmanaged/extra"] = {{"name": "aqua:unmanaged/extra", "current": "1.0.0", "latest": "2.0.0", "requested": "latest"}}
+    print(json.dumps(out))
+    sys.exit(0)
+
+if args and args[0] == "upgrade":
+    targets = [a for a in args[1:] if not a.startswith("-")]
+    for t in targets:
+        if t == "aqua:cli/cli":
+            vers[t] = "2.61.0"
+        elif t == "aqua:JohnnyMorganz/StyLua":
+            vers[t] = "2.1.0"
+    STATE.write_text(json.dumps(vers))
+    sys.exit(0)
+
+if args and args[0] == "reshim":
+    sys.exit(0)
+
+sys.exit(0)
+""",
+    )
+
+    # Fake pixi
+    pixi_state = tmp / "pixi_versions.json"
+    pixi_state.write_text(
+        json.dumps({"mise": "2026.1.0", "ffmpeg": "7.0.0", "git-tool": "0.1.0", "stray-env": "1.0.0"}),
+        encoding="utf-8",
+    )
+    _write_exec(
+        bin_dir / "pixi",
+        f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+LOG = Path({str(log_file)!r})
+STATE = Path({str(pixi_state)!r})
+FAIL_JSON = {pixi_fail_json!r}
+
+args = sys.argv[1:]
+with LOG.open("a") as fh:
+    fh.write(json.dumps({{"tool": "pixi", "argv": args, "batch": os.environ.get("DOTFILES_UPGRADE_BATCH")}}) + "\\n")
+
+vers = json.loads(STATE.read_text())
+
+if args[:3] == ["global", "list", "--json"]:
+    if FAIL_JSON:
+        sys.stderr.write("error: unexpected argument '--json'\\n")
+        sys.exit(2)
+    out = {{"envs": {{k: {{"dependencies": {{k: v}}}} for k, v in vers.items()}}}}
+    print(json.dumps(out))
+    sys.exit(0)
+
+if args[:2] == ["info", "--json"]:
+    if FAIL_JSON:
+        sys.exit(2)
+    print(json.dumps({{"platform": "linux-64"}}))
+    sys.exit(0)
+
+if args and args[0] == "search":
+    pkg = args[1]
+    if os.environ.get("TEST_PIXI_FAIL_PKG") == pkg:
+        sys.stderr.write("network timeout\\n")
+        sys.exit(1)
+    if os.environ.get("TEST_PIXI_UP_TO_DATE") == "1":
+        print(f"Package   {{pkg}}\\nVersion   {{vers.get(pkg, '1.0.0')}}\\nSize      1.2 MiB\\n")
+        sys.exit(0)
+    nxt = "2026.2.0" if pkg == "mise" else ("7.1.0" if pkg == "ffmpeg" else "2.0.0")
+    print(f'''Package   {{pkg}}
+Version   {{nxt}}
+Size      12.5 MiB
+Timestamp 2026-01-10 12:00:00 UTC
+
+Other Versions (5)
+Version   Build
+1.0.0     h1234
+''')
+    sys.exit(0)
+
+if args[:2] == ["global", "update"]:
+    targets = args[2:]
+    for t in targets:
+        if t == "mise":
+            vers[t] = "2026.2.0"
+        elif t == "ffmpeg":
+            vers[t] = "7.1.0"
+        elif t == "git-tool":
+            vers[t] = "0.2.0"
+    STATE.write_text(json.dumps(vers))
+    sys.exit(0)
+sys.exit(0)
+""",
+    )
+
+    # Fake dotfiles-fetch
+    _write_exec(
+        libexec / "dotfiles-fetch",
+        f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+LOG = Path({str(log_file)!r})
+LOCK = Path({str(lock_file)!r})
+
+args = sys.argv[1:]
+with LOG.open("a") as fh:
+    fh.write(json.dumps({{"tool": "dotfiles-fetch", "argv": args, "batch": os.environ.get("DOTFILES_UPGRADE_BATCH")}}) + "\\n")
+
+if args and args[0] == "outdated":
+    ids = [a for a in args[1:] if not a.startswith("-")]
+    lock = json.loads(LOCK.read_text())["resources"]
+    items = []
+    errors = []
+    if os.environ.get("TEST_FETCH_UP_TO_DATE") != "1":
+        if (not ids or "kitty" in ids) and lock["kitty"]["version"] == "v0.40.0":
+            items.append({{
+                "id": "kitty",
+                "current": "v0.40.0",
+                "latest": "v0.41.0",
+                "pinned": None,
+                "status": "outdated",
+                "kind": "app",
+                "size": 52428800,
+                "published_at": "2026-01-15T12:00:00Z",
+                "release_url": "https://github.com/kovidgoyal/kitty/releases/tag/v0.41.0",
+            }})
+        if (not ids or "fira" in ids) and os.environ.get("TEST_FETCH_FAIL_FIRA") == "1":
+            errors.append({{"id": "fira", "error": "HTTP 503"}})
+    payload = {{"checked": len(ids) if ids else 2, "failed": len(errors), "items": items, "errors": errors}}
+    print(json.dumps(payload))
+    sys.exit(1 if errors else 0)
+
+if args and args[0] == "update":
+    ids = args[1:]
+    lock = json.loads(LOCK.read_text())
+    if os.environ.get("TEST_FETCH_NOOP_UPDATE") == "1":
+        # Validator-only backfill (etag changed, version & sha256 identical) -> still a true no-op!
+        for i in ids:
+            if i == "kitty":
+                lock["resources"]["kitty"]["etag"] = '"etag-v1"'
+        LOCK.write_text(json.dumps(lock))
+        sys.exit(0)
+    reinstall_sha = os.environ.get("TEST_FETCH_SAME_VERSION_REINSTALL")
+    if reinstall_sha:
+        # Same version, changed archive sha256 -> MUST trigger reconcile!
+        for i in ids:
+            if i == "kitty":
+                lock["resources"]["kitty"]["sha256"] = f"reinstalled-{{reinstall_sha}}"
+        LOCK.write_text(json.dumps(lock))
+        sys.exit(0)
+    for i in ids:
+        if i == "kitty":
+            lock["resources"]["kitty"]["version"] = "v0.41.0"
+            lock["resources"]["kitty"]["sha256"] = "ddd444"
+    LOCK.write_text(json.dumps(lock))
+    sys.exit(0)
+sys.exit(0)
+""",
+    )
+
+    # Fake sheldon
+    _write_exec(
+        bin_dir / "sheldon",
+        f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+LOG = Path({str(log_file)!r})
+args = sys.argv[1:]
+with LOG.open("a") as fh:
+    fh.write(json.dumps({{"tool": "sheldon", "argv": args, "batch": os.environ.get("DOTFILES_UPGRADE_BATCH")}}) + "\\n")
+sys.exit(0)
+""",
+    )
+
+    # STRICT fake dotfiles-reconcile enforcing production `--trigger upgrade --layers <csv> --json` contract!
+    _write_exec(
+        libexec / "dotfiles-reconcile",
+        f"""#!/usr/bin/env python3
+import argparse, json, os, sys
+from pathlib import Path
+
+LOG = Path({str(log_file)!r})
+args = sys.argv[1:]
+with LOG.open("a") as fh:
+    fh.write(json.dumps({{
+        "tool": "dotfiles-reconcile",
+        "argv": args,
+        "batch": os.environ.get("DOTFILES_UPGRADE_BATCH"),
+    }}) + "\\n")
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--trigger", required=True, choices=("upgrade",))
+parser.add_argument("--layers", required=True)
+parser.add_argument("--json", action="store_true")
+parsed = parser.parse_args(args)
+
+mode = os.environ.get("TEST_RECONCILE_MODE", "ok")
+if mode == "fail":
+    print(json.dumps({{"status": "error", "trigger": parsed.trigger, "domains": {{}}, "actions": []}}))
+    sys.exit(1)
+if mode == "deferred":
+    print(json.dumps({{
+        "status": "deferred",
+        "trigger": parsed.trigger,
+        "domains": {{"integrations": {{"status": "deferred", "summary": "zotero running", "actions": [], "issues": []}}}},
+        "actions": [],
+    }}))
+    sys.exit(0)
+if mode == "empty_json":
+    print(json.dumps({{}}))
+    sys.exit(0)
+print(json.dumps({{
+    "status": "ok",
+    "trigger": parsed.trigger,
+    "domains": {{"integrations": {{"status": "ok", "summary": "synced", "actions": ["herdr refreshed"], "issues": []}}}},
+    "actions": ["herdr refreshed"],
+}}))
+sys.exit(0)
+""",
+    )
+
+    # Fake dotfiles CLI (doctor)
+    _write_exec(
+        bin_dir / "dotfiles",
+        f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+LOG = Path({str(log_file)!r})
+args = sys.argv[1:]
+with LOG.open("a") as fh:
+    fh.write(json.dumps({{
+        "tool": "dotfiles",
+        "argv": args,
+        "batch": os.environ.get("DOTFILES_UPGRADE_BATCH"),
+    }}) + "\\n")
+mode = os.environ.get("TEST_DOCTOR_MODE", "ok")
+if mode == "warn":
+    print(json.dumps({{"status": "warn", "issues": [{{"severity": "warn", "message": "sample warning"}}]}}))
+    sys.exit(0)
+if mode == "error":
+    print(json.dumps({{"status": "error", "issues": [{{"severity": "error", "message": "sample error"}}]}}))
+    sys.exit(1)
+print(json.dumps({{"status": "ok", "issues": []}}))
+sys.exit(0)
+""",
+    )
+
+    # Fake sbc (supports optional mid-run reconcile.json mutation hook for cache-interleaving tests)
+    _write_exec(
+        bin_dir / "sbc",
+        """#!/usr/bin/env python3
+import os, shutil, sys
+from pathlib import Path
+
+if sys.argv[1:] == ["route"]:
+    swap_src = os.environ.get("TEST_SBC_SWAP_RECONCILE_SRC")
+    swap_dst = os.environ.get("TEST_SBC_SWAP_RECONCILE_DST")
+    if swap_src and swap_dst and Path(swap_src).is_file():
+        shutil.copyfile(swap_src, swap_dst)
+    print(os.environ.get("TEST_SBC_ROUTE", "ai-only"))
+    sys.exit(0)
+sys.exit(0)
+""",
+    )
+
+    env = {
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_DATA_HOME": str(data_dir),
+        "XDG_STATE_HOME": str(home / ".local/state"),
+        "XDG_CACHE_HOME": str(cache_dir),
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "DOTFILES_UPGRADE_GITHUB_API": "off",
+        "DOTFILES_UPGRADE_CACHE_TTL": "300",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    paths = {
+        "alpha_work": alpha_work,
+        "alpha_dir": alpha_dir,
+        "beta_work": beta_work,
+        "beta_dir": beta_dir,
+        "reconcile_json": cfg_dir / "reconcile.json",
+    }
+    return env, log_file, paths
+
+
+def _read_log(log_file: Path) -> list[dict]:
+    if not log_file.is_file():
+        return []
+    return [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _run(args: list[str], env: dict[str, str], stdin_text: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(SCRIPT)] + args,
+        env=env,
+        input=stdin_text,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def test_unit_helpers() -> None:
+    assert is_newer_version("1.0.0-rc.9", "1.0.0-rc.10")
+    assert is_newer_version("1.0.0-rc.1", "1.0.0")
+    assert not is_newer_version("1.0.0", "1.0.0-rc.1")
+    assert compare_versions("2.0", "2.0") == 0
+    assert classify_bump("1.2.3", "2.0.0") == "major"
+    assert classify_bump("1.2.3", "1.3.0") == "minor"
+    assert classify_bump("1.2.3", "1.2.4") == "patch"
+    assert classify_bump("abcdef1", "1234567") == "git"
+    assert parse_human_size("67.7 MiB") == round(67.7 * 1024 * 1024)
+    assert format_age("2020-01-01T00:00:00Z") is not None
+    assert diff_snapshots(None, {"a": "1"}) is None
+    assert diff_snapshots({"a": "1"}, None) is None
+    parsed = parse_pixi_search_output(
+        "Package   git\nVersion   2.48.0\nSize      10 MiB\n\nOther Versions (12)\nVersion   Build\n1.0.0     h0\n"
+    )
+    assert parsed["version"] == "2.48.0", parsed
+    assert parsed["size_bytes"] == 10 * 1024 * 1024, parsed
+
+
+def test_catalog_and_authoritative_bounds() -> None:
+    """P0 (#4): Authoritative compiled catalog strictly bounds scope (empty container & stray lock plugins)."""
+    with tempfile.TemporaryDirectory() as td:
+        env, log_file, paths = _make_sandbox(Path(td))
+        cat = load_catalog(env)
+        assert cat.authoritative is True
+        assert cat.mise_release_age == "1d"
+
+        # Bare `mise` -> pixi:mise with @mise hint
+        f1 = resolve_filters(["mise"], [], None, cat)
+        assert f1.layers == ["pixi"] and f1.include["pixi"] == {"mise"}
+        assert any("@mise" in n for n in f1.notices), f1.notices
+
+        # @agents + -x kitty
+        f2 = resolve_filters(["@agents"], ["kitty"], None, cat)
+        assert f2.layers == ["mise"] and f2.include["mise"] == {"gh"}
+
+        # Aliases (`ffprobe` -> pixi:ffmpeg, `kitten` -> fetch:kitty)
+        f3 = resolve_filters(["ffprobe", "kitten"], [], None, cat)
+        assert f3.include == {"pixi": {"ffmpeg"}, "fetch": {"kitty"}}
+
+        # Unknown target suggests close match
+        try:
+            resolve_filters(["kittyy"], [], None, cat)
+            raise AssertionError("expected ValueError")
+        except ValueError as exc:
+            assert "kitty" in str(exc)
+
+        # Stray lock-only sheldon plugin (`beta` in plugins.lock, NOT in compiled catalog) MUST NOT be enrolled!
+        rec = json.loads(paths["reconcile_json"].read_text())
+        rec["upgrade_catalog"]["targets"] = [
+            t for t in rec["upgrade_catalog"]["targets"] if not (t["layer"] == "sheldon" and t["id"] == "beta")
+        ]
+        rec["upgrade_catalog"]["groups"]["sheldon"]["members"] = ["sheldon:alpha"]
+        paths["reconcile_json"].write_text(json.dumps(rec))
+        cat_trimmed = load_catalog(env)
+        assert ("sheldon", "beta") not in cat_trimmed.entries
+        # `--only sheldon -x @sheldon` MUST exclude all sheldon targets (beta never leaks!)
+        try:
+            resolve_filters([], ["@sheldon"], ["sheldon"], cat_trimmed)
+            raise AssertionError("expected ValueError: all targets excluded")
+        except ValueError as exc:
+            assert "excluded" in str(exc)
+
+        # Empty authoritative catalog (e.g. `container`) with populated backends -> 0 updates, 0 mutations!
+        rec["upgrade_catalog"]["targets"] = []
+        rec["upgrade_catalog"]["groups"] = {}
+        paths["reconcile_json"].write_text(json.dumps(rec))
+        log_file.unlink(missing_ok=True)
+        empty_res = _run(["--yes", "--refresh", "--no-doctor", "--json"], env)
+        assert empty_res.returncode == 0, empty_res.stderr
+        empty_data = json.loads(empty_res.stdout)
+        assert empty_data["status"] == "noop"
+        assert empty_data["results"] == []
+        assert _read_log(log_file) == [], f"empty container catalog must not touch backends: {_read_log(log_file)}"
+
+
+def test_cli_validation_and_option_terminator() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        env, log_file, _ = _make_sandbox(Path(td))
+        assert _run(["-i", "-y"], env).returncode == 2
+        assert _run(["--json", "-v", "--dry-run"], env).returncode == 2
+        assert _run(["--json"], env).returncode == 2
+        # `-- --yes` MUST remain a positional target (unknown target), NEVER auto-approve!
+        pos_yes = _run(["--", "--yes"], env)
+        assert pos_yes.returncode == 2, pos_yes.stderr
+        assert "unknown target" in pos_yes.stderr.lower()
+        assert not any(e["argv"][:1] == ["upgrade"] for e in _read_log(log_file))
+
+        # Intermixed flags + positional targets work (`gh -x @fonts kitty`)
+        res = _run(["gh", "-x", "@fonts", "kitty", "--dry-run", "--json"], env)
+        assert res.returncode == 0, res.stderr
+        data = json.loads(res.stdout)
+        assert data["filter"]["layers"] == ["mise", "fetch"]
+        lt = _run(["--list-targets", "--json"], env)
+        assert lt.returncode == 0
+        assert "agents" in json.loads(lt.stdout)["groups"]
+
+
+def test_cooldown_partitioning_and_production_reconcile_contract() -> None:
+    """P0 + P1 (#7): cooldown batch isolation + strict production `--trigger upgrade --layers` contract."""
+    with tempfile.TemporaryDirectory() as td:
+        env, log_file, _ = _make_sandbox(Path(td))
+        cmds = json.dumps({"cmd": "apply", "keys": ["mise:gh", "mise:stylua"]}) + "\n"
+        res = _run(["--only", "mise", "--protocol", "ndjson", "--no-doctor"], env, stdin_text=cmds)
+        assert res.returncode == 0, res.stderr
+        events = [json.loads(ln) for ln in res.stdout.splitlines() if ln.strip()]
+        assert any(e["event"] == "finished" and e["exit_code"] == 0 for e in events), events
+
+        logs = _read_log(log_file)
+        mise_upgrades = [e for e in logs if e["tool"] == "mise" and e["argv"][:1] == ["upgrade"]]
+        assert len(mise_upgrades) == 2, f"expected 2 partitioned mise upgrades, got {mise_upgrades}"
+        normal_call = [c for c in mise_upgrades if "aqua:cli/cli" in c["argv"]][0]
+        cd_call = [c for c in mise_upgrades if "aqua:JohnnyMorganz/StyLua" in c["argv"]][0]
+        assert normal_call["age"] != "0", f"normal call leaked cooldown bypass: {normal_call}"
+        assert cd_call["age"] == "0", f"cooldown call missing MISE_MINIMUM_RELEASE_AGE=0: {cd_call}"
+        assert normal_call["batch"] == "1" and cd_call["batch"] == "1"
+
+        # Verify strict production `dotfiles-reconcile --trigger upgrade --layers mise --json`
+        rec_calls = [e for e in logs if e["tool"] == "dotfiles-reconcile"]
+        assert len(rec_calls) == 1
+        assert rec_calls[0]["argv"] == ["--trigger", "upgrade", "--layers", "mise", "--json"], rec_calls
+        assert rec_calls[0]["batch"] is None
+        assert not (Path(env["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json").exists()
+
+
+def test_pixi_fallback_preserves_exclusions_and_rolling_opt_in() -> None:
+    """P0 + P1 (#10): pixi fallback preserves exclusions AND never auto-selects git/rolling envs."""
+    with tempfile.TemporaryDirectory() as td:
+        env, log_file, _ = _make_sandbox(Path(td), pixi_fail_json=True)
+        # Ordinary --yes with -x ffmpeg: MUST update ONLY `mise`, NEVER `ffmpeg` or `git-tool`!
+        res = _run(["--only", "pixi", "-x", "ffmpeg", "--yes", "--no-doctor", "--json"], env)
+        assert res.returncode == 0, res.stderr
+        data = json.loads(res.stdout)
+        pixi_items = {it["id"]: it for it in data["probes"]["pixi"]["items"]}
+        assert set(pixi_items) == {"mise", "git-tool"}, pixi_items
+        assert pixi_items["mise"]["default_selected"] is True
+        assert pixi_items["git-tool"]["status"] == "rolling" and pixi_items["git-tool"]["default_selected"] is False
+
+        updates = [e for e in _read_log(log_file) if e["tool"] == "pixi" and e["argv"][:2] == ["global", "update"]]
+        assert len(updates) == 1 and updates[0]["argv"] == ["global", "update", "mise"], updates
+
+        # With --check-rolling, git-tool IS selected
+        log_file.unlink(missing_ok=True)
+        res2 = _run(["--only", "pixi", "-x", "ffmpeg", "--check-rolling", "--refresh", "--yes", "--no-doctor", "--json"], env)
+        assert res2.returncode == 0, res2.stderr
+        updates2 = [e for e in _read_log(log_file) if e["tool"] == "pixi" and e["argv"][:2] == ["global", "update"]]
+        assert updates2[0]["argv"] == ["global", "update", "git-tool", "mise"], updates2
+
+
+def test_sheldon_never_widens_and_pins_planned_commit() -> None:
+    """P0 (#3) & P1 (#6): Sheldon never calls `lock --update`, works on detached HEAD, refuses stale commits."""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        # alpha has v2 waiting (detached HEAD); beta starts up-to-date!
+        env, log_file, paths = _make_sandbox(tmp, detached_sheldon=True, beta_advance=False)
+
+        # Start NDJSON session on UNFILTERED `--only sheldon`: probe sees ONLY alpha outdated.
+        # Now push a brand-new commit to beta BEFORE approving alpha!
+        # Even though alpha == 100% of probed outdated items, beta MUST NOT be updated!
+        proc = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "--only", "sheldon", "--protocol", "ndjson", "--no-doctor"],
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         )
-        is None
-    )
+        assert proc.stdin and proc.stdout
+        plan_event = None
+        for line in proc.stdout:
+            ev = json.loads(line)
+            if ev["event"] == "plan_ready":
+                plan_event = ev
+                break
+        assert plan_event is not None and [it["id"] for it in plan_event["items"]] == ["alpha"], plan_event
 
-    # Local origin HTTP server (fixed-length, chunked, HEAD, 304, POST echo).
-    payload_fixed = b"A" * 4096
-    payload_chunked_parts = [b"hello-", b"chunked-" * 128, b"done"]
+        beta_before = subprocess.check_output(["git", "-C", str(paths["beta_dir"]), "rev-parse", "HEAD"], text=True).strip()
+        _push_commit(paths["beta_work"], "v2-unapproved", "# unapproved\n")
 
-    class OriginHandler(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
+        proc.stdin.write(json.dumps({"cmd": "apply", "keys": ["sheldon:alpha"]}) + "\n")
+        proc.stdin.flush()
+        proc.stdin.close()
+        out_rest = proc.stdout.read()
+        rc = proc.wait(timeout=15)
+        assert rc == 0, out_rest
 
-        def log_message(self, _fmt, *_args):
-            pass
+        beta_after = subprocess.check_output(["git", "-C", str(paths["beta_dir"]), "rev-parse", "HEAD"], text=True).strip()
+        assert beta_after == beta_before, "unapproved beta was modified by whole-layer sheldon update!"
+        sh_calls = [e["argv"] for e in _read_log(log_file) if e["tool"] == "sheldon"]
+        assert sh_calls == [["--non-interactive", "lock"]], sh_calls
 
-        def do_GET(self):
-            if self.path == "/fixed":
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(payload_fixed)))
-                self.end_headers()
-                self.wfile.write(payload_fixed)
-            elif self.path == "/chunked":
-                self.send_response(200)
-                self.send_header("Transfer-Encoding", "chunked")
-                self.end_headers()
-                for part in payload_chunked_parts:
-                    self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
-                self.wfile.write(b"0\r\n\r\n")
-            elif self.path == "/not-modified":
-                self.send_response(304)
-                self.end_headers()
-            else:
-                self.send_response(404)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
+        # Stale plan test (#6): probe beta (now at v2), then push v3 to beta's origin BEFORE applying v2 -> MUST REFUSE!
+        proc2 = subprocess.Popen(
+            [sys.executable, str(SCRIPT), "sheldon:beta", "--refresh", "--protocol", "ndjson", "--no-doctor"],
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc2.stdin and proc2.stdout
+        for line in proc2.stdout:
+            if json.loads(line)["event"] == "plan_ready":
+                break
+        _push_commit(paths["beta_work"], "v3-stale", "# stale\n")
+        proc2.stdin.write(json.dumps({"cmd": "apply", "keys": ["sheldon:beta"]}) + "\n")
+        proc2.stdin.flush()
+        proc2.stdin.close()
+        evs2 = [json.loads(ln) for ln in proc2.stdout.read().splitlines() if ln.strip()]
+        rc2 = proc2.wait(timeout=15)
+        assert rc2 == 1, evs2
+        assert any("stale plan" in e.get("error_output", "") for e in evs2 if e["event"] == "layer_done"), evs2
+        assert (
+            subprocess.check_output(["git", "-C", str(paths["beta_dir"]), "rev-parse", "HEAD"], text=True).strip()
+            == beta_before
+        ), "stale plan silently advanced beta!"
 
-        def do_HEAD(self):
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(payload_fixed)))
-            self.end_headers()
+        # Missing checkout refuses unscoped `sheldon lock --update`
+        shutil.rmtree(paths["beta_dir"])
+        cat = load_catalog(env)
+        log_file.unlink(missing_ok=True)
+        apply_res = apply_sheldon(env, cat, [ApprovedOp(layer="sheldon", id="beta", backend_id="beta")])
+        assert apply_res.status == "error" and apply_res.failed_keys == ["sheldon:beta"]
+        assert _read_log(log_file) == []
 
-        def do_POST(self):
-            length = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(length)
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
 
-    # Local TCP echo-and-push server for CONNECT tunnel tests.
-    tunnel_banner = b"Z" * 8192
+def test_noop_deferred_reconcile_fail_closed_marker_and_lock() -> None:
+    """P0 + P1 (#7, #8): no-op never reconciles; deferred keeps marker; symlinked marker fails closed; lock excludes."""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        env, log_file, _ = _make_sandbox(tmp)
 
-    class TunnelTargetHandler(socketserver.BaseRequestHandler):
-        def handle(self):
-            req = self.request.recv(1024)
-            if req:
-                self.request.sendall(tunnel_banner)
+        # 1. Non-interactive EOF aborts with exit 1 & ZERO mutations
+        assert _run(["--only", "mise"], env, stdin_text="").returncode == 1
+        assert not any(e["argv"][:1] == ["upgrade"] for e in _read_log(log_file))
+        assert not any(e["tool"] == "dotfiles-reconcile" for e in _read_log(log_file))
 
-    class _ReuseThreadingTCPServer(socketserver.ThreadingTCPServer):
-        allow_reuse_address = True
-        daemon_threads = True
+        # 2. Confirmed no-change fetch update (validator-only etag backfill) does NOT trigger mutating reconcile
+        log_file.unlink(missing_ok=True)
+        noop_fetch = _run(["fetch:kitty", "--yes", "--refresh", "--no-doctor"], {**env, "TEST_FETCH_NOOP_UPDATE": "1"})
+        assert noop_fetch.returncode == 0
+        assert not any(e["tool"] == "dotfiles-reconcile" for e in _read_log(log_file)), _read_log(log_file)
+        assert not (Path(env["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json").exists()
 
-    origin_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OriginHandler)
-    origin_port = origin_srv.server_address[1]
-    threading.Thread(target=origin_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        # 2b. Same-version fetch payload reinstall (sha256 changed, version unchanged) MUST trigger reconcile!
+        log_file.unlink(missing_ok=True)
+        reinstall_fetch = _run(
+            ["fetch:kitty", "--yes", "--refresh", "--no-doctor"],
+            {**env, "TEST_FETCH_SAME_VERSION_REINSTALL": "1"},
+        )
+        assert reinstall_fetch.returncode == 0, reinstall_fetch.stderr
+        rec_after_reinstall = [e for e in _read_log(log_file) if e["tool"] == "dotfiles-reconcile"]
+        assert len(rec_after_reinstall) == 1 and rec_after_reinstall[0]["argv"] == [
+            "--trigger",
+            "upgrade",
+            "--layers",
+            "fetch",
+            "--json",
+        ], rec_after_reinstall
 
-    tunnel_srv = _ReuseThreadingTCPServer(("127.0.0.1", 0), TunnelTargetHandler)
-    tunnel_port = tunnel_srv.server_address[1]
-    threading.Thread(target=tunnel_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        # 3. Deferred reconcile (exit 0, status="deferred") KEEPS upgrade-pending.json intact (both normal & `-v`)!
+        marker = Path(env["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json"
+        def_res = _run(
+            ["mise:gh", "--yes", "--refresh", "--no-doctor", "--json"],
+            {**env, "TEST_RECONCILE_MODE": "deferred"},
+        )
+        assert def_res.returncode == 0, def_res.stderr
+        def_data = json.loads(def_res.stdout)
+        assert def_data["reconcile"]["status"] == "deferred"
+        assert marker.is_file() and "mise" in json.loads(marker.read_text())["layers"]
 
-    # Mock upstream HTTP proxy recording requests & auth headers.
-    upstream_http_log = []
+        # 3b. Verbose mode (`-v`) MUST ALSO preserve deferred status and keep `upgrade-pending.json`!
+        marker.unlink(missing_ok=True)
+        def_v = _run(
+            ["fetch:kitty", "--yes", "--refresh", "--no-doctor", "-v"],
+            {**env, "TEST_RECONCILE_MODE": "deferred", "TEST_FETCH_SAME_VERSION_REINSTALL": "2"},
+        )
+        assert def_v.returncode == 0, def_v.stderr
+        assert marker.is_file() and "fetch" in json.loads(marker.read_text())["layers"], (
+            "verbose mode lost deferred reconcile status and deleted upgrade-pending.json!"
+        )
 
-    class MockUpstreamHttpProxy(socketserver.BaseRequestHandler):
-        def handle(self):
-            raw_head, leftover = mod._read_http_head(self.request)
-            if not raw_head:
-                return
-            start, hdrs = mod._parse_header_lines(raw_head)
-            method, target, version = start.split(" ", 2)
-            auth = dict((k.lower(), v) for k, v in hdrs).get("proxy-authorization")
-            upstream_http_log.append({"method": method, "target": target, "auth": auth})
-            if method == "CONNECT":
-                host, port = mod._parse_host_port(target, 443)
-                dst = socket.create_connection((host, port), timeout=5.0)
-                try:
-                    self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    if leftover:
-                        dst.sendall(leftover)
-                    mod._relay_bidirectional(self.request, dst, None, None)
-                finally:
-                    dst.close()
-            else:
-                parsed = mod.urllib.parse.urlsplit(target)
-                dst = socket.create_connection((parsed.hostname, parsed.port or 80), timeout=5.0)
-                try:
-                    path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-                    out_hdrs = [f"{method} {path} {version}"]
-                    for k, v in hdrs:
-                        if k.lower() not in ("proxy-authorization", "proxy-connection", "connection"):
-                            out_hdrs.append(f"{k}: {v}")
-                    out_hdrs.append("Connection: close")
-                    dst.sendall(("\r\n".join(out_hdrs) + "\r\n\r\n").encode("iso-8859-1"))
-                    if leftover:
-                        dst.sendall(leftover)
-                    while True:
-                        chunk = dst.recv(65536)
-                        if not chunk:
-                            break
-                        self.request.sendall(chunk)
-                finally:
-                    dst.close()
+        # 3c. Missing/unrecognized reconcile status (`{}` with exit 0) MUST stay `warn` & keep `upgrade-pending.json`!
+        marker.unlink(missing_ok=True)
+        empty_rec = _run(
+            ["fetch:kitty", "--yes", "--refresh", "--no-doctor", "--json"],
+            {**env, "TEST_RECONCILE_MODE": "empty_json", "TEST_FETCH_SAME_VERSION_REINSTALL": "3"},
+        )
+        assert empty_rec.returncode == 0, empty_rec.stderr
+        assert json.loads(empty_rec.stdout)["reconcile"]["status"] == "warn"
+        assert marker.is_file() and "fetch" in json.loads(marker.read_text())["layers"], (
+            "unconfirmed `{}` reconcile JSON cleared upgrade-pending.json!"
+        )
 
-    up_http_srv = _ReuseThreadingTCPServer(("127.0.0.1", 0), MockUpstreamHttpProxy)
-    up_http_port = up_http_srv.server_address[1]
-    threading.Thread(target=up_http_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        # 4. Fail-closed breadcrumb (#8a): symlinked upgrade-pending.json MUST block mutation BEFORE calling mise!
+        marker.unlink(missing_ok=True)
+        victim = tmp / "victim.txt"
+        victim.write_text("SAFE\n")
+        marker.symlink_to(victim)
+        log_file.unlink(missing_ok=True)
+        bad_res = _run(["fetch:kitty", "--yes", "--refresh", "--no-doctor"], env)
+        assert bad_res.returncode == 1
+        assert victim.read_text() == "SAFE\n"
+        assert not any(e["tool"] == "dotfiles-fetch" and e["argv"][:1] == ["update"] for e in _read_log(log_file))
+        marker.unlink()
 
-    # Mock upstream SOCKS5 proxy supporting no-auth and RFC 1929 username/password auth.
-    socks5_log = []
-
-    class MockSocks5Proxy(socketserver.BaseRequestHandler):
-        def handle(self):
-            ver, nmethods = mod._read_exact(self.request, 2)
-            assert ver == 5
-            methods = list(mod._read_exact(self.request, nmethods))
-            authed_user = None
-            if 2 in methods:
-                self.request.sendall(b"\x05\x02")
-                _aver, ulen = mod._read_exact(self.request, 2)
-                user = mod._read_exact(self.request, ulen).decode("utf-8")
-                plen = mod._read_exact(self.request, 1)[0]
-                pwd = mod._read_exact(self.request, plen).decode("utf-8")
-                authed_user = f"{user}:{pwd}"
-                self.request.sendall(b"\x01\x00")
-            else:
-                self.request.sendall(b"\x05\x00")
-            ver, cmd, _rsv, atyp = mod._read_exact(self.request, 4)
-            assert ver == 5 and cmd == 1
-            if atyp == 1:
-                host = socket.inet_ntoa(mod._read_exact(self.request, 4))
-            elif atyp == 3:
-                dlen = mod._read_exact(self.request, 1)[0]
-                host = mod._read_exact(self.request, dlen).decode("utf-8")
-            else:
-                host = socket.inet_ntop(socket.AF_INET6, mod._read_exact(self.request, 16))
-            port = struct.unpack("!H", mod._read_exact(self.request, 2))[0]
-            socks5_log.append({"host": host, "port": port, "auth": authed_user})
-            dst = socket.create_connection((host, port), timeout=5.0)
-            try:
-                self.request.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
-                mod._relay_bidirectional(self.request, dst, None, None)
-            finally:
-                dst.close()
-
-    socks_srv = _ReuseThreadingTCPServer(("127.0.0.1", 0), MockSocks5Proxy)
-    socks_port = socks_srv.server_address[1]
-    threading.Thread(target=socks_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-
-    try:
-        # 1. Direct mode: fixed GET, chunked GET, HEAD, 304, POST, and CONNECT tunnel.
-        with mod.TrafficProxy({}) as proxy:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy.url}))
-            body = opener.open(f"http://127.0.0.1:{origin_port}/fixed", timeout=5).read()
-            assert body == payload_fixed
-            assert proxy.rx_bytes >= len(payload_fixed)
-
-            rx_before = proxy.rx_bytes
-            cbody = opener.open(f"http://127.0.0.1:{origin_port}/chunked", timeout=5).read()
-            assert cbody == b"".join(payload_chunked_parts)
-            assert proxy.rx_bytes - rx_before >= len(cbody)
-
-            head_req = urllib.request.Request(f"http://127.0.0.1:{origin_port}/fixed", method="HEAD")
-            assert opener.open(head_req, timeout=5).read() == b""
-
-            try:
-                opener.open(f"http://127.0.0.1:{origin_port}/not-modified", timeout=5)
-                raise AssertionError("expected HTTP 304")
-            except urllib.error.HTTPError as exc:
-                assert exc.code == 304
-
-            post_req = urllib.request.Request(
-                f"http://127.0.0.1:{origin_port}/echo",
-                data=b"payload-1234",
-                method="POST",
+        # 5. Concurrent upgrade_lock exclusion (#8b)
+        with upgrade_lock(nonblocking=True) as got1:
+            assert got1 is True
+            probe_lock = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    f"import sys; sys.path.insert(0, {str(LIBEXEC)!r}); "
+                    "from upgrade.runner import upgrade_lock\n"
+                    "with upgrade_lock(nonblocking=True) as ok: sys.exit(0 if not ok else 9)",
+                ],
+                check=False,
             )
-            assert opener.open(post_req, timeout=5).read() == b"payload-1234"
-
-            rx_before = proxy.rx_bytes
-            with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as s:
-                s.sendall(f"CONNECT 127.0.0.1:{tunnel_port} HTTP/1.1\r\nHost: 127.0.0.1:{tunnel_port}\r\n\r\n".encode())
-                head, extra = mod._read_http_head(s)
-                assert b"200" in head, head
-                s.sendall(b"ping")
-                got = bytearray(extra)
-                while len(got) < len(tunnel_banner):
-                    chunk = s.recv(4096)
-                    if not chunk:
-                        break
-                    got.extend(chunk)
-                assert bytes(got) == tunnel_banner
-            assert proxy.rx_bytes - rx_before == len(tunnel_banner), (proxy.rx_bytes - rx_before, len(tunnel_banner))
-
-        # 2. Chained through upstream HTTP proxy with Basic auth (plain HTTP + CONNECT).
-        up_url = f"http://u1:p1@127.0.0.1:{up_http_port}"
-        with mod.TrafficProxy({"http_proxy": up_url, "https_proxy": up_url}) as proxy:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy.url}))
-            assert opener.open(f"http://127.0.0.1:{origin_port}/fixed", timeout=5).read() == payload_fixed
-            with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as s:
-                s.sendall(f"CONNECT 127.0.0.1:{tunnel_port} HTTP/1.1\r\nHost: 127.0.0.1:{tunnel_port}\r\n\r\n".encode())
-                head, _ = mod._read_http_head(s)
-                assert b"200" in head
-                s.sendall(b"go")
-                got = b""
-                while len(got) < len(tunnel_banner):
-                    chunk = s.recv(4096)
-                    if not chunk:
-                        break
-                    got += chunk
-                assert got == tunnel_banner
-            assert proxy.rx_bytes >= len(payload_fixed) + len(tunnel_banner)
-        expected_auth = "Basic " + base64.b64encode(b"u1:p1").decode("ascii")
-        assert len(upstream_http_log) == 2 and all(e["auth"] == expected_auth for e in upstream_http_log), upstream_http_log
-
-        # 3. NO_PROXY bypasses upstream HTTP proxy while still counting traffic directly.
-        before_up_count = len(upstream_http_log)
-        with mod.TrafficProxy({"http_proxy": up_url, "no_proxy": "127.0.0.1"}) as proxy:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy.url}))
-            assert opener.open(f"http://127.0.0.1:{origin_port}/fixed", timeout=5).read() == payload_fixed
-            assert proxy.rx_bytes >= len(payload_fixed)
-        assert len(upstream_http_log) == before_up_count
-
-        # 4. Chained through upstream SOCKS5 proxy with RFC 1929 auth (plain HTTP + CONNECT).
-        socks_url = f"socks5h://suser:spass@127.0.0.1:{socks_port}"
-        with mod.TrafficProxy({"all_proxy": socks_url}) as proxy:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy.url}))
-            assert opener.open(f"http://127.0.0.1:{origin_port}/fixed", timeout=5).read() == payload_fixed
-            with socket.create_connection(("127.0.0.1", proxy.port), timeout=5) as s:
-                s.sendall(f"CONNECT 127.0.0.1:{tunnel_port} HTTP/1.1\r\nHost: 127.0.0.1:{tunnel_port}\r\n\r\n".encode())
-                head, _ = mod._read_http_head(s)
-                assert b"200" in head
-                s.sendall(b"go")
-                got = b""
-                while len(got) < len(tunnel_banner):
-                    chunk = s.recv(4096)
-                    if not chunk:
-                        break
-                    got += chunk
-                assert got == tunnel_banner
-            assert proxy.rx_bytes >= len(payload_fixed) + len(tunnel_banner)
-        assert len(socks5_log) == 2 and all(e["auth"] == "suser:spass" for e in socks5_log), socks5_log
-    finally:
-        origin_srv.shutdown()
-        origin_srv.server_close()
-        tunnel_srv.shutdown()
-        tunnel_srv.server_close()
-        up_http_srv.shutdown()
-        up_http_srv.server_close()
-        socks_srv.shutdown()
-        socks_srv.server_close()
+            assert probe_lock.returncode == 0, "second process acquired held upgrade_lock!"
 
 
-def _init_git_repo(path, env):
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-b", "main", str(path)], env=env, check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.name", "Test"], env=env, check=True)
-    subprocess.run(["git", "-C", str(path), "config", "user.email", "test@example.com"], env=env, check=True)
+def test_ndjson_malformed_payloads_probe_errors_and_cache_race() -> None:
+    """P0 (#2) + P1 (#9a, #11b): reject dict/mixed apply keys; propagate probe errors; cache race invalidation."""
+    with tempfile.TemporaryDirectory() as td:
+        env, log_file, _ = _make_sandbox(Path(td))
 
-
-def test_end_to_end_structured_diff_and_flags():
-    # Local origin + upstream proxy so stub tools perform real counted downloads
-    # and prove upstream proxy chaining end-to-end.
-    upstream_hits = []
-
-    class _FixtureOrigin(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def log_message(self, _fmt, *_args):
-            pass
-
-        def do_GET(self):
-            size = int(self.path.lstrip("/") or "0")
-            body = b"x" * size
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    class _FixtureUpstream(socketserver.BaseRequestHandler):
-        def handle(self):
-            raw_head, leftover = mod._read_http_head(self.request)
-            if not raw_head:
-                return
-            start, hdrs = mod._parse_header_lines(raw_head)
-            method, target, version = start.split(" ", 2)
-            upstream_hits.append(target)
-            parsed = mod.urllib.parse.urlsplit(target)
-            dst = socket.create_connection((parsed.hostname, parsed.port or 80), timeout=5.0)
-            try:
-                path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-                out_hdrs = [f"{method} {path} {version}"]
-                for k, v in hdrs:
-                    if k.lower() not in ("proxy-connection", "connection"):
-                        out_hdrs.append(f"{k}: {v}")
-                out_hdrs.append("Connection: close")
-                dst.sendall(("\r\n".join(out_hdrs) + "\r\n\r\n").encode("iso-8859-1"))
-                if leftover:
-                    dst.sendall(leftover)
-                while True:
-                    chunk = dst.recv(65536)
-                    if not chunk:
-                        break
-                    self.request.sendall(chunk)
-            finally:
-                dst.close()
-
-    class _ReuseTCP(socketserver.ThreadingTCPServer):
-        allow_reuse_address = True
-        daemon_threads = True
-
-    origin_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FixtureOrigin)
-    origin_port = origin_srv.server_address[1]
-    threading.Thread(target=origin_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-
-    upstream_srv = _ReuseTCP(("127.0.0.1", 0), _FixtureUpstream)
-    upstream_port = upstream_srv.server_address[1]
-    threading.Thread(target=upstream_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
-    upstream_proxy_url = f"http://127.0.0.1:{upstream_port}"
-
-    try:
-      with tempfile.TemporaryDirectory(prefix="dotfiles-upgrade-") as tmp:
-        base = Path(tmp)
-        home = base / "home"
-        stubs = base / "stubs"
-        state_dir = base / "state"
-        log_file = base / "calls.jsonl"
-        home.mkdir()
-        stubs.mkdir()
-        state_dir.mkdir()
-
-        git_env = {**os.environ, "HOME": str(home), "GIT_CONFIG_GLOBAL": "/dev/null"}
-
-        # Set up a real local bare remote + cloned sheldon plugin repo so dry-run git ls-remote
-        # and real upgrade git pull both produce real commit SHAs.
-        remote_bare = base / "remotes/zsh-vi-mode.git"
-        remote_bare.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "init", "--bare", "-b", "main", str(remote_bare)], env=git_env, check=True, capture_output=True)
-
-        work_src = base / "work-src"
-        _init_git_repo(work_src, git_env)
-        (work_src / "plugin.zsh").write_text("v1\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(work_src), "add", "."], env=git_env, check=True)
-        subprocess.run(["git", "-C", str(work_src), "commit", "-m", "v1"], env=git_env, check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(work_src), "remote", "add", "origin", str(remote_bare)], env=git_env, check=True)
-        subprocess.run(["git", "-C", str(work_src), "push", "-u", "origin", "main"], env=git_env, check=True, capture_output=True)
-        old_sha = subprocess.check_output(["git", "-C", str(work_src), "rev-parse", "--short", "HEAD"], env=git_env, text=True).strip()
-
-        plugin_repo = home / ".local/share/sheldon/repos/github.com/jeffreytse/zsh-vi-mode"
-        plugin_repo.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "clone", str(remote_bare), str(plugin_repo)], env=git_env, check=True, capture_output=True)
-
-        # Advance bare remote by one commit so dry-run & upgrade observe old_sha -> new_sha.
-        (work_src / "plugin.zsh").write_text("v2\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(work_src), "add", "."], env=git_env, check=True)
-        subprocess.run(["git", "-C", str(work_src), "commit", "-m", "v2"], env=git_env, check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(work_src), "push", "origin", "main"], env=git_env, check=True, capture_output=True)
-        new_sha = subprocess.check_output(["git", "-C", str(work_src), "rev-parse", "--short", "HEAD"], env=git_env, text=True).strip()
-
-        sheldon_lock = home / ".local/share/sheldon/plugins.lock"
-        sheldon_lock.write_text(
-            f'[[plugins]]\nname = "zsh-vi-mode"\nsource_dir = "{plugin_repo}"\n',
-            encoding="utf-8",
-        )
-
-        # Initial lock/state files for fetch, mise, pixi.
-        fetch_lock = home / ".local/state/dotfiles/downloads.lock.json"
-        fetch_lock.parent.mkdir(parents=True, exist_ok=True)
-        fetch_lock.write_text(json.dumps({"resources": {"zotero": {"version": "7.0.29"}}}), encoding="utf-8")
-
-        (state_dir / "mise_ver").write_text("2.83.0", encoding="utf-8")
-        (state_dir / "pixi_ver").write_text("9.0.1", encoding="utf-8")
-
-        logger_preamble = (
-            "import json, os, subprocess, sys, urllib.request\n"
-            "from pathlib import Path\n"
-            'with Path(os.environ["UPGRADE_TEST_LOG"]).open("a") as fh:\n'
-            '    fh.write(json.dumps({"cmd": Path(sys.argv[0]).name, "args": sys.argv[1:], '
-            '"http_proxy": os.environ.get("http_proxy"), "https_proxy": os.environ.get("https_proxy"), '
-            '"all_proxy": os.environ.get("all_proxy"), "socks_proxy": os.environ.get("socks_proxy"), '
-            '"min_age": os.environ.get("MISE_MINIMUM_RELEASE_AGE"), '
-            '"upgrade_batch": os.environ.get("DOTFILES_UPGRADE_BATCH")}) + "\\n")\n'
-            "def _download(nbytes):\n"
-            '    url = f"{os.environ[\'UPGRADE_FIXTURE_ORIGIN\']}/{nbytes}"\n'
-            "    urllib.request.urlopen(url, timeout=5).read()\n"
-        )
-
-        def make_stub(path, body):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(f"#!/usr/bin/env python3\n{logger_preamble}\n{body}\n", encoding="utf-8")
-            path.chmod(0o755)
-
-        make_stub(
-            stubs / "mise",
-            """
-state = Path(os.environ["UPGRADE_STATE_DIR"]) / "mise_ver"
-ver = state.read_text().strip()
-args = sys.argv[1:]
-if args[:3] == ["ls", "--global", "--json"]:
-    print(json.dumps({
-        "aqua:cli/cli": [{"version": ver, "installed": True, "active": True}],
-        "aqua:BurntSushi/ripgrep": [{"version": "16.0.0", "installed": True, "active": True}],
-    }))
-elif args[:1] == ["outdated"]:
-    _download(2048)
-    if "--json" in args:
-        print(json.dumps({"aqua:cli/cli": {"name": "aqua:cli/cli", "current": ver, "latest": "2.84.0"}}))
-    else:
-        print(f"aqua:cli/cli {ver} -> 2.84.0")
-elif args[:1] == ["upgrade"]:
-    if os.environ.get("FAIL_MISE") == "1":
-        print("simulated mise failure", file=sys.stderr)
-        sys.exit(1)
-    if ver != "2.84.0":
-        _download(10240)
-    state.write_text("2.84.0")
-    print("mise upgraded aqua:cli/cli")
-elif args[:1] == ["reshim"]:
-    pass
-""",
-        )
-
-        make_stub(
-            stubs / "pixi",
-            """
-state = Path(os.environ["UPGRADE_STATE_DIR"]) / "pixi_ver"
-ver = state.read_text().strip()
-args = sys.argv[1:]
-if args[:2] == ["global", "list"]:
-    print(f"chezmoi 2.74.2\\n└── exposed       chezmoi\\n\\nffmpeg {ver}\\n└── exposed       ffmpeg\\n")
-elif args[:2] == ["global", "update"]:
-    if os.environ.get("FAIL_PIXI") == "1":
-        _download(4096)
-        print("pixi network error", file=sys.stderr)
-        sys.exit(1)
-    state.write_text("9.1.0")
-    print("(updated)   ffmpeg 9.1.0")
-""",
-        )
-
-        make_stub(
-            home / ".local/libexec/dotfiles/dotfiles-fetch",
-            """
-args = sys.argv[1:]
-pfd = os.environ.get("DOTFILES_FETCH_PROGRESS_FD")
-if pfd:
-    with os.fdopen(os.dup(int(pfd)), "w") as pf:
-        pf.write(json.dumps({"message": "checking 1/1 (zotero)..."}) + "\\n")
-        pf.flush()
-lock = Path(os.environ["HOME"]) / ".local/state/dotfiles/downloads.lock.json"
-if args[:1] == ["outdated"]:
-    if "--json" in args:
-        print(json.dumps({
-            "checked": 3,
-            "failed": 0,
-            "items": [
-                {"id": "zotero", "current": "7.0.29", "latest": "7.0.30", "pinned": None, "status": "outdated"},
-                {"id": "better-bibtex", "current": "v1", "latest": "v2", "pinned": "v1", "status": "pinned"},
-                {"id": "pingfang", "current": "sha256-abc", "latest": None, "pinned": None, "status": "untracked"},
-            ],
-        }))
-    else:
-        print("zotero 7.0.29 -> 7.0.30")
-elif args[:1] == ["update"]:
-    cur = json.loads(lock.read_text()).get("resources", {}).get("zotero", {}).get("version")
-    if cur != "7.0.30":
-        _download(20480)
-    lock.write_text(json.dumps({"resources": {"zotero": {"version": "7.0.30"}}}))
-    print("updated zotero 7.0.29 -> 7.0.30")
-""",
-        )
-
-        make_stub(
-            stubs / "sheldon",
-            f"""
-before = subprocess.check_output(["git", "-C", {str(plugin_repo)!r}, "rev-parse", "--short", "HEAD"], text=True).strip()
-subprocess.run(["git", "-C", {str(plugin_repo)!r}, "pull", "--ff-only", "origin", "main"], check=True, capture_output=True)
-after = subprocess.check_output(["git", "-C", {str(plugin_repo)!r}, "rev-parse", "--short", "HEAD"], text=True).strip()
-if before != after:
-    print(f"Updated https://github.com/jeffreytse/zsh-vi-mode ({{before}} to {{after}})")
-else:
-    print("Checked https://github.com/jeffreytse/zsh-vi-mode")
-""",
-        )
-
-        make_stub(
-            home / ".local/libexec/dotfiles/dotfiles-reconcile",
-            """
-args = sys.argv[1:]
-mode = os.environ.get("RECONCILE_MODE", "noop")
-if "--json" in args:
-    if mode == "actions":
-        print(json.dumps({
-            "status": "ok",
-            "trigger": "upgrade",
-            "domains": {"skills": {"status": "ok", "summary": "synced zotero-cli"}},
-            "actions": ["synced zotero-cli skill", "restarted alma-server.service"],
-        }))
-        sys.exit(0)
-    if mode == "deferred":
-        print(json.dumps({
-            "status": "deferred",
-            "trigger": "upgrade",
-            "domains": {
-                "integrations": {
-                    "status": "deferred",
-                    "summary": "zotero deferred (profile_locked)",
-                    "retry_hint": "Close Zotero",
-                    "issues": ["close Zotero to install Better BibTeX"],
-                }
-            },
-            "actions": [],
-        }))
-        sys.exit(0)
-    if mode == "error":
-        print(json.dumps({
-            "status": "error",
-            "trigger": "upgrade",
-            "domains": {
-                "user-services": {
-                    "status": "error",
-                    "summary": "restart failed",
-                    "issues": ["alma-server restart failed"],
-                }
-            },
-            "actions": [],
-        }))
-        sys.exit(1)
-    print(json.dumps({"status": "ok", "trigger": "upgrade", "domains": {}, "actions": []}))
-    sys.exit(0)
-print("VERBOSE RECONCILE OUTPUT")
-""",
-        )
-
-        make_stub(
-            stubs / "dotfiles",
-            """
-args = sys.argv[1:]
-mode = os.environ.get("DOCTOR_MODE", "ok")
-if args == ["doctor", "--json"]:
-    if mode == "warn":
-        print(json.dumps({
-            "status": "warn",
-            "checks": {"chezmoi": {"status": "warn", "drifted_count": 1}},
-        }))
-        sys.exit(0)
-    if mode == "error":
-        print(json.dumps({
-            "status": "error",
-            "checks": {"secrets": {"status": "error", "issues": ["key permissions too open"]}},
-        }))
-        sys.exit(1)
-    print(json.dumps({"status": "ok", "checks": {"chezmoi": {"status": "ok"}}}))
-    sys.exit(0)
-print("VERBOSE DOCTOR FULL OUTPUT")
-""",
-        )
-
-        env = {
-            **os.environ,
-            "HOME": str(home),
-            "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
-            "UPGRADE_TEST_LOG": str(log_file),
-            "UPGRADE_STATE_DIR": str(state_dir),
-            "UPGRADE_FIXTURE_ORIGIN": f"http://127.0.0.1:{origin_port}",
-            "http_proxy": upstream_proxy_url,
-            "https_proxy": upstream_proxy_url,
-            "socks_proxy": "socks5://unused.example:1080",
-            "GITHUB_TOKEN": "stub-token",
-            "NO_COLOR": "1",
-        }
-        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "all_proxy", "SOCKS_PROXY", "no_proxy", "NO_PROXY"):
-            env.pop(k, None)
-
-        # 1. Dry-run renders unified A -> B across mise, fetch (with pinned + untracked note),
-        #    and real read-only sheldon git ls-remote, while noting pixi lacks a dry-run probe,
-        #    and reports download traffic for dry-run metadata fetches.
-        dry = subprocess.run(
-            [sys.executable, str(SCRIPT), "--dry-run"],
-            env=env,
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        assert "inheriting shell proxy" in dry.stdout
-        assert "gh" in dry.stdout and "2.83.0" in dry.stdout and "2.84.0" in dry.stdout, dry.stdout
-        assert "zotero" in dry.stdout and "7.0.29" in dry.stdout and "7.0.30" in dry.stdout, dry.stdout
-        assert "better-bibtex" in dry.stdout and "pinned: v1" in dry.stdout, dry.stdout
-        assert "1 URL download checked by `dotfiles fetch update`" in dry.stdout, dry.stdout
-        assert "zsh-vi-mode" in dry.stdout and old_sha in dry.stdout and new_sha in dry.stdout, dry.stdout
-        assert "no dry-run probe" in dry.stdout, dry.stdout
-        assert "doctor" not in dry.stdout, dry.stdout
-        mise_dry_line = next(line for line in dry.stdout.splitlines() if "mise" in line and "available" in line)
-        assert "↓" in mise_dry_line and "KB" in mise_dry_line, mise_dry_line
-        assert "dry-run complete" in dry.stdout and "↓" in dry.stdout.splitlines()[-1], dry.stdout
-        assert any(h.endswith("/2048") for h in upstream_hits), upstream_hits
-        upstream_hits.clear()
-
-        dry_calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
-        dry_invoked = [(c["cmd"], c["args"]) for c in dry_calls]
-        assert ("mise", ["outdated", "--json"]) in dry_invoked, dry_invoked
-        assert ("dotfiles-fetch", ["outdated", "--json"]) in dry_invoked, dry_invoked
-        assert ("mise", ["upgrade"]) not in dry_invoked
-        assert ("dotfiles", ["doctor", "--json"]) not in dry_invoked
-        assert all(c["min_age"] is None for c in dry_calls), dry_calls
-        assert all(c["socks_proxy"] is None for c in dry_calls), dry_calls
-        log_file.unlink()
-
-        # 2. Full structured upgrade computes exact A -> B for all 4 layers, reports per-layer
-        #    and total download bytes, collapses healthy doctor, and preserves doctor's original proxy env.
-        up = subprocess.run(
-            [sys.executable, str(SCRIPT)],
-            env=env,
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        for token in (
-            "gh", "2.83.0", "2.84.0",
-            "ffmpeg", "9.0.1", "9.1.0",
-            "zotero", "7.0.29", "7.0.30",
-            "zsh-vi-mode", old_sha, new_sha,
-            "doctor", "healthy",
-            "4 updated",
+        # 1. Malformed NDJSON payloads: dict with false values, mixed array, non-object -> ALL exit 2 & 0 mutations!
+        for bad_cmd in (
+            json.dumps({"cmd": "apply", "keys": {"mise:gh": False, "mise:stylua": False}}),
+            json.dumps({"cmd": "apply", "keys": ["mise:gh", 42]}),
+            json.dumps(["mise:gh"]),
+            json.dumps({"cmd": "apply", "keys": ["mise:dotfiles-cli"]}),
         ):
-            assert token in up.stdout, f"missing {token!r} in:\n{up.stdout}"
-        assert "VERBOSE DOCTOR FULL OUTPUT" not in up.stdout
-        assert "\x1b[" not in up.stderr, up.stderr
+            log_file.unlink(missing_ok=True)
+            r = _run(["--only", "mise", "--protocol", "ndjson"], env, stdin_text=bad_cmd + "\n")
+            assert r.returncode == 2, f"expected exit 2 for {bad_cmd}, got {r.returncode}: {r.stdout}"
+            assert not any(e["argv"][:1] == ["upgrade"] for e in _read_log(log_file)), f"mutated on {bad_cmd}!"
 
-        # mise (10 KB) and fetch (20 KB) downloaded; pixi/sheldon/doctor did not (0 B omitted).
-        mise_line = next(line for line in up.stdout.splitlines() if "mise" in line and "1 updated" in line)
-        fetch_line = next(line for line in up.stdout.splitlines() if "fetch" in line and "1 updated" in line)
-        pixi_line = next(line for line in up.stdout.splitlines() if "pixi" in line and "1 updated" in line)
-        doctor_line = next(line for line in up.stdout.splitlines() if "doctor" in line and "healthy" in line)
-        footer_line = up.stdout.splitlines()[-1]
-        assert "↓" in mise_line and "KB" in mise_line, mise_line
-        assert "↓" in fetch_line and "KB" in fetch_line, fetch_line
-        assert "↓" not in pixi_line, pixi_line
-        assert "↓" not in doctor_line, doctor_line
-        assert "4 updated" in footer_line and "↓" in footer_line and "KB" in footer_line, footer_line
-        assert any(h.endswith("/10240") for h in upstream_hits) and any(h.endswith("/20480") for h in upstream_hits), upstream_hits
-        upstream_hits.clear()
-
-        calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
-        assert calls
-        for call in calls:
-            assert call["min_age"] is None, call
-            if call["cmd"] in ("dotfiles", "dotfiles-reconcile"):
-                # doctor and reconcile must receive original caller proxy env, not the ephemeral counting proxy.
-                assert call["http_proxy"] == upstream_proxy_url, call
-                assert call["https_proxy"] == upstream_proxy_url, call
-                assert call["socks_proxy"] == "socks5://unused.example:1080", call
-                assert call["upgrade_batch"] is None, call
-            else:
-                assert call["http_proxy"].startswith("http://127.0.0.1:"), call
-                assert call["http_proxy"] != upstream_proxy_url, call
-                assert call["https_proxy"] == call["http_proxy"], call
-                assert call["socks_proxy"] is None, call
-                assert call["upgrade_batch"] == "1", call
-        invoked = [(c["cmd"], c["args"]) for c in calls]
-        assert ("mise", ["upgrade"]) in invoked
-        assert ("mise", ["reshim"]) in invoked
-        assert ("pixi", ["global", "update"]) in invoked
-        assert ("dotfiles-fetch", ["update"]) in invoked
-        assert ("sheldon", ["--non-interactive", "lock", "--update"]) in invoked
-        rec_idx = invoked.index(("dotfiles-reconcile", ["--trigger", "upgrade", "--layers", "mise,pixi,fetch,sheldon", "--json"]))
-        doc_idx = invoked.index(("dotfiles", ["doctor", "--json"]))
-        assert rec_idx < doc_idx, invoked
-        assert "reconcile" not in up.stdout, "noop reconcile should stay quiet"
-        log_file.unlink()
-
-        # 3. Second run with no changes collapses every layer to "up to date" and reports 0 B in footer.
-        noop = subprocess.run(
-            [sys.executable, str(SCRIPT)],
-            env=env,
-            text=True,
-            capture_output=True,
-            check=True,
+        # 2. Probe error propagation in NDJSON `--yes` (#9a): failed mise probe MUST exit 1 (never noop 0!)
+        fail_nd = _run(
+            ["--only", "mise", "--yes", "--refresh", "--no-doctor", "--protocol", "ndjson"],
+            {**env, "TEST_MISE_OUTDATED_FAIL": "1"},
         )
-        assert "all up to date" in noop.stdout, noop.stdout
-        assert "↓ 0 B" in noop.stdout.splitlines()[-1], noop.stdout
-        log_file.unlink()
+        assert fail_nd.returncode == 1, fail_nd.stdout
+        evs = [json.loads(ln) for ln in fail_nd.stdout.splitlines() if ln.strip()]
+        assert any(e["event"] == "finished" and e["exit_code"] == 1 for e in evs), evs
 
-        # 4. --now passes MISE_MINIMUM_RELEASE_AGE=0; --no-doctor skips doctor; --only still runs doctor by default.
-        subprocess.run(
-            [sys.executable, str(SCRIPT), "--dry-run", "--now", "--only", "mise"],
-            env=env,
-            text=True,
-            capture_output=True,
-            check=True,
+        # 3. Probe cache race safety (#11b): invalidation during probe prevents repopulating stale cache!
+        invalidate_cache(env)
+        pre_fp = state_fingerprint(env)
+        # Simulate concurrent apply invalidating cache before slow probe saves
+        invalidate_cache(env)
+        save_cached_probes(
+            env,
+            {"mise": LayerProbe("mise", "ok", 0.1)},
+            filter_sig="mise:*!",
+            catalog_digest=load_catalog(env).snapshot_digest(),
+            now_flag=False,
+            check_rolling=False,
+            expected_fingerprint=pre_fp,
         )
-        now_dry = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
-        assert len(now_dry) == 1, now_dry
-        assert now_dry[0]["cmd"] == "mise" and now_dry[0]["args"] == ["outdated", "--json"], now_dry
-        assert now_dry[0]["http_proxy"].startswith("http://127.0.0.1:"), now_dry
-        assert now_dry[0]["https_proxy"] == now_dry[0]["http_proxy"], now_dry
-        assert now_dry[0]["min_age"] == "0", now_dry
-        log_file.unlink()
+        assert not cache_path(env).exists(), "stale concurrent probe repopulated invalidated cache!"
 
-        subprocess.run(
-            [sys.executable, str(SCRIPT), "--now", "--only", "mise", "--no-doctor"],
-            env=env,
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        now_calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
-        assert all(c["cmd"] != "dotfiles" for c in now_calls), now_calls
-        mise_now = [c for c in now_calls if c["cmd"] == "mise"]
-        assert all(c["min_age"] == "0" for c in mise_now), mise_now
-        assert ("mise", ["upgrade"]) in [(c["cmd"], c["args"]) for c in mise_now]
-        assert ("mise", ["reshim"]) in [(c["cmd"], c["args"]) for c in mise_now]
-        log_file.unlink()
+        # 3b. P0 interleaving (#4/#11): reconcile.json changes DURING `sbc route` (removing `gh` after catalog load).
+        # Subsequent `--only mise --yes` under catalog B MUST NOT reuse catalog A's cache or upgrade removed `gh`!
+        tmp_dir = log_file.parent
+        rec_path = Path(env["XDG_CONFIG_HOME"]) / "dotfiles/reconcile.json"
+        orig_rec_text = rec_path.read_text(encoding="utf-8")
+        rec_b = json.loads(orig_rec_text)
+        rec_b["upgrade_catalog"]["targets"] = [
+            t for t in rec_b["upgrade_catalog"]["targets"] if not (t["layer"] == "mise" and t["id"] == "gh")
+        ]
+        rec_b["upgrade_catalog"]["groups"]["mise"]["members"] = [
+            m for m in rec_b["upgrade_catalog"]["groups"]["mise"]["members"] if m != "mise:gh"
+        ]
+        rec_b_file = tmp_dir / "reconcile-B.json"
+        rec_b_file.write_text(json.dumps(rec_b), encoding="utf-8")
 
-        # 5. --verbose streams raw output, prints per-layer traffic when > 0, and invokes full human `dotfiles doctor`.
-        (state_dir / "mise_ver").write_text("2.83.0", encoding="utf-8")
-        verb = subprocess.run(
-            [sys.executable, str(SCRIPT), "--verbose", "--only", "mise"],
-            env=env,
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        assert "$ mise upgrade" in verb.stdout and "VERBOSE DOCTOR FULL OUTPUT" in verb.stdout, verb.stdout
-        assert "↓" in verb.stdout and "KB" in verb.stdout, verb.stdout
-        v_calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
-        assert ("dotfiles", ["doctor"]) in [(c["cmd"], c["args"]) for c in v_calls], v_calls
-        log_file.unlink()
+        swap_env = {
+            **env,
+            "TEST_SBC_SWAP_RECONCILE_SRC": str(rec_b_file),
+            "TEST_SBC_SWAP_RECONCILE_DST": str(rec_path),
+        }
+        r_probe_a = _run(["--only", "mise", "--refresh", "--dry-run", "--json"], swap_env)
+        assert r_probe_a.returncode == 0, r_probe_a.stderr
+        assert any(it["id"] == "gh" for it in json.loads(r_probe_a.stdout)["probes"]["mise"]["items"])
 
-        # 6. Doctor warnings expand cleanly (exit 0); doctor errors expand cleanly (exit 1).
-        doc_warn = subprocess.run(
-            [sys.executable, str(SCRIPT), "--only", "sheldon"],
-            env={**env, "DOCTOR_MODE": "warn"},
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        assert "1 warning" in doc_warn.stdout and "chezmoi: 1 drifted/pending target(s)" in doc_warn.stdout, doc_warn.stdout
-        log_file.unlink()
+        # Now run `--only mise --yes` against catalog B (which removed `gh`): `gh` MUST NOT be upgraded!
+        log_file.unlink(missing_ok=True)
+        r_apply_b = _run(["--only", "mise", "--yes", "--no-doctor", "--json"], env)
+        assert r_apply_b.returncode == 0, r_apply_b.stderr
+        assert not any(
+            e["tool"] == "mise" and e["argv"][:1] == ["upgrade"] and "aqua:cli/cli" in e["argv"]
+            for e in _read_log(log_file)
+        ), f"cache bypass upgraded removed target gh: {_read_log(log_file)}"
+        rec_path.write_text(orig_rec_text, encoding="utf-8")
 
-        # 6b. Reconcile actions, deferred (exit 0), and error (exit 1) rendering.
-        rec_act = subprocess.run(
-            [sys.executable, str(SCRIPT), "--only", "mise,fetch", "--no-doctor"],
-            env={**env, "RECONCILE_MODE": "actions"},
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        assert "reconcile" in rec_act.stdout and "2 reconciled" in rec_act.stdout, rec_act.stdout
-        assert "synced zotero-cli skill" in rec_act.stdout, rec_act.stdout
-        log_file.unlink()
+        # 4. Failure accounting + doctor warn/error exit semantics
+        fail_env = {**env, "TEST_FETCH_FAIL_FIRA": "1", "TEST_PIXI_FAIL_PKG": "ffmpeg"}
+        r_acc = _run(["--only", "fetch,pixi", "--dry-run", "--refresh", "--json"], fail_env)
+        d_acc = json.loads(r_acc.stdout)
+        assert d_acc["probes"]["fetch"]["failed"] == 1 and d_acc["probes"]["fetch"]["up_to_date"] == 0
+        assert d_acc["probes"]["pixi"]["failed"] == 1 and d_acc["probes"]["pixi"]["up_to_date"] == 0
 
-        rec_def = subprocess.run(
-            [sys.executable, str(SCRIPT), "--only", "fetch", "--no-doctor"],
-            env={**env, "RECONCILE_MODE": "deferred"},
-            text=True,
-            capture_output=True,
-            check=True,
+        warn_doc = _run(
+            ["--only", "mise", "--yes", "--refresh", "--json"],
+            {**env, "TEST_MISE_UP_TO_DATE": "1", "TEST_DOCTOR_MODE": "warn"},
         )
-        assert "reconcile" in rec_def.stdout and "1 deferred" in rec_def.stdout, rec_def.stdout
-        assert "close Zotero to install Better BibTeX" in rec_def.stdout, rec_def.stdout
-        assert "upgrade complete (pending reconciliation)" in rec_def.stdout, rec_def.stdout
-        log_file.unlink()
+        assert warn_doc.returncode == 0 and json.loads(warn_doc.stdout)["doctor"]["status"] == "warn"
+        err_doc = _run(
+            ["--only", "mise", "--yes", "--refresh", "--json"],
+            {**env, "TEST_MISE_UP_TO_DATE": "1", "TEST_DOCTOR_MODE": "error"},
+        )
+        assert err_doc.returncode == 1 and json.loads(err_doc.stdout)["doctor"]["status"] == "error"
 
-        rec_err = subprocess.run(
-            [sys.executable, str(SCRIPT), "--only", "fetch", "--no-doctor"],
-            env={**env, "RECONCILE_MODE": "error"},
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        assert rec_err.returncode == 1
-        assert "alma-server restart failed" in rec_err.stdout, rec_err.stdout
-        log_file.unlink()
+        # 5. Snapshot failure produces diff_available=False (never fabricates removals)
+        sf = _run(["mise:gh", "--yes", "--refresh", "--no-doctor", "--json"], {**env, "TEST_MISE_LS_FAIL": "1"})
+        assert sf.returncode == 0
+        assert json.loads(sf.stdout)["results"][0]["diff_available"] is False
 
-        doc_err = subprocess.run(
-            [sys.executable, str(SCRIPT), "--only", "sheldon"],
-            env={**env, "DOCTOR_MODE": "error"},
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        assert doc_err.returncode == 1
-        assert "key permissions too open" in doc_err.stdout, doc_err.stdout
-        log_file.unlink()
 
-        # 7. Layer failure continues remaining layers, surfaces stderr inline, and reports partial traffic.
-        fail = subprocess.run(
-            [sys.executable, str(SCRIPT), "--only", "pixi,sheldon", "--no-doctor"],
-            env={**env, "FAIL_PIXI": "1"},
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        assert fail.returncode == 1
-        assert "pixi network error" in fail.stdout, fail.stdout
-        assert "sheldon" in fail.stdout and "up to date" in fail.stdout, fail.stdout
-        assert "upgrade finished with errors" in fail.stdout and "↓" in fail.stdout.splitlines()[-1], fail.stdout
-    finally:
-        origin_srv.shutdown()
-        origin_srv.server_close()
-        upstream_srv.shutdown()
-        upstream_srv.server_close()
+def main() -> int:
+    test_unit_helpers()
+    test_catalog_and_authoritative_bounds()
+    test_cli_validation_and_option_terminator()
+    test_cooldown_partitioning_and_production_reconcile_contract()
+    test_pixi_fallback_preserves_exclusions_and_rolling_opt_in()
+    test_sheldon_never_widens_and_pins_planned_commit()
+    test_noop_deferred_reconcile_fail_closed_marker_and_lock()
+    test_ndjson_malformed_payloads_probe_errors_and_cache_race()
+    print("All modular upgrade engine checks passed.")
+    return 0
 
 
 if __name__ == "__main__":
-    test_parse_only()
-    test_mise_friendly_names_and_parsers()
-    test_toml_fallback_without_tomllib()
-    test_pixi_parser()
-    test_doctor_issue_extraction()
-    test_traffic_proxy_helpers_and_protocols()
-    test_end_to_end_structured_diff_and_flags()
-    print("ok       dotfiles upgrade: structured diffs, traffic counting, dry-run, doctor, flags, and proxy chaining pass")
+    raise SystemExit(main())

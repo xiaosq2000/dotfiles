@@ -112,6 +112,8 @@ class Sandbox:
             HOME=str(self.home),
             XDG_STATE_HOME=str(self.home / ".local/state"),
             XDG_CONFIG_HOME=str(self.home / ".config"),
+            XDG_DATA_HOME=str(self.home / ".local/share"),
+            XDG_CACHE_HOME=str(self.home / ".cache"),
             GITHUB_TOKEN=os.environ.get("GITHUB_TOKEN", "fixture"),
         )
         self.server = None
@@ -248,12 +250,23 @@ def publish(box, identifier, spec, version):
         raw.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, raw)
     else:
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        raw_bytes = path.read_bytes()
+        digest = hashlib.sha256(raw_bytes).hexdigest()
         url = f"{box.releases}/{path.relative_to(base).as_posix()}"
-        assets.append({"name": path.name, "browser_download_url": url, "digest": f"sha256:{digest}"})
+        assets.append({
+            "name": path.name,
+            "browser_download_url": url,
+            "digest": f"sha256:{digest}",
+            "size": len(raw_bytes),
+        })
         if "sha256" in spec:
             spec["sha256"] = digest
-    data = json.dumps({"tag_name": tag, "assets": assets})
+    data = json.dumps({
+        "tag_name": tag,
+        "published_at": "2026-01-15T12:00:00Z",
+        "html_url": f"https://github.com/{spec['github']}/releases/tag/{tag}",
+        "assets": assets,
+    })
     release.write_text(data)
     tagged = release.parent / "tags" / tag
     tagged.parent.mkdir(parents=True, exist_ok=True)
@@ -384,11 +397,39 @@ def fixtures(box, catalog):
     # kitten ssh wrote before it.
     for version in ["2", "3"]:
         resources["kitty"] = publish(box, "kitty", catalog["kitty"], version)
-        assert "kitty" in box.fetch("outdated").stdout
+        # Scoped outdated probe checks only requested ID(s) and surfaces size/published_at/release_url/kind.
+        scoped = json.loads(box.fetch("outdated", "--json", "kitty").stdout)
+        assert scoped["checked"] == 1 and len(scoped["items"]) == 1, scoped
+        k_item = scoped["items"][0]
+        assert k_item["id"] == "kitty" and k_item["status"] == "outdated", k_item
+        assert k_item["kind"] == "app", k_item
+        assert isinstance(k_item.get("size"), int) and k_item["size"] > 0, k_item
+        assert k_item.get("published_at") == "2026-01-15T12:00:00Z", k_item
+        assert k_item.get("release_url", "").endswith(f"/releases/tag/v{version}"), k_item
+        assert "kitty" in box.fetch("outdated", "kitty").stdout
+        assert box.fetch("outdated", "no-such-download", check=False).returncode == 1
         box.fetch("update", "kitty", manifest=everything)
         assert subprocess.run([str(store / "bin/kitty")], capture_output=True, text=True).stdout == f"kitty {version}\n"
     assert sorted(p.name for p in (store / "kitty").iterdir()) == ["current", "v2", "v3"]
     assert (home / ".terminfo/78/xterm-kitty").read_text() == "terminfo 3"
+
+    # Scoped `update <id>` MUST NOT touch unrelated obsolete lock entries or unrelated missing resources.
+    lock_file = home / ".local/state/dotfiles/downloads.lock.json"
+    raw_lock = json.loads(lock_file.read_text(encoding="utf-8"))
+    raw_lock["resources"]["obsolete-app"] = {"version": "v0", "source": "s", "spec": "p", "url": "file:///none", "sha256": "0" * 64}
+    raw_lock["resources"].pop("inter", None)
+    lock_file.write_text(json.dumps(raw_lock), encoding="utf-8")
+    shutil.rmtree(fonts / "inter", ignore_errors=True)
+    resources["kitty"] = publish(box, "kitty", catalog["kitty"], "4")
+    box.fetch("update", "kitty", manifest=everything)
+    assert subprocess.run([str(store / "bin/kitty")], capture_output=True, text=True).stdout == "kitty 4\n"
+    after_scoped = box.lock()
+    assert "obsolete-app" in after_scoped, "scoped update must never prune unrelated obsolete entries"
+    assert "inter" not in after_scoped and not (fonts / "inter").exists(), "scoped update must never install unrelated missing entries"
+    # Restore via full `sync` (which DOES prune obsolete-app and reinstall inter).
+    box.fetch("sync", manifest=everything)
+    restored = box.lock()
+    assert "obsolete-app" not in restored and "inter" in restored and (fonts / "inter").is_dir()
 
     # A rolling URL whose bytes did not change is left alone by update; one
     # whose bytes did is reinstalled without the files it no longer has.
@@ -440,11 +481,27 @@ def fixtures(box, catalog):
     box.fetch("sync")
     assert any((fonts / "fira").iterdir())
 
-    # Interrupted swap recovery restores a surviving .old directory when the target is absent.
+    # Interrupted swap recovery: scoped `update kitty` MUST NOT touch an unrelated
+    # interrupted swap (`better-bibtex/.v1.old`); full `sync` restores it.
     shutil.move(store / "better-bibtex/v1", store / "better-bibtex/.v1.old")
     assert not (store / "better-bibtex/v1").exists()
+    box.fetch("update", "kitty")
+    assert (store / "better-bibtex/.v1.old").is_dir() and not (store / "better-bibtex/v1").exists(), (
+        "scoped update must not recover or delete unrelated interrupted swaps"
+    )
     box.fetch("sync")
     assert (store / "better-bibtex/v1").is_dir() and not (store / "better-bibtex/.v1.old").exists()
+
+    # Symlinked .downloads.flock MUST be refused without truncating the symlink target (even on `outdated`).
+    sentinel = home / "flock-sentinel.txt"
+    sentinel.write_text("KEEP-ME\n", encoding="utf-8")
+    flock_path = home / ".local/state/dotfiles/.downloads.flock"
+    flock_path.unlink(missing_ok=True)
+    flock_path.symlink_to(sentinel)
+    bad_lock = box.fetch("outdated", "--json", check=False)
+    assert bad_lock.returncode == 1
+    assert sentinel.read_text(encoding="utf-8") == "KEEP-ME\n", "outdated truncated symlink target!"
+    flock_path.unlink()
 
     # Deselecting removes everything a download installed, and nothing else.
     core = dict(everything, resources={"zotero": resources["zotero"]})

@@ -1298,10 +1298,24 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
 
     let filtered = app.filtered_tool_items();
     let total_items = AGENT_NAMES.len() + app.toolchain_rows.len();
-    let count_label = if app.tools_filter.is_empty() {
-        format!("{} agents · {} pkgs", AGENT_NAMES.len(), app.toolchain_rows.len())
-    } else {
+    let avail_count = app
+        .toolchain_rows
+        .iter()
+        .filter(|r| matches!(r.upgrade_status.as_deref(), Some("available" | "estimated")))
+        .count();
+    let count_label = if app.upgrade_probe_in_flight {
+        "probing updates...".to_string()
+    } else if !app.tools_filter.is_empty() {
         format!("{}/{} matching", filtered.len(), total_items)
+    } else if avail_count > 0 {
+        format!(
+            "{} agents · {} pkgs · ↑{}",
+            AGENT_NAMES.len(),
+            app.toolchain_rows.len(),
+            avail_count
+        )
+    } else {
+        format!("{} agents · {} pkgs", AGENT_NAMES.len(), app.toolchain_rows.len())
     };
     render_pane_header(frame, ctx, left_chunks[0], "TOOLS", &count_label, true);
 
@@ -1429,12 +1443,14 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     if let Some(row) = app.toolchain_rows.get(*row_idx) {
                         let cat_color = match row.category {
                             "mise" => p.primary,
-                            "fetch" => p.vcs,
+                            "pixi" => p.info,
+                            "fetch" | "plugin" => p.vcs,
+                            "zsh" => p.ok,
                             _ => p.accent,
                         };
                         let icon = if row.ok { app.glyphs.ok } else { app.glyphs.warn };
                         let icon_col = if row.ok { p.ok } else { p.warn };
-                        items.push(ListItem::new(Line::from(vec![
+                        let mut spans = vec![
                             Span::styled(format!(" {icon} "), Style::default().fg(icon_col)),
                             Span::styled(
                                 format!("{:<6}", row.category),
@@ -1444,11 +1460,51 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                                 format!("{:<20}", row.id),
                                 Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
                             ),
-                            Span::styled(
+                        ];
+                        if let Some(ust) = row.upgrade_status.as_deref() {
+                            match ust {
+                                "available" | "estimated" => {
+                                    let ver = row.upgrade_new.as_deref().unwrap_or("update");
+                                    spans.push(Span::styled(
+                                        format!("↑ {ver}"),
+                                        Style::default()
+                                            .fg(p.primary)
+                                            .add_modifier(Modifier::BOLD),
+                                    ));
+                                }
+                                "cooldown" => {
+                                    let ver = row.upgrade_new.as_deref().unwrap_or("");
+                                    spans.push(Span::styled(
+                                        format!("cooldown {ver}"),
+                                        Style::default().fg(p.warn),
+                                    ));
+                                }
+                                "pinned" => {
+                                    spans.push(Span::styled(
+                                        "pinned",
+                                        Style::default().fg(p.warn),
+                                    ));
+                                }
+                                "failed" => {
+                                    spans.push(Span::styled(
+                                        "probe err",
+                                        Style::default().fg(p.error),
+                                    ));
+                                }
+                                _ => {
+                                    spans.push(Span::styled(
+                                        row.status.clone(),
+                                        Style::default().fg(if row.ok { p.fg } else { p.warn }),
+                                    ));
+                                }
+                            }
+                        } else {
+                            spans.push(Span::styled(
                                 row.status.clone(),
                                 Style::default().fg(if row.ok { p.fg } else { p.warn }),
-                            ),
-                        ])));
+                            ));
+                        }
+                        items.push(ListItem::new(Line::from(spans)));
                     }
                 }
             }
@@ -1542,10 +1598,24 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         Some(ToolItemKind::Toolchain(row_idx)) => {
             let tc = &app.snapshot.report.checks.toolchain;
             if let Some(row) = app.toolchain_rows.get(row_idx) {
-                lines.push(kv("Package", &row.id, p));
-                lines.push(kv("Layer", row.category, p));
+                lines.push(kv("Package", &format!("{}:{}", row.layer, row.id), p));
+                lines.push(kv("Layer", row.layer, p));
                 lines.push(kv("Source", &row.detail, p));
                 lines.push(kv("Status", &row.status, p));
+                if let Some(ust) = row.upgrade_status.as_deref() {
+                    let target = row.upgrade_new.as_deref().unwrap_or("-");
+                    let bump = row
+                        .upgrade_bump
+                        .as_deref()
+                        .map(|b| format!(" [{b}]"))
+                        .unwrap_or_default();
+                    lines.push(kv("Upstream", &format!("{ust} → {target}{bump}"), p));
+                    if let Some(note) = row.upgrade_note.as_deref()
+                        && !note.is_empty()
+                    {
+                        lines.push(kv("Detail", note, p));
+                    }
+                }
                 if row.category == "mise"
                     && let Some(spec) = app
                         .snapshot
@@ -1561,6 +1631,9 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             lines.push(section_heading("Managers", p));
             lines.push(kv("pixi", tc.pixi.as_deref().unwrap_or("missing"), p));
             lines.push(kv("mise", tc.mise.as_deref().unwrap_or("missing"), p));
+            if let Some(sum) = app.upgrade_probe_summary.as_deref() {
+                lines.push(kv("Probe", sum, p));
+            }
             "PACKAGE DETAIL".to_string()
         }
         None => {
@@ -4760,8 +4833,8 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                         dynamic_pairs.push(("S", "skills"));
                     }
                     Some(ToolItemKind::Toolchain(_)) | None => {
+                        dynamic_pairs.push(("u", "probe all"));
                         dynamic_pairs.push(("U", "upgrade"));
-                        dynamic_pairs.push(("u", "outdated"));
                         dynamic_pairs.push(("f", "fetch sync"));
                     }
                 }
@@ -4839,7 +4912,7 @@ fn render_help_modal(frame: &mut Frame, ctx: RenderCtx, area: Rect) {
         kv("[ / ] / e", "Machines: switch skill doc sub-pages / edit active doc in $EDITOR", p),
         kv("x / s / u / d / c", "Safety: jail dry-run / sync / update / chezmoi diff / mise check", p),
         kv("/ / x / S", "Tools: filter / agent jail dry-run / agent skills", p),
-        kv("U / u / f", "Tools: upgrade dry-run / fetch outdated / fetch sync", p),
+        kv("U / u / f", "Tools: upgrade selected (or -i) / probe all layers / fetch sync", p),
         kv("Enter / p", "Themes: apply selected theme / dry-run diff", p),
         kv("? / Esc / q", "Close help / Clear filter / Quit", p),
     ];

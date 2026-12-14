@@ -43,6 +43,17 @@ class UnitChecks(unittest.TestCase):
         for bundle_name, bundle in bundles.items():
             for tool_id in bundle.get("mise", []):
                 self.assertIn(tool_id, catalog, f"bundle {bundle_name} selects unknown mise tool {tool_id}")
+        tools_data = tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text(encoding="utf-8"))
+        downloads = tomllib.loads((ROOT / ".chezmoidata/downloads.toml").read_text(encoding="utf-8"))["downloads"]
+        all_pixi_pkgs = {pkg for b in bundles.values() for pkg in b.get("packages", [])}
+        for gname, gspec in tools_data.get("upgrade_groups", {}).items():
+            self.assertIsInstance(gspec.get("description"), str, f"upgrade_groups.{gname} missing description")
+            for tid in gspec.get("mise", []):
+                self.assertIn(tid, catalog, f"upgrade_groups.{gname} references unknown mise tool {tid}")
+            for did in gspec.get("downloads", []):
+                self.assertIn(did, downloads, f"upgrade_groups.{gname} references unknown download {did}")
+            for pid in gspec.get("packages", []):
+                self.assertIn(pid, all_pixi_pkgs, f"upgrade_groups.{gname} references unknown pixi package {pid}")
         cli_cargo = tomllib.loads((ROOT / "cli/Cargo.toml").read_text(encoding="utf-8"))
         self.assertEqual(
             catalog["dotfiles-cli"].get("version"),

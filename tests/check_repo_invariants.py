@@ -277,6 +277,7 @@ STATE_FILE_WRITERS: dict[str, tuple[str, ...]] = {
     "downloads.lock.json": ("dot_local/libexec/dotfiles/executable_dotfiles-fetch",),
     "reconcile-state.json": ("dot_local/libexec/dotfiles/reconcile/",),
     "zotero-deferred": ("dot_local/libexec/dotfiles/reconcile/",),
+    "upgrade-pending.json": ("dot_local/libexec/dotfiles/upgrade/",),
     "alma/enabled": ("cli/src/alma.rs",),
 }
 
@@ -513,7 +514,10 @@ def check_dot_local_scripts(tracked: list[tuple[str, str]]) -> None:
         if not rel.startswith(("dot_local/bin/", "dot_local/libexec/")):
             continue
         name = Path(rel).name
-        if rel.startswith("dot_local/libexec/dotfiles/reconcile/") and name.endswith(".py"):
+        if (
+            rel.startswith(("dot_local/libexec/dotfiles/reconcile/", "dot_local/libexec/dotfiles/upgrade/"))
+            and name.endswith(".py")
+        ):
             try:
                 ast.parse((ROOT / rel).read_text(encoding="utf-8"), filename=rel)
             except SyntaxError as exc:

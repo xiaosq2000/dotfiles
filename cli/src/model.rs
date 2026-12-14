@@ -169,6 +169,8 @@ pub struct DownloadSpec {
     pub url: Option<serde_json::Value>,
     #[serde(default)]
     pub fonts: Option<Vec<String>>,
+    #[serde(default)]
+    pub filename: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

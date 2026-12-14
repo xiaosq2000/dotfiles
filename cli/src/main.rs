@@ -8,6 +8,7 @@ mod model;
 mod network;
 mod tui;
 mod ui;
+mod upgrade;
 mod vpn;
 mod wg;
 
@@ -114,10 +115,7 @@ enum Commands {
     },
 
     /// Upgrade managed toolchains locally (mise, pixi, fetch, sheldon)
-    Upgrade {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
+    Upgrade(upgrade::UpgradeArgs),
 
     /// Run repository pre-commit hooks and full test suite via `mise run check`
     Check,
@@ -244,6 +242,9 @@ _dotfiles_dynamic_fetch() {
             opts=('--json:Emit machine-readable JSON')
             if [[ "${words[CURRENT]:-}" == -* ]]; then
                 _describe -t options 'outdated option' opts
+            else
+                items=("${(@f)$(command dotfiles __complete downloads 2>/dev/null)}")
+                (( ${#items[@]} > 0 )) && [[ -n "${items[1]}" ]] && _describe -t downloads 'download id' items
             fi
             ;;
         status|sync|update)
@@ -281,28 +282,21 @@ _dotfiles_dynamic_jail() {
     fi
 }
 
-_dotfiles_dynamic_upgrade() {
-    local -a opts layers
-    opts=(
-        '-n:Check upstream versions without modifying anything'
-        '--dry-run:Check upstream versions without modifying anything'
-        '--now:Bypass mise 24h release-age cooldown for same-day releases'
-        '--only:Limit to specific layer(s) (mise,pixi,fetch,sheldon)'
-        '-v:Stream raw tool output and full dotfiles doctor report'
-        '--verbose:Stream raw tool output and full dotfiles doctor report'
-        '--no-doctor:Skip trailing dotfiles doctor verification'
-    )
+_dotfiles_dynamic_upgrade_targets() {
+    local -a targets
+    targets=("${(@f)$(command dotfiles __complete upgrade-targets 2>/dev/null)}")
+    (( ${#targets[@]} > 0 )) && [[ -n "${targets[1]}" ]] && _describe -t upgrade-targets 'upgrade target or @group' targets
+}
+
+_dotfiles_dynamic_upgrade_layers() {
+    local -a layers
     layers=(
-        'mise:CLIs, runtimes, LSPs, and agents in .chezmoidata/mise.toml'
+        'mise:CLIs, runtimes, LSPs, and agents'
         'pixi:Global pixi environments'
         'fetch:Managed apps, fonts, and Zotero plugins'
-        'sheldon:Zsh plugins via sheldon lock --update'
+        'sheldon:Zsh plugins'
     )
-    if [[ "${words[CURRENT-1]:-}" == "--only" ]]; then
-        _describe -t layers 'upgrade layer' layers
-    else
-        _describe -t options 'upgrade option' opts
-    fi
+    _describe -t layers 'upgrade layer' layers
 }
 
 _dotfiles_dynamic_reconcile() {
@@ -356,8 +350,14 @@ _dotfiles_dynamic_reconcile() {
     out = wire_zsh_subcommand(&out, "machine", "_dotfiles_dynamic_machines");
     out = wire_zsh_subcommand(&out, "fetch", "_dotfiles_dynamic_fetch");
     out = wire_zsh_subcommand(&out, "jail", "_dotfiles_dynamic_jail");
-    out = wire_zsh_subcommand(&out, "upgrade", "_dotfiles_dynamic_upgrade");
     out = wire_zsh_subcommand(&out, "reconcile", "_dotfiles_dynamic_reconcile");
+    // Typed `upgrade` subcommand keeps clap-generated flags and wires dynamic value completers.
+    out = out.replace(":TARGET:_default", ":TARGET:_dotfiles_dynamic_upgrade_targets");
+    out = out.replace(
+        "'*::targets -- Targets (`gh`, `kitty`, `layer\\:name`, `@group`). Omit to check all layers:_default'",
+        "'*::targets -- Targets (`gh`, `kitty`, `layer\\:name`, `@group`). Omit to check all layers:_dotfiles_dynamic_upgrade_targets'",
+    );
+    out = out.replace(":LAYERS:_default", ":LAYERS:_dotfiles_dynamic_upgrade_layers");
     out = out.replace(
         ":target -- SSH target host or alias (e.g. `workstation`, `imrl`, `workstation-imrl`):_default",
         ":target -- SSH target host or alias:_dotfiles_dynamic_herdr_machines",
@@ -425,9 +425,7 @@ fn run() -> anyhow::Result<i32> {
         }
         Some(Commands::Update { common }) => commands::cmd_sync(common.into_options(true)),
         Some(Commands::Reconcile { args }) => commands::exec_helper("dotfiles-reconcile", &args),
-        Some(Commands::Upgrade { args }) => {
-            commands::exec_helper("upgrade-toolchain.py", &args)
-        }
+        Some(Commands::Upgrade(args)) => upgrade::cmd_upgrade(args),
         Some(Commands::Check) => commands::cmd_check(),
         Some(Commands::Bootstrap) => commands::cmd_bootstrap(),
         Some(Commands::Completion { shell }) => {
@@ -676,7 +674,16 @@ mod tests {
         assert!(script.contains("'*::args:_dotfiles_dynamic_machines'"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_fetch'"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_jail'"));
-        assert!(script.contains("'*::args:_dotfiles_dynamic_upgrade'"));
+        assert!(script.contains(":TARGET:_dotfiles_dynamic_upgrade_targets"));
+        assert!(script.contains(":LAYERS:_dotfiles_dynamic_upgrade_layers"));
+        assert!(script.contains("Omit to check all layers:_dotfiles_dynamic_upgrade_targets"));
+        assert!(script.contains("dotfiles __complete upgrade-targets"));
+        assert!(script.contains("--yes["));
+        assert!(script.contains("--interactive["));
+        assert!(script.contains("--exclude="));
+        assert!(script.contains("--list-targets["));
+        assert!(script.contains("--changelog="));
+        assert!(script.contains("--refresh["));
         assert!(script.contains("'*::args:_dotfiles_dynamic_reconcile'"));
         assert!(script.contains("'reconcile:"));
         assert!(script.contains(":target -- SSH target host or alias:_dotfiles_dynamic_herdr_machines"));
@@ -685,9 +692,9 @@ mod tests {
         ));
         assert!(script.contains("'hardware:"));
         assert!(script.contains("'herdr:"));
-        assert!(script.contains("'--verbose:"));
-        assert!(script.contains("'--no-doctor:"));
-        assert!(script.contains("'--json:"));
+        assert!(script.contains("--verbose["));
+        assert!(script.contains("--no-doctor["));
+        assert!(script.contains("--json["));
     }
 
     #[test]

@@ -20,7 +20,7 @@ Commands:
                     remove what is no longer selected. Offline once installed.
     update [ID...]  move unpinned downloads to the latest upstream release.
                     Pinned downloads stay at their catalog tag.
-    outdated        list upstream releases newer than the locked version.
+    outdated [ID...] list upstream releases newer than the locked version.
     status          list what is selected, installed and pending, offline.
 
 GITHUB_TOKEN or GH_TOKEN, or a logged-in `gh`, raises GitHub's API allowance.
@@ -30,6 +30,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextlib
 import datetime
+import email.utils
 import fcntl
 import fnmatch
 import hashlib
@@ -50,12 +51,21 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+def _xdg_dir(var, fallback_rel):
+    raw = os.environ.get(var, "").strip()
+    if raw:
+        p = Path(raw).expanduser()
+        if p.is_absolute():
+            return p
+    return HOME / fallback_rel
+
+
 HOME = Path.home()
-MANIFEST = HOME / ".config/dotfiles/downloads.json"
+MANIFEST = _xdg_dir("XDG_CONFIG_HOME", ".config") / "dotfiles/downloads.json"
 STORE = HOME / ".local/opt/dotfiles"
 BIN = STORE / "bin"
-FONTS = HOME / ".local/share/fonts/dotfiles"
-LOCK = HOME / ".local/state/dotfiles/downloads.lock.json"
+FONTS = _xdg_dir("XDG_DATA_HOME", ".local/share") / "fonts/dotfiles"
+LOCK = _xdg_dir("XDG_STATE_HOME", ".local/state") / "dotfiles/downloads.lock.json"
 # Overridable so tests/check_fetch.py can serve releases from local files.
 API = os.environ.get("DOTFILES_FETCH_GITHUB_API", "https://api.github.com").rstrip("/")
 RAW = os.environ.get("DOTFILES_FETCH_GITHUB_RAW", "https://raw.githubusercontent.com").rstrip("/")
@@ -496,6 +506,31 @@ def source(spec, platform):
     raise Failure("no asset, file or url")
 
 
+def _parse_http_date_iso(raw_date):
+    """Convert an HTTP Last-Modified header into an ISO-8601 UTC timestamp, or None."""
+    if not raw_date:
+        return None
+    try:
+        dt = email.utils.parsedate_to_datetime(raw_date)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    else:
+        dt = dt.astimezone(datetime.timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _spec_kind(spec):
+    if "fonts" in spec:
+        return "font"
+    if str(spec.get("filename") or "").endswith(".xpi"):
+        return "plugin"
+    return "app"
+
+
 def _probe_direct_url(url, entry=None):
     """Probe an HTTP(S) direct URL via HEAD + conditional headers without downloading its body."""
     scheme = urllib.parse.urlsplit(url).scheme.lower()
@@ -514,6 +549,8 @@ def _probe_direct_url(url, entry=None):
             final_url = response.geturl()
             etag = response.headers.get("ETag")
             last_modified = response.headers.get("Last-Modified")
+            raw_len = response.headers.get("Content-Length")
+            size = int(raw_len) if raw_len and raw_len.isdigit() else None
     except NotModified:
         return {
             "url": url,
@@ -561,6 +598,8 @@ def _probe_direct_url(url, entry=None):
         "final_url": final_url,
         "etag": etag,
         "last_modified": last_modified,
+        "size": size,
+        "published_at": _parse_http_date_iso(last_modified),
         "probed": True,
         "not_modified": not_modified,
         "changed": changed,
@@ -583,12 +622,26 @@ def resolve(spec, platform, latest=False, entry=None):
                 raise Failure(f"{owner}/{repo}@{branch}: commit lookup returned no sha")
             short_sha = sha[:7]
             not_modified = bool(entry and entry.get("commit") == sha)
+            commit_obj = commit_data.get("commit") if isinstance(commit_data.get("commit"), dict) else {}
+            committer = commit_obj.get("committer") if isinstance(commit_obj.get("committer"), dict) else {}
+            author = commit_obj.get("author") if isinstance(commit_obj.get("author"), dict) else {}
+            published_at = committer.get("date") or author.get("date")
+            old_commit = entry.get("commit") if entry else None
+            if old_commit and old_commit != sha:
+                release_url = f"https://github.com/{owner}/{repo}/compare/{old_commit[:7]}...{short_sha}"
+            else:
+                release_url = commit_data.get("html_url") or f"https://github.com/{owner}/{repo}/commit/{short_sha}"
+            download_url = value
+            if value.startswith(f"https://codeload.github.com/{owner}/{repo}/zip/refs/heads/"):
+                download_url = f"https://codeload.github.com/{owner}/{repo}/zip/{sha}"
             return {
-                "url": value,
+                "url": download_url,
                 "version": short_sha,
                 "sha256": None,
                 "commit": sha,
-                "final_url": value,
+                "final_url": download_url,
+                "published_at": published_at if isinstance(published_at, str) else None,
+                "release_url": release_url if isinstance(release_url, str) else None,
                 "not_modified": not_modified,
             }
         return _probe_direct_url(value, entry=entry)
@@ -600,16 +653,31 @@ def resolve(spec, platform, latest=False, entry=None):
     tag = release["tag_name"]
     if pin and tag != pin:
         raise Failure(f"{repo}: requested tag {pin!r}, received {tag!r}")
+    published_at = release.get("published_at") if isinstance(release.get("published_at"), str) else None
+    release_url = release.get("html_url") if isinstance(release.get("html_url"), str) else None
+    if not release_url and repo and tag:
+        release_url = f"https://github.com/{repo}/releases/tag/{urllib.parse.quote(tag, safe='')}"
     if kind == "file":
-        return {"url": f"{RAW}/{repo}/{tag}/{value}", "version": tag, "sha256": None}
+        return {
+            "url": f"{RAW}/{repo}/{tag}/{value}",
+            "version": tag,
+            "sha256": None,
+            "published_at": published_at,
+            "release_url": release_url,
+        }
     assets = [a for a in release.get("assets", []) if fnmatch.fnmatchcase(a["name"], value)]
     if len(assets) != 1:
         raise Failure(f"{len(assets)} assets of {repo} {tag} match {value!r}")
     published = assets[0].get("digest") or ""
+    raw_size = assets[0].get("size")
+    size = raw_size if isinstance(raw_size, int) and raw_size >= 0 else None
     return {
         "url": assets[0]["browser_download_url"],
         "version": tag,
         "sha256": published[7:] if published.startswith("sha256:") else None,
+        "size": size,
+        "published_at": published_at,
+        "release_url": release_url,
     }
 
 
@@ -1013,7 +1081,7 @@ def selected(manifest):
 def refresh_caches(fonts_changed):
     jobs = [("update-desktop-database", HOME / ".local/share/applications")]
     if fonts_changed:
-        jobs.insert(0, ("fc-cache", HOME / ".local/share/fonts"))
+        jobs.insert(0, ("fc-cache", FONTS.parent))
     for program, directory in jobs:
         if not directory.is_dir():
             continue
@@ -1023,15 +1091,34 @@ def refresh_caches(fonts_changed):
             warn(f"{program} failed; run it again once the error above is fixed")
 
 
-def tidy():
+def tidy(only_ids=None):
     """Recover or remove what an interrupted run left behind.
 
     If a process was killed between the two renames inside swap(), `<final>` is
     missing while `.<final>.old` still holds the previous payload/fonts; restore
     it instead of deleting it. Otherwise remove leftover `.new`/`.old` and
     scratch directories so fontconfig does not scan partial copies.
+
+    When `only_ids` is provided (scoped update), strictly limit recovery and
+    cleanup to those resource IDs so unrelated interrupted swaps are never
+    touched.
     """
-    for old_path in list(STORE.glob("*/.*.old")) + list(FONTS.glob(".*.old")):
+    if only_ids is None:
+        old_paths = list(STORE.glob("*/.*.old")) + list(FONTS.glob(".*.old"))
+        leftovers = list(STORE.glob(".scratch-*")) + list(STORE.glob("*/.*.new")) + list(FONTS.glob(".*.new"))
+    else:
+        old_paths = []
+        leftovers = []
+        for identifier in sorted(only_ids):
+            old_paths.extend((STORE / identifier).glob(".*.old"))
+            font_old = FONTS / f".{identifier}.old"
+            if font_old.exists() or font_old.is_symlink():
+                old_paths.append(font_old)
+            leftovers.extend((STORE / identifier).glob(".*.new"))
+            font_new = FONTS / f".{identifier}.new"
+            if font_new.exists() or font_new.is_symlink():
+                leftovers.append(font_new)
+    for old_path in old_paths:
         name = old_path.name
         if name.startswith(".") and name.endswith(".old") and len(name) > 5:
             final = old_path.with_name(name[1:-4])
@@ -1039,7 +1126,6 @@ def tidy():
                 os.rename(old_path, final)
                 continue
         rmtree(old_path)
-    leftovers = list(STORE.glob(".scratch-*")) + list(STORE.glob("*/.*.new")) + list(FONTS.glob(".*.new"))
     for path in leftovers:
         rmtree(path)
 
@@ -1056,12 +1142,15 @@ def _target_matches_installed(identifier, spec, entry, target, same_source):
     return False
 
 
-def sync(manifest, lock, update=()):
-    """Bring the machine to the manifest. Catalog tags always take priority.
-    `update` moves unpinned downloads to latest; others keep their lock."""
+def sync(manifest, lock, update=(), scoped_only=False):
+    """Bring the machine to the manifest (or strictly update `update` IDs when `scoped_only=True`).
+
+    Catalog tags always take priority. When `scoped_only=True`, unrelated missing
+    or obsolete resources are never installed, repaired, or removed.
+    """
     global _PROGRESS
     started = time.monotonic()
-    tidy()
+    tidy(only_ids=set(update) if scoped_only else None)
     wanted = selected(manifest)
     resources = lock.setdefault("resources", {})
     failed = []
@@ -1071,17 +1160,23 @@ def sync(manifest, lock, update=()):
     progress = ProgressReporter()
     _PROGRESS = progress
     try:
-        for identifier in sorted(set(resources) - set(wanted)):
-            fonts_changed |= (FONTS / identifier).exists()
-            remove(identifier, resources.pop(identifier))
-            save(lock)
-            changed = True
-            log(f"removed {identifier}")
+        if not scoped_only:
+            for identifier in sorted(set(resources) - set(wanted)):
+                fonts_changed |= (FONTS / identifier).exists()
+                remove(identifier, resources.pop(identifier))
+                save(lock)
+                changed = True
+                log(f"removed {identifier}")
 
         to_resolve = []
         to_install = {}
         platform = manifest["platform"]
-        for identifier, spec in wanted.items():
+        active_wanted = (
+            {identifier: spec for identifier, spec in wanted.items() if identifier in update}
+            if scoped_only
+            else wanted
+        )
+        for identifier, spec in active_wanted.items():
             entry = resources.get(identifier)
             same_source = bool(entry and entry.get("source") == source_fingerprint(spec))
             if identifier in update or not same_source:
@@ -1217,13 +1312,21 @@ def _check_outdated_one(identifier, spec, entry, platform):
     except (Failure, OSError, http.client.HTTPException, KeyError, ValueError) as error:
         return {"id": identifier, "status": "error", "error": str(error)}
 
+    meta = {"kind": _spec_kind(spec)}
+    if target.get("size") is not None:
+        meta["size"] = target["size"]
+    if target.get("published_at"):
+        meta["published_at"] = target["published_at"]
+    if target.get("release_url"):
+        meta["release_url"] = target["release_url"]
+
     cur = entry["version"] if entry else "-"
     if is_direct_url:
         if entry and target.get("not_modified"):
-            return {"id": identifier, "current": cur, "latest": cur, "pinned": None, "status": "up-to-date"}
+            return {"id": identifier, "current": cur, "latest": cur, "pinned": None, "status": "up-to-date", **meta}
         if target.get("commit"):
             if entry and entry.get("commit") == target["commit"]:
-                return {"id": identifier, "current": cur, "latest": cur, "pinned": None, "status": "up-to-date"}
+                return {"id": identifier, "current": cur, "latest": cur, "pinned": None, "status": "up-to-date", **meta}
             if not entry or entry.get("commit"):
                 return {
                     "id": identifier,
@@ -1231,6 +1334,7 @@ def _check_outdated_one(identifier, spec, entry, platform):
                     "latest": target["version"],
                     "pinned": None,
                     "status": "outdated",
+                    **meta,
                 }
             return {
                 "id": identifier,
@@ -1239,6 +1343,7 @@ def _check_outdated_one(identifier, spec, entry, platform):
                 "pinned": None,
                 "status": "untracked",
                 "note": "follows a URL; `dotfiles fetch update` checks it",
+                **meta,
             }
         if entry and target.get("probed") and target.get("changed"):
             latest = target.get("version") or "updated"
@@ -1248,6 +1353,7 @@ def _check_outdated_one(identifier, spec, entry, platform):
                 "latest": latest,
                 "pinned": None,
                 "status": "outdated",
+                **meta,
             }
         if not entry and target.get("version"):
             return {
@@ -1256,6 +1362,7 @@ def _check_outdated_one(identifier, spec, entry, platform):
                 "latest": target["version"],
                 "pinned": None,
                 "status": "outdated",
+                **meta,
             }
         return {
             "id": identifier,
@@ -1264,6 +1371,7 @@ def _check_outdated_one(identifier, spec, entry, platform):
             "pinned": None,
             "status": "untracked",
             "note": "follows a URL; `dotfiles fetch update` checks it",
+            **meta,
         }
 
     if not entry or target["url"] != entry["url"]:
@@ -1275,15 +1383,18 @@ def _check_outdated_one(identifier, spec, entry, platform):
             "latest": nxt,
             "pinned": tag,
             "status": "pinned" if tag else "outdated",
+            **meta,
         }
-    return {"id": identifier, "current": cur, "latest": cur, "pinned": spec.get("tag"), "status": "up-to-date"}
+    return {"id": identifier, "current": cur, "latest": cur, "pinned": spec.get("tag"), "status": "up-to-date", **meta}
 
 
-def outdated(manifest, lock, json_out=False):
+def outdated(manifest, lock, json_out=False, only_ids=None):
     global _PROGRESS
     g = _glyphs(sys.stdout)
     resources = lock.get("resources", {})
     wanted = selected(manifest)
+    if only_ids is not None:
+        wanted = {k: v for k, v in wanted.items() if k in only_ids}
     platform = manifest["platform"]
     results = {}
     failed = 0
@@ -1319,12 +1430,18 @@ def outdated(manifest, lock, json_out=False):
         for identifier in sorted(results)
         if results[identifier]["status"] in ("outdated", "pinned", "untracked")
     ]
+    error_items = [
+        {"id": identifier, "error": results[identifier]["error"]}
+        for identifier in sorted(results)
+        if results[identifier]["status"] == "error"
+    ]
 
     if json_out:
         payload_out = {
             "checked": len(wanted),
             "failed": failed,
             "items": ordered_items,
+            "errors": error_items,
         }
         print(json.dumps(payload_out, indent=2))
         return 1 if failed else 0
@@ -1342,10 +1459,12 @@ def outdated(manifest, lock, json_out=False):
             continue
         nxt = item["latest"] or "-"
         tag = item.get("pinned")
+        size = item.get("size")
+        size_str = f" {_paint('2', f'({_format_bytes(size)})')}" if isinstance(size, int) and size > 0 else ""
         pin = f" {_paint('2', f'(catalog pin: {tag}; change it to upgrade)')}" if tag else ""
         rows.append(
             f"  {_paint('33', g['warn'])}  {_paint('1', f'{identifier:<22}')} "
-            f"{_paint('2', f'{cur:<18}')} {_paint('2', g['arrow'])} {_paint('36', nxt)}{pin}"
+            f"{_paint('2', f'{cur:<18}')} {_paint('2', g['arrow'])} {_paint('36', nxt)}{size_str}{pin}"
         )
 
     if rows:
@@ -1397,6 +1516,7 @@ def main():
     updating.add_argument("ids", nargs="*")
     outdated_cmd = commands.add_parser("outdated")
     outdated_cmd.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    outdated_cmd.add_argument("ids", nargs="*")
     commands.add_parser("status")
     arguments = parser.parse_args()
     command = arguments.command or "sync"
@@ -1406,21 +1526,40 @@ def main():
         warn(f"{MANIFEST} does not exist; `chezmoi apply` writes it")
         return 1
     LOCK.parent.mkdir(parents=True, exist_ok=True)
-    with open(LOCK.with_name(".downloads.flock"), "w") as guard:
+    flock_path = LOCK.with_name(".downloads.flock")
+    flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        guard_fd = os.open(str(flock_path), flags, 0o600)
+    except OSError as exc:
+        warn(f"refusing unsafe lock file {flock_path}: {exc}")
+        return 1
+    with os.fdopen(guard_fd, "r+") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX)
         lock = load(LOCK, {"resources": {}})
         if command == "status":
             return status(manifest, lock)
         if command == "outdated":
-            return outdated(manifest, lock, json_out=getattr(arguments, "json", False))
+            only_ids = None
+            raw_ids = getattr(arguments, "ids", None)
+            if raw_ids:
+                only_ids = set(raw_ids)
+                unknown = only_ids - set(manifest["resources"])
+                if unknown:
+                    warn(f"not selected on this machine: {', '.join(sorted(unknown))}")
+                    return 1
+            return outdated(manifest, lock, json_out=getattr(arguments, "json", False), only_ids=only_ids)
         update = ()
+        scoped_only = False
         if command == "update":
             update = set(arguments.ids or manifest["resources"])
             unknown = update - set(manifest["resources"])
             if unknown:
                 warn(f"not selected on this machine: {', '.join(sorted(unknown))}")
                 return 1
-        return sync(manifest, lock, update)
+            scoped_only = True
+        return sync(manifest, lock, update, scoped_only=scoped_only)
 
 
 if __name__ == "__main__":

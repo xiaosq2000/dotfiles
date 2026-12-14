@@ -112,11 +112,22 @@ pub struct ThemeListItem {
 
 #[derive(Debug, Clone)]
 pub struct ToolchainRow {
+    pub layer: &'static str,
     pub category: &'static str,
     pub id: String,
     pub detail: String,
     pub status: String,
     pub ok: bool,
+    pub upgrade_status: Option<String>,
+    pub upgrade_new: Option<String>,
+    pub upgrade_note: Option<String>,
+    pub upgrade_bump: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpgradeProbeUpdate {
+    pub items: Vec<crate::upgrade::PlanItemDto>,
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,6 +241,9 @@ pub struct App {
     pub mask_ips: bool,
     pub probe_in_flight: bool,
     pub herdr_probe_in_flight: bool,
+    pub upgrade_probe_in_flight: bool,
+    pub request_upgrade_probe: bool,
+    pub upgrade_probe_summary: Option<String>,
     pub last_probe_at: Option<Instant>,
     pub last_rate_at: Option<Instant>,
     pub glyphs: Glyphs,
@@ -282,6 +296,9 @@ impl App {
             mask_ips: false,
             probe_in_flight: false,
             herdr_probe_in_flight: false,
+            upgrade_probe_in_flight: false,
+            request_upgrade_probe: false,
+            upgrade_probe_summary: None,
             last_probe_at: None,
             last_rate_at: None,
             glyphs,
@@ -366,7 +383,32 @@ impl App {
             self.theme_idx = self.theme_idx.min(self.themes.len() - 1);
         }
 
-        // Build combined toolchain rows (mise + dotfiles-fetch).
+        // Build unified 4-layer toolchain rows (mise + pixi + dotfiles-fetch + sheldon),
+        // preserving any live upgrade probe badges already attached to matching rows.
+        #[derive(Clone, Default)]
+        struct SavedBadge {
+            status: Option<String>,
+            new_ver: Option<String>,
+            note: Option<String>,
+            bump: Option<String>,
+        }
+        let prev_badges: BTreeMap<(&'static str, String), SavedBadge> = self
+            .toolchain_rows
+            .iter()
+            .filter(|r| r.upgrade_status.is_some())
+            .map(|r| {
+                (
+                    (r.layer, r.id.clone()),
+                    SavedBadge {
+                        status: r.upgrade_status.clone(),
+                        new_ver: r.upgrade_new.clone(),
+                        note: r.upgrade_note.clone(),
+                        bump: r.upgrade_bump.clone(),
+                    },
+                )
+            })
+            .collect();
+
         let mut rows = Vec::new();
         let tc = &self.snapshot.report.checks.toolchain;
         for tool_id in &tc.selected_mise_tools {
@@ -385,21 +427,74 @@ impl App {
                     format!("{} @ {ver}", m.tool)
                 })
                 .unwrap_or_else(|| "mise".to_string());
+            let b = prev_badges
+                .get(&("mise", tool_id.clone()))
+                .cloned()
+                .unwrap_or_default();
             rows.push(ToolchainRow {
+                layer: "mise",
                 category: "mise",
                 id: tool_id.clone(),
                 detail: spec_info,
                 status: if missing { "missing shim" } else { "installed" }.to_string(),
                 ok: !missing,
+                upgrade_status: b.status,
+                upgrade_new: b.new_ver,
+                upgrade_note: b.note,
+                upgrade_bump: b.bump,
             });
+        }
+        // Append pixi + sheldon layers from compiled upgrade_catalog SSOT (reconcile.json)
+        let compiled_cat = crate::upgrade::load_compiled_upgrade_catalog();
+        let mut seen_pixi = std::collections::BTreeSet::new();
+        if let Some(ref cat) = compiled_cat {
+            for t in &cat.targets {
+                if t.layer == "pixi" && seen_pixi.insert(t.id.clone()) {
+                    let b = prev_badges
+                        .get(&("pixi", t.id.clone()))
+                        .cloned()
+                        .unwrap_or_default();
+                    rows.push(ToolchainRow {
+                        layer: "pixi",
+                        category: "pixi",
+                        id: t.id.clone(),
+                        detail: if t.description.is_empty() {
+                            "pixi global environment".to_string()
+                        } else {
+                            t.description.clone()
+                        },
+                        status: if tc.pixi.is_some() {
+                            "managed".to_string()
+                        } else {
+                            "pixi missing".to_string()
+                        },
+                        ok: tc.pixi.is_some(),
+                        upgrade_status: b.status,
+                        upgrade_new: b.new_ver,
+                        upgrade_note: b.note,
+                        upgrade_bump: b.bump,
+                    });
+                }
+            }
         }
         for item in &self.snapshot.fetch_items {
             if !item.selected {
                 continue;
             }
             let ok = item.installed_version.is_some();
+            let b = prev_badges
+                .get(&("fetch", item.id.clone()))
+                .cloned()
+                .unwrap_or_default();
             rows.push(ToolchainRow {
-                category: if item.kind == "font" { "font" } else { "fetch" },
+                layer: "fetch",
+                category: if item.kind == "font" {
+                    "font"
+                } else if item.kind == "plugin" {
+                    "plugin"
+                } else {
+                    "fetch"
+                },
                 id: item.id.clone(),
                 detail: item.source.clone(),
                 status: item
@@ -407,7 +502,38 @@ impl App {
                     .clone()
                     .unwrap_or_else(|| "not synced".to_string()),
                 ok,
+                upgrade_status: b.status,
+                upgrade_new: b.new_ver,
+                upgrade_note: b.note,
+                upgrade_bump: b.bump,
             });
+        }
+        if let Some(ref cat) = compiled_cat {
+            let mut seen_sheldon = std::collections::BTreeSet::new();
+            for t in &cat.targets {
+                if t.layer == "sheldon" && seen_sheldon.insert(t.id.clone()) {
+                    let b = prev_badges
+                        .get(&("sheldon", t.id.clone()))
+                        .cloned()
+                        .unwrap_or_default();
+                    rows.push(ToolchainRow {
+                        layer: "sheldon",
+                        category: "zsh",
+                        id: t.id.clone(),
+                        detail: if t.description.is_empty() {
+                            "sheldon zsh plugin".to_string()
+                        } else {
+                            t.description.clone()
+                        },
+                        status: "plugin".to_string(),
+                        ok: true,
+                        upgrade_status: b.status,
+                        upgrade_new: b.new_ver,
+                        upgrade_note: b.note,
+                        upgrade_bump: b.bump,
+                    });
+                }
+            }
         }
         self.toolchain_rows = rows;
         self.clamp_tools_idx();
@@ -667,6 +793,42 @@ impl App {
         ));
     }
 
+    pub fn apply_upgrade_probe_update(&mut self, upd: UpgradeProbeUpdate) {
+        self.upgrade_probe_in_flight = false;
+        let by_key: BTreeMap<(&str, &str), &crate::upgrade::PlanItemDto> = upd
+            .items
+            .iter()
+            .map(|it| ((it.layer.as_str(), it.id.as_str()), it))
+            .collect();
+        for row in &mut self.toolchain_rows {
+            if let Some(it) = by_key.get(&(row.layer, row.id.as_str())) {
+                row.upgrade_status = Some(it.status.clone());
+                row.upgrade_new = it.new.clone();
+                row.upgrade_note = it.note.clone();
+                row.upgrade_bump = it.bump.clone();
+            } else {
+                row.upgrade_status = None;
+                row.upgrade_new = None;
+                row.upgrade_note = None;
+                row.upgrade_bump = None;
+            }
+        }
+        self.upgrade_probe_summary = Some(upd.summary.clone());
+        self.status_msg = Some(upd.summary);
+        self.clamp_tools_idx();
+    }
+
+    pub fn clear_upgrade_badges(&mut self) {
+        for row in &mut self.toolchain_rows {
+            row.upgrade_status = None;
+            row.upgrade_new = None;
+            row.upgrade_note = None;
+            row.upgrade_bump = None;
+        }
+        self.upgrade_probe_summary = None;
+        self.clamp_tools_idx();
+    }
+
     pub fn selected_herdr_entry(&self) -> Option<&HerdrFederationEntry> {
         let Some(NetworkItemKind::HerdrFederation(key)) = self.network_items.get(self.network_idx)
         else {
@@ -766,9 +928,18 @@ impl App {
                 true
             } else {
                 r.id.to_ascii_lowercase().contains(&q)
+                    || r.layer.to_ascii_lowercase().contains(&q)
                     || r.category.to_ascii_lowercase().contains(&q)
                     || r.detail.to_ascii_lowercase().contains(&q)
                     || r.status.to_ascii_lowercase().contains(&q)
+                    || r.upgrade_status
+                        .as_deref()
+                        .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
+                    || (q == "outdated"
+                        && matches!(
+                            r.upgrade_status.as_deref(),
+                            Some("available" | "estimated" | "cooldown")
+                        ))
             };
             if matches_row {
                 out.push(ToolItemKind::Toolchain(i));

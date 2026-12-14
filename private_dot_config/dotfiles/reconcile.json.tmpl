@@ -57,6 +57,219 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
 {{-   $spec := index $.mise $id -}}
 {{-   $_ := set $miseBins $id (get $spec "bin" | default $id) -}}
 {{- end -}}
+{{- /*
+  Unified 4-layer upgrade catalog compiled once from .chezmoidata/* +
+  software-selection + sheldon plugins.toml (zero $HOME probes).
+  Consumed by both Python `upgrade/` and Rust `dotfiles` CLI/TUI/completions.
+*/ -}}
+{{- $sheldonToml := include "private_dot_config/sheldon/plugins.toml" | fromToml -}}
+{{- $sheldonNames := list -}}
+{{- if has "sheldon" $selection.mise -}}
+{{-   range $pname, $_ := (get $sheldonToml "plugins" | default dict) -}}
+{{-     $sheldonNames = append $sheldonNames $pname -}}
+{{-   end -}}
+{{-   $sheldonNames = $sheldonNames | sortAlpha -}}
+{{- end -}}
+{{- $upgTargets := list -}}
+{{- $activeKeys := dict -}}
+{{- $miseKeys := list -}}
+{{- range $id := $selection.mise -}}
+{{-   $spec := index $.mise $id -}}
+{{-   $backend := $spec.tool -}}
+{{-   $ver := get $spec "version" | default "latest" -}}
+{{-   $policy := "latest" -}}
+{{-   if ne $ver "latest" -}}
+{{-     if or (eq $ver "lts") (eq $ver "stable") (eq $ver "nightly") (hasSuffix ".x" $ver) -}}
+{{-       $policy = "track" -}}
+{{-     else -}}
+{{-       $policy = "exact" -}}
+{{-     end -}}
+{{-   end -}}
+{{-   $aliases := list -}}
+{{-   $binName := get $spec "bin" | default "" -}}
+{{-   if and $binName (ne $binName $id) -}}
+{{-     $aliases = append $aliases $binName -}}
+{{-   end -}}
+{{-   if ne $backend $id -}}
+{{-     $aliases = append $aliases $backend -}}
+{{-   end -}}
+{{-   $short := $backend -}}
+{{-   if contains ":" $short -}}
+{{-     $short = index (splitList ":" $short) 1 -}}
+{{-   end -}}
+{{-   if contains "/" $short -}}
+{{-     $parts := splitList "/" $short -}}
+{{-     $short = index $parts (sub (len $parts) 1) -}}
+{{-   end -}}
+{{-   if and (ne $short $id) (not (has $short $aliases)) -}}
+{{-     $aliases = append $aliases $short -}}
+{{-   end -}}
+{{-   $desc := get $spec "description" | default $backend -}}
+{{-   $key := printf "mise:%s" $id -}}
+{{-   $_ := set $activeKeys $key true -}}
+{{-   $miseKeys = append $miseKeys $key -}}
+{{-   $upgTargets = append $upgTargets (dict
+        "layer" "mise"
+        "id" $id
+        "backend_id" $backend
+        "kind" "cli"
+        "policy" $policy
+        "requested" $ver
+        "aliases" $aliases
+        "description" $desc
+      ) -}}
+{{- end -}}
+{{- $pixiKeys := list -}}
+{{- range $pkg := $selection.packages -}}
+{{-   $pspec := get (get $.packages $pkg | default dict) "exposed" | default (list $pkg) -}}
+{{-   $rawSpec := get $.packages $pkg | default dict -}}
+{{-   $isGit := hasKey $rawSpec "git" -}}
+{{-   $aliases := list -}}
+{{-   range $exp := $pspec -}}
+{{-     if and (ne $exp $pkg) (not (has $exp $aliases)) -}}
+{{-       $aliases = append $aliases $exp -}}
+{{-     end -}}
+{{-   end -}}
+{{-   $key := printf "pixi:%s" $pkg -}}
+{{-   $_ := set $activeKeys $key true -}}
+{{-   $pixiKeys = append $pixiKeys $key -}}
+{{-   $upgTargets = append $upgTargets (dict
+        "layer" "pixi"
+        "id" $pkg
+        "backend_id" $pkg
+        "kind" "env"
+        "policy" (ternary "exact" "latest" (hasKey $rawSpec "rev"))
+        "requested" (get $rawSpec "rev" | default "*")
+        "channels" (list "conda-forge")
+        "git" $isGit
+        "aliases" $aliases
+        "description" "pixi global environment"
+      ) -}}
+{{- end -}}
+{{- $fetchKeys := list -}}
+{{- $appKeys := list -}}
+{{- $fontKeys := list -}}
+{{- $pluginKeys := list -}}
+{{- range $id := $selection.downloads -}}
+{{-   $spec := index $.downloads $id -}}
+{{-   $kind := "app" -}}
+{{-   if hasKey $spec "fonts" -}}
+{{-     $kind = "font" -}}
+{{-   else if hasSuffix ".xpi" (get $spec "filename" | default "") -}}
+{{-     $kind = "plugin" -}}
+{{-   end -}}
+{{-   $tag := get $spec "tag" | default "" -}}
+{{-   $policy := ternary "exact" "latest" (ne $tag "") -}}
+{{-   $aliases := list -}}
+{{-   if hasKey $spec "bin" -}}
+{{-     $bval := index $spec "bin" -}}
+{{-     if kindIs "map" $bval -}}
+{{-       range $bk, $_ := $bval -}}
+{{-         if and (ne $bk $id) (not (has $bk $aliases)) -}}
+{{-           $aliases = append $aliases $bk -}}
+{{-         end -}}
+{{-       end -}}
+{{-     else if kindIs "slice" $bval -}}
+{{-       range $be := $bval -}}
+{{-         $bn := base $be -}}
+{{-         if and $bn (ne $bn $id) (not (has $bn $aliases)) -}}
+{{-           $aliases = append $aliases $bn -}}
+{{-         end -}}
+{{-       end -}}
+{{-     end -}}
+{{-   end -}}
+{{-   $key := printf "fetch:%s" $id -}}
+{{-   $_ := set $activeKeys $key true -}}
+{{-   $fetchKeys = append $fetchKeys $key -}}
+{{-   if eq $kind "app" -}}{{- $appKeys = append $appKeys $key -}}{{- end -}}
+{{-   if eq $kind "font" -}}{{- $fontKeys = append $fontKeys $key -}}{{- end -}}
+{{-   if eq $kind "plugin" -}}{{- $pluginKeys = append $pluginKeys $key -}}{{- end -}}
+{{-   $upgTargets = append $upgTargets (dict
+        "layer" "fetch"
+        "id" $id
+        "backend_id" $id
+        "kind" $kind
+        "policy" $policy
+        "requested" (ternary $tag "latest" (ne $tag ""))
+        "aliases" ($aliases | sortAlpha)
+        "description" (printf "fetch %s" $kind)
+      ) -}}
+{{- end -}}
+{{- $sheldonKeys := list -}}
+{{- range $pname := $sheldonNames -}}
+{{-   $pspec := index (get $sheldonToml "plugins" | default dict) $pname -}}
+{{-   $gh := get $pspec "github" | default "" -}}
+{{-   $key := printf "sheldon:%s" $pname -}}
+{{-   $_ := set $activeKeys $key true -}}
+{{-   $sheldonKeys = append $sheldonKeys $key -}}
+{{-   $upgTargets = append $upgTargets (dict
+        "layer" "sheldon"
+        "id" $pname
+        "backend_id" $pname
+        "kind" "zsh"
+        "policy" "latest"
+        "requested" "HEAD"
+        "aliases" (list)
+        "description" (ternary (printf "sheldon plugin (%s)" $gh) "sheldon zsh plugin" (ne $gh ""))
+      ) -}}
+{{- end -}}
+{{- $upgGroups := dict
+      "mise" (dict "description" "All mise items (CLIs, runtimes, LSPs, and agents)" "members" ($miseKeys | sortAlpha))
+      "pixi" (dict "description" "All pixi items (Global environments)" "members" ($pixiKeys | sortAlpha))
+      "fetch" (dict "description" "All fetch items (Managed apps, fonts, and plugins)" "members" ($fetchKeys | sortAlpha))
+      "sheldon" (dict "description" "All sheldon items (Zsh plugins)" "members" ($sheldonKeys | sortAlpha))
+      "apps" (dict "description" "Managed GUI/app downloads (kitty, zotero, alma-server)" "members" ($appKeys | sortAlpha))
+      "fonts" (dict "description" "Managed font families (fetch)" "members" ($fontKeys | sortAlpha))
+      "plugins" (dict "description" "Managed Zotero plugins (fetch)" "members" ($pluginKeys | sortAlpha))
+-}}
+{{- range $gname, $gspec := (get . "upgrade_groups" | default dict) -}}
+{{-   $members := list -}}
+{{-   range $id := (get $gspec "mise" | default list) -}}
+{{-     $k := printf "mise:%s" $id -}}
+{{-     if hasKey $activeKeys $k -}}{{- $members = append $members $k -}}{{- end -}}
+{{-   end -}}
+{{-   range $id := (get $gspec "packages" | default list) -}}
+{{-     $k := printf "pixi:%s" $id -}}
+{{-     if hasKey $activeKeys $k -}}{{- $members = append $members $k -}}{{- end -}}
+{{-   end -}}
+{{-   range $id := (get $gspec "downloads" | default list) -}}
+{{-     $k := printf "fetch:%s" $id -}}
+{{-     if hasKey $activeKeys $k -}}{{- $members = append $members $k -}}{{- end -}}
+{{-   end -}}
+{{-   if (get $gspec "sheldon_all" | default false) -}}
+{{-     $members = concat $members $sheldonKeys -}}
+{{-   end -}}
+{{-   $entry := dict "description" (get $gspec "description" | default $gname) "members" ($members | uniq | sortAlpha) -}}
+{{-   $_ := set $upgGroups $gname $entry -}}
+{{-   range $alias := (get $gspec "aliases" | default list) -}}
+{{-     $_ := set $upgGroups $alias $entry -}}
+{{-   end -}}
+{{- end -}}
+{{- range $bname := (get $m "bundles" | default list) -}}
+{{-   if not (hasKey $upgGroups $bname) -}}
+{{-     $bspec := index $.bundles $bname -}}
+{{-     $members := list -}}
+{{-     range $id := (get $bspec "mise" | default list) -}}
+{{-       $k := printf "mise:%s" $id -}}
+{{-       if hasKey $activeKeys $k -}}{{- $members = append $members $k -}}{{- end -}}
+{{-     end -}}
+{{-     range $id := (get $bspec "packages" | default list) -}}
+{{-       $k := printf "pixi:%s" $id -}}
+{{-       if hasKey $activeKeys $k -}}{{- $members = append $members $k -}}{{- end -}}
+{{-     end -}}
+{{-     range $id := (get $bspec "downloads" | default list) -}}
+{{-       $k := printf "fetch:%s" $id -}}
+{{-       if hasKey $activeKeys $k -}}{{- $members = append $members $k -}}{{- end -}}
+{{-     end -}}
+{{-     $_ := set $upgGroups $bname (dict "description" (get $bspec "description" | default (printf "Bundle %s" $bname)) "members" ($members | uniq | sortAlpha)) -}}
+{{-   end -}}
+{{- end -}}
+{{- $upgradeCatalog := dict
+      "schema_version" 1
+      "mise_release_age" "1d"
+      "targets" $upgTargets
+      "groups" $upgGroups
+-}}
 {{- dict
       "schema_version" 1
       "machine" .machine
@@ -74,6 +287,7 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
       "secrets" .secrets
       "selection" $selection
       "mise_bins" $miseBins
+      "upgrade_catalog" $upgradeCatalog
       "herdr_plugin_manifest" $herdrManifest
       "dotfiles_cli_version" (index .mise "dotfiles-cli").version
       "system_policy" (get . "system_policy" | default dict)

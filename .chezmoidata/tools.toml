@@ -241,6 +241,54 @@ exposed = ["zsh"]
 exposed = ["git"]
 
 ################################################################################
+# Semantic upgrade groups (`dotfiles upgrade @<group>`)
+#
+# Compiled into `~/.config/dotfiles/reconcile.json` (`upgrade_catalog`) by
+# chezmoi so Python `upgrade/` and Rust `dotfiles` completions share one SSOT.
+################################################################################
+
+[upgrade_groups.agents]
+description = "Coding agents and workspace tools"
+mise = ["agy", "codex", "claude-code", "pi", "rtk", "herdr"]
+downloads = ["alma-server"]
+
+[upgrade_groups.zotero]
+description = "Zotero desktop, plugins, and MCP/CLI bridge"
+mise = ["zotero-mcp-server"]
+downloads = ["zotero", "better-bibtex", "extra-meta", "arxiv-workflow"]
+
+[upgrade_groups.lsp]
+description = "Language servers, formatters, and linters"
+mise = [
+    "lua-language-server",
+    "taplo",
+    "marksman",
+    "stylua",
+    "shfmt",
+    "bash-language-server",
+    "yaml-language-server",
+    "vscode-langservers-extracted",
+    "dockerfile-language-server-nodejs",
+    "prettierd",
+    "ruff",
+    "ty",
+    "tex-fmt",
+    "shellcheck",
+]
+packages = ["clang-tools", "clang-format", "cmake-language-server"]
+
+[upgrade_groups.runtimes]
+description = "Language runtimes and build systems"
+mise = ["uv", "node", "pnpm", "deno", "rust", "cmake", "ninja"]
+
+[upgrade_groups.shell]
+description = "Zsh, prompt, navigation, and shell plugins"
+aliases = ["zsh"]
+packages = ["zsh"]
+mise = ["sheldon", "starship", "fzf", "zoxide", "eza"]
+sheldon_all = true
+
+################################################################################
 # Distribution system packages (sudo hosts only)
 #
 # Checked on 2026-11-22 on Ubuntu 26.04 (resolute). Each entry declares

@@ -562,6 +562,229 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     assert "rose-pine:" in dyn_res.stdout
     vpn_dyn = subprocess.run([*CMD, "__complete", "vpns"], env=test_env, text=True, capture_output=True, check=True)
     assert "um:" in vpn_dyn.stdout, vpn_dyn.stdout
+    # `test_env` is initialized with `machine=container` (bundles = []), so compiled
+    # `reconcile.json` honestly emits 0 upgrade targets instead of phantom tools.
+    upg_dyn = subprocess.run(
+        [*CMD, "__complete", "upgrade-targets"], env=test_env, text=True, capture_output=True, check=True
+    )
+    assert upg_dyn.stdout.strip() == "", f"container should emit 0 upgrade targets, got:\n{upg_dyn.stdout}"
+
+    # Compiled `reconcile.json` fast-path completion parity (workstation vs container, zero `chezmoi` needed)
+    for prof_name, expect_alma, expect_empty in (("workstation", True, False), ("container", False, True)):
+        prof_xdg = home / f"xdg-{prof_name}"
+        rec_file = prof_xdg / "dotfiles/reconcile.json"
+        rec_file.parent.mkdir(parents=True, exist_ok=True)
+        rendered_rec = subprocess.run(
+            [
+                "chezmoi",
+                "execute-template",
+                "--source",
+                str(ROOT),
+                "--override-data",
+                json.dumps({"machine": prof_name, "theme": "rose-pine"}),
+            ],
+            input=(ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl").read_text(encoding="utf-8"),
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout
+        rec_file.write_text(rendered_rec, encoding="utf-8")
+        fast_env = {**test_env, "XDG_CONFIG_HOME": str(prof_xdg), "PATH": "/usr/bin:/bin"}
+        fast_res = subprocess.run(
+            [*CMD, "__complete", "upgrade-targets"], env=fast_env, text=True, capture_output=True, check=True
+        )
+        if expect_empty:
+            assert fast_res.stdout.strip() == "", f"container should emit 0 targets, got:\n{fast_res.stdout}"
+        else:
+            assert "@agents:" in fast_res.stdout and "@fonts:" in fast_res.stdout, fast_res.stdout
+            assert "neovim:" in fast_res.stdout and "kitty:" in fast_res.stdout, fast_res.stdout
+            assert "zsh-vi-mode:" in fast_res.stdout, fast_res.stdout
+            if expect_alma:
+                assert "alma-server:" in fast_res.stdout, fast_res.stdout
+
+    # Zsh `_describe` colon escaping: colliding IDs (`mise:dup`, `pixi:dup`) MUST escape `:` in candidate value!
+    col_xdg = home / "xdg-collision"
+    col_rec = col_xdg / "dotfiles/reconcile.json"
+    col_rec.parent.mkdir(parents=True, exist_ok=True)
+    col_rec.write_text(
+        json.dumps(
+            {
+                "upgrade_catalog": {
+                    "schema_version": 1,
+                    "targets": [
+                        {"layer": "mise", "id": "dup", "kind": "cli", "description": "mise: tool"},
+                        {"layer": "pixi", "id": "dup", "kind": "env", "description": "pixi: env"},
+                    ],
+                    "groups": {},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    col_res = subprocess.run(
+        [*CMD, "__complete", "upgrade-targets"],
+        env={**test_env, "XDG_CONFIG_HOME": str(col_xdg), "PATH": "/usr/bin:/bin"},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "mise\\:dup:[mise] mise\\: tool" in col_res.stdout, col_res.stdout
+    assert "pixi\\:dup:[pixi] pixi\\: env" in col_res.stdout, col_res.stdout
+
+    # Real PTY + approval-boundary tests for Rust `dotfiles upgrade`:
+    # 1. `dotfiles upgrade -i -y` rejected by Clap (never applies on TTY or non-TTY)
+    # 2. `dotfiles upgrade -- --yes` preserves `--` boundary (never becomes auto-approval!)
+    # 3. `dotfiles upgrade -i` renders Ratatui Viewport::Inline, cancels on `q` and Ctrl-C, restores termios!
+    # 4. Unexpected helper disconnect & malformed NDJSON both exit non-zero cleanly (never hang or report 0!)
+    import fcntl, pty, select, struct, termios, time as _time
+
+    pty_home = home / "pty-upgrade"
+    pty_libexec = pty_home / ".local/libexec/dotfiles"
+    pty_libexec.mkdir(parents=True, exist_ok=True)
+    pty_log = pty_home / "helper.log"
+    stub_upg = pty_libexec / "upgrade-toolchain.py"
+    stub_upg.write_text(
+        f"#!/usr/bin/env python3\n"
+        f"import json, os, sys, time\n"
+        f"with open({str(pty_log)!r}, 'a') as fh:\n"
+        f"    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        f"mode = os.environ.get('TEST_STUB_MODE', 'normal')\n"
+        f"if mode == 'malformed':\n"
+        f"    print('{{not valid json', flush=True)\n"
+        f"    sys.exit(0)\n"
+        f"if mode == 'check_yes_boundary' and '--yes' in sys.argv[1:] and '--' not in sys.argv[1:]:\n"
+        f"    sys.stderr.write('ERROR: unguarded --yes reached helper!\\n')\n"
+        f"    sys.exit(99)\n"
+        f"if '--' in sys.argv[1:] and '--yes' in sys.argv[sys.argv.index('--')+1:]:\n"
+        f"    sys.stderr.write('error: unknown target --yes\\n')\n"
+        f"    sys.exit(2)\n"
+        f"print(json.dumps({{'event':'phase','layers':['mise']}}), flush=True)\n"
+        f"print(json.dumps({{'event':'probe_done','layer':'mise','status':'ok'}}), flush=True)\n"
+        f"print(json.dumps({{'event':'plan_ready','layers':['mise'],'targets':[],'excludes':[],"
+        f"'notices':[],'proxy_warning':None,'cache_age':None,"
+        f"'probes':{{'mise':{{'status':'ok','elapsed':0.1,'up_to_date':1,'summary':None,'error_output':''}}}},"
+        f"'items':[{{'key':'mise:gh','layer':'mise','id':'gh','old':'2.0','new':'2.1','status':'available',"
+        f"'bump':'minor','size_bytes':None,'published_at':None,'release_url':None,'note':None,'default_selected':True}}]}}), flush=True)\n"
+        f"if mode == 'crash_after_plan':\n"
+        f"    sys.exit(1)\n"
+        f"if mode == 'picker_malformed':\n"
+        f"    time.sleep(0.2)\n"
+        f"    print('{{corrupt post-plan json', flush=True)\n"
+        f"    sys.exit(1)\n"
+        f"if mode == 'picker_disconnect':\n"
+        f"    time.sleep(0.2)\n"
+        f"    sys.exit(1)\n"
+        f"for line in sys.stdin:\n"
+        f"    if 'cancel' in line:\n"
+        f"        print(json.dumps({{'event':'finished','exit_code':0,'elapsed':0.1}}), flush=True)\n"
+        f"        sys.exit(0)\n"
+        f"print(json.dumps({{'event':'finished','exit_code':0,'elapsed':0.1}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    stub_upg.chmod(0o755)
+    pty_env = {**test_env, "HOME": str(pty_home), "TERM": "xterm-256color"}
+
+    # Conflict: `-i -y` rejected immediately by Clap (helper never even runs)
+    conflict_res = subprocess.run(
+        [*CMD, "upgrade", "-i", "-y"], env=pty_env, text=True, capture_output=True, check=False
+    )
+    assert conflict_res.returncode != 0 and not pty_log.exists(), conflict_res.stderr
+
+    # Positional `-- --yes`: helper sees `['--', '--yes']` and exits 2 (NEVER auto-approves!)
+    pos_yes_res = subprocess.run(
+        [*CMD, "upgrade", "--", "--yes"],
+        env={**pty_env, "TEST_STUB_MODE": "check_yes_boundary"},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert pos_yes_res.returncode == 2, f"expected exit 2, got {pos_yes_res.returncode}: {pos_yes_res.stderr}"
+    logged_argv = json.loads(pty_log.read_text().splitlines()[-1])
+    assert "--" in logged_argv and logged_argv[logged_argv.index("--") + 1 :] == ["--yes"], logged_argv
+
+    def _run_pty(cli_args, key_to_send=None, extra_env=None):
+        master_fd, slave_fd = pty.openpty()
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        saved_lflag = termios.tcgetattr(slave_fd)[3]
+        assert (saved_lflag & termios.ICANON) and (saved_lflag & termios.ECHO)
+        try:
+            env_use = {**pty_env, **(extra_env or {})}
+            proc = subprocess.Popen(
+                [*CMD, *cli_args],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=env_use,
+                close_fds=True,
+            )
+            captured = bytearray()
+            deadline = _time.monotonic() + 8.0
+            answered_dsr = False
+            sent_key = False
+            while _time.monotonic() < deadline:
+                rlist, _, _ = select.select([master_fd], [], [], 0.05)
+                if rlist:
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                        if not chunk:
+                            break
+                        captured.extend(chunk)
+                    except OSError:
+                        break
+                if not answered_dsr and b"\x1b[6n" in captured:
+                    os.write(master_fd, b"\x1b[10;1R")
+                    answered_dsr = True
+                if key_to_send is not None and not sent_key and b"Select upgrades" in captured:
+                    os.write(master_fd, key_to_send)
+                    sent_key = True
+                if proc.poll() is not None:
+                    break
+            rc = proc.wait(timeout=5)
+            after_lflag = termios.tcgetattr(slave_fd)[3]
+            assert (after_lflag & termios.ICANON) and (after_lflag & termios.ECHO), (
+                "PTY termios ICANON/ECHO not restored after Ratatui exit!"
+            )
+            return rc, captured.decode(errors="replace"), answered_dsr, sent_key
+        finally:
+            for fd in (slave_fd, master_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    # PTY `-i` with `q` cancel + termios restoration check
+    rc_q, out_q, dsr_q, sent_q = _run_pty(["upgrade", "-i"], key_to_send=b"q")
+    assert dsr_q and sent_q and rc_q == 0, f"PTY q cancel failed ({rc_q}):\n{out_q}"
+
+    # PTY `-i` with Ctrl-C cancel + termios restoration check
+    rc_c, out_c, dsr_c, sent_c = _run_pty(["upgrade", "-i"], key_to_send=b"\x03")
+    assert dsr_c and sent_c and rc_c == 0, f"PTY Ctrl-C cancel failed ({rc_c}):\n{out_c}"
+
+    # PTY `-- --yes` MUST exit 2 (never become auto-approval on TTY either!)
+    rc_py, out_py, _, _ = _run_pty(["upgrade", "--", "--yes"], extra_env={"TEST_STUB_MODE": "check_yes_boundary"})
+    assert rc_py == 2, f"PTY -- --yes exited {rc_py}:\n{out_py}"
+
+    # PTY `-i -y` MUST fail cleanly via Clap on TTY too!
+    rc_iy, out_iy, _, _ = _run_pty(["upgrade", "-i", "-y"])
+    assert rc_iy != 0, f"PTY -i -y exited {rc_iy}:\n{out_iy}"
+
+    # PTY helper crashing AFTER `plan_ready` without `finished` MUST render plan AND exit non-zero!
+    rc_crash, out_crash, _, _ = _run_pty(["upgrade", "-y"], extra_env={"TEST_STUB_MODE": "crash_after_plan"})
+    assert rc_crash != 0 and "gh" in out_crash and "2.1" in out_crash, (
+        f"crashed helper did not render plan or reported exit 0 ({rc_crash}):\n{out_crash}"
+    )
+
+    # PTY malformed NDJSON before plan MUST exit non-zero without hanging!
+    rc_mal, out_mal, _, _ = _run_pty(["upgrade", "-n"], extra_env={"TEST_STUB_MODE": "malformed"})
+    assert rc_mal != 0, f"malformed NDJSON reported exit 0:\n{out_mal}"
+
+    # PTY picker open when helper emits corrupt post-plan JSON MUST abort non-zero & restore termios!
+    rc_pmal, out_pmal, dsr_pmal, _ = _run_pty(["upgrade", "-i"], extra_env={"TEST_STUB_MODE": "picker_malformed"})
+    assert dsr_pmal and rc_pmal != 0, f"picker swallowed post-plan DecodeError ({rc_pmal}):\n{out_pmal}"
+
+    # PTY picker open when helper disconnects/crashes MUST abort non-zero & restore termios!
+    rc_pdis, out_pdis, dsr_pdis, _ = _run_pty(["upgrade", "-i"], extra_env={"TEST_STUB_MODE": "picker_disconnect"})
+    assert dsr_pdis and rc_pdis != 0, f"picker hung or exited 0 on disconnect ({rc_pdis}):\n{out_pdis}"
 
     # Offline Herdr federation CLI tests (`status`, `--probe`, `sync --dry-run`,
     # label->profile_id resolution for `enable`/`disable`/`remove`, and completion).
