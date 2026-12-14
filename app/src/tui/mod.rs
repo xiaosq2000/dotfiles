@@ -1,5 +1,7 @@
 pub mod app;
 pub mod docs;
+#[cfg(test)]
+mod render_tests;
 pub mod theme;
 pub mod ui;
 
@@ -58,7 +60,7 @@ fn spawn_network_probe(app: &mut App, probe_rx: &mut Option<mpsc::Receiver<Probe
     let (tx, rx) = mpsc::channel();
     *probe_rx = Some(rx);
     thread::spawn(move || {
-        let upd = network::run_tui_probe_cycle(&report, &vpns, &vpn_catalog);
+        let upd = network::run_probe_cycle(&report, &vpns, &vpn_catalog);
         let _ = tx.send(upd);
     });
 }
