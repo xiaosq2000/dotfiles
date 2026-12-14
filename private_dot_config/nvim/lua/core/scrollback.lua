@@ -474,16 +474,17 @@ end
 --- race between the two reads.
 ---@param visual_plain string[]
 ---@param unwrapped_plain string[]
----@return boolean[]
+---@return boolean[] soft_wraps, table<integer, boolean> soft_wrap_trim
 function M.detect_soft_wraps(visual_plain, unwrapped_plain)
 	local v_count = #visual_plain
 	local u_count = #unwrapped_plain
 	local soft_wraps = {}
+	local soft_wrap_trim = {}
 	for i = 1, v_count do
 		soft_wraps[i] = false
 	end
 	if v_count == 0 or u_count == 0 then
-		return soft_wraps
+		return soft_wraps, soft_wrap_trim
 	end
 
 	local function ends_with(haystack, suffix)
@@ -500,20 +501,21 @@ function M.detect_soft_wraps(visual_plain, unwrapped_plain)
 	local function try_match_logical(v_end, target)
 		local cur = visual_plain[v_end]
 		if cur == target then
-			return v_end
+			return v_end, nil
 		end
 		if not ends_with(target, cur) then
-			return nil
+			return nil, nil
 		end
 		local acc = cur
 		local k = v_end - 1
+		local trimmed_rows = nil
 		while k >= 1 and #acc < #target do
 			local prev = visual_plain[k]
 			local cand = prev .. acc
 			if #cand <= #target and ends_with(target, cand) then
 				acc = cand
 				if #acc == #target then
-					return k
+					return k, trimmed_rows
 				end
 				k = k - 1
 			elseif prev:sub(-1) == " " then
@@ -521,19 +523,21 @@ function M.detect_soft_wraps(visual_plain, unwrapped_plain)
 				-- that `recent-unwrapped` omits when rejoining.
 				local trimmed = prev:sub(1, -2) .. acc
 				if #trimmed <= #target and ends_with(target, trimmed) then
+					trimmed_rows = trimmed_rows or {}
+					table.insert(trimmed_rows, k)
 					acc = trimmed
 					if #acc == #target then
-						return k
+						return k, trimmed_rows
 					end
 					k = k - 1
 				else
-					return nil
+					return nil, nil
 				end
 			else
-				return nil
+				return nil, nil
 			end
 		end
-		return nil
+		return nil, nil
 	end
 
 	local v = v_count
@@ -560,10 +564,15 @@ function M.detect_soft_wraps(visual_plain, unwrapped_plain)
 	end
 
 	while v >= 1 and u >= 1 do
-		local start_v = try_match_logical(v, unwrapped_plain[u])
+		local start_v, trimmed_rows = try_match_logical(v, unwrapped_plain[u])
 		if start_v then
 			for r = start_v, v - 1 do
 				soft_wraps[r] = true
+			end
+			if trimmed_rows then
+				for _, r in ipairs(trimmed_rows) do
+					soft_wrap_trim[r] = true
+				end
 			end
 			v = start_v - 1
 			u = u - 1
@@ -589,7 +598,7 @@ function M.detect_soft_wraps(visual_plain, unwrapped_plain)
 		end
 	end
 
-	return soft_wraps
+	return soft_wraps, soft_wrap_trim
 end
 
 local function advance_escape(line, esc)
@@ -725,7 +734,7 @@ end
 ---@param visual_spans table[]
 ---@param soft_wraps boolean[]
 ---@return table
-function M.build_logical_index(visual_lines, visual_spans, soft_wraps)
+function M.build_logical_index(visual_lines, visual_spans, soft_wraps, soft_wrap_trim)
 	local unwrapped_lines = {}
 	local unwrapped_spans = {}
 	local visual_to_logical = {}
@@ -743,14 +752,23 @@ function M.build_logical_index(visual_lines, visual_spans, soft_wraps)
 
 		while row <= total do
 			local line = visual_lines[row]
-			table.insert(parts, line)
+			local wrapped = soft_wraps[row] == true
+			local piece = line
+			if wrapped and soft_wrap_trim and soft_wrap_trim[row] and piece:sub(-1) == " " then
+				piece = piece:sub(1, -2)
+			end
+			table.insert(parts, piece)
 			visual_to_logical[row] = log_idx
 			visual_byte_offset[row] = offset
+			local piece_len = #piece
 			for _, span in ipairs(visual_spans[row] or {}) do
-				table.insert(merged_spans, { span[1] + offset, span[2] + offset, span[3] })
+				local s = span[1]
+				local e = math.min(span[2], piece_len)
+				if s < e then
+					table.insert(merged_spans, { s + offset, e + offset, span[3] })
+				end
 			end
-			offset = offset + #line
-			local wrapped = soft_wraps[row] == true
+			offset = offset + piece_len
 			row = row + 1
 			if not wrapped then
 				break
@@ -1008,8 +1026,9 @@ end
 ---@param erow integer 1-based end row in visual buffer
 ---@param soft_wraps boolean[]
 ---@param regtype string
+---@param soft_wrap_trim? table<integer, boolean>
 ---@return string
-function M.join_soft_wrapped_selection(text, srow, erow, soft_wraps, regtype)
+function M.join_soft_wrapped_selection(text, srow, erow, soft_wraps, regtype, soft_wrap_trim)
 	if not soft_wraps or srow >= erow or regtype:sub(1, 1) == "\22" then
 		return text
 	end
@@ -1019,7 +1038,12 @@ function M.join_soft_wrapped_selection(text, srow, erow, soft_wraps, regtype)
 	end
 	local out = { parts[1] }
 	for i = 1, #parts - 1 do
-		if not soft_wraps[srow + i - 1] then
+		local row = srow + i - 1
+		if soft_wraps[row] then
+			if soft_wrap_trim and soft_wrap_trim[row] and out[#out]:sub(-1) == " " then
+				out[#out] = out[#out]:sub(1, -2)
+			end
+		else
 			table.insert(out, "\n")
 		end
 		table.insert(out, parts[i + 1])
@@ -1045,7 +1069,7 @@ local function visual_selection_text(pager)
 		text = text:sub(1, -2)
 	end
 	if pager and pager.view_mode == "visual" then
-		text = M.join_soft_wrapped_selection(text, srow, erow, pager.soft_wraps, regtype)
+		text = M.join_soft_wrapped_selection(text, srow, erow, pager.soft_wraps, regtype, pager.soft_wrap_trim)
 	end
 	return text
 end
@@ -1558,12 +1582,13 @@ local function load_snapshot(pager, raw_visual_lines, soft_wraps, unwrapped_plai
 			palette = palette,
 		})
 	end
+	local soft_wrap_trim = {}
 	if #plain_lines == 0 then
 		plain_lines = { "" }
 		spans = { {} }
 		soft_wraps = { false }
 	elseif unwrapped_plain and #unwrapped_plain > 0 then
-		soft_wraps = M.detect_soft_wraps(plain_lines, unwrapped_plain)
+		soft_wraps, soft_wrap_trim = M.detect_soft_wraps(plain_lines, unwrapped_plain)
 	elseif not soft_wraps or #soft_wraps ~= #plain_lines then
 		soft_wraps = {}
 		for i = 1, #plain_lines do
@@ -1575,7 +1600,8 @@ local function load_snapshot(pager, raw_visual_lines, soft_wraps, unwrapped_plai
 	pager.visual_lines = plain_lines
 	pager.visual_spans = spans
 	pager.soft_wraps = soft_wraps
-	pager.logical = M.build_logical_index(plain_lines, spans, soft_wraps)
+	pager.soft_wrap_trim = soft_wrap_trim
+	pager.logical = M.build_logical_index(plain_lines, spans, soft_wraps, soft_wrap_trim)
 	pager.view_mode = "visual"
 
 	vim.wo[pager.main_win].wrap = false
@@ -1765,7 +1791,7 @@ function M.open()
 				})
 				pager.visual_lines = plain
 				pager.visual_spans = spans
-				pager.logical = M.build_logical_index(plain, spans, pager.soft_wraps)
+				pager.logical = M.build_logical_index(plain, spans, pager.soft_wraps, pager.soft_wrap_trim)
 				if pager.view_mode == "unwrapped" then
 					render_lines_to_buffer(pager.buf, pager.logical.unwrapped_lines, pager.logical.unwrapped_spans)
 				else

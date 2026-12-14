@@ -2,7 +2,7 @@ local env = require("core.env")
 
 return {
 	"rmagatti/auto-session",
-	cond = not env.scrollback_pager and not env.in_agent_jail,
+	cond = env.can_persist_global_state,
 	lazy = false,
 	---enables autocomplete for opts
 	---@module "auto-session"

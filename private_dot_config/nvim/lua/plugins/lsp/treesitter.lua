@@ -86,7 +86,7 @@ return {
 			end,
 		})
 
-		if not require("core.env").in_agent_jail then
+		if require("core.env").can_mutate_runtime then
 			treesitter.install(ensure_installed)
 		end
 	end,

@@ -1220,6 +1220,30 @@ local top_badge = vim.api.nvim_buf_get_lines(sb._active_pager.badge_buf, 0, -1, 
 assert(top_badge:find("TOP") ~= nil, "expected TOP badge, got: " .. top_badge)
 vim.fn.delete(tall_tmp)
 
+-- Verify CJK wide-glyph padding space is stripped on soft-wrap rejoin while
+-- genuine trailing ASCII spaces are preserved.
+local cjk_sw, cjk_trim = sb.detect_soft_wraps(
+  {{ "你好世界 ", "继续输入", "hello ", "world" }},
+  {{ "你好世界继续输入", "hello world" }}
+)
+assert(cjk_sw[1] == true and cjk_sw[2] == false and cjk_sw[3] == true and cjk_sw[4] == false, vim.inspect(cjk_sw))
+assert(cjk_trim[1] == true and cjk_trim[3] == nil, vim.inspect(cjk_trim))
+local cjk_idx = sb.build_logical_index(
+  {{ "你好世界 ", "继续输入", "hello ", "world" }},
+  {{ {{ {{ 0, #"你好世界 ", "HlA" }} }}, {{}}, {{}}, {{}} }},
+  cjk_sw,
+  cjk_trim
+)
+assert(cjk_idx.unwrapped_lines[1] == "你好世界继续输入", vim.inspect(cjk_idx.unwrapped_lines))
+assert(cjk_idx.unwrapped_lines[2] == "hello world", vim.inspect(cjk_idx.unwrapped_lines))
+assert(cjk_idx.unwrapped_spans[1][1][2] == #"你好世界", vim.inspect(cjk_idx.unwrapped_spans))
+assert(
+  sb.join_soft_wrapped_selection("你好世界 \\n继续输入", 1, 2, cjk_sw, "v", cjk_trim) == "你好世界继续输入"
+)
+assert(
+  sb.join_soft_wrapped_selection("hello \\nworld", 3, 4, cjk_sw, "v", cjk_trim) == "hello world"
+)
+
 -- Verify `HERDR_SCROLLBACK_PLAIN=1` strips ANSI colors without highlight spans.
 local plain_tmp = vim.fn.tempname()
 vim.fn.writefile({{ "\\27[32msee https://herdr.dev/very/\\27[0m" }}, plain_tmp)

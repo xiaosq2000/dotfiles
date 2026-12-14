@@ -844,95 +844,61 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             r = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {wt_main / '.git/config'}", pass_workspace=False)
             assert r.returncode != 0, "bwrap allowed write to linked worktree common .git/config"
 
-        # 4. Live Landlock enforcement (rootless fallback when bwrap is unavailable, including inside Git repos).
-        def run_ll(*args, **kwargs):
-            return run_jail("--backend", "landlock", *args, **kwargs)
+            # Real Neovim end-to-end test inside live bwrap using the repo's real nvim config
+            # mounted RO, verifying UTF-8 edit/save, zero stderr errors, and untouched host .cache/nvim.
+            if shutil.which("nvim"):
+                shutil.rmtree(home / ".config/nvim")
+                shutil.copytree(
+                    ROOT / "private_dot_config/nvim",
+                    home / ".config/nvim",
+                    ignore=shutil.ignore_patterns("*.tmpl"),
+                )
+                (home / ".config/nvim/lua/plugins/ui/colorscheme.lua").write_text("return {}\n")
+                r_nvim = run_jail(
+                    "--backend",
+                    "bwrap",
+                    "--",
+                    "nvim",
+                    "--headless",
+                    "+e edit_e2e.txt",
+                    "+call setline(1, ['你好 agent-jail'])",
+                    "+silent w",
+                    "+qa!",
+                )
+                assert r_nvim.returncode == 0 and r_nvim.stderr == "", (r_nvim.returncode, r_nvim.stdout, r_nvim.stderr)
+                assert (ws / "edit_e2e.txt").read_text(encoding="utf-8") == "你好 agent-jail\n"
+                assert "host nvim bytecode cache" in (home / ".cache/nvim/luac/init.lua").read_text()
 
-        probe_ll = run_ll("--", "/bin/true")
-        if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and probe_ll.returncode != 0:
-            raise AssertionError(
-                f"DOTFILES_REQUIRE_BWRAP=1 requires live Landlock backend, got rc={probe_ll.returncode}: {probe_ll.stderr}"
-            )
-        if probe_ll.returncode == 0:
-            for hidden_path, needle in (
-                (home / "outside.txt", "unlisted-home-file"),
-                (home / ".ssh/id_ed25519", "SECRET_SSH_KEY"),
-                (home / ".config/chezmoi/key.txt", "SECRET_AGE_KEY"),
-                (home / ".secrets/private.txt", "SECRET_STORE"),
-                (home / ".config/gh/hosts.yml", "personal-full-priv"),
-                (home / ".config/rbw/config.json", "rbw-secret"),
-                (home / ".cache/rbw/db.json", "RBW_CACHE_SECRET"),
-                (home / ".cache/zsh/zcompdump-5.9", "host zsh completion dump"),
-                (home / ".cache/pre-commit/hook.py", "host pre-commit hook"),
-                (home / ".cache/nvim/luac/init.lua", "host nvim bytecode cache"),
-                (home / ".cache/huggingface/token", "HF_CACHE_SECRET"),
-                (home / ".cache/huggingface/stored_tokens", "HF_STORED_SECRET"),
-                (home / ".local/share/uv/credentials/credentials.toml", "UV_SECRET"),
-                (home / ".cargo/credentials.toml", "CARGO_SECRET"),
-                (home / ".cache/escape-link/secret.txt", "SYMLINK_ESCAPE_SECRET"),
-            ):
-                r = run_ll("--", "/bin/cat", str(hidden_path))
-                assert r.returncode != 0 and needle not in r.stdout, (hidden_path, r)
-            # Host PATH bin dirs stay read-only under Landlock too.
-            for ro_bin in (home / ".cargo/bin/evil-ll", home / ".local/share/pnpm/bin/evil-ll"):
-                r = run_ll("--", "/bin/sh", "-c", f"echo pwn > {ro_bin}")
-                assert r.returncode != 0 and not ro_bin.exists(), (ro_bin, r)
-            r = run_ll("--", "/bin/cat", str(home / ".config/gh-agent/hosts.yml"))
-            assert r.returncode == 0 and "scoped-agent-pat" in r.stdout, r
-            r = run_ll("--", "/bin/cat", str(home / ".gitconfig"))
-            assert r.returncode == 0 and "Test" in r.stdout, r
-            r = run_ll("--allow-ssh", "--", "/bin/cat", str(home / ".ssh/id_ed25519.pub"))
-            assert r.returncode == 0 and "AAAAC3PUBLIC" in r.stdout, r
-            r = run_ll("--", "/bin/sh", "-c", "echo ll > ll.txt")
-            assert r.returncode == 0 and (ws / "ll.txt").read_text() == "ll\n", r
-            # First-run agent state + jailed pre-commit & LuaLS cache provisioning work under Landlock.
-            assert not (home / ".gemini").exists()
-            r_first = run_ll(
-                "--agent",
-                "agy",
-                "--",
-                "/bin/sh",
-                "-c",
-                f"echo init > {home / '.gemini/state.txt'} && echo pc > \"$PRE_COMMIT_HOME/cache.ok\" && echo log > \"$LLS_LOG_PATH/lls.ok\" && echo meta > \"$LLS_META_PATH/meta.ok\"",
-            )
-            assert r_first.returncode == 0 and (home / ".gemini/state.txt").read_text() == "init\n", r_first
-            assert (home / ".cache/dotfiles-agent-pre-commit/cache.ok").read_text() == "pc\n", r_first
-            assert (home / ".cache/dotfiles-agent-lua-ls/log/lls.ok").read_text() == "log\n", r_first
-            assert (home / ".cache/dotfiles-agent-lua-ls/meta/meta.ok").read_text() == "meta\n", r_first
-            # Agent profile allows own auth while still blocking other agent auth under Landlock.
-            r = run_ll("--agent", "codex", "--", "/bin/cat", str(home / ".codex/auth.json"))
-            assert r.returncode == 0 and "CODEX_AUTH" in r.stdout, r
-            r = run_ll("--agent", "codex", "--", "/bin/cat", str(home / ".pi/agent/auth.json"))
-            assert r.returncode != 0 and "PI_AUTH" not in r.stdout, r
-            # Real git status + commit inside a subdirectory works with RO ~/.gitconfig.
-            real_repo = home / "git-sub-test"
-            real_sub = real_repo / "src"
-            real_sub.mkdir(parents=True)
-            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=real_repo, check=True)
-            (real_repo / "README.md").write_text("root\n")
-            subprocess.run(
-                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "add", "README.md"],
-                cwd=real_repo,
-                check=True,
-            )
-            subprocess.run(
-                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "init"],
-                cwd=real_repo,
-                check=True,
-            )
-            (real_sub / "app.py").write_text("print(1)\n")
-            r_git = run_ll(
-                "--workspace",
-                str(real_sub),
-                "--",
-                "/bin/sh",
-                "-c",
-                "git status --short && git add app.py && git commit -q -m 'sub commit'",
-                pass_workspace=False,
-            )
-            assert r_git.returncode == 0, (r_git.stdout, r_git.stderr)
-            assert_kernel_port_block("landlock")
-            print("ok       agent-jail live Landlock enforcement passed")
+            # Real lua-language-server LSP initialize handshake inside live bwrap (RO /, RW LLS_* paths).
+            if shutil.which("lua-language-server"):
+                lls_probe = (
+                    "import json, os, subprocess, sys\n"
+                    "p = subprocess.Popen(['lua-language-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"
+                    "msg = json.dumps({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'processId':os.getpid(),'rootUri':None,'capabilities':{}}}).encode()\n"
+                    "p.stdin.write(f'Content-Length: {len(msg)}\\r\\n\\r\\n'.encode() + msg)\n"
+                    "p.stdin.flush()\n"
+                    "hdr = b''\n"
+                    "while b'\\r\\n\\r\\n' not in hdr:\n"
+                    "    ch = p.stdout.read(1)\n"
+                    "    if not ch: break\n"
+                    "    hdr += ch\n"
+                    "n = 0\n"
+                    "for line in hdr.decode(errors='replace').splitlines():\n"
+                    "    if line.lower().startswith('content-length:'): n = int(line.split(':',1)[1].strip())\n"
+                    "body = p.stdout.read(n) if n else b''\n"
+                    "p.terminate()\n"
+                    "p.wait(timeout=5)\n"
+                    "err = p.stderr.read().decode(errors='replace')\n"
+                    "assert n > 0 and 'jsonrpc' in json.loads(body), (hdr, body, err)\n"
+                    "assert err == '', err\n"
+                    "print('LLS_INIT_OK')\n"
+                )
+                r_lls = run_jail("--backend", "bwrap", "--", sys.executable, "-c", lls_probe)
+                assert r_lls.returncode == 0 and "LLS_INIT_OK" in r_lls.stdout, (r_lls.stdout, r_lls.stderr)
+
+        # Retired pure-Landlock filesystem backend must be rejected (Landlock remains paired with bwrap for net/socket scoping).
+        r_bad_backend = run_jail("--backend", "landlock", "--dry-run", "--", "/bin/true")
+        assert r_bad_backend.returncode != 0, r_bad_backend
     finally:
         dbus_srv.close()
         herdr_jail_srv.close()
@@ -1394,14 +1360,24 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     )
     assert wr_upd_check.stdout.strip() == "SANDBOX:-- update --check", wr_upd_check
 
-    # 6. Verify Neovim's jail-aware config skips RO writes when DOTFILES_AGENT_JAIL=1.
+    # 6. Verify Neovim's unified capability flags & real headless startup under RO data/config,
+    #    plus real lua-language-server initialization using agent-jail's prepare_sandbox_env.
     if shutil.which("nvim"):
         ro_data = base / "nvim-ro-data"
+        ro_nvim_data = ro_data / "nvim"
+        ro_cfg = base / "nvim-ro-cfg"
         ro_state = base / "nvim-rw-state"
         ro_cache = base / "nvim-rw-cache"
-        ro_data.mkdir(parents=True)
-        ro_state.mkdir(parents=True)
-        ro_cache.mkdir(parents=True)
+        ro_ws = base / "nvim-rw-ws"
+        for d in (ro_nvim_data, ro_state, ro_cache, ro_ws):
+            d.mkdir(parents=True)
+        shutil.copytree(
+            ROOT / "private_dot_config/nvim",
+            ro_cfg / "nvim",
+            ignore=shutil.ignore_patterns("*.tmpl"),
+        )
+        (ro_cfg / "nvim/lua/plugins/ui/colorscheme.lua").write_text("return {}\n")
+        ro_nvim_data.chmod(0o555)
         ro_data.chmod(0o555)
         try:
             nvim_check = base / "check_nvim_jail.lua"
@@ -1410,13 +1386,15 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
 vim.opt.rtp:prepend({json.dumps(str(ROOT / "private_dot_config/nvim"))})
 local env = require("core.env")
 assert(env.in_agent_jail == true, "expected env.in_agent_jail == true")
+assert(env.can_mutate_runtime == false, "expected can_mutate_runtime == false")
+assert(env.can_persist_global_state == false, "expected can_persist_global_state == false")
+assert(env.can_elevate_privs == false, "expected can_elevate_privs == false")
 -- Missing lazy.nvim inside RO stdpath("data") must return cleanly without attempting git clone.
 require("config.lazy")
--- auto-session and dooing specs must stay disabled inside agent-jail.
-local auto_session = require("plugins.editor.auto-session")
-assert(auto_session.cond == false, "auto-session must be disabled in agent-jail")
-local dooing = require("plugins.tools.dooing")
-assert(dooing.cond == false, "dooing must be disabled in agent-jail")
+-- auto-session, dooing, and suda specs must stay disabled inside agent-jail.
+assert(require("plugins.editor.auto-session").cond == false, "auto-session must be disabled in agent-jail")
+assert(require("plugins.tools.dooing").cond == false, "dooing must be disabled in agent-jail")
+assert(require("plugins.tools.suda").cond == false, "suda must be disabled in agent-jail")
 -- treesitter config must skip install() inside agent-jail.
 local installed = false
 package.loaded["nvim-treesitter"] = {{
@@ -1428,8 +1406,7 @@ package.loaded["nvim-treesitter"] = {{
   end,
 }}
 package.loaded["nvim-treesitter.parsers"] = {{}}
-local ts = require("plugins.lsp.treesitter")
-ts.config()
+require("plugins.lsp.treesitter").config()
 assert(installed == false, "treesitter.install must be skipped in agent-jail")
 """,
                 encoding="utf-8",
@@ -1437,6 +1414,7 @@ assert(installed == false, "treesitter.install must be skipped in agent-jail")
             nvim_jail_env = {
                 **os.environ,
                 "DOTFILES_AGENT_JAIL": "1",
+                "XDG_CONFIG_HOME": str(ro_cfg),
                 "XDG_DATA_HOME": str(ro_data),
                 "XDG_STATE_HOME": str(ro_state),
                 "XDG_CACHE_HOME": str(ro_cache),
@@ -1449,7 +1427,109 @@ assert(installed == false, "treesitter.install must be skipped in agent-jail")
                 check=False,
             )
             assert nvim_res.returncode == 0, f"nvim jail check failed:\n{nvim_res.stdout}\n{nvim_res.stderr}"
+
+            # Real headless startup with the repo's init.lua + RO stdpath("data") edits & exits cleanly.
+            nvim_e2e = subprocess.run(
+                [
+                    "nvim",
+                    "--headless",
+                    "+e edit_ro.txt",
+                    "+call setline(1, ['你好 ro-jail'])",
+                    "+silent w",
+                    "+qa!",
+                ],
+                cwd=ro_ws,
+                env=nvim_jail_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert nvim_e2e.returncode == 0 and nvim_e2e.stderr == "", (
+                f"nvim headless RO check failed (rc={nvim_e2e.returncode}):\n{nvim_e2e.stdout}\n{nvim_e2e.stderr}"
+            )
+            assert (ro_ws / "edit_ro.txt").read_text(encoding="utf-8") == "你好 ro-jail\n"
+
+            # Scrollback pager mode must also skip missing lazy.nvim without attempting git clone.
+            pager_check = base / "check_nvim_pager.lua"
+            pager_check.write_text(
+                f"""
+vim.opt.rtp:prepend({json.dumps(str(ROOT / "private_dot_config/nvim"))})
+local env = require("core.env")
+assert(env.scrollback_pager == true and env.can_mutate_runtime == false)
+require("config.lazy")
+""",
+                encoding="utf-8",
+            )
+            pager_env = {
+                k: v for k, v in os.environ.items() if k != "DOTFILES_AGENT_JAIL"
+            }
+            pager_env.update(
+                {
+                    "HERDR_SCROLLBACK_PAGER": "1",
+                    "XDG_DATA_HOME": str(ro_data),
+                    "XDG_STATE_HOME": str(ro_state),
+                    "XDG_CACHE_HOME": str(ro_cache),
+                }
+            )
+            pager_res = subprocess.run(
+                ["nvim", "-i", "NONE", "-l", str(pager_check)],
+                env=pager_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert pager_res.returncode == 0, f"nvim pager RO check failed:\n{pager_res.stdout}\n{pager_res.stderr}"
         finally:
             ro_data.chmod(0o755)
+            ro_nvim_data.chmod(0o755)
+
+    if shutil.which("lua-language-server"):
+        lls_plan = {
+            "home": home,
+            "gh_agent_dir": home / ".config/gh-agent",
+            "agent": "pi",
+            "allow_herdr": False,
+            "allow_ssh": False,
+            "allow_x11": False,
+        }
+        lls_env = jail_mod.prepare_sandbox_env(lls_plan, os.environ)
+        assert lls_env["LLS_LOG_PATH"] == str(home / ".cache/dotfiles-agent-lua-ls/log")
+        assert lls_env["LLS_META_PATH"] == str(home / ".cache/dotfiles-agent-lua-ls/meta")
+        lls_proc = subprocess.Popen(
+            ["lua-language-server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=lls_env,
+        )
+        try:
+            init_msg = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"processId": os.getpid(), "rootUri": None, "capabilities": {}},
+                }
+            ).encode()
+            assert lls_proc.stdin and lls_proc.stdout and lls_proc.stderr
+            lls_proc.stdin.write(f"Content-Length: {len(init_msg)}\r\n\r\n".encode() + init_msg)
+            lls_proc.stdin.flush()
+            hdr = b""
+            while b"\r\n\r\n" not in hdr:
+                ch = lls_proc.stdout.read(1)
+                if not ch:
+                    break
+                hdr += ch
+            clen = 0
+            for line in hdr.decode(errors="replace").splitlines():
+                if line.lower().startswith("content-length:"):
+                    clen = int(line.split(":", 1)[1].strip())
+            body = lls_proc.stdout.read(clen) if clen else b""
+        finally:
+            lls_proc.terminate()
+            lls_proc.wait(timeout=5)
+        lls_err = lls_proc.stderr.read().decode(errors="replace") if lls_proc.stderr else ""
+        assert clen > 0 and "jsonrpc" in json.loads(body), (hdr, body, lls_err)
+        assert lls_err == "", f"lua-language-server emitted stderr with prepare_sandbox_env: {lls_err!r}"
 
 print("ok       agent-jail policy unification and sandbox checks passed")
