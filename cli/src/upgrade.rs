@@ -82,7 +82,7 @@ pub fn load_compiled_upgrade_catalog() -> Option<CompiledUpgradeCatalog> {
 pub fn parse_compiled_upgrade_catalog(raw: &str) -> Option<CompiledUpgradeCatalog> {
     let env: ReconcileCatalogEnvelope = serde_json::from_str(raw).ok()?;
     let cat = env.upgrade_catalog?;
-    if cat.schema_version == 0 {
+    if cat.schema_version != 1 {
         return None;
     }
     Some(cat)
@@ -134,6 +134,13 @@ pub struct UpgradeArgs {
     /// Targets (`gh`, `kitty`, `layer:name`, `@group`). Omit to check all layers.
     #[arg(value_name = "TARGET")]
     pub targets: Vec<String>,
+
+    /// Retry pending reconciliation without probing or upgrading packages
+    #[arg(long, conflicts_with_all = [
+        "targets", "only", "exclude", "interactive", "yes", "dry_run", "refresh",
+        "check_rolling", "now", "no_doctor", "list_targets", "changelog"
+    ])]
+    pub recover: bool,
 
     /// Probe upstream versions and display plan without making changes
     #[arg(short = 'n', long = "dry-run")]
@@ -195,6 +202,9 @@ pub struct UpgradeArgs {
 impl UpgradeArgs {
     pub fn to_helper_args(&self, ndjson_protocol: bool) -> Vec<String> {
         let mut out = Vec::new();
+        if self.recover {
+            out.push("--recover".to_string());
+        }
         if self.dry_run {
             out.push("--dry-run".to_string());
         }
@@ -1269,6 +1279,7 @@ pub fn cmd_upgrade(args: UpgradeArgs) -> Result<i32> {
         && !args.json
         && !args.verbose
         && !args.list_targets
+        && !args.recover
         && args.changelog.is_none();
 
     if !use_inline_ui {

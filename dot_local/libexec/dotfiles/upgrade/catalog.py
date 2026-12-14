@@ -1,4 +1,4 @@
-"""Unified 4-layer target catalog (compiled reconcile.json SSOT + live fallback) and filter resolution."""
+"""Load the applied upgrade catalog and resolve target filters."""
 
 from __future__ import annotations
 
@@ -8,16 +8,15 @@ from pathlib import Path
 import sys
 import tomllib
 
-from .model import ALL_LAYERS, LAYER_DESCS, TargetCatalog, TargetEntry, UpgradeFilter, short_mise_name
-from .runner import pixi_home, xdg_config_home, xdg_data_home
+from .model import ALL_LAYERS, TargetCatalog, TargetEntry, UpgradeFilter
+from .runner import xdg_config_home, xdg_data_home
 
 
 def _load_toml(path: Path) -> dict:
     if not path.is_file():
         return {}
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        return tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError):
         return {}
 
@@ -37,287 +36,68 @@ def _load_sheldon_dirs(env: dict[str, str]) -> dict[str, Path]:
     return out
 
 
-def _add_layer_groups(catalog: TargetCatalog) -> None:
-    for layer in ALL_LAYERS:
-        if layer not in catalog.groups:
-            members = {(e.layer, e.id) for e in catalog.entries.values() if e.layer == layer and e.active}
-            catalog.groups[layer] = (f"All {layer} items ({LAYER_DESCS[layer]})", members)
-
-
-def _load_from_reconcile_json(path: Path, sheldon_dirs: dict[str, Path]) -> TargetCatalog | None:
-    if not path.is_file():
-        return None
+def load_catalog(env: dict[str, str]) -> TargetCatalog:
+    """Only deployed targets are managed. Local installs never expand this scope."""
+    path = xdg_config_home(env) / "dotfiles/reconcile.json"
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(raw, dict):
-        return None
-    uc = raw.get("upgrade_catalog")
-    if not isinstance(uc, dict) or not isinstance(uc.get("targets"), list):
-        return None
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot read upgrade catalog: {exc}") from exc
+
+    uc = raw.get("upgrade_catalog") if isinstance(raw, dict) else None
+    if not isinstance(uc, dict) or uc.get("schema_version") != 1:
+        raise ValueError("missing or unsupported upgrade catalog")
+    if not isinstance(uc.get("targets"), list) or not isinstance(uc.get("groups"), dict):
+        raise ValueError("invalid upgrade catalog targets or groups")
 
     catalog = TargetCatalog(
         mise_release_age=str(uc.get("mise_release_age") or "1d"),
-        sheldon_dirs=dict(sheldon_dirs),
+        sheldon_dirs=_load_sheldon_dirs(env),
         source=str(path),
-        authoritative=True,
     )
     for item in uc["targets"]:
         if not isinstance(item, dict):
-            continue
-        layer = str(item.get("layer") or "")
-        tid = str(item.get("id") or "")
-        if layer not in ALL_LAYERS or not tid:
-            continue
-        backend_id = str(item.get("backend_id") or tid)
-        aliases = tuple(str(a) for a in (item.get("aliases") or []) if isinstance(a, str) and a)
-        channels_raw = item.get("channels")
-        channels = (
-            tuple(str(c) for c in channels_raw if isinstance(c, str) and c)
-            if isinstance(channels_raw, list) and channels_raw
-            else ("conda-forge",)
-        )
+            raise ValueError("invalid upgrade catalog entry")
+        layer, tid, backend_id = (item.get(k) for k in ("layer", "id", "backend_id"))
+        if (
+            layer not in ALL_LAYERS
+            or not all(isinstance(x, str) and x.strip() and not x.startswith("-") for x in (tid, backend_id))
+            or (layer, tid) in catalog.entries
+            or item.get("policy") not in ("latest", "track", "exact", "rolling")
+        ):
+            raise ValueError("invalid or duplicate upgrade catalog target")
+        aliases = item.get("aliases", [])
+        channels = item.get("channels", ["conda-forge"])
+        if not all(isinstance(seq, list) and all(isinstance(x, str) for x in seq) for seq in (aliases, channels)):
+            raise ValueError(f"invalid aliases or channels for {layer}:{tid}")
         entry = TargetEntry(
             layer=layer,
             id=tid,
             backend_id=backend_id,
             kind=str(item.get("kind") or ""),
-            policy=str(item.get("policy") or "latest"),
+            policy=item["policy"],
             requested=str(item.get("requested") or "latest"),
-            aliases=aliases,
-            channels=channels,
+            aliases=tuple(aliases),
+            channels=tuple(channels),
             is_git=bool(item.get("git", False)),
             description=str(item.get("description") or ""),
-            active=True,
         )
         catalog.entries[(layer, tid)] = entry
         if layer == "mise":
             catalog.mise_friendly[backend_id] = tid
 
-    # Compiled catalog is authoritative: do NOT enroll stray lock-only sheldon plugins
-    # (catalog.sheldon_dirs already holds checkout paths for catalog-approved plugins).
-
-    raw_groups = uc.get("groups")
-    if isinstance(raw_groups, dict):
-        for gname, gspec in raw_groups.items():
-            if not isinstance(gspec, dict):
-                continue
-            desc = str(gspec.get("description") or gname)
-            members: set[tuple[str, str]] = set()
-            for token in gspec.get("members") or []:
-                if isinstance(token, str) and ":" in token:
-                    l, i = token.split(":", 1)
-                    if (l, i) in catalog.entries:
-                        members.add((l, i))
-            catalog.groups[str(gname)] = (desc, members)
-
-    _add_layer_groups(catalog)
+    for name, group in uc["groups"].items():
+        if not isinstance(group, dict) or not isinstance(group.get("members"), list):
+            raise ValueError(f"invalid upgrade group @{name}")
+        members = set()
+        for key in group["members"]:
+            if not isinstance(key, str) or ":" not in key:
+                raise ValueError(f"invalid member of @{name}")
+            layer, tid = key.split(":", 1)
+            if (layer, tid) in catalog.entries:
+                members.add((layer, tid))
+        catalog.groups[name] = (str(group.get("description") or name), members)
     return catalog
-
-
-def _classify_version_policy(ver: str) -> str:
-    if not ver or ver == "latest":
-        return "latest"
-    if ver in ("lts", "stable", "nightly") or ver.endswith(".x"):
-        return "track"
-    return "exact"
-
-
-def _load_fallback_catalog(
-    env: dict[str, str],
-    sheldon_dirs: dict[str, Path],
-    source_dir: Path | None = None,
-) -> TargetCatalog:
-    """Fallback loader for environments where `reconcile.json` lacks `upgrade_catalog` yet."""
-    catalog = TargetCatalog(sheldon_dirs=dict(sheldon_dirs), source="live-manifests")
-    cfg_dir = xdg_config_home(env)
-
-    # Optional enrichment from chezmoi source_dir (.chezmoidata/{mise,tools}.toml) via stdlib tomllib
-    chezmoidata_mise: dict[str, dict] = {}
-    backend_to_id: dict[str, str] = {}
-    chezmoidata_tools: dict = {}
-    if source_dir is not None and (source_dir / ".chezmoidata").is_dir():
-        raw_m = _load_toml(source_dir / ".chezmoidata/mise.toml").get("mise")
-        if isinstance(raw_m, dict):
-            for tid, mspec in raw_m.items():
-                if isinstance(tid, str) and isinstance(mspec, dict) and isinstance(mspec.get("tool"), str):
-                    chezmoidata_mise[tid] = mspec
-                    backend_to_id[mspec["tool"]] = tid
-        chezmoidata_tools = _load_toml(source_dir / ".chezmoidata/tools.toml")
-
-    # 1. mise (~/.config/mise/config.toml)
-    mise_cfg = _load_toml(cfg_dir / "mise/config.toml")
-    settings = mise_cfg.get("settings")
-    if isinstance(settings, dict) and settings.get("minimum_release_age"):
-        catalog.mise_release_age = str(settings["minimum_release_age"])
-    mise_tools = mise_cfg.get("tools")
-    if isinstance(mise_tools, dict):
-        for backend, raw_val in mise_tools.items():
-            if not isinstance(backend, str):
-                continue
-            ver = raw_val if isinstance(raw_val, str) else (
-                str(raw_val.get("version") or "latest") if isinstance(raw_val, dict) else "latest"
-            )
-            tid = backend_to_id.get(backend) or short_mise_name(backend)
-            aliases_list: list[str] = []
-            spec_m = chezmoidata_mise.get(tid, {})
-            bin_name = str(spec_m.get("bin") or "")
-            if bin_name and bin_name != tid:
-                aliases_list.append(bin_name)
-            if backend != tid:
-                aliases_list.append(backend)
-            short_b = short_mise_name(backend)
-            if short_b != tid and short_b not in aliases_list:
-                aliases_list.append(short_b)
-            catalog.entries[("mise", tid)] = TargetEntry(
-                layer="mise",
-                id=tid,
-                backend_id=backend,
-                kind="cli",
-                policy=_classify_version_policy(ver),
-                requested=ver,
-                aliases=tuple(aliases_list),
-                description=str(spec_m.get("description") or backend),
-                active=True,
-            )
-            catalog.mise_friendly[backend] = tid
-
-    # 2. pixi (${PIXI_HOME}/manifests/pixi-global.toml)
-    pixi_cfg = _load_toml(pixi_home(env) / "manifests/pixi-global.toml")
-    envs = pixi_cfg.get("envs")
-    if isinstance(envs, dict):
-        for env_name, env_spec in envs.items():
-            if not isinstance(env_name, str) or not isinstance(env_spec, dict):
-                continue
-            ch_raw = env_spec.get("channels")
-            channels = (
-                tuple(str(c) for c in ch_raw if isinstance(c, str) and c)
-                if isinstance(ch_raw, list) and ch_raw
-                else ("conda-forge",)
-            )
-            deps = env_spec.get("dependencies") if isinstance(env_spec.get("dependencies"), dict) else {}
-            is_git = any(isinstance(v, dict) and "git" in v for v in deps.values())
-            exposed = env_spec.get("exposed") if isinstance(env_spec.get("exposed"), dict) else {}
-            aliases = tuple(sorted(k for k in exposed if isinstance(k, str) and k != env_name))
-            catalog.entries[("pixi", env_name)] = TargetEntry(
-                layer="pixi",
-                id=env_name,
-                backend_id=env_name,
-                kind="env",
-                policy="latest",
-                requested="*",
-                aliases=aliases,
-                channels=channels,
-                is_git=is_git,
-                description="pixi global environment",
-                active=True,
-            )
-
-    # 3. fetch (~/.config/dotfiles/downloads.json)
-    fetch_path = cfg_dir / "dotfiles/downloads.json"
-    if fetch_path.is_file():
-        try:
-            fetch_raw = json.loads(fetch_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            fetch_raw = {}
-        resources = fetch_raw.get("resources") if isinstance(fetch_raw, dict) else None
-        if isinstance(resources, dict):
-            app_keys: set[tuple[str, str]] = set()
-            font_keys: set[tuple[str, str]] = set()
-            plugin_keys: set[tuple[str, str]] = set()
-            for fid, fspec in resources.items():
-                if not isinstance(fid, str) or not isinstance(fspec, dict):
-                    continue
-                if "fonts" in fspec:
-                    kind = "font"
-                    font_keys.add(("fetch", fid))
-                elif str(fspec.get("filename") or "").endswith(".xpi"):
-                    kind = "plugin"
-                    plugin_keys.add(("fetch", fid))
-                else:
-                    kind = "app"
-                    app_keys.add(("fetch", fid))
-                tag = str(fspec.get("tag") or "")
-                catalog.entries[("fetch", fid)] = TargetEntry(
-                    layer="fetch",
-                    id=fid,
-                    backend_id=fid,
-                    kind=kind,
-                    policy="exact" if tag else "latest",
-                    requested=tag or "latest",
-                    description=f"fetch {kind}",
-                    active=True,
-                )
-            catalog.groups["apps"] = ("Managed GUI/app downloads", app_keys)
-            catalog.groups["fonts"] = ("Managed font families (fetch)", font_keys)
-            catalog.groups["plugins"] = ("Managed Zotero plugins (fetch)", plugin_keys)
-
-    # 4. sheldon (plugins.lock + plugins.toml)
-    sheldon_cfg = _load_toml(cfg_dir / "sheldon/plugins.toml")
-    raw_plugins = sheldon_cfg.get("plugins")
-    cfg_plugins = raw_plugins if isinstance(raw_plugins, dict) else {}
-    for pname in sorted(set(sheldon_dirs) | {str(k) for k in cfg_plugins}):
-        catalog.entries[("sheldon", pname)] = TargetEntry(
-            layer="sheldon",
-            id=pname,
-            backend_id=pname,
-            kind="zsh",
-            policy="latest",
-            requested="HEAD",
-            description="sheldon zsh plugin",
-            active=True,
-        )
-
-    # Optional semantic & bundle groups from .chezmoidata/tools.toml
-    raw_ug = chezmoidata_tools.get("upgrade_groups")
-    if isinstance(raw_ug, dict):
-        sheldon_keys = {k for k in catalog.entries if k[0] == "sheldon"}
-        for gname, gspec in raw_ug.items():
-            if not isinstance(gname, str) or not isinstance(gspec, dict):
-                continue
-            members: set[tuple[str, str]] = set()
-            for mid in gspec.get("mise") or []:
-                if ("mise", str(mid)) in catalog.entries:
-                    members.add(("mise", str(mid)))
-            for pid in gspec.get("packages") or []:
-                if ("pixi", str(pid)) in catalog.entries:
-                    members.add(("pixi", str(pid)))
-            for did in gspec.get("downloads") or []:
-                if ("fetch", str(did)) in catalog.entries:
-                    members.add(("fetch", str(did)))
-            if gspec.get("sheldon_all"):
-                members |= sheldon_keys
-            desc = str(gspec.get("description") or gname)
-            catalog.groups[gname] = (desc, members)
-            for al in gspec.get("aliases") or []:
-                if isinstance(al, str) and al:
-                    catalog.groups[al] = (desc, set(members))
-
-    _add_layer_groups(catalog)
-    return catalog
-
-
-def load_catalog(env: dict[str, str]) -> TargetCatalog:
-    """Load the unified 4-layer catalog (compiled reconcile.json SSOT with live fallback)."""
-    sheldon_dirs = _load_sheldon_dirs(env)
-    reconcile_path = xdg_config_home(env) / "dotfiles/reconcile.json"
-    loaded = _load_from_reconcile_json(reconcile_path, sheldon_dirs)
-    if loaded is not None:
-        return loaded
-    source_dir: Path | None = None
-    if reconcile_path.is_file():
-        try:
-            raw = json.loads(reconcile_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and isinstance(raw.get("source_dir"), str) and raw["source_dir"]:
-                source_dir = Path(raw["source_dir"])
-        except (OSError, json.JSONDecodeError):
-            pass
-    return _load_fallback_catalog(env, sheldon_dirs, source_dir=source_dir)
-
-
-# --------------------------------------------------------------------------
-# Target / @group / -x resolution
 
 
 def _resolve_single_token(
@@ -484,14 +264,14 @@ def resolve_filters(
             include_map[layer] = remaining
         else:
             layer_ids = catalog.active_ids(layer)
-            if catalog.authoritative and not layer_ids:
+            if not layer_ids:
                 continue
             if layer_ids and layer_ids <= exc:
                 continue
         final_layers.append(layer)
 
     if not final_layers:
-        if catalog.authoritative and not catalog.entries and not targets and not excludes:
+        if not catalog.entries and not targets and not excludes:
             return UpgradeFilter(
                 layers=[],
                 include={},

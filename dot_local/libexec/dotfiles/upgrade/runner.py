@@ -375,16 +375,21 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
 
 def read_pending_reconcile(env: dict[str, str]) -> list[str]:
     path = pending_marker_path(env)
-    if not path.is_file() or path.is_symlink():
-        return []
+    if path.is_symlink() or path.parent.is_symlink():
+        raise OSError(f"unsafe recovery path: {path}")
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except FileNotFoundError:
         return []
+    except ValueError as exc:
+        raise OSError(f"invalid recovery record: {path}") from exc
     layers = raw.get("layers") if isinstance(raw, dict) else None
-    if not isinstance(layers, list):
-        return []
-    return [str(x) for x in layers if isinstance(x, str)]
+    if (
+        not isinstance(layers, list) or not layers or raw.get("schema_version") != 1
+        or not all(layer in ("mise", "fetch") for layer in layers)
+    ):
+        raise OSError(f"invalid recovery record: {path}")
+    return sorted(set(layers))
 
 
 def write_pending_reconcile(env: dict[str, str], layers: list[str]) -> None:

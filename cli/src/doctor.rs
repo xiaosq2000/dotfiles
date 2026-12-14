@@ -478,7 +478,7 @@ fn check_toolchain(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) 
         .collect();
 
     let state_dir = xdg_state_home(home).join("dotfiles");
-    let pending: Vec<String> = ["mise-pending", "zotero-pending"]
+    let pending: Vec<String> = ["upgrade-pending.json"]
         .into_iter()
         .filter(|name| state_dir.join(name).exists())
         .map(ToString::to_string)
@@ -502,7 +502,7 @@ fn check_toolchain(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) 
         issues.push(format!("missing mise shims: {}", missing_mise.join(", ")));
     }
     if !pending.is_empty() {
-        issues.push(format!("pending retries: {}", pending.join(", ")));
+        issues.push("pending upgrade reconciliation; run `dotfiles upgrade --recover`".to_string());
     }
     if shadow_dotfiles_bin.is_some() {
         issues.push(
@@ -2820,7 +2820,7 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
         tc_parts.push(u.yellow(&format!("{} missing", tc.missing_mise_shims.len())));
     }
     if !tc.pending_markers.is_empty() {
-        tc_parts.push(u.yellow(&format!("pending {}", tc.pending_markers.join(", "))));
+        tc_parts.push(u.yellow("pending reconciliation: dotfiles upgrade --recover"));
     }
     u.print_status_row(&tc.status, "toolchain", &tc_parts.join(&sep));
     for issue in &tc.issues {

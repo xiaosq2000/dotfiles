@@ -4,7 +4,6 @@
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import socket
 import subprocess
@@ -151,6 +150,15 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
     assert "--domain" in rec_help.stdout and "--trigger" in rec_help.stdout, rec_help.stdout
     sk_dry = subprocess.run([*CMD, "agent", "skills", "--dry-run"], env=test_env, text=True, capture_output=True, check=True)
     assert sk_dry.returncode == 0, sk_dry
+
+    # Only Upgrade consumes its recovery record. Doctor reports it without retrying.
+    marker = home / ".local/state/dotfiles/upgrade-pending.json"
+    marker.write_text(json.dumps({"schema_version": 1, "layers": ["mise"]}))
+    pending = json.loads(subprocess.check_output([*CMD, "doctor", "--json"], env=test_env, text=True))
+    tools = pending["checks"]["toolchain"]
+    assert tools["status"] == "warn" and tools["pending_markers"] == [marker.name], tools
+    assert any("upgrade --recover" in issue for issue in tools["issues"]) and marker.exists()
+    marker.unlink()
 
     # Deferred domain recorded in reconcile-state.json surfaces cleanly in `dotfiles doctor --json`.
     rec_state_path = home / ".local/state/dotfiles/reconcile-state.json"
@@ -602,6 +610,15 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
             if expect_alma:
                 assert "alma-server:" in fast_res.stdout, fast_res.stdout
 
+    # Never invent upgrade targets from locally installed tools when the catalog is unavailable.
+    for raw in ("{}", '{"upgrade_catalog":{"schema_version":2,"targets":[{"id":"old","layer":"mise"}]}}'):
+        rec_file.write_text(raw, encoding="utf-8")
+        invalid = subprocess.run(
+            [*CMD, "__complete", "upgrade-targets"], env={**test_env, "XDG_CONFIG_HOME": str(prof_xdg)},
+            text=True, capture_output=True, check=True,
+        )
+        assert not invalid.stdout and not invalid.stderr, invalid
+
     # Zsh `_describe` colon escaping: colliding IDs (`mise:dup`, `pixi:dup`) MUST escape `:` in candidate value!
     col_xdg = home / "xdg-collision"
     col_rec = col_xdg / "dotfiles/reconcile.json"
@@ -689,6 +706,12 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
         [*CMD, "upgrade", "-i", "-y"], env=pty_env, text=True, capture_output=True, check=False
     )
     assert conflict_res.returncode != 0 and not pty_log.exists(), conflict_res.stderr
+
+    for extra in ("-n", "-y", "-i", "mise:gh", "--list-targets"):
+        conflict = subprocess.run([*CMD, "upgrade", "--recover", extra], env=pty_env, capture_output=True)
+        assert conflict.returncode == 2 and not pty_log.exists()
+    subprocess.run([*CMD, "upgrade", "--recover", "--json"], env=pty_env, capture_output=True, check=True)
+    assert json.loads(pty_log.read_text().splitlines()[-1]) == ["--recover", "--json"]
 
     # Positional `-- --yes`: helper sees `['--', '--yes']` and exits 2 (NEVER auto-approves!)
     pos_yes_res = subprocess.run(

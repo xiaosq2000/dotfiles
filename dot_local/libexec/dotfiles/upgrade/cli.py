@@ -19,10 +19,11 @@ from .engine import (
     build_approved_ops,
     collect_plan_items,
     execute_approved_ops,
+    recover_pending,
     run_ndjson_session,
     run_parallel_probe,
 )
-from .model import ALL_LAYERS
+from .model import ALL_LAYERS, UpgradeFilter
 from .postflight import run_doctor
 from .render import (
     build_json_report,
@@ -46,6 +47,9 @@ def build_parser() -> argparse.ArgumentParser:
         "targets",
         nargs="*",
         help="Optional targets (`gh`, `kitty`, `layer:name`, `@group`). Omit to check all layers.",
+    )
+    parser.add_argument(
+        "--recover", action="store_true", help="Retry pending reconciliation without probing or upgrading packages"
     )
     parser.add_argument(
         "-n", "--dry-run", action="store_true", help="Probe and display plan without making changes"
@@ -115,14 +119,20 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 def _validate_args(args: argparse.Namespace) -> str | None:
+    if args.recover and (
+        args.targets or args.only or args.exclude or args.interactive or args.yes or args.dry_run
+        or args.refresh or args.check_rolling or args.now or args.no_doctor or args.list_targets
+        or args.changelog is not None or args.protocol != "text"
+    ):
+        return "--recover only accepts --json or --verbose"
     if args.interactive and args.yes:
         return "conflicting flags: --interactive (-i) cannot be combined with --yes (-y)"
     if args.json and args.verbose:
         return "conflicting flags: --json cannot be combined with --verbose (-v)"
     if args.json and args.protocol == "ndjson":
         return "conflicting flags: --json cannot be combined with --protocol ndjson"
-    if args.json and not (args.dry_run or args.yes or args.list_targets or args.changelog):
-        return "--json requires --dry-run, --yes, --list-targets, or --changelog"
+    if args.json and not (args.dry_run or args.yes or args.list_targets or args.changelog or args.recover):
+        return "--json requires --dry-run, --yes, --list-targets, --changelog, or --recover"
     return None
 
 
@@ -135,7 +145,28 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     caller_env = dict(os.environ)
-    catalog = load_catalog(caller_env)
+    if args.recover:
+        layers, result = recover_pending(caller_env, verbose=args.verbose)
+        status = result.status if result else "noop"
+        code = int(status not in ("noop", "ok"))
+        elapsed = time.monotonic() - started
+        if args.json:
+            report = build_json_report(
+                mode="recover", status=status, exit_code=code, filt=UpgradeFilter(layers, {}, {}),
+                probes={}, results=[], reconcile_result=result, doctor_result=None, proxy_warning=None, elapsed=elapsed,
+            )
+            print(json.dumps(report, indent=2))
+        elif result:
+            render_apply_results([result], elapsed=elapsed)
+        else:
+            print("No pending upgrade reconciliation.")
+        return code
+
+    try:
+        catalog = load_catalog(caller_env)
+    except ValueError as exc:
+        sys.stderr.write(f"error: {exc}; run `dotfiles sync` to regenerate reconcile.json\n")
+        return 2
 
     # 1. --list-targets (purely offline, zero network / gh calls)
     if args.list_targets:

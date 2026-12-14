@@ -662,7 +662,7 @@ def test_catalog_and_authoritative_bounds() -> None:
     with tempfile.TemporaryDirectory() as td:
         env, log_file, paths = _make_sandbox(Path(td))
         cat = load_catalog(env)
-        assert cat.authoritative is True
+        assert cat.source == str(paths["reconcile_json"])
         assert cat.mise_release_age == "1d"
 
         # Bare `mise` -> pixi:mise with @mise hint
@@ -960,6 +960,80 @@ def test_noop_deferred_reconcile_fail_closed_marker_and_lock() -> None:
             assert probe_lock.returncode == 0, "second process acquired held upgrade_lock!"
 
 
+def test_explicit_recovery_without_new_upgrades() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        env, log, _ = _make_sandbox(Path(td))
+        marker = Path(env["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json"
+        args = ["mise:gh", "--yes", "--refresh", "--no-doctor", "--json"]
+        deferred = {**env, "TEST_RECONCILE_MODE": "deferred"}
+        assert json.loads(_run(args, deferred).stdout)["reconcile"]["status"] == "deferred"
+        original = marker.read_bytes()
+        log.unlink()
+        # A normal no-op or dry run must never silently approve recovery.
+        assert json.loads(_run(args, env).stdout)["status"] == "noop"
+        assert _run(["--dry-run", "--refresh", "mise:gh"], env).returncode == 0
+        assert not any(e["tool"] == "dotfiles-reconcile" for e in _read_log(log))
+        log.unlink()
+        for bad in ("--yes", "--dry-run", "-i", "mise:gh", "--list-targets"):
+            assert _run(["--recover", bad], env).returncode == 2
+        assert not log.exists() and marker.read_bytes() == original
+
+        retry = ["--recover", "--json"]
+        res = _run(retry, deferred)
+        assert res.returncode == 1 and json.loads(res.stdout)["reconcile"]["status"] == "deferred", res.stderr
+        assert marker.exists()
+        res = _run(retry, env)
+        assert res.returncode == 0 and json.loads(res.stdout)["reconcile"]["status"] == "ok"
+        assert not marker.exists()
+        assert json.loads(_run(retry, env).stdout)["status"] == "noop"
+        assert [(e["tool"], e["argv"]) for e in _read_log(log)] == [
+            ("dotfiles-reconcile", ["--trigger", "upgrade", "--layers", "mise", "--json"])
+        ] * 2
+
+        log.unlink()
+        for data in ("{", '{"schema_version": 1, "layers": ["unknown"]}'):
+            marker.write_text(data)
+            assert _run(retry, env).returncode != 0
+            assert marker.read_text() == data and not log.exists()
+
+
+def test_reject_stale_approval() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        env, log, paths = _make_sandbox(Path(td))
+        path = paths["reconcile_json"]
+        manifest = json.loads(path.read_text())
+        with subprocess.Popen(
+            [sys.executable, str(SCRIPT), "mise:gh", "--protocol", "ndjson", "--no-doctor"],
+            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as proc:
+            assert proc.stdout
+            plan = next(e for e in map(json.loads, proc.stdout) if e["event"] == "plan_ready")
+            assert [it["key"] for it in plan["items"]] == ["mise:gh"]
+            cat = manifest["upgrade_catalog"]
+            cat["targets"] = [t for t in cat["targets"] if t["id"] != "gh"]
+            for group in cat["groups"].values():
+                group["members"] = [m for m in group["members"] if m != "mise:gh"]
+            path.write_text(json.dumps(manifest))
+            out, err = proc.communicate(json.dumps({"cmd": "apply", "keys": ["mise:gh"]}) + "\n", timeout=10)
+            assert proc.returncode != 0 and "catalog" in out.lower(), (out, err)
+        assert not any(e["argv"][:1] == ["upgrade"] for e in _read_log(log))
+        assert not (Path(env["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json").exists()
+
+
+def test_require_compiled_catalog() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        env, log, paths = _make_sandbox(Path(td))
+        path = paths["reconcile_json"]
+        path.unlink()
+        for data in (None, "{", "{}", '{"upgrade_catalog":{"schema_version":2,"targets":[]}}',
+                     '{"upgrade_catalog":{"schema_version":1,"targets":[{}],"groups":{}}}'):
+            if data is not None:
+                path.write_text(data)
+            res = _run(["--yes", "--no-doctor"], env)
+            assert res.returncode != 0 and "dotfiles sync" in res.stderr, (data, res.stdout, res.stderr)
+            assert not log.exists()
+
+
 def test_ndjson_malformed_payloads_probe_errors_and_cache_race() -> None:
     """P0 (#2) + P1 (#9a, #11b): reject dict/mixed apply keys; propagate probe errors; cache race invalidation."""
     with tempfile.TemporaryDirectory() as td:
@@ -1068,6 +1142,9 @@ def main() -> int:
     test_pixi_fallback_preserves_exclusions_and_rolling_opt_in()
     test_sheldon_never_widens_and_pins_planned_commit()
     test_noop_deferred_reconcile_fail_closed_marker_and_lock()
+    test_explicit_recovery_without_new_upgrades()
+    test_reject_stale_approval()
+    test_require_compiled_catalog()
     test_ndjson_malformed_payloads_probe_errors_and_cache_race()
     print("All modular upgrade engine checks passed.")
     return 0

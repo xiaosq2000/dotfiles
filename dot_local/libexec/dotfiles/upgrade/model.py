@@ -10,14 +10,6 @@ import re
 import sys
 
 ALL_LAYERS: tuple[str, ...] = ("mise", "pixi", "fetch", "sheldon")
-LAYER_DESCS: dict[str, str] = {
-    "mise": "CLIs, runtimes, LSPs, and agents",
-    "pixi": "Global environments",
-    "fetch": "Managed apps, fonts, and plugins",
-    "sheldon": "Zsh plugins",
-    "reconcile": "Reconciling runtime integrations",
-    "doctor": "Verifying host state",
-}
 
 ANSI_RE = re.compile(r"\x1b(?:\[[0-9;]*[A-Za-z]|\]8;;[^\x1b\x07]*(?:\x1b\\|\x07))")
 HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
@@ -61,7 +53,6 @@ class TargetEntry:
     channels: tuple[str, ...] = ("conda-forge",)
     is_git: bool = False
     description: str = ""
-    active: bool = True
 
     @property
     def key(self) -> str:
@@ -70,7 +61,7 @@ class TargetEntry:
 
 @dataclass
 class TargetCatalog:
-    """Unified 4-layer catalog compiled by chezmoi (or live fallback)."""
+    """Authoritative four-layer catalog compiled by chezmoi."""
 
     entries: dict[tuple[str, str], TargetEntry] = field(default_factory=dict)
     groups: dict[str, tuple[str, set[tuple[str, str]]]] = field(default_factory=dict)
@@ -78,22 +69,18 @@ class TargetCatalog:
     mise_release_age: str = "1d"
     sheldon_dirs: dict[str, Path] = field(default_factory=dict)
     source: str = "reconcile.json"
-    authoritative: bool = False
 
-    def by_layer(self, layer: str, active_only: bool = True) -> list[TargetEntry]:
+    def by_layer(self, layer: str) -> list[TargetEntry]:
         return sorted(
-            (e for e in self.entries.values() if e.layer == layer and (not active_only or e.active)),
+            (e for e in self.entries.values() if e.layer == layer),
             key=lambda e: e.id,
         )
 
     def active_ids(self, layer: str) -> set[str]:
-        return {e.id for e in self.entries.values() if e.layer == layer and e.active}
+        return {e.id for e in self.entries.values() if e.layer == layer}
 
     def allows_entry(self, layer: str, item_id: str) -> bool:
-        if not self.authoritative:
-            return True
-        entry = self.entries.get((layer, item_id))
-        return bool(entry and entry.active)
+        return (layer, item_id) in self.entries
 
     def snapshot_digest(self) -> str:
         """Deterministic SHA-256 digest of the in-memory catalog entries & policies."""
@@ -109,14 +96,15 @@ class TargetCatalog:
                 e.policy,
                 e.requested,
                 e.is_git,
+                list(e.aliases),
                 list(e.channels),
-                e.active,
             ]
             for _, e in sorted(self.entries.items())
         ]
         blob = json.dumps(
             {
-                "authoritative": self.authoritative,
+                "groups": {name: sorted(items) for name, (_, items) in sorted(self.groups.items())},
+                "sheldon_dirs": {e.id: str(self.sheldon_dirs.get(e.id, "")) for e in self.by_layer("sheldon")},
                 "mise_release_age": self.mise_release_age,
                 "entries": rows,
             },
@@ -136,10 +124,6 @@ class UpgradeFilter:
     raw_excludes: list[str] = field(default_factory=list)
     notices: list[str] = field(default_factory=list)
 
-    @property
-    def has_target_filter(self) -> bool:
-        return bool(self.raw_targets)
-
     def allows(self, layer: str, item_id: str) -> bool:
         if layer not in self.layers:
             return False
@@ -149,9 +133,6 @@ class UpgradeFilter:
         if item_id in self.exclude.get(layer, set()):
             return False
         return True
-
-    def is_layer_unfiltered(self, layer: str) -> bool:
-        return self.include.get(layer) is None and not self.exclude.get(layer)
 
     def signature(self) -> str:
         parts = []

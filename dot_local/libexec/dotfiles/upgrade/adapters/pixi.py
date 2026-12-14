@@ -178,7 +178,7 @@ def probe_pixi(
         return LayerProbe("pixi", "skipped", time.monotonic() - started, summary="pixi not installed")
 
     catalog_envs = [e for e in catalog.by_layer("pixi") if filt.allows("pixi", e.id)]
-    if catalog.authoritative and not catalog_envs:
+    if not catalog_envs:
         return LayerProbe("pixi", "ok", time.monotonic() - started, summary="0 matching environments")
 
     if on_progress:
@@ -190,22 +190,6 @@ def probe_pixi(
     # NEVER emit a wildcard `*`! Enumerate concrete filtered env names strictly
     # and preserve rolling/git opt-in policy!
     if installed is None or platform is None:
-        if not catalog_envs:
-            if not filt.is_layer_unfiltered("pixi"):
-                return LayerProbe(
-                    "pixi",
-                    "error",
-                    time.monotonic() - started,
-                    failed_count=1,
-                    summary="pixi probe unavailable and no concrete environments could be resolved",
-                    error_output="refusing unscoped `pixi global update` while target/exclude filters are active",
-                )
-            return LayerProbe(
-                "pixi",
-                "warn",
-                time.monotonic() - started,
-                summary="pixi --json probe unsupported; no environments found in catalog",
-            )
         explicit_inc = filt.include.get("pixi")
         live_items: list[PlanItem] = []
         for entry in sorted(catalog_envs, key=lambda e: e.id):

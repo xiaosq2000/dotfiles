@@ -558,55 +558,11 @@ pub fn cmd_agent_status(json_out: bool) -> Result<i32> {
     Ok(0)
 }
 
-fn parse_sheldon_plugin_names(home: &std::path::Path) -> Vec<String> {
-    let mut names = std::collections::BTreeSet::new();
-    let lock_path = home.join(".local/share/sheldon/plugins.lock");
-    if let Ok(text) = fs::read_to_string(&lock_path) {
-        let mut in_plugin = false;
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line == "[[plugins]]" {
-                in_plugin = true;
-                continue;
-            }
-            if line.starts_with('[') {
-                in_plugin = false;
-                continue;
-            }
-            if in_plugin
-                && let Some(rest) = line.strip_prefix("name")
-                && let Some(rhs) = rest.trim_start().strip_prefix('=')
-            {
-                let val = rhs.trim().trim_matches('"').trim_matches('\'');
-                if !val.is_empty() {
-                    names.insert(val.to_string());
-                }
-            }
-        }
-    }
-    if names.is_empty()
-        && let Ok(text) = fs::read_to_string(home.join(".config/sheldon/plugins.toml"))
-    {
-        for raw in text.lines() {
-            let line = raw.trim();
-            if let Some(rest) = line.strip_prefix("[plugins.")
-                && let Some(name) = rest.strip_suffix(']')
-                && !name.is_empty()
-                && !name.contains('.')
-            {
-                names.insert(name.trim_matches('"').trim_matches('\'').to_string());
-            }
-        }
-    }
-    names.into_iter().collect()
-}
-
 pub fn cmd_complete(kind: &str) -> Result<i32> {
-    // Fast-path (<2 ms): read compiled `upgrade_catalog` directly from reconcile.json
-    // without spawning `chezmoi data`.
-    if kind == "upgrade-targets"
-        && let Some(cat) = crate::upgrade::load_compiled_upgrade_catalog()
-    {
+    if kind == "upgrade-targets" {
+        let Some(cat) = crate::upgrade::load_compiled_upgrade_catalog() else {
+            return Ok(0);
+        };
         for (name, desc) in crate::upgrade::completion_candidates_from_catalog(&cat) {
             let esc_name = name.replace(':', "\\:");
             let esc_desc = desc.replace(':', "\\:");
@@ -653,104 +609,6 @@ pub fn cmd_complete(kind: &str) -> Result<i32> {
             for (name, desc) in crate::herdr::completion_candidates(Some(&data)) {
                 let desc = desc.replace(':', "\\:");
                 println!("{name}:{desc}");
-            }
-        }
-        "upgrade-targets" => {
-            let mut entries: std::collections::BTreeMap<String, String> =
-                std::collections::BTreeMap::new();
-
-            // Built-in @groups (layer + semantic)
-            for (group, desc) in [
-                ("@mise", "All mise tools"),
-                ("@pixi", "All pixi global environments"),
-                ("@fetch", "All dotfiles-fetch downloads"),
-                ("@sheldon", "All sheldon Zsh plugins"),
-                ("@agents", "Coding agents and workspace tools"),
-                ("@apps", "Managed GUI/app downloads"),
-                ("@fonts", "Managed font families"),
-                ("@zotero", "Zotero desktop, plugins, and MCP/CLI bridge"),
-                ("@lsp", "Language servers, formatters, and linters"),
-                ("@runtimes", "Language runtimes and build systems"),
-                ("@shell", "Zsh, prompt, navigation, and shell plugins"),
-                ("@zsh", "Alias for @shell"),
-            ] {
-                entries.insert(group.to_string(), desc.to_string());
-            }
-            for (bname, bspec) in &data.bundles {
-                let key = format!("@{bname}");
-                entries.entry(key).or_insert_with(|| {
-                    if bspec.description.is_empty() {
-                        format!("Bundle {bname}")
-                    } else {
-                        bspec.description.clone()
-                    }
-                });
-            }
-
-            // Active bundles for this machine (respecting intentionally empty bundles like `container`)
-            let active_bundles: Vec<&str> = match data.machines.get(&data.machine) {
-                Some(m) => m.bundles.iter().map(String::as_str).collect(),
-                None => data.bundles.keys().map(String::as_str).collect(),
-            };
-
-            let mut active_mise = std::collections::BTreeSet::new();
-            let mut active_pixi = std::collections::BTreeSet::new();
-            let mut active_fetch = std::collections::BTreeSet::new();
-            for bname in active_bundles {
-                if let Some(bspec) = data.bundles.get(bname) {
-                    active_mise.extend(bspec.mise.iter().cloned());
-                    active_pixi.extend(bspec.packages.iter().cloned());
-                    active_fetch.extend(bspec.downloads.iter().cloned());
-                }
-            }
-
-            for id in active_mise {
-                let desc = data
-                    .mise
-                    .get(&id)
-                    .map(|s| {
-                        if s.description.is_empty() {
-                            format!("[mise] {}", s.tool)
-                        } else {
-                            format!("[mise] {}", s.description)
-                        }
-                    })
-                    .unwrap_or_else(|| "[mise] tool".to_string());
-                entries.insert(id, desc);
-            }
-            for pkg in active_pixi {
-                entries
-                    .entry(pkg)
-                    .or_insert_with(|| "[pixi] global environment".to_string());
-            }
-            for id in active_fetch {
-                let kind = data
-                    .downloads
-                    .get(&id)
-                    .map(|s| {
-                        if s.fonts.is_some() {
-                            "font"
-                        } else if s.filename.as_deref().is_some_and(|f| f.ends_with(".xpi")) {
-                            "plugin"
-                        } else {
-                            "app"
-                        }
-                    })
-                    .unwrap_or("download");
-                entries
-                    .entry(id)
-                    .or_insert_with(|| format!("[fetch] {kind}"));
-            }
-            for plugin in parse_sheldon_plugin_names(&home_dir()) {
-                entries
-                    .entry(plugin)
-                    .or_insert_with(|| "[sheldon] zsh plugin".to_string());
-            }
-
-            for (name, desc) in entries {
-                let esc_name = name.replace(':', "\\:");
-                let esc_desc = desc.replace(':', "\\:");
-                println!("{esc_name}:{esc_desc}");
             }
         }
         _ => {}

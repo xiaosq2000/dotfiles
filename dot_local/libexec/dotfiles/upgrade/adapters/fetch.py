@@ -79,24 +79,13 @@ def probe_fetch(
         return LayerProbe("fetch", "skipped", time.monotonic() - started, summary="dotfiles-fetch not installed")
 
     allowed_ids = sorted(e.id for e in catalog.by_layer("fetch") if filt.allows("fetch", e.id))
-    if catalog.authoritative and not allowed_ids:
+    if not allowed_ids:
         return LayerProbe("fetch", "ok", time.monotonic() - started, summary="0 matching downloads")
-    scoped_ids: list[str] = []
-    if not filt.is_layer_unfiltered("fetch"):
-        scoped_ids = allowed_ids
-        if not scoped_ids:
-            return LayerProbe("fetch", "ok", time.monotonic() - started, summary="0 matching downloads")
-    elif catalog.authoritative:
-        scoped_ids = allowed_ids
-
     if on_progress:
-        on_progress(f"checking {len(scoped_ids) if scoped_ids else 'all'} fetch item(s)...")
+        on_progress(f"checking {len(allowed_ids)} fetch item(s)...")
 
-    cmd = [str(helper), "outdated", "--json"] + scoped_ids
+    cmd = [str(helper), "outdated", "--json"] + allowed_ids
     rc, stdout, stderr = run_cmd(cmd, env, timeout=120.0)
-    if rc != 0 and scoped_ids and "unrecognized arguments" in stderr.lower():
-        # Legacy deployed dotfiles-fetch without positional ID support
-        rc, stdout, stderr = run_cmd([str(helper), "outdated", "--json"], env, timeout=120.0)
 
     payload: dict | None = None
     if stdout.strip():
@@ -236,8 +225,7 @@ def probe_fetch(
             error_lines.append(err_tail)
 
     items.sort(key=lambda it: it.id)
-    checked = int(payload.get("checked") or 0)
-    attempted = len(scoped_ids) if scoped_ids else (checked if checked > 0 else len(allowed_ids))
+    attempted = len(allowed_ids)
     # Never inflate up_to_date with failed items!
     non_ok = len({it.id for it in items})
     unaccounted_failures = max(0, failed_count - sum(1 for it in items if it.status == "failed"))

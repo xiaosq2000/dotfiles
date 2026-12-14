@@ -13,6 +13,7 @@ from .adapters.mise import apply_mise, probe_mise
 from .adapters.pixi import apply_pixi, probe_pixi
 from .adapters.sheldon import apply_sheldon, probe_sheldon
 from .cache import invalidate_cache, load_cached_probes, save_cached_probes, state_fingerprint
+from .catalog import load_catalog
 from .changelog import fetch_item_changelog
 from .model import (
     ALL_LAYERS,
@@ -176,6 +177,24 @@ def build_approved_ops(
     return ops
 
 
+def recover_pending(caller_env: dict[str, str], *, verbose: bool = False) -> tuple[list[str], LayerResult | None]:
+    """Retry postflight only. Never infer new work from the current catalog."""
+    layers: list[str] = []
+    try:
+        with upgrade_lock() as acquired:
+            if not acquired:
+                raise OSError("another upgrade is running")
+            layers = read_pending_reconcile(caller_env)
+            if not layers:
+                return [], None
+            result = run_reconcile(caller_env, layers, verbose=verbose)
+            if result.status == "ok" and read_pending_reconcile(caller_env):
+                raise OSError("could not clear upgrade recovery record")
+            return layers, result
+    except OSError as exc:
+        return layers, LayerResult("reconcile", "error", 0.0, did_mutate=False, error_output=str(exc))
+
+
 def execute_approved_ops(
     caller_env: dict[str, str],
     catalog: TargetCatalog,
@@ -218,7 +237,17 @@ def execute_approved_ops(
             )
             return [err], None, None, 1
 
-        prior_pending = set(read_pending_reconcile(caller_env))
+        # An interactive approval can outlive a sync. Never reinterpret it under new policies.
+        try:
+            if load_catalog(caller_env).snapshot_digest() != catalog.snapshot_digest():
+                raise ValueError("upgrade catalog changed; review a new plan")
+            prior_pending = set(read_pending_reconcile(caller_env))
+        except (ValueError, OSError) as exc:
+            message = f"refusing to apply: {exc}"
+            if on_event:
+                on_event("error", {"message": message})
+            err = LayerResult("upgrade", "error", 0.0, did_mutate=False, error_output=message)
+            return [err], None, None, 1
 
         # Invalidate probe cache before mutating anything
         if approved_ops:

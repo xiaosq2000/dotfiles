@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
-import re
 import time
 from typing import Callable
 import urllib.error
@@ -177,14 +176,9 @@ def probe_mise(
 
     all_entries = catalog.by_layer("mise")
     allowed_entries = [e for e in all_entries if filt.allows("mise", e.id)]
-    if catalog.authoritative and not allowed_entries:
+    if not allowed_entries:
         return LayerProbe("mise", "ok", time.monotonic() - started, summary="0 matching tools")
-    if filt.include.get("mise") is not None:
-        backends_arg = [e.backend_id for e in allowed_entries]
-        if not backends_arg:
-            return LayerProbe("mise", "ok", time.monotonic() - started, summary="0 matching tools")
-    else:
-        backends_arg = [e.backend_id for e in allowed_entries] if catalog.authoritative else None
+    backends_arg = [e.backend_id for e in allowed_entries]
 
     if on_progress:
         on_progress("checking mise outdated...")
