@@ -21,9 +21,11 @@ local function toggle(cmd, want_global)
 	end
 end
 
+local env = require("core.env")
+
 return {
 	"atiladefreitas/dooing",
-	cond = not require("core.env").scrollback_pager,
+	cond = env.can_persist_global_state,
 	-- Deliberately not lazy-loaded behind the keys below. The "N items due"
 	-- notification fires from setup(), so a dooing that waits for <leader>td
 	-- could only ever warn about deadlines you already went looking for --

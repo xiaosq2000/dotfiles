@@ -3,18 +3,19 @@
 
 Enforces the deny-by-default $HOME allowlist and secret-protection policy
 declared in .chezmoidata/policy.toml (deployed to ~/.config/dotfiles/policy.json):
-  - Filesystem root is read-only; $HOME is hidden by default (empty tmpfs under
-    bwrap; no base grant under Landlock), exposing ONLY the current workspace
-    (--workspace, default $PWD), parent repo read-only context when launched
-    from a subdirectory, validated linked Git worktree metadata, declared
-    read-only toolchains/configs/skills (including host PATH bin dirs), common
-    package caches (with host shell caches like .cache/zsh and nested secrets
-    re-masked), and the invoked agent's own state directory.
+  - Filesystem root is read-only; $HOME is hidden behind an empty tmpfs under
+    bubblewrap (`bwrap`), exposing ONLY the current workspace (--workspace,
+    default $PWD), parent repo read-only context when launched from a
+    subdirectory, validated linked Git worktree metadata, declared read-only
+    toolchains/configs/skills (including host PATH bin dirs), common package
+    caches (with host startup/bytecode caches like .cache/zsh, .cache/pre-commit,
+    and .cache/nvim masked behind tmpfs and nested secrets re-masked), and the
+    invoked agent's own state directory.
   - Mounting $HOME, any ancestor of $HOME, or any protected secret directory as
     a writable workspace or --rw target is rejected fail-closed.
   - Workspace .git/hooks, .git/config, .git/config.worktree, and linked-worktree
-    .git pointer files remain read-only under bwrap so prompt-injected agents
-    cannot plant core.fsmonitor or hook triggers for host shells.
+    .git pointer files remain read-only so prompt-injected agents cannot plant
+    core.fsmonitor or hook triggers for host shells.
   - Personal ~/.config/gh is never exposed and inherited GH_TOKEN/GITHUB_TOKEN
     variables are stripped; when ~/.config/gh-agent exists (and --mask-gh is not
     set), it is mounted RO and exported as GH_CONFIG_DIR for server-side
@@ -25,19 +26,14 @@ declared in .chezmoidata/policy.toml (deployed to ~/.config/dotfiles/policy.json
     --allow-herdr (DOTFILES_JAIL_ALLOW_HERDR=1), --allow-ssh
     (DOTFILES_JAIL_ALLOW_SSH=1), or --allow-x11 (DOTFILES_JAIL_ALLOW_X11=1).
   - Localhost TCP port 23001 (Alma control API) is blocked via Linux Landlock
-    ABI v4+ while all other localhost ports remain open for torchrun/DDP,
-    wandb-core, Zotero MCP (23119), and unit tests.
+    ABI v4+ (and abstract AF_UNIX sockets scoped via ABI v6+ unless --allow-x11)
+    while all other localhost ports remain open for torchrun/DDP, wandb-core,
+    Zotero MCP (23119), and unit tests.
 
-Backends:
-  bwrap     Linux bubblewrap mount + PID namespace (default when available and
-            permitted; enforces full tmpfs $HOME/$XDG_RUNTIME_DIR isolation,
-            --unshare-pid, negative RO overrides, and Landlock TCP port blocks)
-  landlock  Linux Landlock LSM (ABI v1+, rootless fallback for HPC login nodes
-            where unprivileged user namespaces are disabled; enforces RO /,
-            deny-by-default $HOME allowlist, nested secret/cache denial, ABI v4+
-            TCP port blocks, and ABI v6+ signal/abstract-socket scoping. Mount
-            overrides like .git/hooks and pathname AF_UNIX socket isolation on
-            kernels without pathname-socket Landlock require bwrap.)
+Backend:
+  bwrap     Linux bubblewrap mount + PID namespace (enforces tmpfs $HOME and
+            $XDG_RUNTIME_DIR isolation, --unshare-pid, negative RO overrides,
+            paired with Landlock ABI v4+/v6+ TCP and abstract-socket scoping).
 """
 
 import argparse
@@ -92,7 +88,7 @@ DEFAULT_POLICY = {
     },
     "jail": {
         "hide_system_dirs": ["/etc/ssh/ssh_config.d"],
-        "hide_home_dirs": [".cache/zsh", ".cache/pre-commit"],
+        "hide_home_dirs": [".cache/zsh", ".cache/pre-commit", ".cache/nvim"],
         "blocked_tcp_ports": [23001],
         "gh_agent_dir": ".config/gh-agent",
         "home_ro_dirs": [
@@ -107,14 +103,22 @@ DEFAULT_POLICY = {
             ".local/share/pnpm",
             ".local/share/uv/python",
             ".local/share/uv/tools",
+            ".local/share/nvim",
             ".cargo/bin",
+            ".rustup",
+            ".config/btop",
             ".config/dotfiles",
+            ".config/fzf",
             ".config/git",
+            ".config/lazygit",
             ".config/mise",
+            ".config/nvim",
             ".config/pixi",
             ".config/tex-fmt",
+            ".config/tmux",
             ".config/sheldon",
             ".config/starship",
+            ".config/yazi",
             ".sh_utils",
             ".agents",
             ".terminfo",
@@ -825,6 +829,10 @@ def prepare_sandbox_env(plan, base_env):
     # Isolate jailed pre-commit caches from host ~/.cache/pre-commit so host git
     # hooks can never be poisoned while keeping `pre-commit run` cached in jail.
     env["PRE_COMMIT_HOME"] = str(plan["home"] / ".cache/dotfiles-agent-pre-commit")
+    # Redirect lua-language-server log/meta out of read-only ~/.local/share/mise
+    # so both Pi's pi-lsp and Neovim's lua_ls work inside agent-jail.
+    env["LLS_LOG_PATH"] = str(plan["home"] / ".cache/dotfiles-agent-lua-ls/log")
+    env["LLS_META_PATH"] = str(plan["home"] / ".cache/dotfiles-agent-lua-ls/meta")
     if plan.get("agent") == "claude":
         # Keep Claude Code state inside RW ~/.claude so atomic rewrites of
         # .claude.json never hit single-file bind-mount EBUSY in tmpfs $HOME.
@@ -953,7 +961,7 @@ def bwrap_available(require_net_block=False):
 
 
 # --------------------------------------------------------------------------
-# Linux Landlock LSM backend (rootless fallback when bwrap is unavailable)
+# Linux Landlock LSM network & abstract-socket scoping (paired with bwrap)
 # --------------------------------------------------------------------------
 
 SYS_LANDLOCK_CREATE_RULESET = 444
@@ -961,19 +969,10 @@ SYS_LANDLOCK_ADD_RULE = 445
 SYS_LANDLOCK_RESTRICT_SELF = 446
 PR_SET_NO_NEW_PRIVS = 38
 LANDLOCK_CREATE_RULESET_VERSION = 1
-LANDLOCK_RULE_PATH_BENEATH = 1
 LANDLOCK_RULE_NET_PORT = 2
 
-LL_EXECUTE = 1 << 0
-LL_WRITE_FILE = 1 << 1
-LL_READ_FILE = 1 << 2
-LL_READ_DIR = 1 << 3
-LL_REFER = 1 << 13
-LL_TRUNCATE = 1 << 14
-LL_ABI_V1_ALL = (1 << 13) - 1
 LL_NET_CONNECT_TCP = 1 << 1
 LL_SCOPE_ABSTRACT_UNIX_SOCKET = 1 << 0
-LL_SCOPE_SIGNAL = 1 << 1
 
 
 def _libc():
@@ -996,90 +995,6 @@ def landlock_abi_version():
         return int(abi) if abi > 0 else 0
     except Exception:
         return 0
-
-
-def _ancestors(path):
-    cur = path.parent
-    out = set()
-    while True:
-        out.add(cur)
-        if cur == cur.parent:
-            break
-        cur = cur.parent
-    return out
-
-
-def compute_landlock_rules(plan):
-    """Return [(path, mode), ...] where mode is 'ro' or 'rw'.
-
-    Walks from / downward:
-      - Outside $HOME and $XDG_RUNTIME_DIR: default 'ro', with /tmp and /dev 'rw'.
-      - Under $HOME (when home_allowlist is True): default None (deny-by-default),
-        granting ONLY explicit ro_dirs/ro_files/rw_dirs/rw_files and allowed_sockets,
-        and skipping any nested forbidden secret paths.
-      - Under $XDG_RUNTIME_DIR: default None (deny D-Bus / rbw sockets), granting
-        ONLY explicit allowed_sockets (e.g. Wayland display, or opted-in SSH/Herdr).
-    """
-    forbidden = {
-        p.resolve()
-        for p in plan["masked_dirs"] + plan["masked_files"] + (plan.get("hide_home_dirs") or [])
-    }
-    ro_roots = {p.resolve() for p in plan["ro_dirs"] + plan["ro_files"]}
-    rw_roots = {p.resolve() for p in plan["rw_dirs"] + plan["rw_files"] + plan["allowed_sockets"]}
-    for extra in (Path("/tmp"), Path("/dev")):
-        if extra.exists():
-            rw_roots.add(extra.resolve())
-
-    home_resolved = plan["home"].resolve()
-    runtime_resolved = plan["runtime_dir"].resolve() if plan.get("runtime_dir") else None
-
-    deny_roots = {home_resolved}
-    if runtime_resolved is not None:
-        deny_roots.add(runtime_resolved)
-
-    special = forbidden | ro_roots | rw_roots | deny_roots
-    expand_dirs = set()
-    for target in special:
-        expand_dirs |= _ancestors(target)
-    # Ensure deny_roots themselves expand so allowlisted children inside them are visited.
-    expand_dirs |= deny_roots
-
-    rules = []
-
-    def walk(path, inherited_mode):
-        # Never follow symlinks when granting Landlock rules; canonical targets
-        # are visited directly via their real ancestor path.
-        if path.is_symlink():
-            return
-        try:
-            resolved = path.resolve(strict=False)
-        except OSError:
-            return
-        if resolved in forbidden:
-            return
-
-        mode = inherited_mode
-        if resolved in deny_roots:
-            mode = None
-        if resolved in ro_roots:
-            mode = "ro"
-        if resolved in rw_roots:
-            mode = "rw"
-
-        if resolved in expand_dirs and path.is_dir():
-            try:
-                children = sorted(path.iterdir())
-            except OSError:
-                return
-            for child in children:
-                walk(child, mode)
-            return
-
-        if mode is not None:
-            rules.append((path, mode))
-
-    walk(Path("/"), "ro")
-    return rules
 
 
 def _add_landlock_net_port_denylist(libc, ruleset_fd, blocked_ports):
@@ -1148,103 +1063,9 @@ def enforce_landlock_net_denylist(blocked_ports, scope_abstract_unix=False):
         os.close(ruleset_fd)
 
 
-def apply_landlock_and_exec(plan, cmd, env):
-    abi = landlock_abi_version()
-    if abi < 1:
-        raise RuntimeError("Linux Landlock LSM is not available on this kernel")
-
-    handled = LL_ABI_V1_ALL
-    if abi >= 2:
-        handled |= LL_REFER
-    if abi >= 3:
-        handled |= LL_TRUNCATE
-
-    ro_dir_access = LL_EXECUTE | LL_READ_FILE | LL_READ_DIR
-    ro_file_access = LL_EXECUTE | LL_READ_FILE
-    rw_dir_access = handled
-    rw_file_access = LL_EXECUTE | LL_READ_FILE | LL_WRITE_FILE | (LL_TRUNCATE if abi >= 3 else 0)
-
-    blocked_ports = plan.get("blocked_tcp_ports") or []
-    if blocked_ports and abi < 4:
-        raise RuntimeError(
-            f"Linux Landlock ABI v4+ is required to block TCP ports {sorted(blocked_ports)} "
-            f"(kernel reports ABI v{abi})"
-        )
-    use_net_block = bool(blocked_ports)
-    handled_net = LL_NET_CONNECT_TCP if use_net_block else 0
-    scoped = 0
-    if abi >= 6:
-        scoped |= LL_SCOPE_SIGNAL
-        if not plan.get("allow_x11"):
-            scoped |= LL_SCOPE_ABSTRACT_UNIX_SOCKET
-    libc = _libc()
-    if scoped:
-        attr_buf = ctypes.create_string_buffer(struct.pack("<QQQ", handled, handled_net, scoped))
-        attr_size = 24
-    elif use_net_block:
-        attr_buf = ctypes.create_string_buffer(struct.pack("<QQ", handled, handled_net))
-        attr_size = 16
-    else:
-        attr_buf = ctypes.create_string_buffer(struct.pack("<Q", handled))
-        attr_size = 8
-    ruleset_fd = libc.syscall(
-        ctypes.c_long(SYS_LANDLOCK_CREATE_RULESET),
-        attr_buf,
-        ctypes.c_size_t(attr_size),
-        ctypes.c_uint32(0),
-    )
-    if ruleset_fd < 0:
-        err = ctypes.get_errno()
-        raise OSError(err, f"landlock_create_ruleset failed: {os.strerror(err)}")
-
-    o_path = getattr(os, "O_PATH", 0x200000)
-    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-    try:
-        for path, mode in compute_landlock_rules(plan):
-            try:
-                fd = os.open(str(path), o_path | os.O_CLOEXEC | o_nofollow)
-            except OSError:
-                continue
-            try:
-                is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
-                if mode == "rw":
-                    access = rw_dir_access if is_dir else rw_file_access
-                else:
-                    access = ro_dir_access if is_dir else ro_file_access
-                rule_buf = ctypes.create_string_buffer(struct.pack("<Qi", access, fd))
-                rc = libc.syscall(
-                    ctypes.c_long(SYS_LANDLOCK_ADD_RULE),
-                    ctypes.c_int(ruleset_fd),
-                    ctypes.c_int(LANDLOCK_RULE_PATH_BENEATH),
-                    rule_buf,
-                    ctypes.c_uint32(0),
-                )
-                if rc < 0:
-                    err = ctypes.get_errno()
-                    raise OSError(err, f"landlock_add_rule({path}) failed: {os.strerror(err)}")
-            finally:
-                os.close(fd)
-
-        if use_net_block:
-            _add_landlock_net_port_denylist(libc, ruleset_fd, blocked_ports)
-
-        if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
-            err = ctypes.get_errno()
-            raise OSError(err, f"prctl(PR_SET_NO_NEW_PRIVS) failed: {os.strerror(err)}")
-
-        if libc.syscall(ctypes.c_long(SYS_LANDLOCK_RESTRICT_SELF), ctypes.c_int(ruleset_fd), ctypes.c_uint32(0)) != 0:
-            err = ctypes.get_errno()
-            raise OSError(err, f"landlock_restrict_self failed: {os.strerror(err)}")
-    finally:
-        os.close(ruleset_fd)
-
-    os.chdir(plan["workspace"])
-    os.execvpe(cmd[0], cmd, env)
-
-
 def main():
     parser = argparse.ArgumentParser(
-        description="Run a coding agent or command inside an OS-level capability sandbox (bwrap or Landlock)."
+        description="Run a coding agent or command inside a bubblewrap + Landlock capability sandbox."
     )
     parser.add_argument("--workspace", default=None, help="Writable workspace directory (default: current directory)")
     parser.add_argument("--rw", action="append", default=[], help="Additional writable directory (repeatable)")
@@ -1262,9 +1083,9 @@ def main():
     )
     parser.add_argument(
         "--backend",
-        choices=("auto", "bwrap", "landlock"),
+        choices=("auto", "bwrap"),
         default="auto",
-        help="Sandbox backend (default: auto -> bwrap, then landlock)",
+        help="Sandbox backend (bwrap; auto selects bwrap when available)",
     )
     parser.add_argument("--policy", default=None, help="Path to policy.json (default: ~/.config/dotfiles/policy.json)")
     parser.add_argument(
@@ -1339,12 +1160,6 @@ def main():
     allow_ssh = bool(args.allow_ssh or os.environ.get("DOTFILES_JAIL_ALLOW_SSH") == "1")
     allow_x11 = bool(args.allow_x11 or os.environ.get("DOTFILES_JAIL_ALLOW_X11") == "1")
     if not args.dry_run:
-        # Ensure dedicated jailed pre-commit cache exists before Landlock enumerates ~/.cache.
-        if (home / ".cache").is_dir():
-            try:
-                (home / ".cache/dotfiles-agent-pre-commit").mkdir(parents=True, exist_ok=True)
-            except OSError:
-                pass
         # Ensure the invoked agent's own state directory exists before mounting
         # so first-run state persists outside bwrap's ephemeral tmpfs $HOME.
         if agent:
@@ -1378,18 +1193,16 @@ def main():
     if backend == "auto":
         if bwrap_available(require_net_block=bool(plan["blocked_tcp_ports"])):
             backend = "bwrap"
-        elif landlock_abi_version() >= (4 if plan["blocked_tcp_ports"] else 1):
-            backend = "landlock"
         else:
             if plan["blocked_tcp_ports"]:
                 sys.stderr.write(
-                    "agent-jail: error: neither bwrap nor Linux Landlock ABI v4+ "
-                    f"(required to block TCP ports {plan['blocked_tcp_ports']}) is available "
+                    "agent-jail: error: non-setuid bubblewrap (bwrap --unshare-pid) with Linux Landlock ABI v4+ "
+                    f"(required to block TCP ports {plan['blocked_tcp_ports']}) is unavailable "
                     "(bypass with DOTFILES_NO_JAIL=1 or unjail)\n"
                 )
             else:
                 sys.stderr.write(
-                    "agent-jail: error: neither bwrap nor Linux Landlock is available "
+                    "agent-jail: error: bubblewrap (bwrap --unshare-pid) is unavailable "
                     "(bypass with DOTFILES_NO_JAIL=1 or unjail)\n"
                 )
             return 1
@@ -1420,51 +1233,42 @@ def main():
             "gh_agent_active": plan["gh_agent_active"],
             "blocked_tcp_ports": plan["blocked_tcp_ports"],
             "command": cmd,
+            "bwrap_argv": build_bwrap_argv(plan, cmd, env),
         }
-        if backend == "bwrap":
-            summary["bwrap_argv"] = build_bwrap_argv(plan, cmd, env)
         print(json.dumps(summary, indent=2))
         return 0
 
-    if backend == "bwrap":
-        bwrap_bin = shutil.which("bwrap")
-        if not bwrap_bin:
-            sys.stderr.write("agent-jail: error: bwrap not found on PATH\n")
-            return 1
-        need_landlock_pre = bool(plan["blocked_tcp_ports"]) or (
-            not plan["allow_x11"] and landlock_abi_version() >= 6
-        )
-        if need_landlock_pre:
-            try:
-                st = os.stat(bwrap_bin)
-            except OSError as exc:
-                sys.stderr.write(f"agent-jail: error: cannot stat bwrap: {exc}\n")
-                return 1
-            if st.st_mode & 0o4000:
-                if plan["blocked_tcp_ports"]:
-                    sys.stderr.write(
-                        "agent-jail: error: setuid bwrap cannot inherit Landlock TCP port blocks for "
-                        f"{plan['blocked_tcp_ports']} (use non-setuid bwrap or --backend landlock)\n"
-                    )
-                    return 1
-            else:
-                try:
-                    enforce_landlock_net_denylist(
-                        plan["blocked_tcp_ports"],
-                        scope_abstract_unix=not plan["allow_x11"],
-                    )
-                except (OSError, RuntimeError) as exc:
-                    sys.stderr.write(f"agent-jail: error: {exc}\n")
-                    return 1
-        argv = build_bwrap_argv(plan, cmd, env)
-        os.execvpe(bwrap_bin, argv, env)
-
-    try:
-        apply_landlock_and_exec(plan, cmd, env)
-    except (OSError, RuntimeError) as exc:
-        sys.stderr.write(f"agent-jail: error: {exc}\n")
+    bwrap_bin = shutil.which("bwrap")
+    if not bwrap_bin:
+        sys.stderr.write("agent-jail: error: bwrap not found on PATH\n")
         return 1
-    return 0
+    need_landlock_pre = bool(plan["blocked_tcp_ports"]) or (
+        not plan["allow_x11"] and landlock_abi_version() >= 6
+    )
+    if need_landlock_pre:
+        try:
+            st = os.stat(bwrap_bin)
+        except OSError as exc:
+            sys.stderr.write(f"agent-jail: error: cannot stat bwrap: {exc}\n")
+            return 1
+        if st.st_mode & 0o4000:
+            if plan["blocked_tcp_ports"]:
+                sys.stderr.write(
+                    "agent-jail: error: setuid bwrap cannot inherit Landlock TCP port blocks for "
+                    f"{plan['blocked_tcp_ports']} (use non-setuid bwrap)\n"
+                )
+                return 1
+        else:
+            try:
+                enforce_landlock_net_denylist(
+                    plan["blocked_tcp_ports"],
+                    scope_abstract_unix=not plan["allow_x11"],
+                )
+            except (OSError, RuntimeError) as exc:
+                sys.stderr.write(f"agent-jail: error: {exc}\n")
+                return 1
+    argv = build_bwrap_argv(plan, cmd, env)
+    os.execvpe(bwrap_bin, argv, env)
 
 
 if __name__ == "__main__":

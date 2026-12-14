@@ -17,6 +17,19 @@ protected_source_dirs = [
 home_path_exceptions = [
     "private_dot_config/btop/modify_btop.conf",
 ]
+# Top-level ~/.config entries deployed by chezmoi that are intentionally NOT
+# exposed inside agent-jail (host GUI/desktop, systemd, or mux-control configs).
+# Every tracked private_dot_config/* target must be classified here or in
+# home_ro_dirs / home_ro_files / masked_dirs / masked_files.
+unexposed_config_dirs = [
+    ".config/autostart",
+    ".config/environment.d",
+    ".config/fcitx5",
+    ".config/herdr",
+    ".config/kitty",
+    ".config/systemd",
+    ".config/zathura",
+]
 
 [policy.secrets]
 age_identity = ".config/chezmoi/key.txt"
@@ -65,10 +78,10 @@ masked_files = [
 # does not abort with "Bad owner or permissions" on root-owned drop-ins.
 hide_system_dirs = ["/etc/ssh/ssh_config.d"]
 # Non-secret $HOME subdirectories hidden from jailed agents even inside a
-# mounted parent (e.g. .cache/zsh holds host zsh completion dumps sourced on
-# future host shell startups; .cache/pre-commit holds host-executed Git hook
-# environments).
-hide_home_dirs = [".cache/zsh", ".cache/pre-commit"]
+# mounted parent (.cache/zsh holds host zsh completion dumps sourced on host
+# startup; .cache/pre-commit holds host Git hook envs; .cache/nvim holds
+# vim.loader bytecode executed on host Neovim startup).
+hide_home_dirs = [".cache/zsh", ".cache/pre-commit", ".cache/nvim"]
 # Localhost control ports blocked from jailed coding agents via Linux Landlock
 # ABI v4+ (LANDLOCK_ACCESS_NET_CONNECT_TCP). All other localhost ports remain
 # open so torchrun/DDP, wandb-core, Zotero MCP (23119), and unit tests work.
@@ -91,15 +104,22 @@ home_ro_dirs = [
     ".local/share/pnpm",
     ".local/share/uv/python",
     ".local/share/uv/tools",
+    ".local/share/nvim",
     ".cargo/bin",
     ".rustup",
+    ".config/btop",
     ".config/dotfiles",
+    ".config/fzf",
     ".config/git",
+    ".config/lazygit",
     ".config/mise",
+    ".config/nvim",
     ".config/pixi",
     ".config/tex-fmt",
+    ".config/tmux",
     ".config/sheldon",
     ".config/starship",
+    ".config/yazi",
     ".sh_utils",
     ".agents",
     ".terminfo",

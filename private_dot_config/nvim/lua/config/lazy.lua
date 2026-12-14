@@ -1,6 +1,12 @@
 -- Bootstrap lazy.nvim
+local env = require("core.env")
 local lazypath = vim.fn.stdpath("data") .. "/lazy/lazy.nvim"
 if not vim.uv.fs_stat(lazypath) then
+	-- Skip cloning in read-only sandboxes or scrollback pagers instead of
+	-- failing and blocking on getchar().
+	if not env.can_mutate_runtime then
+		return
+	end
 	local lazyrepo = "https://github.com/folke/lazy.nvim.git"
 	local out = vim.fn.system({
 		"git",
@@ -31,8 +37,11 @@ require("lazy").setup({
 		{ import = "plugins.lang" },
 		{ import = "plugins.tools" },
 	},
-	-- automatically check for plugin updates (skip inside transient scrollback pagers)
-	checker = { enabled = not require("core.env").scrollback_pager, notify = false },
+	-- Never clone missing plugins, fetch updates, or watch config when runtime
+	-- mutation is disabled (agent-jail or scrollback pager).
+	install = { missing = env.can_mutate_runtime },
+	checker = { enabled = env.can_mutate_runtime, notify = false },
+	change_detection = { enabled = env.can_mutate_runtime, notify = false },
 	rocks = { enabled = false },
 	performance = {
 		rtp = {

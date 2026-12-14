@@ -17,7 +17,8 @@ local servers = {
 
 -- `cond`, not `enabled`: these are installed and managed as usual, just not
 -- loaded when nvim is standing in as a terminal scrollback pager.
-local cond = not require("core.env").scrollback_pager
+local env = require("core.env")
+local cond = not env.scrollback_pager
 
 return {
 	{
@@ -53,13 +54,15 @@ return {
 							and vim.fn.executable(bin) == 0
 						then
 							hinted[name] = true
-							vim.notify(
-								("%s not found on PATH — install it externally or run :MasonInstall %s"):format(
-									bin,
-									mason
-								),
-								vim.log.levels.WARN
-							)
+							local msg = env.can_mutate_runtime
+									and ("%s not found on PATH — install it externally or run :MasonInstall %s"):format(
+										bin,
+										mason
+									)
+								or ("%s not found on PATH (read-only sandbox; install it on the host)"):format(
+									bin
+								)
+							vim.notify(msg, vim.log.levels.WARN)
 						end
 					end
 				end,

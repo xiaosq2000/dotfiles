@@ -86,6 +86,8 @@ return {
 			end,
 		})
 
-		treesitter.install(ensure_installed)
+		if require("core.env").can_mutate_runtime then
+			treesitter.install(ensure_installed)
+		end
 	end,
 }

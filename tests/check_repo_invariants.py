@@ -1108,6 +1108,69 @@ def check_herdr_bin_path_validation(tracked: list[tuple[str, str]]) -> None:
                 )
 
 
+def check_config_jail_classification(tracked: list[tuple[str, str]], policy: dict) -> None:
+    """Require every tracked ~/.config/<entry> to be explicitly classified in policy.toml."""
+    jail = policy["jail"]
+    secrets = policy["secrets"]
+    exposed = set(jail.get("home_ro_dirs") or []) | set(jail.get("home_ro_files") or [])
+    masked = set(secrets.get("masked_dirs") or []) | set(secrets.get("masked_files") or [])
+    unexposed = set(policy["repo"].get("unexposed_config_dirs") or [])
+
+    overlap = sorted(exposed & unexposed)
+    if overlap:
+        fail(f"policy.toml classifies config path(s) as both exposed and unexposed: {overlap}")
+
+    deployed_top: set[str] = set()
+    for _mode, rel in tracked:
+        target = chezmoi_source_rel_to_target(rel)
+        if target is None or not target.startswith(".config/"):
+            continue
+        parts = Path(target).parts
+        if len(parts) >= 2:
+            deployed_top.add(f".config/{parts[1]}")
+
+    classified = exposed | masked | unexposed
+    missing = sorted(deployed_top - classified)
+    for entry in missing:
+        fail(
+            f"{entry}: deployed under private_dot_config/ but unclassified in .chezmoidata/policy.toml "
+            "(add to policy.jail.home_ro_dirs/home_ro_files or policy.repo.unexposed_config_dirs)"
+        )
+
+    stale = sorted(p for p in unexposed if p not in deployed_top)
+    for entry in stale:
+        fail(f"policy.repo.unexposed_config_dirs lists non-deployed entry {entry!r}")
+
+
+def check_herdr_passive_reads(tracked: list[tuple[str, str]]) -> None:
+    """Prevent shell helpers and agent skills from calling non-`--ansi` `recent*` reads."""
+    read_re = re.compile(r"\b(?:pane|agent)\s+read\b")
+    recent_re = re.compile(r"--source(?:=|\s+)recent(?:-unwrapped)?\b")
+    ansi_re = re.compile(r"(?:^|\s)--ansi(?:\s|$)")
+    for _mode, rel in tracked:
+        if not (
+            rel.startswith("dot_local/libexec/dotfiles/")
+            or rel.startswith("private_dot_agents/skills/")
+        ):
+            continue
+        path = ROOT / rel
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for idx, line in enumerate(text.splitlines(), start=1):
+            stripped = line.lstrip()
+            if stripped.startswith("#"):
+                continue
+            if read_re.search(line) and recent_re.search(line) and not ansi_re.search(line):
+                fail(
+                    f"{rel}:{idx}: Herdr `recent`/`recent-unwrapped` read must pass `--ansi` "
+                    "(omitting `--ansi` triggers active alt-screen scroll harvesting)"
+                )
+
+
 def main() -> int:
     tracked = tracked_files_with_modes()
     policy = tomllib.loads((ROOT / ".chezmoidata/policy.toml").read_text(encoding="utf-8"))["policy"]
@@ -1124,12 +1187,14 @@ def main() -> int:
     check_single_writer_state_files(tracked)
     check_sandbox_wrapper_isolation(tracked, tools, downloads, mise_catalog)
     check_encrypted_files_and_policy(tracked, policy)
+    check_config_jail_classification(tracked, policy)
     check_system_invariants(tracked, machines, tools["bundles"])
     check_systemd_unit_compatibility(tracked, machines)
     check_laptop_sshd_loopback_policy()
     check_rust_remote_shell_snippets()
     check_rust_passive_ssh_calls()
     check_herdr_bin_path_validation(tracked)
+    check_herdr_passive_reads(tracked)
     check_dot_local_scripts(tracked)
     check_chezmoidata_invariants(machines, tools, downloads, vpns)
     check_skills_and_agent_links()

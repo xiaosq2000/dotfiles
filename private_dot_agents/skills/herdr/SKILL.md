@@ -43,7 +43,7 @@ herdr pane split --current --direction right --cwd "$PWD" --no-focus
 herdr agent start reviewer --kind codex --pane <pane-id> [-- <agent-args...>]
 herdr agent prompt reviewer "Review the diff and report actionable findings." --wait --timeout 120000
 herdr agent get reviewer
-herdr agent read reviewer --source recent-unwrapped --lines 120
+herdr agent read reviewer --source recent-unwrapped --ansi --lines 120
 ```
 
 - `--wait` waits for activity within 5s, then settles on `idle`, `done`, or `blocked`; use `--until blocked` only when waiting specifically for input prompts.
@@ -55,7 +55,7 @@ herdr agent read reviewer --source recent-unwrapped --lines 120
 herdr pane split --current --direction right --cwd "$PWD" --no-focus
 herdr pane run <pane-id> "mise run check"
 herdr pane wait-output <pane-id> --match "OK" --timeout 120000
-herdr pane read <pane-id> --source recent-unwrapped --lines 120
+herdr pane read <pane-id> --source recent-unwrapped --ansi --lines 120
 ```
 
 | `--source` | Meaning |
@@ -64,6 +64,8 @@ herdr pane read <pane-id> --source recent-unwrapped --lines 120
 | `recent` | Recent output including soft wraps |
 | `recent-unwrapped` | Soft wraps joined (default for logs/transcripts) |
 | `detection` | Plain-text bottom buffer used for agent detection |
+
+- Always pass `--ansi` with `--source recent` / `recent-unwrapped` for passive reads; omitting `--ansi` on an idle fullscreen TUI (e.g. Pi) triggers Herdr's active scroll-wheel harvester and scrolls the target pane.
 
 **Remote SSH machine** (use `--machine <label-or-id>` consistently on discovery and actions; run `herdr machine list --json` for saved labels/IDs; do not combine with `--session`/`--remote`; never pass local pane IDs or `--current`):
 ```bash
