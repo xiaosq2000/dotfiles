@@ -1,6 +1,9 @@
 //! Upgrade data shared by the CLI, inline picker and dashboard.
 
 mod catalog;
+// Exercise the native planner in tests until all four adapters can switch together.
+#[cfg(test)]
+mod selection;
 
 pub use catalog::{Catalog, Layer};
 use serde::Deserialize;

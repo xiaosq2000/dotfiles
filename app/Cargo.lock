@@ -232,6 +232,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "strsim",
 ]
 
 [[package]]
