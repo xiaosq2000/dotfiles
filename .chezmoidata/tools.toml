@@ -26,7 +26,7 @@
 ################################################################################
 
 [bundles.core]
-description = "Shell, editor, navigation, and dotfiles CLI. Every machine, including VPS and login nodes."
+description = "Shell, editor, navigation, and dotfiles. Every machine, including VPS and login nodes."
 packages = [
     "chezmoi",
     "git",
@@ -36,7 +36,7 @@ packages = [
     "sqlite",
 ]
 mise = [
-    "dotfiles-cli",
+    "dotfiles",
     "sheldon",
     "neovim",
     "tree-sitter",

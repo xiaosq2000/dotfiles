@@ -27,9 +27,13 @@
 {{-   $downloads = append $downloads "alma-server" -}}
 {{-   $config = append $config ".local/libexec/dotfiles/alma-server-sandbox" -}}
 {{- end -}}
+{{- $versions := dict "dotfiles" (include "app/Cargo.toml" | fromToml).package.version -}}
 {{- range $id := $mise -}}
 {{-   if not (hasKey $.mise $id) -}}
 {{-     fail (printf "a bundle selects mise tool %q, which is not in .chezmoidata/mise.toml" $id) -}}
+{{-   end -}}
+{{-   if not (hasKey $versions $id) -}}
+{{-     $_ := set $versions $id (get (index $.mise $id) "version" | default "latest") -}}
 {{-   end -}}
 {{- end -}}
 {{- range $id := $downloads -}}
@@ -42,4 +46,4 @@
 {{-     fail (printf "a bundle selects system package %q, which is not in .chezmoidata/tools.toml" $id) -}}
 {{-   end -}}
 {{- end -}}
-{{- dict "packages" ($packages | uniq | sortAlpha) "mise" ($mise | uniq | sortAlpha) "downloads" ($downloads | uniq | sortAlpha) "system_packages" ($systemPackages | uniq | sortAlpha) "config" ($config | uniq | sortAlpha) | toJson -}}
+{{- dict "packages" ($packages | uniq | sortAlpha) "mise" ($mise | uniq | sortAlpha) "mise_versions" $versions "downloads" ($downloads | uniq | sortAlpha) "system_packages" ($systemPackages | uniq | sortAlpha) "config" ($config | uniq | sortAlpha) | toJson -}}

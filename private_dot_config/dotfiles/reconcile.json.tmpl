@@ -76,7 +76,7 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
 {{- range $id := $selection.mise -}}
 {{-   $spec := index $.mise $id -}}
 {{-   $backend := $spec.tool -}}
-{{-   $ver := get $spec "version" | default "latest" -}}
+{{-   $ver := index $selection.mise_versions $id -}}
 {{-   $policy := "latest" -}}
 {{-   if ne $ver "latest" -}}
 {{-     if or (eq $ver "lts") (eq $ver "stable") (eq $ver "nightly") (hasSuffix ".x" $ver) -}}
@@ -289,7 +289,7 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
       "mise_bins" $miseBins
       "upgrade_catalog" $upgradeCatalog
       "herdr_plugin_manifest" $herdrManifest
-      "dotfiles_cli_version" (index .mise "dotfiles-cli").version
+      "dotfiles_version" $selection.mise_versions.dotfiles
       "system_policy" (get . "system_policy" | default dict)
       "system_packages" (get . "system_packages" | default dict)
       "digests" $digests

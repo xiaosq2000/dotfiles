@@ -154,7 +154,7 @@ def run_doctor(
 
     dotfiles_bin = which("dotfiles", clean_env)
     if not dotfiles_bin:
-        return LayerResult("doctor", "skipped", time.monotonic() - started, summary="dotfiles CLI not installed")
+        return LayerResult("doctor", "skipped", time.monotonic() - started, summary="dotfiles not installed")
 
     if on_progress:
         on_progress("running dotfiles doctor...")

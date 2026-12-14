@@ -294,7 +294,7 @@ def test_pnpm_store_shadow_cleanup_and_legacy_markers() -> None:
                     "machine": "imrl",
                     "bundles": ["core", "dev"],
                     "selection": {"packages": [], "mise": [], "downloads": []},
-                    "mise_bins": {"agy": "agy", "dotfiles-cli": "dotfiles"},
+                    "mise_bins": {"agy": "agy", "dotfiles": "dotfiles"},
                     "pixi": {},
                 }
             ),
@@ -525,7 +525,7 @@ def test_user_services_narrow_hook_digests_and_daemonless_wg() -> None:
         }
 
         # 1. Narrow WG-only hook no-work early return must preserve unrelated pending digests (refresh-unit, alma-policy).
-        res_narrow = run_rec(["--trigger", "mise", "--tool", "dotfiles-cli", "--config", str(cfg), "--json"], env=env)
+        res_narrow = run_rec(["--trigger", "mise", "--tool", "dotfiles", "--config", str(cfg), "--json"], env=env)
         assert res_narrow.returncode == 0, res_narrow
         saved = json.loads(state_file.read_text(encoding="utf-8"))["domains"]["user-services"]["state"]["digests"]
         assert saved["refresh-unit"] == "ref-v1", saved

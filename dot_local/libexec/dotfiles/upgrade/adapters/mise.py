@@ -275,7 +275,7 @@ def probe_mise(
             default_selected=False,
         )
 
-    # 3. Pinned / track-held items (`dotfiles-cli` exact pin, `node` `lts` track)
+    # 3. Pinned / track-held items (`dotfiles` exact pin, `node` `lts` track)
     for backend_key, info in sorted(bump_map.items()):
         fid, canonical_backend = _entry_for_backend(backend_key)
         if not filt.allows("mise", fid) or not catalog.allows_entry("mise", fid) or fid in items_by_id:

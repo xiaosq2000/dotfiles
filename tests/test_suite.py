@@ -55,11 +55,8 @@ class UnitChecks(unittest.TestCase):
             for pid in gspec.get("packages", []):
                 self.assertIn(pid, all_pixi_pkgs, f"upgrade_groups.{gname} references unknown pixi package {pid}")
         app_cargo = tomllib.loads((ROOT / "app/Cargo.toml").read_text(encoding="utf-8"))
-        self.assertEqual(
-            catalog["dotfiles-cli"].get("version"),
-            app_cargo["package"]["version"],
-            ".chezmoidata/mise.toml [mise.dotfiles-cli].version must match app/Cargo.toml",
-        )
+        self.assertEqual(app_cargo["package"]["name"], "dotfiles")
+        self.assertNotIn("version", catalog["dotfiles"], "only app/Cargo.toml owns the app version")
 
     def test_system_packages_schema(self):
         tools = tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text(encoding="utf-8"))

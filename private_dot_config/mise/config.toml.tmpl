@@ -7,7 +7,7 @@
 locked = false
 lockfile = false
 # Explicit 24h release-age cooldown for third-party tools, while letting our
-# own CLI releases install immediately after tagging cli-v*.
+# own dotfiles releases install immediately.
 minimum_release_age = "1d"
 minimum_release_age_excludes = ["github:xiaosq2000/dotfiles"]
 status = { missing_tools = "never", show_env = false, show_tools = false }
@@ -15,7 +15,7 @@ status = { missing_tools = "never", show_env = false, show_tools = false }
 [tools]
 {{- range $id := $selection.mise }}
 {{-   $spec := index $.mise $id }}
-{{-   $ver := get $spec "version" | default "latest" }}
+{{-   $ver := index $selection.mise_versions $id }}
 {{-   $hasPrefix := hasKey $spec "version_prefix" }}
 {{-   $hasPost := get $spec "reconcile_on_change" | default false }}
 {{-   if or $hasPrefix $hasPost }}

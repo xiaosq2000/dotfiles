@@ -10,6 +10,8 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 machines = tomllib.loads((ROOT / ".chezmoidata/machines.toml").read_text())["machines"]
+app_version = tomllib.loads((ROOT / "app/Cargo.toml").read_text())["package"]["version"]
+app_backend = tomllib.loads((ROOT / ".chezmoidata/mise.toml").read_text())["mise"]["dotfiles"]["tool"]
 themes = {}
 for theme_file in sorted((ROOT / ".chezmoidata").glob("themes-*.toml")):
     themes.update(tomllib.loads(theme_file.read_text())["themes"])
@@ -72,8 +74,13 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         if ".config/mise/config.toml" in entries:
             mise_cfg = tomllib.loads(entries[".config/mise/config.toml"]["contents"])
             tools_tbl = mise_cfg.get("tools", {})
+            assert tools_tbl[app_backend]["version"] == rec_cfg["dotfiles_version"] == app_version, machine
+            app_targets = [t for t in rec_cfg["upgrade_catalog"]["targets"] if t["backend_id"] == app_backend]
+            assert [(t["id"], t["requested"], t["policy"]) for t in app_targets] == [
+                ("dotfiles", app_version, "exact")
+            ], machine
             for hook_tool, mise_key in (
-                ("dotfiles-cli", "github:xiaosq2000/dotfiles"),
+                ("dotfiles", app_backend),
                 ("pnpm", "pnpm"),
                 ("zotero-mcp-server", "pipx:zotero-mcp-server"),
                 ("herdr", "github:herdrdev/herdr"),

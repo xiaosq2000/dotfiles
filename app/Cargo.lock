@@ -221,7 +221,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "dotfiles-cli"
+name = "dotfiles"
 version = "0.14.0"
 dependencies = [
  "anyhow",

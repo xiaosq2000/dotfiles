@@ -411,6 +411,7 @@ impl App {
 
         let mut rows = Vec::new();
         let tc = &self.snapshot.report.checks.toolchain;
+        let compiled_cat = crate::upgrade::load_compiled_upgrade_catalog();
         for tool_id in &tc.selected_mise_tools {
             let missing = tc.missing_mise_shims.contains(tool_id);
             let spec_info = self
@@ -419,11 +420,12 @@ impl App {
                 .as_ref()
                 .and_then(|d| d.mise.get(tool_id))
                 .map(|m| {
-                    let ver = if m.version.is_empty() {
-                        "latest"
-                    } else {
-                        m.version.as_str()
-                    };
+                    let ver = compiled_cat
+                        .as_ref()
+                        .and_then(|cat| cat.targets.iter().find(|t| t.layer == "mise" && t.id == *tool_id))
+                        .map(|t| t.requested.as_str())
+                        .unwrap_or(&m.version);
+                    let ver = if ver.is_empty() { "unknown" } else { ver };
                     format!("{} @ {ver}", m.tool)
                 })
                 .unwrap_or_else(|| "mise".to_string());
@@ -445,7 +447,6 @@ impl App {
             });
         }
         // Append pixi + sheldon layers from compiled upgrade_catalog SSOT (reconcile.json)
-        let compiled_cat = crate::upgrade::load_compiled_upgrade_catalog();
         let mut seen_pixi = std::collections::BTreeSet::new();
         if let Some(ref cat) = compiled_cat {
             for t in &cat.targets {

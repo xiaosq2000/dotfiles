@@ -8,7 +8,7 @@
 # Optional fields:
 #   version              explicit version or track (defaults to "latest"; e.g. "lts")
 #   bin                  shim/binary name checked by `dotfiles doctor` (defaults to id)
-#   version_prefix       tag prefix passed through to mise (e.g. "cli-v")
+#   version_prefix       tag prefix passed through to mise (e.g. "v")
 #   reconcile_on_change  emit per-tool mise postinstall hook calling dotfiles-reconcile
 #
 # Upgrade anytime on any host with `dotfiles upgrade` (or `mise upgrade [tool]`).
@@ -18,11 +18,10 @@
 # Core shell, editor, navigation, and repo guardrails
 ################################################################################
 
-[mise.dotfiles-cli]
+# Version comes from app/Cargo.toml via software-selection.
+[mise.dotfiles]
 tool = "github:xiaosq2000/dotfiles"
-version = "0.14.0"
 version_prefix = "cli-v"
-bin = "dotfiles"
 reconcile_on_change = true
 
 [mise.sheldon]

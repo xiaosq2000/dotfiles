@@ -148,13 +148,13 @@ def _make_sandbox(
                 },
                 {
                     "layer": "mise",
-                    "id": "dotfiles-cli",
+                    "id": "dotfiles",
                     "backend_id": "github:xiaosq2000/dotfiles",
                     "kind": "cli",
                     "policy": "exact",
                     "requested": "0.13.1",
-                    "aliases": ["dotfiles"],
-                    "description": "Dotfiles CLI",
+                    "aliases": [],
+                    "description": "dotfiles",
                 },
                 {
                     "layer": "mise",
@@ -244,7 +244,7 @@ def _make_sandbox(
                 },
             ],
             "groups": {
-                "mise": {"description": "All mise items", "members": ["mise:gh", "mise:stylua", "mise:dotfiles-cli", "mise:sheldon"]},
+                "mise": {"description": "All mise items", "members": ["mise:gh", "mise:stylua", "mise:dotfiles", "mise:sheldon"]},
                 "pixi": {"description": "All pixi items", "members": ["pixi:mise", "pixi:ffmpeg", "pixi:git-tool"]},
                 "fetch": {"description": "All fetch items", "members": ["fetch:kitty", "fetch:fira"]},
                 "sheldon": {"description": "All sheldon items", "members": ["sheldon:alpha", "sheldon:beta"]},
@@ -1044,7 +1044,7 @@ def test_ndjson_malformed_payloads_probe_errors_and_cache_race() -> None:
             json.dumps({"cmd": "apply", "keys": {"mise:gh": False, "mise:stylua": False}}),
             json.dumps({"cmd": "apply", "keys": ["mise:gh", 42]}),
             json.dumps(["mise:gh"]),
-            json.dumps({"cmd": "apply", "keys": ["mise:dotfiles-cli"]}),
+            json.dumps({"cmd": "apply", "keys": ["mise:dotfiles"]}),
         ):
             log_file.unlink(missing_ok=True)
             r = _run(["--only", "mise", "--protocol", "ndjson"], env, stdin_text=bad_cmd + "\n")

@@ -36,6 +36,8 @@ pub struct CompiledUpgradeTarget {
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
+    pub requested: String,
+    #[serde(default)]
     pub description: String,
 }
 
@@ -1768,9 +1770,9 @@ mod tests {
                 default_selected: false,
             },
             PlanItemDto {
-                key: "mise:dotfiles-cli".to_string(),
+                key: "mise:dotfiles".to_string(),
                 layer: "mise".to_string(),
-                id: "dotfiles-cli".to_string(),
+                id: "dotfiles".to_string(),
                 old: Some("0.13.1".to_string()),
                 new: Some("0.14.0".to_string()),
                 status: "pinned".to_string(),
@@ -1804,7 +1806,7 @@ mod tests {
         assert!(st.selected.contains("mise:gh"));
         assert!(st.selected.contains("fetch:kitty"));
         assert!(!st.selected.contains("mise:stylua"));
-        assert!(!st.selected.contains("mise:dotfiles-cli"));
+        assert!(!st.selected.contains("mise:dotfiles"));
 
         // `a` toggles off all eligible
         st.toggle_all_eligible();
@@ -1815,7 +1817,7 @@ mod tests {
         assert!(st.selected.contains("mise:gh"));
         assert!(st.selected.contains("fetch:kitty"));
         assert!(!st.selected.contains("mise:stylua"));
-        assert!(!st.selected.contains("mise:dotfiles-cli"));
+        assert!(!st.selected.contains("mise:dotfiles"));
 
         // `l` on mise layer toggles mise:gh only, never mise:stylua
         st.cursor = 0;
@@ -1827,12 +1829,12 @@ mod tests {
         // `c` explicitly toggles cooldown items
         st.toggle_cooldown();
         assert!(st.selected.contains("mise:stylua"));
-        assert!(!st.selected.contains("mise:dotfiles-cli"));
+        assert!(!st.selected.contains("mise:dotfiles"));
 
         // Attempting to toggle a pinned item does nothing
         st.cursor = 2;
         st.toggle_current();
-        assert!(!st.selected.contains("mise:dotfiles-cli"));
+        assert!(!st.selected.contains("mise:dotfiles"));
     }
 
     #[test]

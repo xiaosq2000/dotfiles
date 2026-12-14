@@ -1,14 +1,10 @@
 [package]
-name = "dotfiles-cli"
+name = "dotfiles"
 version = "0.14.0"
 edition = "2024"
-description = "Modern CLI, shell completions, and Ratatui TUI for xiaosq2000/dotfiles"
+description = "Terminal application for managing dotfiles and machine profiles"
 license = "MIT"
 publish = false
-
-[[bin]]
-name = "dotfiles"
-path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"

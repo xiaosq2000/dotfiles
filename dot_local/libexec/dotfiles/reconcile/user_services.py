@@ -157,13 +157,13 @@ def _read_alma_desired_enabled(ctx: ReconcileContext) -> bool:
     return ctx.machine == "workstation"
 
 
-def _installed_dotfiles_cli_version(ctx: ReconcileContext) -> str:
+def _installed_dotfiles_version(ctx: ReconcileContext) -> str:
     df_bin = resolve_tool("dotfiles", ctx.env, ctx.home)
     if df_bin:
         res = run_cmd([df_bin, "--version"], env=ctx.env, timeout=5)
         if res.returncode == 0 and res.stdout.strip():
             return res.stdout.strip().split()[-1]
-    return str(ctx.config.get("dotfiles_cli_version") or "")
+    return str(ctx.config.get("dotfiles_version") or "")
 
 
 def _ensure_private_dir(path: Path, dry_run: bool, actions: list[str]) -> None:
@@ -266,7 +266,7 @@ def _refresh_wg_dropin(ctx: ReconcileContext, actions: list[str], issues: list[s
             return True
         msg = f"failed to refresh {dropin}; run 'dotfiles network wg on'"
     else:
-        msg = f"dotfiles CLI not found; run 'dotfiles network wg on' to refresh {dropin}"
+        msg = f"dotfiles not found; run 'dotfiles network wg on' to refresh {dropin}"
     ctx.warn(f"user-services: {msg}")
     issues.append(msg)
     return False
@@ -295,7 +295,9 @@ def reconcile_user_services(
         migrated = parse_legacy_user_units_state(ctx.state_dir / "user-units.state")
         prev_state = migrated if migrated is not None else {}
 
-    prev_digests = prev_state.get("digests") if isinstance(prev_state.get("digests"), dict) else {}
+    prev_digests = prev_state.get("digests")
+    if not isinstance(prev_digests, dict):
+        prev_digests = {}
     prev_tunnels = [str(t) for t in (prev_state.get("tunnels") or []) if VALID_NAME_RE.match(str(t))]
     prev_vpns = [str(v) for v in (prev_state.get("vpns") or []) if VALID_NAME_RE.match(str(v))]
     prev_wg = bool(prev_state.get("wg"))
@@ -305,7 +307,7 @@ def reconcile_user_services(
     alma_id = alma_artifact_id(ctx.home) if has_alma else "absent"
     alma_present = alma_id != "absent"
     alma_enabled = _read_alma_desired_enabled(ctx) if has_alma else False
-    wg_cli_ver = _installed_dotfiles_cli_version(ctx) if has_wg else ""
+    app_version = _installed_dotfiles_version(ctx) if has_wg else ""
 
     expected_digests: dict[str, str] = {}
     if has_laptop:
@@ -320,7 +322,7 @@ def reconcile_user_services(
     if has_wg:
         expected_digests["wg-unit"] = str(digests.get("wg_unit") or "")
         expected_digests["wg-topology"] = str(digests.get("wg_topology") or "")
-        expected_digests["wg-cli"] = wg_cli_ver
+        expected_digests["wg-cli"] = app_version
         expected_digests["wg-ssh-config"] = str(digests.get("ssh_config") or "")
     if has_alma:
         expected_digests["alma-unit"] = str(digests.get("alma_unit") or "")
