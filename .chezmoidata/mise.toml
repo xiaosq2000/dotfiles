@@ -21,7 +21,7 @@
 # Version comes from app/Cargo.toml via software-selection.
 [mise.dotfiles]
 tool = "github:xiaosq2000/dotfiles"
-version_prefix = "cli-v"
+version_prefix = "v"
 reconcile_on_change = true
 
 [mise.sheldon]
