@@ -52,6 +52,18 @@ fn probe(
     };
     match result {
         Ok(mut probe) => {
+            // A backend reporting an update cannot override an exact Catalog pin.
+            for item in &mut probe.items {
+                if item.is_selectable()
+                    && let Some(target) = targets
+                        .iter()
+                        .find(|t| t.id == item.id && t.policy == Policy::Exact)
+                {
+                    item.status = "pinned".into();
+                    item.default_selected = false;
+                    item.note = Some(format!("pinned: {}", target.requested));
+                }
+            }
             probe.finish(layer, start);
             probe
         }
@@ -76,6 +88,9 @@ fn valid_cache(
     probes.len() == filter.layers.len()
         && filter.layers.iter().all(|&layer| {
             probes.get(layer.name()).is_some_and(|probe| {
+                if probe.status != "ok" || probe.failed > 0 {
+                    return false;
+                }
                 probe.items.iter().all(|item| {
                     let Some(target) = catalog
                         .targets
@@ -90,7 +105,8 @@ fn valid_cache(
                         "rolling" => options.check_rolling || !filter.targets.is_empty(),
                         _ => return false,
                     };
-                    seen.insert(&item.key)
+                    (target.policy != Policy::Exact || item.status == "pinned")
+                        && seen.insert(&item.key)
                         && filter.keys.contains(&item.key)
                         && item.key == target.key()
                         && item.layer == layer.name()
@@ -203,6 +219,7 @@ impl Plan {
             "upgrade catalog changed; review a new plan"
         );
         let mut pending = state::pending()?;
+        let mut changed = BTreeSet::new();
         state::invalidate();
         for layer in Layer::ALL {
             let ops = approved
@@ -225,6 +242,9 @@ impl Plan {
                 Layer::Sheldon => sheldon::apply(&ops, &self.dirs, verbose),
             };
             result.elapsed = elapsed(start);
+            if result.mutated && matches!(layer, Layer::Mise | Layer::Fetch) {
+                changed.insert(layer);
+            }
             let rollback = new_marker && !result.mutated;
             results.push(result);
             if rollback {
@@ -233,7 +253,8 @@ impl Plan {
             }
         }
         state::invalidate();
-        Ok((!pending.is_empty()).then(|| postflight::reconcile(&pending, verbose)))
+        // Historical layers outside this operation require an explicit --recover.
+        Ok((!changed.is_empty()).then(|| postflight::reconcile(&changed, verbose)))
     }
 
     pub fn apply(self, keys: &[String], verbose: bool, doctor: bool) -> Report {

@@ -60,6 +60,9 @@ pub fn find(name: &str) -> Option<PathBuf> {
 
 pub fn command(name: &str, batch: bool) -> Command {
     let mut cmd = Command::new(find(name).unwrap_or_else(|| name.into()));
+    if matches!(name, "mise" | "pixi") {
+        cmd.current_dir(home_dir());
+    }
     cmd.env("PATH", tool_path())
         .env("DOTFILES_INTERACTIVE_PROGRESS", "1");
     if batch {

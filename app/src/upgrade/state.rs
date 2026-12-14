@@ -245,7 +245,7 @@ impl Key {
     }
     pub fn write(&self, probes: &BTreeMap<String, Probe>) {
         if self.ttl <= 0.
-            || probes.values().any(|p| p.status == "error" || p.failed > 0)
+            || probes.values().any(|p| p.status != "ok" || p.failed > 0)
             || fingerprint() != self.fingerprint
         {
             return;

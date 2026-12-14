@@ -16,18 +16,8 @@ fn mise(sub: &str, args: &[&str], bypass: bool, batch: bool, verbose: bool) -> R
         "outdated" => 90,
         _ => 600,
     };
-    let output = runner::run(cmd.arg("--global").args(args), timeout, verbose);
-    if output.code != 0
-        && (output.err.contains("unexpected argument '--global'")
-            || output.err.to_lowercase().contains("unknown flag"))
-    {
-        let mut fallback = runner::command("mise", batch);
-        if bypass {
-            fallback.env("MISE_MINIMUM_RELEASE_AGE", "0");
-        }
-        return runner::run(fallback.arg(sub).args(args), timeout, verbose).checked();
-    }
-    output.checked()
+    // A failed installer may also print "unknown flag". Never retry in project scope.
+    runner::run(cmd.arg("--global").args(args), timeout, verbose).checked()
 }
 
 fn outdated(targets: &[&Target], bump: bool, bypass: bool) -> Result<BTreeMap<String, Value>> {

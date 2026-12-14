@@ -71,11 +71,11 @@ pub struct UpgradeArgs {
     pub check_rolling: bool,
 
     /// Show release notes or commit summary for one target and exit
-    #[arg(long = "changelog", value_name = "TARGET")]
+    #[arg(long = "changelog", value_name = "TARGET", conflicts_with_all = ["targets","exclude","yes","dry_run","list_targets"])]
     pub changelog: Option<String>,
 
     /// List available targets and @groups and exit
-    #[arg(long = "list-targets")]
+    #[arg(long = "list-targets", conflicts_with_all = ["targets","exclude","yes","dry_run","only","refresh","now","check_rolling"])]
     pub list_targets: bool,
 
     /// Emit single-document machine-readable JSON
@@ -991,6 +991,10 @@ pub fn cmd_upgrade(args: UpgradeArgs) -> Result<i32> {
             return Ok(2);
         }
     };
+    if args.changelog.is_some() && filter.keys.len() != 1 {
+        eprintln!("error: --changelog requires exactly one target");
+        return Ok(2);
+    }
     let options = Options {
         refresh: args.refresh,
         now: args.now,
@@ -1001,6 +1005,28 @@ pub fn cmd_upgrade(args: UpgradeArgs) -> Result<i32> {
     }
     let plan = Plan::check(catalog, filter, options)?;
     if let Some(id) = &args.changelog {
+        if let Some(probe) = plan
+            .report()
+            .probes
+            .values()
+            .find(|p| p.status != "ok" || p.failed > 0)
+        {
+            let message = if probe.error_output.is_empty() {
+                probe
+                    .summary
+                    .as_deref()
+                    .or_else(|| probe.notes.first().map(String::as_str))
+                    .unwrap_or("upgrade probe unavailable")
+            } else {
+                &probe.error_output
+            };
+            if args.json {
+                println!("{}", json!({"target":id,"status":"error","error":message}));
+            } else {
+                eprintln!("error: {id}: {message}");
+            }
+            return Ok(1);
+        }
         if let Some(item) = plan.items().next() {
             let info = plan.load_changelog(item)();
             if args.json {
@@ -1074,8 +1100,8 @@ pub fn cmd_upgrade(args: UpgradeArgs) -> Result<i32> {
             _ => PickerOutcome::Cancelled,
         };
         match outcome {
-            PickerOutcome::Apply(selected) => keys = selected,
-            PickerOutcome::Cancelled => {
+            PickerOutcome::Apply(selected) if !selected.is_empty() => keys = selected,
+            PickerOutcome::Cancelled | PickerOutcome::Apply(_) => {
                 println!("  Cancelled.");
                 return Ok(0);
             }

@@ -404,6 +404,7 @@ if args and args[0] == "outdated":
 
 if args and args[0] == "upgrade":
     if os.environ.get("TEST_MISE_APPLY_FAIL"):
+        sys.stderr.write("installer: unknown flag --something")
         sys.exit(1)
     targets = [a for a in args[1:] if not a.startswith("-")]
     for t in targets:
@@ -442,7 +443,7 @@ from pathlib import Path
 
 LOG = Path({str(log_file)!r})
 STATE = Path({str(pixi_state)!r})
-FAIL_JSON = {pixi_fail_json!r}
+FAIL_JSON = {pixi_fail_json!r} or os.environ.get("TEST_PIXI_FAIL_JSON")
 
 args = sys.argv[1:]
 with LOG.open("a") as fh:
@@ -724,7 +725,7 @@ def _picker(env, args, keys, before_approval=None):
     try:
         env_use = {**env, "TERM": "xterm-256color"}
         proc = subprocess.Popen(
-            [*CMD, "-i", "--no-doctor", *args],
+            [*CMD, "-i", *args],
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,
@@ -892,9 +893,10 @@ def test_cli_validation_and_option_terminator() -> None:
 def test_picker_approval_and_production_reconcile_contract() -> None:
     with tempfile.TemporaryDirectory() as td:
         env, log_file, _ = _make_sandbox(Path(td))
-        for cancel in (b"q", b"\x03"):
+        for cancel in (b"q", b"\x03", b"a\r"):
             assert _picker(env, ["--only", "mise"], cancel)[0] == 0
         assert not any(e["argv"][:1] == ["upgrade"] for e in _read_log(log_file))
+        assert not any(e["tool"] == "dotfiles" for e in _read_log(log_file))
         rc, out = _picker(env, ["--only", "mise"], b"c\r")
         assert rc == 0, out
 
@@ -1393,6 +1395,69 @@ def test_cached_plan_and_public_report() -> None:
         ]
 
 
+def test_review_boundaries() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        env, log, paths = _make_sandbox(Path(td))
+        for args in (
+            ["--changelog", "@agents"],
+            ["--changelog", "gh", "kitty"],
+            ["--list-targets", "-y"],
+        ):
+            assert _run(args, env).returncode == 2
+        assert not log.exists()
+        for target, fault in (
+            ("gh", "TEST_MISE_OUTDATED_FAIL"),
+            ("fira", "TEST_FETCH_FAIL_FIRA"),
+        ):
+            result = _run(["--changelog", target, "--json"], env | {fault: "1"})
+            assert (
+                result.returncode == 1
+                and json.loads(result.stdout)["status"] == "error"
+            ), result
+
+        args = ["--only", "pixi", "-n", "--json"]
+        assert (
+            json.loads(_run(args, env | {"TEST_PIXI_FAIL_JSON": "1"}).stdout)["probes"][
+                "pixi"
+            ]["status"]
+            == "warn"
+        )
+        assert json.loads(_run(args, env).stdout)["probes"]["pixi"]["status"] == "ok"
+        catalog = json.loads(paths["reconcile_json"].read_text())
+        for item in catalog["upgrade_catalog"]["targets"]:
+            if item["id"] in ("git-tool", "alpha"):
+                item["policy"] = "exact"
+        paths["reconcile_json"].write_text(json.dumps(catalog))
+        report = json.loads(
+            _run(
+                ["git-tool", "sheldon:alpha", "-y", "--json", "--no-doctor"], env
+            ).stdout
+        )
+        assert report["status"] == "noop"
+        assert all(
+            p["items"][0]["status"] == "pinned" for p in report["probes"].values()
+        )
+
+        marker = Path(env["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json"
+        marker.write_text(json.dumps({"schema_version": 1, "layers": ["mise"]}))
+        log.unlink()
+        for target, extra in (
+            ("pixi:ffmpeg", {}),
+            ("fetch:kitty", {"TEST_FETCH_NOOP_UPDATE": "1"}),
+        ):
+            result = _run([target, "-y", "--no-doctor", "--json"], env | extra)
+            assert (
+                result.returncode == 0
+                and json.loads(result.stdout)["reconcile"] is None
+            )
+        assert _run(["fetch:kitty", "-y", "--no-doctor"], env).returncode == 0
+        assert [
+            e["argv"][3] for e in _read_log(log) if e["tool"] == "dotfiles-reconcile"
+        ] == ["fetch"]
+        assert json.loads(marker.read_text())["layers"] == ["mise"]
+        assert _run(["--recover"], env).returncode == 0 and not marker.exists()
+
+
 def test_partial_failure_and_retry() -> None:
     with tempfile.TemporaryDirectory() as td:
         env, log, _ = _make_sandbox(Path(td))
@@ -1400,6 +1465,9 @@ def test_partial_failure_and_retry() -> None:
         report = json.loads(result.stdout)
         assert result.returncode == report["exit_code"] == 1
         assert report["retry_command"] == "dotfiles upgrade mise:gh"
+        assert [e["argv"] for e in _read_log(log) if e["argv"][0] == "upgrade"] == [
+            ["upgrade", "--global", "aqua:cli/cli"]
+        ]
         assert [r["status"] for r in report["results"]] == ["error", "ok"]
         assert report["reconcile"]["status"] == "ok"
         assert any(e["argv"] == ["update", "kitty"] for e in _read_log(log))
@@ -1417,6 +1485,7 @@ def main() -> int:
     test_reject_stale_approval()
     test_require_compiled_catalog()
     test_probe_errors_and_cache_race()
+    test_review_boundaries()
     test_partial_failure_and_retry()
     test_cached_plan_and_public_report()
     print("All native upgrade checks passed.")

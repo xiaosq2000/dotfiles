@@ -61,7 +61,7 @@ fn strings(value: &Value) -> impl Iterator<Item = &str> {
 pub fn reconcile(layers: &BTreeSet<Layer>, verbose: bool) -> Postflight {
     let start = Instant::now();
     let Some(path) = runner::find("dotfiles-reconcile") else {
-        return Postflight::skipped("dotfiles-reconcile");
+        return Postflight::error("dotfiles-reconcile not installed; pending marker kept".into());
     };
     let csv = layers
         .iter()
@@ -116,9 +116,12 @@ pub fn reconcile(layers: &BTreeSet<Layer>, verbose: bool) -> Postflight {
     }
     // Only a successful process AND a positive JSON acknowledgement consume the record.
     if result.status == "ok"
-        && let Err(e) = state::save(&BTreeSet::new())
+        && let Err(e) = state::pending().and_then(|mut pending| {
+            pending.retain(|layer| !layers.contains(layer));
+            state::save(&pending)
+        })
     {
-        result = Postflight::error(format!("could not clear upgrade recovery record: {e}"));
+        result = Postflight::error(format!("could not update upgrade recovery record: {e}"));
     }
     result.summary = Some(match result.status.as_str() {
         "ok" => format!("reconciled ({csv})"),
