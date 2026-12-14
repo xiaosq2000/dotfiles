@@ -773,9 +773,6 @@ fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
         jail_backends.push("bwrap".to_string());
     }
     if probe_ready {
-        if probe_jail_backend(&jail_bin, &probe_dir, "landlock") {
-            jail_backends.push("landlock".to_string());
-        }
         let _ = fs::remove_dir(&probe_dir);
     }
 
@@ -828,7 +825,7 @@ fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
             issues.push("agent-notify.py missing or not executable".to_string());
         }
         if jail_backends.is_empty() {
-            issues.push("no active agent-jail backend (bwrap/landlock)".to_string());
+            issues.push("no active agent-jail backend (bwrap)".to_string());
         }
         for (name, info) in &agents {
             if info.binary.is_some() && !info.instructions {

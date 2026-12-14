@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test agent-jail planning, policy unification, and live bwrap/Landlock isolation."""
+"""Test agent-jail planning, policy unification, and live bwrap + Landlock net/socket isolation."""
 
 import json
 import os
@@ -128,7 +128,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     not_a_socket = fake_runtime / "not-a-socket.txt"
     not_a_socket.write_text("NOT_A_SOCKET\n")
     # Symlink inside an expanded writable cache pointing to a hidden $HOME directory
-    # (must NEVER grant Landlock access to the target).
+    # (must never leak across the sandbox boundary).
     hidden_target_dir = home / ".hidden-symlink-target"
     hidden_target_dir.mkdir()
     (hidden_target_dir / "secret.txt").write_text("SYMLINK_ESCAPE_SECRET\n")
@@ -549,7 +549,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and not bwrap_ok:
         raise AssertionError("DOTFILES_REQUIRE_BWRAP=1 but bwrap --unshare-pid is unavailable")
     # Seed local TCP listeners to test Landlock ABI v4+ kernel TCP port blocking
-    # across both bwrap and Landlock backends when supported by the host kernel.
+    # under bwrap when supported by the host kernel.
     jail_mod_spec = importlib.util.spec_from_loader(
         "agent_jail_mod",
         importlib.machinery.SourceFileLoader("agent_jail_mod", str(JAIL)),

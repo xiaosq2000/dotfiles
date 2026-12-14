@@ -263,7 +263,7 @@ _dotfiles_dynamic_jail() {
         '--workspace:Writable workspace directory'
         '--rw:Additional writable directory'
         '--agent:Explicit agent profile (auto|none|claude|codex|agy|pi)'
-        '--backend:Sandbox backend (auto|bwrap|landlock)'
+        '--backend:Sandbox backend (auto|bwrap)'
         '--mask-gh:Disable scoped ~/.config/gh-agent access inside sandbox'
         '--allow-herdr:Expose HERDR_SOCKET_PATH inside sandbox (high-privilege)'
         '--allow-ssh:Expose SSH_AUTH_SOCK and public ~/.ssh metadata inside sandbox'
