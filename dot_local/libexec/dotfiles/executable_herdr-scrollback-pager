@@ -40,7 +40,7 @@ fi
 search="${HERDR_SCROLLBACK_SEARCH:-0}"
 lines="${HERDR_SCROLLBACK_LINES:-50000}"
 pane_id="${HERDR_SCROLLBACK_PANE_ID:-${HERDR_ACTIVE_PANE_ID:-${HERDR_PANE_ID:-}}}"
-format="ansi"
+plain="${HERDR_SCROLLBACK_PLAIN:-0}"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -68,10 +68,7 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         --plain)
-            format="text"
-            tmpfile=""
-            unwrapped_tmpfile=""
-            delete_tmpfile=0
+            plain=1
             shift
             ;;
         *)
@@ -99,14 +96,11 @@ if [ -z "$tmpfile" ] || [ ! -r "$tmpfile" ]; then
     tmpfile=$(mktemp "${TMPDIR:-/tmp}/herdr-scrollback.XXXXXX")
     unwrapped_tmpfile=$(mktemp "${TMPDIR:-/tmp}/herdr-scrollback-unwrapped.XXXXXX")
     delete_tmpfile=1
-    if [ "$format" = "ansi" ]; then
-        if ! "$herdr_bin" pane read "$pane_id" --source recent --ansi --lines "$lines" >"$tmpfile" 2>/dev/null; then
-            "$herdr_bin" pane read "$pane_id" --source recent --lines "$lines" >"$tmpfile"
-        fi
-    else
-        "$herdr_bin" pane read "$pane_id" --source recent --lines "$lines" >"$tmpfile"
-    fi
-    if ! "$herdr_bin" pane read "$pane_id" --source recent-unwrapped --lines "$lines" >"$unwrapped_tmpfile" 2>/dev/null; then
+    # Always pass `--ansi` on both reads and never fall back to plain-text
+    # `recent` reads (which trigger Herdr's active alt-screen wheel harvester).
+    # `--plain` strips colors inside Neovim without scrolling the source pane.
+    "$herdr_bin" pane read "$pane_id" --source recent --ansi --lines "$lines" >"$tmpfile"
+    if ! "$herdr_bin" pane read "$pane_id" --source recent-unwrapped --ansi --lines "$lines" >"$unwrapped_tmpfile" 2>/dev/null; then
         rm -f "$unwrapped_tmpfile"
         unwrapped_tmpfile=""
     fi
@@ -118,5 +112,6 @@ HERDR_SCROLLBACK_UNWRAPPED_FILE="$unwrapped_tmpfile" \
 HERDR_SCROLLBACK_PANE_ID="$pane_id" \
 HERDR_SCROLLBACK_BIN="$herdr_bin" \
 HERDR_SCROLLBACK_SEARCH="$search" \
+HERDR_SCROLLBACK_PLAIN="$plain" \
 HERDR_SCROLLBACK_LINES="$lines" \
     nvim -n -i NONE

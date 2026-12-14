@@ -86,6 +86,8 @@ return {
 			end,
 		})
 
-		treesitter.install(ensure_installed)
+		if not require("core.env").in_agent_jail then
+			treesitter.install(ensure_installed)
+		end
 	end,
 }

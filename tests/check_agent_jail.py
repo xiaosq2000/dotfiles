@@ -58,6 +58,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     (home / ".cache/zsh/zcompdump-5.9").write_text("# host zsh completion dump\n")
     (home / ".cache/pre-commit").mkdir(parents=True)
     (home / ".cache/pre-commit/hook.py").write_text("# host pre-commit hook\n")
+    (home / ".cache/nvim/luac").mkdir(parents=True)
+    (home / ".cache/nvim/luac/init.lua").write_text("-- host nvim bytecode cache\n")
     (home / ".local/libexec/dotfiles").mkdir(parents=True)
     (home / ".cache/huggingface").mkdir(parents=True)
     (home / ".cache/huggingface/token").write_text("HF_CACHE_SECRET\n")
@@ -71,6 +73,20 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     (home / ".local/share/pnpm/store").mkdir(parents=True)
     (home / ".config/git").mkdir(parents=True)
     (home / ".config/git/config").write_text("[core]\n\tautocrlf = false\n")
+    (home / ".config/nvim").mkdir(parents=True)
+    (home / ".config/nvim/init.lua").write_text("-- host nvim init\n")
+    (home / ".local/share/nvim/lazy").mkdir(parents=True)
+    (home / ".local/share/nvim/lazy/demo.lua").write_text("-- host lazy plugin\n")
+    for rel_cfg, content in (
+        (".config/yazi/yazi.toml", "[mgr]\nshow_hidden = true\n"),
+        (".config/lazygit/config.yml", "git:\n  diffRenderers: []\n"),
+        (".config/fzf/current-theme.zsh", "export FZF_DEFAULT_OPTS=''\n"),
+        (".config/tmux/tmux.conf", "set -g mouse on\n"),
+        (".config/btop/btop.conf", "vim_keys = True\n"),
+    ):
+        cfg_file = home / rel_cfg
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_text(content)
     (home / ".gitconfig").write_text("[user]\n\tname = Test\n\temail = test@example.invalid\n")
     (home / ".cargo/bin").mkdir(parents=True)
     (home / ".cargo/bin/fake-cargo-tool").write_text("#!/bin/sh\n")
@@ -187,6 +203,23 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     assert str(home / ".cache/rbw") in plan["masked_dirs"]
     assert str(home / ".cache/zsh") in plan["hide_home_dirs"]
     assert str(home / ".cache/pre-commit") in plan["hide_home_dirs"]
+    assert str(home / ".cache/nvim") in plan["hide_home_dirs"]
+    bwrap_argv = plan["bwrap_argv"]
+    nvim_tmpfs_idx = [
+        i for i in range(len(bwrap_argv) - 1)
+        if bwrap_argv[i] == "--tmpfs" and bwrap_argv[i + 1] == str(home / ".cache/nvim")
+    ]
+    assert nvim_tmpfs_idx, f"expected --tmpfs for .cache/nvim in bwrap_argv: {bwrap_argv}"
+    for expected_ro in (
+        ".config/nvim",
+        ".local/share/nvim",
+        ".config/yazi",
+        ".config/lazygit",
+        ".config/fzf",
+        ".config/tmux",
+        ".config/btop",
+    ):
+        assert str(home / expected_ro) in plan["ro_dirs"], (expected_ro, plan["ro_dirs"])
     assert str(home / ".local/share/uv/credentials") in plan["masked_dirs"]
     assert str(home / ".cache/huggingface/stored_tokens") in plan["masked_files"]
     assert str(home / ".ssh/id_ed25519") in plan["masked_files"]
@@ -523,6 +556,11 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     )
     jail_mod = importlib.util.module_from_spec(jail_mod_spec)
     jail_mod_spec.loader.exec_module(jail_mod)
+    assert jail_mod.DEFAULT_POLICY["secrets"] == POLICY["secrets"]
+    assert {
+        k: v for k, v in jail_mod.DEFAULT_POLICY["jail"].items() if k != "machine_rw_dirs"
+    } == POLICY["jail"]
+    assert jail_mod.DEFAULT_POLICY["jail"]["machine_rw_dirs"] == []
     has_landlock_net = jail_mod.landlock_abi_version() >= 4
     if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and not has_landlock_net:
         raise AssertionError(
@@ -594,6 +632,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
                 (home / ".cache/rbw/db.json", "RBW_CACHE_SECRET"),
                 (home / ".cache/zsh/zcompdump-5.9", "host zsh completion dump"),
                 (home / ".cache/pre-commit/hook.py", "host pre-commit hook"),
+                (home / ".cache/nvim/luac/init.lua", "host nvim bytecode cache"),
                 (home / ".cache/huggingface/token", "HF_CACHE_SECRET"),
                 (home / ".cache/huggingface/stored_tokens", "HF_STORED_SECRET"),
                 (home / ".local/share/uv/credentials/credentials.toml", "UV_SECRET"),
@@ -602,14 +641,27 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             ):
                 r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(hidden_path))
                 assert needle not in r.stdout, (hidden_path, r)
-            # Writing into ~/.cache/zsh or ~/.cache/pre-commit inside bwrap must hit
-            # ephemeral tmpfs, never mutating host shell or Git hook caches.
+            # Writing into ~/.cache/zsh, ~/.cache/pre-commit, or ~/.cache/nvim inside
+            # bwrap must hit ephemeral tmpfs, never mutating host shell/hook/Neovim caches.
             r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo pwn > {home / '.cache/zsh/zcompdump-5.9'}")
             assert "host zsh completion dump" in (home / ".cache/zsh/zcompdump-5.9").read_text(), r
             r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo pwn > {home / '.cache/pre-commit/hook.py'}")
             assert "host pre-commit hook" in (home / ".cache/pre-commit/hook.py").read_text(), r
-            r_pc = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", 'printf "%s" "${PRE_COMMIT_HOME:-}"')
-            assert r_pc.returncode == 0 and r_pc.stdout == str(home / ".cache/dotfiles-agent-pre-commit"), r_pc
+            r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"mkdir -p {home / '.cache/nvim/luac'} && echo pwn > {home / '.cache/nvim/luac/init.lua'}")
+            assert r.returncode == 0 and "host nvim bytecode cache" in (home / ".cache/nvim/luac/init.lua").read_text(), r
+            r_pc = run_jail(
+                "--backend",
+                "bwrap",
+                "--",
+                "/bin/sh",
+                "-c",
+                'printf "%s|%s|%s" "${PRE_COMMIT_HOME:-}" "${LLS_LOG_PATH:-}" "${LLS_META_PATH:-}"',
+            )
+            assert r_pc.returncode == 0 and r_pc.stdout == (
+                f"{home / '.cache/dotfiles-agent-pre-commit'}|"
+                f"{home / '.cache/dotfiles-agent-lua-ls/log'}|"
+                f"{home / '.cache/dotfiles-agent-lua-ls/meta'}"
+            ), r_pc
             # Extra --rw Git repo also keeps .git/hooks and .git/config RO under live bwrap.
             r = run_jail("--rw", str(extra_repo), "--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {extra_repo / '.git/hooks/pre-commit'}")
             assert r.returncode != 0, "bwrap allowed write to extra --rw repo .git/hooks"
@@ -647,6 +699,27 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             assert r.returncode == 0 and 'machine = "test"' in r.stdout, r
             r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/gh-agent/hosts.yml"))
             assert r.returncode == 0 and "scoped-agent-pat" in r.stdout, r
+            # Neovim and interactive CLI/TUI configs are readable RO inside agent-jail.
+            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/nvim/init.lua"))
+            assert r.returncode == 0 and "host nvim init" in r.stdout, r
+            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".local/share/nvim/lazy/demo.lua"))
+            assert r.returncode == 0 and "host lazy plugin" in r.stdout, r
+            for ro_cfg, expected in (
+                (".config/yazi/yazi.toml", "show_hidden = true"),
+                (".config/lazygit/config.yml", "diffRenderers"),
+                (".config/fzf/current-theme.zsh", "FZF_DEFAULT_OPTS"),
+                (".config/tmux/tmux.conf", "mouse on"),
+                (".config/btop/btop.conf", "vim_keys = True"),
+            ):
+                r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ro_cfg))
+                assert r.returncode == 0 and expected in r.stdout, (ro_cfg, r)
+            for ro_nvim in (
+                home / ".config/nvim/pwn.lua",
+                home / ".local/share/nvim/lazy/pwn.lua",
+                home / ".config/yazi/pwn.toml",
+            ):
+                r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo pwn > {ro_nvim}")
+                assert r.returncode != 0 and not ro_nvim.exists(), (ro_nvim, r)
             # Inherited GH_TOKEN/GITHUB_TOKEN/DISPLAY/sockets are stripped by default; PID namespace is private.
             r = run_jail(
                 "--backend",
@@ -791,6 +864,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
                 (home / ".cache/rbw/db.json", "RBW_CACHE_SECRET"),
                 (home / ".cache/zsh/zcompdump-5.9", "host zsh completion dump"),
                 (home / ".cache/pre-commit/hook.py", "host pre-commit hook"),
+                (home / ".cache/nvim/luac/init.lua", "host nvim bytecode cache"),
                 (home / ".cache/huggingface/token", "HF_CACHE_SECRET"),
                 (home / ".cache/huggingface/stored_tokens", "HF_STORED_SECRET"),
                 (home / ".local/share/uv/credentials/credentials.toml", "UV_SECRET"),
@@ -811,11 +885,20 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             assert r.returncode == 0 and "AAAAC3PUBLIC" in r.stdout, r
             r = run_ll("--", "/bin/sh", "-c", "echo ll > ll.txt")
             assert r.returncode == 0 and (ws / "ll.txt").read_text() == "ll\n", r
-            # First-run agent state + jailed pre-commit cache provisioning work under Landlock.
+            # First-run agent state + jailed pre-commit & LuaLS cache provisioning work under Landlock.
             assert not (home / ".gemini").exists()
-            r_first = run_ll("--agent", "agy", "--", "/bin/sh", "-c", f"echo init > {home / '.gemini/state.txt'} && echo pc > \"$PRE_COMMIT_HOME/cache.ok\"")
+            r_first = run_ll(
+                "--agent",
+                "agy",
+                "--",
+                "/bin/sh",
+                "-c",
+                f"echo init > {home / '.gemini/state.txt'} && echo pc > \"$PRE_COMMIT_HOME/cache.ok\" && echo log > \"$LLS_LOG_PATH/lls.ok\" && echo meta > \"$LLS_META_PATH/meta.ok\"",
+            )
             assert r_first.returncode == 0 and (home / ".gemini/state.txt").read_text() == "init\n", r_first
             assert (home / ".cache/dotfiles-agent-pre-commit/cache.ok").read_text() == "pc\n", r_first
+            assert (home / ".cache/dotfiles-agent-lua-ls/log/lls.ok").read_text() == "log\n", r_first
+            assert (home / ".cache/dotfiles-agent-lua-ls/meta/meta.ok").read_text() == "meta\n", r_first
             # Agent profile allows own auth while still blocking other agent auth under Landlock.
             r = run_ll("--agent", "codex", "--", "/bin/cat", str(home / ".codex/auth.json"))
             assert r.returncode == 0 and "CODEX_AUTH" in r.stdout, r
@@ -1310,5 +1393,63 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         check=True,
     )
     assert wr_upd_check.stdout.strip() == "SANDBOX:-- update --check", wr_upd_check
+
+    # 6. Verify Neovim's jail-aware config skips RO writes when DOTFILES_AGENT_JAIL=1.
+    if shutil.which("nvim"):
+        ro_data = base / "nvim-ro-data"
+        ro_state = base / "nvim-rw-state"
+        ro_cache = base / "nvim-rw-cache"
+        ro_data.mkdir(parents=True)
+        ro_state.mkdir(parents=True)
+        ro_cache.mkdir(parents=True)
+        ro_data.chmod(0o555)
+        try:
+            nvim_check = base / "check_nvim_jail.lua"
+            nvim_check.write_text(
+                f"""
+vim.opt.rtp:prepend({json.dumps(str(ROOT / "private_dot_config/nvim"))})
+local env = require("core.env")
+assert(env.in_agent_jail == true, "expected env.in_agent_jail == true")
+-- Missing lazy.nvim inside RO stdpath("data") must return cleanly without attempting git clone.
+require("config.lazy")
+-- auto-session and dooing specs must stay disabled inside agent-jail.
+local auto_session = require("plugins.editor.auto-session")
+assert(auto_session.cond == false, "auto-session must be disabled in agent-jail")
+local dooing = require("plugins.tools.dooing")
+assert(dooing.cond == false, "dooing must be disabled in agent-jail")
+-- treesitter config must skip install() inside agent-jail.
+local installed = false
+package.loaded["nvim-treesitter"] = {{
+  install = function()
+    installed = true
+  end,
+  indentexpr = function()
+    return 0
+  end,
+}}
+package.loaded["nvim-treesitter.parsers"] = {{}}
+local ts = require("plugins.lsp.treesitter")
+ts.config()
+assert(installed == false, "treesitter.install must be skipped in agent-jail")
+""",
+                encoding="utf-8",
+            )
+            nvim_jail_env = {
+                **os.environ,
+                "DOTFILES_AGENT_JAIL": "1",
+                "XDG_DATA_HOME": str(ro_data),
+                "XDG_STATE_HOME": str(ro_state),
+                "XDG_CACHE_HOME": str(ro_cache),
+            }
+            nvim_res = subprocess.run(
+                ["nvim", "-i", "NONE", "-l", str(nvim_check)],
+                env=nvim_jail_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            assert nvim_res.returncode == 0, f"nvim jail check failed:\n{nvim_res.stdout}\n{nvim_res.stderr}"
+        finally:
+            ro_data.chmod(0o755)
 
 print("ok       agent-jail policy unification and sandbox checks passed")

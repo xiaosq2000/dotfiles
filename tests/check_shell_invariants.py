@@ -80,6 +80,28 @@ def check_env_sh() -> None:
             f"re-sourcing env.sh displaced active venv from PATH head: {resourced.stdout}"
         )
 
+        # 4. Default EDITOR/GIT_EDITOR/SUDO_EDITOR exported silently for non-interactive shells,
+        #    while respecting an explicit caller-provided EDITOR.
+        fake_nvim = home / ".local/bin/nvim"
+        fake_nvim.write_text("#!/bin/sh\nexit 0\n")
+        fake_nvim.chmod(0o755)
+        ed_res = subprocess.run(
+            ["sh", "-c", f'. "{ENV_SH}" && printf "%s|%s|%s" "${{EDITOR:-}}" "${{GIT_EDITOR:-}}" "${{SUDO_EDITOR:-}}"'],
+            env=base_env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert ed_res.stdout == "nvim|nvim|nvim", ed_res.stdout
+        keep_res = subprocess.run(
+            ["sh", "-c", f'. "{ENV_SH}" && printf "%s|%s" "${{EDITOR:-}}" "${{GIT_EDITOR:-}}"'],
+            env={**base_env, "EDITOR": "custom-ed"},
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert keep_res.stdout == "custom-ed|custom-ed", keep_res.stdout
+
 
 def check_zshenv_non_interactive_silent() -> None:
     zsh = shutil.which("zsh")

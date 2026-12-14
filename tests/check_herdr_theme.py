@@ -381,6 +381,14 @@ if [ "$1" = "pane" ] && [ "$2" = "process-info" ]; then
 fi
 if [ "$1" = "pane" ] && [ "$2" = "read" ]; then
     printf 'READ:%s\\n' "$*" >> "$HELPER_LOG"
+    case " $* " in
+        *" --ansi "*)
+            if [ "${STUB_READ_ANSI_STATUS:-0}" != "0" ]; then
+                printf 'ansi read unsupported\\n' >&2
+                exit "$STUB_READ_ANSI_STATUS"
+            fi
+            ;;
+    esac
     printf '\\033[32mhello\\033[0m\\n'
     exit 0
 fi
@@ -391,8 +399,8 @@ fi
 printf 'HERDR:%s\\n' "$*" >> "$HELPER_LOG"
 ''')
     (helper_stubs / "nvim").write_text('''#!/bin/sh
-printf 'NVIM:pager=%s:search=%s:pane=%s:exists=%s:unwrapped=%s:args=%s\\n' \
-    "$HERDR_SCROLLBACK_PAGER" "$HERDR_SCROLLBACK_SEARCH" "$HERDR_SCROLLBACK_PANE_ID" \
+printf 'NVIM:pager=%s:search=%s:plain=%s:pane=%s:exists=%s:unwrapped=%s:args=%s\\n' \
+    "$HERDR_SCROLLBACK_PAGER" "$HERDR_SCROLLBACK_SEARCH" "${HERDR_SCROLLBACK_PLAIN:-0}" "$HERDR_SCROLLBACK_PANE_ID" \
     "$(test -f "$HERDR_SCROLLBACK_FILE" && echo 1 || echo 0)" \
     "$(test -n "${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}" && test -f "$HERDR_SCROLLBACK_UNWRAPPED_FILE" && echo 1 || echo 0)" \
     "$*" >> "$HELPER_LOG"
@@ -573,7 +581,7 @@ printf 'UNWRAPPED:%s\\n' "${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}" >> "$HELPER_LOG"
     subprocess.run([scrollback_action, "--search", "--lines", "4321"], env=sb_action_env, check=True)
     action_lines = helper_log.read_text().splitlines()
     assert action_lines[0] == "READ:pane read w1:p2 --source recent --ansi --lines 4321", action_lines
-    assert action_lines[1] == "READ:pane read w1:p2 --source recent-unwrapped --lines 4321", action_lines
+    assert action_lines[1] == "READ:pane read w1:p2 --source recent-unwrapped --ansi --lines 4321", action_lines
     assert action_lines[2].startswith(
         "OPEN:plugin pane open --plugin dotfiles.herdr-nav --entrypoint scrollback --placement overlay --focus "
     ), action_lines
@@ -604,7 +612,7 @@ printf 'UNWRAPPED:%s\\n' "${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}" >> "$HELPER_LOG"
     }
     subprocess.run([scrollback_action, "--pager"], env=pager_from_action_env, check=True)
     pager_handoff_lines = helper_log.read_text().splitlines()
-    assert pager_handoff_lines[0] == "NVIM:pager=1:search=1:pane=w1:p2:exists=1:unwrapped=1:args=-n -i NONE", pager_handoff_lines
+    assert pager_handoff_lines[0] == "NVIM:pager=1:search=1:plain=0:pane=w1:p2:exists=1:unwrapped=1:args=-n -i NONE", pager_handoff_lines
     assert not captured_file.exists(), f"pre-captured file leaked: {captured_file}"
     assert not captured_unwrapped.exists(), f"pre-captured unwrapped file leaked: {captured_unwrapped}"
     assert not (sb_state_dir / "pager-w1_p9.pid").exists(), "pager PID marker leaked"
@@ -658,12 +666,42 @@ printf 'UNWRAPPED:%s\\n' "${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}" >> "$HELPER_LOG"
     )
     pager_lines = helper_log.read_text().splitlines()
     assert pager_lines[0] == "READ:pane read w1:p2 --source recent --ansi --lines 1234", pager_lines
-    assert pager_lines[1] == "READ:pane read w1:p2 --source recent-unwrapped --lines 1234", pager_lines
-    assert pager_lines[2] == "NVIM:pager=1:search=1:pane=w1:p2:exists=1:unwrapped=1:args=-n -i NONE", pager_lines
+    assert pager_lines[1] == "READ:pane read w1:p2 --source recent-unwrapped --ansi --lines 1234", pager_lines
+    assert pager_lines[2] == "NVIM:pager=1:search=1:plain=0:pane=w1:p2:exists=1:unwrapped=1:args=-n -i NONE", pager_lines
     tmp_path = Path(pager_lines[3].removeprefix("TMPFILE:"))
     unwrapped_path = Path(pager_lines[4].removeprefix("UNWRAPPED:"))
     assert not tmp_path.exists(), f"scrollback temp file leaked: {tmp_path}"
     assert not unwrapped_path.exists(), f"scrollback unwrapped temp file leaked: {unwrapped_path}"
+
+    # Standalone `--plain` must remain passive (still `--ansi` reads; plain stripping happens in Neovim).
+    helper_log.write_text("")
+    subprocess.run(
+        [str(ROOT / "dot_local/libexec/dotfiles/executable_herdr-scrollback-pager"), "--plain", "--lines", "456"],
+        env=helper_env,
+        check=True,
+    )
+    plain_lines = helper_log.read_text().splitlines()
+    assert plain_lines[0] == "READ:pane read w1:p2 --source recent --ansi --lines 456", plain_lines
+    assert plain_lines[1] == "READ:pane read w1:p2 --source recent-unwrapped --ansi --lines 456", plain_lines
+    assert plain_lines[2] == "NVIM:pager=1:search=0:plain=1:pane=w1:p2:exists=1:unwrapped=1:args=-n -i NONE", plain_lines
+
+    # Failure injection: if `--source recent --ansi` fails, NEVER fall back to non-`--ansi`
+    # `pane read` (which would trigger Herdr's active alt-screen scroll harvester).
+    for label, cmd, env_use in (
+        ("scrollback.sh", [scrollback_action, "--lines", "111"], sb_action_env),
+        ("pager", [str(ROOT / "dot_local/libexec/dotfiles/executable_herdr-scrollback-pager"), "--lines", "111"], helper_env),
+    ):
+        helper_log.write_text("")
+        ansi_fail = subprocess.run(
+            cmd,
+            env={**env_use, "STUB_READ_ANSI_STATUS": "1"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ansi_fail.returncode != 0, (label, ansi_fail)
+        fail_log = helper_log.read_text().splitlines()
+        assert fail_log == ["READ:pane read w1:p2 --source recent --ansi --lines 111"], (label, fail_log)
 
     # Poisoned HERDR_BIN_PATH must also fall back cleanly in scrollback.sh and standalone pager.
     helper_log.write_text("")
@@ -686,7 +724,7 @@ printf 'UNWRAPPED:%s\\n' "${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}" >> "$HELPER_LOG"
     )
     poisoned_pager_lines = helper_log.read_text().splitlines()
     assert poisoned_pager_lines[0] == "READ:pane read w1:p2 --source recent --ansi --lines 321", poisoned_pager_lines
-    assert poisoned_pager_lines[2] == "NVIM:pager=1:search=0:pane=w1:p2:exists=1:unwrapped=1:args=-n -i NONE", poisoned_pager_lines
+    assert poisoned_pager_lines[2] == "NVIM:pager=1:search=0:plain=0:pane=w1:p2:exists=1:unwrapped=1:args=-n -i NONE", poisoned_pager_lines
 
     # Verify Neovim Lua scrollback engine via `nvim -l` (nonzero exit on any assertion failure)
     # with stubbed clipboards and a live Unix-socket mock server.
@@ -1088,8 +1126,17 @@ assert(det[1] == true and det[2] == false, vim.inspect(det))
 assert(det[3] == true and det[4] == false, vim.inspect(det))
 assert(det[5] == false and det[6] == false, vim.inspect(det))
 
+-- Verify `strip_ansi_lines` strips SGR, OSC, CSI, DCS, CR, and C0 controls without touching highlights.
+local stripped = sb.strip_ansi_lines({{
+  "\\27[34msee https://herdr.dev/very/\\27[0m\\27]8;;https://herdr.dev\\7link\\27]8;;\\27\\\\\\r",
+  "\\27Pignored\\27\\\\\\27[?2026hplain\\x07text",
+}})
+assert(stripped[1] == "see https://herdr.dev/very/link", vim.inspect(stripped))
+assert(stripped[2] == "plaintext", vim.inspect(stripped))
+
 -- Verify soft-wrapped visual yank (v/V joins soft wraps, <C-v> keeps block, yy copies full logical line),
--- wrapped URL hint extraction, `gw` view toggle, and `g?` help popup.
+-- wrapped URL hint extraction, `gw` view toggle, and `g?` help popup — using an ANSI-colored
+-- `recent-unwrapped --ansi` companion file (matching Herdr's passive alt-screen-safe read).
 local wrap_tmp = vim.fn.tempname()
 local unwrap_tmp = vim.fn.tempname()
 vim.fn.writefile({{
@@ -1098,8 +1145,8 @@ vim.fn.writefile({{
   "second-hard-line",
 }}, wrap_tmp)
 vim.fn.writefile({{
-  "see https://herdr.dev/very/long/wrapped/url end",
-  "second-hard-line",
+  "\\27[34msee https://herdr.dev/very/long/wrapped/url\\27[0m end",
+  "\\27[32msecond-hard-line\\27[0m",
 }}, unwrap_tmp)
 vim.env.HERDR_SCROLLBACK_FILE = wrap_tmp
 vim.env.HERDR_SCROLLBACK_UNWRAPPED_FILE = unwrap_tmp
@@ -1172,6 +1219,31 @@ vim.wait(20, function() return false end)
 local top_badge = vim.api.nvim_buf_get_lines(sb._active_pager.badge_buf, 0, -1, false)[1] or ""
 assert(top_badge:find("TOP") ~= nil, "expected TOP badge, got: " .. top_badge)
 vim.fn.delete(tall_tmp)
+
+-- Verify `HERDR_SCROLLBACK_PLAIN=1` strips ANSI colors without highlight spans.
+local plain_tmp = vim.fn.tempname()
+vim.fn.writefile({{ "\\27[32msee https://herdr.dev/very/\\27[0m" }}, plain_tmp)
+vim.env.HERDR_SCROLLBACK_FILE = plain_tmp
+vim.env.HERDR_SCROLLBACK_UNWRAPPED_FILE = nil
+vim.env.HERDR_SCROLLBACK_PLAIN = "1"
+sb.open()
+assert(sb._active_pager.visual_lines[1] == "see https://herdr.dev/very/", vim.inspect(sb._active_pager.visual_lines))
+assert(#(sb._active_pager.visual_spans[1] or {{}}) == 0, vim.inspect(sb._active_pager.visual_spans))
+vim.env.HERDR_SCROLLBACK_PLAIN = nil
+vim.fn.delete(plain_tmp)
+
+-- Deep reload (`R`) performs a single plain-text `recent` harvest plus a passive
+-- `--source recent-unwrapped --ansi` companion read (never harvesting alt-screen twice).
+local reload_log = {json.dumps(str(helper_log))}
+vim.fn.writefile({{}}, reload_log)
+vim.env.HERDR_SCROLLBACK_BIN = {json.dumps(str(helper_stubs / "herdr"))}
+vim.env.HERDR_SCROLLBACK_LINES = "50000"
+vim.env.HELPER_LOG = reload_log
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("R", true, false, true), "tx", false)
+local reload_calls = vim.fn.readfile(reload_log)
+assert(#reload_calls == 2, vim.inspect(reload_calls))
+assert(reload_calls[1] == "READ:pane read w1:p1 --source recent --lines 50000", vim.inspect(reload_calls))
+assert(reload_calls[2] == "READ:pane read w1:p1 --source recent-unwrapped --ansi --lines 50000", vim.inspect(reload_calls))
 
 vim.fn.delete(wrap_tmp)
 vim.fn.delete(unwrap_tmp)

@@ -1,6 +1,12 @@
 -- Bootstrap lazy.nvim
+local env = require("core.env")
 local lazypath = vim.fn.stdpath("data") .. "/lazy/lazy.nvim"
 if not vim.uv.fs_stat(lazypath) then
+	-- Inside agent-jail, stdpath("data") is mounted read-only; skip cloning
+	-- instead of failing and blocking on getchar().
+	if env.in_agent_jail then
+		return
+	end
 	local lazyrepo = "https://github.com/folke/lazy.nvim.git"
 	local out = vim.fn.system({
 		"git",
@@ -22,6 +28,8 @@ if not vim.uv.fs_stat(lazypath) then
 end
 vim.opt.rtp:prepend(lazypath)
 
+local read_only_env = env.scrollback_pager or env.in_agent_jail
+
 require("lazy").setup({
 	-- `import` does not recurse: every plugins/ subdirectory needs its own entry.
 	spec = {
@@ -31,8 +39,10 @@ require("lazy").setup({
 		{ import = "plugins.lang" },
 		{ import = "plugins.tools" },
 	},
-	-- automatically check for plugin updates (skip inside transient scrollback pagers)
-	checker = { enabled = not require("core.env").scrollback_pager, notify = false },
+	-- Never clone missing plugins, fetch updates, or watch config in RO sandboxes.
+	install = { missing = not env.in_agent_jail },
+	checker = { enabled = not read_only_env, notify = false },
+	change_detection = { enabled = not read_only_env, notify = false },
 	rocks = { enabled = false },
 	performance = {
 		rtp = {

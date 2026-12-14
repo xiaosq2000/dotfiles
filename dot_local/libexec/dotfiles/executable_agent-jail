@@ -92,7 +92,7 @@ DEFAULT_POLICY = {
     },
     "jail": {
         "hide_system_dirs": ["/etc/ssh/ssh_config.d"],
-        "hide_home_dirs": [".cache/zsh", ".cache/pre-commit"],
+        "hide_home_dirs": [".cache/zsh", ".cache/pre-commit", ".cache/nvim"],
         "blocked_tcp_ports": [23001],
         "gh_agent_dir": ".config/gh-agent",
         "home_ro_dirs": [
@@ -107,14 +107,22 @@ DEFAULT_POLICY = {
             ".local/share/pnpm",
             ".local/share/uv/python",
             ".local/share/uv/tools",
+            ".local/share/nvim",
             ".cargo/bin",
+            ".rustup",
+            ".config/btop",
             ".config/dotfiles",
+            ".config/fzf",
             ".config/git",
+            ".config/lazygit",
             ".config/mise",
+            ".config/nvim",
             ".config/pixi",
             ".config/tex-fmt",
+            ".config/tmux",
             ".config/sheldon",
             ".config/starship",
+            ".config/yazi",
             ".sh_utils",
             ".agents",
             ".terminfo",
@@ -825,6 +833,10 @@ def prepare_sandbox_env(plan, base_env):
     # Isolate jailed pre-commit caches from host ~/.cache/pre-commit so host git
     # hooks can never be poisoned while keeping `pre-commit run` cached in jail.
     env["PRE_COMMIT_HOME"] = str(plan["home"] / ".cache/dotfiles-agent-pre-commit")
+    # Redirect lua-language-server log/meta out of read-only ~/.local/share/mise
+    # so both Pi's pi-lsp and Neovim's lua_ls work inside agent-jail.
+    env["LLS_LOG_PATH"] = str(plan["home"] / ".cache/dotfiles-agent-lua-ls/log")
+    env["LLS_META_PATH"] = str(plan["home"] / ".cache/dotfiles-agent-lua-ls/meta")
     if plan.get("agent") == "claude":
         # Keep Claude Code state inside RW ~/.claude so atomic rewrites of
         # .claude.json never hit single-file bind-mount EBUSY in tmpfs $HOME.
@@ -1339,12 +1351,17 @@ def main():
     allow_ssh = bool(args.allow_ssh or os.environ.get("DOTFILES_JAIL_ALLOW_SSH") == "1")
     allow_x11 = bool(args.allow_x11 or os.environ.get("DOTFILES_JAIL_ALLOW_X11") == "1")
     if not args.dry_run:
-        # Ensure dedicated jailed pre-commit cache exists before Landlock enumerates ~/.cache.
+        # Ensure dedicated jailed caches exist before Landlock enumerates ~/.cache.
         if (home / ".cache").is_dir():
-            try:
-                (home / ".cache/dotfiles-agent-pre-commit").mkdir(parents=True, exist_ok=True)
-            except OSError:
-                pass
+            for rel_cache in (
+                ".cache/dotfiles-agent-pre-commit",
+                ".cache/dotfiles-agent-lua-ls/log",
+                ".cache/dotfiles-agent-lua-ls/meta",
+            ):
+                try:
+                    (home / rel_cache).mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
         # Ensure the invoked agent's own state directory exists before mounting
         # so first-run state persists outside bwrap's ephemeral tmpfs $HOME.
         if agent:

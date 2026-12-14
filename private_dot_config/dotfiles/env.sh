@@ -44,6 +44,18 @@ unset -f _dotfiles_path_prepend_missing _dotfiles_path_append_missing
 # BASH_ENV automatically when inherited.
 export BASH_ENV="$XDG_CONFIG_HOME/dotfiles/env.sh"
 
+# Default editor for non-interactive shells, desktop launchers, and jailed agents.
+if [ -z "${EDITOR:-}" ]; then
+    if command -v nvim >/dev/null 2>&1; then
+        export EDITOR=nvim
+    elif command -v vim >/dev/null 2>&1; then
+        export EDITOR=vim
+    elif command -v vi >/dev/null 2>&1; then
+        export EDITOR=vi
+    fi
+fi
+[ -n "${EDITOR:-}" ] && export GIT_EDITOR="${GIT_EDITOR:-$EDITOR}" SUDO_EDITOR="${SUDO_EDITOR:-$EDITOR}"
+
 # Coding-agent privacy, state placement, and auto-update defaults.
 # Keeping Claude Code state inside ~/.claude avoids single-file ~/.claude.json
 # atomic-rename EBUSY inside agent-jail's tmpfs $HOME.

@@ -592,6 +592,72 @@ function M.detect_soft_wraps(visual_plain, unwrapped_plain)
 	return soft_wraps
 end
 
+local function advance_escape(line, esc)
+	local next_ch = line:sub(esc + 1, esc + 1)
+	if next_ch == "[" then
+		local s, e, params, _, final = line:find("^%[([%d;:<=>?]*)([ -/]*)([@-~])", esc + 1)
+		if s then
+			if final == "m" and not params:find("[<=>?]") then
+				return e + 1, params
+			end
+			return e + 1, nil
+		end
+		return esc + 2, nil
+	elseif next_ch == "]" then
+		local bel = line:find("\7", esc + 2, true)
+		local st = line:find("\27\\", esc + 2, true)
+		if bel and (not st or bel < st) then
+			return bel + 1, nil
+		elseif st then
+			return st + 2, nil
+		end
+		return #line + 1, nil
+	elseif next_ch == "P" or next_ch == "_" or next_ch == "^" or next_ch == "X" then
+		local st = line:find("\27\\", esc + 2, true)
+		if st then
+			return st + 2, nil
+		end
+		return #line + 1, nil
+	elseif next_ch:match("[%(%)%*%+%-%./]") then
+		return esc + 3, nil
+	end
+	return esc + 2, nil
+end
+
+--- Strip ANSI/VT escape sequences and non-printable C0 controls from raw lines
+--- without allocating highlight groups (used for `--source recent-unwrapped --ansi`
+--- companion files so byte content matches `M.parse_ansi_lines`).
+---@param raw_lines string[]
+---@return string[]
+function M.strip_ansi_lines(raw_lines)
+	local plain_lines = {}
+	for row_idx, raw in ipairs(raw_lines) do
+		local line = raw:gsub("\r", "")
+		local len = #line
+		local pos = 1
+		local chunks = {}
+
+		while pos <= len do
+			local esc = line:find("\27", pos, true)
+			local seg_end = esc and (esc - 1) or len
+			if seg_end >= pos then
+				local chunk = line:sub(pos, seg_end):gsub("[%z\1-\8\11-\31\127]", "")
+				if chunk ~= "" then
+					table.insert(chunks, chunk)
+				end
+			end
+
+			if not esc then
+				break
+			end
+			pos = advance_escape(line, esc)
+		end
+
+		plain_lines[row_idx] = table.concat(chunks)
+	end
+	return plain_lines
+end
+
 --- Parse a list of raw ANSI lines into plain text lines and extmark spans.
 ---@param raw_lines string[]
 ---@param opts? { trim_trailing?: boolean, palette?: table }
@@ -632,39 +698,11 @@ function M.parse_ansi_lines(raw_lines, opts)
 				break
 			end
 
-			local next_ch = line:sub(esc + 1, esc + 1)
-			if next_ch == "[" then
-				local s, e, params, _, final = line:find("^%[([%d;:<=>?]*)([ -/]*)([@-~])", esc + 1)
-				if s then
-					if final == "m" and not params:find("[<=>?]") then
-						apply_sgr(params, state, palette)
-					end
-					pos = e + 1
-				else
-					pos = esc + 2
-				end
-			elseif next_ch == "]" then
-				local bel = line:find("\7", esc + 2, true)
-				local st = line:find("\27\\", esc + 2, true)
-				if bel and (not st or bel < st) then
-					pos = bel + 1
-				elseif st then
-					pos = st + 2
-				else
-					break
-				end
-			elseif next_ch == "P" or next_ch == "_" or next_ch == "^" or next_ch == "X" then
-				local st = line:find("\27\\", esc + 2, true)
-				if st then
-					pos = st + 2
-				else
-					break
-				end
-			elseif next_ch:match("[%(%)%*%+%-%./]") then
-				pos = esc + 3
-			else
-				pos = esc + 2
+			local next_pos, sgr_params = advance_escape(line, esc)
+			if sgr_params ~= nil then
+				apply_sgr(sgr_params, state, palette)
 			end
+			pos = next_pos
 		end
 
 		plain_lines[row_idx] = table.concat(chunks)
@@ -1507,10 +1545,19 @@ local function load_snapshot(pager, raw_visual_lines, soft_wraps, unwrapped_plai
 	reset_hl_cache()
 	apply_ui_highlights(palette)
 
-	local plain_lines, spans = M.parse_ansi_lines(raw_visual_lines, {
-		trim_trailing = false,
-		palette = palette,
-	})
+	local plain_lines, spans
+	if vim.env.HERDR_SCROLLBACK_PLAIN == "1" then
+		plain_lines = M.strip_ansi_lines(raw_visual_lines)
+		spans = {}
+		for i = 1, #plain_lines do
+			spans[i] = {}
+		end
+	else
+		plain_lines, spans = M.parse_ansi_lines(raw_visual_lines, {
+			trim_trailing = false,
+			palette = palette,
+		})
+	end
 	if #plain_lines == 0 then
 		plain_lines = { "" }
 		spans = { {} }
@@ -1589,6 +1636,8 @@ local function deep_reload(pager)
 	end
 	local raw_visual = vim.split((res.stdout or ""):gsub("\r\n", "\n"):gsub("\n$", ""), "\n", { plain = true })
 	local unwrapped_plain = nil
+	-- Pass `--ansi` on the companion read so Herdr does not trigger a second
+	-- active alternate-screen wheel harvest after the plain-text read above.
 	local unwrap_res = vim.system({
 		herdr_bin,
 		"pane",
@@ -1596,11 +1645,13 @@ local function deep_reload(pager)
 		pane_id,
 		"--source",
 		"recent-unwrapped",
+		"--ansi",
 		"--lines",
 		lines,
 	}):wait(5000)
 	if unwrap_res.code == 0 and unwrap_res.stdout and unwrap_res.stdout ~= "" then
-		unwrapped_plain = vim.split(unwrap_res.stdout:gsub("\r\n", "\n"):gsub("\n$", ""), "\n", { plain = true })
+		local unwrapped_raw = vim.split(unwrap_res.stdout:gsub("\r\n", "\n"):gsub("\n$", ""), "\n", { plain = true })
+		unwrapped_plain = M.strip_ansi_lines(unwrapped_raw)
 	end
 
 	load_snapshot(pager, raw_visual, nil, unwrapped_plain, nil)
@@ -1635,7 +1686,7 @@ function M.open()
 				if u_norm:sub(-1) == "\n" then
 					u_norm = u_norm:sub(1, -2)
 				end
-				unwrapped_plain = vim.split(u_norm, "\n", { plain = true })
+				unwrapped_plain = M.strip_ansi_lines(vim.split(u_norm, "\n", { plain = true }))
 			end
 		end
 	end

@@ -82,18 +82,17 @@ fi
 tmpfile=$(mktemp "${TMPDIR:-/tmp}/herdr-scrollback.XXXXXX")
 unwrapped_tmpfile=$(mktemp "${TMPDIR:-/tmp}/herdr-scrollback-unwrapped.XXXXXX")
 
-# Snapshot exact visual rows (`recent`) plus plain logical lines
-# (`recent-unwrapped`) before opening the overlay so the origin pane cannot
-# redraw or reflow first. The pager renders 1:1 visual rows (nowrap) and uses
-# the logical companion to detect soft-wrap boundaries for copy, hints, and `gw`.
-if ! "$herdr_bin" pane read "$pane_id" --source recent --ansi --lines "$lines" >"$tmpfile" 2>/dev/null; then
-    if ! "$herdr_bin" pane read "$pane_id" --source recent --lines "$lines" >"$tmpfile"; then
-        rm -f "$tmpfile" "$unwrapped_tmpfile"
-        exit 1
-    fi
+# Snapshot exact visual rows (`recent --ansi`) plus logical lines
+# (`recent-unwrapped --ansi`) before opening the overlay so the origin pane
+# cannot redraw or reflow first. Both reads pass `--ansi` and NEVER fall back
+# to plain-text `recent` reads, because Herdr treats non-`--ansi` `recent`
+# reads on idle fullscreen TUIs (e.g. Pi) as active wheel-harvest requests.
+if ! "$herdr_bin" pane read "$pane_id" --source recent --ansi --lines "$lines" >"$tmpfile"; then
+    rm -f "$tmpfile" "$unwrapped_tmpfile"
+    exit 1
 fi
 
-if ! "$herdr_bin" pane read "$pane_id" --source recent-unwrapped --lines "$lines" >"$unwrapped_tmpfile" 2>/dev/null; then
+if ! "$herdr_bin" pane read "$pane_id" --source recent-unwrapped --ansi --lines "$lines" >"$unwrapped_tmpfile" 2>/dev/null; then
     rm -f "$unwrapped_tmpfile"
     unwrapped_tmpfile=""
 fi

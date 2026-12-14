@@ -12,6 +12,11 @@ M.kitty_scrollback = vim.env.DOTFILES_SCROLLBACK_PAGER == "1" and vim.env.DOTFIL
 --- editing stack is dead weight and some of it actively breaks the pager UI.
 M.scrollback_pager = M.herdr_scrollback or M.kitty_scrollback
 
+--- True when nvim runs inside dotfiles' `agent-jail` sandbox, where
+--- `~/.config/nvim` and `~/.local/share/nvim` are mounted read-only while
+--- `~/.local/state/nvim` stays ephemeral tmpfs.
+M.in_agent_jail = vim.env.DOTFILES_AGENT_JAIL == "1"
+
 --- Multiplexer ownership for <C-hjkl> pane navigation and OSC 52 clipboard.
 --- A nested tmux or Herdr pane owns its splits before Kitty does.
 M.in_tmux = vim.env.TMUX ~= nil
