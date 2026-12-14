@@ -6,7 +6,7 @@ use crate::herdr::{self, HerdrProbeUpdate};
 use crate::host::HostReport;
 use crate::model::FullSnapshot;
 use crate::network::{self, MuxState, NetDevBytes, ProbeUpdate};
-use crate::upgrade::{CompiledUpgradeCatalog, load_compiled_upgrade_catalog};
+use crate::upgrade::Catalog;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -16,7 +16,7 @@ use std::time::Duration;
 
 pub(super) struct Dashboard {
     state: FullSnapshot,
-    catalog: Option<CompiledUpgradeCatalog>,
+    catalog: Option<Catalog>,
     docs: BTreeMap<String, MachineDocAvailability>,
     shared: MachineDocAvailability,
 }
@@ -33,7 +33,7 @@ impl Dashboard {
             .collect();
         Self {
             state,
-            catalog: load_compiled_upgrade_catalog(),
+            catalog: Catalog::load().ok(),
             docs,
             shared: discover_shared_network_docs(&home),
         }

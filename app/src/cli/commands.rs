@@ -561,10 +561,10 @@ pub fn cmd_agent_status(json_out: bool) -> Result<i32> {
 
 pub fn cmd_complete(kind: &str) -> Result<i32> {
     if kind == "upgrade-targets" {
-        let Some(cat) = crate::upgrade::load_compiled_upgrade_catalog() else {
+        let Ok(cat) = crate::upgrade::Catalog::load() else {
             return Ok(0);
         };
-        for (name, desc) in crate::upgrade::completion_candidates_from_catalog(&cat) {
+        for (name, desc) in cat.completions() {
             let esc_name = name.replace(':', "\\:");
             let esc_desc = desc.replace(':', "\\:");
             println!("{esc_name}:{esc_desc}");

@@ -2,9 +2,9 @@ use crate::herdr::{HerdrFederationEntry, HerdrProbeUpdate};
 use crate::model::{FullSnapshot, ThemeSpec};
 use crate::network::{InterfaceRateState, LatencySeries, NetDevBytes, ProbeUpdate};
 use crate::tui::docs::{MachineDocAvailability, MachineDocPage};
-use crate::upgrade::CompiledUpgradeCatalog;
 use crate::tui::theme::TuiTheme;
 use crate::ui::Glyphs;
+use crate::upgrade::{Catalog, Layer};
 use ratatui::layout::Rect;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -313,14 +313,14 @@ impl App {
         app
     }
 
-    pub fn update_snapshot(&mut self, snapshot: FullSnapshot, catalog: Option<CompiledUpgradeCatalog>) {
+    pub fn update_snapshot(&mut self, snapshot: FullSnapshot, catalog: Option<Catalog>) {
         let select_defaults = self.initial_hydrating && !self.user_interacted;
         self.snapshot = snapshot;
         self.machine_doc_cache.clear();
         self.rebuild_derived(select_defaults, catalog);
     }
 
-    fn rebuild_derived(&mut self, select_defaults: bool, compiled_cat: Option<CompiledUpgradeCatalog>) {
+    fn rebuild_derived(&mut self, select_defaults: bool, compiled_cat: Option<Catalog>) {
         let active_theme = self
             .snapshot
             .report
@@ -409,7 +409,7 @@ impl App {
                 .map(|m| {
                     let ver = compiled_cat
                         .as_ref()
-                        .and_then(|cat| cat.targets.iter().find(|t| t.layer == "mise" && t.id == *tool_id))
+                        .and_then(|cat| cat.targets.iter().find(|t| t.layer == Layer::Mise && t.id == *tool_id))
                         .map(|t| t.requested.as_str())
                         .unwrap_or(&m.version);
                     let ver = if ver.is_empty() { "unknown" } else { ver };
@@ -433,11 +433,9 @@ impl App {
                 upgrade_bump: b.bump,
             });
         }
-        // Append pixi + sheldon layers from compiled upgrade_catalog SSOT (reconcile.json)
-        let mut seen_pixi = std::collections::BTreeSet::new();
         if let Some(ref cat) = compiled_cat {
             for t in &cat.targets {
-                if t.layer == "pixi" && seen_pixi.insert(t.id.clone()) {
+                if t.layer == Layer::Pixi {
                     let b = prev_badges
                         .get(&("pixi", t.id.clone()))
                         .cloned()
@@ -497,9 +495,8 @@ impl App {
             });
         }
         if let Some(ref cat) = compiled_cat {
-            let mut seen_sheldon = std::collections::BTreeSet::new();
             for t in &cat.targets {
-                if t.layer == "sheldon" && seen_sheldon.insert(t.id.clone()) {
+                if t.layer == Layer::Sheldon {
                     let b = prev_badges
                         .get(&("sheldon", t.id.clone()))
                         .cloned()

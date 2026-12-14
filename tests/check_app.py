@@ -611,7 +611,11 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
                 assert "alma-server:" in fast_res.stdout, fast_res.stdout
 
     # Never invent upgrade targets from locally installed tools when the catalog is unavailable.
-    for raw in ("{}", '{"upgrade_catalog":{"schema_version":2,"targets":[{"id":"old","layer":"mise"}]}}'):
+    for raw in (
+        "{}", '{"upgrade_catalog":{"schema_version":2,"targets":[],"groups":{}}}',
+        '{"upgrade_catalog":{"schema_version":1,"targets":[{"id":"old","layer":"mise"}],"groups":{}}}',
+        '{"upgrade_catalog":{"schema_version":1,"targets":[],"groups":{"bad":{"members":["unknown"]}}}}',
+    ):
         rec_file.write_text(raw, encoding="utf-8")
         invalid = subprocess.run(
             [*CMD, "__complete", "upgrade-targets"], env={**test_env, "XDG_CONFIG_HOME": str(prof_xdg)},
@@ -629,8 +633,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
                 "upgrade_catalog": {
                     "schema_version": 1,
                     "targets": [
-                        {"layer": "mise", "id": "dup", "kind": "cli", "description": "mise: tool"},
-                        {"layer": "pixi", "id": "dup", "kind": "env", "description": "pixi: env"},
+                        {"layer": "mise", "id": "dup", "backend_id": "dup", "policy": "latest", "kind": "cli", "description": "mise: tool"},
+                        {"layer": "pixi", "id": "dup", "backend_id": "dup", "policy": "latest", "kind": "env", "description": "pixi: env"},
                     ],
                     "groups": {},
                 }
