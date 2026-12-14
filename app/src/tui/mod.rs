@@ -2181,7 +2181,7 @@ mod tests {
 
         // Applying an async upgrade probe paints live badges and enables `outdated` filtering.
         app.apply_upgrade_probe_update(UpgradeProbeUpdate {
-            items: vec![crate::upgrade::PlanItemDto {
+            items: vec![crate::upgrade::Item {
                 key: "mise:ripgrep".to_string(),
                 layer: "mise".to_string(),
                 id: "ripgrep".to_string(),
@@ -2194,6 +2194,7 @@ mod tests {
                 release_url: None,
                 note: None,
                 default_selected: true,
+                ..Default::default()
             }],
             summary: "1 upgrade(s) available".to_string(),
         });

@@ -1,0 +1,176 @@
+//! Construct child environments without changing the caller or its proxy settings.
+use crate::doctor::{home_dir, which, xdg_data_home};
+use crate::process::capture_output;
+use anyhow::{Result, ensure};
+use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+use std::{env, thread};
+
+pub fn setting(key: &str) -> Option<String> {
+    env::var(key).ok().filter(|s| !s.trim().is_empty())
+}
+
+pub fn pixi_home() -> PathBuf {
+    setting("PIXI_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".pixi"))
+}
+
+fn tool_path() -> OsString {
+    let home = home_dir();
+    let data = xdg_data_home(&home);
+    let pnpm = setting("PNPM_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data.join("pnpm"));
+    let mut paths = vec![
+        home.join(".local/bin"),
+        data.join("mise/shims"),
+        pixi_home().join("bin"),
+        home.join(".cargo/bin"),
+        pnpm,
+    ];
+    let current = env::var_os("PATH").unwrap_or_default();
+    for dir in env::split_paths(&current) {
+        if !dir.as_os_str().is_empty() && !paths.contains(&dir) {
+            paths.push(dir);
+        }
+    }
+    env::join_paths(paths).unwrap_or(current)
+}
+
+fn executable(p: &Path) -> bool {
+    p.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+pub fn find(name: &str) -> Option<PathBuf> {
+    if matches!(name, "dotfiles-reconcile" | "dotfiles-fetch") {
+        let path = home_dir().join(".local/libexec/dotfiles").join(name);
+        if executable(&path) {
+            return Some(path);
+        }
+    }
+    env::split_paths(&tool_path())
+        .map(|p| p.join(name))
+        .find(|p| executable(p))
+}
+
+pub fn command(name: &str, batch: bool) -> Command {
+    let mut cmd = Command::new(find(name).unwrap_or_else(|| name.into()));
+    cmd.env("PATH", tool_path())
+        .env("DOTFILES_INTERACTIVE_PROGRESS", "1");
+    if batch {
+        cmd.env("DOTFILES_UPGRADE_BATCH", "1");
+    } else {
+        cmd.env_remove("DOTFILES_UPGRADE_BATCH");
+    }
+    cmd
+}
+
+pub struct Output {
+    pub code: i32,
+    pub out: String,
+    pub err: String,
+}
+impl Output {
+    pub fn tail(&self) -> String {
+        let lines = self
+            .err
+            .lines()
+            .chain(self.out.lines())
+            .filter(|s| !s.trim().is_empty())
+            .collect::<Vec<_>>();
+        lines[lines.len().saturating_sub(12)..].join("\n")
+    }
+    pub fn checked(self) -> Result<String> {
+        let msg = self.tail();
+        ensure!(
+            self.code == 0,
+            "{}",
+            if msg.is_empty() {
+                format!("command exited {}", self.code)
+            } else {
+                msg
+            }
+        );
+        Ok(self.out)
+    }
+}
+
+pub fn run(cmd: &mut Command, seconds: u64, verbose: bool) -> Output {
+    let (code, out, err) = capture_output(cmd, Duration::from_secs(seconds), verbose)
+        .unwrap_or_else(|| {
+            (
+                124,
+                String::new(),
+                format!(
+                    "{} failed to start or timed out",
+                    cmd.get_program().to_string_lossy()
+                ),
+            )
+        });
+    Output { code, out, err }
+}
+
+pub fn proxy_warning() -> Option<String> {
+    if setting("DOTFILES_UPGRADE_SKIP_PROXY_CHECK").as_deref() == Some("1") {
+        return None;
+    }
+    let vars = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ]
+    .into_iter()
+    .filter(|k| setting(k).is_some())
+    .take(2)
+    .collect::<Vec<_>>();
+    let route = which("sbc")
+        .and_then(|p| {
+            let result = run(Command::new(p).arg("route"), 2, false);
+            (result.code == 0).then_some(if result.out.is_empty() {
+                result.err
+            } else {
+                result.out
+            })
+        })
+        .unwrap_or_default();
+    if !route.is_empty()
+        && !["ai-only", "gfw-proxy", "direct", "off"]
+            .iter()
+            .any(|s| route.to_lowercase().contains(s))
+    {
+        return Some(format!(
+            "metered proxy route detected (`sbc route`: {}); switch to `ai-only`/`gfw-proxy` or unset proxy vars before large downloads",
+            route.lines().next()?
+        ));
+    }
+    let hint = if route.is_empty() {
+        "verify route is unmetered before large downloads"
+    } else {
+        "unset proxy vars before large downloads if routed through a metered proxy"
+    };
+    (!vars.is_empty()).then(|| format!("shell proxy env active ({}); {hint}", vars.join(", ")))
+}
+
+/// Bounded concurrency, deterministic output ordering.
+pub fn parallel<T: Sync, U: Send>(input: &[T], limit: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    input
+        .chunks(limit)
+        .flat_map(|chunk| {
+            thread::scope(|scope| {
+                let workers: Vec<_> = chunk.iter().map(|value| scope.spawn(|| f(value))).collect();
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().expect("probe worker"))
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect()
+}

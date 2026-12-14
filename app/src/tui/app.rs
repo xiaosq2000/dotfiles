@@ -123,7 +123,7 @@ pub struct ToolchainRow {
 
 #[derive(Debug, Clone)]
 pub struct UpgradeProbeUpdate {
-    pub items: Vec<crate::upgrade::PlanItemDto>,
+    pub items: Vec<crate::upgrade::Item>,
     pub summary: String,
 }
 
@@ -765,7 +765,7 @@ impl App {
     }
 
     pub fn apply_upgrade_probe_update(&mut self, upd: UpgradeProbeUpdate) {
-        let by_key: BTreeMap<(&str, &str), &crate::upgrade::PlanItemDto> = upd
+        let by_key: BTreeMap<(&str, &str), &crate::upgrade::Item> = upd
             .items
             .iter()
             .map(|it| ((it.layer.as_str(), it.id.as_str()), it))

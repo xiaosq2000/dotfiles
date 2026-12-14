@@ -1,38 +1,24 @@
 #!/usr/bin/env python3
-"""Comprehensive adversarial verification suite for the modular `upgrade/` engine and CLI."""
+"""Offline upgrade integration: real CLI, local Git origins and instrumented backends."""
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
-from pathlib import Path
-import shutil
+import pty
+import select
 import stat
+import struct
 import subprocess
-import sys
 import tempfile
+import termios
+import time
+from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-LIBEXEC = ROOT / "dot_local/libexec/dotfiles"
-SCRIPT = LIBEXEC / "executable_upgrade-toolchain.py"
-if str(LIBEXEC) not in sys.path:
-    sys.path.insert(0, str(LIBEXEC))
+from app_binary import find_app
 
-from upgrade.adapters.pixi import parse_pixi_search_output  # noqa: E402
-from upgrade.adapters.sheldon import apply_sheldon  # noqa: E402
-from upgrade.cache import cache_path, invalidate_cache, save_cached_probes, state_fingerprint  # noqa: E402
-from upgrade.catalog import load_catalog, resolve_filters  # noqa: E402
-from upgrade.model import (  # noqa: E402
-    ApprovedOp,
-    LayerProbe,
-    classify_bump,
-    compare_versions,
-    diff_snapshots,
-    format_age,
-    is_newer_version,
-    parse_human_size,
-)
-from upgrade.runner import upgrade_lock  # noqa: E402
+CMD = [str(Path(find_app()).resolve()), "upgrade"]
 
 
 def _write_exec(path: Path, body: str) -> None:
@@ -54,11 +40,27 @@ def _git_env() -> dict[str, str]:
 def _push_commit(work: Path, msg: str, content: str) -> str:
     env = _git_env()
     (work / "plugin.zsh").write_text(content, encoding="utf-8")
-    subprocess.run(["git", "-C", str(work), "add", "."], check=True, capture_output=True, env=env)
-    subprocess.run(["git", "-C", str(work), "commit", "-m", msg], check=True, capture_output=True, env=env)
-    subprocess.run(["git", "-C", str(work), "push", "origin", "main"], check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "-C", str(work), "add", "."], check=True, capture_output=True, env=env
+    )
+    subprocess.run(
+        ["git", "-C", str(work), "commit", "-m", msg],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    subprocess.run(
+        ["git", "-C", str(work), "push", "origin", "main"],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
     return subprocess.run(
-        ["git", "-C", str(work), "rev-parse", "HEAD"], check=True, capture_output=True, text=True, env=env
+        ["git", "-C", str(work), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
     ).stdout.strip()
 
 
@@ -70,19 +72,55 @@ def _make_git_plugin(
     work = base / f"work-{name}"
     local = base / "sheldon-repos" / name
     env = _git_env()
-    subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True, env=env)
-    subprocess.run(["git", "clone", str(origin), str(work)], check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "init", "--bare", "-b", "main", str(origin)],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    subprocess.run(
+        ["git", "clone", str(origin), str(work)],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
     (work / "plugin.zsh").write_text("# v1\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(work), "add", "."], check=True, capture_output=True, env=env)
-    subprocess.run(["git", "-C", str(work), "commit", "-m", "v1"], check=True, capture_output=True, env=env)
-    subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "-C", str(work), "add", "."], check=True, capture_output=True, env=env
+    )
+    subprocess.run(
+        ["git", "-C", str(work), "commit", "-m", "v1"],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
+    subprocess.run(
+        ["git", "-C", str(work), "push", "-u", "origin", "main"],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
     sha1 = subprocess.run(
-        ["git", "-C", str(work), "rev-parse", "HEAD"], check=True, capture_output=True, text=True, env=env
+        ["git", "-C", str(work), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
     ).stdout.strip()
 
-    subprocess.run(["git", "clone", str(origin), str(local)], check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "clone", str(origin), str(local)],
+        check=True,
+        capture_output=True,
+        env=env,
+    )
     if detached:
-        subprocess.run(["git", "-C", str(local), "checkout", "--detach", sha1], check=True, capture_output=True, env=env)
+        subprocess.run(
+            ["git", "-C", str(local), "checkout", "--detach", sha1],
+            check=True,
+            capture_output=True,
+            env=env,
+        )
 
     sha2 = _push_commit(work, "v2", "# v2\n") if advance_origin else sha1
     return origin, work, local, sha1, sha2
@@ -108,8 +146,12 @@ def _make_sandbox(
         d.mkdir(parents=True, exist_ok=True)
 
     # Create two real local sheldon git plugins (alpha + beta)
-    _, alpha_work, alpha_dir, _, _ = _make_git_plugin(tmp, "alpha", detached=detached_sheldon, advance_origin=True)
-    _, beta_work, beta_dir, _, _ = _make_git_plugin(tmp, "beta", detached=False, advance_origin=beta_advance)
+    _, alpha_work, alpha_dir, _, _ = _make_git_plugin(
+        tmp, "alpha", detached=detached_sheldon, advance_origin=True
+    )
+    _, beta_work, beta_dir, _, _ = _make_git_plugin(
+        tmp, "beta", detached=False, advance_origin=beta_advance
+    )
 
     sheldon_lock = data_dir / "sheldon/plugins.lock"
     sheldon_lock.parent.mkdir(parents=True, exist_ok=True)
@@ -244,16 +286,38 @@ def _make_sandbox(
                 },
             ],
             "groups": {
-                "mise": {"description": "All mise items", "members": ["mise:gh", "mise:stylua", "mise:dotfiles", "mise:sheldon"]},
-                "pixi": {"description": "All pixi items", "members": ["pixi:mise", "pixi:ffmpeg", "pixi:git-tool"]},
-                "fetch": {"description": "All fetch items", "members": ["fetch:kitty", "fetch:fira"]},
-                "sheldon": {"description": "All sheldon items", "members": ["sheldon:alpha", "sheldon:beta"]},
+                "mise": {
+                    "description": "All mise items",
+                    "members": [
+                        "mise:gh",
+                        "mise:stylua",
+                        "mise:dotfiles",
+                        "mise:sheldon",
+                    ],
+                },
+                "pixi": {
+                    "description": "All pixi items",
+                    "members": ["pixi:mise", "pixi:ffmpeg", "pixi:git-tool"],
+                },
+                "fetch": {
+                    "description": "All fetch items",
+                    "members": ["fetch:kitty", "fetch:fira"],
+                },
+                "sheldon": {
+                    "description": "All sheldon items",
+                    "members": ["sheldon:alpha", "sheldon:beta"],
+                },
                 "fonts": {"description": "Fonts", "members": ["fetch:fira"]},
-                "agents": {"description": "Agents", "members": ["mise:gh", "fetch:kitty"]},
+                "agents": {
+                    "description": "Agents",
+                    "members": ["mise:gh", "fetch:kitty"],
+                },
             },
         },
     }
-    (cfg_dir / "reconcile.json").write_text(json.dumps(reconcile_cfg, indent=2), encoding="utf-8")
+    (cfg_dir / "reconcile.json").write_text(
+        json.dumps(reconcile_cfg, indent=2), encoding="utf-8"
+    )
 
     # Initial fetch lock
     lock_file = state_dir / "downloads.lock.json"
@@ -339,6 +403,8 @@ if args and args[0] == "outdated":
     sys.exit(0)
 
 if args and args[0] == "upgrade":
+    if os.environ.get("TEST_MISE_APPLY_FAIL"):
+        sys.exit(1)
     targets = [a for a in args[1:] if not a.startswith("-")]
     for t in targets:
         if t == "aqua:cli/cli":
@@ -358,7 +424,14 @@ sys.exit(0)
     # Fake pixi
     pixi_state = tmp / "pixi_versions.json"
     pixi_state.write_text(
-        json.dumps({"mise": "2026.1.0", "ffmpeg": "7.0.0", "git-tool": "0.1.0", "stray-env": "1.0.0"}),
+        json.dumps(
+            {
+                "mise": "2026.1.0",
+                "ffmpeg": "7.0.0",
+                "git-tool": "0.1.0",
+                "stray-env": "1.0.0",
+            }
+        ),
         encoding="utf-8",
     )
     _write_exec(
@@ -623,12 +696,18 @@ sys.exit(0)
 def _read_log(log_file: Path) -> list[dict]:
     if not log_file.is_file():
         return []
-    return [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [
+        json.loads(line)
+        for line in log_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
 
 
-def _run(args: list[str], env: dict[str, str], stdin_text: str = "") -> subprocess.CompletedProcess[str]:
+def _run(
+    args: list[str], env: dict[str, str], stdin_text: str = ""
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, str(SCRIPT)] + args,
+        CMD + args,
         env=env,
         input=stdin_text,
         text=True,
@@ -637,110 +716,141 @@ def _run(args: list[str], env: dict[str, str], stdin_text: str = "") -> subproce
     )
 
 
+def _picker(env, args, keys, before_approval=None):
+    master_fd, slave_fd = pty.openpty()
+    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+    saved_lflag = termios.tcgetattr(slave_fd)[3]
+    assert (saved_lflag & termios.ICANON) and (saved_lflag & termios.ECHO)
+    try:
+        env_use = {**env, "TERM": "xterm-256color"}
+        proc = subprocess.Popen(
+            [*CMD, "-i", "--no-doctor", *args],
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            env=env_use,
+            close_fds=True,
+        )
+        captured = bytearray()
+        deadline = time.monotonic() + 8.0
+        answered_dsr = False
+        sent_key = False
+        while time.monotonic() < deadline:
+            rlist, _, _ = select.select([master_fd], [], [], 0.05)
+            if rlist:
+                try:
+                    chunk = os.read(master_fd, 4096)
+                    if not chunk:
+                        break
+                    captured.extend(chunk)
+                except OSError:
+                    break
+            if not answered_dsr and b"\x1b[6n" in captured:
+                os.write(master_fd, b"\x1b[10;1R")
+                answered_dsr = True
+            if not sent_key and b"Select upgrades" in captured:
+                if before_approval:
+                    before_approval()
+                os.write(master_fd, keys)
+                sent_key = True
+            if proc.poll() is not None:
+                break
+        rc = proc.wait(timeout=5)
+        after_lflag = termios.tcgetattr(slave_fd)[3]
+        assert (after_lflag & termios.ICANON) and (after_lflag & termios.ECHO), (
+            "PTY termios ICANON/ECHO not restored after Ratatui exit!"
+        )
+        assert answered_dsr and sent_key, captured
+        return rc, captured.decode(errors="replace")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for fd in (slave_fd, master_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def test_release_credentials_stay_on_official_api() -> None:
-    from http.client import HTTPMessage
-    import io
-    from unittest.mock import patch
-    import urllib.request
-
-    from upgrade.adapters.mise import _enrich_github_release
-    from upgrade.changelog import _fetch_github_release_body
-    from upgrade.model import PlanItem
-
-    requests = []
-
-    def respond(req, **_kwargs):
-        requests.append(req)
-        return io.BytesIO(b'{"name":"test","body":"notes","published_at":"2026-01-01"}')
-
-    endpoints = (
-        ("https://api.github.com", True),
-        ("https://api.github.com:443", True),
-        ("http://api.github.com", False),
-        ("https://api.github.com:8443", False),
-        ("https://api.github.com.example.org", False),
-        ("http://127.0.0.1:8080", False),
-    )
-    with patch("urllib.request.urlopen", respond):
-        for base, trusted in endpoints:
-            env = {"DOTFILES_GITHUB_API": base, "GH_TOKEN": "fixture", "DOTFILES_UPGRADE_GITHUB_API": "on"}
-            requests.clear()
-            item = PlanItem("mise", "test", "github:example/tool", "1", "2")
-            _enrich_github_release(item, env)
-            assert item.published_at == "2026-01-01"
-            assert _fetch_github_release_body("example/tool", "2", env) == ("test", "notes")
+    with tempfile.TemporaryDirectory() as td:
+        env, _, _ = _make_sandbox(Path(td))
+        log = Path(td) / "requests"
+        _write_exec(
+            Path(env["HOME"]) / ".local/bin/curl",
+            f"""#!/usr/bin/env python3
+import json, os, sys
+assert sys.argv[1] == "-q" and "--location" not in sys.argv and "-L" not in sys.argv
+assert "GH_TOKEN" not in os.environ and "GITHUB_TOKEN" not in os.environ
+assert "fixture" not in str(sys.argv)
+with open({str(log)!r}, "a") as out:
+    print(json.dumps([sys.argv[-1], sys.stdin.read().strip()]), file=out)
+print(json.dumps({{"name": "test", "body": "notes", "published_at": "2026-01-01"}}))
+""",
+        )
+        for base, trusted in (
+            ("https://api.github.com", True),
+            ("https://api.github.com:443", True),
+            ("http://api.github.com", False),
+            ("https://api.github.com:8443", False),
+            ("https://api.github.com.example.org", False),
+            ("http://127.0.0.1:8080", False),
+        ):
+            log.unlink(missing_ok=True)
+            settings = env | {
+                "DOTFILES_GITHUB_API": base,
+                "GH_TOKEN": "fixture",
+                "DOTFILES_UPGRADE_GITHUB_API": "on",
+            }
+            result = _run(["--refresh", "--changelog", "gh", "--json"], settings)
+            assert json.loads(result.stdout)["body"] == "notes", result
+            requests = [json.loads(line) for line in log.read_text().splitlines()]
             assert len(requests) == 2
-            for req in requests:
-                assert req.get_header("Authorization") == ("Bearer fixture" if trusted else None), base
-                redirect = urllib.request.HTTPRedirectHandler().redirect_request(
-                    req, io.BytesIO(), 302, "redirect", HTTPMessage(), "https://example.org/elsewhere"
+            for url, header in requests:
+                assert url.startswith(base + "/repos/cli/cli/releases/tags/")
+                assert header == ("Authorization: Bearer fixture" if trusted else ""), (
+                    base
                 )
-                assert redirect and not redirect.has_header("Authorization"), base
-
-
-def test_unit_helpers() -> None:
-    assert is_newer_version("1.0.0-rc.9", "1.0.0-rc.10")
-    assert is_newer_version("1.0.0-rc.1", "1.0.0")
-    assert not is_newer_version("1.0.0", "1.0.0-rc.1")
-    assert compare_versions("2.0", "2.0") == 0
-    assert classify_bump("1.2.3", "2.0.0") == "major"
-    assert classify_bump("1.2.3", "1.3.0") == "minor"
-    assert classify_bump("1.2.3", "1.2.4") == "patch"
-    assert classify_bump("abcdef1", "1234567") == "git"
-    assert parse_human_size("67.7 MiB") == round(67.7 * 1024 * 1024)
-    assert format_age("2020-01-01T00:00:00Z") is not None
-    assert diff_snapshots(None, {"a": "1"}) is None
-    assert diff_snapshots({"a": "1"}, None) is None
-    parsed = parse_pixi_search_output(
-        "Package   git\nVersion   2.48.0\nSize      10 MiB\n\nOther Versions (12)\nVersion   Build\n1.0.0     h0\n"
-    )
-    assert parsed["version"] == "2.48.0", parsed
-    assert parsed["size_bytes"] == 10 * 1024 * 1024, parsed
 
 
 def test_catalog_and_authoritative_bounds() -> None:
-    """P0 (#4): Authoritative compiled catalog strictly bounds scope (empty container & stray lock plugins)."""
     with tempfile.TemporaryDirectory() as td:
         env, log_file, paths = _make_sandbox(Path(td))
-        cat = load_catalog(env)
-        assert cat.source == str(paths["reconcile_json"])
-        assert cat.mise_release_age == "1d"
+        catalog = json.loads(_run(["--list-targets", "--json"], env).stdout)
+        assert catalog["catalog_source"] == str(paths["reconcile_json"])
+        assert catalog["mise_release_age"] == "1d"
+        assert not log_file.exists()
 
-        # Bare `mise` -> pixi:mise with @mise hint
-        f1 = resolve_filters(["mise"], [], None, cat)
-        assert f1.layers == ["pixi"] and f1.include["pixi"] == {"mise"}
-        assert any("@mise" in n for n in f1.notices), f1.notices
+        def probe(*args):
+            result = _run([*args, "-n", "--json"], env)
+            assert result.returncode == 0, result.stderr
+            return json.loads(result.stdout)
 
-        # @agents + -x kitty
-        f2 = resolve_filters(["@agents"], ["kitty"], None, cat)
-        assert f2.layers == ["mise"] and f2.include["mise"] == {"gh"}
-
-        # Aliases (`ffprobe` -> pixi:ffmpeg, `kitten` -> fetch:kitty)
-        f3 = resolve_filters(["ffprobe", "kitten"], [], None, cat)
-        assert f3.include == {"pixi": {"ffmpeg"}, "fetch": {"kitty"}}
-
-        # Unknown target suggests close match
-        try:
-            resolve_filters(["kittyy"], [], None, cat)
-            raise AssertionError("expected ValueError")
-        except ValueError as exc:
-            assert "kitty" in str(exc)
+        bare = probe("mise")["filter"]
+        assert bare["layers"] == ["pixi"] and any("@mise" in n for n in bare["notices"])
+        assert probe("@agents", "-x", "kitty")["filter"]["layers"] == ["mise"]
+        aliases = probe("ffprobe", "kitten")["probes"]
+        assert {i["key"] for p in aliases.values() for i in p["items"]} == {
+            "pixi:ffmpeg",
+            "fetch:kitty",
+        }
+        assert "kitty" in _run(["kittyy", "-n"], env).stderr
 
         # Stray lock-only sheldon plugin (`beta` in plugins.lock, NOT in compiled catalog) MUST NOT be enrolled!
         rec = json.loads(paths["reconcile_json"].read_text())
         rec["upgrade_catalog"]["targets"] = [
-            t for t in rec["upgrade_catalog"]["targets"] if not (t["layer"] == "sheldon" and t["id"] == "beta")
+            t
+            for t in rec["upgrade_catalog"]["targets"]
+            if not (t["layer"] == "sheldon" and t["id"] == "beta")
         ]
         rec["upgrade_catalog"]["groups"]["sheldon"]["members"] = ["sheldon:alpha"]
         paths["reconcile_json"].write_text(json.dumps(rec))
-        cat_trimmed = load_catalog(env)
-        assert ("sheldon", "beta") not in cat_trimmed.entries
-        # `--only sheldon -x @sheldon` MUST exclude all sheldon targets (beta never leaks!)
-        try:
-            resolve_filters([], ["@sheldon"], ["sheldon"], cat_trimmed)
-            raise AssertionError("expected ValueError: all targets excluded")
-        except ValueError as exc:
-            assert "excluded" in str(exc)
+        assert [
+            it["id"] for it in probe("--only", "sheldon")["probes"]["sheldon"]["items"]
+        ] == ["alpha"]
+        excluded = _run(["--only", "sheldon", "-x", "@sheldon", "-n"], env)
+        assert excluded.returncode == 2 and "excluded" in excluded.stderr
 
         # Empty authoritative catalog (e.g. `container`) with populated backends -> 0 updates, 0 mutations!
         rec["upgrade_catalog"]["targets"] = []
@@ -752,7 +862,9 @@ def test_catalog_and_authoritative_bounds() -> None:
         empty_data = json.loads(empty_res.stdout)
         assert empty_data["status"] == "noop"
         assert empty_data["results"] == []
-        assert _read_log(log_file) == [], f"empty container catalog must not touch backends: {_read_log(log_file)}"
+        assert _read_log(log_file) == [], (
+            f"empty container catalog must not touch backends: {_read_log(log_file)}"
+        )
 
 
 def test_cli_validation_and_option_terminator() -> None:
@@ -777,31 +889,48 @@ def test_cli_validation_and_option_terminator() -> None:
         assert "agents" in json.loads(lt.stdout)["groups"]
 
 
-def test_cooldown_partitioning_and_production_reconcile_contract() -> None:
-    """P0 + P1 (#7): cooldown batch isolation + strict production `--trigger upgrade --layers` contract."""
+def test_picker_approval_and_production_reconcile_contract() -> None:
     with tempfile.TemporaryDirectory() as td:
         env, log_file, _ = _make_sandbox(Path(td))
-        cmds = json.dumps({"cmd": "apply", "keys": ["mise:gh", "mise:stylua"]}) + "\n"
-        res = _run(["--only", "mise", "--protocol", "ndjson", "--no-doctor"], env, stdin_text=cmds)
-        assert res.returncode == 0, res.stderr
-        events = [json.loads(ln) for ln in res.stdout.splitlines() if ln.strip()]
-        assert any(e["event"] == "finished" and e["exit_code"] == 0 for e in events), events
+        for cancel in (b"q", b"\x03"):
+            assert _picker(env, ["--only", "mise"], cancel)[0] == 0
+        assert not any(e["argv"][:1] == ["upgrade"] for e in _read_log(log_file))
+        rc, out = _picker(env, ["--only", "mise"], b"c\r")
+        assert rc == 0, out
 
         logs = _read_log(log_file)
-        mise_upgrades = [e for e in logs if e["tool"] == "mise" and e["argv"][:1] == ["upgrade"]]
-        assert len(mise_upgrades) == 2, f"expected 2 partitioned mise upgrades, got {mise_upgrades}"
-        normal_call = [c for c in mise_upgrades if "aqua:cli/cli" in c["argv"]][0]
-        cd_call = [c for c in mise_upgrades if "aqua:JohnnyMorganz/StyLua" in c["argv"]][0]
-        assert normal_call["age"] != "0", f"normal call leaked cooldown bypass: {normal_call}"
-        assert cd_call["age"] == "0", f"cooldown call missing MISE_MINIMUM_RELEASE_AGE=0: {cd_call}"
+        mise_upgrades = [
+            e for e in logs if e["tool"] == "mise" and e["argv"][:1] == ["upgrade"]
+        ]
+        assert len(mise_upgrades) == 2, (
+            f"expected 2 partitioned mise upgrades, got {mise_upgrades}"
+        )
+        normal_call = next(c for c in mise_upgrades if "aqua:cli/cli" in c["argv"])
+        cd_call = next(
+            c for c in mise_upgrades if "aqua:JohnnyMorganz/StyLua" in c["argv"]
+        )
+        assert normal_call["age"] != "0", (
+            f"normal call leaked cooldown bypass: {normal_call}"
+        )
+        assert cd_call["age"] == "0", (
+            f"cooldown call missing MISE_MINIMUM_RELEASE_AGE=0: {cd_call}"
+        )
         assert normal_call["batch"] == "1" and cd_call["batch"] == "1"
 
         # Verify strict production `dotfiles-reconcile --trigger upgrade --layers mise --json`
         rec_calls = [e for e in logs if e["tool"] == "dotfiles-reconcile"]
         assert len(rec_calls) == 1
-        assert rec_calls[0]["argv"] == ["--trigger", "upgrade", "--layers", "mise", "--json"], rec_calls
+        assert rec_calls[0]["argv"] == [
+            "--trigger",
+            "upgrade",
+            "--layers",
+            "mise",
+            "--json",
+        ], rec_calls
         assert rec_calls[0]["batch"] is None
-        assert not (Path(env["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json").exists()
+        assert not (
+            Path(env["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json"
+        ).exists()
 
 
 def test_pixi_fallback_preserves_exclusions_and_rolling_opt_in() -> None:
@@ -809,100 +938,94 @@ def test_pixi_fallback_preserves_exclusions_and_rolling_opt_in() -> None:
     with tempfile.TemporaryDirectory() as td:
         env, log_file, _ = _make_sandbox(Path(td), pixi_fail_json=True)
         # Ordinary --yes with -x ffmpeg: MUST update ONLY `mise`, NEVER `ffmpeg` or `git-tool`!
-        res = _run(["--only", "pixi", "-x", "ffmpeg", "--yes", "--no-doctor", "--json"], env)
+        res = _run(
+            ["--only", "pixi", "-x", "ffmpeg", "--yes", "--no-doctor", "--json"], env
+        )
         assert res.returncode == 0, res.stderr
         data = json.loads(res.stdout)
         pixi_items = {it["id"]: it for it in data["probes"]["pixi"]["items"]}
         assert set(pixi_items) == {"mise", "git-tool"}, pixi_items
         assert pixi_items["mise"]["default_selected"] is True
-        assert pixi_items["git-tool"]["status"] == "rolling" and pixi_items["git-tool"]["default_selected"] is False
+        assert (
+            pixi_items["git-tool"]["status"] == "rolling"
+            and pixi_items["git-tool"]["default_selected"] is False
+        )
 
-        updates = [e for e in _read_log(log_file) if e["tool"] == "pixi" and e["argv"][:2] == ["global", "update"]]
-        assert len(updates) == 1 and updates[0]["argv"] == ["global", "update", "mise"], updates
+        updates = [
+            e
+            for e in _read_log(log_file)
+            if e["tool"] == "pixi" and e["argv"][:2] == ["global", "update"]
+        ]
+        assert len(updates) == 1 and updates[0]["argv"] == [
+            "global",
+            "update",
+            "mise",
+        ], updates
 
         # With --check-rolling, git-tool IS selected
         log_file.unlink(missing_ok=True)
-        res2 = _run(["--only", "pixi", "-x", "ffmpeg", "--check-rolling", "--refresh", "--yes", "--no-doctor", "--json"], env)
+        res2 = _run(
+            [
+                "--only",
+                "pixi",
+                "-x",
+                "ffmpeg",
+                "--check-rolling",
+                "--refresh",
+                "--yes",
+                "--no-doctor",
+                "--json",
+            ],
+            env,
+        )
         assert res2.returncode == 0, res2.stderr
-        updates2 = [e for e in _read_log(log_file) if e["tool"] == "pixi" and e["argv"][:2] == ["global", "update"]]
+        updates2 = [
+            e
+            for e in _read_log(log_file)
+            if e["tool"] == "pixi" and e["argv"][:2] == ["global", "update"]
+        ]
         assert updates2[0]["argv"] == ["global", "update", "git-tool", "mise"], updates2
 
 
 def test_sheldon_never_widens_and_pins_planned_commit() -> None:
-    """P0 (#3) & P1 (#6): Sheldon never calls `lock --update`, works on detached HEAD, refuses stale commits."""
     with tempfile.TemporaryDirectory() as td:
-        tmp = Path(td)
-        # alpha has v2 waiting (detached HEAD); beta starts up-to-date!
-        env, log_file, paths = _make_sandbox(tmp, detached_sheldon=True, beta_advance=False)
-
-        # Start NDJSON session on UNFILTERED `--only sheldon`: probe sees ONLY alpha outdated.
-        # Now push a brand-new commit to beta BEFORE approving alpha!
-        # Even though alpha == 100% of probed outdated items, beta MUST NOT be updated!
-        proc = subprocess.Popen(
-            [sys.executable, str(SCRIPT), "--only", "sheldon", "--protocol", "ndjson", "--no-doctor"],
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+        env, log_file, paths = _make_sandbox(
+            Path(td), detached_sheldon=True, beta_advance=False
         )
-        assert proc.stdin and proc.stdout
-        plan_event = None
-        for line in proc.stdout:
-            ev = json.loads(line)
-            if ev["event"] == "plan_ready":
-                plan_event = ev
-                break
-        assert plan_event is not None and [it["id"] for it in plan_event["items"]] == ["alpha"], plan_event
 
-        beta_before = subprocess.check_output(["git", "-C", str(paths["beta_dir"]), "rev-parse", "HEAD"], text=True).strip()
-        _push_commit(paths["beta_work"], "v2-unapproved", "# unapproved\n")
+        def head(name):
+            return subprocess.check_output(
+                ["git", "-C", paths[name], "rev-parse", "HEAD"], text=True
+            ).strip()
 
-        proc.stdin.write(json.dumps({"cmd": "apply", "keys": ["sheldon:alpha"]}) + "\n")
-        proc.stdin.flush()
-        proc.stdin.close()
-        out_rest = proc.stdout.read()
-        rc = proc.wait(timeout=15)
-        assert rc == 0, out_rest
-
-        beta_after = subprocess.check_output(["git", "-C", str(paths["beta_dir"]), "rev-parse", "HEAD"], text=True).strip()
-        assert beta_after == beta_before, "unapproved beta was modified by whole-layer sheldon update!"
-        sh_calls = [e["argv"] for e in _read_log(log_file) if e["tool"] == "sheldon"]
-        assert sh_calls == [["--non-interactive", "lock"]], sh_calls
-
-        # Stale plan test (#6): probe beta (now at v2), then push v3 to beta's origin BEFORE applying v2 -> MUST REFUSE!
-        proc2 = subprocess.Popen(
-            [sys.executable, str(SCRIPT), "sheldon:beta", "--refresh", "--protocol", "ndjson", "--no-doctor"],
-            env=env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+        beta_before = head("beta_dir")
+        rc, out = _picker(
+            env,
+            ["--only", "sheldon"],
+            b"\r",
+            lambda: _push_commit(paths["beta_work"], "v2-unapproved", "# unapproved\n"),
         )
-        assert proc2.stdin and proc2.stdout
-        for line in proc2.stdout:
-            if json.loads(line)["event"] == "plan_ready":
-                break
-        _push_commit(paths["beta_work"], "v3-stale", "# stale\n")
-        proc2.stdin.write(json.dumps({"cmd": "apply", "keys": ["sheldon:beta"]}) + "\n")
-        proc2.stdin.flush()
-        proc2.stdin.close()
-        evs2 = [json.loads(ln) for ln in proc2.stdout.read().splitlines() if ln.strip()]
-        rc2 = proc2.wait(timeout=15)
-        assert rc2 == 1, evs2
-        assert any("stale plan" in e.get("error_output", "") for e in evs2 if e["event"] == "layer_done"), evs2
-        assert (
-            subprocess.check_output(["git", "-C", str(paths["beta_dir"]), "rev-parse", "HEAD"], text=True).strip()
-            == beta_before
-        ), "stale plan silently advanced beta!"
+        assert rc == 0 and head("alpha_dir") == head("alpha_work"), out
+        assert head("beta_dir") == beta_before
+        assert [e["argv"] for e in _read_log(log_file) if e["tool"] == "sheldon"] == [
+            ["--non-interactive", "lock"]
+        ]
 
-        # Missing checkout refuses unscoped `sheldon lock --update`
-        shutil.rmtree(paths["beta_dir"])
-        cat = load_catalog(env)
+        rc, out = _picker(
+            env,
+            ["sheldon:beta", "--refresh"],
+            b"\r",
+            lambda: _push_commit(paths["beta_work"], "v3-stale", "# stale\n"),
+        )
+        assert rc == 1 and "stale plan" in out and head("beta_dir") == beta_before, out
         log_file.unlink(missing_ok=True)
-        apply_res = apply_sheldon(env, cat, [ApprovedOp(layer="sheldon", id="beta", backend_id="beta")])
-        assert apply_res.status == "error" and apply_res.failed_keys == ["sheldon:beta"]
-        assert _read_log(log_file) == []
+        rc, out = _picker(
+            env,
+            ["sheldon:beta", "--refresh"],
+            b"\r",
+            lambda: paths["beta_dir"].rename(Path(td) / "moved"),
+        )
+        assert rc == 1 and not log_file.exists(), out
 
 
 def test_noop_deferred_reconcile_fail_closed_marker_and_lock() -> None:
@@ -918,10 +1041,17 @@ def test_noop_deferred_reconcile_fail_closed_marker_and_lock() -> None:
 
         # 2. Confirmed no-change fetch update (validator-only etag backfill) does NOT trigger mutating reconcile
         log_file.unlink(missing_ok=True)
-        noop_fetch = _run(["fetch:kitty", "--yes", "--refresh", "--no-doctor"], {**env, "TEST_FETCH_NOOP_UPDATE": "1"})
+        noop_fetch = _run(
+            ["fetch:kitty", "--yes", "--refresh", "--no-doctor"],
+            {**env, "TEST_FETCH_NOOP_UPDATE": "1"},
+        )
         assert noop_fetch.returncode == 0
-        assert not any(e["tool"] == "dotfiles-reconcile" for e in _read_log(log_file)), _read_log(log_file)
-        assert not (Path(env["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json").exists()
+        assert not any(
+            e["tool"] == "dotfiles-reconcile" for e in _read_log(log_file)
+        ), _read_log(log_file)
+        assert not (
+            Path(env["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json"
+        ).exists()
 
         # 2b. Same-version fetch payload reinstall (sha256 changed, version unchanged) MUST trigger reconcile!
         log_file.unlink(missing_ok=True)
@@ -930,7 +1060,9 @@ def test_noop_deferred_reconcile_fail_closed_marker_and_lock() -> None:
             {**env, "TEST_FETCH_SAME_VERSION_REINSTALL": "1"},
         )
         assert reinstall_fetch.returncode == 0, reinstall_fetch.stderr
-        rec_after_reinstall = [e for e in _read_log(log_file) if e["tool"] == "dotfiles-reconcile"]
+        rec_after_reinstall = [
+            e for e in _read_log(log_file) if e["tool"] == "dotfiles-reconcile"
+        ]
         assert len(rec_after_reinstall) == 1 and rec_after_reinstall[0]["argv"] == [
             "--trigger",
             "upgrade",
@@ -954,10 +1086,16 @@ def test_noop_deferred_reconcile_fail_closed_marker_and_lock() -> None:
         marker.unlink(missing_ok=True)
         def_v = _run(
             ["fetch:kitty", "--yes", "--refresh", "--no-doctor", "-v"],
-            {**env, "TEST_RECONCILE_MODE": "deferred", "TEST_FETCH_SAME_VERSION_REINSTALL": "2"},
+            {
+                **env,
+                "TEST_RECONCILE_MODE": "deferred",
+                "TEST_FETCH_SAME_VERSION_REINSTALL": "2",
+            },
         )
         assert def_v.returncode == 0, def_v.stderr
-        assert marker.is_file() and "fetch" in json.loads(marker.read_text())["layers"], (
+        assert (
+            marker.is_file() and "fetch" in json.loads(marker.read_text())["layers"]
+        ), (
             "verbose mode lost deferred reconcile status and deleted upgrade-pending.json!"
         )
 
@@ -965,13 +1103,17 @@ def test_noop_deferred_reconcile_fail_closed_marker_and_lock() -> None:
         marker.unlink(missing_ok=True)
         empty_rec = _run(
             ["fetch:kitty", "--yes", "--refresh", "--no-doctor", "--json"],
-            {**env, "TEST_RECONCILE_MODE": "empty_json", "TEST_FETCH_SAME_VERSION_REINSTALL": "3"},
+            {
+                **env,
+                "TEST_RECONCILE_MODE": "empty_json",
+                "TEST_FETCH_SAME_VERSION_REINSTALL": "3",
+            },
         )
         assert empty_rec.returncode == 0, empty_rec.stderr
         assert json.loads(empty_rec.stdout)["reconcile"]["status"] == "warn"
-        assert marker.is_file() and "fetch" in json.loads(marker.read_text())["layers"], (
-            "unconfirmed `{}` reconcile JSON cleared upgrade-pending.json!"
-        )
+        assert (
+            marker.is_file() and "fetch" in json.loads(marker.read_text())["layers"]
+        ), "unconfirmed `{}` reconcile JSON cleared upgrade-pending.json!"
 
         # 4. Fail-closed breadcrumb (#8a): symlinked upgrade-pending.json MUST block mutation BEFORE calling mise!
         marker.unlink(missing_ok=True)
@@ -982,23 +1124,24 @@ def test_noop_deferred_reconcile_fail_closed_marker_and_lock() -> None:
         bad_res = _run(["fetch:kitty", "--yes", "--refresh", "--no-doctor"], env)
         assert bad_res.returncode == 1
         assert victim.read_text() == "SAFE\n"
-        assert not any(e["tool"] == "dotfiles-fetch" and e["argv"][:1] == ["update"] for e in _read_log(log_file))
+        assert not any(
+            e["tool"] == "dotfiles-fetch" and e["argv"][:1] == ["update"]
+            for e in _read_log(log_file)
+        )
         marker.unlink()
-
-        # 5. Concurrent upgrade_lock exclusion (#8b)
-        with upgrade_lock(nonblocking=True) as got1:
-            assert got1 is True
-            probe_lock = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    f"import sys; sys.path.insert(0, {str(LIBEXEC)!r}); "
-                    "from upgrade.runner import upgrade_lock\n"
-                    "with upgrade_lock(nonblocking=True) as ok: sys.exit(0 if not ok else 9)",
-                ],
-                check=False,
-            )
-            assert probe_lock.returncode == 0, "second process acquired held upgrade_lock!"
+        # Interoperate with the per-UID lock held by another process.
+        lock = Path(f"/tmp/dotfiles-{os.getuid()}/upgrade.lock")
+        with lock.open("r+") as guard:
+            fcntl.lockf(guard, fcntl.LOCK_EX)
+            with subprocess.Popen(
+                [*CMD, "--recover", "--json"], env=env, stdout=subprocess.PIPE
+            ) as proc:
+                try:
+                    proc.wait(timeout=0.25)
+                    raise AssertionError("recovery bypassed the lock")
+                except subprocess.TimeoutExpired:
+                    fcntl.lockf(guard, fcntl.LOCK_UN)
+                assert proc.wait(timeout=5) == 0
 
 
 def test_explicit_recovery_without_new_upgrades() -> None:
@@ -1007,7 +1150,9 @@ def test_explicit_recovery_without_new_upgrades() -> None:
         marker = Path(env["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json"
         args = ["mise:gh", "--yes", "--refresh", "--no-doctor", "--json"]
         deferred = {**env, "TEST_RECONCILE_MODE": "deferred"}
-        assert json.loads(_run(args, deferred).stdout)["reconcile"]["status"] == "deferred"
+        assert (
+            json.loads(_run(args, deferred).stdout)["reconcile"]["status"] == "deferred"
+        )
         original = marker.read_bytes()
         log.unlink()
         # A normal no-op or dry run must never silently approve recovery.
@@ -1021,14 +1166,23 @@ def test_explicit_recovery_without_new_upgrades() -> None:
 
         retry = ["--recover", "--json"]
         res = _run(retry, deferred)
-        assert res.returncode == 1 and json.loads(res.stdout)["reconcile"]["status"] == "deferred", res.stderr
+        assert (
+            res.returncode == 1
+            and json.loads(res.stdout)["reconcile"]["status"] == "deferred"
+        ), res.stderr
         assert marker.exists()
         res = _run(retry, env)
-        assert res.returncode == 0 and json.loads(res.stdout)["reconcile"]["status"] == "ok"
+        assert (
+            res.returncode == 0
+            and json.loads(res.stdout)["reconcile"]["status"] == "ok"
+        )
         assert not marker.exists()
         assert json.loads(_run(retry, env).stdout)["status"] == "noop"
         assert [(e["tool"], e["argv"]) for e in _read_log(log)] == [
-            ("dotfiles-reconcile", ["--trigger", "upgrade", "--layers", "mise", "--json"])
+            (
+                "dotfiles-reconcile",
+                ["--trigger", "upgrade", "--layers", "mise", "--json"],
+            )
         ] * 2
 
         log.unlink()
@@ -1043,22 +1197,20 @@ def test_reject_stale_approval() -> None:
         env, log, paths = _make_sandbox(Path(td))
         path = paths["reconcile_json"]
         manifest = json.loads(path.read_text())
-        with subprocess.Popen(
-            [sys.executable, str(SCRIPT), "mise:gh", "--protocol", "ndjson", "--no-doctor"],
-            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        ) as proc:
-            assert proc.stdout
-            plan = next(e for e in map(json.loads, proc.stdout) if e["event"] == "plan_ready")
-            assert [it["key"] for it in plan["items"]] == ["mise:gh"]
+
+        def change_catalog():
             cat = manifest["upgrade_catalog"]
             cat["targets"] = [t for t in cat["targets"] if t["id"] != "gh"]
             for group in cat["groups"].values():
                 group["members"] = [m for m in group["members"] if m != "mise:gh"]
             path.write_text(json.dumps(manifest))
-            out, err = proc.communicate(json.dumps({"cmd": "apply", "keys": ["mise:gh"]}) + "\n", timeout=10)
-            assert proc.returncode != 0 and "catalog" in out.lower(), (out, err)
+
+        rc, out = _picker(env, ["mise:gh"], b"\r", change_catalog)
+        assert rc == 1 and "catalog changed" in out, out
         assert not any(e["argv"][:1] == ["upgrade"] for e in _read_log(log))
-        assert not (Path(env["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json").exists()
+        assert not (
+            Path(env["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json"
+        ).exists()
 
 
 def test_require_compiled_catalog() -> None:
@@ -1066,68 +1218,62 @@ def test_require_compiled_catalog() -> None:
         env, log, paths = _make_sandbox(Path(td))
         path = paths["reconcile_json"]
         path.unlink()
-        for data in (None, "{", "{}", '{"upgrade_catalog":{"schema_version":2,"targets":[]}}',
-                     '{"upgrade_catalog":{"schema_version":1,"targets":[{}],"groups":{}}}'):
+        for data in (
+            None,
+            "{",
+            "{}",
+            '{"upgrade_catalog":{"schema_version":2,"targets":[]}}',
+            '{"upgrade_catalog":{"schema_version":1,"targets":[{}],"groups":{}}}',
+        ):
             if data is not None:
                 path.write_text(data)
             res = _run(["--yes", "--no-doctor"], env)
-            assert res.returncode != 0 and "dotfiles sync" in res.stderr, (data, res.stdout, res.stderr)
+            assert res.returncode != 0 and "dotfiles sync" in res.stderr, (
+                data,
+                res.stdout,
+                res.stderr,
+            )
             assert not log.exists()
 
 
-def test_ndjson_malformed_payloads_probe_errors_and_cache_race() -> None:
-    """P0 (#2) + P1 (#9a, #11b): reject dict/mixed apply keys; propagate probe errors; cache race invalidation."""
+def test_probe_errors_and_cache_race() -> None:
     with tempfile.TemporaryDirectory() as td:
-        env, log_file, _ = _make_sandbox(Path(td))
-
-        # 1. Malformed NDJSON payloads: dict with false values, mixed array, non-object -> ALL exit 2 & 0 mutations!
-        for bad_cmd in (
-            json.dumps({"cmd": "apply", "keys": {"mise:gh": False, "mise:stylua": False}}),
-            json.dumps({"cmd": "apply", "keys": ["mise:gh", 42]}),
-            json.dumps(["mise:gh"]),
-            json.dumps({"cmd": "apply", "keys": ["mise:dotfiles"]}),
-        ):
-            log_file.unlink(missing_ok=True)
-            r = _run(["--only", "mise", "--protocol", "ndjson"], env, stdin_text=bad_cmd + "\n")
-            assert r.returncode == 2, f"expected exit 2 for {bad_cmd}, got {r.returncode}: {r.stdout}"
-            assert not any(e["argv"][:1] == ["upgrade"] for e in _read_log(log_file)), f"mutated on {bad_cmd}!"
-
-        # 2. Probe error propagation in NDJSON `--yes` (#9a): failed mise probe MUST exit 1 (never noop 0!)
-        fail_nd = _run(
-            ["--only", "mise", "--yes", "--refresh", "--no-doctor", "--protocol", "ndjson"],
+        env, _, _ = _make_sandbox(Path(td))
+        fail = _run(
+            ["--only", "mise", "--yes", "--refresh", "--no-doctor", "--json"],
             {**env, "TEST_MISE_OUTDATED_FAIL": "1"},
         )
-        assert fail_nd.returncode == 1, fail_nd.stdout
-        evs = [json.loads(ln) for ln in fail_nd.stdout.splitlines() if ln.strip()]
-        assert any(e["event"] == "finished" and e["exit_code"] == 1 for e in evs), evs
-
-        # 3. Probe cache race safety (#11b): invalidation during probe prevents repopulating stale cache!
-        invalidate_cache(env)
-        pre_fp = state_fingerprint(env)
-        # Simulate concurrent apply invalidating cache before slow probe saves
-        invalidate_cache(env)
-        save_cached_probes(
-            env,
-            {"mise": LayerProbe("mise", "ok", 0.1)},
-            filter_sig="mise:*!",
-            catalog_digest=load_catalog(env).snapshot_digest(),
-            now_flag=False,
-            check_rolling=False,
-            expected_fingerprint=pre_fp,
+        assert (
+            fail.returncode == 1
+            and json.loads(fail.stdout)["probes"]["mise"]["failed"] == 4
         )
-        assert not cache_path(env).exists(), "stale concurrent probe repopulated invalidated cache!"
-
-        # 3b. P0 interleaving (#4/#11): reconcile.json changes DURING `sbc route` (removing `gh` after catalog load).
+        # A concurrent invalidation during a slow probe prevents stale writes.
+        cache = Path(env["XDG_CACHE_HOME"]) / "dotfiles"
+        cache.mkdir(exist_ok=True)
+        _write_exec(
+            Path(env["HOME"]) / ".local/bin/pixi",
+            f"""#!/bin/sh
+echo 42 > '{cache}/upgrade-probe.epoch'
+exit 1
+""",
+        )
+        assert _run(["-n", "--only", "pixi"], env).returncode == 0
+        assert not (cache / "upgrade-probe.json").exists()
+        env, log_file, _ = _make_sandbox(Path(td) / "second")
         # Subsequent `--only mise --yes` under catalog B MUST NOT reuse catalog A's cache or upgrade removed `gh`!
         tmp_dir = log_file.parent
         rec_path = Path(env["XDG_CONFIG_HOME"]) / "dotfiles/reconcile.json"
         orig_rec_text = rec_path.read_text(encoding="utf-8")
         rec_b = json.loads(orig_rec_text)
         rec_b["upgrade_catalog"]["targets"] = [
-            t for t in rec_b["upgrade_catalog"]["targets"] if not (t["layer"] == "mise" and t["id"] == "gh")
+            t
+            for t in rec_b["upgrade_catalog"]["targets"]
+            if not (t["layer"] == "mise" and t["id"] == "gh")
         ]
         rec_b["upgrade_catalog"]["groups"]["mise"]["members"] = [
-            m for m in rec_b["upgrade_catalog"]["groups"]["mise"]["members"] if m != "mise:gh"
+            m
+            for m in rec_b["upgrade_catalog"]["groups"]["mise"]["members"]
+            if m != "mise:gh"
         ]
         rec_b_file = tmp_dir / "reconcile-B.json"
         rec_b_file.write_text(json.dumps(rec_b), encoding="utf-8")
@@ -1137,58 +1283,143 @@ def test_ndjson_malformed_payloads_probe_errors_and_cache_race() -> None:
             "TEST_SBC_SWAP_RECONCILE_SRC": str(rec_b_file),
             "TEST_SBC_SWAP_RECONCILE_DST": str(rec_path),
         }
-        r_probe_a = _run(["--only", "mise", "--refresh", "--dry-run", "--json"], swap_env)
+        r_probe_a = _run(
+            ["--only", "mise", "--refresh", "--dry-run", "--json"], swap_env
+        )
         assert r_probe_a.returncode == 0, r_probe_a.stderr
-        assert any(it["id"] == "gh" for it in json.loads(r_probe_a.stdout)["probes"]["mise"]["items"])
+        assert any(
+            it["id"] == "gh"
+            for it in json.loads(r_probe_a.stdout)["probes"]["mise"]["items"]
+        )
 
         # Now run `--only mise --yes` against catalog B (which removed `gh`): `gh` MUST NOT be upgraded!
         log_file.unlink(missing_ok=True)
         r_apply_b = _run(["--only", "mise", "--yes", "--no-doctor", "--json"], env)
         assert r_apply_b.returncode == 0, r_apply_b.stderr
         assert not any(
-            e["tool"] == "mise" and e["argv"][:1] == ["upgrade"] and "aqua:cli/cli" in e["argv"]
+            e["tool"] == "mise"
+            and e["argv"][:1] == ["upgrade"]
+            and "aqua:cli/cli" in e["argv"]
             for e in _read_log(log_file)
         ), f"cache bypass upgraded removed target gh: {_read_log(log_file)}"
         rec_path.write_text(orig_rec_text, encoding="utf-8")
 
         # 4. Failure accounting + doctor warn/error exit semantics
         fail_env = {**env, "TEST_FETCH_FAIL_FIRA": "1", "TEST_PIXI_FAIL_PKG": "ffmpeg"}
-        r_acc = _run(["--only", "fetch,pixi", "--dry-run", "--refresh", "--json"], fail_env)
+        r_acc = _run(
+            ["--only", "fetch,pixi", "--dry-run", "--refresh", "--json"], fail_env
+        )
         d_acc = json.loads(r_acc.stdout)
-        assert d_acc["probes"]["fetch"]["failed"] == 1 and d_acc["probes"]["fetch"]["up_to_date"] == 0
-        assert d_acc["probes"]["pixi"]["failed"] == 1 and d_acc["probes"]["pixi"]["up_to_date"] == 0
+        assert (
+            d_acc["probes"]["fetch"]["failed"] == 1
+            and d_acc["probes"]["fetch"]["up_to_date"] == 0
+        )
+        assert (
+            d_acc["probes"]["pixi"]["failed"] == 1
+            and d_acc["probes"]["pixi"]["up_to_date"] == 0
+        )
 
         warn_doc = _run(
             ["--only", "mise", "--yes", "--refresh", "--json"],
             {**env, "TEST_MISE_UP_TO_DATE": "1", "TEST_DOCTOR_MODE": "warn"},
         )
-        assert warn_doc.returncode == 0 and json.loads(warn_doc.stdout)["doctor"]["status"] == "warn"
+        assert (
+            warn_doc.returncode == 0
+            and json.loads(warn_doc.stdout)["doctor"]["status"] == "warn"
+        )
         err_doc = _run(
             ["--only", "mise", "--yes", "--refresh", "--json"],
             {**env, "TEST_MISE_UP_TO_DATE": "1", "TEST_DOCTOR_MODE": "error"},
         )
-        assert err_doc.returncode == 1 and json.loads(err_doc.stdout)["doctor"]["status"] == "error"
+        assert (
+            err_doc.returncode == 1
+            and json.loads(err_doc.stdout)["doctor"]["status"] == "error"
+        )
 
         # 5. Snapshot failure produces diff_available=False (never fabricates removals)
-        sf = _run(["mise:gh", "--yes", "--refresh", "--no-doctor", "--json"], {**env, "TEST_MISE_LS_FAIL": "1"})
+        sf = _run(
+            ["mise:gh", "--yes", "--refresh", "--no-doctor", "--json"],
+            {**env, "TEST_MISE_LS_FAIL": "1"},
+        )
         assert sf.returncode == 0
         assert json.loads(sf.stdout)["results"][0]["diff_available"] is False
 
 
+def test_cached_plan_and_public_report() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        env, log, _ = _make_sandbox(Path(td))
+        args = ["--dry-run", "--json"]
+        result = _run(args, env)
+        report = json.loads(result.stdout)
+        assert report["schema_version"] == 2 and report["mode"] == "dry_run"
+        assert report["exit_code"] == result.returncode == 0
+        assert (
+            not report["results"] and not report["doctor"] and not report["reconcile"]
+        )
+        assert set(report["probes"]) == {"mise", "pixi", "fetch", "sheldon"}
+        items = {i["key"]: i for p in report["probes"].values() for i in p["items"]}
+        assert {k for k, i in items.items() if i["default_selected"]} == {
+            "mise:gh",
+            "pixi:ffmpeg",
+            "pixi:mise",
+            "fetch:kitty",
+            "sheldon:alpha",
+            "sheldon:beta",
+        }
+        assert items["mise:dotfiles"]["status"] == "pinned"
+        assert items["mise:stylua"]["status"] == "cooldown"
+        assert items["pixi:git-tool"]["status"] == "rolling"
+        assert not any(
+            e["argv"][0] in {"upgrade", "update", "lock", "reshim"}
+            or e["argv"][:2] == ["global", "update"]
+            for e in _read_log(log)
+        )
+        log.unlink()
+        assert json.loads(_run(args, env).stdout)["probes"] == report["probes"]
+        assert not log.exists()
+        assert _run([*args, "--refresh"], env).returncode == 0 and log.exists()
+
+        # A cache hit must never authorize an argument absent from the deployed catalog.
+        path = Path(env["XDG_CACHE_HOME"]) / "dotfiles/upgrade-probe.json"
+        cache = json.loads(path.read_text())
+        for item in cache["probes"]["mise"]["items"]:
+            if item["id"] == "gh":
+                item["backend_id"] = "unmanaged"
+        path.write_text(json.dumps(cache))
+        log.unlink()
+        assert _run(["--yes", "--no-doctor", "--json"], env).returncode == 0
+        assert [e["argv"] for e in _read_log(log) if e["argv"][0] == "upgrade"] == [
+            ["upgrade", "--global", "aqua:cli/cli"]
+        ]
+
+
+def test_partial_failure_and_retry() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        env, log, _ = _make_sandbox(Path(td))
+        result = _run(["-y", "--json", "@agents"], env | {"TEST_MISE_APPLY_FAIL": "1"})
+        report = json.loads(result.stdout)
+        assert result.returncode == report["exit_code"] == 1
+        assert report["retry_command"] == "dotfiles upgrade mise:gh"
+        assert [r["status"] for r in report["results"]] == ["error", "ok"]
+        assert report["reconcile"]["status"] == "ok"
+        assert any(e["argv"] == ["update", "kitty"] for e in _read_log(log))
+
+
 def main() -> int:
     test_release_credentials_stay_on_official_api()
-    test_unit_helpers()
     test_catalog_and_authoritative_bounds()
     test_cli_validation_and_option_terminator()
-    test_cooldown_partitioning_and_production_reconcile_contract()
+    test_picker_approval_and_production_reconcile_contract()
     test_pixi_fallback_preserves_exclusions_and_rolling_opt_in()
     test_sheldon_never_widens_and_pins_planned_commit()
     test_noop_deferred_reconcile_fail_closed_marker_and_lock()
     test_explicit_recovery_without_new_upgrades()
     test_reject_stale_approval()
     test_require_compiled_catalog()
-    test_ndjson_malformed_payloads_probe_errors_and_cache_race()
-    print("All modular upgrade engine checks passed.")
+    test_probe_errors_and_cache_race()
+    test_partial_failure_and_retry()
+    test_cached_plan_and_public_report()
+    print("All native upgrade checks passed.")
     return 0
 
 

@@ -121,9 +121,6 @@ class UnitChecks(unittest.TestCase):
     def test_fetch_offline(self):
         _run_script([sys.executable, str(TESTS / "check_fetch.py")])
 
-    def test_upgrade_toolchain(self):
-        _run_script([sys.executable, str(TESTS / "check_upgrade.py")])
-
     def test_reconcile_engine(self):
         _run_script([sys.executable, str(TESTS / "check_reconcile.py")])
 
@@ -670,6 +667,10 @@ class ChezmoiChecks(unittest.TestCase):
     @unittest.skipIf(os.environ.get("SKIP_RUST_APP") == "1", "Rust app binary tested in CI app job")
     def test_app(self):
         _run_script([sys.executable, str(TESTS / "check_app.py")])
+
+    @unittest.skipIf(os.environ.get("SKIP_RUST_APP") == "1", "Rust app binary tested in CI app job")
+    def test_upgrade(self):
+        _run_script([sys.executable, str(TESTS / "check_upgrade.py")])
 
 
 class SecretHookChecks(unittest.TestCase):

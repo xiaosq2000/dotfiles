@@ -65,7 +65,7 @@ case $- in *i*) for _z in "$HOME/.pixi/bin/zsh" /usr/bin/zsh; do [ -z "${NO_ZSH:
 ## App direction
 
 - **One binary.** `app/` builds `dotfiles` as one Rust package. Share logic across the CLI, inline picker, and full-screen TUI. Keep I/O out of rendering; feed background results into the event loop.
-- **Upgrade.** Use only `reconcile.json`’s `upgrade_catalog`. Port all four backends to Rust in stages, then switch once after verifying plans, approval limits, and recovery against Python. Keep Fetch and Reconcile independent.
+- **Upgrade.** Use only `reconcile.json`’s `upgrade_catalog`. Apply only approved plan items after rechecking the catalog under lock. Retry pending reconciliation with `dotfiles upgrade --recover`. Keep Fetch and Reconcile independent.
 - **Releases.** Test by commit SHA without changing the installed version. Batch features into minor releases; reserve patches for fixes. Derive the mise pin, `v0.x.y` tag, and `dotfiles v0.x.y` title from `app/Cargo.toml`. From a reviewed version commit, `mise run app:release -- --publish` verifies both published Linux archives and their checksums before fast-forwarding an unchanged `origin/main` to the tagged commit.
 
 Open personal maintenance items: [docs/todo.md](docs/todo.md).

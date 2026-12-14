@@ -2,12 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::io::{self, BufRead, BufReader, IsTerminal, Write};
-use std::process::{Command, Stdio};
+use std::io::{self, IsTerminal, Write};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::ui::Ui;
+use crate::upgrade::{self, Catalog, Item, Layer, Options, Plan, Probe, Report};
 use anyhow::Result;
 use clap::Args;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -18,12 +19,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Terminal, TerminalOptions, Viewport};
-use serde::Deserialize;
-
-use super::commands::exec_helper;
-use crate::upgrade::PlanItemDto;
-use crate::doctor::home_dir;
-use crate::ui::Ui;
+use serde_json::json;
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct UpgradeArgs {
@@ -94,218 +90,12 @@ pub struct UpgradeArgs {
     #[arg(long = "no-doctor")]
     pub no_doctor: bool,
 }
-
-impl UpgradeArgs {
-    pub fn to_helper_args(&self, ndjson_protocol: bool) -> Vec<String> {
-        let mut out = Vec::new();
-        if self.recover {
-            out.push("--recover".to_string());
-        }
-        if self.dry_run {
-            out.push("--dry-run".to_string());
-        }
-        if self.yes {
-            out.push("--yes".to_string());
-        }
-        if self.interactive && !ndjson_protocol {
-            out.push("--interactive".to_string());
-        }
-        if self.now {
-            out.push("--now".to_string());
-        }
-        for o in &self.only {
-            out.push("--only".to_string());
-            out.push(o.clone());
-        }
-        for x in &self.exclude {
-            out.push("--exclude".to_string());
-            out.push(x.clone());
-        }
-        if self.refresh {
-            out.push("--refresh".to_string());
-        }
-        if self.check_rolling {
-            out.push("--check-rolling".to_string());
-        }
-        if let Some(ch) = &self.changelog {
-            out.push("--changelog".to_string());
-            out.push(ch.clone());
-        }
-        if self.list_targets {
-            out.push("--list-targets".to_string());
-        }
-        if self.json {
-            out.push("--json".to_string());
-        }
-        if self.verbose {
-            out.push("--verbose".to_string());
-        }
-        if self.no_doctor {
-            out.push("--no-doctor".to_string());
-        }
-        if ndjson_protocol {
-            out.push("--protocol".to_string());
-            out.push("ndjson".to_string());
-        }
-        if !self.targets.is_empty() {
-            // Preserve the option/positional boundary so e.g. `dotfiles upgrade -- --yes`
-            // can never be reinterpreted by the Python helper as an auto-approval flag.
-            out.push("--".to_string());
-            out.extend(self.targets.iter().cloned());
-        }
-        out
-    }
-}
-
-enum BridgeMsg {
-    Event(EngineEvent),
-    DecodeError(String),
-}
-
-// --------------------------------------------------------------------------
-// NDJSON wire types (Plane 2 Python engine <-> Plane 3 Ratatui Viewport::Inline)
-
-#[derive(Debug, Clone, Deserialize, Default)]
-struct ProbeSummaryDto {
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    elapsed: f64,
-    #[serde(default)]
-    up_to_date: usize,
-    #[serde(default)]
-    summary: Option<String>,
-    #[serde(default)]
-    error_output: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-struct ChangeDto {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    old: Option<String>,
-    #[serde(default)]
-    new: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-struct IssueDto {
-    #[serde(default)]
-    severity: String,
-    #[serde(default)]
-    message: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "event")]
-enum EngineEvent {
-    #[serde(rename = "phase")]
-    Phase {
-        #[serde(default)]
-        layers: Vec<String>,
-    },
-    #[serde(rename = "probe_progress")]
-    ProbeProgress {
-        layer: String,
-        #[serde(default)]
-        detail: String,
-    },
-    #[serde(rename = "probe_done")]
-    ProbeDone {
-        layer: String,
-        #[serde(default)]
-        status: String,
-    },
-    #[serde(rename = "plan_ready")]
-    PlanReady {
-        #[serde(default)]
-        layers: Vec<String>,
-        #[serde(default)]
-        targets: Vec<String>,
-        #[serde(default)]
-        excludes: Vec<String>,
-        #[serde(default)]
-        notices: Vec<String>,
-        #[serde(default)]
-        proxy_warning: Option<String>,
-        #[serde(default)]
-        cache_age: Option<f64>,
-        #[serde(default)]
-        probes: BTreeMap<String, ProbeSummaryDto>,
-        #[serde(default)]
-        items: Vec<PlanItemDto>,
-    },
-    #[serde(rename = "changelog_result")]
-    ChangelogResult {
-        key: String,
-        #[serde(default)]
-        title: String,
-        #[serde(default)]
-        body: String,
-        #[serde(default)]
-        url: String,
-    },
-    #[serde(rename = "apply_start")]
-    ApplyStart { layer: String },
-    #[serde(rename = "layer_progress")]
-    LayerProgress {
-        layer: String,
-        #[serde(default)]
-        detail: String,
-    },
-    #[serde(rename = "layer_done")]
-    LayerDone {
-        layer: String,
-        #[serde(default)]
-        status: String,
-        #[serde(default)]
-        elapsed: f64,
-        #[serde(default)]
-        changes: Vec<ChangeDto>,
-        #[serde(default)]
-        notes: Vec<String>,
-        #[serde(default)]
-        error_output: String,
-    },
-    #[serde(rename = "postflight_done")]
-    PostflightDone {
-        layer: String,
-        #[serde(default)]
-        status: String,
-        #[serde(default)]
-        elapsed: f64,
-        #[serde(default)]
-        summary: Option<String>,
-        #[serde(default)]
-        notes: Vec<String>,
-        #[serde(default)]
-        issues: Vec<IssueDto>,
-        #[serde(default)]
-        error_output: String,
-    },
-    #[serde(rename = "finished")]
-    Finished {
-        #[serde(default)]
-        exit_code: i32,
-        #[serde(default)]
-        elapsed: f64,
-        #[serde(default)]
-        retry_command: Option<String>,
-    },
-    #[serde(rename = "error")]
-    Error {
-        #[serde(default)]
-        message: String,
-    },
-}
-
 // --------------------------------------------------------------------------
 // Inline Picker state (pure, unit-testable, Ratatui Viewport::Inline rendered)
 
 #[derive(Debug, Clone)]
 pub struct PickerState {
-    pub items: Vec<PlanItemDto>,
+    pub items: Vec<Item>,
     pub selected: BTreeSet<String>,
     pub filter: String,
     pub filter_active: bool,
@@ -317,7 +107,7 @@ pub struct PickerState {
 }
 
 impl PickerState {
-    pub fn new(items: Vec<PlanItemDto>) -> Self {
+    pub fn new(items: Vec<Item>) -> Self {
         let mut selected = BTreeSet::new();
         for it in &items {
             if it.default_selected && it.is_selectable() {
@@ -366,7 +156,7 @@ impl PickerState {
         }
     }
 
-    pub fn current_item(&self) -> Option<&PlanItemDto> {
+    pub fn current_item(&self) -> Option<&Item> {
         let vis = self.visible_indices();
         vis.get(self.cursor).and_then(|&idx| self.items.get(idx))
     }
@@ -401,8 +191,8 @@ impl PickerState {
             .filter(|it| it.is_eligible())
             .map(|it| it.key.clone())
             .collect();
-        let all_on = !eligible_keys.is_empty()
-            && eligible_keys.iter().all(|k| self.selected.contains(k));
+        let all_on =
+            !eligible_keys.is_empty() && eligible_keys.iter().all(|k| self.selected.contains(k));
         if all_on {
             for k in eligible_keys {
                 self.selected.remove(&k);
@@ -469,19 +259,7 @@ impl PickerState {
 // --------------------------------------------------------------------------
 // Helpers for formatting, OSC-8 links, and Ratatui Viewport::Inline rendering
 
-fn format_bytes(b: u64) -> String {
-    if b < 1024 {
-        return format!("{b} B");
-    }
-    let mut val = b as f64;
-    for unit in ["KB", "MB", "GB", "TB"] {
-        val /= 1024.0;
-        if val < 1024.0 || unit == "TB" {
-            return format!("{val:.1} {unit}");
-        }
-    }
-    format!("{b} B")
-}
+use crate::upgrade::format_bytes;
 
 fn format_dur(secs: f64) -> String {
     if secs < 1.0 {
@@ -509,8 +287,8 @@ struct PlanView<'a> {
     notices: &'a [String],
     proxy_warning: Option<&'a str>,
     cache_age: Option<f64>,
-    probes: &'a BTreeMap<String, ProbeSummaryDto>,
-    items: &'a [PlanItemDto],
+    probes: &'a BTreeMap<String, Probe>,
+    items: &'a [Item],
     dry_run: bool,
 }
 
@@ -536,7 +314,12 @@ fn print_plan_to_scrollback(u: &Ui, plan: &PlanView<'_>) {
     }
     let mode_tag = if dry_run { " (dry-run)" } else { "" };
     let cache_tag = cache_age
-        .map(|a| format!("  {}", u.dim(&format!("(cached {}s ago; --refresh to rescan)", a as u64))))
+        .map(|a| {
+            format!(
+                "  {}",
+                u.dim(&format!("(cached {}s ago; --refresh to rescan)", a as u64))
+            )
+        })
         .unwrap_or_default();
 
     println!(
@@ -553,23 +336,26 @@ fn print_plan_to_scrollback(u: &Ui, plan: &PlanView<'_>) {
         println!("  {}", u.yellow(&format!("{} {warn}", u.glyphs.warn)));
     }
 
-    let selected: Vec<&PlanItemDto> = items
+    let selected: Vec<&Item> = items
         .iter()
         .filter(|it| it.status != "failed" && !it.is_held() && it.default_selected)
         .collect();
-    let optional: Vec<&PlanItemDto> = items
+    let optional: Vec<&Item> = items
         .iter()
         .filter(|it| it.status != "failed" && !it.is_held() && !it.default_selected)
         .collect();
-    let held: Vec<&PlanItemDto> = items.iter().filter(|it| it.is_held()).collect();
-    let failed: Vec<&PlanItemDto> = items.iter().filter(|it| it.status == "failed").collect();
+    let held: Vec<&Item> = items.iter().filter(|it| it.is_held()).collect();
+    let failed: Vec<&Item> = items.iter().filter(|it| it.status == "failed").collect();
     let total_up_to_date: usize = probes.values().map(|p| p.up_to_date).sum();
 
     if !selected.is_empty() {
         println!();
         for layer in layers {
-            let layer_items: Vec<&PlanItemDto> =
-                selected.iter().copied().filter(|it| &it.layer == layer).collect();
+            let layer_items: Vec<&Item> = selected
+                .iter()
+                .copied()
+                .filter(|it| &it.layer == layer)
+                .collect();
             if layer_items.is_empty() {
                 continue;
             }
@@ -753,15 +539,10 @@ impl Drop for AltScreenGuard {
 enum PickerOutcome {
     Apply(Vec<String>),
     Cancelled,
-    ProtocolError(String),
 }
 
 /// Interactive Ratatui `Viewport::Inline` multi-select picker with fuzzy filter & live changelog drawer.
-fn run_inline_picker(
-    items: Vec<PlanItemDto>,
-    child_stdin: &mut impl Write,
-    rx: &mpsc::Receiver<BridgeMsg>,
-) -> Result<PickerOutcome> {
+fn run_inline_picker(items: Vec<Item>, plan: &Plan) -> Result<PickerOutcome> {
     let mut state = PickerState::new(items);
     let height: u16 = ((state.items.len() + 6).clamp(10, 22)) as u16;
     let _raw_guard = RawModeGuard::enter()?;
@@ -785,59 +566,26 @@ fn run_inline_picker(
     let mut list_state = ListState::default();
     let mut outcome = PickerOutcome::Cancelled;
 
+    let (tx, rx) = mpsc::channel::<upgrade::Changelog>();
     'picker: loop {
-        // Drain any pending engine messages; immediately abort picker on protocol error or helper disconnect!
-        loop {
-            match rx.try_recv() {
-                Ok(BridgeMsg::Event(EngineEvent::ChangelogResult {
-                    key,
-                    title,
-                    body,
-                    url,
-                })) => {
-                    if state.loading_changelog.as_deref() == Some(key.as_str()) {
-                        state.loading_changelog = None;
-                    }
-                    state.changelogs.insert(key, (title, body, url));
-                }
-                Ok(BridgeMsg::Event(EngineEvent::Error { message })) => {
-                    outcome = PickerOutcome::ProtocolError(message);
-                    break 'picker;
-                }
-                Ok(BridgeMsg::Event(EngineEvent::Finished { exit_code, .. })) => {
-                    outcome = PickerOutcome::ProtocolError(format!(
-                        "upgrade helper exited unexpectedly while picker was open (exit {exit_code})"
-                    ));
-                    break 'picker;
-                }
-                Ok(BridgeMsg::Event(_)) => {}
-                Ok(BridgeMsg::DecodeError(msg)) => {
-                    outcome = PickerOutcome::ProtocolError(msg);
-                    break 'picker;
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    outcome = PickerOutcome::ProtocolError(
-                        "upgrade helper disconnected unexpectedly while picker was open"
-                            .to_string(),
-                    );
-                    break 'picker;
-                }
-            }
+        while let Ok(entry) = rx.try_recv() {
+            state.loading_changelog = None;
+            state
+                .changelogs
+                .insert(entry.key, (entry.title, entry.body, entry.url));
         }
-
-        // If changelog drawer is open for current item and not fetched yet, request it
         if state.show_changelog
+            && state.loading_changelog.is_none()
             && let Some(cur) = state.current_item()
             && !state.changelogs.contains_key(&cur.key)
-            && state.loading_changelog.as_deref() != Some(cur.key.as_str())
         {
-            let req = serde_json::json!({"cmd": "changelog", "key": cur.key});
-            let _ = writeln!(child_stdin, "{req}");
-            let _ = child_stdin.flush();
+            let job = plan.load_changelog(cur);
+            let sender = tx.clone();
+            thread::spawn(move || {
+                let _ = sender.send(job());
+            });
             state.loading_changelog = Some(cur.key.clone());
         }
-
         state.clamp_cursor();
         let vis = state.visible_indices();
         list_state.select(if vis.is_empty() {
@@ -1119,468 +867,225 @@ fn prompt_apt_confirm(u: &Ui, selectable_count: usize, has_held_selectable: bool
     }
 }
 
-/// Execute `dotfiles upgrade`, using Ratatui `Viewport::Inline` on interactive TTYs.
-pub fn cmd_upgrade(args: UpgradeArgs) -> Result<i32> {
-    let helper = home_dir().join(".local/libexec/dotfiles/upgrade-toolchain.py");
-
-    // Non-TTY, JSON, verbose, --list-targets, --changelog, or missing helper: delegate directly
-    let interactive_tty = io::stdout().is_terminal() && io::stdin().is_terminal();
-    let use_inline_ui = interactive_tty
-        && helper.is_file()
-        && !args.json
-        && !args.verbose
-        && !args.list_targets
-        && !args.recover
-        && args.changelog.is_none();
-
-    if !use_inline_ui {
-        return exec_helper("upgrade-toolchain.py", &args.to_helper_args(false));
-    }
-
-    // Spawn the Python engine in single-process bidirectional NDJSON mode
-    let helper_args = args.to_helper_args(true);
-    let mut child = Command::new(&helper)
-        .args(&helper_args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let mut child_stdin = Some(child.stdin.take().expect("piped stdin"));
-    let child_stdout = child.stdout.take().expect("piped stdout");
-    let child_stderr = child.stderr.take().expect("piped stderr");
-
-    // Forward stderr live while also recording snippets to detect legacy helpers lacking `--protocol`
-    let stderr_handle = thread::spawn(move || {
-        let mut collected = String::new();
-        let reader = BufReader::new(child_stderr);
-        for line in reader.lines().map_while(Result::ok) {
-            eprintln!("{line}");
-            if collected.len() < 4096 {
-                collected.push_str(&line);
-                collected.push('\n');
+fn print_report(report: &Report, json: bool) -> Result<i32> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(report)?);
+    } else if report.mode != "dry_run" {
+        if report.mode == "recover" && report.reconcile.is_none() {
+            println!("No pending upgrade reconciliation.");
+        }
+        for result in &report.results {
+            println!(
+                "  {}: {} ({})",
+                result.layer,
+                result.status,
+                format_dur(result.elapsed)
+            );
+            for change in &result.changes {
+                println!(
+                    "    {}: {} -> {}",
+                    change.name,
+                    change.old.as_deref().unwrap_or("-"),
+                    change.new.as_deref().unwrap_or("-")
+                );
+            }
+            for note in &result.notes {
+                println!("    {note}");
+            }
+            if !result.error_output.is_empty() {
+                eprintln!("{}", result.error_output);
             }
         }
-        collected
-    });
-
-    let (tx, rx) = mpsc::channel::<BridgeMsg>();
-    thread::spawn(move || {
-        let reader = BufReader::new(child_stdout);
-        for raw_line in reader.lines().map_while(Result::ok) {
-            let trimmed = raw_line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let msg = match serde_json::from_str::<EngineEvent>(trimmed) {
-                Ok(ev) => BridgeMsg::Event(ev),
-                Err(err) => BridgeMsg::DecodeError(format!("protocol decode error: {err}")),
-            };
-            if tx.send(msg).is_err() {
-                break;
-            }
-        }
-    });
-
-    let u = Ui::stdout();
-    let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    let mut frame_idx: usize = 0;
-    let mut layer_status: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let mut layer_order: Vec<String> = Vec::new();
-    let mut plan_payload = None;
-    let mut saw_any_event = false;
-    let mut protocol_error: Option<String> = None;
-    let mut last_draw = Instant::now();
-
-    // Phase 1: Live inline scanning progress line until `plan_ready` arrives
-    loop {
-        match rx.recv_timeout(Duration::from_millis(80)) {
-            Ok(BridgeMsg::Event(EngineEvent::Phase { layers })) => {
-                saw_any_event = true;
-                layer_order = layers;
-                for l in &layer_order {
-                    layer_status.insert(l.clone(), ("scanning".to_string(), String::new()));
+        for (name, post) in [("reconcile", &report.reconcile), ("doctor", &report.doctor)] {
+            if let Some(p) = post {
+                println!(
+                    "  {name}: {} · {}",
+                    p.status,
+                    p.summary.as_deref().unwrap_or_default()
+                );
+                for note in &p.notes {
+                    println!("    {note}");
+                }
+                for issue in &p.issues {
+                    println!("    {}: {}", issue.severity, issue.message);
+                }
+                if !p.error_output.is_empty() {
+                    eprintln!("{}", p.error_output);
                 }
             }
-            Ok(BridgeMsg::Event(EngineEvent::ProbeProgress { layer, detail })) => {
-                saw_any_event = true;
-                layer_status.insert(layer, ("scanning".to_string(), detail));
-            }
-            Ok(BridgeMsg::Event(EngineEvent::ProbeDone { layer, status })) => {
-                saw_any_event = true;
-                layer_status.insert(layer, (status, String::new()));
-            }
-            Ok(BridgeMsg::Event(ev @ EngineEvent::PlanReady { .. })) => {
-                saw_any_event = true;
-                plan_payload = Some(ev);
-                break;
-            }
-            Ok(BridgeMsg::Event(EngineEvent::Error { message })) => {
-                saw_any_event = true;
-                print!("\r\x1b[2K");
-                eprintln!("  {} {message}", u.red(u.glyphs.err));
-            }
-            Ok(BridgeMsg::Event(EngineEvent::Finished { exit_code, .. })) => {
-                print!("\r\x1b[2K");
-                let _ = io::stdout().flush();
-                drop(child_stdin.take());
-                let status = child.wait()?;
-                let _ = stderr_handle.join();
-                let child_code = status.code().unwrap_or(1);
-                return Ok(if exit_code != 0 { exit_code } else { child_code });
-            }
-            Ok(BridgeMsg::Event(_)) => {
-                saw_any_event = true;
-            }
-            Ok(BridgeMsg::DecodeError(msg)) => {
-                protocol_error = Some(msg);
-                break;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-
-        if last_draw.elapsed() >= Duration::from_millis(75) && !layer_order.is_empty() {
-            let sp = spinner[frame_idx % spinner.len()];
-            frame_idx = frame_idx.wrapping_add(1);
-            let mut segs = Vec::new();
-            for l in &layer_order {
-                let (st, det) = layer_status
-                    .get(l)
-                    .cloned()
-                    .unwrap_or_else(|| ("scanning".to_string(), String::new()));
-                let seg = match st.as_str() {
-                    "scanning" => {
-                        let short: String = det.chars().take(18).collect();
-                        if short.is_empty() {
-                            format!("{} {l}", u.cyan(sp))
-                        } else {
-                            format!("{} {l} {}", u.cyan(sp), u.dim(&short))
-                        }
-                    }
-                    "ok" => format!("{} {l}", u.green(u.glyphs.ok)),
-                    "warn" => format!("{} {l}", u.yellow(u.glyphs.warn)),
-                    "skipped" => u.dim(&format!("○ {l}")),
-                    _ => format!("{} {l}", u.red(u.glyphs.err)),
-                };
-                segs.push(seg);
-            }
-            print!("\r\x1b[2K  {}", segs.join("   "));
-            let _ = io::stdout().flush();
-            last_draw = Instant::now();
+        if let Some(cmd) = &report.retry_command {
+            println!("  Retry: {cmd}");
         }
     }
-    print!("\r\x1b[2K");
-    let _ = io::stdout().flush();
+    Ok(report.exit_code)
+}
 
-    if let Some(err_msg) = protocol_error {
-        drop(child_stdin.take());
-        let _ = child.wait();
-        let _ = stderr_handle.join();
-        eprintln!("  {} {err_msg}", u.red(u.glyphs.err));
-        return Ok(1);
-    }
-
-    let Some(EngineEvent::PlanReady {
-        layers,
-        targets,
-        excludes,
-        notices,
-        proxy_warning,
-        cache_age,
-        probes,
-        items,
-    }) = plan_payload
-    else {
-        drop(child_stdin.take());
-        let status = child.wait()?;
-        let stderr_text = stderr_handle.join().unwrap_or_default();
-        // Only fall back to standalone text mode if an older deployed helper positively
-        // rejected `--protocol` before emitting any NDJSON events (zero mutations possible).
-        if !saw_any_event
-            && stderr_text.contains("--protocol")
-            && stderr_text.to_lowercase().contains("unrecognized arguments")
-        {
-            return exec_helper("upgrade-toolchain.py", &args.to_helper_args(false));
+fn list_targets(catalog: &Catalog, json: bool) -> Result<i32> {
+    if !json {
+        println!("Groups (@group):");
+        for (name, g) in &catalog.groups {
+            println!(
+                "  @{name}  {} ({})",
+                g.description,
+                g.members.iter().cloned().collect::<Vec<_>>().join(", ")
+            );
         }
-        return Ok(status.code().filter(|&c| c != 0).unwrap_or(1));
-    };
-
-    print_plan_to_scrollback(
-        &u,
-        &PlanView {
-            layers: &layers,
-            targets: &targets,
-            excludes: &excludes,
-            notices: &notices,
-            proxy_warning: proxy_warning.as_deref(),
-            cache_age,
-            probes: &probes,
-            items: &items,
-            dry_run: args.dry_run,
-        },
-    );
-
-    if args.dry_run || args.yes {
-        drop(child_stdin.take());
-        let code = drain_apply_events(&u, &rx, &mut child);
-        let _ = stderr_handle.join();
-        return Ok(code);
     }
-
-    // Determine selection: -i launches inline Ratatui picker immediately; default shows [Y/n/s/q]
-    let default_keys: Vec<String> = items
-        .iter()
-        .filter(|it| it.default_selected && it.is_selectable())
-        .map(|it| it.key.clone())
-        .collect();
-    let has_selectable = items.iter().any(PlanItemDto::is_selectable);
-    let has_held_sel = items
-        .iter()
-        .any(|it| matches!(it.status.as_str(), "cooldown" | "rolling"));
-
-    let picker_outcome = if args.interactive {
-        if !has_selectable {
-            PickerOutcome::Apply(Vec::new())
+    let mut targets = BTreeMap::new();
+    for layer in Layer::ALL {
+        let mut rows = catalog
+            .targets
+            .iter()
+            .filter(|t| t.layer == layer)
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|t| &t.id);
+        if json {
+            targets.insert(layer,rows.iter().map(|t|json!({"id":t.id,"backend_id":t.backend_id,"kind":t.kind,"policy":t.policy,"requested":t.requested,"aliases":t.aliases,"description":t.description})).collect::<Vec<_>>());
         } else {
-            let stdin_ref = child_stdin.as_mut().expect("child stdin open");
-            run_inline_picker(items, stdin_ref, &rx)?
-        }
-    } else if default_keys.is_empty() && !has_held_sel {
-        if let Some(mut stdin) = child_stdin.take() {
-            let _ = writeln!(stdin, "{{\"cmd\":\"cancel\"}}");
-            let _ = stdin.flush();
-        }
-        let code = drain_apply_events(&u, &rx, &mut child);
-        let _ = stderr_handle.join();
-        return Ok(code);
-    } else {
-        match prompt_apt_confirm(&u, default_keys.len(), has_held_sel) {
-            "yes" => PickerOutcome::Apply(default_keys),
-            "select" => {
-                let stdin_ref = child_stdin.as_mut().expect("child stdin open");
-                run_inline_picker(items, stdin_ref, &rx)?
+            println!("{layer}:");
+            for row in rows {
+                println!("  {}  {}  {}", row.key(), row.requested, row.description);
             }
-            _ => PickerOutcome::Cancelled,
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &json!({"schema_version":2,"catalog_source":Catalog::path(),"mise_release_age":catalog.mise_release_age,"groups":catalog.groups,"targets":targets})
+            )?
+        );
+    }
+    Ok(0)
+}
+
+pub fn cmd_upgrade(args: UpgradeArgs) -> Result<i32> {
+    if args.recover {
+        return print_report(&upgrade::recover(args.verbose), args.json);
+    }
+    if args.json && !(args.dry_run || args.yes || args.list_targets || args.changelog.is_some()) {
+        eprintln!(
+            "error: --json requires --dry-run, --yes, --list-targets, --changelog, or --recover"
+        );
+        return Ok(2);
+    }
+    let catalog = match Catalog::load() {
+        Ok(cat) => cat,
+        Err(e) => {
+            eprintln!("error: {e:#}; run `dotfiles sync` to regenerate reconcile.json");
+            return Ok(2);
         }
     };
-
-    if let PickerOutcome::ProtocolError(err_msg) = picker_outcome {
-        drop(child_stdin.take());
-        let status = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
-        let _ = stderr_handle.join();
-        eprintln!("  {} {err_msg}", u.red(u.glyphs.err));
-        return Ok(if status != 0 { status } else { 1 });
+    if args.list_targets {
+        return list_targets(&catalog, args.json);
     }
-
-    let mut applied = false;
-    if let Some(mut stdin) = child_stdin.take() {
-        match picker_outcome {
-            PickerOutcome::Apply(keys) if !keys.is_empty() => {
-                let cmd = serde_json::json!({"cmd": "apply", "keys": keys});
-                writeln!(stdin, "{cmd}")?;
-                stdin.flush()?;
-                applied = true;
+    let (targets, exclude) = match &args.changelog {
+        Some(id) => (std::slice::from_ref(id), &[][..]),
+        None => (args.targets.as_slice(), args.exclude.as_slice()),
+    };
+    let filter = match catalog.select(targets, exclude, &args.only) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return Ok(2);
+        }
+    };
+    let options = Options {
+        refresh: args.refresh,
+        now: args.now,
+        check_rolling: args.check_rolling || args.changelog.is_some(),
+    };
+    if !args.json && io::stderr().is_terminal() {
+        eprintln!("  Checking for upgrades…");
+    }
+    let plan = Plan::check(catalog, filter, options)?;
+    if let Some(id) = &args.changelog {
+        if let Some(item) = plan.items().next() {
+            let info = plan.load_changelog(item)();
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!("{}\n{}", info.title, info.body);
+                if !info.url.is_empty() {
+                    println!("Link: {}", info.url);
+                }
             }
-            _ => {
-                let _ = writeln!(stdin, "{{\"cmd\":\"cancel\"}}");
-                let _ = stdin.flush();
-                println!("  {}", u.dim("Cancelled."));
+        } else if args.json {
+            println!(
+                "{}",
+                json!({"target":id,"status":"up_to_date","title":id,"body":"Already up to date."})
+            );
+        } else {
+            println!("{id}: already up to date.");
+        }
+        return Ok(0);
+    }
+    let report = plan.report();
+    let u = Ui::stdout();
+    let items = plan.items().cloned().collect::<Vec<_>>();
+    if !args.json {
+        let filter = &report.filter;
+        print_plan_to_scrollback(
+            &u,
+            &PlanView {
+                layers: &filter
+                    .layers
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+                targets: &filter.targets,
+                excludes: &filter.excludes,
+                notices: &filter.notices,
+                proxy_warning: report.proxy_warning.as_deref(),
+                cache_age: plan.cache_age,
+                probes: &report.probes,
+                items: &items,
+                dry_run: args.dry_run,
+            },
+        );
+    }
+    if args.dry_run {
+        return print_report(report, args.json);
+    }
+    let mut keys = items
+        .iter()
+        .filter(|i| i.default_selected && i.is_selectable())
+        .map(|i| i.key.clone())
+        .collect::<Vec<_>>();
+    if !args.yes && items.iter().any(Item::is_selectable) {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            eprintln!(
+                "error: non-interactive stdin with pending upgrades; pass --yes to apply or --dry-run to inspect"
+            );
+            return Ok(1);
+        }
+        let held = items
+            .iter()
+            .any(|i| matches!(i.status.as_str(), "cooldown" | "rolling"));
+        let choice = if args.interactive {
+            "select"
+        } else {
+            prompt_apt_confirm(&u, keys.len(), held)
+        };
+        let outcome = match choice {
+            "yes" => PickerOutcome::Apply(keys),
+            "select" => run_inline_picker(items, &plan)?,
+            _ => PickerOutcome::Cancelled,
+        };
+        match outcome {
+            PickerOutcome::Apply(selected) => keys = selected,
+            PickerOutcome::Cancelled => {
+                println!("  Cancelled.");
+                return Ok(0);
             }
         }
     }
-
-    if applied {
-        println!();
+    if !args.json && !keys.is_empty() {
+        println!("  Applying {} upgrade(s)…", keys.len());
     }
-    let code = drain_apply_events(&u, &rx, &mut child);
-    let _ = stderr_handle.join();
-    Ok(code)
+    print_report(&plan.apply(&keys, args.verbose, !args.no_doctor), args.json)
 }
-
-fn drain_apply_events(
-    u: &Ui,
-    rx: &mpsc::Receiver<BridgeMsg>,
-    child: &mut std::process::Child,
-) -> i32 {
-    let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    let mut frame: usize = 0;
-    let mut active_layer: Option<(String, String)> = None;
-    let mut total_changes: usize = 0;
-    let mut exit_code: i32 = 1;
-    let mut saw_finished = false;
-    let mut retry_cmd: Option<String> = None;
-    let mut total_elapsed: f64 = 0.0;
-
-    loop {
-        match rx.recv_timeout(Duration::from_millis(80)) {
-            Ok(BridgeMsg::Event(EngineEvent::ApplyStart { layer })) => {
-                active_layer = Some((layer, String::new()));
-            }
-            Ok(BridgeMsg::Event(EngineEvent::LayerProgress { layer, detail })) => {
-                active_layer = Some((layer, detail));
-            }
-            Ok(BridgeMsg::Event(EngineEvent::LayerDone {
-                layer,
-                status,
-                elapsed,
-                changes,
-                notes,
-                error_output,
-            })) => {
-                print!("\r\x1b[2K");
-                active_layer = None;
-                total_changes += changes.len();
-                let icon = match status.as_str() {
-                    "ok" => u.green(u.glyphs.ok),
-                    "warn" => u.yellow(u.glyphs.warn),
-                    "skipped" => u.dim("○"),
-                    _ => u.red(u.glyphs.err),
-                };
-                let summary = if !changes.is_empty() {
-                    format!("{} updated", changes.len())
-                } else if status == "ok" {
-                    "no changes".to_string()
-                } else {
-                    status.clone()
-                };
-                println!(
-                    "  {icon} {}  {}  {}",
-                    u.bold(&format!("{layer:<10}")),
-                    summary,
-                    u.dim(&format_dur(elapsed))
-                );
-                for ch in changes {
-                    match (ch.old.as_deref(), ch.new.as_deref()) {
-                        (Some(o), Some(n)) => println!(
-                            "      {:<26} {} {} {}",
-                            ch.name,
-                            u.dim(o),
-                            u.dim(u.glyphs.step),
-                            u.cyan(n)
-                        ),
-                        (None, Some(n)) => println!("      {:<26} {}", ch.name, u.green(&format!("+ {n}"))),
-                        (Some(o), None) => println!("      {:<26} {}", ch.name, u.red(&format!("- {o}"))),
-                        _ => {}
-                    }
-                }
-                for n in notes {
-                    println!("      {}", u.dim(&n));
-                }
-                if status == "error" && !error_output.is_empty() {
-                    for ln in error_output.lines().take(6) {
-                        println!("      {}", u.red(ln));
-                    }
-                }
-            }
-            Ok(BridgeMsg::Event(EngineEvent::PostflightDone {
-                layer,
-                status,
-                elapsed,
-                summary,
-                notes,
-                issues,
-                error_output,
-            })) => {
-                print!("\r\x1b[2K");
-                active_layer = None;
-                let icon = match status.as_str() {
-                    "ok" => u.green(u.glyphs.ok),
-                    "warn" | "deferred" => u.yellow(u.glyphs.warn),
-                    "skipped" => u.dim("○"),
-                    _ => u.red(u.glyphs.err),
-                };
-                println!(
-                    "  {icon} {}  {}  {}",
-                    u.bold(&format!("{layer:<10}")),
-                    summary.as_deref().unwrap_or(&status),
-                    u.dim(&format_dur(elapsed))
-                );
-                for n in notes {
-                    println!("      {}", u.dim(&n));
-                }
-                for iss in issues {
-                    let colored = if iss.severity == "error" {
-                        u.red(&format!("{} {}", u.glyphs.warn, iss.message))
-                    } else {
-                        u.yellow(&format!("{} {}", u.glyphs.warn, iss.message))
-                    };
-                    println!("      {colored}");
-                }
-                if status == "error" && !error_output.is_empty() {
-                    for ln in error_output.lines().take(6) {
-                        println!("      {}", u.red(ln));
-                    }
-                }
-            }
-            Ok(BridgeMsg::Event(EngineEvent::Error { message })) => {
-                print!("\r\x1b[2K");
-                eprintln!("  {} {message}", u.red(u.glyphs.err));
-            }
-            Ok(BridgeMsg::Event(EngineEvent::Finished {
-                exit_code: ec,
-                elapsed,
-                retry_command,
-            })) => {
-                print!("\r\x1b[2K");
-                saw_finished = true;
-                exit_code = ec;
-                total_elapsed = elapsed;
-                retry_cmd = retry_command;
-                break;
-            }
-            Ok(BridgeMsg::Event(_)) => {}
-            Ok(BridgeMsg::DecodeError(msg)) => {
-                print!("\r\x1b[2K");
-                eprintln!("  {} {msg}", u.red(u.glyphs.err));
-                exit_code = 1;
-                break;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Some((ref layer, ref detail)) = active_layer {
-                    let sp = spinner[frame % spinner.len()];
-                    frame = frame.wrapping_add(1);
-                    let short: String = detail.chars().take(50).collect();
-                    print!(
-                        "\r\x1b[2K  {} {}  {}",
-                        u.cyan(sp),
-                        u.bold(&format!("{layer:<10}")),
-                        u.dim(&short)
-                    );
-                    let _ = io::stdout().flush();
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-
-    let child_code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1);
-    if !saw_finished {
-        eprintln!(
-            "  {} upgrade helper disconnected unexpectedly (exit {child_code})",
-            u.red(u.glyphs.err)
-        );
-        return if child_code != 0 { child_code } else { 1 };
-    }
-    if exit_code == 0 && child_code != 0 {
-        exit_code = child_code;
-    }
-
-    if total_elapsed > 0.0 {
-        println!(
-            "\n  {}",
-            u.dim(&format!(
-                "Completed in {} · {total_changes} change(s)",
-                format_dur(total_elapsed)
-            ))
-        );
-    }
-    if let Some(retry) = retry_cmd {
-        println!("  {} {retry}", u.yellow("Retry failed:"));
-    }
-    exit_code
-}
-
 // --------------------------------------------------------------------------
 // Unit tests
 
@@ -1588,9 +1093,9 @@ fn drain_apply_events(
 mod tests {
     use super::*;
 
-    fn sample_items() -> Vec<PlanItemDto> {
+    fn sample_items() -> Vec<Item> {
         vec![
-            PlanItemDto {
+            Item {
                 key: "mise:gh".to_string(),
                 layer: "mise".to_string(),
                 id: "gh".to_string(),
@@ -1603,8 +1108,9 @@ mod tests {
                 release_url: None,
                 note: None,
                 default_selected: true,
+                ..Default::default()
             },
-            PlanItemDto {
+            Item {
                 key: "mise:stylua".to_string(),
                 layer: "mise".to_string(),
                 id: "stylua".to_string(),
@@ -1617,8 +1123,9 @@ mod tests {
                 release_url: None,
                 note: Some("cooldown (1d)".to_string()),
                 default_selected: false,
+                ..Default::default()
             },
-            PlanItemDto {
+            Item {
                 key: "mise:dotfiles".to_string(),
                 layer: "mise".to_string(),
                 id: "dotfiles".to_string(),
@@ -1631,8 +1138,9 @@ mod tests {
                 release_url: None,
                 note: Some("pinned: 0.13.1".to_string()),
                 default_selected: false,
+                ..Default::default()
             },
-            PlanItemDto {
+            Item {
                 key: "fetch:kitty".to_string(),
                 layer: "fetch".to_string(),
                 id: "kitty".to_string(),
@@ -1645,6 +1153,7 @@ mod tests {
                 release_url: None,
                 note: None,
                 default_selected: true,
+                ..Default::default()
             },
         ]
     }
@@ -1693,31 +1202,9 @@ mod tests {
         let vis = st.visible_indices();
         assert_eq!(vis, vec![3]);
         st.clamp_cursor();
-        assert_eq!(st.current_item().map(|i| i.key.as_str()), Some("fetch:kitty"));
-    }
-
-    #[test]
-    fn upgrade_args_reconstruct_helper_flags() {
-        let args = UpgradeArgs {
-            targets: vec!["@agents".to_string(), "--yes".to_string()],
-            dry_run: true,
-            exclude: vec!["@fonts".to_string()],
-            refresh: true,
-            ..Default::default()
-        };
         assert_eq!(
-            args.to_helper_args(true),
-            vec![
-                "--dry-run",
-                "--exclude",
-                "@fonts",
-                "--refresh",
-                "--protocol",
-                "ndjson",
-                "--",
-                "@agents",
-                "--yes",
-            ]
+            st.current_item().map(|i| i.key.as_str()),
+            Some("fetch:kitty")
         );
     }
 }

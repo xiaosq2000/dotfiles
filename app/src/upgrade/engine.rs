@@ -1,0 +1,368 @@
+use super::*;
+use anyhow::{Context, Result, ensure};
+
+pub struct Plan {
+    catalog: Catalog,
+    dirs: sheldon::Dirs,
+    options: Options,
+    start: Instant,
+    report: Report,
+    pub cache_age: Option<f64>,
+}
+
+fn probe(
+    layer: Layer,
+    catalog: &Catalog,
+    dirs: &sheldon::Dirs,
+    filter: &Selection,
+    options: Options,
+) -> Probe {
+    let start = Instant::now();
+    let mut targets = catalog
+        .targets
+        .iter()
+        .filter(|t| t.layer == layer && filter.keys.contains(&t.key()))
+        .collect::<Vec<_>>();
+    targets.sort_by_key(|t| &t.id);
+    let rolling = options.check_rolling || !filter.targets.is_empty();
+    let (name, noun) = match layer {
+        Layer::Mise => ("mise", "tools"),
+        Layer::Pixi => ("pixi", "environments"),
+        Layer::Fetch => ("dotfiles-fetch", "downloads"),
+        Layer::Sheldon => ("sheldon", "plugins"),
+    };
+    if runner::find(name).is_none() {
+        return Probe {
+            status: "skipped".into(),
+            summary: Some(format!("{name} not installed")),
+            ..Probe::default()
+        };
+    }
+    if targets.is_empty() {
+        return Probe {
+            summary: Some(format!("0 matching {noun}")),
+            ..Probe::new(0)
+        };
+    }
+    let result = match layer {
+        Layer::Mise => mise::probe(catalog, &targets, options.now),
+        Layer::Pixi => Ok(pixi::probe(&targets, rolling)),
+        Layer::Fetch => fetch::probe(&targets, rolling),
+        Layer::Sheldon => sheldon::probe(&targets, dirs),
+    };
+    match result {
+        Ok(mut probe) => {
+            probe.finish(layer, start);
+            probe
+        }
+        Err(error) => Probe {
+            failed: targets.len(),
+            status: "error".into(),
+            summary: Some(format!("{name} outdated failed")),
+            error_output: format!("{error:#}"),
+            elapsed: elapsed(start),
+            ..Probe::new(targets.len())
+        },
+    }
+}
+
+fn valid_cache(
+    probes: &BTreeMap<String, Probe>,
+    catalog: &Catalog,
+    filter: &Selection,
+    options: Options,
+) -> bool {
+    let mut seen = BTreeSet::new();
+    probes.len() == filter.layers.len()
+        && filter.layers.iter().all(|&layer| {
+            probes.get(layer.name()).is_some_and(|probe| {
+                probe.items.iter().all(|item| {
+                    let Some(target) = catalog
+                        .targets
+                        .iter()
+                        .find(|t| t.layer == layer && t.id == item.id)
+                    else {
+                        return false;
+                    };
+                    let selected = match item.status.as_str() {
+                        "available" | "estimated" | "live_check" => true,
+                        "cooldown" | "pinned" | "failed" => false,
+                        "rolling" => options.check_rolling || !filter.targets.is_empty(),
+                        _ => return false,
+                    };
+                    seen.insert(&item.key)
+                        && filter.keys.contains(&item.key)
+                        && item.key == target.key()
+                        && item.layer == layer.name()
+                        && item.backend_id == target.backend_id
+                        && item.default_selected == selected
+                        && (layer != Layer::Sheldon || sheldon::validate(item))
+                })
+            })
+        })
+}
+
+impl Plan {
+    pub fn check(catalog: Catalog, filter: Selection, options: Options) -> Result<Self> {
+        let start = Instant::now();
+        let dirs = if filter.layers.contains(&Layer::Sheldon) {
+            sheldon::dirs(&catalog)
+        } else {
+            Default::default()
+        };
+        let proxy_warning = runner::proxy_warning();
+        let key = state::Key::new(&catalog, &dirs, &filter, options)?;
+        let cached = if options.refresh {
+            None
+        } else {
+            key.read()
+                .filter(|(p, _)| valid_cache(p, &catalog, &filter, options))
+        };
+        let (probes, cache_age) = if let Some((probes, age)) = cached {
+            (probes, Some(age))
+        } else {
+            let results = runner::parallel(&filter.layers, 4, |&layer| {
+                (
+                    layer.to_string(),
+                    probe(layer, &catalog, &dirs, &filter, options),
+                )
+            });
+            let probes = results.into_iter().collect();
+            if !filter.layers.is_empty() {
+                key.write(&probes);
+            }
+            (probes, None)
+        };
+        let error = probes.values().any(|p| p.status == "error");
+        let report = Report {
+            schema_version: 2,
+            mode: "dry_run",
+            filter,
+            probes,
+            proxy_warning,
+            elapsed: elapsed(start),
+            status: if error { "error" } else { "ok" }.into(),
+            exit_code: i32::from(error),
+            ..Report::default()
+        };
+        Ok(Self {
+            catalog,
+            dirs,
+            options,
+            start,
+            report,
+            cache_age,
+        })
+    }
+
+    pub fn report(&self) -> &Report {
+        &self.report
+    }
+    pub fn items(&self) -> impl Iterator<Item = &Item> {
+        self.report
+            .filter
+            .layers
+            .iter()
+            .flat_map(|layer| &self.report.probes[layer.name()].items)
+    }
+    pub fn load_changelog(&self, item: &Item) -> impl FnOnce() -> Changelog + Send + use<> {
+        let item = item.clone();
+        let dirs = self.dirs.clone();
+        move || github::changelog(&item, &dirs)
+    }
+
+    // Resolve keys once, before mutation. Never accept backend arguments from the UI.
+    fn approved(&self, keys: &[String]) -> Result<Vec<&Item>> {
+        let mut seen = BTreeSet::new();
+        keys.iter()
+            .filter(|k| seen.insert(*k))
+            .map(|key| {
+                self.items()
+                    .find(|item| item.key == *key && item.is_selectable())
+                    .with_context(|| {
+                        format!("cannot approve unprobed or non-selectable target {key}")
+                    })
+            })
+            .collect()
+    }
+    fn execute(
+        &self,
+        keys: &[String],
+        verbose: bool,
+        results: &mut Vec<Outcome>,
+    ) -> Result<Option<Postflight>> {
+        let approved = self.approved(keys)?;
+        if approved.is_empty() {
+            return Ok(None);
+        }
+        let _lock = state::lock().context("lock failure")?;
+        ensure!(
+            Catalog::load()? == self.catalog
+                && (!self.report.filter.layers.contains(&Layer::Sheldon)
+                    || sheldon::dirs(&self.catalog) == self.dirs),
+            "upgrade catalog changed; review a new plan"
+        );
+        let mut pending = state::pending()?;
+        state::invalidate();
+        for layer in Layer::ALL {
+            let ops = approved
+                .iter()
+                .copied()
+                .filter(|item| item.layer == layer.name())
+                .collect::<Vec<_>>();
+            if ops.is_empty() {
+                continue;
+            }
+            let start = Instant::now();
+            let new_marker = matches!(layer, Layer::Mise | Layer::Fetch) && pending.insert(layer);
+            if new_marker {
+                state::save(&pending).context("failed to persist pending-reconcile breadcrumb")?;
+            }
+            let mut result = match layer {
+                Layer::Mise => mise::apply(&self.catalog, &ops, self.options.now, verbose),
+                Layer::Pixi => pixi::apply(&ops, verbose),
+                Layer::Fetch => fetch::apply(&ops, verbose),
+                Layer::Sheldon => sheldon::apply(&ops, &self.dirs, verbose),
+            };
+            result.elapsed = elapsed(start);
+            let rollback = new_marker && !result.mutated;
+            results.push(result);
+            if rollback {
+                pending.remove(&layer);
+                state::save(&pending)?;
+            }
+        }
+        state::invalidate();
+        Ok((!pending.is_empty()).then(|| postflight::reconcile(&pending, verbose)))
+    }
+
+    pub fn apply(self, keys: &[String], verbose: bool, doctor: bool) -> Report {
+        let mut results = Vec::new();
+        let post = self.execute(keys, verbose, &mut results);
+        let mut report = self.report;
+        report.mode = "apply";
+        match post {
+            Ok(reconcile) => {
+                report.reconcile = reconcile;
+                report.doctor = doctor.then(postflight::doctor);
+            }
+            Err(e) => results.push(Outcome {
+                status: "error".into(),
+                error_output: format!("refusing to apply: {e:#}"),
+                ..Outcome::new("upgrade")
+            }),
+        }
+        let failed = results
+            .iter()
+            .flat_map(|r| r.failed_keys.iter().cloned())
+            .collect::<BTreeSet<_>>();
+        if !failed.is_empty() {
+            report.retry_command = Some(format!(
+                "dotfiles upgrade {}",
+                failed.into_iter().collect::<Vec<_>>().join(" ")
+            ));
+        }
+        let posts = || report.reconcile.iter().chain(&report.doctor);
+        if results.iter().any(|r| r.status == "error") || posts().any(|p| p.status == "error") {
+            report.exit_code = 1;
+        }
+        report.status = if report.exit_code != 0 {
+            "error"
+        } else if posts().any(|p| matches!(p.status.as_str(), "warn" | "deferred")) {
+            "warn"
+        } else if keys.is_empty() {
+            "noop"
+        } else {
+            "ok"
+        }
+        .into();
+        report.results = results;
+        report.elapsed = elapsed(self.start);
+        report
+    }
+}
+
+pub fn recover(verbose: bool) -> Report {
+    let start = Instant::now();
+    let mut report = Report {
+        schema_version: 2,
+        mode: "recover",
+        ..Report::default()
+    };
+    let mut run = || -> Result<Option<Postflight>> {
+        let _lock = state::lock()?;
+        let layers = state::pending()?;
+        report.filter.layers = layers.iter().copied().collect();
+        report.filter.layers.sort_by_key(|l| l.name());
+        Ok((!layers.is_empty()).then(|| postflight::reconcile(&layers, verbose)))
+    };
+    report.reconcile = run().unwrap_or_else(|e| Some(Postflight::error(format!("{e:#}"))));
+    report.status = report
+        .reconcile
+        .as_ref()
+        .map_or_else(|| "noop".into(), |p| p.status.clone());
+    report.exit_code = i32::from(!matches!(report.status.as_str(), "noop" | "ok"));
+    report.elapsed = elapsed(start);
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Plan {
+        let catalog = Catalog::parse(
+            r#"{"upgrade_catalog":{"schema_version":1,"targets":[
+            {"layer":"mise","id":"tool","backend_id":"aqua:org/tool","policy":"latest"},
+            {"layer":"mise","id":"held","backend_id":"held","policy":"exact"}
+        ],"groups":{}}}"#,
+        )
+        .unwrap();
+        let filter = catalog.select(&[], &[], &[]).unwrap();
+        let mut probe = Probe::new(2);
+        probe
+            .items
+            .push(Item::new(&catalog.targets[0], "1", Some("2"), "available"));
+        probe
+            .items
+            .push(Item::new(&catalog.targets[1], "1", Some("2"), "pinned"));
+        let report = Report {
+            filter,
+            probes: BTreeMap::from([("mise".into(), probe)]),
+            ..Default::default()
+        };
+        Plan {
+            catalog,
+            report,
+            dirs: Default::default(),
+            options: Options::default(),
+            cache_age: None,
+            start: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn approval_never_expands_or_reinterprets_keys() {
+        let plan = fixture();
+        let key = String::from("mise:tool");
+        let ops = plan.approved(&[key.clone(), key.clone()]).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].backend_id, "aqua:org/tool");
+        for invalid in ["mise:held", "mise:absent", "pixi:tool", "@group", "*"] {
+            assert!(plan.approved(&[key.clone(), invalid.into()]).is_err());
+        }
+    }
+
+    #[test]
+    fn cache_cannot_supply_other_backend_arguments() {
+        let mut plan = fixture();
+        let valid =
+            |p: &Plan| valid_cache(&p.report.probes, &p.catalog, &p.report.filter, p.options);
+        assert!(valid(&plan));
+        plan.report.probes.get_mut("mise").unwrap().items[0].backend_id = "other".into();
+        assert!(!valid(&plan));
+        let mut plan = fixture();
+        plan.report.probes.get_mut("mise").unwrap().items[1].default_selected = true;
+        assert!(!valid(&plan));
+    }
+}

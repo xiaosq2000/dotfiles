@@ -54,9 +54,9 @@ description = "Run all pre-commit hooks and the full offline repository test sui
 run = """
 set -eu
 pre-commit run --all-files
+if [ -z "${DOTFILES_APP_BIN:-}" ]; then
+    cargo build --locked --manifest-path app/Cargo.toml
+    export DOTFILES_APP_BIN="${CARGO_TARGET_DIR:-app/target}/debug/dotfiles"
+fi
 python3 -m unittest discover -s tests -v
 """
-
-[tasks.upgrade]
-description = "Upgrade managed toolchains locally (mise, pixi, fetch, sheldon)"
-run = "python3 dot_local/libexec/dotfiles/executable_upgrade-toolchain.py"

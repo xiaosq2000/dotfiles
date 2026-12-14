@@ -7,9 +7,9 @@ use crate::host::HostReport;
 use crate::model::FullSnapshot;
 use crate::network::{self, MuxState, NetDevBytes, ProbeUpdate};
 use crate::upgrade::Catalog;
+use crate::upgrade::{Options, Plan};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::Duration;
@@ -246,73 +246,42 @@ impl Jobs {
 }
 
 fn probe_upgrade() -> UpgradeProbeUpdate {
-    let helper = home_dir().join(".local/libexec/dotfiles/upgrade-toolchain.py");
-    let output = Command::new(&helper).args(["--dry-run", "--json"]).output();
-    match output {
-        Ok(out) => {
-            let raw = String::from_utf8_lossy(&out.stdout);
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                let mut items = Vec::new();
-                let mut failed_layers = 0usize;
-                let mut failed_items = 0usize;
-                let mut probed_layers = 0usize;
-                if let Some(probes) = val.get("probes").and_then(|v| v.as_object()) {
-                    for (_layer, pval) in probes {
-                        let st = pval.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                        if st != "skipped" {
-                            probed_layers += 1;
-                        }
-                        if st == "error" {
-                            failed_layers += 1;
-                        }
-                        if let Some(f) = pval.get("failed").and_then(|v| v.as_u64()) {
-                            failed_items += f as usize;
-                        }
-                        if let Some(arr) = pval.get("items").and_then(|v| v.as_array()) {
-                            for entry in arr {
-                                if let Ok(dto) = serde_json::from_value::<crate::upgrade::PlanItemDto>(
-                                    entry.clone(),
-                                ) {
-                                    items.push(dto);
-                                }
-                            }
-                        }
-                    }
-                }
-                let report_error = val.get("status").and_then(|v| v.as_str()) == Some("error")
-                    || !out.status.success();
-                let avail = items.iter().filter(|it| it.default_selected).count();
-                let held = items.iter().filter(|it| it.is_held()).count();
-                let summary = if report_error || failed_layers > 0 || failed_items > 0 {
-                    let errs = failed_layers.max(failed_items).max(1);
-                    if avail > 0 {
-                        format!("{avail} upgrade(s) available · {errs} probe failure(s)")
-                    } else {
-                        format!("Upgrade probe finished with {errs} failure(s)")
-                    }
-                } else if probed_layers == 0 {
-                    "No active toolchain layers to probe.".to_string()
-                } else if avail == 0 && held == 0 {
-                    format!("All {probed_layers} probed toolchain layer(s) up to date.")
-                } else if held > 0 {
-                    format!("{avail} upgrade(s) available · {held} held back (press U to upgrade)")
+    let check = || {
+        let catalog = Catalog::load()?;
+        let filter = catalog.select(&[], &[], &[])?;
+        Plan::check(catalog, filter, Options::default())
+    };
+    match check() {
+        Ok(plan) => {
+            let probes = &plan.report().probes;
+            let failed_layers = probes.values().filter(|p| p.status == "error").count();
+            let failed_items: usize = probes.values().map(|p| p.failed).sum();
+            let probed_layers = probes.values().filter(|p| p.status != "skipped").count();
+            let items = plan.items().cloned().collect::<Vec<_>>();
+            let report_error = plan.report().exit_code != 0;
+            let avail = items.iter().filter(|it| it.default_selected).count();
+            let held = items.iter().filter(|it| it.is_held()).count();
+            let summary = if report_error || failed_layers > 0 || failed_items > 0 {
+                let errs = failed_layers.max(failed_items).max(1);
+                if avail > 0 {
+                    format!("{avail} upgrade(s) available · {errs} probe failure(s)")
                 } else {
-                    format!("{avail} upgrade(s) available across toolchains (press U to upgrade)")
-                };
-                UpgradeProbeUpdate { items, summary }
-            } else {
-                UpgradeProbeUpdate {
-                    items: Vec::new(),
-                    summary: format!(
-                        "Upgrade probe failed (exit {})",
-                        out.status.code().unwrap_or(1)
-                    ),
+                    format!("Upgrade probe finished with {errs} failure(s)")
                 }
-            }
+            } else if probed_layers == 0 {
+                "No active toolchain layers to probe.".to_string()
+            } else if avail == 0 && held == 0 {
+                format!("All {probed_layers} probed toolchain layer(s) up to date.")
+            } else if held > 0 {
+                format!("{avail} upgrade(s) available · {held} held back (press U to upgrade)")
+            } else {
+                format!("{avail} upgrade(s) available across toolchains (press U to upgrade)")
+            };
+            UpgradeProbeUpdate { items, summary }
         }
-        Err(err) => UpgradeProbeUpdate {
+        Err(e) => UpgradeProbeUpdate {
             items: Vec::new(),
-            summary: format!("Upgrade probe failed: {err}"),
+            summary: format!("Upgrade probe failed: {e}"),
         },
     }
 }

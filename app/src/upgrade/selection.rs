@@ -14,7 +14,7 @@ impl Layer {
 }
 
 /// Materialize allowed keys, not a wildcard to be expanded by each adapter.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Selection {
     pub layers: Vec<Layer>,
     pub targets: Vec<String>,

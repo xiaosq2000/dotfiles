@@ -123,7 +123,10 @@ impl Catalog {
         for target in &catalog.targets {
             for field in [&target.id, &target.backend_id] {
                 ensure!(
-                    !field.trim().is_empty() && !field.starts_with('-') && !field.contains('\0'),
+                    !field.trim().is_empty()
+                        && !field.starts_with('-')
+                        && !field.contains('*')
+                        && !field.chars().any(char::is_control),
                     "invalid upgrade target identifier"
                 );
             }
@@ -202,6 +205,8 @@ mod tests {
         for (field, value) in [
             ("layer", "other"),
             ("backend_id", "--all"),
+            ("backend_id", "*"),
+            ("id", "embedded\nnewline"),
             ("id", ""),
             ("policy", "unknown"),
             ("aliases", "not-an-array"),

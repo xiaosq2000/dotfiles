@@ -60,7 +60,7 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
 {{- /*
   Unified 4-layer upgrade catalog compiled once from .chezmoidata/* +
   software-selection + sheldon plugins.toml (zero $HOME probes).
-  Consumed by both Python `upgrade/` and Rust `dotfiles` CLI/TUI/completions.
+  Used by `dotfiles` for upgrades, dashboard rows, and completion.
 */ -}}
 {{- $sheldonToml := include "private_dot_config/sheldon/plugins.toml" | fromToml -}}
 {{- $sheldonNames := list -}}

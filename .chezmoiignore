@@ -51,8 +51,6 @@ tests
 .local/bin/herdr
 .local/libexec/dotfiles/reconcile/__pycache__
 .local/libexec/dotfiles/reconcile/__pycache__/**
-.local/libexec/dotfiles/upgrade/__pycache__
-.local/libexec/dotfiles/upgrade/__pycache__/**
 
 # .secrets is a separate, local-only repository that happens to live in $HOME.
 # It must never be managed here and must never reach this public repo. chezmoi
