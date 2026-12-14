@@ -54,11 +54,11 @@ class UnitChecks(unittest.TestCase):
                 self.assertIn(did, downloads, f"upgrade_groups.{gname} references unknown download {did}")
             for pid in gspec.get("packages", []):
                 self.assertIn(pid, all_pixi_pkgs, f"upgrade_groups.{gname} references unknown pixi package {pid}")
-        cli_cargo = tomllib.loads((ROOT / "cli/Cargo.toml").read_text(encoding="utf-8"))
+        app_cargo = tomllib.loads((ROOT / "app/Cargo.toml").read_text(encoding="utf-8"))
         self.assertEqual(
             catalog["dotfiles-cli"].get("version"),
-            cli_cargo["package"]["version"],
-            ".chezmoidata/mise.toml [mise.dotfiles-cli].version must match cli/Cargo.toml",
+            app_cargo["package"]["version"],
+            ".chezmoidata/mise.toml [mise.dotfiles-cli].version must match app/Cargo.toml",
         )
 
     def test_system_packages_schema(self):
@@ -667,9 +667,9 @@ class ChezmoiChecks(unittest.TestCase):
     def test_zotero_profile_setup(self):
         _run_script([sys.executable, str(TESTS / "check_zotero_profile.py")])
 
-    @unittest.skipIf(os.environ.get("SKIP_RUST_CLI") == "1", "Rust CLI binary tested in CI cli job")
-    def test_dotfiles_cli(self):
-        _run_script([sys.executable, str(TESTS / "check_dotfiles_cli.py")])
+    @unittest.skipIf(os.environ.get("SKIP_RUST_APP") == "1", "Rust app binary tested in CI app job")
+    def test_app(self):
+        _run_script([sys.executable, str(TESTS / "check_app.py")])
 
 
 class SecretHookChecks(unittest.TestCase):

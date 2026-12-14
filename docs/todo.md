@@ -8,7 +8,7 @@ working. Delete an entry once it is done; git keeps the history.
 Checked on 2026-12-07. The L3 WireGuard mesh (`dotfiles network wg`,
 NetworkManager profile `IMRL Mesh` on kernel `wg0` across `laptop` and
 `workstation` via `imrl` hub) is active with `workstation` targeting
-`100.64.0.2` directly, and `cli/src/vpn.rs` (`is_busy_ssh_cmdline`) already
+`100.64.0.2` directly, and `app/src/vpn.rs` (`is_busy_ssh_cmdline`) already
 ignores `waypipe` SSH helpers. Layer remote LaTeX PDF preview on top:
 
 - **Display transport (`waypipe` + SSH)**: Keep interactive `ssh` delegating to

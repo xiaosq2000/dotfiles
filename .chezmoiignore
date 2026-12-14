@@ -24,8 +24,8 @@ system
 AGENTS.md
 CLAUDE.md
 
-# Repository development task runner, Rust CLI source, and test suite, not user dotfiles.
-cli
+# Repository development task runner, Rust app source, and test suite, not user dotfiles.
+app
 mise.toml
 tests
 

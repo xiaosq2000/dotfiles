@@ -53,7 +53,7 @@ if [ "$INTERACTIVE" = true ] && [ -z "${NO_COLOR:-}" ] && _term_supports_ansi; t
     RESET=$'\033[0m'
 fi
 
-# Detect Nerd Font support (mirrors cli/src/ui.rs; bash & zsh safe).
+# Detect Nerd Font support (mirrors app/src/ui.rs; bash & zsh safe).
 _has_nerd_font() {
     case "${NERD_FONT-}" in
         0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) return 1 ;;
@@ -112,7 +112,7 @@ else
     ICON_ROS="◈"
 fi
 
-# Core message helpers (harmonized with cli/src/ui.rs).
+# Core message helpers (harmonized with app/src/ui.rs).
 # error() writes to stderr, so detect ANSI/Nerd capability on fd 2 rather than fd 1.
 error() {
     local e_red="" e_bold="" e_reset="" e_icon="✗"

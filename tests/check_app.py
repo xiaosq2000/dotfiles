@@ -15,25 +15,25 @@ ROOT = Path(__file__).resolve().parents[1]
 assert shutil.which("chezmoi"), "chezmoi is required"
 
 
-def find_rust_cli():
-    override = os.environ.get("DOTFILES_CLI_BIN")
+def find_app():
+    override = os.environ.get("DOTFILES_APP_BIN")
     if override:
         path = Path(override)
-        assert path.is_file() and os.access(path, os.X_OK), f"DOTFILES_CLI_BIN not executable: {path}"
+        assert path.is_file() and os.access(path, os.X_OK), f"DOTFILES_APP_BIN not executable: {path}"
         return str(path)
     for candidate in (
-        ROOT / "cli/target/release/dotfiles",
-        ROOT / "cli/target/debug/dotfiles",
+        ROOT / "app/target/release/dotfiles",
+        ROOT / "app/target/debug/dotfiles",
     ):
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     found = shutil.which("dotfiles")
-    assert found, "Rust `dotfiles` binary not found (run `cargo build --manifest-path cli/Cargo.toml` or install via mise)"
+    assert found, "Rust `dotfiles` binary not found (run `cargo build --manifest-path app/Cargo.toml` or install via mise)"
     return found
 
 
-RUST_CLI = find_rust_cli()
-CMD = [RUST_CLI]
+RUST_APP = find_app()
+CMD = [RUST_APP]
 
 # 1. --help prints usage and exits 0.
 help_res = subprocess.run([*CMD, "--help"], text=True, capture_output=True, check=True)
@@ -84,7 +84,7 @@ bad_res = subprocess.run([*CMD, "no-such-cmd"], text=True, capture_output=True, 
 assert bad_res.returncode == 2, bad_res
 
 # 3. Run `dotfiles doctor --json` inside a disposable applied container home.
-with tempfile.TemporaryDirectory(prefix="dotfiles-cli-") as tmp:
+with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     home = Path(tmp)
     cfg = home / ".config/chezmoi/chezmoi.toml"
     state = home / "state.boltdb"
@@ -1592,4 +1592,4 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-oc-wrap-") as oc_tmp_str:
         finally:
             probe_srv.close()
 
-print(f"ok       Rust dotfiles CLI ({RUST_CLI}): help, doctor --json, loose-key detection, agent status, wg mesh, openconnect wrapper, and completion pass")
+print(f"ok       Rust dotfiles app ({RUST_APP}): help, doctor --json, loose-key detection, agent status, wg mesh, openconnect wrapper, and completion pass")

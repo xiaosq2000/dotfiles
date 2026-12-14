@@ -38,7 +38,7 @@ jobs:
           DOTFILES_REQUIRE_BWRAP: "1"
         run: python3 -m unittest tests.test_suite.UnitChecks -v
 
-  cli:
+  app:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -47,11 +47,11 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: cli
+          workspaces: app
       - name: Clippy and unit tests
         run: |
-          cargo clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path cli/Cargo.toml
+          cargo clippy --locked --manifest-path app/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path app/Cargo.toml
       - name: Verify generated zsh completion syntax
         run: |
           set -eu
@@ -68,13 +68,13 @@ jobs:
             [ "$ok" -eq 1 ]
           fi
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          cargo run --quiet --manifest-path cli/Cargo.toml -- completion zsh > /tmp/_dotfiles
+          cargo run --quiet --locked --manifest-path app/Cargo.toml -- completion zsh > /tmp/_dotfiles
           zsh -n /tmp/_dotfiles
-      - name: Run Rust CLI integration tests
+      - name: Run Rust app integration tests
         run: |
           set -eu
           sh -c "$(curl -fsLS get.chezmoi.io)" -- -b /usr/local/bin
-          DOTFILES_REQUIRE_BWRAP=1 DOTFILES_CLI_BIN=cli/target/debug/dotfiles python3 tests/check_dotfiles_cli.py
+          DOTFILES_REQUIRE_BWRAP=1 DOTFILES_APP_BIN=app/target/debug/dotfiles python3 tests/check_app.py
 
   smoke:
     runs-on: ubuntu-latest
@@ -100,7 +100,7 @@ jobs:
         run: sh -c "$(curl -fsLS get.chezmoi.io)" -- -b /usr/local/bin
       - name: Run chezmoi render and behavioral test suite
         env:
-          SKIP_RUST_CLI: "1"
+          SKIP_RUST_APP: "1"
         run: python3 -m unittest tests.test_suite.ChezmoiChecks -v
       - name: Apply in a clean home without a key or software bundles
         run: |

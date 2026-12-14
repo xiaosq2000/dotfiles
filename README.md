@@ -17,7 +17,7 @@ Non-interactive:
 chezmoi init --apply --promptString machine=workstation --promptString theme=rose-pine xiaosq2000
 ```
 
-Daily commands: `dotfiles` (TUI), `dotfiles sync` (reconciles `~` and `/`, prompting `sudo` once if needed), `dotfiles update` (alias for `dotfiles sync --update`), `dotfiles reconcile`, `dotfiles doctor`, `dotfiles upgrade [TARGET|@group] [-n|-y|-i|-x]`, `mise run check`, `mise run cli-check`.
+Daily commands: `dotfiles` (TUI), `dotfiles sync` (reconciles `~` and `/`, prompting `sudo` once if needed), `dotfiles update` (alias for `dotfiles sync --update`), `dotfiles reconcile`, `dotfiles doctor`, `dotfiles upgrade [TARGET|@group] [-n|-y|-i|-x]`, `dotfiles upgrade --recover`, `mise run check`, `mise run app:check`.
 
 ## Secrets, vault, and agent sandbox
 
@@ -64,7 +64,7 @@ case $- in *i*) for _z in "$HOME/.pixi/bin/zsh" /usr/bin/zsh; do [ -z "${NO_ZSH:
 
 ## App direction
 
-- **One binary.** Move `cli/` to `app/` as one Rust package named `dotfiles`. Share logic across the CLI, inline picker, and full-screen TUI. Keep I/O out of rendering; feed background results into the event loop.
+- **One binary.** `app/` builds `dotfiles` as one Rust package. Share logic across the CLI, inline picker, and full-screen TUI. Keep I/O out of rendering; feed background results into the event loop.
 - **Upgrade.** Use only `reconcile.json`’s `upgrade_catalog`. Port all four backends to Rust in stages, then switch once after verifying plans, approval limits, and recovery against Python. Keep Fetch and Reconcile independent.
 - **Releases.** Test by commit SHA without changing the installed version. Batch features into minor releases; reserve patches for fixes. Derive the mise pin, `v0.x.y` tag, and `dotfiles v0.x.y` title from `app/Cargo.toml`. The local release task must verify both published Linux archives and their checksums before fast-forwarding an unchanged `main` to the tagged commit.
 

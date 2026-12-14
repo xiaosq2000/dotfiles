@@ -12,8 +12,8 @@
 __pycache__/
 *.py[cod]
 
-# Rust build artifacts for the in-repo dotfiles CLI (cli/).
-cli/target/
+# Rust build artifacts.
+app/target/
 
 # Private keys never belong in this public repository, in any form git can read.
 # The patterns match anywhere in the tree and after any chezmoi prefix, because

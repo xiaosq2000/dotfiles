@@ -19,12 +19,14 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 
+APP_SRC = ROOT / "app/src"
+
 # Directories at repo root that are not chezmoi target source trees.
 NON_CHEZMOI_TOP_DIRS = {
     ".git",
     ".github",
     ".ruff_cache",
-    "cli",
+    "app",
     "docs",
     "system",
     "tests",
@@ -278,7 +280,7 @@ STATE_FILE_WRITERS: dict[str, tuple[str, ...]] = {
     "reconcile-state.json": ("dot_local/libexec/dotfiles/reconcile/",),
     "zotero-deferred": ("dot_local/libexec/dotfiles/reconcile/",),
     "upgrade-pending.json": ("dot_local/libexec/dotfiles/upgrade/",),
-    "alma/enabled": ("cli/src/alma.rs",),
+    "alma/enabled": ("app/src/alma.rs",),
 }
 
 
@@ -741,14 +743,14 @@ def _unescape_rust_string(raw: str) -> str:
 
 
 def check_rust_remote_shell_snippets() -> None:
-    """Syntax-check and shellcheck every `const REMOTE_*_SH*` POSIX script embedded in Rust CLI."""
+    """Syntax-check and shellcheck every `const REMOTE_*_SH*` POSIX script embedded in Rust app."""
     shellcheck_bin = shutil.which("shellcheck")
     pattern = re.compile(
         r'const\s+(REMOTE_[A-Z0-9_]+_SH(?:_TEMPLATE)?)\s*:\s*&str\s*=\s*"((?:\\.|[^"\\])*)"\s*;',
         re.DOTALL,
     )
     found = 0
-    for rs_path in sorted((ROOT / "cli/src").rglob("*.rs")):
+    for rs_path in sorted(APP_SRC.rglob("*.rs")):
         rel = rs_path.relative_to(ROOT).as_posix()
         text = rs_path.read_text(encoding="utf-8")
         for match in pattern.finditer(text):
@@ -776,7 +778,7 @@ def check_rust_remote_shell_snippets() -> None:
                 if sc.returncode != 0:
                     fail(f"{rel}:{const_name}: shellcheck failed:\n{(sc.stdout + sc.stderr).strip()}")
     if found < 3:
-        fail(f"expected at least 3 REMOTE_*_SH constants in cli/src/, found {found}")
+        fail(f"expected at least 3 REMOTE_*_SH constants in app/src/, found {found}")
 
 
 def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, vpns: dict) -> None:
@@ -1031,12 +1033,11 @@ def check_markdown_links(tracked: list[tuple[str, str]]) -> None:
 
 
 def check_rust_passive_ssh_calls() -> None:
-    cli_src = ROOT / "cli/src"
-    if not cli_src.is_dir():
-        return
+    if not (APP_SRC / "main.rs").is_file():
+        fail("missing app/src/main.rs: cannot check passive SSH calls")
     forbidden_re = re.compile(r'\b(?:run_capture|run_command_with_timeout)\(\s*"ssh"')
     cmd_re = re.compile(r'Command::new\(\s*"ssh"\s*\)')
-    for path in sorted(cli_src.rglob("*.rs")):
+    for path in sorted(APP_SRC.rglob("*.rs")):
         rel = path.relative_to(ROOT)
         lines = path.read_text(encoding="utf-8").splitlines()
         for idx, line in enumerate(lines):

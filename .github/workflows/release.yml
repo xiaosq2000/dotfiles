@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - name: Verify release tag
         run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("cli/Cargo.toml", "rb"))["package"]["version"])')
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("app/Cargo.toml", "rb"))["package"]["version"])')
           [[ "$version" =~ ^0\.[0-9]+\.[0-9]+$ && "$GITHUB_REF_NAME" == "v$version" ]]
       - name: Install musl tools
         run: |
@@ -38,12 +38,12 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: cli
+          workspaces: app
           key: ${{ matrix.target }}
       - name: Build static release binary
         run: |
-          cargo build --release --locked --manifest-path cli/Cargo.toml --target ${{ matrix.target }}
-          bin=cli/target/${{ matrix.target }}/release
+          cargo build --release --locked --manifest-path app/Cargo.toml --target ${{ matrix.target }}
+          bin=app/target/${{ matrix.target }}/release
           [[ "$("$bin/dotfiles" --version)" == "dotfiles ${GITHUB_REF_NAME#v}" ]]
           tar -C "$bin" -czf "dotfiles-$GITHUB_REF_NAME-${{ matrix.platform }}.tar.gz" dotfiles
       - uses: actions/upload-artifact@v4
