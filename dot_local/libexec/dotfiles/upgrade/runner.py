@@ -15,6 +15,8 @@ import tempfile
 import threading
 import time
 from typing import Callable
+import urllib.parse
+import urllib.request
 
 
 def xdg_config_home(env: dict[str, str] | None = None) -> Path:
@@ -137,6 +139,32 @@ def resolve_github_token(env: dict[str, str]) -> str:
     with _gh_token_lock:
         _gh_token_cache[cache_key] = token
     return token
+
+
+def github_release(
+    repo: str, tag: str, env: dict[str, str], *, timeout: float, auto: bool = False,
+) -> tuple[str, dict] | None:
+    base = (env.get("DOTFILES_GITHUB_API") or "https://api.github.com").rstrip("/")
+    official = base.lower() in ("https://api.github.com", "https://api.github.com:443")
+    token = resolve_github_token(env) if official else ""
+    if auto and official and not token:
+        return None  # Do not spend the anonymous GitHub quota on metadata.
+    headers = {"User-Agent": "dotfiles-upgrade", "Accept": "application/vnd.github+json"}
+    for candidate in ([tag] if tag.startswith("v") else [f"v{tag}", tag]):
+        url = f"{base}/repos/{repo}/releases/tags/{urllib.parse.quote(candidate, safe='')}"
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            if req.type not in ("https", "http"):
+                return None
+            if token:
+                req.add_unredirected_header("Authorization", f"Bearer {token}")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return candidate, data
+    return None
 
 
 def check_metered_proxy(env: dict[str, str]) -> str | None:

@@ -637,6 +637,47 @@ def _run(args: list[str], env: dict[str, str], stdin_text: str = "") -> subproce
     )
 
 
+def test_release_credentials_stay_on_official_api() -> None:
+    from http.client import HTTPMessage
+    import io
+    from unittest.mock import patch
+    import urllib.request
+
+    from upgrade.adapters.mise import _enrich_github_release
+    from upgrade.changelog import _fetch_github_release_body
+    from upgrade.model import PlanItem
+
+    requests = []
+
+    def respond(req, **_kwargs):
+        requests.append(req)
+        return io.BytesIO(b'{"name":"test","body":"notes","published_at":"2026-01-01"}')
+
+    endpoints = (
+        ("https://api.github.com", True),
+        ("https://api.github.com:443", True),
+        ("http://api.github.com", False),
+        ("https://api.github.com:8443", False),
+        ("https://api.github.com.example.org", False),
+        ("http://127.0.0.1:8080", False),
+    )
+    with patch("urllib.request.urlopen", respond):
+        for base, trusted in endpoints:
+            env = {"DOTFILES_GITHUB_API": base, "GH_TOKEN": "fixture", "DOTFILES_UPGRADE_GITHUB_API": "on"}
+            requests.clear()
+            item = PlanItem("mise", "test", "github:example/tool", "1", "2")
+            _enrich_github_release(item, env)
+            assert item.published_at == "2026-01-01"
+            assert _fetch_github_release_body("example/tool", "2", env) == ("test", "notes")
+            assert len(requests) == 2
+            for req in requests:
+                assert req.get_header("Authorization") == ("Bearer fixture" if trusted else None), base
+                redirect = urllib.request.HTTPRedirectHandler().redirect_request(
+                    req, io.BytesIO(), 302, "redirect", HTTPMessage(), "https://example.org/elsewhere"
+                )
+                assert redirect and not redirect.has_header("Authorization"), base
+
+
 def test_unit_helpers() -> None:
     assert is_newer_version("1.0.0-rc.9", "1.0.0-rc.10")
     assert is_newer_version("1.0.0-rc.1", "1.0.0")
@@ -1135,6 +1176,7 @@ def test_ndjson_malformed_payloads_probe_errors_and_cache_race() -> None:
 
 
 def main() -> int:
+    test_release_credentials_stay_on_official_api()
     test_unit_helpers()
     test_catalog_and_authoritative_bounds()
     test_cli_validation_and_option_terminator()

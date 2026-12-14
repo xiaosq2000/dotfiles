@@ -6,9 +6,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import time
 from typing import Callable
-import urllib.error
-import urllib.parse
-import urllib.request
 
 from ..model import (
     ApprovedOp,
@@ -23,7 +20,7 @@ from ..model import (
     is_newer_version,
     short_mise_name,
 )
-from ..runner import resolve_github_token, run_cmd, tail_output, which
+from ..runner import github_release, run_cmd, tail_output, which
 
 
 def _parse_mise_outdated_json(raw: str) -> dict[str, dict]:
@@ -91,37 +88,16 @@ def _enrich_github_release(item: PlanItem, env: dict[str, str]) -> None:
     repo = _github_repo_for_mise_backend(item.backend_id)
     if not repo or not item.new:
         return
-    token = resolve_github_token(env)
-    if mode == "auto" and not token:
-        # Avoid unauthenticated GitHub rate limits by default, still attach release link.
-        if not item.release_url:
-            item.release_url = f"https://github.com/{repo}/releases"
-        return
-    base_api = (env.get("DOTFILES_GITHUB_API") or "https://api.github.com").rstrip("/")
-    candidates = [item.new] if item.new.startswith("v") else [f"v{item.new}", item.new]
-    headers = {
-        "User-Agent": "dotfiles-upgrade",
-        "Accept": "application/vnd.github+json",
-    }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    for tag in candidates:
-        url = f"{base_api}/repos/{repo}/releases/tags/{urllib.parse.quote(tag, safe='')}"
-        req = urllib.request.Request(url, headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=4) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        except (urllib.error.URLError, OSError, json.JSONDecodeError):
-            continue
-        if isinstance(data, dict):
-            pub = data.get("published_at")
-            html = data.get("html_url")
-            if isinstance(pub, str) and pub:
-                item.published_at = pub
-            if isinstance(html, str) and html:
-                item.release_url = html
-            return
-    if not item.release_url:
+    result = github_release(repo, item.new, env, timeout=4, auto=mode == "auto")
+    if result:
+        _, data = result
+        pub = data.get("published_at")
+        html = data.get("html_url")
+        if isinstance(pub, str) and pub:
+            item.published_at = pub
+        if isinstance(html, str) and html:
+            item.release_url = html
+    elif not item.release_url:
         item.release_url = f"https://github.com/{repo}/releases"
 
 

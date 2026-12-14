@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import json
-import urllib.error
 import urllib.parse
-import urllib.request
 
 from .adapters.sheldon import _plugin_dir
 from .model import (
@@ -15,7 +12,7 @@ from .model import (
     format_age,
     format_bytes,
 )
-from .runner import resolve_github_token, run_cmd, which
+from .runner import github_release, run_cmd, which
 
 
 def _github_repo_and_tag(item: PlanItem) -> tuple[str, str] | None:
@@ -33,28 +30,13 @@ def _github_repo_and_tag(item: PlanItem) -> tuple[str, str] | None:
 
 
 def _fetch_github_release_body(repo: str, tag: str, env: dict[str, str]) -> tuple[str, str] | None:
-    base_api = (env.get("DOTFILES_GITHUB_API") or "https://api.github.com").rstrip("/")
-    token = resolve_github_token(env)
-    headers = {
-        "User-Agent": "dotfiles-upgrade",
-        "Accept": "application/vnd.github+json",
-    }
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    candidates = [tag] if tag.startswith("v") else [f"v{tag}", tag]
-    for cand in candidates:
-        url = f"{base_api}/repos/{repo}/releases/tags/{urllib.parse.quote(cand, safe='')}"
-        req = urllib.request.Request(url, headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        except (urllib.error.URLError, OSError, json.JSONDecodeError):
-            continue
-        if isinstance(data, dict):
-            title = str(data.get("name") or data.get("tag_name") or cand)
-            body = str(data.get("body") or "").strip()
-            return title, (body or "(release has no changelog text)")
-    return None
+    result = github_release(repo, tag, env, timeout=5)
+    if not result:
+        return None
+    candidate, data = result
+    title = str(data.get("name") or data.get("tag_name") or candidate)
+    body = str(data.get("body") or "").strip()
+    return title, (body or "(release has no changelog text)")
 
 
 def _sheldon_git_log(item: PlanItem, catalog: TargetCatalog, env: dict[str, str]) -> tuple[str, str] | None:
