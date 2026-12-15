@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import json
-import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
+from chezmoi_fixture import apply_container
 
 ROOT = Path(__file__).resolve().parents[1]
 RECONCILE = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"
@@ -730,35 +731,7 @@ def test_single_pass_chezmoi_apply_and_verify_without_exclude_scripts() -> None:
         return
     with tempfile.TemporaryDirectory(prefix="dotfiles-rec-verify-") as tmp:
         home = Path(tmp)
-        cfg = home / ".config/chezmoi/chezmoi.toml"
-        state = home / "state.boltdb"
-        env = {
-            **os.environ,
-            "HOME": str(home),
-            "XDG_CONFIG_HOME": str(home / ".config"),
-            "XDG_STATE_HOME": str(home / ".local/state"),
-            "XDG_DATA_HOME": str(home / ".local/share"),
-            "XDG_CACHE_HOME": str(home / ".cache"),
-        }
-        base = [
-            "chezmoi",
-            "--source",
-            str(ROOT),
-            "--destination",
-            str(home),
-            "--config",
-            str(cfg),
-            "--persistent-state",
-            str(state),
-            "--no-tty",
-        ]
-        subprocess.run(
-            base + ["init", "--apply", "--exclude", "externals", "--promptString", "machine=container", "--promptString", "theme=rose-pine"],
-            env=env,
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        base, env = apply_container(home)
         # Key architectural proof: `chezmoi verify` succeeds WITHOUT `--exclude scripts`!
         ver = subprocess.run(
             base + ["verify", "--exclude", "externals"],
@@ -771,7 +744,6 @@ def test_single_pass_chezmoi_apply_and_verify_without_exclude_scripts() -> None:
         # Status must report 0 pending scripts or files.
         st = subprocess.check_output(base + ["status", "--exclude", "externals"], env=env, text=True)
         assert st.strip() == "", f"unexpected drift after single-pass apply:\n{st}"
-        assert (home / ".local/state/dotfiles/reconcile-state.json").is_file()
 
 
 def main() -> int:

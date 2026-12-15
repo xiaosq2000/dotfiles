@@ -3,6 +3,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -12,6 +13,7 @@ import time
 from pathlib import Path
 
 from app_binary import find_app
+from chezmoi_fixture import apply_container
 
 ROOT = Path(__file__).resolve().parents[1]
 assert shutil.which("chezmoi"), "chezmoi is required"
@@ -70,41 +72,14 @@ assert bad_res.returncode == 2, bad_res
 # 3. Run `dotfiles doctor --json` inside a disposable applied container home.
 with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     home = Path(tmp)
-    cfg = home / ".config/chezmoi/chezmoi.toml"
-    state = home / "state.boltdb"
-    env = {
-        **os.environ,
-        "HOME": str(home),
-        "XDG_CONFIG_HOME": str(home / ".config"),
-        "XDG_STATE_HOME": str(home / ".local/state"),
-        "XDG_DATA_HOME": str(home / ".local/share"),
-        "XDG_CACHE_HOME": str(home / ".cache"),
-        "GIT_CONFIG_NOSYSTEM": "1",
-    }
-    env.pop("HERDR_ENV", None)
-    env.pop("HERDR_BIN_PATH", None)
-    subprocess.run(
-        [
-            "chezmoi", "--source", str(ROOT), "--destination", str(home),
-            "--config", str(cfg), "--persistent-state", str(state),
-            "init", "--apply", "--no-tty", "--exclude", "externals",
-            "--promptString", "machine=container", "--promptString", "theme=rose-pine",
-        ],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=True,
-    )
+    base, env = apply_container(home)
 
     # Wrapper so `chezmoi` inside `dotfiles doctor` sees the isolated config/state.
     wrapper_dir = home / "shim"
     wrapper_dir.mkdir()
-    real_chezmoi = shutil.which("chezmoi")
+    real_chezmoi = base[0]
     chezmoi_shim = wrapper_dir / "chezmoi"
-    chezmoi_shim.write_text(
-        f'#!/bin/sh\nexec "{real_chezmoi}" --source "{ROOT}" --destination "{home}" '
-        f'--config "{cfg}" --persistent-state "{state}" "$@"\n'
-    )
+    chezmoi_shim.write_text(f'#!/bin/sh\nexec {shlex.join(base)} "$@"\n')
     chezmoi_shim.chmod(0o755)
     test_env = {**env, "PATH": f"{wrapper_dir}{os.pathsep}{env['PATH']}"}
 
