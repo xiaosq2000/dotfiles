@@ -12,14 +12,12 @@
 # so a manual installation elsewhere is never adopted, backed up or replaced.
 #
 # Fields:
-#   github    owner/repo; resolves the latest release. Needs asset or file.
+#   github    owner/repo; resolves the latest release. Requires asset.
 #   tag       exact GitHub release tag. sync and update enforce this pin.
-#   asset     release asset name, a glob
-#   file      path in the repository at the latest release tag
-#   url       a direct download, instead of github
-#   asset, file, and url take a string, or a table keyed by platform
-#   ("linux-amd64", "linux-arm64"). A platform missing from the table is
-#   skipped with a warning. A plain string applies to every platform.
+#   asset     release asset glob or table of globs keyed by platform
+#             ("linux-amd64", "linux-arm64"). Missing platforms are skipped.
+#   url       GitHub codeload branch archive instead of github + asset.
+#             Resolved to a commit before downloading.
 #   strip     leading path components to drop from an archive
 #   extract   false keeps an archive as a file, for example a Zotero plugin
 #   filename  destination name for a lone file; required if extract is false
@@ -29,7 +27,6 @@
 #             linking into ~/.local/opt/dotfiles/bin ($PATH)
 #   fonts     globs matched against archive paths; `*` also matches `/`.
 #             Matching files are installed flat, and nothing else is kept.
-#   write     payload-relative path = contents, written after extraction
 #   copy      home-relative path = payload path. Written if missing, and
 #             updated or removed only while it still holds what was written.
 #

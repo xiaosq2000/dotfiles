@@ -18,7 +18,6 @@ import http.server
 import io
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -27,66 +26,31 @@ import tempfile
 import threading
 import tomllib
 import zipfile
+from pathlib import Path
+from typing import cast
 
 ROOT = Path(__file__).resolve().parents[1]
 FETCH = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-fetch"
 
 
+class FixtureServer(http.server.ThreadingHTTPServer):
+    objects: dict[str, Path]
+    requests: list[str]
+
+
 class Releases(http.server.BaseHTTPRequestHandler):
-    """Serves release assets the way GitHub does: /download/<path> redirects
-    to an object URL whose name has nothing to do with the asset's. Also serves
-    /smart/ endpoints with HEAD, ETag/304, versioned redirects, and /codeload/
-    branch archives for smart-skip regression tests."""
-
-    def _serve_smart(self, head_only):
-        routes = self.server.smart
-        if self.path in routes:
-            spec = routes[self.path]
-            if "redirect" in spec:
-                self.send_response(302)
-                self.send_header("Location", spec["redirect"])
-                self.end_headers()
-                return
-            etag = spec.get("etag")
-            if etag and self.headers.get("If-None-Match") == etag:
-                self.send_response(304)
-                self.send_header("ETag", etag)
-                self.end_headers()
-                return
-            data = spec["path"].read_bytes()
-            if not head_only:
-                self.server.get_counts[self.path] = self.server.get_counts.get(self.path, 0) + 1
-            self.send_response(200)
-            if etag:
-                self.send_header("ETag", etag)
-            if spec.get("last_modified"):
-                self.send_header("Last-Modified", spec["last_modified"])
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            if not head_only:
-                self.wfile.write(data)
-            return
-        self.send_error(404)
-
-    def do_HEAD(self):
-        if self.path.startswith(("/smart/", "/codeload/")):
-            self._serve_smart(head_only=True)
-            return
-        self.send_error(405)
+    """Redirect release assets to opaque object URLs, and serve commit archives directly."""
 
     def do_GET(self):
-        if self.path.startswith(("/smart/", "/codeload/")):
-            self._serve_smart(head_only=False)
-            return
-        root = self.server.root
+        server = cast(FixtureServer, self.server)
+        server.requests.append(self.path)
         if self.path.startswith("/download/"):
             name = hashlib.sha256(self.path.encode()).hexdigest()
-            self.server.objects[name] = root / self.path[len("/download/"):]
             self.send_response(302)
             self.send_header("Location", f"/objects/{name}?signature=fixture")
             self.end_headers()
             return
-        path = self.server.objects.get(self.path.split("?")[0][len("/objects/"):])
+        path = server.objects.get(self.path.split("?")[0])
         if path is None or not path.is_file():
             self.send_error(404)
             return
@@ -96,7 +60,7 @@ class Releases(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def log_message(self, *arguments):
+    def log_message(self, format, *args):
         pass
 
 
@@ -119,7 +83,6 @@ class Sandbox:
         self.server = None
         if not live:
             self.env["DOTFILES_FETCH_GITHUB_API"] = (base / "api").as_uri()
-            self.env["DOTFILES_FETCH_GITHUB_RAW"] = (base / "raw").as_uri()
             # Record cache refreshes instead of running them.
             for program in ["fc-cache", "update-desktop-database"]:
                 stub = self.stubs / program
@@ -127,12 +90,11 @@ class Sandbox:
                 stub.chmod(0o755)
             self.env["PATH"] = f"{self.stubs}{os.pathsep}{os.environ['PATH']}"
             self.env["NO_PROXY"] = self.env["no_proxy"] = "127.0.0.1"
-            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Releases)
-            server.root, server.objects, server.smart, server.get_counts = base, {}, {}, {}
+            server = FixtureServer(("127.0.0.1", 0), Releases)
+            server.objects, server.requests = {}, []
             threading.Thread(target=server.serve_forever, daemon=True).start()
             self.server = server
             self.base_url = f"http://127.0.0.1:{server.server_address[1]}"
-            self.releases = f"{self.base_url}/download"
             self.env["DOTFILES_FETCH_GITHUB_CODELOAD"] = f"{self.base_url}/codeload"
 
     def fetch(self, *arguments, manifest=None, check=True):
@@ -166,7 +128,8 @@ def script(text):
 
 
 def tar(path, files, compression):
-    with tarfile.open(path, f"w:{compression}") as archive:
+    archive = tarfile.open(path, "w:xz") if compression == "xz" else tarfile.open(path, "w:gz")
+    with archive:
         for name, content in files.items():
             member = tarfile.TarInfo(name)
             member.size = len(content)
@@ -184,19 +147,15 @@ def zip_(path, files):
 # each is the only one the catalog installs; the rest are upstream's other
 # formats, which must stay out.
 FONT_ARCHIVES = {
-    "inter": ["extras/otf/Inter-Regular.otf", "extras/ttf/Inter-Regular.ttf", "InterVariable.ttf"],
     "newsreader": ["Newsreader-master/fonts/static/ttf/Newsreader72pt-Regular.ttf",
                    "Newsreader-master/fonts/variable/ttf/Newsreader[opsz,wght].ttf"],
 }
 
 
 def payload(identifier, spec, version, directory):
-    """Write a download shaped like identifier's upstream, named the way the
-    catalog's asset pattern expects, and return its path. A URL download gets
-    no extension at all, as Zotero's redirect does, so the format has to come
-    from the bytes."""
+    """Write a small fixture in the upstream format, including extensionless branch archives."""
     directory.mkdir(parents=True, exist_ok=True)
-    pattern = spec.get("asset") or spec.get("file")
+    pattern = spec.get("asset")
     if isinstance(pattern, dict):
         pattern = pattern["linux-amd64"]
     path = directory / (Path(pattern).name.replace("*", version) if pattern else f"{identifier}-{version}")
@@ -204,9 +163,6 @@ def payload(identifier, spec, version, directory):
         tar(path, {"bin/kitty": script(f"kitty {version}"), "bin/kitten": script(f"kitten {version}"),
                    "lib/kitty/terminfo/x/xterm-kitty": f"terminfo {version}".encode(),
                    "share/icons/hicolor/256x256/apps/kitty.png": b"icon"}, "xz")
-    elif identifier == "zotero":
-        tar(path, {"Zotero_linux-x86_64/zotero": script(f"zotero {version}"),
-                   "Zotero_linux-x86_64/icons/icon128.png": b"icon"}, "xz")
     elif identifier == "alma-server":
         tar(
             path,
@@ -227,40 +183,38 @@ def payload(identifier, spec, version, directory):
 
 
 def publish(box, identifier, spec, version):
-    """Serve version of identifier where its spec will look for it. Returns
-    the spec to put in the manifest: a URL download points at the fixture, and
-    a GitHub one is unchanged, since the fixture API answers for it."""
+    """Publish a local API response and serve only the exact asset or commit it identifies."""
     base = box.base
     spec = dict(spec)
     path = payload(identifier, spec, version, base / "assets" / identifier / version)
-    if "github" not in spec:
-        spec["url"] = path.as_uri()
+    if "url" in spec:
+        archive, branch = spec["url"].removeprefix("https://codeload.github.com/").split("/refs/heads/")
+        repo, _ = archive.rsplit("/", 1)
+        sha = version * 40
+        commit = base / "api/repos" / repo / "commits" / branch
+        commit.parent.mkdir(parents=True, exist_ok=True)
+        commit.write_text(json.dumps({"sha": sha, "commit": {"committer": {"date": "2026-01-15T12:00:00Z"}}}))
+        box.server.objects[f"/codeload/{archive}/{sha}"] = path
         return spec
     tag = f"v{version}"
     release = base / "api/repos" / spec["github"] / "releases/latest"
     release.parent.mkdir(parents=True, exist_ok=True)
-    assets = []
-    if "file" in spec:
-        raw = base / "raw" / spec["github"] / tag / spec["file"]
-        raw.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, raw)
-    else:
-        raw_bytes = path.read_bytes()
-        digest = hashlib.sha256(raw_bytes).hexdigest()
-        url = f"{box.releases}/{path.relative_to(base).as_posix()}"
-        assets.append({
-            "name": path.name,
-            "browser_download_url": url,
-            "digest": f"sha256:{digest}",
-            "size": len(raw_bytes),
-        })
-        if "sha256" in spec:
-            spec["sha256"] = digest
+    raw_bytes = path.read_bytes()
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    route = f"/download/{path.relative_to(base).as_posix()}"
+    box.server.objects[f"/objects/{hashlib.sha256(route.encode()).hexdigest()}"] = path
+    if "sha256" in spec:
+        spec["sha256"] = digest
     data = json.dumps({
         "tag_name": tag,
         "published_at": "2026-01-15T12:00:00Z",
         "html_url": f"https://github.com/{spec['github']}/releases/tag/{tag}",
-        "assets": assets,
+        "assets": [{
+            "name": path.name,
+            "browser_download_url": box.base_url + route,
+            "digest": f"sha256:{digest}",
+            "size": len(raw_bytes),
+        }],
     })
     release.write_text(data)
     tagged = release.parent / "tags" / tag
@@ -274,15 +228,6 @@ def publish(box, identifier, spec, version):
 
 
 def fixtures(box, catalog):
-    # Offline-only legacy specs exercise migration from real Fetch layouts and
-    # the direct URL / raw GitHub file handlers without requesting them live.
-    catalog.update({
-        "zotero": {"strip": 1, "bin": ["zotero"],
-                   "write": {"distribution/policies.json": '{"policies":{"DisableAppUpdate":true}}'}},
-        "tex-gyre-pagella": {"fonts": ["*.otf"]},
-        "inter": {"github": "rsms/inter", "asset": "Inter-*.zip", "fonts": ["extras/otf/*.otf"]},
-        "noto-color-emoji": {"github": "googlefonts/noto-emoji", "file": "2D/fonts/NotoColorEmoji.ttf", "fonts": ["*.ttf"]},
-    })
     home = box.home
     store, fonts = home / ".local/opt/dotfiles", home / ".local/share/fonts/dotfiles"
     resources = {i: publish(box, i, dict(s, tag="v1") if "tag" in s else s, "1")
@@ -316,8 +261,10 @@ def fixtures(box, catalog):
         leftover.write_text("partial")
 
     # A failed download installs the rest and exits 1 for a retry.
-    broken = dict(everything, resources=dict(resources, fira=dict(resources["fira"], url=(box.base / "missing.zip").as_uri())))
-    assert box.fetch("sync", manifest=broken, check=False).returncode == 1
+    fira_route = "/codeload/mozilla/Fira/zip/" + "1" * 40
+    first_archive = box.server.objects.pop(fira_route)
+    assert box.fetch("sync", manifest=everything, check=False).returncode == 1
+    box.server.objects[fira_route] = first_archive
     assert "fira" not in box.lock() and "kitty" in box.lock()
     assert not (store / ".scratch-interrupted").exists() and not (fonts / ".fira.new").exists()
 
@@ -330,14 +277,14 @@ def fixtures(box, catalog):
             legacy = hashlib.sha256(json.dumps([spec.get(k) for k in ("github", "asset", "file", "url")],
                                                sort_keys=True).encode()).hexdigest()
             assert lock[identifier]["source"] == legacy, identifier
-    for command in ["kitty", "kitten", "zotero"]:
+    for command in ["kitty", "kitten"]:
         output = subprocess.run([str(store / "bin" / command)], capture_output=True, text=True, check=True).stdout
         assert output == f"{command} 1\n", (command, output)
     alma_payload_bin = store / "alma-server/current/bin/alma-server"
     assert subprocess.run([str(alma_payload_bin)], capture_output=True, text=True, check=True).stdout == "alma-server 1\n"
     assert not (store / "bin/alma-server").exists(), "raw alma-server must not be exposed on PATH"
     # Every installed payload directory carries a .dotfiles-artifact.json descriptor.
-    for art_id in ("kitty", "zotero", "alma-server", "better-bibtex"):
+    for art_id in ("kitty", "alma-server", "better-bibtex"):
         art_path = store / art_id / "current/.dotfiles-artifact.json"
         assert art_path.is_file(), art_path
         art = json.loads(art_path.read_text(encoding="utf-8"))
@@ -350,7 +297,6 @@ def fixtures(box, catalog):
     box.fetch("sync")
     assert alma_payload_bin.is_file() and os.access(alma_payload_bin, os.X_OK)
     assert subprocess.run([str(alma_payload_bin)], capture_output=True, text=True, check=True).stdout == "alma-server 1\n"
-    assert json.loads((store / "zotero/current/distribution/policies.json").read_text()) == {"policies": {"DisableAppUpdate": True}}
     # XPI is a zip package, but Zotero needs the archive itself (plus .dotfiles-artifact.json).
     for xpi_id, spec in catalog.items():
         if spec.get("extract") is False and spec.get("filename", "").endswith(".xpi"):
@@ -421,29 +367,36 @@ def fixtures(box, catalog):
     lock_file = home / ".local/state/dotfiles/downloads.lock.json"
     raw_lock = json.loads(lock_file.read_text(encoding="utf-8"))
     raw_lock["resources"]["obsolete-app"] = {"version": "v0", "source": "s", "spec": "p", "url": "file:///none", "sha256": "0" * 64}
-    raw_lock["resources"].pop("inter", None)
+    raw_lock["resources"].pop("libertinus", None)
     lock_file.write_text(json.dumps(raw_lock), encoding="utf-8")
-    shutil.rmtree(fonts / "inter", ignore_errors=True)
+    shutil.rmtree(fonts / "libertinus", ignore_errors=True)
     resources["kitty"] = publish(box, "kitty", catalog["kitty"], "4")
     box.fetch("update", "kitty", manifest=everything)
     assert subprocess.run([str(store / "bin/kitty")], capture_output=True, text=True).stdout == "kitty 4\n"
     after_scoped = box.lock()
     assert "obsolete-app" in after_scoped, "scoped update must never prune unrelated obsolete entries"
-    assert "inter" not in after_scoped and not (fonts / "inter").exists(), "scoped update must never install unrelated missing entries"
-    # Restore via full `sync` (which DOES prune obsolete-app and reinstall inter).
+    assert "libertinus" not in after_scoped and not (fonts / "libertinus").exists(), "scoped update must never install unrelated missing entries"
+    # Restore via full `sync` (which DOES prune obsolete-app and reinstall libertinus).
     box.fetch("sync", manifest=everything)
     restored = box.lock()
-    assert "obsolete-app" not in restored and "inter" in restored and (fonts / "inter").is_dir()
+    assert "obsolete-app" not in restored and "libertinus" in restored and (fonts / "libertinus").is_dir()
 
-    # A rolling URL whose bytes did not change is left alone by update; one
-    # whose bytes did is reinstalled without the files it no longer has.
-    box.refreshes()
-    box.fetch("update", "pingfang")
-    assert box.refreshes() == [], "an unchanged download was reinstalled"
-    (fonts / "fira/Stale.otf").write_text("stale")
-    zip_(Path(resources["fira"]["url"][len("file://"):]), {"Family/otf/New.otf": b"fira 2"})
-    box.fetch("update", "fira")
-    assert sorted(p.name for p in (fonts / "fira").iterdir()) == ["New.otf"]
+    # A stale pre-migration manifest must never prune the other locked entries.
+    for invalid in ({"url": first_archive.as_uri()}, {"github": "owner/repo", "file": "font.ttf"},
+                    dict(resources["kitty"], write={"extra": "text"})):
+        result = box.fetch("sync", manifest=dict(everything, resources={"old": invalid}), check=False)
+        assert result.returncode == 1 and "refresh the manifest" in result.stderr
+        assert box.lock() == restored and (store / "bin/kitty").exists()
+
+    # A branch repair uses the locked URL and digest, without losing the full commit.
+    (fonts / "fira/Fixture.otf").unlink()
+    original = first_archive.read_bytes()
+    first_archive.write_bytes(b"tampered")
+    assert "expected" in box.fetch("sync", manifest=everything, check=False).stderr
+    assert box.lock()["fira"] == restored["fira"]
+    first_archive.write_bytes(original)
+    box.fetch("sync")
+    assert box.lock()["fira"] == restored["fira"] and (fonts / "fira/Fixture.otf").exists()
 
     # Catalog pins win over the latest release, including explicit update.
     pinned_ids = ("better-bibtex", "extra-meta")
@@ -508,10 +461,10 @@ def fixtures(box, catalog):
     flock_path.unlink()
 
     # Deselecting removes everything a download installed, and nothing else.
-    core = dict(everything, resources={"zotero": resources["zotero"]})
+    core = dict(everything, resources={"alma-server": resources["alma-server"]})
     box.fetch("sync", manifest=core)
-    assert sorted(p.name for p in store.iterdir() if not p.name.startswith(".")) == ["bin", "zotero"]
-    assert sorted(p.name for p in (store / "bin").iterdir()) == ["zotero"]
+    assert sorted(p.name for p in store.iterdir() if not p.name.startswith(".")) == ["alma-server", "bin"]
+    assert not any((store / "bin").iterdir())
     assert not fonts.exists() or not any(fonts.iterdir())
     assert not (home / ".terminfo/78/xterm-kitty").exists()
     for path, content in manual.items():
@@ -522,7 +475,7 @@ def fixtures(box, catalog):
     assert "no download for darwin-arm64" in box.fetch(
         "sync", manifest=dict(core, platform="darwin-arm64", resources={"kitty": resources["kitty"]})
     ).stderr
-    assert not (store / "kitty").exists() and not (store / "zotero").exists()
+    assert not (store / "kitty").exists() and not (store / "alma-server").exists()
 
     # A release asset whose bytes differ from its published digest is refused.
     tampered = publish(box, "kitty", catalog["kitty"], "4")
@@ -587,87 +540,42 @@ def fixtures(box, catalog):
     zdef.unlink()
     hook_bin.unlink()
 
-    # Smart direct-URL validation: Zotero versioned redirect + ETag/304 + codeload commit SHA
-    # + legacy lock backfill + outdated --json + progress pipe FD.
-    smart_dir = box.base / "smart-assets"
-    z29 = payload("zotero", catalog["zotero"], "7.0.29", smart_dir / "z29")
-    z30 = payload("zotero", catalog["zotero"], "7.0.30", smart_dir / "z30")
-    pg1 = payload("tex-gyre-pagella", catalog["tex-gyre-pagella"], "1", smart_dir / "pg1")
-    pg2 = payload("tex-gyre-pagella", catalog["tex-gyre-pagella"], "2", smart_dir / "pg2")
-    fira1 = payload("fira", catalog["fira"], "1", smart_dir / "fira1")
-    fira2 = payload("fira", catalog["fira"], "2", smart_dir / "fira2")
-
-    box.server.smart["/smart/zotero/dl"] = {"redirect": "/smart/client/release/7.0.29/Zotero-7.0.29_linux-x86_64.tar.xz"}
-    box.server.smart["/smart/client/release/7.0.29/Zotero-7.0.29_linux-x86_64.tar.xz"] = {"path": z29, "etag": '"z-29"'}
-    box.server.smart["/smart/client/release/7.0.30/Zotero-7.0.30_linux-x86_64.tar.xz"] = {"path": z30, "etag": '"z-30"'}
-    box.server.smart["/smart/pagella/qpl2_501otf.zip"] = {"path": pg1, "etag": '"pg-1"'}
-    box.server.smart["/codeload/mozilla/Fira/zip/refs/heads/master"] = {"path": fira1}
-
-    commit_file = box.base / "api/repos/mozilla/Fira/commits/master"
-    commit_file.parent.mkdir(parents=True, exist_ok=True)
-    sha1 = "1111111" + "a" * 33
-    sha2 = "2222222" + "b" * 33
-    commit_file.write_text(json.dumps({"sha": sha1}))
-
-    smart_manifest = {
-        "platform": "linux-amd64",
-        "resources": {
-            "zotero": dict(catalog["zotero"], url=f"{box.base_url}/smart/zotero/dl"),
-            "tex-gyre-pagella": dict(catalog["tex-gyre-pagella"], url=f"{box.base_url}/smart/pagella/qpl2_501otf.zip"),
-            "fira": dict(catalog["fira"], url=f"{box.base_url}/codeload/mozilla/Fira/zip/refs/heads/master"),
-        },
-    }
-    box.fetch("sync", manifest=smart_manifest)
-    lock = box.lock()
-    assert lock["zotero"]["version"] == "7.0.29", lock["zotero"]
-    assert lock["zotero"]["etag"] == '"z-29"', lock["zotero"]
-    assert lock["zotero"]["final_url"].endswith("Zotero-7.0.29_linux-x86_64.tar.xz"), lock["zotero"]
-    assert lock["tex-gyre-pagella"]["etag"] == '"pg-1"', lock["tex-gyre-pagella"]
-    assert lock["fira"]["version"] == "1111111", lock["fira"]
-    assert lock["fira"]["commit"] == sha1, lock["fira"]
-    assert box.server.get_counts == {
-        "/smart/client/release/7.0.29/Zotero-7.0.29_linux-x86_64.tar.xz": 1,
-        "/smart/pagella/qpl2_501otf.zip": 1,
-        "/codeload/mozilla/Fira/zip/refs/heads/master": 1,
-    }, box.server.get_counts
-
-    # Unchanged update skips ALL 3 downloads (0 extra GETs) and reports up to date.
-    up_noop = box.fetch("update")
-    assert "3 up to date" in up_noop.stdout, up_noop.stdout
-    assert box.server.get_counts == {
-        "/smart/client/release/7.0.29/Zotero-7.0.29_linux-x86_64.tar.xz": 1,
-        "/smart/pagella/qpl2_501otf.zip": 1,
-        "/codeload/mozilla/Fira/zip/refs/heads/master": 1,
-    }, box.server.get_counts
-    out_clean = json.loads(box.fetch("outdated", "--json").stdout)
-    assert out_clean["checked"] == 3 and out_clean["failed"] == 0 and out_clean["items"] == [], out_clean
-
-    # Legacy lock missing etag/final_url downloads once, skips reinstall, and backfills validators.
-    lock_path = box.home / ".local/state/dotfiles/downloads.lock.json"
-    raw_lock = json.loads(lock_path.read_text())
-    for k in ("etag", "last_modified", "final_url"):
-        raw_lock["resources"]["tex-gyre-pagella"].pop(k, None)
-    lock_path.write_text(json.dumps(raw_lock, indent=2))
+    # Branch archives follow commits, not HTTP validators. Skip the body even
+    # for legacy locks with a moving URL and a SHA-256 display version.
+    branch_manifest = dict(everything, resources={"fira": resources["fira"]})
+    box.server.requests.clear()
+    box.fetch("sync", manifest=branch_manifest)
+    assert box.server.requests == [fira_route]
+    locked = box.lock()["fira"]
+    assert locked["version"] == "1111111" and locked["commit"] == "1" * 40
+    assert locked["url"].endswith(fira_route)
+    assert not {"etag", "last_modified", "final_url"}.intersection(locked)
+    legacy = dict(locked, url=resources["fira"]["url"], version="sha256-legacy", etag="stale")
+    lock_file.write_text(json.dumps({"resources": {"fira": legacy}}))
+    box.server.requests.clear()
     box.refreshes()
-    box.fetch("update", "tex-gyre-pagella")
-    assert box.refreshes() == [], "unchanged backfill must not trigger fc-cache"
-    assert box.lock()["tex-gyre-pagella"]["etag"] == '"pg-1"'
-    assert box.server.get_counts["/smart/pagella/qpl2_501otf.zip"] == 2
-    box.fetch("update", "tex-gyre-pagella")
-    assert box.server.get_counts["/smart/pagella/qpl2_501otf.zip"] == 2, "subsequent update should hit 304"
+    assert "1 up to date" in box.fetch("update").stdout
+    assert json.loads(box.fetch("outdated", "--json").stdout)["items"] == []
+    assert not box.server.requests and not box.refreshes() and box.lock()["fira"] == legacy
+    legacy.pop("commit")
+    lock_file.write_text(json.dumps({"resources": {"fira": legacy}}))
+    assert json.loads(box.fetch("outdated", "--json").stdout)["items"][0]["status"] == "untracked"
+    lock_file.write_text(json.dumps({"resources": {"fira": locked}}))
 
-    # Advance all 3 upstreams -> outdated --json detects all 3 with 0 body downloads.
-    box.server.smart["/smart/zotero/dl"] = {"redirect": "/smart/client/release/7.0.30/Zotero-7.0.30_linux-x86_64.tar.xz"}
-    box.server.smart["/smart/pagella/qpl2_501otf.zip"] = {"path": pg2, "etag": '"pg-2"'}
-    box.server.smart["/codeload/mozilla/Fira/zip/refs/heads/master"] = {"path": fira2}
-    commit_file.write_text(json.dumps({"sha": sha2}))
+    # Never fall back to downloading the moving branch when the API fails.
+    (box.base / "api/repos/mozilla/Fira/commits/master").write_text('{"sha":"invalid"}')
+    bad_commit = box.fetch("outdated", "--json", check=False)
+    assert bad_commit.returncode == 1 and json.loads(bad_commit.stdout)["failed"] == 1
+    assert not box.server.requests and box.lock()["fira"] == locked
 
-    out_changed = json.loads(box.fetch("outdated", "--json").stdout)
-    by_id = {item["id"]: item for item in out_changed["items"]}
-    assert by_id["zotero"]["current"] == "7.0.29" and by_id["zotero"]["latest"] == "7.0.30" and by_id["zotero"]["status"] == "outdated", by_id
-    assert by_id["fira"]["current"] == "1111111" and by_id["fira"]["latest"] == "2222222" and by_id["fira"]["status"] == "outdated", by_id
-    assert by_id["tex-gyre-pagella"]["status"] == "outdated", by_id
-    assert box.server.get_counts.get("/smart/client/release/7.0.30/Zotero-7.0.30_linux-x86_64.tar.xz", 0) == 0
+    publish(box, "fira", catalog["fira"], "2")
+    changed = json.loads(box.fetch("outdated", "--json").stdout)
+    assert changed["checked"] == 1 and not changed["failed"] and not box.server.requests
+    item, = changed["items"]
+    assert item["current"] == "1111111" and item["latest"] == "2222222" and item["status"] == "outdated"
+    assert item["release_url"].endswith("/compare/1111111...2222222")
+    assert item["published_at"] == "2026-01-15T12:00:00Z" and item["kind"] == "font"
+    (fonts / "fira/Stale.otf").write_text("stale")
 
     # Progress FD emits structured checking/downloading events without polluting stdout/stderr.
     r_fd, w_fd = os.pipe()
@@ -690,11 +598,11 @@ def fixtures(box, catalog):
     assert proc.returncode == 0, up_err
     assert any("checking" in msg for msg in events), events
     assert any("downloading" in msg for msg in events), events
-    assert "updated zotero 7.0.29 -> 7.0.30" in up_out, up_out
     assert "updated fira 1111111 -> 2222222" in up_out, up_out
     assert "\x1b[" not in up_err, up_err
-    assert box.lock()["zotero"]["version"] == "7.0.30"
-    assert box.lock()["fira"]["version"] == "2222222"
+    assert box.lock()["fira"]["version"] == "2222222" and box.lock()["fira"]["commit"] == "2" * 40
+    assert box.server.requests == ["/codeload/mozilla/Fira/zip/" + "2" * 40]
+    assert not (fonts / "fira/Stale.otf").exists()
 
 
 def live(box, catalog):
