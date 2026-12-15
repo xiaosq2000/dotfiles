@@ -1,7 +1,7 @@
 ---
 name: council-astra
 description: Rigorous top-level architecture, theory/math, and adversarial verification advisor on GPT-6.3 Astra
-model: openai/gpt-6.3-astra
+model: openai-codex/gpt-6.3-astra
 thinking: xhigh
 tools: read, grep, find, ls
 acceptanceRole: read-only

@@ -4,7 +4,7 @@
   },
   "openaiSearchModel": "gpt-6.2-sol",
   "openaiSearchProviders": [
-    "openai"
+    "openai-codex"
   ],
   "pdf": {
     "enabled": true,
