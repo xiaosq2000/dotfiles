@@ -18,14 +18,18 @@ return {
 \usepackage[no-math]{fontspec}
     \setmainfont{Source Serif 4}
     \setsansfont{Source Sans 3}
-    \setmonofont{Source Code Pro}
+    \setmonofont[
+        Extension=.otf,
+        UprightFont=*-Regular, BoldFont=*-Bold,
+        ItalicFont=*-RegularIt, BoldItalicFont=*-BoldIt
+    ]{SourceCodePro}
     % \setmainfont{TeX Gyre Pagella}
     % \setsansfont{TeX Gyre Heros}
     % \setmonofont{Fira Code}
 \usepackage{xeCJK}
-    \setCJKmainfont{思源宋体}
-    \setCJKsansfont{思源黑体}
-    \setCJKmonofont{思源等宽}
+    \setCJKmainfont{Source Han Serif CN}
+    \setCJKsansfont{Source Han Sans SC}
+    \setCJKmonofont{Source Han Sans SC}
     ]],
 			{}
 		)
