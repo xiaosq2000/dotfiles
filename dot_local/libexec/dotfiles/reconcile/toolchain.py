@@ -6,10 +6,11 @@ import contextlib
 import datetime
 import json
 import os
-from pathlib import Path
 import shutil
+from pathlib import Path
 
 from .common import DomainOutcome, ReconcileContext, resolve_tool, run_cmd
+from .fonts import fonts_intact
 
 
 def _reconcile_pixi_cache(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> bool:
@@ -269,15 +270,26 @@ def _cleanup_shadow_fetch_bins(ctx: ReconcileContext, actions: list[str]) -> Non
                     actions.append(f"removed stale shadow symlink {entry.name}")
 
 
-def _retired_downloads(ctx: ReconcileContext) -> set[str]:
+def _download_resources(path: Path) -> dict:
     try:
-        lock = json.loads((ctx.state_dir / "downloads.lock.json").read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return set()
-    resources = lock.get("resources") if isinstance(lock, dict) else None
-    if not isinstance(resources, dict):
-        return set()
-    return set(resources) - set((ctx.config.get("selection") or {}).get("downloads") or [])
+        return {}
+    resources = data.get("resources") if isinstance(data, dict) else None
+    return resources if isinstance(resources, dict) else {}
+
+
+def _fetch_pending(ctx: ReconcileContext, downloads: list[str]) -> bool:
+    locked = _download_resources(ctx.state_dir / "downloads.lock.json")
+    if locked.keys() - set(downloads):
+        return True  # A deferred APT handoff still needs cleanup.
+    # Manifest digests cannot detect missing weights or pre-inventory locks.
+    manifest = _download_resources(ctx.xdg_config / "dotfiles/downloads.json")
+    fonts = ctx.xdg_data / "fonts/dotfiles"
+    return any(
+        not fonts_intact(fonts / name, locked.get(name, {}).get("font_files"))
+        for name, spec in manifest.items() if "fonts" in spec
+    )
 
 
 def _fetch_would_drop_uninstalled_mise_tools(ctx: ReconcileContext) -> list[str]:
@@ -285,7 +297,9 @@ def _fetch_would_drop_uninstalled_mise_tools(ctx: ReconcileContext) -> list[str]
     mise_bins = ctx.config.get("mise_bins") or {}
     shims_dir = ctx.home / ".local/share/mise/shims"
     blocked: list[str] = []
-    for dl_id in _retired_downloads(ctx):
+    locked = _download_resources(ctx.state_dir / "downloads.lock.json")
+    selected = (ctx.config.get("selection") or {}).get("downloads") or []
+    for dl_id in locked.keys() - set(selected):
         if dl_id in mise_bins:
             bname = str(mise_bins[dl_id] or dl_id)
             if not (shims_dir / bname).exists():
@@ -311,8 +325,7 @@ def _reconcile_fetch(
         return True, False
 
     digest_changed = prev_digests.get("downloads") != digests.get("downloads")
-    # A previous --no-sudo or failed APT install may have retained old copies.
-    if not digest_changed and prev_ok and not _retired_downloads(ctx):
+    if not digest_changed and prev_ok and not _fetch_pending(ctx, downloads):
         _cleanup_shadow_fetch_bins(ctx, actions)
         return True, False
 

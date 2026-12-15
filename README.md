@@ -68,6 +68,8 @@ On Ubuntu desktops, `dotfiles sync` installs six font packages and [Zotero](http
 
 `dotfiles upgrade @fonts` covers the remaining Fetch fonts. `dotfiles upgrade @zotero` covers only the MCP/CLI bridge. If APT installation is deferred or fails, Fetch retains the corresponding old copies until a successful handoff. Retry with `dotfiles sync`.
 
+`dotfiles fetch status` checks locked font filenames and sizes offline. `dotfiles sync` repairs missing, symlinked, or size-changed files from the locked archive and verifies its SHA-256. The first sync with an older lock records matching local files without downloading; it cannot detect earlier losses or same-size edits.
+
 ### Zotero plugins
 
 1. On a new desktop, open Zotero once to create the default profile, close it, then run `dotfiles sync`. First-time downloads require an authenticated GitHub CLI (`gh auth login`). To retry just integrations, use `dotfiles reconcile --domain integrations`.

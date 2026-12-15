@@ -3,7 +3,8 @@
 
 chezmoi renders the selection into ~/.config/dotfiles/downloads.json from
 .chezmoidata/downloads.toml, and `dotfiles-reconcile` runs `dotfiles-fetch sync`
-whenever that file changes. This program owns only paths under its own names:
+when the selection changes or a locked font needs repair. This program owns
+only paths under its own names:
 
     ~/.local/opt/dotfiles/<id>/<version>   application payloads, and `current`
     ~/.local/opt/dotfiles/bin              command links, on PATH
@@ -49,6 +50,9 @@ import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path, PurePosixPath
+
+sys.dont_write_bytecode = True
+from reconcile.fonts import font_sizes, fonts_intact  # noqa: E402
 
 
 def _xdg_dir(var, fallback_rel):
@@ -589,10 +593,20 @@ def payload(identifier):
     return STORE / identifier / "current"
 
 
-def installed(identifier, spec):
+def legacy_font_files(identifier, spec):
+    # Old locks have no inventory. The archive paths were flattened on install.
+    patterns = [glob.rsplit("/", 1)[-1].lower() for glob in spec["fonts"]]
+    return {
+        name: size for name, size in font_sizes(FONTS / identifier).items()
+        if any(fnmatch.fnmatchcase(name.lower(), pattern) for pattern in patterns)
+    }
+
+
+def installed(identifier, spec, entry):
     if "fonts" in spec:
-        font_dir = FONTS / identifier
-        return font_dir.is_dir() and any(p.is_file() for p in font_dir.iterdir())
+        if "font_files" not in entry:
+            return bool(legacy_font_files(identifier, spec))
+        return fonts_intact(FONTS / identifier, entry["font_files"])
     if not payload(identifier).is_dir():
         return False
     if not all((BIN / name).exists() for name, _ in bin_entries(spec)):
@@ -654,11 +668,6 @@ def install(identifier, spec, entry, target, scratch, platform=None, progress=No
     for relative in [rel for _, rel in bins] + verified:
         inside(unpacked, relative).chmod(0o755)
 
-    if "fonts" in spec:
-        install_fonts(identifier, spec["fonts"], unpacked)
-    else:
-        install_payload(identifier, spec, unpacked, version, entry, archive_sha256=sha256)
-
     new = {
         "source": source_fingerprint(spec),
         "spec": fingerprint(spec),
@@ -667,6 +676,10 @@ def install(identifier, spec, entry, target, scratch, platform=None, progress=No
         "sha256": sha256,
         "bin": [name for name, _ in bins],
     }
+    if "fonts" in spec:
+        new["font_files"] = install_fonts(identifier, spec["fonts"], unpacked)
+    else:
+        install_payload(identifier, spec, unpacked, version, entry, archive_sha256=sha256)
     if target.get("commit"):
         new["commit"] = target["commit"]
     new["copies"] = sync_copies(identifier, spec, (entry or {}).get("copies", {}))
@@ -688,7 +701,11 @@ def install_fonts(identifier, globs, unpacked):
     new.mkdir(parents=True)
     for name, path in chosen.items():
         shutil.move(str(path), str(new / name))
+    sizes = font_sizes(new)
+    if sizes.keys() != chosen.keys():
+        raise Failure("expected regular, nonempty font files")
     swap(new, FONTS / identifier)
+    return sizes
 
 
 def install_payload(identifier, spec, unpacked, version, entry, archive_sha256=None):
@@ -923,12 +940,18 @@ def sync(manifest, lock, update=(), scoped_only=False):
             if scoped_only
             else wanted
         )
+        adopted = False
         for identifier, spec in active_wanted.items():
             entry = resources.get(identifier)
             same_source = bool(entry and entry.get("source") == source_fingerprint(spec))
+            same_spec = same_source and entry["spec"] == fingerprint(spec)
+            if same_spec and "fonts" in spec and "font_files" not in entry:
+                if files := legacy_font_files(identifier, spec):
+                    entry["font_files"] = files
+                    adopted = True
             if identifier in update or not same_source:
                 to_resolve.append((identifier, spec, entry, same_source))
-            elif entry["spec"] == fingerprint(spec) and installed(identifier, spec):
+            elif same_spec and installed(identifier, spec, entry):
                 # Installed as selected. Only a copy someone deleted needs putting back.
                 copies = sync_copies(identifier, spec, entry.get("copies", {}))
                 if copies != entry.get("copies", {}):
@@ -938,6 +961,9 @@ def sync(manifest, lock, update=(), scoped_only=False):
                 # Repair from the lock without looking up a newer release or branch tip.
                 # Even a legacy moving URL must still match the recorded digest.
                 to_install[identifier] = (spec, entry, entry)
+
+        if adopted:
+            save(lock)  # Metadata only: no cache refresh or post-install hook.
 
         if to_resolve:
             total_checks = len(to_resolve)
@@ -959,11 +985,11 @@ def sync(manifest, lock, update=(), scoped_only=False):
                         warn(f"{identifier}: {error}")
                         failed.append(identifier)
                         continue
-                    if (
-                        same_source and same_target(entry, target)
-                        and entry["spec"] == fingerprint(spec) and installed(identifier, spec)
-                    ):
-                        continue
+                    if same_source and same_target(entry, target) and entry["spec"] == fingerprint(spec):
+                        if installed(identifier, spec, entry):
+                            continue
+                        # An unchanged release or branch commit is a repair, not an upgrade.
+                        target = entry
                     to_install[identifier] = (spec, entry, target)
 
         if to_install:
@@ -1159,7 +1185,7 @@ def status(manifest, lock):
         elif entry["spec"] != fingerprint(spec):
             icon = _paint("33", g["warn"])
             state = _paint("33", f"{entry['version']}, catalog changed; sync pending")
-        elif not installed(identifier, spec):
+        elif not installed(identifier, spec, entry):
             icon = _paint("33", g["warn"])
             state = _paint("33", f"{entry['version']}, missing files")
         else:

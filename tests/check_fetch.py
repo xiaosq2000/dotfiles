@@ -299,6 +299,9 @@ def fixtures(box, catalog):
         if "fonts" in spec:
             installed = sorted(p.name for p in (fonts / identifier).iterdir())
             assert len(installed) == 1 and installed[0].endswith((".otf", ".ttf")), (identifier, installed)
+            assert lock[identifier]["font_files"] == {p.name: p.stat().st_size for p in (fonts / identifier).iterdir()}
+        else:
+            assert "font_files" not in lock[identifier]
     assert (home / ".terminfo/78/xterm-kitty").read_text() == "terminfo 1"
     assert "fc-cache" in box.refreshes()
 
@@ -591,6 +594,80 @@ def fixtures(box, catalog):
     assert box.lock()["fira"]["version"] == "2222222" and box.lock()["fira"]["commit"] == "2" * 40
     assert box.server.requests == ["/codeload/mozilla/Fira/zip/" + "2" * 40]
     assert not (fonts / "fira/Stale.otf").exists()
+
+    check_font_inventory(box, catalog["fira"])
+
+
+def check_font_inventory(box, spec):
+    """Exercise the real Fetch and Reconcile paths with a two-weight family."""
+    spec = publish(box, "fira", spec, "3")
+    route = "/codeload/mozilla/Fira/zip/" + "3" * 40
+    archive = box.server.objects[route]
+    zip_(archive, {"Fira/otf/Regular.otf": b"regular", "Fira/otf/Bold.otf": b"bold",
+                   "Fira/ttf/Regular.ttf": b"other format"})
+    manifest = {"platform": "linux-amd64", "resources": {"fira": spec}}
+    box.fetch("update", "fira", manifest=manifest)
+    expected = box.lock()["fira"]
+    assert expected["font_files"] == {"Regular.otf": 7, "Bold.otf": 4}
+    family = box.home / ".local/share/fonts/dotfiles/fira"
+    regular, bold = family / "Regular.otf", family / "Bold.otf"
+    fetch = box.home / ".local/libexec/dotfiles/dotfiles-fetch"
+    fetch.parent.mkdir(parents=True, exist_ok=True)
+    fetch.symlink_to(FETCH)
+    (box.home / ".config/dotfiles/reconcile.json").write_text(json.dumps({
+        "schema_version": 1, "machine": "test", "bundles": [],
+        "selection": {"downloads": ["fira"]}, "digests": {"downloads": "unchanged"},
+    }))
+
+    def reconcile(*args):
+        cmd = [sys.executable, str(FETCH.with_name("executable_dotfiles-reconcile")),
+               "--trigger", "sync", "--domain", "toolchain", "--json", *args]
+        result = subprocess.run(cmd, env=box.env, capture_output=True, text=True, check=True)
+        return json.loads(result.stdout)["actions"]
+
+    assert reconcile() == ["dotfiles-fetch sync"]
+    assert reconcile() == []
+    # Upgrade a pre-inventory lock offline without adopting symlinks or arbitrary files.
+    box.refreshes()
+    box.server.requests.clear()
+    lock_file = box.home / ".local/state/dotfiles/downloads.lock.json"
+    legacy = dict(expected)
+    legacy.pop("font_files")
+    lock_file.write_text(json.dumps({"resources": {"fira": legacy}}))
+    (family / "notes.txt").write_text("not a font")
+    (family / "link.otf").symlink_to(regular)
+    box.fetch("status")
+    assert reconcile("--dry-run") == ["dotfiles-fetch sync"]
+    assert reconcile("--no-externals") == [] and box.lock()["fira"] == legacy
+    assert reconcile() == ["dotfiles-fetch sync"] and box.lock()["fira"] == expected
+    assert reconcile() == [] and not box.server.requests and not box.refreshes()
+
+    # One remaining weight must not mask loss, even if the manifest digest matches.
+    bold.unlink()
+    assert "missing files" in box.fetch("status").stdout
+    assert reconcile("--dry-run") == ["dotfiles-fetch sync"]
+    assert reconcile("--no-externals") == [] and not bold.exists()
+    assert not box.server.requests
+    original = archive.read_bytes()
+    archive.write_bytes(b"tampered")
+    assert "expected" in box.fetch("update", "fira", check=False).stderr
+    assert regular.read_bytes() == b"regular" and box.lock()["fira"] == expected
+    archive.write_bytes(original)
+    publish(box, "fira", spec, "4")  # Sync must repair commit 3, not follow the branch.
+    box.server.requests.clear()
+    assert reconcile() == ["dotfiles-fetch sync"] and bold.read_bytes() == b"bold"
+    assert box.server.requests == [route] and box.lock()["fira"] == expected
+    assert "fc-cache" in box.refreshes() and reconcile() == []
+
+    bold.write_bytes(b"b")
+    assert "missing files" in box.fetch("status").stdout
+    assert reconcile() == ["dotfiles-fetch sync"] and bold.read_bytes() == b"bold"
+    outside = box.home / "manual.otf"
+    outside.write_bytes(b"keep")
+    bold.unlink()
+    bold.symlink_to(outside)
+    assert reconcile() == ["dotfiles-fetch sync"]
+    assert not bold.is_symlink() and bold.read_bytes() == b"bold" and outside.read_bytes() == b"keep"
 
 
 def live(box, catalog):
