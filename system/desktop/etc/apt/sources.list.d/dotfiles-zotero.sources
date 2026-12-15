@@ -1,0 +1,6 @@
+# https://github.com/retorquere/zotero-pkg
+Types: deb
+URIs: https://zotero.retorque.re/file/apt-package-archive
+Suites: ./
+By-Hash: force
+Signed-By: /etc/apt/keyrings/dotfiles-zotero.asc

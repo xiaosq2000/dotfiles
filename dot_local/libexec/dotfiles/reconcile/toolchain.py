@@ -269,26 +269,23 @@ def _cleanup_shadow_fetch_bins(ctx: ReconcileContext, actions: list[str]) -> Non
                     actions.append(f"removed stale shadow symlink {entry.name}")
 
 
-def _fetch_would_drop_uninstalled_mise_tools(ctx: ReconcileContext) -> list[str]:
-    """Return migrated download IDs whose replacement mise shim is not yet installed."""
-    lock_path = ctx.state_dir / "downloads.lock.json"
-    if not lock_path.is_file():
-        return []
+def _retired_downloads(ctx: ReconcileContext) -> set[str]:
     try:
-        lock = json.loads(lock_path.read_text(encoding="utf-8"))
+        lock = json.loads((ctx.state_dir / "downloads.lock.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return []
+        return set()
     resources = lock.get("resources") if isinstance(lock, dict) else None
     if not isinstance(resources, dict):
-        return []
-    selection = ctx.config.get("selection") or {}
-    selected_downloads = set(selection.get("downloads") or [])
+        return set()
+    return set(resources) - set((ctx.config.get("selection") or {}).get("downloads") or [])
+
+
+def _fetch_would_drop_uninstalled_mise_tools(ctx: ReconcileContext) -> list[str]:
+    """Return migrated download IDs whose replacement mise shim is not yet installed."""
     mise_bins = ctx.config.get("mise_bins") or {}
     shims_dir = ctx.home / ".local/share/mise/shims"
     blocked: list[str] = []
-    for dl_id in resources:
-        if dl_id in selected_downloads:
-            continue
+    for dl_id in _retired_downloads(ctx):
         if dl_id in mise_bins:
             bname = str(mise_bins[dl_id] or dl_id)
             if not (shims_dir / bname).exists():
@@ -314,7 +311,8 @@ def _reconcile_fetch(
         return True, False
 
     digest_changed = prev_digests.get("downloads") != digests.get("downloads")
-    if not digest_changed and prev_ok:
+    # A previous --no-sudo or failed APT install may have retained old copies.
+    if not digest_changed and prev_ok and not _retired_downloads(ctx):
         _cleanup_shadow_fetch_bins(ctx, actions)
         return True, False
 
@@ -344,7 +342,8 @@ def _reconcile_fetch(
 def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict | None = None) -> DomainOutcome:
     """Reconcile rattler cache, pixi, mise, sheldon, and downloads."""
     prev_state = (prev_entry or {}).get("state") or {}
-    prev_digests = prev_state.get("digests") if isinstance(prev_state.get("digests"), dict) else {}
+    stored = prev_state.get("digests")
+    prev_digests = stored if isinstance(stored, dict) else {}
     prev_ok = (prev_entry or {}).get("status") == "ok"
     digests = ctx.config.get("digests") or {}
 
@@ -353,11 +352,11 @@ def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict | None = None) -
     new_digests = dict(prev_digests)
 
     cache_ok = _reconcile_pixi_cache(ctx, actions, issues)
-    pixi_ok, pixi_ran = _reconcile_pixi(ctx, prev_digests, prev_ok, digests, actions, issues)
+    pixi_ok, _ = _reconcile_pixi(ctx, prev_digests, prev_ok, digests, actions, issues)
     if pixi_ok and digests.get("pixi_global"):
         new_digests["pixi_global"] = digests["pixi_global"]
 
-    mise_ok, mise_ran = _reconcile_mise(ctx, prev_digests, prev_ok, digests, actions, issues)
+    mise_ok, _ = _reconcile_mise(ctx, prev_digests, prev_ok, digests, actions, issues)
     if mise_ok and digests.get("mise_config"):
         new_digests["mise_config"] = digests["mise_config"]
 

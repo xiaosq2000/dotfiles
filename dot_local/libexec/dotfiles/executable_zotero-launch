@@ -6,7 +6,14 @@ set -eu
 STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
 DEFERRED="$STATE_HOME/dotfiles/zotero-deferred"
 RECONCILE="$HOME/.local/libexec/dotfiles/dotfiles-reconcile"
-ZOTERO_BIN="$HOME/.local/opt/dotfiles/zotero/current/zotero"
+ZOTERO_BIN=/usr/bin/zotero
+LEGACY="$HOME/.local/opt/dotfiles/zotero/current/zotero"
+
+# An interrupted install may leave an executable before dpkg finishes setup.
+if [ -x "$LEGACY" ] && { [ ! -x "$ZOTERO_BIN" ] ||
+    [ "$(dpkg-query -W -f='${db:Status-Status}' zotero 2>/dev/null || :)" != installed ]; }; then
+    ZOTERO_BIN="$LEGACY"
+fi
 
 if [ -f "$DEFERRED" ] && [ -x "$RECONCILE" ]; then
     "$RECONCILE" --trigger zotero --quiet >/dev/null 2>&1 || true

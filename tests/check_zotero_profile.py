@@ -256,17 +256,36 @@ with tempfile.TemporaryDirectory(prefix="zotero-profile-") as directory:
     )
     fake_reconcile.chmod(0o755)
 
+    # Never invoke a real /usr/bin/zotero, even if installed on the test host.
+    system_bin = home / "usr/bin/zotero"
+    system_bin.parent.mkdir(parents=True)
+    launcher = home / "zotero-launch"
+    launcher.write_text(LAUNCHER.read_text().replace("/usr/bin/zotero", str(system_bin)))
+    launcher.chmod(0o755)
+    dpkg = system_bin.with_name("dpkg-query")
+    dpkg.write_text('#!/bin/sh\necho "$PKG_STATUS"\n')
+    dpkg.chmod(0o755)
+    launch_env = {**base_env, "PATH": f"{system_bin.parent}:/usr/bin:/bin", "PKG_STATUS": "unpacked"}
     deferred_marker.unlink(missing_ok=True)
-    subprocess.run([str(LAUNCHER), "--url", "zotero://test"], env=base_env, check=True)
+    subprocess.run([str(launcher), "--url", "zotero://test"], env=launch_env, check=True)
     assert launch_log.read_text(encoding="utf-8").splitlines() == ["zotero:--url zotero://test"]
+
+    system_bin.write_text(f'#!/bin/sh\necho "system:$*" >> "{launch_log}"\n')
+    system_bin.chmod(0o755)
+    subprocess.run([str(launcher), "partial"], env=launch_env, check=True)
+    assert launch_log.read_text().splitlines()[-1] == "zotero:partial"
 
     launch_log.write_text("", encoding="utf-8")
     deferred_marker.write_text("profile_locked:1\n", encoding="utf-8")
-    subprocess.run([str(LAUNCHER), "--url", "zotero://flush"], env=base_env, check=True)
+    launch_env["PKG_STATUS"] = "installed"
+    subprocess.run([str(launcher), "--url", "zotero://flush"], env=launch_env, check=True)
     assert launch_log.read_text(encoding="utf-8").splitlines() == [
         "reconcile:--trigger zotero --quiet",
-        "zotero:--url zotero://flush",
+        "system:--url zotero://flush",
     ]
     assert not deferred_marker.exists()
+    fake_zotero.unlink()
+    subprocess.run([str(launcher), "fast"], env=launch_env, check=True)
+    assert launch_log.read_text().splitlines()[-1] == "system:fast"
 
 print("ok       Zotero profile: linking, locked deferral, backup, no downgrade, addon status, and launcher flush")

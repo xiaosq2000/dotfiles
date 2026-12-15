@@ -12,6 +12,9 @@ manifest_path = "/var/lib/dotfiles/managed-system-files"
 # without a trailing `/` match that exact path. Paths containing `..` are
 # always refused.
 allowed_prune_prefixes = [
+    "/etc/apt/keyrings/dotfiles-zotero.asc",
+    "/etc/apt/preferences.d/dotfiles-zotero.pref",
+    "/etc/apt/sources.list.d/dotfiles-zotero.sources",
     "/etc/systemd/system/",
     "/etc/systemd/logind.conf.d/",
     "/etc/ssh/sshd_config.d/",

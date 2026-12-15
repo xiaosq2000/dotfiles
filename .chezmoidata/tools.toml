@@ -5,10 +5,10 @@
 #   mise             cross-platform CLIs, runtimes, LSPs, and coding agents from
 #                    .chezmoidata/mise.toml (floating latest, upgraded locally via
 #                    dotfiles upgrade)
-#   downloads        desktop GUI bundles, fonts, Zotero .xpi plugins, and sandboxed
+#   downloads        kitty, fonts, Zotero .xpi plugins, and sandboxed
 #                    private payloads from .chezmoidata/downloads.toml (dotfiles-fetch)
-#   system_packages  distro packages installed automatically on hosts with sudo = true
-#                    during `sudo -v && chezmoi apply` (skipped on rootless hosts)
+#   system_packages  distro packages installed by `dotfiles sync` on hosts with
+#                    sudo = true and manageSystem = true
 #   config           destination paths deployed only when the bundle is selected
 #
 # Six capability layers cover the entire fleet:
@@ -16,7 +16,7 @@
 #   secrets   encryption and GitHub CLI boundary (trusted dev hosts; never on VPS)
 #   vault     personal Bitwarden CLI (rbw) and keyring tools (solo personal hosts only)
 #   dev       full development, ML, LSPs, 4 coding agents, and Herdr
-#   desktop   GUI apps (kitty, zathura, fcitx5), keyd/logid, 19 font families, and Zotero
+#   desktop   GUI apps, keyd/logid, fonts (8 Fetch + 6 APT), and Zotero with plugins
 #   laptop    off-campus VPN and battery refresh-rate service
 #
 # Checked on 2026-12-10.
@@ -139,7 +139,7 @@ config = [
 ]
 
 [bundles.desktop]
-description = "Desktop GUI (kitty, zathura, fcitx5), keyd/logid, 19 font families, and Zotero with plugins."
+description = "Desktop GUI (kitty, zathura, fcitx5), keyd/logid, fonts (8 Fetch + 6 APT), and Zotero with plugins."
 packages = []
 mise = [
     "zotero-mcp-server",
@@ -147,17 +147,21 @@ mise = [
 downloads = [
     "kitty",
     "maple-mono",
-    "fira", "nerd-font-fira-code", "tex-gyre-pagella", "libertinus",
-    "source-sans", "source-serif", "source-han-sans-sc", "source-han-serif-cn",
-    "apple-color-emoji", "noto-color-emoji", "san-francisco-pro",
-    "san-francisco-mono", "new-york", "pingfang",
-    "newsreader", "inter", "jetbrains-mono", "noto-sans-math",
-    "zotero",
+    "fira", "nerd-font-fira-code", "libertinus",
+    "source-serif", "source-han-sans-sc", "source-han-serif-cn",
+    "newsreader",
     "better-bibtex",
     "extra-meta",
     "arxiv-workflow",
 ]
 system_packages = [
+    "fonts-texgyre",
+    "fonts-adobe-sourcesans3",
+    "fonts-noto-color-emoji",
+    "fonts-inter",
+    "fonts-jetbrains-mono",
+    "fonts-noto-core",
+    "zotero",
     "keyd",
     "zathura",
     "fcitx5",
@@ -176,6 +180,7 @@ config = [
     ".local/bin/zathura",
     ".local/bin/zotero-pmlr",
     ".local/libexec/dotfiles/zotero-launch",
+    ".local/share/applications/zotero.desktop",
     ".agents/skills/zotero-pmlr",
     ".config/dotfiles/zotero-user.js",
 ]
@@ -253,9 +258,9 @@ mise = ["agy", "codex", "claude-code", "pi", "rtk", "herdr"]
 downloads = ["alma-server"]
 
 [upgrade_groups.zotero]
-description = "Zotero desktop, plugins, and MCP/CLI bridge"
+description = "Zotero plugins and MCP/CLI bridge (desktop app updates via APT)"
 mise = ["zotero-mcp-server"]
-downloads = ["zotero", "better-bibtex", "extra-meta", "arxiv-workflow"]
+downloads = ["better-bibtex", "extra-meta", "arxiv-workflow"]
 
 [upgrade_groups.lsp]
 description = "Language servers, formatters, and linters"
@@ -297,6 +302,50 @@ sheldon_all = true
 # /usr/local/bin/logid), per-distro package arrays (`apt`, `dnf`, `pacman`,
 # `zypper`), and an optional systemd unit to enable once installed.
 ################################################################################
+
+# On Ubuntu desktops, retain each replaced Fetch installation until dpkg
+# reports the package installed and its payload is available.
+[system_packages.fonts-texgyre]
+description = "TeX Gyre Pagella"
+probe = ["/usr/share/texmf/fonts/opentype/public/tex-gyre/texgyrepagella-regular.otf"]
+apt = ["fonts-texgyre"]
+replaces_download = "tex-gyre-pagella"
+
+[system_packages.fonts-adobe-sourcesans3]
+description = "Source Sans 3"
+probe = ["/usr/share/fonts/opentype/sourcesans3/SourceSans3-Regular.otf"]
+apt = ["fonts-adobe-sourcesans3"]
+replaces_download = "source-sans"
+
+[system_packages.fonts-noto-color-emoji]
+description = "Noto Color Emoji"
+probe = ["/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"]
+apt = ["fonts-noto-color-emoji"]
+replaces_download = "noto-color-emoji"
+
+[system_packages.fonts-inter]
+description = "Inter and Inter Display"
+probe = ["/usr/share/fonts/opentype/inter/Inter-Regular.otf"]
+apt = ["fonts-inter"]
+replaces_download = "inter"
+
+[system_packages.fonts-jetbrains-mono]
+description = "JetBrains Mono"
+probe = ["/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf"]
+apt = ["fonts-jetbrains-mono"]
+replaces_download = "jetbrains-mono"
+
+[system_packages.fonts-noto-core]
+description = "Noto Sans Math"
+probe = ["/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf"]
+apt = ["fonts-noto-core"]
+replaces_download = "noto-sans-math"
+
+[system_packages.zotero]
+description = "Zotero desktop (zotero-deb)"
+probe = ["/usr/bin/zotero"]
+apt = ["zotero"]
+replaces_download = "zotero"
 
 [system_packages.keyd]
 description = "System-wide HHKB keyboard remapping daemon"

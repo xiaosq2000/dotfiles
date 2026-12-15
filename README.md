@@ -62,6 +62,12 @@ case $- in *i*) for _z in "$HOME/.pixi/bin/zsh" /usr/bin/zsh; do [ -z "${NO_ZSH:
 [ -f "$HOME/.profile" ] && . "$HOME/.profile"
 ```
 
+## Desktop packages
+
+On Ubuntu desktops, `dotfiles sync` installs six font packages and [Zotero](https://github.com/retorquere/zotero-pkg) through APT. The Zotero source uses a dedicated `Signed-By` key (fingerprint `6B08A8822B395BCA067C88AAEB9B577A1C349BFC`); only the stable `zotero` package is eligible from it. APT handles subsequent system package upgrades.
+
+`dotfiles upgrade @fonts` covers the remaining Fetch fonts. `dotfiles upgrade @zotero` covers the plugins and MCP/CLI bridge. If APT installation is deferred or fails, Fetch retains the corresponding old copies until a successful handoff. Retry with `dotfiles sync`.
+
 ## App direction
 
 - **One binary.** `app/` builds `dotfiles` as one Rust package. Share logic across the CLI, inline picker, and full-screen TUI. Keep I/O out of rendering; feed background results into the event loop.

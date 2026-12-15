@@ -630,6 +630,101 @@ def test_system_tree_digest_in_reconcile_json() -> None:
             assert sys_digest == "", (machine, sys_digest)
 
 
+def test_apt_handoff() -> None:
+    """Use the real Fetch cleanup path, but never touch the host's APT or fonts."""
+    with tempfile.TemporaryDirectory(prefix="dotfiles-apt-handoff-") as tmp:
+        home = Path(tmp)
+        stubs = home / "stubs"
+        stubs.mkdir()
+        env = {"HOME": tmp, "PATH": f"{stubs}:/usr/bin:/bin"}
+        (home / "system").mkdir()
+        manifest = home / "managed-system-files"
+        manifest.write_text("# Managed by dotfiles (chezmoi system/)\n")
+        manifest.chmod(0o644)
+        config = home / ".config/dotfiles"
+        state = home / ".local/state/dotfiles"
+        store = home / ".local/opt/dotfiles"
+        fonts = home / ".local/share/fonts/dotfiles"
+        fetch = home / ".local/libexec/dotfiles/dotfiles-fetch"
+        for path in (config, state, store / "zotero/current", store / "bin", fonts / "inter", fetch.parent):
+            path.mkdir(parents=True)
+        fetch.symlink_to(RECONCILE.with_name("executable_dotfiles-fetch"))
+        old = store / "zotero/current/zotero"
+        old.write_text("old")
+        (store / "bin/zotero").symlink_to("../zotero/current/zotero")
+        (fonts / "inter/Inter.otf").write_text("old")
+        other = fonts / "unmanaged.ttf"
+        other.write_text("manual")
+        lock = state / "downloads.lock.json"
+        lock.write_text(json.dumps({"resources": {"inter": {"version": "1"}, "zotero": {"version": "1", "bin": ["zotero"]}}}))
+        replacements = {
+            "inter": {"package": "fonts-inter", "path": str(home / "Inter.otf")},
+            "zotero": {"package": "zotero", "path": str(home / "zotero")},
+        }
+        (config / "downloads.json").write_text(json.dumps({
+            "platform": "linux-amd64", "resources": {}, "system_replacements": replacements,
+        }))
+        packages = {
+            spec["package"]: {"probe": [spec["path"]], "apt": [spec["package"]], "replaces_download": old_id}
+            for old_id, spec in replacements.items()
+        }
+        (config / "reconcile.json").write_text(json.dumps({
+            "schema_version": 1, "machine": "test", "bundles": [], "source_dir": tmp,
+            "sudo": True, "manage_system": True, "system_policy": {"manifest_path": str(manifest)},
+            "selection": {"system_packages": list(packages)}, "system_packages": packages,
+            "digests": {"downloads": "unchanged"},
+        }))
+
+        def stub(name: str, body: str) -> None:
+            path = stubs / name
+            path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+            path.chmod(0o755)
+
+        stub("fc-cache", "exit 0")
+        stub("sudo", """
+case "$*" in
+    "-n true") exit 0;;
+    "-n env DEBIAN_FRONTEND=noninteractive apt-get "*) shift 4; exec "$HOME/stubs/apt-get" "$@";;
+    *) exit 99;;
+esac""")
+        stub("dpkg-query", r"""
+format=$2; shift 2
+for pkg do
+    [ -f "$HOME/$pkg.status" ] || continue
+    case "$format" in *Package*) printf '%s\t' "$pkg";; esac
+    cat "$HOME/$pkg.status"
+done""")
+        stub("apt-get", r"""
+[ "$1" = update ] && exit 0
+for pkg do :; done
+case "$pkg" in
+    fonts-inter) touch "$HOME/Inter.otf";;
+    zotero)
+        touch "$HOME/zotero"; chmod +x "$HOME/zotero"
+        if [ ! -e "$HOME/retry" ]; then echo unpacked > "$HOME/zotero.status"; exit 1; fi;;
+    *) exit 99;;
+esac
+echo installed > "$HOME/$pkg.status"
+""")
+
+        args = ["--domain", "system", "--domain", "toolchain", "--json"]
+        skipped = json.loads(run_rec(args + ["--no-sudo"], env).stdout)
+        assert skipped["status"] == "deferred" and old.exists() and (fonts / "inter").exists()
+        failed = run_rec(args, env, check=False)
+        assert failed.returncode == 1 and "zotero" in failed.stdout, failed
+        assert old.exists() and (store / "bin/zotero").exists() and not (fonts / "inter").exists()
+        assert set(json.loads(lock.read_text())["resources"]) == {"zotero"}
+        status = subprocess.check_output([sys.executable, str(fetch), "status"], text=True, env=env)
+        assert "waiting for system package" in status
+        # The unchanged downloads digest must not suppress the deferred cleanup.
+        (home / "retry").touch()
+        done = json.loads(run_rec(args, env).stdout)
+        assert done["status"] == "ok" and (home / "zotero").is_file()
+        assert not (store / "zotero").exists() and not (store / "bin/zotero").is_symlink()
+        assert not json.loads(lock.read_text())["resources"] and other.read_text() == "manual"
+        assert not json.loads(run_rec(args, env).stdout)["actions"]
+
+
 def test_single_pass_chezmoi_apply_and_verify_without_exclude_scripts() -> None:
     if not shutil.which("chezmoi"):
         return
@@ -687,6 +782,7 @@ def main() -> int:
     test_user_services_narrow_hook_digests_and_daemonless_wg()
     test_secrets_temp_key_cleanup_on_validation_failure()
     test_system_tree_digest_in_reconcile_json()
+    test_apt_handoff()
     test_single_pass_chezmoi_apply_and_verify_without_exclude_scripts()
     print("ok       dotfiles-reconcile: trigger scoping, fail-closed guards, skills -I, pnpm, shadow cleanup, WG/secrets, and single-pass verify pass")
     return 0

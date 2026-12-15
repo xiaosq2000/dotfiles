@@ -1,0 +1,7 @@
+Package: zotero
+Pin: origin "zotero.retorque.re"
+Pin-Priority: 500
+
+Package: *
+Pin: origin "zotero.retorque.re"
+Pin-Priority: -1

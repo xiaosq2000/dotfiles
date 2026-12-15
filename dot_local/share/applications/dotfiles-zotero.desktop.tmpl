@@ -1,17 +1,11 @@
-{{- /* See dotfiles-kitty.desktop.tmpl. */ -}}
-{{- if has "zotero" (includeTemplate "software-selection" . | fromJson).downloads -}}
-{{- $zotero := joinPath .chezmoi.homeDir ".local/opt/dotfiles/zotero/current" -}}
-{{- $launcher := joinPath .chezmoi.homeDir ".local/libexec/dotfiles/zotero-launch" -}}
+{{- /* Preserve existing x-scheme-handler/zotero defaults without a second menu entry. */ -}}
+{{- if has "zotero" (includeTemplate "software-selection" . | fromJson).system_packages -}}
 [Desktop Entry]
 Type=Application
 Name=Zotero
-GenericName=Reference Manager
-TryExec={{ $zotero }}/zotero
-Exec="{{ $launcher }}" -url %U
-Icon={{ $zotero }}/icons/icon128.png
-Categories=Office;
+NoDisplay=true
+Exec="{{ joinPath .chezmoi.homeDir ".local/libexec/dotfiles/zotero-launch" }}" --url %u
+Icon=/usr/lib/zotero/icons/icon128.png
 MimeType=x-scheme-handler/zotero;
-StartupNotify=true
-StartupWMClass=Zotero
 Terminal=false
 {{ end -}}

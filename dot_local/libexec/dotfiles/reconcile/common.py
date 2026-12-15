@@ -19,11 +19,11 @@ from typing import Any
 STATE_SCHEMA_VERSION = 1
 ALL_DOMAINS = (
     "secrets",
+    "system",  # Install replacements before toolchain prunes retired Fetch entries.
     "toolchain",
     "skills",
     "integrations",
     "user-services",
-    "system",
 )
 
 

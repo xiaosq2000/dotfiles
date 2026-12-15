@@ -71,6 +71,31 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         json.loads(entries[".config/dotfiles/policy.json"]["contents"])
         rec_cfg = json.loads(entries[".config/dotfiles/reconcile.json"]["contents"])
         assert rec_cfg["machine"] == machine, f"reconcile.json machine mismatch on {machine}"
+        downloads = json.loads(entries[".config/dotfiles/downloads.json"]["contents"])
+        replacements = downloads["system_replacements"]
+        assert replacements.keys().isdisjoint(downloads["resources"]), machine
+        desktop = ".local/share/applications/zotero.desktop"
+        legacy = ".local/share/applications/dotfiles-zotero.desktop"
+        if machine in {"workstation", "laptop"}:
+            assert {old: new["package"] for old, new in replacements.items()} == {
+                "tex-gyre-pagella": "fonts-texgyre", "source-sans": "fonts-adobe-sourcesans3",
+                "noto-color-emoji": "fonts-noto-color-emoji", "inter": "fonts-inter",
+                "jetbrains-mono": "fonts-jetbrains-mono", "noto-sans-math": "fonts-noto-core",
+                "zotero": "zotero",
+            }, machine
+            assert replacements["zotero"]["path"] == "/usr/bin/zotero"
+            groups = rec_cfg["upgrade_catalog"]["groups"]
+            assert set(groups["zotero"]["members"]) == {
+                "mise:zotero-mcp-server", "fetch:better-bibtex", "fetch:extra-meta", "fetch:arxiv-workflow",
+            }
+            assert len(groups["fonts"]["members"]) == 8
+            for app in (desktop, legacy):
+                contents = entries[app]["contents"]
+                assert 'zotero-launch" --url %u' in contents and "x-scheme-handler/zotero;" in contents
+                assert ("NoDisplay=true" in contents) == (app == legacy)
+            assert "application/x-bibtex;" in entries[desktop]["contents"]
+        else:
+            assert not replacements and desktop not in entries and legacy not in entries, machine
         if ".config/mise/config.toml" in entries:
             mise_cfg = tomllib.loads(entries[".config/mise/config.toml"]["contents"])
             tools_tbl = mise_cfg.get("tools", {})

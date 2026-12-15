@@ -1142,6 +1142,25 @@ def _target_matches_installed(identifier, spec, entry, target, same_source):
     return False
 
 
+def replacement_pending(manifest, identifier, entry):
+    """Full sync (including standalone fetch) must not remove a working copy early."""
+    replacement = manifest.get("system_replacements", {}).get(identifier)
+    if replacement is None:
+        return False
+    path = Path(replacement["path"])
+    if not path.is_file() or not os.access(path, os.X_OK if entry.get("bin") else os.R_OK):
+        return True
+    # Files may already exist after an interrupted dpkg unpack.
+    try:
+        status = subprocess.run(
+            ["dpkg-query", "-W", "-f=${db:Status-Status}", replacement["package"]],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return status.returncode != 0 or status.stdout.strip() != "installed"
+
+
 def sync(manifest, lock, update=(), scoped_only=False):
     """Bring the machine to the manifest (or strictly update `update` IDs when `scoped_only=True`).
 
@@ -1162,6 +1181,9 @@ def sync(manifest, lock, update=(), scoped_only=False):
     try:
         if not scoped_only:
             for identifier in sorted(set(resources) - set(wanted)):
+                if replacement_pending(manifest, identifier, resources[identifier]):
+                    warn(f"keeping {identifier} until its system package is installed; retry with dotfiles sync")
+                    continue
                 fonts_changed |= (FONTS / identifier).exists()
                 remove(identifier, resources.pop(identifier))
                 save(lock)
@@ -1501,9 +1523,11 @@ def status(manifest, lock):
         print(f"  {icon}  {_paint('1', f'{identifier:<22}')} {state}")
     for identifier in sorted(set(resources) - set(wanted)):
         ver = resources[identifier]["version"]
+        pending = replacement_pending(manifest, identifier, resources[identifier])
+        state = "waiting for system package" if pending else "removed by the next sync"
         print(
             f"  {_paint('2', g['off'])}  {_paint('2', f'{identifier:<22}')} "
-            f"{_paint('2', f'{ver}, removed by the next sync')}"
+            f"{_paint('2', f'{ver}, {state}')}"
         )
     return 0
 

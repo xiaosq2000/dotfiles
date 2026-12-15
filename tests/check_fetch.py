@@ -185,13 +185,8 @@ def zip_(path, files):
 # formats, which must stay out.
 FONT_ARCHIVES = {
     "inter": ["extras/otf/Inter-Regular.otf", "extras/ttf/Inter-Regular.ttf", "InterVariable.ttf"],
-    "jetbrains-mono": ["fonts/ttf/JetBrainsMono-Regular.ttf", "fonts/ttf/JetBrainsMonoNL-Regular.ttf",
-                       "fonts/variable/JetBrainsMono[wght].ttf"],
     "newsreader": ["Newsreader-master/fonts/static/ttf/Newsreader72pt-Regular.ttf",
                    "Newsreader-master/fonts/variable/ttf/Newsreader[opsz,wght].ttf"],
-    "noto-sans-math": ["NotoSansMath/hinted/ttf/NotoSansMath-Regular.ttf",
-                       "NotoSansMath/unhinted/ttf/NotoSansMath-Regular.ttf",
-                       "NotoSansMath/full/otf/NotoSansMath-Regular.otf"],
 }
 
 
@@ -279,6 +274,15 @@ def publish(box, identifier, spec, version):
 
 
 def fixtures(box, catalog):
+    # Offline-only legacy specs exercise migration from real Fetch layouts and
+    # the direct URL / raw GitHub file handlers without requesting them live.
+    catalog.update({
+        "zotero": {"strip": 1, "bin": ["zotero"],
+                   "write": {"distribution/policies.json": '{"policies":{"DisableAppUpdate":true}}'}},
+        "tex-gyre-pagella": {"fonts": ["*.otf"]},
+        "inter": {"github": "rsms/inter", "asset": "Inter-*.zip", "fonts": ["extras/otf/*.otf"]},
+        "noto-color-emoji": {"github": "googlefonts/noto-emoji", "file": "2D/fonts/NotoColorEmoji.ttf", "fonts": ["*.ttf"]},
+    })
     home = box.home
     store, fonts = home / ".local/opt/dotfiles", home / ".local/share/fonts/dotfiles"
     resources = {i: publish(box, i, dict(s, tag="v1") if "tag" in s else s, "1")
@@ -697,8 +701,8 @@ def live(box, catalog):
     store, fonts = box.home / ".local/opt/dotfiles", box.home / ".local/share/fonts/dotfiles"
     box.fetch("sync", manifest={"platform": "linux-amd64", "resources": catalog})
     box.fetch("status")
-    for command in ["kitty", "kitten", "zotero"]:
-        result = subprocess.run([str(store / "bin" / command), "--version"], env=dict(box.env, MOZ_HEADLESS="1"),
+    for command in ["kitty", "kitten"]:
+        result = subprocess.run([str(store / "bin" / command), "--version"], env=box.env,
                                 capture_output=True, text=True, check=True)
         print(result.stdout.strip())
     for identifier, spec in catalog.items():

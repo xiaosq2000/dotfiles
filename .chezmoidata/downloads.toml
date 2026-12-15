@@ -53,15 +53,7 @@ bin = ["bin/kitty", "bin/kitten"]
 # is a copy rather than a file chezmoi manages: copy never fights it.
 copy = { ".terminfo/x/xterm-kitty" = "lib/kitty/terminfo/x/xterm-kitty", ".terminfo/78/xterm-kitty" = "lib/kitty/terminfo/x/xterm-kitty" }
 
-[downloads.zotero]
-url = { linux-amd64 = "https://www.zotero.org/download/client/dl?channel=release&platform=linux-x86_64", linux-arm64 = "https://www.zotero.org/download/client/dl?channel=release&platform=linux-arm64" }
-strip = 1
-bin = ["zotero"]
-# The payload is replaced by `dotfiles-fetch update`, so Zotero's own updater
-# would only fight it.
-write = { "distribution/policies.json" = '{"policies": {"DisableAppUpdate": true}}' }
-
-# Zotero plugins follow latest releases like Zotero itself; GitHub release
+# Zotero itself is installed via APT. Plugins follow GitHub releases; asset
 # digests are verified automatically and dotfiles-reconcile backs up replaced
 # copies before installing. Checked on 2026-11-25.
 [downloads.better-bibtex]
@@ -131,48 +123,20 @@ fonts = ["*.otf"]
 url = "https://codeload.github.com/productiontype/Newsreader/zip/refs/heads/master"
 fonts = ["*/static/ttf/*.ttf"]
 
-# Use only the hinted TrueType build. Release layout checked on 2026-10-19.
-[downloads.noto-sans-math]
-github = "notofonts/math"
-asset = "NotoSansMath-*.zip"
-fonts = ["*/hinted/ttf/*.ttf"]
-
 [downloads.nerd-font-fira-code]
 github = "ryanoasis/nerd-fonts"
 asset = "FiraCode.zip"
 fonts = ["*.ttf"]
-
-# GUST publishes this family at a versioned URL and has no release API.
-[downloads.tex-gyre-pagella]
-url = "https://www.gust.org.pl/projects/e-foundry/tex-gyre/pagella/qpl2_501otf.zip"
-fonts = ["*.otf"]
 
 [downloads.libertinus]
 github = "alerque/libertinus"
 asset = "Libertinus-*.zip"
 fonts = ["*.otf"]
 
-[downloads.source-sans]
-github = "adobe-fonts/source-sans"
-asset = "OTF-source-sans-*.zip"
-fonts = ["*.otf"]
-
 [downloads.source-serif]
 github = "adobe-fonts/source-serif"
 asset = "source-serif-*_Desktop.zip"
 fonts = ["*.otf"]
-
-# Inter and Inter Display (for titles above 32 pt) as static OpenType files.
-[downloads.inter]
-github = "rsms/inter"
-asset = "Inter-*.zip"
-fonts = ["extras/otf/*.otf"]
-
-# The NL variants without ligatures are left out.
-[downloads.jetbrains-mono]
-github = "JetBrains/JetBrainsMono"
-asset = "JetBrainsMono-*.zip"
-fonts = ["fonts/ttf/JetBrainsMono-*.ttf"]
 
 [downloads.source-han-sans-sc]
 github = "adobe-fonts/source-han-sans"
@@ -187,12 +151,4 @@ fonts = ["*.otf"]
 [downloads.apple-color-emoji]
 github = "samuelngs/apple-emoji-ttf"
 asset = "AppleColorEmoji-Linux.ttf"
-fonts = ["*.ttf"]
-
-# The font is a file in the repository at the latest release tag, not a release
-# asset (the only asset is an 820 MB 3D zip). The tag v2026-09-24-unicode18_0
-# moved it from fonts/ to 2D/fonts/ (checked on 2026-10-03).
-[downloads.noto-color-emoji]
-github = "googlefonts/noto-emoji"
-file = "2D/fonts/NotoColorEmoji.ttf"
 fonts = ["*.ttf"]

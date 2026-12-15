@@ -315,11 +315,24 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
 
     selection = ctx.config.get("selection") or {}
     sys_pkgs_catalog = ctx.config.get("system_packages") or {}
+    pkg_ids = selection.get("system_packages") or []
+    # dpkg can leave files on disk after a failed unpack. Retry configuration
+    # on the next sync rather than mistaking those files for a completed handoff.
+    replacements = {
+        pkg_id: spec["apt"][0] for pkg_id in pkg_ids
+        if (spec := sys_pkgs_catalog.get(pkg_id)) and spec.get("replaces_download")
+    }
+    installed: set[str] = set()
+    if replacements and (dpkg := resolve_tool("dpkg-query", ctx.env, ctx.home)):
+        query = run_cmd([dpkg, "-W", "-f=${Package}\\t${db:Status-Status}\\n", *replacements.values()], env=ctx.env)
+        # Unknown packages give exit 1, but stdout still lists installed peers.
+        installed = {line.split("\t")[0] for line in query.stdout.splitlines() if line.endswith("\tinstalled")}
+
     missing_pkgs: list[tuple[str, dict[str, Any]]] = []
-    for pkg_id in selection.get("system_packages") or []:
+    for pkg_id in pkg_ids:
         spec = sys_pkgs_catalog.get(pkg_id) or {}
         probes = spec.get("probe") or []
-        if not any(Path(p).exists() for p in probes):
+        if (pkg_id in replacements and replacements[pkg_id] not in installed) or not any(_probe(p).exists() for p in probes):
             missing_pkgs.append((str(pkg_id), spec))
             if pkg_id == "openssh-server" and has_desired_sshd:
                 sshd_activate = True
