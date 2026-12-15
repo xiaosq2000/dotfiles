@@ -859,8 +859,8 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
             fail(f"downloads.{dl_id}: legacy manifest source was retired; use mise or github/url")
         if not any(k in dl_spec for k in ("github", "url")):
             fail(f"downloads.{dl_id}: missing source (github or url)")
-        if dl_spec.get("extract") is False and not dl_spec.get("filename"):
-            fail(f"downloads.{dl_id}: extract=false requires filename")
+        if "extract" in dl_spec or "filename" in dl_spec:
+            fail(f"downloads.{dl_id}: Fetch no longer supports extract/filename")
         if "verify" in dl_spec:
             verify_list = dl_spec["verify"]
             if not isinstance(verify_list, list) or not all(

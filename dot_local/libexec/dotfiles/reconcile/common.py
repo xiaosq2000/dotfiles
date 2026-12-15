@@ -97,10 +97,6 @@ class ReconcileContext:
     def state_path(self) -> Path:
         return self.state_dir / "reconcile-state.json"
 
-    @property
-    def zotero_deferred_path(self) -> Path:
-        return self.state_dir / "zotero-deferred"
-
     def log(self, msg: str) -> None:
         if not self.quiet:
             print(msg, flush=True)
@@ -278,7 +274,7 @@ def parse_legacy_user_units_state(path: Path) -> dict[str, Any] | None:
 
 def cleanup_legacy_markers(state_dir: Path) -> None:
     """Remove superseded legacy state files once reconcile-state.json takes over."""
-    for name in ("user-units.state", "mise-pending", "zotero-pending"):
+    for name in ("user-units.state", "mise-pending", "zotero-pending", "zotero-deferred"):
         p = state_dir / name
         if p.exists() or p.is_symlink():
             if p.is_dir() and not p.is_symlink():

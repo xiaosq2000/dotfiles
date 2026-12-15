@@ -46,7 +46,7 @@ enum Commands {
         args: Vec<String>,
     },
 
-    /// Manage downloaded apps, fonts, and Zotero plugins via dotfiles-fetch
+    /// Manage downloaded apps and fonts via dotfiles-fetch
     Fetch {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -285,7 +285,7 @@ _dotfiles_dynamic_upgrade_layers() {
     layers=(
         'mise:CLIs, runtimes, LSPs, and agents'
         'pixi:Global pixi environments'
-        'fetch:Managed apps, fonts, and Zotero plugins'
+        'fetch:Managed apps and fonts'
         'sheldon:Zsh plugins'
     )
     _describe -t layers 'upgrade layer' layers
@@ -295,7 +295,7 @@ _dotfiles_dynamic_reconcile() {
     local -a opts domains triggers
     opts=(
         '--domain:Limit reconciliation to specific domain(s)'
-        '--trigger:Invocation trigger (sync,chezmoi,upgrade,mise,fetch,zotero,manual)'
+        '--trigger:Invocation trigger (sync,chezmoi,upgrade,mise,fetch,manual)'
         '-n:Report planned changes without modifying disk'
         '--dry-run:Report planned changes without modifying disk'
         '--json:Emit machine-readable JSON summary'
@@ -305,7 +305,7 @@ _dotfiles_dynamic_reconcile() {
         '--verbose:Print detailed output'
         '--no-sudo:Skip / system reconciliation'
         '--no-initramfs:Skip initramfs rebuild'
-        '--no-externals:Skip dotfiles-fetch sync'
+        '--no-externals:Skip Fetch sync and Zotero plugin downloads'
         '--no-prune:Do not prune dangling agent skill symlinks'
     )
     domains=(
@@ -322,7 +322,6 @@ _dotfiles_dynamic_reconcile() {
         'upgrade:Triggered from dotfiles upgrade'
         'mise:Scoped mise postinstall hook'
         'fetch:Scoped dotfiles-fetch hook'
-        'zotero:Scoped Zotero launcher flush'
     )
     case "${words[CURRENT-1]:-}" in
         --domain)

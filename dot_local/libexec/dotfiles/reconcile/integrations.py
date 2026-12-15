@@ -2,26 +2,33 @@
 
 from __future__ import annotations
 
-from configparser import ConfigParser, Error as ConfigParserError
 import contextlib
 import copy
 import fcntl
 import json
 import os
-from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
-import time
+from configparser import ConfigParser
+from configparser import Error as ConfigParserError
+from fnmatch import fnmatchcase
+from pathlib import Path
 from typing import Any
 from zipfile import BadZipFile, ZipFile
 
-from .common import DomainOutcome, ReconcileContext, atomic_write_text, resolve_tool, run_cmd, sha256_file
+from .common import (
+    DomainOutcome,
+    ReconcileContext,
+    atomic_write_text,
+    resolve_tool,
+    run_cmd,
+    sha256_bytes,
+    sha256_file,
+)
 
 RTK_RAW_CMD = "rtk hook antigravity"
 RTK_SAFE_CMD = 'sh -c \'rtk hook antigravity 2>/dev/null || printf "%s\\n" "{\\"decision\\":\\"allow\\"}"\''
-MAX_ZOTERO_BACKUPS = 5
 
 
 def _reconcile_pnpm(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> None:
@@ -349,209 +356,217 @@ def _reconcile_source_repo(
     return out_digests
 
 
-def _parse_plugin_version(value: Any) -> tuple[int, ...]:
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", value):
-        raise ValueError("invalid plugin version")
-    return tuple(map(int, value.split(".")))
+# Only retire files rendered by the Fetch and APT launchers, never local edits.
+# Desktop hashes use the literal "$HOME" in place of the rendered home directory.
+def _retire_zotero_launcher(ctx: ReconcileContext, actions: list[str]) -> None:
+    launcher = ctx.home / ".local/libexec/dotfiles/zotero-launch"
+    if launcher.is_symlink() or not launcher.is_file() or sha256_file(launcher) not in {
+        "66ff13d76c901dd7e5b692393cd64250b98e786b78ff9e4b39053efdafd3cb89",
+        "63636d36a97493ed25079fbd94d116827d7ab171429d4d157d154754078f682a",
+    }:
+        return
+    root = Path(ctx.config.get("system_policy", {}).get("test_root_prefix") or "/")
+    binary = root / "usr/bin/zotero"
+    desktop = root / "usr/share/applications/zotero.desktop"
+    if not (desktop.is_file() and os.access(desktop, os.R_OK) and binary.is_file() and os.access(binary, os.X_OK)):
+        return
+    status = run_cmd(["dpkg-query", "-W", "-f=${db:Status-Status}", "zotero"], env=ctx.env, timeout=10)
+    if status.returncode != 0 or status.stdout.strip() != "installed":
+        return
 
+    apps = ctx.home / ".local/share/applications"
+    old_id = "dotfiles-zotero.desktop"
+    overrides = []
+    for name, hashes in {
+        "zotero.desktop": {"7d64b2a90eb72e5eeb03c8b0e2096a0a231674add41bc4a93843d5bb9202e9f5"},
+        old_id: {
+            "5bc0b753ffdf66dabbc831fddd0b27d326d526dbafdfa22d53d3e0233dd77705",
+            "5b75e4fc8af711b2839b053a5cad1d4e79257872bbdc62725397aaf9a9543a51",
+        },
+    }.items():
+        path = apps / name
+        if path.is_symlink():
+            return
+        if path.is_file():
+            data = path.read_bytes().replace(os.fsencode(ctx.home), b"$HOME")
+            if sha256_bytes(data) not in hashes:
+                return
+            overrides.append(path)
 
-def _plugin_metadata(source: Path, expected_id: str) -> tuple[tuple[int, ...], str]:
-    with ZipFile(source) as package:
-        manifest = json.loads(package.read("manifest.json"))
-    if manifest["applications"]["zotero"]["id"] != expected_id:
-        raise ValueError("unexpected plugin ID")
-    ver_str = manifest["version"]
-    return _parse_plugin_version(ver_str), ver_str
-
-
-def _prune_zotero_backups(backup_dir: Path) -> None:
-    backups = sorted(
-        (p for p in backup_dir.glob("*.xpi") if p.is_file() and not p.is_symlink()),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
+    actions.append("hand Zotero desktop launch to the system package")
+    if ctx.dry_run:
+        return
+    # Leave explicit user choices intact. An old desktop ID needs only a hidden alias.
+    keep_alias = any(
+        old_id in path.read_text(encoding="utf-8", errors="replace")
+        for folder in (ctx.xdg_config, apps)
+        for path in folder.glob("*mimeapps.list") if path.is_file()
     )
-    for stale in backups[MAX_ZOTERO_BACKUPS:]:
-        stale.unlink(missing_ok=True)
+    for path in overrides:
+        if path.name == old_id and keep_alias:
+            atomic_write_text(path, "[Desktop Entry]\nType=Application\nName=Zotero\nNoDisplay=true\n"
+                              "Exec=/usr/bin/zotero --url %u\nMimeType=x-scheme-handler/zotero;\n", mode=0o644)
+        else:
+            path.unlink()
+    launcher.unlink()
+    if overrides and (refresh := resolve_tool("update-desktop-database", ctx.env, ctx.home)):
+        run_cmd([refresh, str(apps)], env=ctx.env, timeout=10)
 
 
-def _reconcile_zotero(
-    ctx: ReconcileContext,
-    actions: list[str],
-    issues: list[str],
-) -> tuple[str | None, str | None]:
-    """Reconcile Zotero user.js symlink and downloaded .xpi plugins without blocking."""
-    if not ctx.has_bundle("desktop"):
-        return None, None
-
-    zotero_root = ctx.home / ".zotero/zotero"
-    shared = ctx.xdg_config / "dotfiles/zotero-user.js"
-    plugins = [
-        (
-            "better-bibtex@iris-advies.com",
-            "Better BibTeX",
-            ctx.home / ".local/opt/dotfiles/better-bibtex/current/better-bibtex.xpi",
-            True,
-        ),
-        (
-            "extra-meta@dotfiles.local",
-            "Extra Meta",
-            ctx.home / ".local/opt/dotfiles/extra-meta/current/extra-meta.xpi",
-            False,
-        ),
-        (
-            "arxiv@allanchain.github.com",
-            "arXiv Workflow",
-            ctx.home / ".local/opt/dotfiles/arxiv-workflow/current/arxiv-workflow.xpi",
-            True,
-        ),
-    ]
-
+def _zotero_profile(home: Path) -> Path:
+    root = home / ".zotero/zotero"
     profiles = ConfigParser(interpolation=None)
+    with (root / "profiles.ini").open(encoding="utf-8") as handle:
+        profiles.read_file(handle)
+    sections = [s for s in profiles.sections() if s.startswith("Profile")]
+    defaults = [s for s in sections if profiles.getboolean(s, "Default", fallback=False)]
+    choices = defaults or sections
+    if len(choices) != 1:
+        raise ValueError("cannot identify the default profile")
+    section = choices[0]
+    path = Path(profiles.get(section, "Path"))
+    if profiles.getboolean(section, "IsRelative", fallback=True):
+        if path.is_absolute() or ".." in path.parts or path == Path("."):
+            raise ValueError("invalid relative profile path")
+        path = root / path
+    if not path.is_absolute() or not path.is_dir():
+        raise ValueError("default profile directory does not exist")
+    return path.resolve()
+
+
+@contextlib.contextmanager
+def _profile_lock(profile: Path):
+    fd = os.open(profile / ".parentlock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as lock:
+        fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def _download_plugin(ctx: ReconcileContext, plugin_id: str, spec: dict[str, str], path: Path) -> None:
+    env = {**ctx.env, "GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1"}
+
+    def release(command: str, *args: str) -> str:
+        result = run_cmd(["gh", "release", command, "--repo", spec["repo"], *args], env=env, cwd=ctx.home, timeout=120)
+        if result.returncode:
+            raise ValueError(f"gh release {command} failed; check network and `gh auth login`")
+        return result.stdout
+
+    info = json.loads(release("view", "--json", "tagName,assets"))
+    matches = [a for a in info["assets"] if fnmatchcase(a["name"], spec["asset"])]
+    if len(matches) != 1:
+        raise ValueError("expected exactly one matching release asset")
+    asset = matches[0]
+    digest = asset.get("digest") or ""
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError("missing GitHub SHA-256")
+    release("download", "--pattern", asset["name"], "--output", str(path), "--", info["tagName"])
+    if digest != "sha256:" + sha256_file(path):
+        raise ValueError("GitHub SHA-256 mismatch")
+    with ZipFile(path) as package:
+        manifest = json.loads(package.read("manifest.json"))
+    app = manifest["applications"]["zotero"]
+    if app["id"] != plugin_id or not manifest["version"] or not app["update_url"].startswith("https://"):
+        raise ValueError("unexpected plugin ID or invalid update metadata")
+
+
+def _installed_plugins(profile: Path, pending: set[str]) -> set[str]:
+    extensions = profile / "extensions"
+    if extensions.is_symlink():
+        raise ValueError("refusing symlinked extensions directory")
+    found = {key for key in pending if any(os.path.lexists(extensions / name) for name in (key, key + ".xpi"))}
+    # A disabled or unpacked plugin may only be visible via Zotero's registry.
+    registry = profile / "extensions.json"
+    if found != pending and registry.is_file():
+        addons = json.loads(registry.read_text(encoding="utf-8"))["addons"]
+        found.update(pending.intersection(addon["id"] for addon in addons))
+    return found
+
+
+def _bootstrap_plugins(ctx: ReconcileContext, profile: Path, actions: list[str], issues: list[str]) -> None:
+    specs = ctx.config.get("zotero_plugins", {})
+    receipt = profile / ".dotfiles-bootstrap.json"
+    if receipt.is_symlink():
+        raise ValueError("refusing symlinked bootstrap record")
+    records = json.loads(receipt.read_text(encoding="utf-8"))["plugins"] if receipt.exists() else []
+    if not isinstance(records, list) or not all(isinstance(key, str) and key for key in records):
+        raise ValueError("invalid Zotero bootstrap record")
+    done = set(records)
+    pending = specs.keys() - done
+    if not pending:
+        return  # No profile lock, plugin scans or network access after handoff.
+    if any(not re.fullmatch(r"[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+", key) for key in pending):
+        raise ValueError("invalid Zotero plugin ID")
+
+    def remember(ids: set[str]) -> None:
+        done.update(ids)
+        atomic_write_text(receipt, json.dumps({"plugins": sorted(done)}) + "\n")
+
+    if ctx.dry_run:
+        for key in sorted(pending - _installed_plugins(profile, pending)):
+            if not ctx.no_externals:
+                actions.append(f"bootstrap Zotero plugin {specs[key]['name']}")
+        return
+
+    with _profile_lock(profile):
+        existing = _installed_plugins(profile, pending)
+        if existing:
+            remember(existing)
+            actions.append(f"recorded {len(existing)} existing Zotero plugin(s)")
+    if ctx.no_externals:
+        return
+
+    # Don't block a concurrent Zotero launch on network I/O. Recheck under
+    # the lock, and publish without replacing even a racing manual install.
+    for key in sorted(pending - existing):
+        spec = specs[key]
+        try:
+            with tempfile.TemporaryDirectory(dir=profile, prefix=".dotfiles-xpi-") as tmp:
+                package = Path(tmp) / "plugin.xpi"
+                _download_plugin(ctx, key, spec, package)
+                with _profile_lock(profile):
+                    if not _installed_plugins(profile, {key}):
+                        target = profile / "extensions" / f"{key}.xpi"
+                        target.parent.mkdir(exist_ok=True)
+                        os.link(package, target)
+                        actions.append(f"installed {spec['name']}")
+                        ctx.log(f"Zotero: enable {spec['name']} in Tools → Plugins")
+                    remember({key})
+        except BlockingIOError:
+            raise
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, AttributeError, BadZipFile, RuntimeError) as exc:
+            issues.append(f"Zotero plugin {key}: {exc}")
+
+
+def _reconcile_zotero(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> str | None:
     try:
-        with (zotero_root / "profiles.ini").open(encoding="utf-8") as handle:
-            profiles.read_file(handle)
-        sections = [s for s in profiles.sections() if s.startswith("Profile")]
-        defaults = [s for s in sections if profiles.getboolean(s, "Default", fallback=False)]
-        if len(defaults) == 1:
-            section = defaults[0]
-        elif not defaults and len(sections) == 1:
-            section = sections[0]
-        else:
-            raise ValueError("cannot identify the default profile")
-        profile = Path(profiles.get(section, "Path"))
-        if profiles.getboolean(section, "IsRelative", fallback=True):
-            profile = zotero_root / profile
-        if not profile.is_dir():
-            raise ValueError("default profile directory does not exist")
+        _retire_zotero_launcher(ctx, actions)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        issues.append(f"Zotero desktop handoff: {exc}")
+
+    try:
+        profile = _zotero_profile(ctx.home)
     except (OSError, ConfigParserError, ValueError) as exc:
-        msg = f"zotero setup: profile unavailable ({exc}); open Zotero once then run `dotfiles reconcile`"
-        ctx.warn(msg)
-        if not ctx.dry_run:
-            with contextlib.suppress(OSError):
-                atomic_write_text(ctx.zotero_deferred_path, f"no_profile\n", mode=0o600)
-        return "no_profile", "Open Zotero once, close it, and run `dotfiles reconcile`"
+        issues.append(f"Zotero profile unavailable: {exc}")
+        return "Open Zotero once, close it, then run `dotfiles sync`"
 
-    deferred_reason: str | None = None
-    retry_hint: str | None = None
-
-    # 1. Shared user.js symlink
-    if not shared.is_file():
-        ctx.warn("zotero setup: shared preferences missing; retry with `dotfiles sync`")
-        deferred_reason = "missing_prefs"
-        retry_hint = "Run `dotfiles sync`"
-    else:
-        user_js = profile / "user.js"
-        try:
-            if user_js.is_symlink() and user_js.resolve() == shared.resolve():
-                pass
-            elif user_js.exists() or user_js.is_symlink():
-                ctx.warn(f"zotero setup: {user_js} already exists; left it unchanged")
-            elif ctx.dry_run:
-                actions.append(f"link {user_js} -> {shared}")
-            else:
-                user_js.symlink_to(shared)
-                actions.append(f"linked {user_js}")
-                ctx.log(f"zotero setup: linked {user_js}; restart Zotero to load it")
-        except OSError as exc:
-            ctx.warn(f"zotero setup: cannot link {user_js} ({exc})")
-            deferred_reason = "link_failed"
-            retry_hint = "Run `dotfiles reconcile --domain integrations`"
-
-    # 2. Plugins
-    def addon_status(plugin_id: str, name: str, check_updates: bool) -> None:
-        try:
-            addons = json.loads((profile / "extensions.json").read_text(encoding="utf-8"))["addons"]
-            addon = next((e for e in addons if e.get("id") == plugin_id), None)
-            if addon and not addon.get("active"):
-                ctx.warn(f"zotero setup: enable {name} in Zotero if the plugin is disabled")
-            if check_updates and addon and str(addon.get("applyBackgroundUpdates")) != "0":
-                ctx.warn(f"zotero setup: set automatic updates to Off for {name} in Zotero")
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            pass
-
-    for plugin_id, name, source, check_updates in plugins:
-        if not source.is_file():
-            ctx.warn(f"zotero setup: {name} package missing; run `dotfiles fetch sync`")
-            deferred_reason = deferred_reason or "plugin_missing"
-            retry_hint = retry_hint or "Run `dotfiles fetch sync && dotfiles reconcile`"
-            continue
-        try:
-            actual_ver, ver_str = _plugin_metadata(source, plugin_id)
-            wanted = sha256_file(source)
-            target = profile / "extensions" / f"{plugin_id}.xpi"
-            if target.is_symlink():
-                ctx.warn(f"zotero setup: {target} is a symlink; left it unchanged")
-                continue
-            if target.exists() and sha256_file(target) == wanted:
-                addon_status(plugin_id, name, check_updates)
-                continue
-            if ctx.dry_run:
-                actions.append(f"install Zotero plugin {name} {ver_str}")
-                continue
-            with (profile / ".parentlock").open("a") as lock:
-                try:
-                    fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    msg = f"zotero setup: close Zotero to install {name} {ver_str} (auto-applies on next Zotero launch)"
-                    ctx.warn(msg)
-                    issues.append(msg)
-                    deferred_reason = "profile_locked"
-                    retry_hint = "Close Zotero (next launch applies automatically) or run `dotfiles reconcile`"
-                    continue
-                if target.is_symlink():
-                    ctx.warn(f"zotero setup: {target} is a symlink; left it unchanged")
-                    continue
-                if target.exists():
-                    if _plugin_metadata(target, plugin_id)[0] > actual_ver:
-                        ctx.warn(f"zotero setup: installed {name} is newer than the pin; downgrade skipped")
-                        continue
-                    old_hash = sha256_file(target)
-                    backup_dir = ctx.state_dir / "zotero-plugins"
-                    backup = backup_dir / f"{old_hash}.xpi"
-                    backup_dir.mkdir(parents=True, exist_ok=True)
-                    if backup.exists() and sha256_file(backup) != old_hash:
-                        raise ValueError("existing plugin backup has an unexpected hash")
-                    if not backup.exists():
-                        shutil.copy2(target, backup)
-                    if sha256_file(backup) != old_hash:
-                        raise ValueError("plugin backup verification failed")
-                    _prune_zotero_backups(backup_dir)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                fd, tmp_name = tempfile.mkstemp(prefix=f".{plugin_id}-", dir=str(target.parent))
-                os.close(fd)
-                try:
-                    shutil.copy2(source, tmp_name)
-                    os.chmod(tmp_name, 0o644)
-                    if sha256_file(Path(tmp_name)) != wanted:
-                        raise ValueError("plugin copy verification failed")
-                    os.replace(tmp_name, target)
-                finally:
-                    Path(tmp_name).unlink(missing_ok=True)
-            actions.append(f"installed {name} {ver_str}")
-            ctx.log(f"zotero setup: installed {name} {ver_str}; start Zotero to load it")
-            if check_updates:
-                ctx.log(f"zotero setup: enable {name} in Zotero's plugin manager and set its automatic updates to Off")
-            else:
-                ctx.log(f"zotero setup: enable {name} in Zotero's plugin manager if disabled")
-        except (OSError, ValueError, KeyError, TypeError, BadZipFile) as exc:
-            msg = f"zotero setup: {name} installation skipped ({exc})"
-            ctx.warn(msg)
-            issues.append(msg)
-            deferred_reason = deferred_reason or "install_failed"
-            retry_hint = retry_hint or "Fix or re-fetch Zotero plugin package and run `dotfiles reconcile --domain integrations`"
-
-    if not ctx.dry_run:
-        if deferred_reason:
-            with contextlib.suppress(OSError):
-                atomic_write_text(
-                    ctx.zotero_deferred_path,
-                    f"{deferred_reason}:{time.time_ns()}\n",
-                    mode=0o600,
-                )
-        else:
-            ctx.zotero_deferred_path.unlink(missing_ok=True)
-
-    return deferred_reason, retry_hint
+    shared = ctx.xdg_config / "dotfiles/zotero-user.js"
+    user_js = profile / "user.js"
+    try:
+        if not shared.is_file():
+            raise ValueError("shared Zotero preferences missing")
+        if not (user_js.is_symlink() or user_js.exists()):
+            if not ctx.dry_run:
+                with _profile_lock(profile):
+                    user_js.symlink_to(shared)
+            actions.append(f"link {user_js} -> {shared}")
+        elif not user_js.is_symlink() or user_js.resolve() != shared.resolve():
+            ctx.warn(f"zotero setup: {user_js} already exists; left it unchanged")
+        _bootstrap_plugins(ctx, profile, actions, issues)
+    except BlockingIOError:
+        return "Close Zotero and run `dotfiles sync`"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        issues.append(f"Zotero setup: {exc}")
+    return None
 
 
 def reconcile_integrations(
@@ -564,9 +579,6 @@ def reconcile_integrations(
     actions: list[str] = []
     issues: list[str] = []
     new_state = dict(prev_state)
-    deferred_reason: str | None = None
-    retry_hint: str | None = None
-
     run_all = only is None
     if run_all or "pnpm" in only:
         _reconcile_pnpm(ctx, actions, issues)
@@ -576,28 +588,25 @@ def reconcile_integrations(
         _reconcile_rtk_hooks(ctx, actions, issues)
     if run_all or "source_repo" in only:
         new_state["source_repo_digests"] = _reconcile_source_repo(ctx, prev_state, actions, issues)
-    if run_all or "zotero" in only:
-        deferred_reason, retry_hint = _reconcile_zotero(ctx, actions, issues)
-        if deferred_reason:
-            new_state["zotero_status"] = "deferred"
-            new_state["zotero_reason"] = deferred_reason
-        else:
-            new_state["zotero_status"] = "ok"
-            new_state.pop("zotero_reason", None)
-    elif prev_state.get("zotero_status") == "deferred":
-        deferred_reason = str(prev_state.get("zotero_reason") or "profile_locked")
-        retry_hint = "Close Zotero (next launch applies automatically) or run `dotfiles reconcile`"
-
-    if deferred_reason:
+    new_state.pop("zotero_status", None)
+    new_state.pop("zotero_reason", None)
+    if run_all and ctx.has_bundle("desktop"):
+        before = len(issues)
+        hint = _reconcile_zotero(ctx, actions, issues)
+        for issue in issues[before:]:
+            ctx.warn(issue)
+        if hint or len(issues) != before:
+            return DomainOutcome(
+                "integrations", status="deferred", summary=hint or issues[before],
+                retry_hint=hint or "Resolve the issue and run `dotfiles reconcile --domain integrations`",
+                actions=actions, issues=issues, state=new_state,
+            )
+    elif not run_all and prev_entry and prev_entry.get("status") == "deferred":
+        # A scoped mise hook cannot certify the rest of the integrations.
         return DomainOutcome(
-            "integrations",
-            status="deferred",
-            summary=f"zotero deferred ({deferred_reason})",
-            reason=deferred_reason,
-            retry_hint=retry_hint,
-            actions=actions,
-            issues=issues,
-            state=new_state,
+            "integrations", status="deferred", summary=prev_entry.get("summary", ""),
+            retry_hint=prev_entry.get("retry_hint"), actions=actions,
+            issues=issues + prev_entry.get("issues", []), state=new_state,
         )
     summary = ", ".join(actions) if actions else "up to date"
     return DomainOutcome(

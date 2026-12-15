@@ -996,55 +996,6 @@ fn find_zotero_cli_packaged_skill(home: &Path, xdg_data: &Path) -> Option<PathBu
     None
 }
 
-fn parse_zotero_default_profile(home: &Path) -> Option<PathBuf> {
-    let zotero_root = home.join(".zotero/zotero");
-    let raw = fs::read_to_string(zotero_root.join("profiles.ini")).ok()?;
-    let mut section = String::new();
-    let mut profiles: BTreeMap<String, (Option<String>, bool, bool)> = BTreeMap::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-            continue;
-        }
-        if let Some(hdr) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            section = hdr.trim().to_string();
-            if section.starts_with("Profile") {
-                profiles.entry(section.clone()).or_insert((None, true, false));
-            }
-            continue;
-        }
-        if !section.starts_with("Profile") {
-            continue;
-        }
-        let Some((k, v)) = trimmed.split_once('=') else {
-            continue;
-        };
-        let entry = profiles.entry(section.clone()).or_insert((None, true, false));
-        match k.trim() {
-            "Path" => entry.0 = Some(v.trim().to_string()),
-            "IsRelative" => entry.1 = v.trim() != "0",
-            "Default" => entry.2 = v.trim() == "1",
-            _ => {}
-        }
-    }
-    let defaults: Vec<&(Option<String>, bool, bool)> =
-        profiles.values().filter(|(_, _, is_def)| *is_def).collect();
-    let chosen = if defaults.len() == 1 {
-        defaults[0]
-    } else if defaults.is_empty() && profiles.len() == 1 {
-        profiles.values().next()?
-    } else {
-        return None;
-    };
-    let path_str = chosen.0.as_deref()?;
-    let resolved = if chosen.1 {
-        zotero_root.join(path_str)
-    } else {
-        PathBuf::from(path_str)
-    };
-    resolved.is_dir().then_some(resolved)
-}
-
 fn collect_cgroup_pids(dir: &Path, depth: usize, pids: &mut BTreeSet<u32>) {
     if depth > 8 {
         return;
@@ -1190,7 +1141,6 @@ pub fn check_reconcile_with_xdg(
     bundles: &[String],
     data: Option<&ChezmoiData>,
 ) -> ReconcileCheck {
-    let in_jail = env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1");
     let state_dir = xdg_state.join("dotfiles");
     let state_path = state_dir.join("reconcile-state.json");
 
@@ -1232,15 +1182,6 @@ pub fn check_reconcile_with_xdg(
         }
     }
 
-    let zotero_deferred = state_dir.join("zotero-deferred").is_file();
-    if zotero_deferred && !deferred_domains.iter().any(|d| d == "integrations") {
-        deferred_domains.push("integrations".to_string());
-        issues.push(
-            "zotero plugin sync deferred (close Zotero and relaunch, or run `dotfiles reconcile --domain integrations`)"
-                .to_string(),
-        );
-    }
-
     let has_desktop = bundles.iter().any(|b| b == "desktop");
     let has_dev = bundles.iter().any(|b| b == "dev");
 
@@ -1264,50 +1205,7 @@ pub fn check_reconcile_with_xdg(
         }
     }
 
-    // Physical audit 2: Zotero .xpi extension parity.
-    let mut zotero_plugins_stale = false;
-    if has_desktop
-        && !zotero_deferred
-        && !in_jail
-        && let Some(profile_dir) = parse_zotero_default_profile(home)
-    {
-        let plugins = [
-            (
-                "better-bibtex@iris-advies.com",
-                "Better BibTeX",
-                ".local/opt/dotfiles/better-bibtex/current/better-bibtex.xpi",
-            ),
-            (
-                "extra-meta@dotfiles.local",
-                "Extra Meta",
-                ".local/opt/dotfiles/extra-meta/current/extra-meta.xpi",
-            ),
-            (
-                "arxiv@allanchain.github.com",
-                "arXiv Workflow",
-                ".local/opt/dotfiles/arxiv-workflow/current/arxiv-workflow.xpi",
-            ),
-        ];
-        for (plugin_id, label, rel_src) in plugins {
-            let src = home.join(rel_src);
-            if !src.is_file() {
-                continue;
-            }
-            let dst = profile_dir.join("extensions").join(format!("{plugin_id}.xpi"));
-            let same = match (fs::read(&src), fs::read(&dst)) {
-                (Ok(a), Ok(b)) => a == b,
-                _ => false,
-            };
-            if !same {
-                zotero_plugins_stale = true;
-                issues.push(format!(
-                    "Zotero plugin {label} differs from downloaded .xpi (run `dotfiles reconcile --domain integrations`)"
-                ));
-            }
-        }
-    }
-
-    // Physical audit 3: live alma-server.service cgroup /proc/<pid>/exe vs current release.
+    // Physical audit 2: live alma-server.service cgroup /proc/<pid>/exe vs current release.
     let mut alma_running_stale = false;
     let alma_enabled_host = data.is_some_and(|d| {
         let active_machine = env::var("DOTFILES_MACHINE")
@@ -1323,7 +1221,7 @@ pub fn check_reconcile_with_xdg(
         issues.push(msg);
     }
 
-    // Physical audit 4: generalized ~/.local/opt/dotfiles/bin/* shadowing selected mise tools.
+    // Physical audit 3: generalized ~/.local/opt/dotfiles/bin/* shadowing selected mise tools.
     let mut selected_mise_bins = BTreeSet::new();
     if let Some(d) = data {
         for b in bundles {
@@ -1374,7 +1272,6 @@ pub fn check_reconcile_with_xdg(
         error_domains,
         alma_running_stale,
         zotero_skill_stale,
-        zotero_plugins_stale,
         shadowed_mise_bins,
         domains,
         issues,
@@ -2584,9 +2481,6 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
         if rec.zotero_skill_stale {
             parts.push(u.yellow("zotero-cli skill stale"));
         }
-        if rec.zotero_plugins_stale {
-            parts.push(u.yellow("zotero plugins stale"));
-        }
         let non_df_shadows: Vec<&String> = rec
             .shadowed_mise_bins
             .iter()
@@ -3319,7 +3213,6 @@ umask = 0o022
         let clean = super::check_reconcile_with_xdg(&base, &xdg_state, &xdg_data, &bundles, Some(&data));
         assert_eq!(clean.status, "ok", "{clean:?}");
         assert!(!clean.zotero_skill_stale);
-        assert!(!clean.zotero_plugins_stale);
         assert!(clean.shadowed_mise_bins.is_empty());
 
         // 2. Stale zotero-cli SKILL.md + shadowed agy bin + deferred reconcile-state.json.
@@ -3364,29 +3257,6 @@ umask = 0o022
         assert_eq!(audit.deferred_domains, vec!["integrations".to_string()]);
         assert!(audit.issues.iter().any(|i| i.contains("zotero-cli/SKILL.md")));
         assert!(audit.issues.iter().any(|i| i.contains("shadows mise tool 'agy'")));
-
-        // 3. Stale Zotero plugin .xpi when not inside jail.
-        if std::env::var("DOTFILES_AGENT_JAIL").as_deref() != Ok("1") {
-            let zotero_root = base.join(".zotero/zotero");
-            let prof_dir = zotero_root.join("abc.default");
-            fs::create_dir_all(prof_dir.join("extensions")).unwrap();
-            fs::write(
-                zotero_root.join("profiles.ini"),
-                "[Profile0]\nName=default\nIsRelative=1\nPath=abc.default\nDefault=1\n",
-            )
-            .unwrap();
-            let src_xpi = base.join(".local/opt/dotfiles/better-bibtex/current/better-bibtex.xpi");
-            fs::create_dir_all(src_xpi.parent().unwrap()).unwrap();
-            fs::write(&src_xpi, b"new-xpi-bytes").unwrap();
-            fs::write(
-                prof_dir.join("extensions/better-bibtex@iris-advies.com.xpi"),
-                b"old-xpi-bytes",
-            )
-            .unwrap();
-            let audit2 =
-                super::check_reconcile_with_xdg(&base, &xdg_state, &xdg_data, &bundles, Some(&data));
-            assert!(audit2.zotero_plugins_stale, "{audit2:?}");
-        }
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -425,8 +425,8 @@ def fetch(url, timeout=60):
 
 def source(spec, platform):
     """Select a GitHub release asset or a codeload branch archive."""
-    if "file" in spec or "write" in spec:
-        raise Failure("retired file/write fields")
+    if {"file", "write", "extract", "filename"}.intersection(spec):
+        raise Failure("retired download fields")
     if "url" in spec:
         match = BRANCH_ARCHIVE.fullmatch(spec["url"]) if isinstance(spec["url"], str) else None
         if not match or "github" in spec or "asset" in spec:
@@ -440,14 +440,6 @@ def source(spec, platform):
     return ("asset", asset) if asset else None
 
 
-def _spec_kind(spec):
-    if "fonts" in spec:
-        return "font"
-    if str(spec.get("filename") or "").endswith(".xpi"):
-        return "plugin"
-    return "app"
-
-
 def resolve_branch(repo, archive, branch, entry):
     quoted_branch = urllib.parse.quote(branch, safe="")
     with fetch(f"{API}/repos/{repo}/commits/{quoted_branch}", timeout=30) as response:
@@ -455,9 +447,9 @@ def resolve_branch(repo, archive, branch, entry):
     sha = data.get("sha")
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise Failure(f"{repo}@{branch}: invalid commit SHA")
-    commit = data.get("commit") if isinstance(data.get("commit"), dict) else {}
-    committer = commit.get("committer") if isinstance(commit.get("committer"), dict) else {}
-    author = commit.get("author") if isinstance(commit.get("author"), dict) else {}
+    commit = data["commit"] if isinstance(data.get("commit"), dict) else {}
+    committer = commit["committer"] if isinstance(commit.get("committer"), dict) else {}
+    author = commit["author"] if isinstance(commit.get("author"), dict) else {}
     published_at = committer.get("date") or author.get("date")
     old = (entry or {}).get("commit")
     if old and old != sha:
@@ -545,16 +537,10 @@ def stripped(name, strip):
     return "/".join(parts[strip:]) if len(parts) > strip else None
 
 
-def unpack(archive, basename, destination, strip, filename=None, extract=True):
-    """Unpack an archive or place a lone file into destination.
-
-    Detect archive formats by their bytes. Keep a packaged extension intact
-    when extract is false, even when the package is a zip file.
-    """
+def unpack(archive, basename, destination, strip):
+    """Detect archives by their bytes, otherwise keep a lone file by name."""
     destination.mkdir(parents=True)
-    if not extract:
-        shutil.copyfile(archive, inside(destination, filename or basename))
-    elif zipfile.is_zipfile(archive):
+    if zipfile.is_zipfile(archive):
         with zipfile.ZipFile(archive) as bundle:
             for info in bundle.infolist():
                 relative = stripped(info.filename, strip)
@@ -592,7 +578,7 @@ def unpack(archive, basename, destination, strip, filename=None, extract=True):
                     raise Failure(f"archive member {relative} is not a file")
                 bundle.extract(member, destination)
     else:
-        shutil.copyfile(archive, inside(destination, filename or basename))
+        shutil.copyfile(archive, inside(destination, basename))
 
 
 # --------------------------------------------------------------------------
@@ -603,19 +589,12 @@ def payload(identifier):
     return STORE / identifier / "current"
 
 
-def installed(identifier, spec, entry):
+def installed(identifier, spec):
     if "fonts" in spec:
         font_dir = FONTS / identifier
         return font_dir.is_dir() and any(p.is_file() for p in font_dir.iterdir())
     if not payload(identifier).is_dir():
         return False
-    if spec.get("extract") is False:
-        try:
-            package = inside(payload(identifier), spec["filename"])
-            if not package.is_file() or digest(package) != entry["sha256"]:
-                return False
-        except (Failure, KeyError, OSError):
-            return False
     if not all((BIN / name).exists() for name, _ in bin_entries(spec)):
         return False
     for relative in verify_entries(spec):
@@ -630,8 +609,6 @@ def installed(identifier, spec, entry):
 
 def install(identifier, spec, entry, target, scratch, platform=None, progress=None):
     """Verify and install one resolved or locked target, then return its lock entry."""
-    if spec.get("extract") is False and not spec.get("filename"):
-        raise Failure("filename is required when extract is false")
 
     def report_dl(done_bytes, total_bytes):
         if progress is None:
@@ -665,14 +642,7 @@ def install(identifier, spec, entry, target, scratch, platform=None, progress=No
         progress.update(f"installing {identifier} {version}...")
     staging = Path(tempfile.mkdtemp(dir=scratch, prefix=identifier + "-"))
     unpacked = staging / "payload"
-    unpack(
-        archive,
-        basename,
-        unpacked,
-        spec.get("strip", 0),
-        spec.get("filename"),
-        spec.get("extract", True),
-    )
+    unpack(archive, basename, unpacked, spec.get("strip", 0))
     archive.unlink()
 
     bins = bin_entries(spec)
@@ -958,7 +928,7 @@ def sync(manifest, lock, update=(), scoped_only=False):
             same_source = bool(entry and entry.get("source") == source_fingerprint(spec))
             if identifier in update or not same_source:
                 to_resolve.append((identifier, spec, entry, same_source))
-            elif entry["spec"] == fingerprint(spec) and installed(identifier, spec, entry):
+            elif entry["spec"] == fingerprint(spec) and installed(identifier, spec):
                 # Installed as selected. Only a copy someone deleted needs putting back.
                 copies = sync_copies(identifier, spec, entry.get("copies", {}))
                 if copies != entry.get("copies", {}):
@@ -991,7 +961,7 @@ def sync(manifest, lock, update=(), scoped_only=False):
                         continue
                     if (
                         same_source and same_target(entry, target)
-                        and entry["spec"] == fingerprint(spec) and installed(identifier, spec, entry)
+                        and entry["spec"] == fingerprint(spec) and installed(identifier, spec)
                     ):
                         continue
                     to_install[identifier] = (spec, entry, target)
@@ -1036,12 +1006,8 @@ def sync(manifest, lock, update=(), scoped_only=False):
         progress.finish()
         _PROGRESS = None
 
-    xdg_state = os.environ.get("XDG_STATE_HOME")
-    zotero_deferred = (LOCK.parent / "zotero-deferred").is_file() or (
-        bool(xdg_state) and (Path(xdg_state) / "dotfiles/zotero-deferred").is_file()
-    )
     if (
-        (changed or zotero_deferred)
+        changed
         and os.environ.get("DOTFILES_RECONCILE_ACTIVE") != "1"
         and os.environ.get("DOTFILES_UPGRADE_BATCH") != "1"
     ):
@@ -1072,7 +1038,7 @@ def _check_outdated_one(identifier, spec, entry, platform):
 
     item = {
         "id": identifier,
-        "kind": _spec_kind(spec),
+        "kind": "font" if "fonts" in spec else "app",
         "current": entry["version"] if entry else "-",
         "latest": target["version"],
         "pinned": spec.get("tag"),
@@ -1193,7 +1159,7 @@ def status(manifest, lock):
         elif entry["spec"] != fingerprint(spec):
             icon = _paint("33", g["warn"])
             state = _paint("33", f"{entry['version']}, catalog changed; sync pending")
-        elif not installed(identifier, spec, entry):
+        elif not installed(identifier, spec):
             icon = _paint("33", g["warn"])
             state = _paint("33", f"{entry['version']}, missing files")
         else:

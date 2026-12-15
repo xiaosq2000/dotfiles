@@ -29,7 +29,7 @@ from .system import reconcile_system
 from .toolchain import reconcile_toolchain
 from .user_services import reconcile_user_services
 
-HOOK_TRIGGERS = {"mise", "fetch", "zotero"}
+HOOK_TRIGGERS = {"mise", "fetch"}
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -39,7 +39,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--trigger",
-        choices=("sync", "chezmoi", "upgrade", "mise", "fetch", "zotero", "manual"),
+        choices=("sync", "chezmoi", "upgrade", "mise", "fetch", "manual"),
         default="manual",
         help="Invocation trigger (controls domain scoping and fail-open hook behavior)",
     )
@@ -69,7 +69,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", help="Emit JSON summary")
     parser.add_argument("--no-sudo", action="store_true", help="Skip / system reconciliation")
     parser.add_argument("--no-initramfs", action="store_true", help="Skip initramfs rebuild")
-    parser.add_argument("--no-externals", action="store_true", help="Skip dotfiles-fetch sync")
+    parser.add_argument("--no-externals", action="store_true", help="Skip Fetch sync and Zotero plugin downloads")
     parser.add_argument("--prune", action="store_true", default=True, help="Prune dangling agent skill symlinks")
     parser.add_argument("--no-prune", dest="prune", action="store_false", help="Do not prune dangling agent skill symlinks")
     return parser
@@ -107,10 +107,7 @@ def _plan_domains(ctx: ReconcileContext, explicit_domains: list[str] | None) -> 
         return [("skills", None), ("integrations", {"pnpm", "herdr", "rtk"}), ("user-services", {"wg"})]
 
     if ctx.trigger == "fetch":
-        return [("integrations", {"zotero"}), ("user-services", {"alma"})]
-
-    if ctx.trigger == "zotero":
-        return [("integrations", {"zotero"})]
+        return [("user-services", {"alma"})]
 
     if ctx.trigger == "upgrade":
         # Reconcile downstream derived state after upgrade layers finish.
@@ -118,13 +115,7 @@ def _plan_domains(ctx: ReconcileContext, explicit_domains: list[str] | None) -> 
         layers = ctx.layers or {"mise", "pixi", "fetch", "sheldon"}
         if "mise" in layers:
             plan.append(("skills", None))
-        integ: set[str] = set()
-        if "mise" in layers:
-            integ.update({"pnpm", "herdr", "rtk"})
-        if "fetch" in layers:
-            integ.add("zotero")
-        if integ:
-            plan.append(("integrations", integ))
+            plan.append(("integrations", {"pnpm", "herdr", "rtk"}))
         usvc: set[str] = set()
         if "mise" in layers:
             usvc.add("wg")

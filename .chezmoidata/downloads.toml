@@ -19,8 +19,6 @@
 #   url       GitHub codeload branch archive instead of github + asset.
 #             Resolved to a commit before downloading.
 #   strip     leading path components to drop from an archive
-#   extract   false keeps an archive as a file, for example a Zotero plugin
-#   filename  destination name for a lone file; required if extract is false
 #   bin       payload paths to link into ~/.local/opt/dotfiles/bin, or a table
 #             mapping command link names to payload paths
 #   verify    payload executable paths verified and chmodded 0755 without
@@ -49,27 +47,6 @@ bin = ["bin/kitty", "bin/kitten"]
 # `kitten ssh` writes the same two files on a remote machine, which is why this
 # is a copy rather than a file chezmoi manages: copy never fights it.
 copy = { ".terminfo/x/xterm-kitty" = "lib/kitty/terminfo/x/xterm-kitty", ".terminfo/78/xterm-kitty" = "lib/kitty/terminfo/x/xterm-kitty" }
-
-# Zotero itself is installed via APT. Plugins follow GitHub releases; asset
-# digests are verified automatically and dotfiles-reconcile backs up replaced
-# copies before installing. Checked on 2026-11-25.
-[downloads.better-bibtex]
-github = "retorquere/zotero-better-bibtex"
-asset = "zotero-better-bibtex-*.xpi"
-extract = false
-filename = "better-bibtex.xpi"
-
-[downloads.extra-meta]
-github = "xiaosq2000/zotero-extra-meta"
-asset = "zotero-extra-meta-*.xpi"
-extract = false
-filename = "extra-meta.xpi"
-
-[downloads.arxiv-workflow]
-github = "AllanChain/zotero-arxiv-workflow"
-asset = "zotero-arxiv-workflow.xpi"
-extract = false
-filename = "arxiv-workflow.xpi"
 
 # Headless Alma server for iOS remote access over E2EE relay + local herdr.sock.
 # Unpacks to ~/.local/opt/dotfiles/alma-server/current/bin/alma-server; the raw

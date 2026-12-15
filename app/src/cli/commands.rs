@@ -590,13 +590,7 @@ pub fn cmd_complete(kind: &str) -> Result<i32> {
         }
         "downloads" => {
             for (id, spec) in &data.downloads {
-                let kind_label = if spec.fonts.is_some() {
-                    "font"
-                } else if spec.filename.as_deref().is_some_and(|f| f.ends_with(".xpi")) {
-                    "plugin"
-                } else {
-                    "app"
-                };
+                let kind_label = if spec.fonts.is_some() { "font" } else { "app" };
                 println!("{id}:{kind_label}");
             }
         }

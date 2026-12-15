@@ -133,20 +133,20 @@ def test_trigger_scoping_and_reentrancy() -> None:
         assert any("rtk pi extension:" in i for i in p_bad_rtk["domains"]["integrations"]["issues"]), p_bad_rtk
         assert "rtk hook antigravity 2>/dev/null" in agy_hooks.read_text(), agy_hooks.read_text()
 
-        # fetch hook scoping only runs integrations + user-services.
+        # Fetch hooks only refresh the Alma service.
         res_fetch = run_rec(
             ["--trigger", "fetch", "--config", str(cfg), "--dry-run", "--json"],
             env=env,
         )
         payload_fetch = json.loads(res_fetch.stdout)
-        assert list(payload_fetch["domains"]) == ["integrations", "user-services"], payload_fetch
+        assert list(payload_fetch["domains"]) == ["user-services"], payload_fetch
 
         # upgrade trigger scopes strictly by --layers.
         res_up_fetch = run_rec(
             ["--trigger", "upgrade", "--layers", "fetch", "--config", str(cfg), "--dry-run", "--json"],
             env=env,
         )
-        assert list(json.loads(res_up_fetch.stdout)["domains"]) == ["integrations", "user-services"]
+        assert list(json.loads(res_up_fetch.stdout)["domains"]) == ["user-services"]
 
         res_up_sheldon = run_rec(
             ["--trigger", "upgrade", "--layers", "sheldon", "--config", str(cfg), "--dry-run", "--json"],
@@ -282,7 +282,7 @@ def test_pnpm_store_shadow_cleanup_and_legacy_markers() -> None:
         # Legacy marker files should be cleaned up on full manual reconcile.
         state_dir = home / ".local/state/dotfiles"
         state_dir.mkdir(parents=True)
-        for legacy in ("mise-pending", "zotero-pending", "user-units.state"):
+        for legacy in ("mise-pending", "zotero-pending", "zotero-deferred", "user-units.state"):
             (state_dir / legacy).write_text("legacy\n")
 
         cfg = home / ".config/dotfiles/reconcile.json"
@@ -330,7 +330,7 @@ def test_pnpm_store_shadow_cleanup_and_legacy_markers() -> None:
         assert res_full.returncode == 0, res_full.stderr
         assert not agy_shadow.is_symlink() and not agy_shadow.exists()
         assert manual_dotfiles.is_file()
-        for legacy in ("mise-pending", "zotero-pending", "user-units.state"):
+        for legacy in ("mise-pending", "zotero-pending", "zotero-deferred", "user-units.state"):
             assert not (state_dir / legacy).exists(), legacy
         assert (state_dir / "reconcile-state.json").is_file()
 

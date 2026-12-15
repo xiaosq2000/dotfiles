@@ -1011,11 +1011,6 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     if rec.zotero_skill_stale { "stale" } else { "in sync" },
                     p,
                 ));
-                lines.push(kv(
-                    "Zotero Plugins",
-                    if rec.zotero_plugins_stale { "stale" } else { "in sync" },
-                    p,
-                ));
                 if !rec.shadowed_mise_bins.is_empty() {
                     lines.push(kv("Shadowed Bins", &rec.shadowed_mise_bins.join(", "), p));
                 }
@@ -1444,7 +1439,7 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                         let cat_color = match row.category {
                             "mise" => p.primary,
                             "pixi" => p.info,
-                            "fetch" | "plugin" => p.vcs,
+                            "fetch" => p.vcs,
                             "zsh" => p.ok,
                             _ => p.accent,
                         };

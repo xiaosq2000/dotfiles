@@ -85,17 +85,16 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
             }, machine
             assert replacements["zotero"]["path"] == "/usr/bin/zotero"
             groups = rec_cfg["upgrade_catalog"]["groups"]
-            assert set(groups["zotero"]["members"]) == {
-                "mise:zotero-mcp-server", "fetch:better-bibtex", "fetch:extra-meta", "fetch:arxiv-workflow",
+            assert groups["zotero"]["members"] == ["mise:zotero-mcp-server"]
+            assert "plugins" not in groups and len(groups["fonts"]["members"]) == 8
+            assert len(downloads["resources"]) == len(groups["fetch"]["members"]) == 10
+            assert not {"better-bibtex", "extra-meta", "arxiv-workflow"} & downloads["resources"].keys()
+            assert set(rec_cfg["zotero_plugins"]) == {
+                "better-bibtex@iris-advies.com", "extra-meta@dotfiles.local", "arxiv@allanchain.github.com",
             }
-            assert len(groups["fonts"]["members"]) == 8
-            for app in (desktop, legacy):
-                contents = entries[app]["contents"]
-                assert 'zotero-launch" --url %u' in contents and "x-scheme-handler/zotero;" in contents
-                assert ("NoDisplay=true" in contents) == (app == legacy)
-            assert "application/x-bibtex;" in entries[desktop]["contents"]
         else:
-            assert not replacements and desktop not in entries and legacy not in entries, machine
+            assert not replacements and not rec_cfg["zotero_plugins"], machine
+        assert desktop not in entries and legacy not in entries and ".local/libexec/dotfiles/zotero-launch" not in entries
         if ".config/mise/config.toml" in entries:
             mise_cfg = tomllib.loads(entries[".config/mise/config.toml"]["contents"])
             tools_tbl = mise_cfg.get("tools", {})

@@ -474,13 +474,7 @@ impl App {
                 .unwrap_or_default();
             rows.push(ToolchainRow {
                 layer: "fetch",
-                category: if item.kind == "font" {
-                    "font"
-                } else if item.kind == "plugin" {
-                    "plugin"
-                } else {
-                    "fetch"
-                },
+                category: if item.kind == "font" { "font" } else { "fetch" },
                 id: item.id.clone(),
                 detail: item.source.clone(),
                 status: item

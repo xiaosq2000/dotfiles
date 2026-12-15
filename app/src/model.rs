@@ -169,8 +169,6 @@ pub struct DownloadSpec {
     pub url: Option<serde_json::Value>,
     #[serde(default)]
     pub fonts: Option<Vec<String>>,
-    #[serde(default)]
-    pub filename: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -322,7 +320,6 @@ pub struct ReconcileCheck {
     pub error_domains: Vec<String>,
     pub alma_running_stale: bool,
     pub zotero_skill_stale: bool,
-    pub zotero_plugins_stale: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shadowed_mise_bins: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

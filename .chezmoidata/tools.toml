@@ -5,7 +5,7 @@
 #   mise             cross-platform CLIs, runtimes, LSPs, and coding agents from
 #                    .chezmoidata/mise.toml (floating latest, upgraded locally via
 #                    dotfiles upgrade)
-#   downloads        kitty, fonts, Zotero .xpi plugins, and sandboxed
+#   downloads        kitty, fonts, and sandboxed
 #                    private payloads from .chezmoidata/downloads.toml (dotfiles-fetch)
 #   system_packages  distro packages installed by `dotfiles sync` on hosts with
 #                    sudo = true and manageSystem = true
@@ -138,6 +138,12 @@ config = [
     ".latexmkrc",
 ]
 
+# First-use recommendations, not upgrade targets. Zotero owns installed plugins.
+[zotero_plugins]
+"better-bibtex@iris-advies.com" = { name = "Better BibTeX", repo = "retorquere/zotero-better-bibtex", asset = "zotero-better-bibtex-*.xpi" }
+"arxiv@allanchain.github.com" = { name = "arXiv Workflow", repo = "AllanChain/zotero-arxiv-workflow", asset = "zotero-arxiv-workflow.xpi" }
+"extra-meta@dotfiles.local" = { name = "Extra Meta", repo = "xiaosq2000/zotero-extra-meta", asset = "zotero-extra-meta-*.xpi" }
+
 [bundles.desktop]
 description = "Desktop GUI (kitty, zathura, fcitx5), keyd/logid, fonts (8 Fetch + 6 APT), and Zotero with plugins."
 packages = []
@@ -150,9 +156,6 @@ downloads = [
     "fira", "nerd-font-fira-code", "libertinus",
     "source-serif", "source-han-sans-sc", "source-han-serif-cn",
     "newsreader",
-    "better-bibtex",
-    "extra-meta",
-    "arxiv-workflow",
 ]
 system_packages = [
     "fonts-texgyre",
@@ -179,8 +182,6 @@ config = [
     ".config/systemd/user/graphical-session.target.wants/wayland-xhost.service",
     ".local/bin/zathura",
     ".local/bin/zotero-pmlr",
-    ".local/libexec/dotfiles/zotero-launch",
-    ".local/share/applications/zotero.desktop",
     ".agents/skills/zotero-pmlr",
     ".config/dotfiles/zotero-user.js",
 ]
@@ -258,9 +259,8 @@ mise = ["agy", "codex", "claude-code", "pi", "rtk", "herdr"]
 downloads = ["alma-server"]
 
 [upgrade_groups.zotero]
-description = "Zotero plugins and MCP/CLI bridge (desktop app updates via APT)"
+description = "Zotero MCP/CLI bridge (app via APT, plugins via Zotero)"
 mise = ["zotero-mcp-server"]
-downloads = ["better-bibtex", "extra-meta", "arxiv-workflow"]
 
 [upgrade_groups.lsp]
 description = "Language servers, formatters, and linters"

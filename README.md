@@ -66,7 +66,14 @@ case $- in *i*) for _z in "$HOME/.pixi/bin/zsh" /usr/bin/zsh; do [ -z "${NO_ZSH:
 
 On Ubuntu desktops, `dotfiles sync` installs six font packages and [Zotero](https://github.com/retorquere/zotero-pkg) through APT. The Zotero source uses a dedicated `Signed-By` key (fingerprint `6B08A8822B395BCA067C88AAEB9B577A1C349BFC`); only the stable `zotero` package is eligible from it. APT handles subsequent system package upgrades.
 
-`dotfiles upgrade @fonts` covers the remaining Fetch fonts. `dotfiles upgrade @zotero` covers the plugins and MCP/CLI bridge. If APT installation is deferred or fails, Fetch retains the corresponding old copies until a successful handoff. Retry with `dotfiles sync`.
+`dotfiles upgrade @fonts` covers the remaining Fetch fonts. `dotfiles upgrade @zotero` covers only the MCP/CLI bridge. If APT installation is deferred or fails, Fetch retains the corresponding old copies until a successful handoff. Retry with `dotfiles sync`.
+
+### Zotero plugins
+
+1. On a new desktop, open Zotero once to create the default profile, close it, then run `dotfiles sync`. First-time downloads require an authenticated GitHub CLI (`gh auth login`). To retry just integrations, use `dotfiles reconcile --domain integrations`.
+2. Enable the new plugins under **Tools → Plugins**. Zotero controls updates, disabling and removal. For Extra Meta 0.1.8 or earlier, [download a newer XPI](https://github.com/xiaosq2000/zotero-extra-meta/releases/latest) and use **Install Plugin From File** once, without uninstalling first.
+
+The desktop recommendations in `[zotero_plugins]` in `.chezmoidata/tools.toml` apply once per plugin ID per default profile. Existing plugins (including disabled ones) are adopted without downloads. The profile's `.dotfiles-bootstrap.json` records only completed IDs; removing a recommendation never uninstalls it, and removing a plugin never causes a reinstall. `--no-externals` skips new downloads. Shared preferences still use `user.js`; Zotero's APT package supplies the desktop launcher.
 
 ## App direction
 

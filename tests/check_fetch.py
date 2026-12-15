@@ -169,8 +169,6 @@ def payload(identifier, spec, version, directory):
             {f"alma-server-{version}-linux-x64/bin/alma-server": script(f"alma-server {version}")},
             "gz",
         )
-    elif spec.get("extract") is False:
-        zip_(path, {"manifest.json": json.dumps({"version": version}).encode()})
     elif path.suffix == ".ttf":
         path.write_bytes(f"{identifier} {version}".encode())
     elif identifier in FONT_ARCHIVES:
@@ -284,7 +282,7 @@ def fixtures(box, catalog):
     assert subprocess.run([str(alma_payload_bin)], capture_output=True, text=True, check=True).stdout == "alma-server 1\n"
     assert not (store / "bin/alma-server").exists(), "raw alma-server must not be exposed on PATH"
     # Every installed payload directory carries a .dotfiles-artifact.json descriptor.
-    for art_id in ("kitty", "alma-server", "better-bibtex"):
+    for art_id in ("kitty", "alma-server"):
         art_path = store / art_id / "current/.dotfiles-artifact.json"
         assert art_path.is_file(), art_path
         art = json.loads(art_path.read_text(encoding="utf-8"))
@@ -297,15 +295,6 @@ def fixtures(box, catalog):
     box.fetch("sync")
     assert alma_payload_bin.is_file() and os.access(alma_payload_bin, os.X_OK)
     assert subprocess.run([str(alma_payload_bin)], capture_output=True, text=True, check=True).stdout == "alma-server 1\n"
-    # XPI is a zip package, but Zotero needs the archive itself (plus .dotfiles-artifact.json).
-    for xpi_id, spec in catalog.items():
-        if spec.get("extract") is False and spec.get("filename", "").endswith(".xpi"):
-            filename = spec["filename"]
-            plugin = store / xpi_id / "current" / filename
-            with zipfile.ZipFile(plugin) as package:
-                assert json.loads(package.read("manifest.json"))["version"] == "1"
-            assert sorted(path.name for path in plugin.parent.iterdir()) == [".dotfiles-artifact.json", filename]
-    plugin = store / "better-bibtex/current/better-bibtex.xpi"
     for identifier, spec in catalog.items():
         if "fonts" in spec:
             installed = sorted(p.name for p in (fonts / identifier).iterdir())
@@ -326,12 +315,6 @@ def fixtures(box, catalog):
     # A catalog change reinstalls from the locked download, still offline for
     # the API: a release asset is immutable, so the lock is enough.
     shutil.move(box.base / "assets-offline", box.base / "assets")
-    # A corrupted raw package is detected and restored from the locked asset.
-    plugin.write_bytes(b"damaged")
-    assert "missing files" in box.fetch("status").stdout
-    box.fetch("sync")
-    with zipfile.ZipFile(plugin) as package:
-        assert json.loads(package.read("manifest.json"))["version"] == "1"
     changed = dict(everything, resources=dict(resources, **{"maple-mono": dict(resources["maple-mono"], fonts=["*"])}))
     box.fetch("sync", manifest=changed)
     assert (fonts / "maple-mono/Fixture.ttf").exists() and (fonts / "maple-mono/README.md").exists()
@@ -367,6 +350,14 @@ def fixtures(box, catalog):
     lock_file = home / ".local/state/dotfiles/downloads.lock.json"
     raw_lock = json.loads(lock_file.read_text(encoding="utf-8"))
     raw_lock["resources"]["obsolete-app"] = {"version": "v0", "source": "s", "spec": "p", "url": "file:///none", "sha256": "0" * 64}
+    # A retired plugin lock owns only the staging directory, not the user's plugin or backups.
+    legacy = store / "extra-meta/v1/extra-meta.xpi"
+    installed_xpi = home / ".zotero/zotero/profile/extensions/extra-meta@dotfiles.local.xpi"
+    backup = home / ".local/state/dotfiles/zotero-plugins/original.xpi"
+    for path in (legacy, installed_xpi, backup):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"keep")
+    raw_lock["resources"]["extra-meta"] = {"version": "v1", "bin": []}
     raw_lock["resources"].pop("libertinus", None)
     lock_file.write_text(json.dumps(raw_lock), encoding="utf-8")
     shutil.rmtree(fonts / "libertinus", ignore_errors=True)
@@ -379,11 +370,14 @@ def fixtures(box, catalog):
     # Restore via full `sync` (which DOES prune obsolete-app and reinstall libertinus).
     box.fetch("sync", manifest=everything)
     restored = box.lock()
+    assert "extra-meta" not in restored and not legacy.exists()
+    assert installed_xpi.read_bytes() == backup.read_bytes() == b"keep"
     assert "obsolete-app" not in restored and "libertinus" in restored and (fonts / "libertinus").is_dir()
 
     # A stale pre-migration manifest must never prune the other locked entries.
     for invalid in ({"url": first_archive.as_uri()}, {"github": "owner/repo", "file": "font.ttf"},
-                    dict(resources["kitty"], write={"extra": "text"})):
+                    dict(resources["kitty"], write={"extra": "text"}),
+                    {"github": "owner/repo", "asset": "*.xpi", "extract": False, "filename": "old.xpi"}):
         result = box.fetch("sync", manifest=dict(everything, resources={"old": invalid}), check=False)
         assert result.returncode == 1 and "refresh the manifest" in result.stderr
         assert box.lock() == restored and (store / "bin/kitty").exists()
@@ -399,7 +393,7 @@ def fixtures(box, catalog):
     assert box.lock()["fira"] == restored["fira"] and (fonts / "fira/Fixture.otf").exists()
 
     # Catalog pins win over the latest release, including explicit update.
-    pinned_ids = ("better-bibtex", "extra-meta")
+    pinned_ids = ("alma-server", "maple-mono")
     v1_specs = {i: publish(box, i, dict(catalog[i], tag="v1"), "1") for i in pinned_ids}
     pinned_v1 = dict(everything, resources=dict(resources, **v1_specs))
     box.fetch("sync", manifest=pinned_v1)
@@ -408,9 +402,9 @@ def fixtures(box, catalog):
     assert "catalog pin: v1" in newer
     box.fetch("update", *pinned_ids)
     assert all(box.lock()[i]["version"] == "v1" for i in pinned_ids)
-    plugin.unlink()
+    alma_payload_bin.unlink()
     box.fetch("sync")
-    assert plugin.is_file() and box.lock()["better-bibtex"]["version"] == "v1"
+    assert alma_payload_bin.is_file() and box.lock()["alma-server"]["version"] == "v1"
 
     # Changing a catalog pin upgrades on sync. Restoring it rolls back.
     for tag, specs in (("v2", v2_specs), ("v1", v1_specs)):
@@ -418,18 +412,18 @@ def fixtures(box, catalog):
         assert "catalog changed" in box.fetch("status", manifest=pinned).stdout
         box.fetch("sync")
         assert all(box.lock()[i]["version"] == tag for i in pinned_ids)
-        assert (store / "better-bibtex/v1").exists() and (store / "better-bibtex/v2").exists()
+        assert (store / "alma-server/v1").exists() and (store / "alma-server/v2").exists()
 
     # A nonexistent pin fails without moving or deleting the installed version.
-    missing = dict(everything, resources=dict(resources, **{"better-bibtex": dict(v1_specs["better-bibtex"], tag="v404")}))
+    missing = dict(everything, resources=dict(resources, **{"alma-server": dict(v1_specs["alma-server"], tag="v404")}))
     assert box.fetch("sync", manifest=missing, check=False).returncode == 1
-    assert box.lock()["better-bibtex"]["version"] == "v1" and plugin.is_file()
+    assert box.lock()["alma-server"]["version"] == "v1" and alma_payload_bin.is_file()
 
     # A tag endpoint that answers with another release is refused.
-    tagged = box.base / "api/repos" / resources["better-bibtex"]["github"] / "releases/tags/v404"
+    tagged = box.base / "api/repos" / resources["alma-server"]["github"] / "releases/tags/v404"
     tagged.write_text((tagged.parent / "v2").read_text())
     assert "requested tag" in box.fetch("sync", check=False).stderr
-    assert box.lock()["better-bibtex"]["version"] == "v1"
+    assert box.lock()["alma-server"]["version"] == "v1"
 
     # Empty font directories are treated as missing files and reinstalled.
     for font_file in (fonts / "fira").iterdir():
@@ -439,15 +433,15 @@ def fixtures(box, catalog):
     assert any((fonts / "fira").iterdir())
 
     # Interrupted swap recovery: scoped `update kitty` MUST NOT touch an unrelated
-    # interrupted swap (`better-bibtex/.v1.old`); full `sync` restores it.
-    shutil.move(store / "better-bibtex/v1", store / "better-bibtex/.v1.old")
-    assert not (store / "better-bibtex/v1").exists()
+    # interrupted swap (`alma-server/.v1.old`); full `sync` restores it.
+    shutil.move(store / "alma-server/v1", store / "alma-server/.v1.old")
+    assert not (store / "alma-server/v1").exists()
     box.fetch("update", "kitty")
-    assert (store / "better-bibtex/.v1.old").is_dir() and not (store / "better-bibtex/v1").exists(), (
+    assert (store / "alma-server/.v1.old").is_dir() and not (store / "alma-server/v1").exists(), (
         "scoped update must not recover or delete unrelated interrupted swaps"
     )
     box.fetch("sync")
-    assert (store / "better-bibtex/v1").is_dir() and not (store / "better-bibtex/.v1.old").exists()
+    assert (store / "alma-server/v1").is_dir() and not (store / "alma-server/.v1.old").exists()
 
     # Symlinked .downloads.flock MUST be refused without truncating the symlink target (even on `outdated`).
     sentinel = home / "flock-sentinel.txt"
@@ -483,17 +477,17 @@ def fixtures(box, catalog):
     assert box.fetch("sync", manifest=dict(core, resources={"kitty": tampered}), check=False).returncode == 1
 
     # A committed catalog sha256 mismatch is refused even when the GitHub API digest matches.
-    wrong_pin = dict(v2_specs["better-bibtex"], sha256="0" * 64)
-    result = box.fetch("sync", manifest=dict(core, resources={"better-bibtex": wrong_pin}), check=False)
+    wrong_pin = dict(v2_specs["alma-server"], sha256="0" * 64)
+    result = box.fetch("sync", manifest=dict(core, resources={"alma-server": wrong_pin}), check=False)
     assert result.returncode == 1 and "expected catalog" in result.stderr
 
     # A pinned release with no catalog or API digest fails closed.
-    no_digest_spec = {k: v for k, v in v2_specs["extra-meta"].items() if k != "sha256"}
+    no_digest_spec = {k: v for k, v in v2_specs["maple-mono"].items() if k != "sha256"}
     tag_file = box.base / "api/repos" / no_digest_spec["github"] / "releases/tags/v2"
     tag_payload = json.loads(tag_file.read_text())
     tag_payload["assets"][0].pop("digest", None)
     tag_file.write_text(json.dumps(tag_payload))
-    result = box.fetch("sync", manifest=dict(core, resources={"extra-meta": no_digest_spec}), check=False)
+    result = box.fetch("sync", manifest=dict(core, resources={"maple-mono": no_digest_spec}), check=False)
     assert result.returncode == 1 and "no digest to verify" in result.stderr
 
     # Unsafe version names from a release API are refused before touching the store.
@@ -506,7 +500,7 @@ def fixtures(box, catalog):
         result = box.fetch("sync", manifest=dict(core, resources={"kitty": evil}), check=False)
         assert result.returncode == 1 and "unsafe version name" in result.stderr, bad_version
 
-    # Post-fetch reconcile hook fires on payload change (or zotero-deferred) and is suppressed
+    # Post-fetch reconcile hook fires on payload change and is suppressed
     # by DOTFILES_RECONCILE_ACTIVE=1 and DOTFILES_UPGRADE_BATCH=1.
     hook_log = home / "reconcile-hook.log"
     hook_bin = home / ".local/libexec/dotfiles/dotfiles-reconcile"
@@ -532,12 +526,6 @@ def fixtures(box, catalog):
                 box.env.pop(guard_var, None)
             else:
                 box.env[guard_var] = saved
-    # zotero-deferred triggers hook even on a no-op sync.
-    zdef = home / ".local/state/dotfiles/zotero-deferred"
-    zdef.write_text("profile_locked\n", encoding="utf-8")
-    box.fetch("sync")
-    assert hook_log.read_text(encoding="utf-8").splitlines() == ["--trigger fetch --quiet"]
-    zdef.unlink()
     hook_bin.unlink()
 
     # Branch archives follow commits, not HTTP validators. Skip the body even

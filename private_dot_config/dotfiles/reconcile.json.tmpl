@@ -149,14 +149,11 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
 {{- $fetchKeys := list -}}
 {{- $appKeys := list -}}
 {{- $fontKeys := list -}}
-{{- $pluginKeys := list -}}
 {{- range $id := $selection.downloads -}}
 {{-   $spec := index $.downloads $id -}}
 {{-   $kind := "app" -}}
 {{-   if hasKey $spec "fonts" -}}
 {{-     $kind = "font" -}}
-{{-   else if hasSuffix ".xpi" (get $spec "filename" | default "") -}}
-{{-     $kind = "plugin" -}}
 {{-   end -}}
 {{-   $tag := get $spec "tag" | default "" -}}
 {{-   $policy := ternary "exact" "latest" (ne $tag "") -}}
@@ -183,7 +180,6 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
 {{-   $fetchKeys = append $fetchKeys $key -}}
 {{-   if eq $kind "app" -}}{{- $appKeys = append $appKeys $key -}}{{- end -}}
 {{-   if eq $kind "font" -}}{{- $fontKeys = append $fontKeys $key -}}{{- end -}}
-{{-   if eq $kind "plugin" -}}{{- $pluginKeys = append $pluginKeys $key -}}{{- end -}}
 {{-   $upgTargets = append $upgTargets (dict
         "layer" "fetch"
         "id" $id
@@ -216,11 +212,10 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
 {{- $upgGroups := dict
       "mise" (dict "description" "All mise items (CLIs, runtimes, LSPs, and agents)" "members" ($miseKeys | sortAlpha))
       "pixi" (dict "description" "All pixi items (Global environments)" "members" ($pixiKeys | sortAlpha))
-      "fetch" (dict "description" "All fetch items (Managed apps, fonts, and plugins)" "members" ($fetchKeys | sortAlpha))
+      "fetch" (dict "description" "All fetch items (managed apps and fonts)" "members" ($fetchKeys | sortAlpha))
       "sheldon" (dict "description" "All sheldon items (Zsh plugins)" "members" ($sheldonKeys | sortAlpha))
       "apps" (dict "description" "Managed app downloads (kitty, alma-server)" "members" ($appKeys | sortAlpha))
       "fonts" (dict "description" "Managed font families (fetch)" "members" ($fontKeys | sortAlpha))
-      "plugins" (dict "description" "Managed Zotero plugins (fetch)" "members" ($pluginKeys | sortAlpha))
 -}}
 {{- range $gname, $gspec := (get . "upgrade_groups" | default dict) -}}
 {{-   $members := list -}}
@@ -287,6 +282,7 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
       "secrets" .secrets
       "selection" $selection
       "mise_bins" $miseBins
+      "zotero_plugins" (ternary .zotero_plugins (dict) (has "zotero" $selection.system_packages))
       "upgrade_catalog" $upgradeCatalog
       "herdr_plugin_manifest" $herdrManifest
       "dotfiles_version" $selection.mise_versions.dotfiles

@@ -1,291 +1,272 @@
 #!/usr/bin/env python3
-"""Check Zotero profile reconciliation and zotero-launch fast-path without changing the real profile."""
+"""Offline tests for one-time Zotero bootstrap and desktop handoff."""
 
 import fcntl
-import hashlib
 import json
 import os
-from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
+from pathlib import Path
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 RECONCILE = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"
-LAUNCHER = ROOT / "dot_local/libexec/dotfiles/executable_zotero-launch"
-chezmoi = shutil.which("chezmoi")
-assert chezmoi, "chezmoi is required"
-template = ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl"
-bbt_version = "9.0.71"
-bbt_id = "better-bibtex@iris-advies.com"
-extra_version = "0.1.7"
-extra_id = "extra-meta@dotfiles.local"
-arxiv_version = "0.4.2"
-arxiv_id = "arxiv@allanchain.github.com"
+PLUGINS = tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text())["zotero_plugins"]
+BBT = "better-bibtex@iris-advies.com"
+EXTRA = "extra-meta@dotfiles.local"
+ARXIV = "arxiv@allanchain.github.com"
+
+# Serve small releases by repo, not by plugin ID or path supplied by Reconcile.
+GH = r'''#!/usr/bin/env python3
+import fcntl, hashlib, json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+home = Path.home()
+mode = os.environ.get("FAULT", "")
+assert args[0] == "release" and os.environ["GH_PROMPT_DISABLED"] == "1"
+repo = args[args.index("--repo")+1]
+plugin, asset = json.loads((home / "releases").read_text())[repo]
+with (home / "calls").open("a") as log:
+    print(args[1], plugin, file=log)
+if mode == "login":
+    sys.exit(4)
+source = home / "assets" / plugin
+if args[1] == "view":
+    digest = "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
+    item = {"name": asset, "digest": None if mode == "missing" else digest}
+    print(json.dumps({"tagName": "v1", "assets": [item] * (2 if mode == "ambiguous" else 1)}))
+else:
+    assert args[1] == "download" and args[-1] == "v1"
+    assert args[args.index("--pattern")+1] == asset
+    output = Path(args[args.index("--output")+1])
+    profile = output.parent.parent
+    # A download may take minutes. Zotero must still be able to launch.
+    with (profile / ".parentlock").open("a") as lock:
+        fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if mode == "race":
+        (profile / "extensions" / (plugin + ".xpi")).write_bytes(b"manual")
+    output.write_bytes(b"tampered" if mode == "tamper" else source.read_bytes())
+'''
 
 
-def make_plugin(path, plugin_id, ver):
+def executable(path, source):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with ZipFile(path, "w") as package:
-        package.writestr(
-            "manifest.json",
-            json.dumps(
-                {
-                    "version": ver,
-                    "applications": {"zotero": {"id": plugin_id}},
-                }
-            ),
-        )
+    path.write_text(source)
+    path.chmod(0o755)
+
+
+def package(path, plugin):
+    with ZipFile(path, "w") as archive:
+        app = {"id": plugin, "update_url": "https://example.org/updates.json"}
+        archive.writestr("manifest.json", json.dumps({"version": "1", "applications": {"zotero": app}}))
 
 
 with tempfile.TemporaryDirectory(prefix="zotero-profile-") as directory:
     home = Path(directory)
-    config = home / "chezmoi.toml"
-    rec_cfg = home / ".config/dotfiles/reconcile.json"
-    base_env = {
-        **os.environ,
-        "HOME": str(home),
-        "XDG_CONFIG_HOME": str(home / ".config"),
-        "XDG_STATE_HOME": str(home / ".local/state"),
-        "XDG_DATA_HOME": str(home / ".local/share"),
-        "PATH": "/usr/bin:/bin",
+    config = home / ".config/dotfiles/reconcile.json"
+    config.parent.mkdir(parents=True)
+    shared = config.with_name("zotero-user.js")
+    shared.write_text('user_pref("extensions.startupScanScopes", 1);\n')
+    root = home / ".zotero/zotero"
+    profile = root / "random.default"
+    ini = root / "profiles.ini"
+    prefs = profile / "user.js"
+    record = profile / ".dotfiles-bootstrap.json"
+    extensions = profile / "extensions"
+    bbt = extensions / f"{BBT}.xpi"
+    arxiv = extensions / f"{ARXIV}.xpi"
+    extra = extensions / f"{EXTRA}.xpi"
+    calls = home / "calls"
+    assets = home / "assets"
+    assets.mkdir()
+    releases = {}
+    for key, spec in PLUGINS.items():
+        releases[spec["repo"]] = (key, spec["asset"].replace("*", "1"))
+        package(assets / key, key)
+    (home / "releases").write_text(json.dumps(releases))
+    executable(home / ".local/bin/gh", GH)
+    cfg = {
+        "machine": "fixture", "schema_version": 1, "bundles": ["desktop"],
+        "zotero_plugins": dict(PLUGINS), "system_policy": {"test_root_prefix": str(home / "system")},
     }
 
-    def render(machine):
-        config.write_text(f'[data]\nmachine = "{machine}"\ntheme = "rose-pine"\n')
-        raw = subprocess.check_output(
-            [
-                chezmoi,
-                "--source",
-                str(ROOT),
-                "--destination",
-                str(home),
-                "--config",
-                str(config),
-                "execute-template",
-                "--file",
-                str(template),
-            ],
-            env=base_env,
-            text=True,
+    def run(*args, fault="", status="ok"):
+        config.write_text(json.dumps(cfg))
+        result = subprocess.run(
+            [sys.executable, "-B", str(RECONCILE), "--domain", "integrations", "--json", *args],
+            env={"HOME": str(home), "PATH": "/usr/bin:/bin", "FAULT": fault},
+            check=True, text=True, capture_output=True,
         )
-        rec_cfg.parent.mkdir(parents=True, exist_ok=True)
-        rec_cfg.write_text(raw, encoding="utf-8")
-        return raw
+        out = json.loads(result.stdout)
+        assert out["status"] == status, out
+        return out
 
-    def setup():
-        return subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                str(RECONCILE),
-                "--trigger",
-                "zotero",
-                "--config",
-                str(rec_cfg),
-            ],
-            env=base_env,
-            check=True,
-            text=True,
-            capture_output=True,
-        )
-
-    render("laptop")
-    assert "profile unavailable" in setup().stderr
-    deferred_marker = home / ".local/state/dotfiles/zotero-deferred"
-    assert deferred_marker.is_file()
-
-    shared = home / ".config/dotfiles/zotero-user.js"
-    shared.parent.mkdir(parents=True, exist_ok=True)
-    shared.write_text("// fixture\n")
-    zotero = home / ".zotero/zotero"
-    profile = zotero / "random.default"
+    # No profile, ambiguous defaults, or non-desktop machines never create a profile.
+    assert "Open Zotero" in str(run(status="deferred"))
+    assert not root.exists() and not calls.exists()
     profile.mkdir(parents=True)
-    ini = zotero / "profiles.ini"
-    ini.write_text("[Profile0]\nName=default\nIsRelative=1\nPath=random.default\nDefault=1\n")
-    link = profile / "user.js"
-    result = setup()
-    assert "linked" in result.stdout
-    assert "Better BibTeX package missing" in result.stderr
-    assert "Extra Meta package missing" in result.stderr
-    assert "arXiv Workflow package missing" in result.stderr
-    assert link.is_symlink() and link.resolve() == shared
-    assert not setup().stdout  # Repeated reconcile is a no-op for user.js.
+    ini.write_text("[Profile0]\nPath=random.default\n[Profile1]\nPath=other\n")
+    assert "cannot identify" in str(run(status="deferred"))
+    ini.write_text("[Profile0]\nPath=random.default\nDefault=1\n[Profile1]\nPath=other\n")
+    cfg["bundles"] = []
+    run()
+    cfg["bundles"] = ["desktop"]
+    dry = run("--dry-run")
+    assert len(dry["actions"]) == 4 and not any(profile.iterdir()) and not calls.exists()
 
-    # Neither a user file nor another link may be replaced.
-    link.unlink()
-    link.write_text("// user settings\n")
-    assert "already exists" in setup().stderr
-    assert link.read_text() == "// user settings\n" and not link.is_symlink()
-    link.unlink()
-    link.symlink_to(profile / "missing")
-    assert "already exists" in setup().stderr and link.is_symlink()
-    assert os.readlink(link) == str(profile / "missing")
-    link.unlink()
-
-    # An ambiguous profile is not modified.
-    ini.write_text("[Profile0]\nPath=random.default\n[Profile1]\nPath=other.default\n")
-    assert "cannot identify the default profile" in setup().stderr
-    assert not link.exists() and not link.is_symlink()
-
-    # A machine without the desktop bundle does not touch the profile.
-    ini.write_text("[Profile0]\nPath=random.default\n")
-    render("container")
-    setup()
-    assert not link.exists() and not link.is_symlink()
-    render("laptop")
-
-    bbt_pkg = home / ".local/opt/dotfiles/better-bibtex/current/better-bibtex.xpi"
-    extra_pkg = home / ".local/opt/dotfiles/extra-meta/current/extra-meta.xpi"
-    arxiv_pkg = home / ".local/opt/dotfiles/arxiv-workflow/current/arxiv-workflow.xpi"
-    bbt_target = profile / "extensions" / f"{bbt_id}.xpi"
-    extra_target = profile / "extensions" / f"{extra_id}.xpi"
-    arxiv_target = profile / "extensions" / f"{arxiv_id}.xpi"
-    make_plugin(bbt_pkg, bbt_id, bbt_version)
-    make_plugin(extra_pkg, extra_id, extra_version)
-    make_plugin(arxiv_pkg, arxiv_id, arxiv_version)
-
-    # When Zotero holds .parentlock, reconcile records zotero-deferred and exits 0 cleanly.
-    with (profile / ".parentlock").open("w") as lock:
+    with (profile / ".parentlock").open("a") as lock:
         fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        locked = setup()
-        assert "close Zotero" in locked.stderr
-        assert not bbt_target.exists() and not extra_target.exists() and not arxiv_target.exists()
-        assert deferred_marker.is_file()
+        assert "Close Zotero" in str(run(status="deferred"))
+        assert not prefs.exists() and not record.exists() and not calls.exists()
+    run("--no-externals")
+    assert prefs.is_symlink() and prefs.resolve() == shared and not record.exists() and not calls.exists()
 
-    installed = setup()
-    assert "installed Better BibTeX" in installed.stdout
-    assert "installed Extra Meta" in installed.stdout
-    assert "installed arXiv Workflow" in installed.stdout
-    assert bbt_target.read_bytes() == bbt_pkg.read_bytes()
-    assert extra_target.read_bytes() == extra_pkg.read_bytes()
-    assert arxiv_target.read_bytes() == arxiv_pkg.read_bytes()
-    assert (extra_target.stat().st_mode & 0o777) == 0o644
-    assert (arxiv_target.stat().st_mode & 0o777) == 0o644
-    assert not deferred_marker.exists()
-    assert not setup().stdout
+    # Mixed migration: opaque user file and disabled registry entry are already owned by Zotero.
+    extensions.mkdir()
+    bbt.write_bytes(b"manual version")
+    registry = profile / "extensions.json"
+    registry.write_text(json.dumps({"addons": [{"id": ARXIV, "active": False, "userDisabled": True}]}))
+    assert "gh auth login" in str(run(fault="login", status="deferred"))
+    assert set(json.loads(record.read_text())["plugins"]) == {BBT, ARXIV}
+    assert calls.read_text().splitlines() == [f"view {EXTRA}"]
+    assert not extra.exists() and not arxiv.exists() and bbt.read_bytes() == b"manual version"
+    for fault, message in (("missing", "missing GitHub"), ("ambiguous", "exactly one"), ("tamper", "mismatch")):
+        assert message in str(run(fault=fault, status="deferred"))
+        assert not extra.exists() and not list(profile.glob(".dotfiles-xpi-*"))
+    package(assets / EXTRA, "incorrect@example.org")
+    assert "unexpected plugin ID" in str(run(status="deferred"))
+    assert not extra.exists() and EXTRA not in record.read_text()
+    package(assets / EXTRA, EXTRA)
+    calls.write_text("")
+    assert "installed Extra Meta" in run()["actions"]
+    assert extra.read_bytes() == (assets / EXTRA).read_bytes()
+    assert calls.read_text().splitlines() == [f"view {EXTRA}", f"download {EXTRA}"]
+    assert json.loads(record.read_text()) == {"plugins": sorted(PLUGINS)}
+    assert not (home / ".local/state/dotfiles/zotero-plugins").exists()
 
-    # A valid older plugin is saved before replacement. A newer one is never downgraded.
-    make_plugin(bbt_target, bbt_id, "1.0.0")
-    old = bbt_target.read_bytes()
-    backup = home / ".local/state/dotfiles/zotero-plugins" / f"{hashlib.sha256(old).hexdigest()}.xpi"
-    assert "installed Better BibTeX" in setup().stdout
-    assert backup.read_bytes() == old and bbt_target.read_bytes() == bbt_pkg.read_bytes()
-    make_plugin(bbt_target, bbt_id, "9999.0.0")
-    newer = bbt_target.read_bytes()
-    assert "downgrade skipped" in setup().stderr and bbt_target.read_bytes() == newer
+    # Upgrades, removal, even temporarily dropping a recommendation never reset the record.
+    calls.unlink()
+    bbt.unlink()
+    registry.unlink()
+    extra.write_bytes(b"user downgrade")
+    cfg["zotero_plugins"] = {BBT: PLUGINS[BBT]}
+    original = record.stat().st_mtime_ns
+    assert not run()["actions"]
+    cfg["zotero_plugins"] = dict(PLUGINS)
+    with (profile / ".parentlock").open("a") as lock:
+        fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert not run()["actions"]
+    assert not bbt.exists() and not arxiv.exists() and extra.read_bytes() == b"user downgrade"
+    assert not calls.exists() and record.stat().st_mtime_ns == original
+    for custom in ("file", "link"):
+        prefs.unlink()
+        if custom == "file":
+            prefs.write_text("// local")
+        else:
+            prefs.symlink_to("missing")
+        run()
+        assert (os.readlink(prefs) == "missing" if custom == "link" else prefs.read_text() == "// local")
 
-    # An unmanaged plugin link and an invalid package are left unchanged.
-    bbt_target.unlink()
-    bbt_target.symlink_to(profile / "outside.xpi")
-    assert "is a symlink" in setup().stderr and bbt_target.is_symlink()
-    bbt_target.unlink()
-    bbt_target.write_bytes(b"not a zip file")
-    assert "installation skipped" in setup().stderr
-    assert bbt_target.read_bytes() == b"not a zip file"
-    assert deferred_marker.is_file(), "invalid .xpi failure must preserve zotero-deferred marker"
+    # New profile, independent record. Only new recommendations are considered.
+    other = home / "other"
+    other.mkdir()
+    ini.write_text(f"[Profile0]\nPath={other}\nIsRelative=0\n")
+    other_record = other / record.name
+    other_ext = other / "extensions"
+    cfg["zotero_plugins"] = {EXTRA: PLUGINS[EXTRA]}
+    run()
+    assert (other_ext / extra.name).read_bytes() == (assets / EXTRA).read_bytes()
+    (other_ext / extra.name).unlink()
+    calls.write_text("")
+    cfg["zotero_plugins"][BBT] = PLUGINS[BBT]
+    run(fault="race")
+    assert calls.read_text().splitlines() == [f"view {BBT}", f"download {BBT}"]
+    assert not (other_ext / extra.name).exists() and (other_ext / bbt.name).read_bytes() == b"manual"
+    (other_ext / arxiv.name).symlink_to("missing")
+    cfg["zotero_plugins"][ARXIV] = PLUGINS[ARXIV]
+    calls.unlink()
+    run()
+    assert (other_ext / arxiv.name).is_symlink() and not calls.exists()
+    assert json.loads(other_record.read_text()) == {"plugins": sorted(PLUGINS)}
 
-    # Zotero needs a one-time enable and per-plugin auto-update setting for BBT and arXiv Workflow.
-    bbt_target.write_bytes(bbt_pkg.read_bytes())
-    state = profile / "extensions.json"
-    state.write_text(json.dumps({"addons": [{"id": bbt_id, "active": False, "applyBackgroundUpdates": 1}]}))
-    result = setup()
-    assert not deferred_marker.exists(), "successful recovery must clear zotero-deferred marker"
-    assert "enable Better BibTeX" in result.stderr
-    assert "automatic updates to Off" in result.stderr
-    state.write_text(
-        json.dumps(
-            {
-                "addons": [
-                    {"id": bbt_id, "active": True, "applyBackgroundUpdates": 0},
-                    {"id": extra_id, "active": False, "applyBackgroundUpdates": 1},
-                ]
-            }
-        )
-    )
-    result = setup()
-    assert "enable Extra Meta" in result.stderr
-    assert "automatic updates to Off" not in result.stderr
-    state.write_text(
-        json.dumps(
-            {
-                "addons": [
-                    {"id": bbt_id, "active": True, "applyBackgroundUpdates": 0},
-                    {"id": extra_id, "active": True, "applyBackgroundUpdates": 1},
-                    {"id": arxiv_id, "active": False, "applyBackgroundUpdates": 1},
-                ]
-            }
-        )
-    )
-    result = setup()
-    assert "enable arXiv Workflow" in result.stderr
-    assert "automatic updates to Off" in result.stderr
-    state.write_text(
-        json.dumps(
-            {
-                "addons": [
-                    {"id": bbt_id, "active": True, "applyBackgroundUpdates": 0},
-                    {"id": extra_id, "active": True, "applyBackgroundUpdates": 1},
-                    {"id": arxiv_id, "active": True, "applyBackgroundUpdates": 0},
-                ]
-            }
-        )
-    )
-    assert not setup().stderr
+    # A damaged receipt must not be treated as permission to re-bootstrap.
+    other_record.write_text("corrupt")
+    run(status="deferred")
+    assert other_record.read_text() == "corrupt" and not calls.exists()
+    other_record.unlink()
+    other_record.symlink_to(record)
+    run(status="deferred")
+    assert other_record.is_symlink() and not calls.exists()
 
-    # Hermeticity check: mutating downloads.lock.json must never change rendered reconcile.json.
-    lock_file = home / ".local/state/dotfiles/downloads.lock.json"
-    lock_file.parent.mkdir(parents=True, exist_ok=True)
-    rendered_v1 = render("laptop")
-    lock_file.write_text(json.dumps({"resources": {"better-bibtex": {"sha256": "bbt-v2"}}}))
-    assert render("laptop") == rendered_v1
+    # The old launcher remains usable until dpkg finishes the APT handoff.
+    other_record.unlink()
+    other_record.write_text(json.dumps({"plugins": sorted(PLUGINS)}))
+    launcher = home / ".local/libexec/dotfiles/zotero-launch"
+    executable(launcher, r'''#!/usr/bin/env sh
+# Lightweight Zotero launcher that flushes any deferred plugin update right
+# before Zotero acquires .parentlock, then execs Zotero directly.
+set -eu
 
-    # zotero-launch fast-path: skips reconcile when zotero-deferred is absent, flushes before exec when present.
-    launch_log = home / "launch.log"
-    fake_zotero = home / ".local/opt/dotfiles/zotero/current/zotero"
-    fake_zotero.parent.mkdir(parents=True, exist_ok=True)
-    fake_zotero.write_text(f'#!/bin/sh\necho "zotero:$*" >> "{launch_log}"\n', encoding="utf-8")
-    fake_zotero.chmod(0o755)
-    fake_reconcile = home / ".local/libexec/dotfiles/dotfiles-reconcile"
-    fake_reconcile.parent.mkdir(parents=True, exist_ok=True)
-    fake_reconcile.write_text(
-        f'#!/bin/sh\necho "reconcile:$*" >> "{launch_log}"\nrm -f "{deferred_marker}"\n',
-        encoding="utf-8",
-    )
-    fake_reconcile.chmod(0o755)
+STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+DEFERRED="$STATE_HOME/dotfiles/zotero-deferred"
+RECONCILE="$HOME/.local/libexec/dotfiles/dotfiles-reconcile"
+ZOTERO_BIN="$HOME/.local/opt/dotfiles/zotero/current/zotero"
 
-    # Never invoke a real /usr/bin/zotero, even if installed on the test host.
-    system_bin = home / "usr/bin/zotero"
-    system_bin.parent.mkdir(parents=True)
-    launcher = home / "zotero-launch"
-    launcher.write_text(LAUNCHER.read_text().replace("/usr/bin/zotero", str(system_bin)))
-    launcher.chmod(0o755)
-    dpkg = system_bin.with_name("dpkg-query")
-    dpkg.write_text('#!/bin/sh\necho "$PKG_STATUS"\n')
-    dpkg.chmod(0o755)
-    launch_env = {**base_env, "PATH": f"{system_bin.parent}:/usr/bin:/bin", "PKG_STATUS": "unpacked"}
-    deferred_marker.unlink(missing_ok=True)
-    subprocess.run([str(launcher), "--url", "zotero://test"], env=launch_env, check=True)
-    assert launch_log.read_text(encoding="utf-8").splitlines() == ["zotero:--url zotero://test"]
+if [ -f "$DEFERRED" ] && [ -x "$RECONCILE" ]; then
+    "$RECONCILE" --trigger zotero --quiet >/dev/null 2>&1 || true
+fi
 
-    system_bin.write_text(f'#!/bin/sh\necho "system:$*" >> "{launch_log}"\n')
-    system_bin.chmod(0o755)
-    subprocess.run([str(launcher), "partial"], env=launch_env, check=True)
-    assert launch_log.read_text().splitlines()[-1] == "zotero:partial"
+if [ ! -x "$ZOTERO_BIN" ]; then
+    echo "zotero-launch: $ZOTERO_BIN not found; run 'dotfiles sync'" >&2
+    exit 127
+fi
 
-    launch_log.write_text("", encoding="utf-8")
-    deferred_marker.write_text("profile_locked:1\n", encoding="utf-8")
-    launch_env["PKG_STATUS"] = "installed"
-    subprocess.run([str(launcher), "--url", "zotero://flush"], env=launch_env, check=True)
-    assert launch_log.read_text(encoding="utf-8").splitlines() == [
-        "reconcile:--trigger zotero --quiet",
-        "system:--url zotero://flush",
-    ]
-    assert not deferred_marker.exists()
-    fake_zotero.unlink()
-    subprocess.run([str(launcher), "fast"], env=launch_env, check=True)
-    assert launch_log.read_text().splitlines()[-1] == "system:fast"
+exec "$ZOTERO_BIN" "$@"
+''')
+    apps = home / ".local/share/applications"
+    apps.mkdir(parents=True)
+    legacy = apps / "dotfiles-zotero.desktop"
+    previous = f"""[Desktop Entry]
+Type=Application
+Name=Zotero
+NoDisplay=true
+Exec="{launcher}" --url %u
+Icon=/usr/lib/zotero/icons/icon128.png
+MimeType=x-scheme-handler/zotero;
+Terminal=false
+"""
+    legacy.write_text(previous)
+    vendor = home / "system/usr/share/applications/zotero.desktop"
+    vendor.parent.mkdir(parents=True)
+    vendor.write_text("[Desktop Entry]\nExec=/usr/bin/zotero --url %u\n")
+    executable(home / "system/usr/bin/zotero", "#!/bin/sh\nexit 0\n")
+    dpkg = home / ".local/bin/dpkg-query"
+    executable(dpkg, "#!/bin/sh\necho unpacked\n")
+    run()
+    assert launcher.is_file() and legacy.read_text() == previous
+    executable(dpkg, "#!/bin/sh\necho installed\n")
+    run("--dry-run")
+    assert launcher.is_file() and legacy.read_text() == previous
+    legacy.write_text(previous + "# local changes\n")
+    run()
+    assert launcher.is_file() and legacy.read_text().endswith("# local changes\n")
+    legacy.write_text(previous)
+    original_launcher = launcher.read_text()
+    run()
+    assert not launcher.exists() and not legacy.exists() and vendor.is_file()
 
-print("ok       Zotero profile: linking, locked deferral, backup, no downgrade, addon status, and launcher flush")
+    # An explicit association keeps a hidden, direct alias; unrelated defaults never change.
+    executable(launcher, original_launcher)
+    legacy.write_text(previous)
+    mime = home / ".config/mimeapps.list"
+    defaults = "[Default Applications]\nx-scheme-handler/zotero=dotfiles-zotero.desktop;\ntext/plain=local.desktop;\n"
+    mime.write_text(defaults)
+    run()
+    assert not launcher.exists() and mime.read_text() == defaults
+    assert "NoDisplay=true" in legacy.read_text() and "Exec=/usr/bin/zotero --url %u" in legacy.read_text()
+    assert not run()["actions"] and not calls.exists()
+
+print("ok       Zotero: bootstrap, adoption, uninstall, retry, lock, integrity and desktop handoff")
