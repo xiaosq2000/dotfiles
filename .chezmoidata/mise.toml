@@ -9,6 +9,7 @@
 #   version              explicit version or track (defaults to "latest"; e.g. "lts")
 #   bin                  shim/binary name checked by `dotfiles doctor` (defaults to id)
 #   version_prefix       tag prefix passed through to mise (e.g. "v")
+#   components           toolchain components to install with each version
 #   reconcile_on_change  emit per-tool mise postinstall hook calling dotfiles-reconcile
 #
 # Upgrade anytime on any host with `dotfiles upgrade` (or `mise upgrade [tool]`).
@@ -124,6 +125,7 @@ tool = "deno"
 [mise.rust]
 tool = "rust"
 bin = "cargo"
+components = ["rust-analyzer", "rust-src"]
 
 [mise.prettierd]
 tool = "npm:@fsouza/prettierd"

@@ -18,10 +18,14 @@ status = { missing_tools = "never", show_env = false, show_tools = false }
 {{-   $ver := index $selection.mise_versions $id }}
 {{-   $hasPrefix := hasKey $spec "version_prefix" }}
 {{-   $hasPost := get $spec "reconcile_on_change" | default false }}
-{{-   if or $hasPrefix $hasPost }}
+{{-   $components := get $spec "components" | default list }}
+{{-   if or $hasPrefix $hasPost $components }}
 {{-     $fields := list (printf "version = %s" ($ver | quote)) }}
 {{-     if $hasPrefix }}
 {{-       $fields = append $fields (printf "version_prefix = %s" ($spec.version_prefix | quote)) }}
+{{-     end }}
+{{-     if $components }}
+{{-       $fields = append $fields (printf "components = %s" ($components | toJson)) }}
 {{-     end }}
 {{-     if $hasPost }}
 {{-       $hook := printf "~/.local/libexec/dotfiles/dotfiles-reconcile --trigger mise --tool %s --quiet" $id }}

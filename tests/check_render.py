@@ -98,6 +98,9 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         if ".config/mise/config.toml" in entries:
             mise_cfg = tomllib.loads(entries[".config/mise/config.toml"]["contents"])
             tools_tbl = mise_cfg.get("tools", {})
+            if "rust" in tools_tbl:
+                rust = tools_tbl["rust"]
+                assert isinstance(rust, dict) and {"rust-analyzer", "rust-src"} <= set(rust["components"]), machine
             assert tools_tbl[app_backend]["version"] == rec_cfg["dotfiles_version"] == app_version, machine
             app_targets = [t for t in rec_cfg["upgrade_catalog"]["targets"] if t["backend_id"] == app_backend]
             assert [(t["id"], t["requested"], t["policy"]) for t in app_targets] == [
