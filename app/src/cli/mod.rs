@@ -350,7 +350,7 @@ _dotfiles_dynamic_reconcile() {
     );
     out = out.replace(":LAYERS:_default", ":LAYERS:_dotfiles_dynamic_upgrade_layers");
     out = out.replace(
-        ":target -- SSH target host or alias (e.g. `workstation`, `imrl`, `workstation-imrl`):_default",
+        ":target -- SSH target host or alias (e.g. `gpu-box`, `dev-host`, `gpu-box-dev-host`):_default",
         ":target -- SSH target host or alias:_dotfiles_dynamic_herdr_machines",
     );
     out = out.replace(

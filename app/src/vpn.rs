@@ -2823,7 +2823,7 @@ fn resolve_ssh_campus_endpoint(ssh_alias: &str) -> Option<String> {
         return None;
     }
     let (rc, out, _) = crate::process::capture(
-        Command::new("ssh").args(["-G", ssh_alias]).env("DOTFILES_VPN_AUTO", "0"),
+        Command::new("ssh").args(["-G", ssh_alias]).env("DOTFILES_PASSIVE_PROBE", "1").env("DOTFILES_VPN_AUTO", "0"),
         Duration::from_secs(10),
     )?;
     if rc != 0 {
@@ -2936,17 +2936,7 @@ fn has_non_vpn_default_route() -> bool {
 // --- systemd user unit helpers & supervisor --------------------------------
 
 fn unit_service_state(id: &str) -> (bool, String) {
-    if which("systemctl").is_none() {
-        return (false, "unavailable".to_string());
-    }
-    let unit = vpn_unit_name(id);
-    let (_, out, _) = run_probe("systemctl", &["--user", "is-active", &unit]);
-    let st = if out.is_empty() {
-        "unknown".to_string()
-    } else {
-        out
-    };
-    (st == "active", st)
+    crate::platform::user_unit_state(&vpn_unit_name(id))
 }
 
 fn start_supervisor_unit(id: &str) -> bool {
@@ -3752,6 +3742,7 @@ pub fn set_vpn_targets_off(targets: &[String], catalog: &BTreeMap<String, VpnPro
 fn try_ensure_fast_path(target: Option<&str>) -> bool {
     if env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1")
         || env::var("DOTFILES_VPN_AUTO").as_deref() == Ok("0")
+        || env::var("DOTFILES_PASSIVE_PROBE").as_deref() == Ok("1")
     {
         return true;
     }
@@ -4109,6 +4100,7 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
             // Never trigger VPN side-effects inside agent-jail or when auto-connect is disabled.
             if env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1")
                 || env::var("DOTFILES_VPN_AUTO").as_deref() == Ok("0")
+                || env::var("DOTFILES_PASSIVE_PROBE").as_deref() == Ok("1")
             {
                 return Ok(0);
             }

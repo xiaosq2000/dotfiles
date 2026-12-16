@@ -686,10 +686,10 @@ fn activate_network_item_in_tui(
             let Some(wg) = &app.snapshot.network.wg else {
                 return;
             };
-            let wg_name = crate::wg::WG_NM_CONN_NAME;
+            let wg_name = app.snapshot.network.wg_name().to_owned();
             if wg.state == "uninitialized" {
                 app.status_msg = Some(format!(
-                    "{wg_name} uninitialized: run `dotfiles network wg bootstrap` on laptop."
+                    "{wg_name} uninitialized: run `dotfiles network wg bootstrap` on an initiator host."
                 ));
                 return;
             }
@@ -776,7 +776,7 @@ fn restart_network_item_in_tui(
             });
         }
         NetworkItemKind::Wg => {
-            let wg_name = crate::wg::WG_NM_CONN_NAME;
+            let wg_name = app.snapshot.network.wg_name().to_owned();
             app.status_msg = Some(format!("Restarting {wg_name}..."));
             jobs.change(app, move || {
                 match crate::wg::restart_wg_inline() {
@@ -1363,11 +1363,10 @@ mod tests {
                 .join("\n")
         };
 
-        assert_eq!(network::semantic_route_label("wg0"), "imrl mesh");
-        assert_eq!(network::semantic_route_label("vpn0"), "um vpn");
 
         let mut snap = build_bootstrap_snapshot();
         snap.network.machine = "laptop".to_string();
+        snap.network.wg_connection_name = "IMRL Mesh".to_string();
         snap.network.underlay.mode = "vpn".to_string();
         snap.network.vpn = Some(crate::vpn::VpnStatusReport {
             template_present: true,
@@ -1389,6 +1388,8 @@ mod tests {
                 detail: None,
             }],
         });
+        assert_eq!(network::semantic_route_label(&snap.network, "wg0"), "imrl mesh");
+        assert_eq!(network::semantic_route_label(&snap.network, "vpn0"), "um vpn");
         snap.network.wg = Some(crate::wg::WgStatusReport {
             machine: "laptop".to_string(),
             role: Some("initiator".to_string()),

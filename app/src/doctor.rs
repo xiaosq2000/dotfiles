@@ -845,7 +845,7 @@ fn find_zotero_cli_packaged_skill(home: &Path, xdg_data: &Path) -> Option<PathBu
 fn check_alma_running_stale(home: &Path) -> Option<String> {
     let alma_root = home.join(".local/opt/dotfiles/alma-server");
     let cur_path = alma_root.join("current");
-    if !cur_path.exists() || which("systemctl").is_none() {
+    if !cur_path.exists() {
         return None;
     }
     let processes = crate::platform::active_user_processes("alma-server.service")?;

@@ -2,7 +2,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct WireguardDefaults {
+    pub hub: Option<String>,
+    pub responder: Option<String>,
+    pub connection_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ChezmoiData {
+    #[serde(default)]
+    pub wireguard: WireguardDefaults,
     #[serde(default)]
     pub machine: String,
     #[serde(default)]
@@ -71,6 +80,10 @@ pub struct MachineSpec {
     pub wg: bool,
     #[serde(default)]
     pub alma: bool,
+    #[serde(rename = "almaAlwaysOn", default)]
+    pub alma_always_on: bool,
+    #[serde(rename = "networkOrder", default)]
+    pub network_order: Option<u32>,
     #[serde(rename = "herdrMachines", default)]
     pub herdr_machines: Vec<String>,
     #[serde(rename = "virtual", default)]

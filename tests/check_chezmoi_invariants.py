@@ -269,6 +269,12 @@ def main() -> int:
         ) -> tuple[list[str], list[str], dict]:
             case_home = Path(tmp) / f"uu-{case_name}"
             case_home.mkdir()
+            # Reconcile creates wants links to units normally installed by chezmoi.
+            units = case_home / ".config/systemd/user"
+            units.mkdir(parents=True)
+            for flag, unit in (("alma", "alma-server.service"), ("tunnels", "ssh-tunnel@.service")):
+                if machines[machine].get(flag):
+                    shutil.copyfile(ROOT / "private_dot_config/systemd/user" / unit, units / unit)
             stub_bin = case_home / "stub-bin"
             stub_bin.mkdir()
             sc_log = case_home / "systemctl.log"

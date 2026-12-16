@@ -183,7 +183,6 @@ pub(crate) fn read_iface_up(name: &str) -> bool {
     false
 }
 
-
 pub(crate) fn default_physical_iface() -> Option<String> {
     fs::read_to_string("/proc/net/route")
         .ok()
@@ -267,6 +266,29 @@ pub fn scan_mosh_clients() -> Vec<MoshSession> {
     found
 }
 
+// Preserve the supervisor probes' run_probe budget and state labels, distinct
+// from the short timeout used for the interactive host gauges.
+pub(crate) fn user_unit_state(unit: &str) -> (bool, String) {
+    if which("systemctl").is_none() {
+        return (false, "unavailable".to_string());
+    }
+    let (_, out, _) = run_probe("systemctl", &["--user", "is-active", unit]);
+    let st = if out.is_empty() {
+        "unknown".to_string()
+    } else {
+        out
+    };
+    (st == "active", st)
+}
+
+pub(crate) fn user_unit_enabled(unit: &str) -> bool {
+    if which("systemctl").is_none() {
+        return false;
+    }
+    let (rc, out, _) = run_probe("systemctl", &["--user", "is-enabled", unit]);
+    rc == 0 && out == "enabled"
+}
+
 fn collect_cgroup_pids(dir: &Path, depth: usize, pids: &mut BTreeSet<u32>) {
     if depth > 8 {
         return;
@@ -293,30 +315,10 @@ fn collect_cgroup_pids(dir: &Path, depth: usize, pids: &mut BTreeSet<u32>) {
     }
 }
 
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-    #[test]
-    fn collect_cgroup_pids_walks_child_cgroups_recursively() {
-        let base = std::env::temp_dir().join(format!("dotfiles-cg-walk-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let child = base.join("nested/payload");
-        fs::create_dir_all(&child).unwrap();
-        fs::write(base.join("cgroup.procs"), "101\n").unwrap();
-        fs::write(child.join("cgroup.procs"), "202\n303\n").unwrap();
-
-        let mut pids = std::collections::BTreeSet::new();
-        super::collect_cgroup_pids(&base, 0, &mut pids);
-        assert_eq!(pids, std::collections::BTreeSet::from([101, 202, 303]));
-
-        let _ = fs::remove_dir_all(&base);
-    }
-}
-
 type ProcessInfo = (u32, Option<std::path::PathBuf>, Option<Vec<u8>>);
 
 pub(crate) fn active_user_processes(unit: &str) -> Option<Vec<ProcessInfo>> {
+    which("systemctl")?;
     let (act_rc, act_out, _) = run_capture_timeout(
         "systemctl",
         &["--user", "is-active", unit],
@@ -366,10 +368,33 @@ pub(crate) fn active_user_processes(unit: &str) -> Option<Vec<ProcessInfo>> {
         pids.insert(main_pid);
     }
 
+    Some(
+        pids.into_iter()
+            .map(|pid| {
+                let exe = fs::read_link(format!("/proc/{pid}/exe")).ok();
+                let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok();
+                (pid, exe, cmdline)
+            })
+            .collect(),
+    )
+}
 
-    Some(pids.into_iter().map(|pid| {
-        let exe = fs::read_link(format!("/proc/{pid}/exe")).ok();
-        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok();
-        (pid, exe, cmdline)
-    }).collect())
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    #[test]
+    fn collect_cgroup_pids_walks_child_cgroups_recursively() {
+        let base = std::env::temp_dir().join(format!("dotfiles-cg-walk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let child = base.join("nested/payload");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(base.join("cgroup.procs"), "101\n").unwrap();
+        fs::write(child.join("cgroup.procs"), "202\n303\n").unwrap();
+
+        let mut pids = std::collections::BTreeSet::new();
+        super::collect_cgroup_pids(&base, 0, &mut pids);
+        assert_eq!(pids, std::collections::BTreeSet::from([101, 202, 303]));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

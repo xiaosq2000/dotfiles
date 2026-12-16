@@ -1,9 +1,9 @@
 //! Shared paths, tool lookup and chezmoi data access. No domain probes.
 use crate::model::ChezmoiData;
 use crate::process::run_probe;
-use std::{env, fs};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::{env, fs};
 
 pub fn home_dir() -> PathBuf {
     env::var_os("HOME")
@@ -84,7 +84,6 @@ pub fn load_chezmoi_data() -> Result<ChezmoiData, String> {
     serde_json::from_str::<ChezmoiData>(&out).map_err(|e| format!("invalid chezmoi data: {e}"))
 }
 
-
 #[derive(serde::Deserialize)]
 struct Context {
     schema_version: u32,
@@ -100,7 +99,7 @@ fn read_context(path: &Path) -> Option<Context> {
         && !ctx.source_dir.is_empty()
         && !ctx.working_tree.is_empty()
         && ctx.data.machines.contains_key(&ctx.data.machine))
-        .then_some(ctx)
+    .then_some(ctx)
 }
 
 // Only readers of the deployed configuration use the cache. Doctor, sync and
@@ -110,7 +109,22 @@ pub fn deployed_context(home: &Path) -> (Option<String>, ChezmoiData) {
         return (Some(ctx.source_dir), ctx.data);
     }
     let source = xdg_data_home(home).join("chezmoi");
-    (source.is_dir().then(|| source.display().to_string()), load_chezmoi_data().unwrap_or_default())
+    (
+        source.is_dir().then(|| source.display().to_string()),
+        load_chezmoi_data().unwrap_or_default(),
+    )
+}
+
+/// Honor the explicit host override used by service commands and provisioning.
+pub fn current_machine() -> (String, Option<crate::model::MachineSpec>) {
+    let (_, mut data) = deployed_context(&home_dir());
+    let machine = env::var("DOTFILES_MACHINE")
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(data.machine);
+    let spec = data.machines.remove(&machine);
+    (machine, spec)
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {

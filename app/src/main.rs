@@ -12,6 +12,7 @@ mod process;
 mod tui;
 mod ui;
 mod upgrade;
+mod underlay;
 mod vpn;
 mod wg;
 

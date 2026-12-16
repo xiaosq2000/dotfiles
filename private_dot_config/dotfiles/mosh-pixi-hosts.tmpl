@@ -1,0 +1,5 @@
+{{- range $name, $m := .machines -}}
+{{- if get $m "moshPixi" -}}
+{{ $name }}
+{{ end -}}
+{{- end -}}

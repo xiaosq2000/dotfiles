@@ -154,7 +154,7 @@ def _read_alma_desired_enabled(ctx: ReconcileContext) -> bool:
                 return True
             if raw in ("0", "false", "off"):
                 return False
-    return ctx.machine == "workstation"
+    return ctx.config.get("alma_always_on") is True
 
 
 def _installed_dotfiles_version(ctx: ReconcileContext) -> str:

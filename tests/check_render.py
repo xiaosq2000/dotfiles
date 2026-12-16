@@ -39,14 +39,28 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
     )
 
     # Deliberately supply namespaces out of order, including duplicate base masks.
-    overlay = {"z": {"secrets": {"masked_dirs": [".secrets", "last"]}},
-               "a": {"secrets": {"masked_dirs": [".config/rbw", "first", "first"]}}}
+    overlay = {
+        "z": {
+            "secrets": {"masked_dirs": [".secrets", "last"], "masked_files": [".extra-key"]},
+            "jail": {"blocked_tcp_ports": [23001, 23002], "hide_home_dirs": [".hidden"],
+                     "home_ro_dirs": [".extra-ro"], "home_ro_files": [".extra-rc"],
+                     "common_rw_dirs": [".extra-cache"]},
+            "repo": {"unexposed_config_dirs": [".config/extra"]},
+        },
+        "a": {"secrets": {"masked_dirs": [".config/rbw", "first", "first"]}},
+    }
     probe = '{{ $_ := set .policy "overlays" (merge .policy.overlays (fromJson `' + json.dumps(overlay) + '`)) }}'
     probe += (ROOT / "private_dot_config/dotfiles/policy.json.tmpl").read_text()
     merged = json.loads(subprocess.check_output(command + ["execute-template", probe], env=environment))
     masks = merged["secrets"]["masked_dirs"]
     assert masks.index("first") < masks.index(".config/dotfiles/alma") < masks.index("last")
     assert len(masks) == len(set(masks)) and ".secrets" in masks and ".config/rbw" in masks
+
+    baseline = effective_policy(ROOT)
+    for section, fields in overlay["z"].items():
+        for field, extra in fields.items():
+            if field != "masked_dirs":
+                assert merged[section][field] == list(dict.fromkeys(baseline[section][field] + extra))
 
     for machine in machines:
         print(f"Rendering machine={machine}", flush=True)
@@ -96,6 +110,9 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         assert 23001 in policy["jail"]["blocked_tcp_ports"]
         assert ".local/share/sbc" in policy["jail"]["home_ro_dirs"]
         rec_cfg = json.loads(entries[".config/dotfiles/reconcile.json"]["contents"])
+        assert rec_cfg["alma_always_on"] == (machine == "workstation")
+        assert entries[".config/dotfiles/mosh-pixi-hosts"]["contents"].split() == ["sicc"]
+        assert context["wireguard"]["connection_name"] == "IMRL Mesh"
         assert rec_cfg["machine"] == machine, f"reconcile.json machine mismatch on {machine}"
         downloads = json.loads(entries[".config/dotfiles/downloads.json"]["contents"])
         replacements = downloads["system_replacements"]

@@ -1,5 +1,5 @@
 use crate::infra::{
-    home_dir, load_chezmoi_data, which,
+    home_dir, current_machine, which,
     xdg_state_home,
 };
 use crate::process::{run_capture_timeout, run_capture_timeout_env};
@@ -88,7 +88,7 @@ pub struct AlmaClientDevice {
     /// `"relay"` or `"lan"` when known
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
-    /// Host machine serving this pairing/connection (e.g. `"workstation"`, `"laptop"`)
+    /// Host machine serving this pairing/connection
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
 }
@@ -96,7 +96,7 @@ pub struct AlmaClientDevice {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlmaProviderSummary {
     pub machine: String,
-    /// `"always-on"` for workstation, `"on-demand"` otherwise
+    /// Declared service role; persisted enable/disable overrides the default.
     pub role: String,
     pub is_local: bool,
     /// `"on"`, `"standby"`, `"unpaired"`, `"starting"`, `"degraded"`, `"uninstalled"`, `"off"`, or `"unknown"`
@@ -215,36 +215,17 @@ impl AlmaPaths {
     }
 }
 
-pub fn default_enabled_for_machine(machine: &str) -> bool {
-    machine == "workstation"
-}
-
-pub fn role_for_machine(machine: &str) -> &'static str {
-    if default_enabled_for_machine(machine) {
+pub fn role_name(always_on: bool) -> &'static str {
+    if always_on {
         "always-on"
     } else {
         "on-demand"
     }
 }
 
-pub fn current_machine_and_alma() -> (String, bool) {
-    if let Ok(override_m) = env::var("DOTFILES_MACHINE") {
-        let trimmed = override_m.trim().to_string();
-        if !trimmed.is_empty() {
-            let alma = load_chezmoi_data()
-                .ok()
-                .and_then(|d| d.machines.get(&trimmed).map(|m| m.alma))
-                .unwrap_or(false);
-            return (trimmed, alma);
-        }
-    }
-    load_chezmoi_data()
-        .ok()
-        .map(|d| {
-            let alma = d.machines.get(&d.machine).is_some_and(|m| m.alma);
-            (d.machine, alma)
-        })
-        .unwrap_or_default()
+fn current_machine_and_alma() -> (String, Option<bool>) {
+    let (machine, spec) = current_machine();
+    (machine, spec.filter(|m| m.alma).map(|m| m.alma_always_on))
 }
 
 fn check_linger() -> Option<String> {
@@ -366,14 +347,14 @@ fn atomic_write_private_file(dir: &Path, base: &Path, dest: &Path, content: &[u8
     Ok(())
 }
 
-fn read_persisted_enabled(paths: &AlmaPaths, machine: &str) -> bool {
+fn read_persisted_enabled(paths: &AlmaPaths, always_on: bool) -> bool {
     match read_bounded_regular_file(&paths.enabled_file, 64) {
         Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "on" => true,
             "0" | "false" | "off" => false,
-            _ => default_enabled_for_machine(machine),
+            _ => always_on,
         },
-        None => default_enabled_for_machine(machine),
+        None => always_on,
     }
 }
 
@@ -1319,7 +1300,7 @@ pub fn local_provider_summary(machine: &str, report: &AlmaStatusReport) -> AlmaP
     AlmaProviderSummary {
         machine: machine.to_string(),
         role: if report.role.is_empty() {
-            role_for_machine(machine).to_string()
+            role_name(false).to_string()
         } else {
             report.role.clone()
         },
@@ -1338,17 +1319,15 @@ pub fn local_provider_summary(machine: &str, report: &AlmaStatusReport) -> AlmaP
 }
 
 /// Zero-subprocess, bounded-IO bootstrap Alma status for instant TUI first paint (<0.5 ms).
-pub fn collect_alma_bootstrap(machine: &str, alma_flag: bool) -> Option<AlmaStatusReport> {
-    if !alma_flag {
-        return None;
-    }
+pub fn collect_alma_bootstrap(machine: &str, role: Option<bool>) -> Option<AlmaStatusReport> {
+    let always_on = role?;
     let paths = AlmaPaths::from_env();
     let unit_present = paths.unit_file.is_file();
     let sandbox_present = is_executable_file(&paths.sandbox_bin);
     let binary_present = is_executable_file(&paths.server_bin);
     let herdr_socket_present = paths.herdr_socket.exists();
-    let enabled = read_persisted_enabled(&paths, machine);
-    let role = role_for_machine(machine).to_string();
+    let enabled = read_persisted_enabled(&paths, always_on);
+    let role = role_name(always_on).to_string();
     let relay_url = match inspect_operator_relay_config(&paths) {
         RelayConfigState::Configured(u) => Some(u),
         _ => None,
@@ -1393,17 +1372,15 @@ pub fn collect_alma_bootstrap(machine: &str, alma_flag: bool) -> Option<AlmaStat
     Some(report)
 }
 
-pub fn collect_alma(machine: &str, alma_flag: bool, live_probe: bool) -> Option<AlmaStatusReport> {
-    if !alma_flag {
-        return None;
-    }
+pub fn collect_alma(machine: &str, role: Option<bool>, live_probe: bool) -> Option<AlmaStatusReport> {
+    let always_on = role?;
     let paths = AlmaPaths::from_env();
     let unit_present = paths.unit_file.is_file();
     let sandbox_present = is_executable_file(&paths.sandbox_bin);
     let binary_present = is_executable_file(&paths.server_bin);
     let herdr_socket_present = paths.herdr_socket.exists();
-    let enabled = read_persisted_enabled(&paths, machine);
-    let role = role_for_machine(machine).to_string();
+    let enabled = read_persisted_enabled(&paths, always_on);
+    let role = role_name(always_on).to_string();
     let port = configured_port();
     let (active, service_state) = unit_is_active(ALMA_UNIT, true);
     let (local_listening, health_ok) = if active || service_state == "activating" {
@@ -1755,11 +1732,12 @@ pub fn cmd_alma(action: Option<AlmaAction>) -> Result<i32> {
     let u = Ui::stdout();
     let uerr = Ui::stderr();
     let sep = u.sep();
-    let (machine, alma_flag) = current_machine_and_alma();
+    let (machine, role) = current_machine_and_alma();
+    let alma_flag = role.is_some();
 
     match action.unwrap_or(AlmaAction::Status { json: false }) {
         AlmaAction::Status { json } => {
-            let report = collect_alma(&machine, alma_flag, true);
+            let report = collect_alma(&machine, role, true);
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(0);
@@ -2152,11 +2130,12 @@ mod tests {
             Some("https://relay.example.net")
         );
 
-        assert!(!read_persisted_enabled(&paths, "laptop"));
+        assert!(!read_persisted_enabled(&paths, false));
+        assert!(read_persisted_enabled(&paths, true));
         write_persisted_enabled(&paths, true).unwrap();
-        assert!(read_persisted_enabled(&paths, "laptop"));
+        assert!(read_persisted_enabled(&paths, false));
         write_persisted_enabled(&paths, false).unwrap();
-        assert!(!read_persisted_enabled(&paths, "workstation"));
+        assert!(!read_persisted_enabled(&paths, true));
 
         sync_wants_symlink(&paths, true).unwrap();
         assert!(paths.wants_link.is_symlink());

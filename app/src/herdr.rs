@@ -34,7 +34,7 @@ pub enum HerdrAction {
     },
     /// Add an SSH machine to Herdr interactively (`herdr machine add`)
     Add {
-        /// SSH target host or alias (e.g. `workstation`, `imrl`, `workstation-imrl`)
+        /// SSH target host or alias (e.g. `gpu-box`, `dev-host`, `gpu-box-dev-host`)
         target: String,
         /// Sidebar label override (defaults to target)
         #[arg(long)]

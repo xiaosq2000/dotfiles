@@ -578,6 +578,15 @@ class ChezmoiChecks(unittest.TestCase):
             state_file = xdg_state / "dotfiles/reconcile-state.json"
             wants = home / ".config/systemd/user/default.target.wants"
 
+            # The role, not the hostname, controls the default in both directions.
+            cfg = json.loads(rec_cfg.read_text())
+            self.assertTrue(cfg.pop("alma_always_on"))
+            rec_cfg.write_text(json.dumps(cfg))
+            run_usvc()
+            self.assertFalse((wants / "alma-server.service").is_symlink())
+            cfg.update(machine="dev-host", alma_always_on=True)
+            rec_cfg.write_text(json.dumps(cfg))
+
             # 1) Run before payload exists: creates wants symlink, records alma-bin=absent, does NOT start.
             run_usvc()
             self.assertTrue((wants / "alma-server.service").is_symlink())
