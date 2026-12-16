@@ -1,12 +1,14 @@
+use super::{
+    adapters::{self, PeerVisualState, classify_peer_visual, private},
+    cards::{CardRow, ControlCard, State},
+};
 use crate::network::{
-    CAMPUS_WARN_RTT_MS, InterfaceInfo, InterfaceRateState, LatencySeries, MuxState, PeerStatus,
-    SparkSampleKind, WAN_WARN_RTT_MS, format_bytes, format_ms, format_rate,
-    mask_client_device_name, mask_sensitive_addr, semantic_route_label,
-    tunnel_is_running_or_retrying, tunnel_state_label, warn_rtt_threshold_ms,
+    InterfaceInfo, InterfaceRateState, LatencySeries, MuxState, SparkSampleKind, format_bytes,
+    format_ms, format_rate, semantic_route_label, warn_rtt_threshold_ms,
 };
 use crate::tui::app::{
-    AGENT_NAMES, App, HardwareControlKind, MachineListEntry, NetworkItemKind, SafetySection, Tab,
-    ToolItemKind, TopologyView,
+    AGENT_NAMES, App, MachineListEntry, NetworkItemKind, SafetySection, Tab, ToolItemKind,
+    TopologyView,
 };
 use crate::tui::docs::{MachineDocAvailability, render_markdown_lines};
 use crate::tui::theme::{TuiTheme, parse_hex};
@@ -176,7 +178,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     render_footer(frame, app, ctx, chunks[2]);
 
     if app.show_help {
-        render_help_modal(frame, ctx, area);
+        render_help_modal(frame, app, ctx, area);
     }
 }
 
@@ -323,14 +325,17 @@ fn render_header(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         Span::styled(g.brand, Style::default().fg(p.primary).add_modifier(Modifier::BOLD)),
         Span::styled(
             " dotfiles   ",
-            Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(p.fg_bright)
+                .add_modifier(Modifier::BOLD),
         ),
     ];
 
     let mut left_used: usize = left_spans.iter().map(Span::width).sum();
     let mut active_seg: Option<(usize, usize)> = None;
 
-    for (i, &tab) in Tab::ALL.iter().enumerate() {
+    let tabs = app.visible_tabs();
+    for (i, &tab) in tabs.iter().enumerate() {
         let mut tab_spans: Vec<Span> = Vec::new();
         let is_active = tab == app.tab;
         let num_style = if is_active {
@@ -344,7 +349,7 @@ fn render_header(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             Style::default().fg(p.fg)
         };
 
-        tab_spans.push(Span::styled(format!("{} ", tab.number()), num_style));
+        tab_spans.push(Span::styled(format!("{} ", i + 1), num_style));
         if app.has_nerd_icons {
             let icon_style = if is_active {
                 Style::default().fg(p.primary)
@@ -368,7 +373,7 @@ fn render_header(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         left_spans.extend(tab_spans);
         left_used = end;
 
-        if i + 1 < Tab::ALL.len() && left_used + 3 <= width {
+        if i + 1 < tabs.len() && left_used + 3 <= width {
             left_spans.push(Span::raw("   "));
             left_used += 3;
         }
@@ -415,7 +420,9 @@ fn render_header(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             (format!("{status_dot} "), Style::default().fg(status_col)),
             (
                 machine.to_string(),
-                Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(p.fg_bright)
+                    .add_modifier(Modifier::BOLD),
             ),
         ],
     );
@@ -477,13 +484,13 @@ fn render_header(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         );
     }
 
-    if app.snapshot.host.keymap.installed && app.snapshot.host.keymap.active {
+    if let Some(badge) = adapters::hardware_badge(app) {
         push_right(
             &mut right_spans,
             &mut right_w,
             vec![
                 (" · ".to_string(), Style::default().fg(p.border)),
-                ("hhkb".to_string(), Style::default().fg(p.ok)),
+                (badge.to_string(), Style::default().fg(p.ok)),
             ],
         );
     }
@@ -628,7 +635,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let sys = &checks.system;
     let sg = &checks.shell_git;
     let tc = &checks.toolchain;
-    let alma = app.snapshot.network.alma.as_ref();
+    let sandbox = adapters::sandbox(app);
 
     let sec_summary = if sec.status == "pending" {
         "checking...".to_string()
@@ -660,8 +667,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                 .is_some_and(|e| e.notify_configured.unwrap_or(false))
         })
         .count();
-    let alma_sandbox_warn = alma.is_some_and(|a| !a.sandbox_present);
-    let sandbox_status = if alma_sandbox_warn {
+    let sandbox_status = if sandbox.as_ref().is_some_and(|(ok, _, _)| !*ok) {
         combine_status(ag.status.as_str(), "warn")
     } else {
         ag.status.as_str()
@@ -674,11 +680,8 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         } else {
             ag.agent_jail_backends.join(", ")
         };
-        if let Some(a) = alma {
-            format!(
-                "jail {backends} · {notify_ok_count}/4 notify · alma {}",
-                if a.sandbox_present { "bwrap" } else { "missing" }
-            )
+        if let Some((_, summary, _)) = &sandbox {
+            format!("jail {backends} · {notify_ok_count}/4 notify · {summary}")
         } else {
             format!("jail {backends} · {notify_ok_count}/4 notify")
         }
@@ -774,7 +777,9 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     Span::styled(format!(" {icon}  "), Style::default().fg(col)),
                     Span::styled(
                         *name,
-                        Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(p.fg_bright)
+                            .add_modifier(Modifier::BOLD),
                     ),
                 ]),
                 Line::from(vec![
@@ -808,10 +813,18 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             lines.push(kv("Age Identity", age_val, p));
             lines.push(kv(
                 "policy.json",
-                if sec.policy_json_valid { "valid" } else { "missing/invalid" },
+                if sec.policy_json_valid {
+                    "valid"
+                } else {
+                    "missing/invalid"
+                },
                 p,
             ));
-            lines.push(kv("Loose SSH Keys", &sec.loose_ssh_keys.len().to_string(), p));
+            lines.push(kv(
+                "Loose SSH Keys",
+                &sec.loose_ssh_keys.len().to_string(),
+                p,
+            ));
             for lk in &sec.loose_ssh_keys {
                 lines.push(Line::from(vec![
                     Span::styled("│ ", Style::default().fg(p.error)),
@@ -828,7 +841,10 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                 lines.push(kv("Masked Dirs", &policy.secrets.masked_dirs.join(", "), p));
                 lines.push(kv(
                     "Masked Files",
-                    &format!("{} entries + ~/.ssh private keys", policy.secrets.masked_files.len()),
+                    &format!(
+                        "{} entries + ~/.ssh private keys",
+                        policy.secrets.masked_files.len()
+                    ),
                     p,
                 ));
             }
@@ -883,23 +899,8 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     },
                     p,
                 ));
-                if let Some(a) = alma {
-                    lines.push(Line::raw(""));
-                    lines.push(section_heading("Alma Mobile Relay Sandbox", p));
-                    lines.push(kv(
-                        "bwrap Wrapper",
-                        if a.sandbox_present {
-                            "~/.local/libexec/dotfiles/alma-server-sandbox (ok)"
-                        } else {
-                            "missing (run dotfiles sync)"
-                        },
-                        p,
-                    ));
-                    lines.push(kv(
-                        "Service",
-                        &format!("{} ({} · {})", a.state, a.role, a.service_state),
-                        p,
-                    ));
+                if let Some((_, _, rows)) = &sandbox {
+                    push_rows(&mut lines, rows, app, p);
                 }
                 lines.push(Line::raw(""));
                 lines.push(section_heading("4-Agent Sandbox Coverage", p));
@@ -925,7 +926,9 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                             Span::styled(format!("{dot} "), Style::default().fg(col)),
                             Span::styled(
                                 format!("{name:<8} "),
-                                Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+                                Style::default()
+                                    .fg(p.fg_bright)
+                                    .add_modifier(Modifier::BOLD),
                             ),
                             Span::styled(
                                 cov_lbl,
@@ -998,14 +1001,14 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             } else {
                 lines.push(kv(
                     "State Ledger",
-                    if rec.state_present { "present" } else { "uninitialized" },
+                    if rec.state_present {
+                        "present"
+                    } else {
+                        "uninitialized"
+                    },
                     p,
                 ));
-                lines.push(kv(
-                    "Alma Process",
-                    if rec.alma_running_stale { "stale binary" } else { "current / inactive" },
-                    p,
-                ));
+                push_rows(&mut lines, &[adapters::process_status(app)], app, p);
                 lines.push(kv(
                     "zotero-cli Skill",
                     if rec.zotero_skill_stale { "stale" } else { "in sync" },
@@ -1096,10 +1099,16 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                 ));
                 lines.push(kv(
                     "diff.external",
-                    sg.git_diff_external.as_deref().unwrap_or("(unset — native)"),
+                    sg.git_diff_external
+                        .as_deref()
+                        .unwrap_or("(unset — native)"),
                     p,
                 ));
-                lines.push(kv("zoxide", sg.zoxide.as_deref().unwrap_or("not installed"), p));
+                lines.push(kv(
+                    "zoxide",
+                    sg.zoxide.as_deref().unwrap_or("not installed"),
+                    p,
+                ));
                 let sbc_display = sg.sbc_route.as_deref().map(clean_sbc_route);
                 lines.push(kv("sbc route", sbc_display.as_deref().unwrap_or("-"), p));
                 lines.push(kv(
@@ -1158,7 +1167,9 @@ fn render_themes(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     ),
                     Span::styled(
                         format!("{:<20}", item.slug),
-                        Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(p.fg_bright)
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(item.spec.appearance.clone(), Style::default().fg(mode_col)),
                 ]),
@@ -1227,7 +1238,7 @@ fn render_themes(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         lines.push(section_heading("Prompt Preview", p));
         let user_host = format!(
             "{}@{} ",
-            std::env::var("USER").unwrap_or_else(|_| "user".to_string()),
+            app.preview_user,
             app.snapshot
                 .report
                 .checks
@@ -1453,7 +1464,9 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                             ),
                             Span::styled(
                                 format!("{:<20}", row.id),
-                                Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+                                Style::default()
+                                    .fg(p.fg_bright)
+                                    .add_modifier(Modifier::BOLD),
                             ),
                         ];
                         if let Some(ust) = row.upgrade_status.as_deref() {
@@ -1778,7 +1791,9 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
                     Span::styled("   ", Style::default().fg(p.info)),
                     Span::styled(
                         format!("{:<12}", "network"),
-                        Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(p.fg_bright)
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(doc_badge.0, Style::default().fg(doc_badge.1)),
                 ])));
@@ -1834,18 +1849,7 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
         if s.manage_system {
             meta.push("manage /".to_string());
         }
-        if s.wg {
-            meta.push("wg".to_string());
-        }
-        if s.alma {
-            meta.push("alma".to_string());
-        }
-        if !s.vpns.is_empty() {
-            meta.push(format!("vpn:{}", s.vpns.join(",")));
-        }
-        if !s.tunnels.is_empty() {
-            meta.push(format!("tunnel:{}", s.tunnels.join(",")));
-        }
+        adapters::machine_tags(s, &mut meta);
         if !s.herdr_machines.is_empty() {
             meta.push(format!("herdr:{}", s.herdr_machines.join(",")));
         }
@@ -1861,7 +1865,7 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
         ]));
     } else if name == "network" {
         profile_header_lines.push(Line::from(Span::styled(
-            "Cross-machine SSH routes, WireGuard mesh, Alma relay, AI proxy, and university VPN",
+            "Cross-machine routes, network channels and proxy configuration",
             Style::default().fg(p.fg_bright),
         )));
     }
@@ -2036,9 +2040,7 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
                 ));
                 lines.push(kv("Role", &s.description, p));
                 lines.push(kv("Sudo", if s.sudo { "yes" } else { "no (rootless)" }, p));
-                if !s.tunnels.is_empty() {
-                    lines.push(kv("Tunnels", &s.tunnels.join(" · "), p));
-                }
+                push_rows(&mut lines, &adapters::machine_rows(s), app, p);
                 if !s.herdr_machines.is_empty() {
                     lines.push(kv("Herdr Peers", &s.herdr_machines.join(" · "), p));
                 }
@@ -2085,7 +2087,7 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
     }
 }
 
-fn truncate_to_width(s: &str, max_cols: usize) -> String {
+pub(super) fn truncate_to_width(s: &str, max_cols: usize) -> String {
     if max_cols == 0 {
         return String::new();
     }
@@ -2107,89 +2109,26 @@ fn truncate_to_width(s: &str, max_cols: usize) -> String {
     out
 }
 
-fn pad_to_width(s: &str, target: usize) -> String {
-    let trimmed = truncate_to_width(s, target);
-    let w = display_width(&trimmed);
-    if w >= target {
-        trimmed
-    } else {
-        format!("{trimmed}{}", " ".repeat(target - w))
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PeerVisualState {
-    Live,
-    Warn,
-    Unrouted,
-    Unreachable,
-    Pending,
-}
-
-fn classify_peer_visual(app: &App, peer: &PeerStatus) -> (PeerVisualState, Option<f64>) {
-    let latest = app
-        .latency_history
-        .get(&peer.name)
-        .and_then(|s| s.stats().latest_ms)
-        .or(peer.rtt_ms);
-    if let Some(ms) = latest {
-        let st = if ms >= warn_rtt_threshold_ms(peer.is_campus) {
-            PeerVisualState::Warn
-        } else {
-            PeerVisualState::Live
-        };
-        return (st, Some(ms));
-    }
-    let net = &app.snapshot.network;
-    let unrouted = (peer.is_campus && net.underlay.mode == "off-campus")
-        || (peer.route_kind == "wg0" && !net.wg.as_ref().is_some_and(|w| w.active))
-        || (peer.probe_ip.is_none() && peer.route_kind != "ssh-tunnel");
-    if unrouted {
-        return (PeerVisualState::Unrouted, None);
-    }
-    if peer.route_kind == "ssh-tunnel" {
-        let campus_up = net.underlay.mode != "off-campus" && net.underlay.mode != "offline";
-        return (
-            if campus_up {
-                PeerVisualState::Live
-            } else {
-                PeerVisualState::Unrouted
-            },
-            None,
-        );
-    }
-    let has_samples = app
-        .latency_history
-        .get(&peer.name)
-        .is_some_and(|s| !s.samples.is_empty());
-    if has_samples {
-        (PeerVisualState::Unreachable, None)
-    } else {
-        (PeerVisualState::Pending, None)
-    }
-}
-
 fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     app.topology_rect = area;
     if area.width == 0 || area.height == 0 {
         return;
     }
     let p = ctx.p;
-    let g = app.glyphs;
-    let net = &app.snapshot.network;
     let inner = inset_horizontal(area, 1, 1);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
 
     let (hdr, body) = split_pane_header(inner);
-    let title = match (app.topology_view, app.mask_ips) {
+    let view = app.topology.view(app.topology_view, body);
+    let title = match (view, app.mask_ips) {
         (TopologyView::Layered, true) => "NETWORK TOPOLOGY · GLOBAL · MASKED",
         (TopologyView::Layered, false) => "NETWORK TOPOLOGY · GLOBAL",
         (TopologyView::Local, true) => "NETWORK TOPOLOGY · LOCAL · MASKED",
         (TopologyView::Local, false) => "NETWORK TOPOLOGY · LOCAL",
     };
-    let view_hint = match app.topology_view {
+    let view_hint = match view {
         TopologyView::Layered => "[v] local routes",
         TopologyView::Local => "[v] global map",
     };
@@ -2200,959 +2139,8 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
     };
     render_pane_header(frame, ctx, hdr, title, &right_hint, true);
 
-    if body.width < 12 || body.height == 0 {
-        return;
-    }
-
-    let selected = app.network_items.get(app.network_idx);
-    let sel_local = matches!(selected, Some(NetworkItemKind::LocalHost));
-    let sel_vpn = matches!(selected, Some(NetworkItemKind::Vpn));
-    let sel_wg = matches!(selected, Some(NetworkItemKind::Wg));
-    let sel_tunnel = matches!(selected, Some(NetworkItemKind::Tunnel));
-    let sel_alma = matches!(selected, Some(NetworkItemKind::Alma));
-    let sel_peer = |name: &str| matches!(selected, Some(NetworkItemKind::Peer(n)) if n == name);
-
-    let machine = if net.machine.is_empty() {
-        app.snapshot
-            .report
-            .checks
-            .chezmoi
-            .machine
-            .as_deref()
-            .unwrap_or("host")
-    } else {
-        net.machine.as_str()
-    };
-
-    let vpn_entry = net.vpn.as_ref().and_then(|v| v.entries.first());
-    let vpn_state = vpn_entry.map(|e| e.state.as_str()).unwrap_or("off");
-    let vpn_degraded = vpn_entry.is_some_and(|e| {
-        e.state == "on" && e.transport.as_deref() == Some("tls")
-            || matches!(e.state.as_str(), "stalled" | "needs-auth")
-    });
-    let wg_active = net.wg.as_ref().is_some_and(|w| w.active);
-    let tunnel_active = net
-        .tunnel
-        .as_ref()
-        .is_some_and(|t| t.entries.iter().any(|e| e.active))
-        || (machine == "laptop"
-            && net
-                .peers
-                .iter()
-                .any(|pr| pr.name == "workstation" && pr.route_kind == "ssh-tunnel")
-            && matches!(vpn_state, "on" | "standby"));
-
-    let on_campus_host = matches!(machine, "workstation" | "imrl" | "sicc");
-    let vpn_active = machine == "laptop" && vpn_state == "on";
-    let laptop_on_campus = machine == "laptop" && vpn_state == "standby";
-    let campus_active = on_campus_host || vpn_active || laptop_on_campus;
-    let alma_ready = net
-        .alma
-        .as_ref()
-        .is_some_and(|a| matches!(a.state.as_str(), "on" | "standby"));
-    let alma_warn = net
-        .alma
-        .as_ref()
-        .is_some_and(|a| matches!(a.state.as_str(), "starting" | "degraded" | "unpaired"));
-    let find_alma_prov_state = |host: &str| -> Option<&str> {
-        let a = net.alma.as_ref()?;
-        if let Some(pr) = a.providers.iter().find(|pr| pr.machine == host) {
-            return Some(pr.state.as_str());
-        }
-        (machine == host).then_some(a.state.as_str())
-    };
-    let ws_prov_st = find_alma_prov_state("workstation");
-    let lap_prov_st = find_alma_prov_state("laptop");
-    let ws_ready = matches!(ws_prov_st, Some("on" | "standby"));
-    let ws_warn = matches!(ws_prov_st, Some("starting" | "degraded" | "unpaired"));
-    let lap_ready = matches!(lap_prov_st, Some("on" | "standby"));
-    let lap_warn = matches!(lap_prov_st, Some("starting" | "degraded" | "unpaired"));
-    let any_prov_ready = ws_ready
-        || lap_ready
-        || alma_ready
-        || net.alma.as_ref().is_some_and(|a| {
-            a.providers
-                .iter()
-                .any(|pr| matches!(pr.state.as_str(), "on" | "standby"))
-        });
-    let any_prov_warn = ws_warn
-        || lap_warn
-        || alma_warn
-        || net.alma.as_ref().is_some_and(|a| {
-            a.providers
-                .iter()
-                .any(|pr| matches!(pr.state.as_str(), "starting" | "degraded" | "unpaired"))
-        });
-    let any_prov_unpaired = matches!(ws_prov_st, Some("unpaired"))
-        || matches!(lap_prov_st, Some("unpaired"))
-        || net.alma.as_ref().is_some_and(|a| {
-            a.state == "unpaired" || a.providers.iter().any(|pr| pr.state == "unpaired")
-        });
-
-    let find_peer = |name: &str| net.peers.iter().find(|pr| pr.name == name);
-
-    // Compact summary fallback for narrow (<78 inner cols) or short (<7 body rows) panes.
-    if body.width < 78 || body.height < 7 {
-        let mut row0: Vec<Span<'static>> = vec![Span::styled(
-            format!("{} {machine}", g.star),
-            Style::default()
-                .fg(if sel_local { p.primary } else { p.fg_bright })
-                .add_modifier(Modifier::BOLD),
-        )];
-        for peer in net.peers.iter().take(4) {
-            let (st, rtt) = classify_peer_visual(app, peer);
-            let is_s = sel_peer(&peer.name);
-            let (dot, col) = match st {
-                PeerVisualState::Live => (g.on, p.ok),
-                PeerVisualState::Warn => (g.on, p.warn),
-                PeerVisualState::Unreachable => (g.warn, p.warn),
-                PeerVisualState::Unrouted | PeerVisualState::Pending => (g.off, p.border),
-            };
-            row0.push(Span::styled("  ", Style::default().fg(p.border)));
-            let label = match rtt {
-                Some(ms) => format!("{dot} {} {}", peer.name, format_ms(ms)),
-                None => format!("{dot} {}", peer.name),
-            };
-            row0.push(Span::styled(
-                label,
-                Style::default()
-                    .fg(if is_s { p.primary } else { col })
-                    .add_modifier(if is_s { Modifier::BOLD } else { Modifier::empty() }),
-            ));
-        }
-        let mut compact = vec![Line::from(row0)];
-        if body.height >= 2 {
-            let mut active_channels: Vec<&str> = Vec::new();
-            if vpn_active {
-                active_channels.push("um vpn");
-            } else if campus_active {
-                active_channels.push("campus lan");
-            }
-            if wg_active {
-                active_channels.push("imrl mesh");
-            }
-            if tunnel_active {
-                active_channels.push("ssh tunnel");
-            }
-            if any_prov_ready {
-                active_channels.push("alma relay");
-            }
-            if !active_channels.is_empty() {
-                compact.push(Line::from(Span::styled(
-                    format!("  {}", active_channels.join(" · ")),
-                    Style::default().fg(p.fg),
-                )));
-            }
-        }
-        frame.render_widget(Paragraph::new(compact).style(ctx.base_style()), body);
-        return;
-    }
-
-    // Dual-view 7-row Network Topology canvas:
-    //   - TopologyView::Layered (Plan B): planar 3-column fleet map with zero crossed edges
-    //       Col 1 (Edge/Mobile): iPhone · Alma / vps
-    //       Col 2 (Personal):    workstation / laptop
-    //       Col 3 (Campus/Hub):  imrl / sicc
-    //   - TopologyView::Local (Plan A): ego-centric active route table from ★ <this-host>
-    let wide = body.width >= 96;
-    let alma_rtt = net
-        .alma
-        .as_ref()
-        .filter(|a| a.active)
-        .and_then(|a| {
-            app.latency_history
-                .get("alma-relay")
-                .and_then(|s| s.stats().latest_ms)
-                .or(a.rtt_ms)
-        });
-
-    let all_clients: Vec<&crate::alma::AlmaClientDevice> = net
-        .alma
-        .as_ref()
-        .map(|a| a.clients.iter().collect())
-        .unwrap_or_default();
-    let live_clients: Vec<&crate::alma::AlmaClientDevice> = all_clients
-        .iter()
-        .copied()
-        .filter(|c| c.connected)
-        .collect();
-
-    let max_name_w = if wide { 14usize } else { 12usize };
-    let (alma_dot, alma_col, alma_name, alma_r) = if !live_clients.is_empty() {
-        let first = mask_client_device_name(&live_clients[0].name, 0, app.mask_ips);
-        let label = if live_clients.len() > 1 {
-            let suffix = format!(" +{}", live_clients.len() - 1);
-            let max_first = max_name_w.saturating_sub(display_width(&suffix));
-            format!("{}{suffix}", truncate_to_width(&first, max_first))
-        } else {
-            truncate_to_width(&first, max_name_w)
-        };
-        (
-            g.on,
-            p.ok,
-            label,
-            alma_rtt.map(format_ms).unwrap_or_default(),
-        )
-    } else if any_prov_ready {
-        let label = if let Some(first) = all_clients.first() {
-            truncate_to_width(
-                &mask_client_device_name(&first.name, 0, app.mask_ips),
-                max_name_w,
-            )
-        } else {
-            "ios · standby".to_string()
-        };
-        (
-            g.ok,
-            p.info,
-            label,
-            alma_rtt.map(format_ms).unwrap_or_else(|| "idle".to_string()),
-        )
-    } else if any_prov_warn {
-        let label = if any_prov_unpaired {
-            "alma · unpaired".to_string()
-        } else {
-            "ios · alma".to_string()
-        };
-        (g.warn, p.warn, label, String::new())
-    } else {
-        (g.off, p.border, "ios · alma".to_string(), String::new())
-    };
-    let alma_bc = if sel_alma { p.primary } else { alma_col };
-    let alma_tc = if sel_alma {
-        p.primary
-    } else if !live_clients.is_empty() || any_prov_ready || any_prov_warn {
-        p.fg_bright
-    } else {
-        p.fg
-    };
-    let alma_l = format!("{alma_dot} {alma_name}");
-
-    if app.topology_view == TopologyView::Local {
-        let total_w = body.width as usize;
-        let ego_w = if wide { 24 } else { 20 };
-        let trunk_len = 3usize;
-        let spine_col = ego_w + trunk_len;
-        let right_w = total_w.saturating_sub(spine_col + 1);
-        let route_w = if wide { 24 } else { 18 }.min(right_w.saturating_sub(12));
-        let rtt_w = 8usize;
-        let target_w = right_w.saturating_sub(route_w + rtt_w + 1);
-
-        let ego_bcol = if sel_local { p.primary } else { p.accent };
-        let ego_bst = Style::default()
-            .fg(ego_bcol)
-            .add_modifier(if sel_local { Modifier::BOLD } else { Modifier::empty() });
-
-        let host_role = if machine == "workstation" {
-            "always-on"
-        } else if machine == "laptop" {
-            "on-demand"
-        } else if machine == "imrl"
-            && net.wg_topology.as_ref().is_some_and(|t| t.hub == "imrl")
-        {
-            "mesh hub"
-        } else {
-            "host"
-        };
-        let underlay_short = match net.underlay.mode.as_str() {
-            "campus-lan" => "campus",
-            "vpn" => "um vpn",
-            "off-campus" => "off-campus",
-            "offline" => "offline",
-            other if !other.is_empty() => other,
-            _ => "local",
-        };
-        let ego_meta = format!("{host_role} · {underlay_short}");
-        let ego_addr = if wg_active {
-            if let Some(ip) = net
-                .wg
-                .as_ref()
-                .and_then(|w| w.address.as_deref())
-                .or_else(|| {
-                    net.wg_topology
-                        .as_ref()
-                        .and_then(|t| t.peers.get(machine))
-                        .map(|wp| wp.ip.as_str())
-                })
-            {
-                format!("wg0 {}", ip.split('/').next().unwrap_or(ip))
-            } else {
-                "wg0 active".to_string()
-            }
-        } else if let Some(iface) = net
-            .underlay
-            .default_iface
-            .as_deref()
-            .and_then(|d| net.underlay.interfaces.iter().find(|i| i.name == d))
-            .or_else(|| {
-                net.underlay
-                    .interfaces
-                    .iter()
-                    .find(|i| i.up && i.ipv4.is_some())
-            })
-        {
-            match iface.ipv4.as_deref() {
-                Some(ip) => format!("{} {}", iface.name, mask_sensitive_addr(ip, app.mask_ips)),
-                None => iface.name.clone(),
-            }
-        } else {
-            "no active ipv4".to_string()
-        };
-
-        let render_ego_row = |row: usize| -> Vec<Span<'static>> {
-            let inner_w = ego_w.saturating_sub(2);
-            match row {
-                1 => vec![Span::styled(format!("╭{}╮", "─".repeat(inner_w)), ego_bst)],
-                2 => {
-                    let lbl = truncate_to_width(&format!(" {} {machine}", g.star), inner_w);
-                    vec![
-                        Span::styled("│", ego_bst),
-                        Span::styled(
-                            pad_to_width(&lbl, inner_w),
-                            Style::default()
-                                .fg(if sel_local { p.primary } else { p.fg_bright })
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled("│", ego_bst),
-                    ]
-                }
-                3 => {
-                    let lbl = truncate_to_width(&format!("   {ego_meta}"), inner_w);
-                    vec![
-                        Span::styled("│", ego_bst),
-                        Span::styled(pad_to_width(&lbl, inner_w), Style::default().fg(p.fg)),
-                        Span::styled("│", ego_bst),
-                    ]
-                }
-                4 => {
-                    let lbl = truncate_to_width(&format!("   {ego_addr}"), inner_w);
-                    vec![
-                        Span::styled("│", ego_bst),
-                        Span::styled(
-                            pad_to_width(&lbl, inner_w),
-                            Style::default().fg(if wg_active { p.ok } else { p.info }),
-                        ),
-                        Span::styled("│", ego_bst),
-                    ]
-                }
-                5 => vec![Span::styled(format!("╰{}╯", "─".repeat(inner_w)), ego_bst)],
-                _ => vec![Span::raw(" ".repeat(ego_w))],
-            }
-        };
-
-        struct LocalBranch {
-            route_lbl: String,
-            inbound: bool,
-            active: bool,
-            edge_col: Color,
-            target_lbl: String,
-            target_col: Color,
-            rtt_lbl: String,
-            rtt_col: Color,
-            bold: bool,
-        }
-
-        let mut branches: Vec<LocalBranch> = Vec::with_capacity(5);
-        if net.alma.is_some() {
-            let remote_host = (!alma_ready && any_prov_ready).then(|| {
-                net.alma
-                    .as_ref()
-                    .and_then(|a| {
-                        a.providers
-                            .iter()
-                            .find(|pr| !pr.is_local && matches!(pr.state.as_str(), "on" | "standby"))
-                            .map(|pr| pr.machine.as_str())
-                    })
-                    .unwrap_or("peer")
-            });
-            let route_lbl = if let Some(rh) = remote_host {
-                format!("alma via {rh}")
-            } else if !live_clients.is_empty() {
-                "alma relay".to_string()
-            } else if any_prov_ready {
-                "alma standby".to_string()
-            } else if any_prov_unpaired {
-                "alma unpaired".to_string()
-            } else {
-                "alma off".to_string()
-            };
-            let active = !live_clients.is_empty() || any_prov_ready;
-            let edge_col = if sel_alma {
-                p.primary
-            } else if !live_clients.is_empty() {
-                p.ok
-            } else if any_prov_ready {
-                p.info
-            } else if any_prov_warn {
-                p.warn
-            } else {
-                p.border
-            };
-            branches.push(LocalBranch {
-                route_lbl,
-                inbound: true,
-                active,
-                edge_col,
-                target_lbl: alma_l.clone(),
-                target_col: alma_tc,
-                rtt_lbl: alma_r.clone(),
-                rtt_col: edge_col,
-                bold: sel_alma,
-            });
-        }
-
-        let peer_limit = 5usize.saturating_sub(branches.len());
-        for peer in net.peers.iter().take(peer_limit) {
-            let (st, rtt) = classify_peer_visual(app, peer);
-            let route_lbl = match peer.route_kind.as_str() {
-                "wg0" => {
-                    if wide {
-                        "imrl mesh (wg0)"
-                    } else {
-                        "imrl mesh"
-                    }
-                }
-                "ssh-tunnel" => "ssh tunnel",
-                "vpn0" => "um vpn",
-                "campus-lan" => "campus lan",
-                "wan" => "direct",
-                _ => "unrouted",
-            }
-            .to_string();
-            let is_sel_branch = sel_peer(&peer.name)
-                || (sel_wg && peer.route_kind == "wg0")
-                || (sel_vpn && peer.route_kind == "vpn0")
-                || (sel_tunnel && peer.route_kind == "ssh-tunnel");
-            let (dot, base_col, active) = match st {
-                PeerVisualState::Live => (g.on, p.ok, true),
-                PeerVisualState::Warn => (g.on, p.warn, true),
-                PeerVisualState::Unreachable => (g.warn, p.warn, false),
-                PeerVisualState::Unrouted | PeerVisualState::Pending => (g.off, p.border, false),
-            };
-            let edge_col = if is_sel_branch { p.primary } else { base_col };
-            let mut badges = String::new();
-            if matches!(peer.mux_state, MuxState::Alive { .. }) {
-                badges.push_str(" · mux");
-            }
-            if !peer.mosh_pids.is_empty() {
-                badges.push_str(" · mosh");
-            }
-            let target_lbl = format!("{dot} {}{badges}", peer.name);
-            let target_col = if is_sel_branch {
-                p.primary
-            } else if active {
-                p.fg_bright
-            } else {
-                p.fg
-            };
-            branches.push(LocalBranch {
-                route_lbl,
-                inbound: false,
-                active,
-                edge_col,
-                target_lbl,
-                target_col,
-                rtt_lbl: rtt.map(format_ms).unwrap_or_default(),
-                rtt_col: edge_col,
-                bold: is_sel_branch,
-            });
-        }
-
-        let branch_rows: Vec<usize> = match branches.len() {
-            0 => Vec::new(),
-            1 => vec![3],
-            2 => vec![2, 4],
-            3 => vec![2, 3, 4],
-            4 => vec![1, 2, 3, 4],
-            _ => vec![1, 2, 3, 4, 5],
-        };
-        let min_br = branch_rows.first().copied().unwrap_or(3);
-        let max_br = branch_rows.last().copied().unwrap_or(3);
-        let any_active_branch = branches.iter().any(|b| b.active);
-        let spine_st = Style::default().fg(if sel_local {
-            p.primary
-        } else if any_active_branch {
-            p.accent
-        } else {
-            p.border
-        });
-
-        let mut lines: Vec<Line<'static>> = Vec::with_capacity(7);
-        for row in 0..6 {
-            let mut spans = render_ego_row(row);
-            if branches.is_empty() {
-                if row == 3 {
-                    spans.push(Span::styled("   no configured peers", Style::default().fg(p.fg)));
-                }
-                lines.push(Line::from(spans));
-                continue;
-            }
-            if row == 3 {
-                spans.push(Span::styled(
-                    if any_active_branch { "━━━" } else { "───" },
-                    spine_st,
-                ));
-            } else {
-                spans.push(Span::raw(" ".repeat(trunk_len)));
-            }
-            let br_idx = branch_rows.iter().position(|&r| r == row);
-            let junction = if row == 3 {
-                let above = min_br < 3;
-                let below = max_br > 3;
-                match (above, below, br_idx.is_some()) {
-                    (true, true, true) => '╋',
-                    (true, true, false) => '┫',
-                    (true, false, true) => '┻',
-                    (true, false, false) => '┛',
-                    (false, true, true) => '┳',
-                    (false, true, false) => '┓',
-                    (false, false, _) => '━',
-                }
-            } else if row < min_br || row > max_br {
-                ' '
-            } else if row == min_br && row < 3 {
-                '╭'
-            } else if row == max_br && row > 3 {
-                '╰'
-            } else if br_idx.is_some() {
-                '├'
-            } else {
-                '│'
-            };
-            spans.push(Span::styled(junction.to_string(), spine_st));
-
-            if let Some(idx) = br_idx {
-                let b = &branches[idx];
-                let est = Style::default()
-                    .fg(b.edge_col)
-                    .add_modifier(if b.bold { Modifier::BOLD } else { Modifier::empty() });
-                let ch = if b.active { '━' } else { '╌' };
-                let edge_str = if b.inbound {
-                    let lbl = truncate_to_width(&b.route_lbl, route_w.saturating_sub(5));
-                    let lw = display_width(&lbl);
-                    let tail = route_w.saturating_sub(lw + 5);
-                    format!("◀{ch} {lbl} {} ", ch.to_string().repeat(tail.max(1)))
-                } else {
-                    let lbl = truncate_to_width(&b.route_lbl, route_w.saturating_sub(5));
-                    let lw = display_width(&lbl);
-                    let tail = route_w.saturating_sub(lw + 5);
-                    format!("{ch} {lbl} {}▶ ", ch.to_string().repeat(tail.max(1)))
-                };
-                spans.push(Span::styled(pad_to_width(&edge_str, route_w), est));
-                let tst = Style::default()
-                    .fg(b.target_col)
-                    .add_modifier(if b.bold { Modifier::BOLD } else { Modifier::empty() });
-                let target_txt = pad_to_width(&truncate_to_width(&b.target_lbl, target_w), target_w);
-                spans.push(Span::styled(target_txt, tst));
-                if !b.rtt_lbl.is_empty() && rtt_w > 0 {
-                    let rw = display_width(&b.rtt_lbl);
-                    let lpad = rtt_w.saturating_sub(rw);
-                    spans.push(Span::raw(" ".repeat(lpad)));
-                    spans.push(Span::styled(b.rtt_lbl.clone(), Style::default().fg(b.rtt_col)));
-                }
-            }
-            lines.push(Line::from(spans));
-        }
-
-        // Row 6: concise local underlay strip.
-        let egress_str = match net.underlay.default_iface.as_deref() {
-            Some(name) => {
-                let ip_part = net
-                    .underlay
-                    .interfaces
-                    .iter()
-                    .find(|i| i.name == name)
-                    .and_then(|i| i.ipv4.as_deref())
-                    .map(|ip| format!(" ({})", mask_sensitive_addr(ip, app.mask_ips)))
-                    .unwrap_or_default();
-                format!("{name}{ip_part}")
-            }
-            None => "none".to_string(),
-        };
-        let alive_mux = net
-            .peers
-            .iter()
-            .filter(|pr| matches!(pr.mux_state, MuxState::Alive { .. }))
-            .count();
-        let summary = format!(
-            "  egress: {egress_str} · underlay: {} · mux: {alive_mux} active",
-            if net.underlay.mode.is_empty() {
-                "unknown"
-            } else {
-                net.underlay.mode.as_str()
-            }
-        );
-        lines.push(Line::from(Span::styled(
-            truncate_to_width(&summary, total_w),
-            Style::default().fg(p.fg),
-        )));
-        frame.render_widget(Paragraph::new(lines).style(ctx.base_style()), body);
-        return;
-    }
-
-    // Plan B (`TopologyView::Layered`): Planar 3-Column Layered Global Architecture Map (7 rows, zero crossings).
-    //   Col 1 (Mobile & Public Edge): iPhone · Alma (top), vps (bottom)
-    //   Col 2 (Personal Compute):     workstation (top),   laptop (bottom)
-    //   Col 3 (IMRL Hub & Campus):    imrl (top),          sicc (bottom)
-    let (w1, e1, w2, e2, w3): (usize, usize, usize, usize, usize) = if wide {
-        (20, 17, 20, 17, 20)
-    } else {
-        (16, 14, 16, 14, 16)
-    };
-    let stem1 = w1 / 2;
-    let stem2 = w1 + e1 + w2 / 2;
-    let tee2_off = e2 - 4;
-    let tee2_col = w1 + e1 + w2 + tee2_off;
-    let stem3 = w1 + e1 + w2 + e2 + w3 / 2;
-
-    let node_visual = |name: &str| -> (String, String, Color, Color, bool) {
-        let is_cur = name == machine;
-        let is_sel = (is_cur && sel_local) || sel_peer(name);
-        if is_cur {
-            let bcol = if is_sel { p.primary } else { p.accent };
-            return (
-                format!("{} {name}", g.star),
-                String::new(),
-                bcol,
-                p.fg_bright,
-                is_sel,
-            );
-        }
-        if let Some(peer) = find_peer(name) {
-            let (st, rtt) = classify_peer_visual(app, peer);
-            let (dot, col, rtt_str) = match st {
-                PeerVisualState::Live => (g.on, p.ok, rtt.map(format_ms).unwrap_or_default()),
-                PeerVisualState::Warn => (g.on, p.warn, rtt.map(format_ms).unwrap_or_default()),
-                PeerVisualState::Unreachable => (g.warn, p.warn, String::new()),
-                PeerVisualState::Unrouted | PeerVisualState::Pending => {
-                    (g.off, p.border, String::new())
-                }
-            };
-            let bcol = if is_sel { p.primary } else { col };
-            let tcol = if is_sel {
-                p.primary
-            } else if matches!(st, PeerVisualState::Unrouted | PeerVisualState::Pending) {
-                p.fg
-            } else {
-                p.fg_bright
-            };
-            (format!("{dot} {name}"), rtt_str, bcol, tcol, is_sel)
-        } else {
-            let bcol = if is_sel { p.primary } else { p.border };
-            (format!("{} {name}", g.off), String::new(), bcol, p.fg, is_sel)
-        }
-    };
-
-    let render_box_top = |w: usize, col: Color, bold: bool, top_conn: bool| -> Span<'static> {
-        let inner_w = w.saturating_sub(2);
-        let st = Style::default()
-            .fg(col)
-            .add_modifier(if bold { Modifier::BOLD } else { Modifier::empty() });
-        if top_conn {
-            let l = inner_w / 2;
-            let r = inner_w.saturating_sub(l + 1);
-            Span::styled(format!("╭{}┴{}╮", "─".repeat(l), "─".repeat(r)), st)
-        } else {
-            Span::styled(format!("╭{}╮", "─".repeat(inner_w)), st)
-        }
-    };
-    let render_box_bot = |w: usize, col: Color, bold: bool, bot_conn: bool| -> Span<'static> {
-        let inner_w = w.saturating_sub(2);
-        let st = Style::default()
-            .fg(col)
-            .add_modifier(if bold { Modifier::BOLD } else { Modifier::empty() });
-        if bot_conn {
-            let l = inner_w / 2;
-            let r = inner_w.saturating_sub(l + 1);
-            Span::styled(format!("╰{}┬{}╯", "─".repeat(l), "─".repeat(r)), st)
-        } else {
-            Span::styled(format!("╰{}╯", "─".repeat(inner_w)), st)
-        }
-    };
-    let render_box_mid = |w: usize, left_lbl: &str, right_lbl: &str, bcol: Color, tcol: Color, bold: bool| -> Vec<Span<'static>> {
-        let inner_w = w.saturating_sub(2);
-        let pad_sides = usize::from(wide);
-        let avail = inner_w.saturating_sub(pad_sides * 2);
-        let lw = display_width(left_lbl);
-        let rw = display_width(right_lbl);
-        let bst = Style::default()
-            .fg(bcol)
-            .add_modifier(if bold { Modifier::BOLD } else { Modifier::empty() });
-        let tst = Style::default()
-            .fg(tcol)
-            .add_modifier(if bold || left_lbl.starts_with(g.star) {
-                Modifier::BOLD
-            } else {
-                Modifier::empty()
-            });
-        let rtt_st = Style::default().fg(bcol);
-        let side = " ".repeat(pad_sides);
-
-        let mut spans = vec![Span::styled("│", bst), Span::raw(side.clone())];
-        if !right_lbl.is_empty() && lw + 1 + rw <= avail {
-            let gap = avail - lw - rw;
-            spans.push(Span::styled(left_lbl.to_string(), tst));
-            spans.push(Span::raw(" ".repeat(gap)));
-            spans.push(Span::styled(right_lbl.to_string(), rtt_st));
-        } else {
-            let body_txt = pad_to_width(left_lbl, avail);
-            spans.push(Span::styled(body_txt, tst));
-        }
-        spans.push(Span::raw(side));
-        spans.push(Span::styled("│", bst));
-        spans
-    };
-
-    let fill_labeled = |label: &str, width: usize, ch: char| -> String {
-        let trimmed = truncate_to_width(label, width.saturating_sub(2));
-        let lw = display_width(&trimmed);
-        if lw + 2 <= width {
-            let rem = width - lw - 2;
-            let l = rem / 2;
-            let r = rem - l;
-            format!(
-                "{} {trimmed} {}",
-                ch.to_string().repeat(l),
-                ch.to_string().repeat(r)
-            )
-        } else {
-            ch.to_string().repeat(width)
-        }
-    };
-
-    let (lap_l, lap_r, lap_bc, lap_tc, lap_b) = node_visual("laptop");
-    let (imrl_l, imrl_r, imrl_bc, imrl_tc, imrl_b) = node_visual("imrl");
-    let (ws_l, ws_r, ws_bc, ws_tc, ws_b) = node_visual("workstation");
-    let (sicc_l, sicc_r, sicc_bc, sicc_tc, sicc_b) = node_visual("sicc");
-    let (vps_l, vps_r, vps_bc, vps_tc, vps_b) = node_visual("vps");
-
-    let vpn_edge_active = vpn_active || laptop_on_campus;
-    let vpn_col = if sel_vpn {
-        p.primary
-    } else if vpn_degraded {
-        p.warn
-    } else if vpn_edge_active {
-        p.ok
-    } else {
-        p.border
-    };
-    let vpn_st = Style::default()
-        .fg(vpn_col)
-        .add_modifier(if sel_vpn { Modifier::BOLD } else { Modifier::empty() });
-
-    let campus_col = if campus_active { p.ok } else { p.border };
-    let campus_st = Style::default().fg(campus_col);
-
-    let wg_col = if sel_wg {
-        p.primary
-    } else if wg_active {
-        p.ok
-    } else {
-        p.border
-    };
-    let wg_st = Style::default()
-        .fg(wg_col)
-        .add_modifier(if sel_wg { Modifier::BOLD } else { Modifier::empty() });
-
-    let tun_col = if sel_tunnel {
-        p.primary
-    } else if tunnel_active {
-        p.info
-    } else {
-        p.border
-    };
-    let tun_st = Style::default()
-        .fg(tun_col)
-        .add_modifier(if sel_tunnel { Modifier::BOLD } else { Modifier::empty() });
-
-    let vps_live = find_peer("vps")
-        .is_some_and(|pr| matches!(classify_peer_visual(app, pr).0, PeerVisualState::Live | PeerVisualState::Warn));
-    let direct_active = vps_live || machine == "vps";
-    let direct_col = if vps_b {
-        p.primary
-    } else if direct_active {
-        p.ok
-    } else {
-        p.border
-    };
-    let direct_st = Style::default().fg(direct_col);
-
-    let ws_link = ws_ready || ws_warn || (!lap_ready && !lap_warn);
-    let lap_link = lap_ready || lap_warn || (sel_alma && machine == "laptop" && !ws_ready);
-    let ws_edge_col = if sel_alma && ws_link {
-        p.primary
-    } else if ws_ready {
-        if !live_clients.is_empty() { p.ok } else { p.info }
-    } else if ws_warn {
-        p.warn
-    } else {
-        p.border
-    };
-    let ws_edge_st = Style::default()
-        .fg(ws_edge_col)
-        .add_modifier(if sel_alma && ws_link { Modifier::BOLD } else { Modifier::empty() });
-    let lap_edge_col = if sel_alma && lap_link {
-        p.primary
-    } else if lap_ready {
-        if !live_clients.is_empty() { p.ok } else { p.info }
-    } else if lap_warn {
-        p.warn
-    } else {
-        p.border
-    };
-    let lap_edge_st = Style::default()
-        .fg(lap_edge_col)
-        .add_modifier(if sel_alma && lap_link { Modifier::BOLD } else { Modifier::empty() });
-
-    let ws_core_lbl = if wg_active {
-        "imrl mesh"
-    } else if tunnel_active {
-        "ssh tunnel"
-    } else {
-        "imrl mesh"
-    };
-    let ws_core_active = wg_active || tunnel_active;
-    let ws_core_ch = if ws_core_active { '━' } else { '╌' };
-    let ws_core_st = if sel_tunnel || (!wg_active && tunnel_active) {
-        tun_st
-    } else {
-        wg_st
-    };
-
-    let lap_uplink_lbl = if wg_active && machine == "laptop" {
-        "imrl mesh"
-    } else if vpn_active {
-        "um vpn"
-    } else if laptop_on_campus {
-        "campus lan"
-    } else if wg_active {
-        "imrl mesh"
-    } else {
-        "wg / vpn"
-    };
-    let lap_uplink_active = wg_active || vpn_edge_active;
-    let lap_up_ch = if lap_uplink_active { '━' } else { '╌' };
-    let lap_up_st = if sel_vpn || (vpn_edge_active && !wg_active) {
-        vpn_st
-    } else {
-        wg_st
-    };
-
-    let spine_active = ws_core_active || lap_uplink_active;
-    let spine_st = if sel_wg || wg_active {
-        wg_st
-    } else if sel_vpn || vpn_edge_active {
-        vpn_st
-    } else if sel_tunnel || tunnel_active {
-        tun_st
-    } else {
-        Style::default().fg(p.border)
-    };
-    let spine_v = if spine_active { "┃" } else { "╎" };
-    let tee_glyph = if spine_active { "┳━━▶" } else { "┬╌╌▶" };
-
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(7);
-
-    // R0: top borders of iPhone/Alma (Col 1), workstation (Col 2), imrl (Col 3)
-    lines.push(Line::from(vec![
-        render_box_top(w1, alma_bc, sel_alma, false),
-        Span::raw(" ".repeat(e1)),
-        render_box_top(w2, ws_bc, ws_b, false),
-        Span::raw(" ".repeat(e2)),
-        render_box_top(w3, imrl_bc, imrl_b, false),
-    ]));
-
-    // R1: [iPhone · Alma] ── alma relay ──▶ [workstation] ◀── imrl mesh ──┳━━▶ [imrl]
-    let ws_alma_ch = if ws_ready { '━' } else { '╌' };
-    let mut r1 = render_box_mid(w1, &alma_l, &alma_r, alma_bc, alma_tc, sel_alma);
-    r1.push(Span::styled(
-        format!("{}▶", fill_labeled("alma relay", e1.saturating_sub(1), ws_alma_ch)),
-        ws_edge_st,
-    ));
-    r1.extend(render_box_mid(w2, &ws_l, &ws_r, ws_bc, ws_tc, ws_b));
-    r1.push(Span::styled(
-        format!("◀{}", fill_labeled(ws_core_lbl, tee2_off.saturating_sub(1), ws_core_ch)),
-        ws_core_st,
-    ));
-    r1.push(Span::styled(tee_glyph, spine_st));
-    r1.extend(render_box_mid(w3, &imrl_l, &imrl_r, imrl_bc, imrl_tc, imrl_b));
-    lines.push(Line::from(r1));
-
-    // R2: bottom borders of iPhone/Alma (optional bot_conn), workstation, imrl (bot_conn) + vertical uplink spine
-    lines.push(Line::from(vec![
-        render_box_bot(w1, alma_bc, sel_alma, lap_link),
-        Span::raw(" ".repeat(e1)),
-        render_box_bot(w2, ws_bc, ws_b, false),
-        Span::raw(" ".repeat(tee2_off)),
-        Span::styled(spine_v, spine_st),
-        Span::raw("   "),
-        render_box_bot(w3, imrl_bc, imrl_b, true),
-    ]));
-
-    // R3: optional iPhone -> laptop Alma elbow + vertical IMRL uplink spine + vertical imrl -> sicc campus lan
-    let mut r3: Vec<Span<'static>> = Vec::new();
-    if lap_link {
-        let lap_ch = if lap_ready { '─' } else { '╌' };
-        let lap_lbl = if lap_ready { "alma relay" } else { "on-demand" };
-        r3.push(Span::raw(" ".repeat(stem1)));
-        r3.push(Span::styled(
-            format!("╰{}┐", fill_labeled(lap_lbl, stem2.saturating_sub(stem1 + 1), lap_ch)),
-            lap_edge_st,
-        ));
-        if tee2_col > stem2 + 1 {
-            r3.push(Span::raw(" ".repeat(tee2_col - (stem2 + 1))));
-        }
-    } else {
-        r3.push(Span::raw(" ".repeat(tee2_col)));
-    }
-    r3.push(Span::styled(spine_v, spine_st));
-    if stem3 > tee2_col + 1 {
-        r3.push(Span::raw(" ".repeat(stem3 - (tee2_col + 1))));
-    }
-    let campus_pipe = if campus_active { "│" } else { "╎" };
-    let campus_tail = truncate_to_width(" campus lan", (body.width as usize).saturating_sub(stem3 + 1));
-    r3.push(Span::styled(format!("{campus_pipe}{campus_tail}"), campus_st));
-    lines.push(Line::from(r3));
-
-    // R4: top borders of vps (Col 1), laptop (Col 2, optional top_conn), sicc (Col 3, top_conn) + vertical spine
-    lines.push(Line::from(vec![
-        render_box_top(w1, vps_bc, vps_b, false),
-        Span::raw(" ".repeat(e1)),
-        render_box_top(w2, lap_bc, lap_b, lap_link),
-        Span::raw(" ".repeat(tee2_off)),
-        Span::styled(spine_v, spine_st),
-        Span::raw("   "),
-        render_box_top(w3, sicc_bc, sicc_b, true),
-    ]));
-
-    // R5: [vps] ◀── direct ──▶ [laptop] ── imrl mesh / um vpn ──┛   [sicc]
-    let direct_ch = if direct_active { '━' } else { '╌' };
-    let elbow = if lap_uplink_active { "┛" } else { "┘" };
-    let mut r5 = render_box_mid(w1, &vps_l, &vps_r, vps_bc, vps_tc, vps_b);
-    r5.push(Span::styled(
-        format!("◀{}▶", fill_labeled("direct", e1.saturating_sub(2), direct_ch)),
-        direct_st,
-    ));
-    r5.extend(render_box_mid(w2, &lap_l, &lap_r, lap_bc, lap_tc, lap_b));
-    r5.push(Span::styled(
-        format!("{}{elbow}   ", fill_labeled(lap_uplink_lbl, tee2_off, lap_up_ch)),
-        lap_up_st,
-    ));
-    r5.extend(render_box_mid(w3, &sicc_l, &sicc_r, sicc_bc, sicc_tc, sicc_b));
-    lines.push(Line::from(r5));
-
-    // R6: bottom borders of vps, laptop, sicc
-    lines.push(Line::from(vec![
-        render_box_bot(w1, vps_bc, vps_b, false),
-        Span::raw(" ".repeat(e1)),
-        render_box_bot(w2, lap_bc, lap_b, false),
-        Span::raw(" ".repeat(e2)),
-        render_box_bot(w3, sicc_bc, sicc_b, false),
-    ]));
-
-    frame.render_widget(Paragraph::new(lines).style(ctx.base_style()), body);
+    app.topology.draw(frame.buffer_mut(), body, app, p, view);
 }
-
 fn push_latency_block(
     lines: &mut Vec<Line<'static>>,
     title: &str,
@@ -3238,7 +2226,7 @@ fn push_interface_block(
     let ip_str = iface
         .ipv4
         .as_deref()
-        .map(|ip| mask_sensitive_addr(ip, mask_ips))
+        .map(|ip| private(ip, mask_ips))
         .unwrap_or_else(|| "no ipv4".to_string());
     let mtu_str = iface.mtu.map(|m| format!(" · MTU {m}")).unwrap_or_default();
     let st_col = if iface.up { p.ok } else { p.border };
@@ -3249,7 +2237,9 @@ fn push_interface_block(
         ),
         Span::styled(
             iface.name.clone(),
-            Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(p.fg_bright)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!(" ({})  {ip_str}{mtu_str}", iface.kind),
@@ -3294,7 +2284,7 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(9),
+                Constraint::Length(app.topology.height(area, app.topology_view)),
                 Constraint::Length(1),
                 Constraint::Min(0),
             ])
@@ -3302,8 +2292,11 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
         render_topology_canvas(frame, app, ctx, rows[0]);
         let rule = "─".repeat(rows[1].width as usize);
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(rule, Style::default().fg(p.border))))
-                .style(ctx.base_style()),
+            Paragraph::new(Line::from(Span::styled(
+                rule,
+                Style::default().fg(p.border),
+            )))
+            .style(ctx.base_style()),
             rows[1],
         );
         rows[2]
@@ -3319,8 +2312,11 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
         render_topology_canvas(frame, app, ctx, rows[0]);
         let rule = "─".repeat(rows[1].width as usize);
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(rule, Style::default().fg(p.border))))
-                .style(ctx.base_style()),
+            Paragraph::new(Line::from(Span::styled(
+                rule,
+                Style::default().fg(p.border),
+            )))
+            .style(ctx.base_style()),
             rows[1],
         );
         rows[2]
@@ -3501,285 +2497,23 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                     _ => ("online", p.ok),
                 };
                 (
-                    app.glyphs.star,
+                    "◉",
                     c,
                     st_lbl.to_string(),
                     machine.to_string(),
                     rate_txt,
                 )
             }
-            NetworkItemKind::Vpn => {
-                let v = net.vpn.as_ref().expect("vpn present");
-                let first = v.entries.first();
-                let title_name = first
-                    .map(|e| e.name.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("University of Macau")
-                    .to_string();
-                let st = first.map(|e| e.state.as_str()).unwrap_or("off");
-                let tr = first.and_then(|e| e.transport.as_deref());
-                let rtt = first.and_then(|e| e.rtt_ms);
-                let (ic, c, lbl, sub) = if !v.openconnect_plugin {
-                    (
-                        app.glyphs.warn,
-                        p.warn,
-                        "missing".to_string(),
-                        "ssl vpn · plugin unavailable".to_string(),
-                    )
-                } else {
-                    match st {
-                        "on" => {
-                            let degraded = tr == Some("tls");
-                            let rtt_lbl = rtt
-                                .map(|ms| format!("{ms}ms"))
-                                .unwrap_or_else(|| "on".to_string());
-                            let sub_txt = if degraded {
-                                "ssl vpn · connected · tls".to_string()
-                            } else {
-                                "ssl vpn · connected".to_string()
-                            };
-                            (
-                                app.glyphs.on,
-                                if degraded { p.warn } else { p.ok },
-                                rtt_lbl,
-                                sub_txt,
-                            )
-                        }
-                        "standby" => (
-                            app.glyphs.ok,
-                            p.info,
-                            "standby".to_string(),
-                            "ssl vpn · on campus lan".to_string(),
-                        ),
-                        "connecting" | "needs-auth" | "stalled" => {
-                            (app.glyphs.warn, p.warn, st.to_string(), "ssl vpn".to_string())
-                        }
-                        _ => (app.glyphs.off, p.border, String::new(), "ssl vpn".to_string()),
-                    }
-                };
-                (ic, c, lbl, title_name, sub)
-            }
-            NetworkItemKind::Wg => {
-                let w = net.wg.as_ref().expect("wg present");
-                let (ic, c, lbl, sub) = match w.state.as_str() {
-                    "on" => (
-                        app.glyphs.on,
-                        p.ok,
-                        "on".to_string(),
-                        if w.role.as_deref() == Some("hub") {
-                            "wireguard · hub".to_string()
-                        } else {
-                            "wireguard · active".to_string()
-                        },
-                    ),
-                    "standby" => (
-                        app.glyphs.ok,
-                        p.info,
-                        "standby".to_string(),
-                        "wireguard · ready on campus".to_string(),
-                    ),
-                    "warn" => (
-                        app.glyphs.warn,
-                        p.warn,
-                        "degraded".to_string(),
-                        "wireguard · degraded".to_string(),
-                    ),
-                    "uninitialized" => (
-                        app.glyphs.off,
-                        p.border,
-                        "setup needed".to_string(),
-                        "wireguard · setup needed".to_string(),
-                    ),
-                    _ => (app.glyphs.off, p.border, String::new(), "wireguard".to_string()),
-                };
-                (ic, c, lbl, net.wg_name().to_string(), sub)
-            }
-            NetworkItemKind::Tunnel => {
-                let t = net.tunnel.as_ref().expect("tunnel present");
-                let all_active = !t.entries.is_empty() && t.entries.iter().all(|e| e.active);
-                let any_running = t
-                    .entries
-                    .iter()
-                    .any(|e| tunnel_is_running_or_retrying(&e.service_state));
-                let (ic, c, lbl) = if !t.template_present {
-                    (app.glyphs.warn, p.warn, "missing")
-                } else if all_active {
-                    (app.glyphs.on, p.ok, "on")
-                } else if any_running {
-                    (app.glyphs.warn, p.warn, "retrying")
-                } else {
-                    (app.glyphs.off, p.border, "")
-                };
-                let targets = t
-                    .entries
-                    .iter()
-                    .map(|e| format!("via {}", e.target))
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                let sub = if targets.is_empty() {
-                    "reverse tunnel".to_string()
-                } else {
-                    format!("reverse · {targets}")
-                };
-                (ic, c, lbl.to_string(), "SSH Tunnel".to_string(), sub)
-            }
-            NetworkItemKind::Alma => {
-                let a = net.alma.as_ref().expect("alma present");
-                let rtt = app
-                    .latency_history
-                    .get("alma-relay")
-                    .and_then(|s| s.stats().latest_ms)
-                    .or(a.rtt_ms);
-                let live_first = a
-                    .clients
-                    .iter()
-                    .enumerate()
-                    .find(|(_, c)| c.connected)
-                    .map(|(i, c)| mask_client_device_name(&c.name, i, app.mask_ips));
-                let active_hosts: Vec<&str> = a
-                    .providers
-                    .iter()
-                    .filter(|pr| matches!(pr.state.as_str(), "on" | "standby"))
-                    .map(|pr| match pr.machine.as_str() {
-                        "workstation" => "ws",
-                        "laptop" => "lap",
-                        other => other,
-                    })
-                    .collect();
-                let remote_active_hosts: Vec<&str> = a
-                    .providers
-                    .iter()
-                    .filter(|pr| !pr.is_local && matches!(pr.state.as_str(), "on" | "standby"))
-                    .map(|pr| match pr.machine.as_str() {
-                        "workstation" => "ws",
-                        "laptop" => "lap",
-                        other => other,
-                    })
-                    .collect();
-                let remote_on = a
-                    .providers
-                    .iter()
-                    .any(|pr| !pr.is_local && pr.state == "on");
-                let host_tag = if active_hosts.is_empty() {
-                    a.role.clone()
-                } else {
-                    active_hosts.join("+")
-                };
-                let (ic, c, lbl, sub) = match a.state.as_str() {
-                    "on" => (
-                        app.glyphs.on,
-                        p.ok,
-                        rtt.map(format_ms).unwrap_or_else(|| "on".to_string()),
-                        match live_first {
-                            Some(name) => format!("{host_tag} · {name}"),
-                            None => format!("{host_tag} · herdr bridge"),
-                        },
-                    ),
-                    "standby" if remote_on || live_first.is_some() => {
-                        let remote_tag = if remote_active_hosts.is_empty() {
-                            host_tag.clone()
-                        } else {
-                            remote_active_hosts.join("+")
-                        };
-                        let badge = if remote_active_hosts.is_empty() {
-                            rtt.map(format_ms).unwrap_or_else(|| "on".to_string())
-                        } else {
-                            format!("{remote_tag}:on")
-                        };
-                        (
-                            app.glyphs.on,
-                            p.ok,
-                            badge,
-                            match live_first {
-                                Some(name) => format!("local idle · {remote_tag} · {name}"),
-                                None => format!("local idle · {remote_tag} active"),
-                            },
-                        )
-                    }
-                    "standby" => (
-                        app.glyphs.ok,
-                        p.info,
-                        rtt.map(format_ms).unwrap_or_else(|| "standby".to_string()),
-                        if !a.clients.is_empty() {
-                            format!("{host_tag} · {} paired (idle)", a.clients.len())
-                        } else {
-                            format!("{host_tag} · herdr bridge")
-                        },
-                    ),
-                    "unpaired" => (
-                        app.glyphs.warn,
-                        p.warn,
-                        "unpaired".to_string(),
-                        "run `dotfiles net alma pair`".to_string(),
-                    ),
-                    "starting" => (
-                        app.glyphs.warn,
-                        p.warn,
-                        "starting".to_string(),
-                        "herdr bridge · starting".to_string(),
-                    ),
-                    "degraded" => (
-                        app.glyphs.warn,
-                        p.warn,
-                        "degraded".to_string(),
-                        "herdr bridge · check unit".to_string(),
-                    ),
-                    "uninstalled" if !remote_active_hosts.is_empty() => {
-                        let remote_tag = remote_active_hosts.join("+");
-                        if remote_on || live_first.is_some() {
-                            (
-                                app.glyphs.on,
-                                p.ok,
-                                format!("{remote_tag}:on"),
-                                match live_first {
-                                    Some(name) => format!("local unsynced · {remote_tag} · {name}"),
-                                    None => format!("local unsynced · {remote_tag} active"),
-                                },
-                            )
-                        } else {
-                            (
-                                app.glyphs.ok,
-                                p.info,
-                                format!("{remote_tag}:idle"),
-                                format!("local unsynced · {remote_tag} standby"),
-                            )
-                        }
-                    }
-                    "uninstalled" => (
-                        app.glyphs.off,
-                        p.border,
-                        "not synced".to_string(),
-                        "herdr bridge · run fetch sync".to_string(),
-                    ),
-                    _ if !remote_active_hosts.is_empty() => {
-                        let remote_tag = remote_active_hosts.join("+");
-                        if remote_on || live_first.is_some() {
-                            (
-                                app.glyphs.on,
-                                p.ok,
-                                format!("{remote_tag}:on"),
-                                match live_first {
-                                    Some(name) => format!("local off · {remote_tag} · {name}"),
-                                    None => format!("local off · {remote_tag} active"),
-                                },
-                            )
-                        } else {
-                            (
-                                app.glyphs.ok,
-                                p.info,
-                                format!("{remote_tag}:idle"),
-                                format!("local off · {remote_tag} standby"),
-                            )
-                        }
-                    }
-                    _ => (
-                        app.glyphs.off,
-                        p.border,
-                        String::new(),
-                        format!("{} · stopped", a.role),
-                    ),
-                };
-                (ic, c, lbl, crate::alma::ALMA_DISPLAY_NAME.to_string(), sub)
+            NetworkItemKind::Connection(i) => {
+                let card = &app.connection_cards[*i];
+                let (icon, color) = visual(app, p, card.state);
+                (
+                    icon,
+                    color,
+                    card.state_label.clone(),
+                    card.title.clone(),
+                    card.presentation(app.mask_ips).subtitle.clone(),
+                )
             }
             NetworkItemKind::Peer(name) => {
                 if let Some(peer) = net.peers.iter().find(|pr| pr.name == *name) {
@@ -3788,9 +2522,11 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                         PeerVisualState::Live => {
                             (app.glyphs.on, p.ok, rtt.map(format_ms).unwrap_or_default())
                         }
-                        PeerVisualState::Warn => {
-                            (app.glyphs.on, p.warn, rtt.map(format_ms).unwrap_or_default())
-                        }
+                        PeerVisualState::Warn => (
+                            app.glyphs.on,
+                            p.warn,
+                            rtt.map(format_ms).unwrap_or_default(),
+                        ),
                         PeerVisualState::Unreachable => {
                             (app.glyphs.warn, p.warn, "unreachable".to_string())
                         }
@@ -3836,7 +2572,9 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
             Span::styled(prefix, Style::default().fg(col)),
             Span::styled(
                 title_disp,
-                Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(p.fg_bright)
+                    .add_modifier(Modifier::BOLD),
             ),
         ];
         if !state_txt.is_empty() && content_w >= prefix_w + title_w + 1 + state_w {
@@ -3882,18 +2620,8 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                 net.underlay.default_iface.as_deref().unwrap_or("none"),
                 p,
             ));
-            if let Some(a) = &net.alma {
-                let live_cnt = a
-                    .clients
-                    .iter()
-                    .filter(|c| c.connected && c.host.as_deref().unwrap_or(machine) == machine)
-                    .count();
-                let alma_summary = if live_cnt > 0 {
-                    format!("{} · {} · {live_cnt} client(s) connected", a.role, a.state)
-                } else {
-                    format!("{} · {}", a.role, a.state)
-                };
-                lines.push(kv("Alma Service", &alma_summary, p));
+            if let Some(row) = adapters::service(app, machine, true) {
+                push_rows(&mut lines, &[row], app, p);
             }
             lines.push(Line::raw(""));
             lines.push(section_heading("Interfaces & Live Throughput (/proc/net/dev)", p));
@@ -3915,372 +2643,33 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
             }
             "LOCAL INTERFACES".to_string()
         }
-        Some(NetworkItemKind::Vpn) => {
-            let mut vpn_title = "CAMPUS SSL VPN".to_string();
-            if let Some(vs) = &net.vpn {
-                if vs.entries.len() == 1 && !vs.entries[0].name.is_empty() {
-                    vpn_title = vs.entries[0].name.to_ascii_uppercase();
-                }
-                lines.push(kv(
-                    "Template",
-                    if vs.template_present {
-                        "~/.config/systemd/user/vpn@.service"
-                    } else {
-                        "missing (run `dotfiles sync`)"
-                    },
-                    p,
-                ));
-                lines.push(kv(
-                    "NM Plugin",
-                    if vs.openconnect_plugin {
-                        "network-manager-openconnect (present)"
-                    } else {
-                        "missing (run `dotfiles sync`)"
-                    },
-                    p,
-                ));
-                lines.push(kv(
-                    "Browser",
-                    vs.browser.as_deref().unwrap_or("missing (install Google Chrome)"),
-                    p,
-                ));
-                lines.push(Line::raw(""));
-                lines.push(section_heading("Configured Profiles", p));
-                for e in &vs.entries {
-                    let mut detail = format!("{} · {} · unit {}", e.state, e.provider, e.service_state);
-                    if let Some(addr) = &e.address {
-                        detail.push_str(&format!(" · {}", mask_sensitive_addr(addr, app.mask_ips)));
-                    }
-                    if let Some(tr) = &e.transport {
-                        detail.push_str(&format!(" · {tr}"));
-                    }
-                    if let Some(ms) = e.rtt_ms {
-                        detail.push_str(&format!(" · {ms}ms"));
-                    }
-                    lines.push(kv(&format!("{} ({})", e.id, e.name), &detail, p));
-                    lines.push(kv(
-                        "  Portal",
-                        &mask_sensitive_addr(&e.portal, app.mask_ips),
-                        p,
-                    ));
-                    if let Some(note) = &e.detail {
-                        lines.push(Line::from(Span::styled(
-                            format!("  {}  {note}", app.glyphs.warn),
-                            Style::default().fg(p.warn),
-                        )));
-                    }
-                }
-                let vpn_paused = vs
-                    .entries
-                    .first()
-                    .filter(|e| e.state != "on")
-                    .map(|e| format!("VPN {} — press Space to connect", e.state));
-                push_latency_block(
-                    &mut lines,
-                    "Campus DNS RTT",
-                    app.latency_history.get("vpn"),
-                    vpn_paused.as_deref(),
-                    CAMPUS_WARN_RTT_MS,
-                    p,
-                );
-                if let Some(vpn_if) = net.underlay.interfaces.iter().find(|i| i.kind == "vpn") {
-                    lines.push(Line::raw(""));
-                    lines.push(section_heading("Tunnel Interface", p));
-                    push_interface_block(
-                        &mut lines,
-                        vpn_if,
-                        app.iface_rates.get(&vpn_if.name),
-                        app.mask_ips,
-                        p,
-                    );
-                }
-            }
-            vpn_title
-        }
-        Some(NetworkItemKind::Wg) => {
-            if let Some(wg) = &net.wg {
-                lines.push(kv("Backend", &wg.backend, p));
-                lines.push(kv("State", &format!("{} ({})", wg.state, wg.service_state), p));
-                lines.push(kv("Role", wg.role.as_deref().unwrap_or("uninitialized"), p));
-                if let Some(addr) = &wg.address {
-                    let mtu_str = wg.mtu.map(|m| format!(" · MTU {m}")).unwrap_or_default();
-                    lines.push(kv("Peer IP", &format!("{addr}{mtu_str}"), p));
-                }
-                if let Some(route) = &wg.route {
-                    lines.push(kv("Route", route, p));
-                }
-                if let Some(linger) = &wg.linger {
-                    lines.push(kv("Linger", linger, p));
-                }
-                if matches!(wg.role.as_deref(), Some("initiator") | Some("responder")) {
-                    lines.push(kv(
-                        "SSH Drop-In",
-                        if wg.dropin_stale {
-                            "~/.ssh/config.d/10-dotfiles-wg.conf (stale — press r to refresh)"
-                        } else if wg.dropin_present {
-                            "~/.ssh/config.d/10-dotfiles-wg.conf (active)"
-                        } else {
-                            "absent (fallback active)"
-                        },
-                        p,
-                    ));
-                }
-                if let Some(note) = &wg.detail {
-                    lines.push(Line::from(Span::styled(
-                        format!("{}  {note}", app.glyphs.warn),
-                        Style::default().fg(p.warn),
-                    )));
-                }
-                let paused = (!wg.active).then(|| {
-                    format!(
-                        "{} inactive — press Space to enable",
-                        net.wg_name()
-                    )
-                });
-                push_latency_block(
-                    &mut lines,
-                    "Mesh Hub RTT (100.64.0.1)",
-                    app.latency_history.get("wg-hub"),
-                    paused.as_deref(),
-                    CAMPUS_WARN_RTT_MS,
-                    p,
-                );
-                if let Some(wg_if) = net.underlay.interfaces.iter().find(|i| i.kind == "wg") {
-                    lines.push(Line::raw(""));
-                    lines.push(section_heading("WireGuard Interface", p));
-                    push_interface_block(
-                        &mut lines,
-                        wg_if,
-                        app.iface_rates.get(&wg_if.name),
-                        app.mask_ips,
-                        p,
-                    );
-                }
-            }
-            net.wg_name().to_ascii_uppercase()
-        }
-        Some(NetworkItemKind::Tunnel) => {
-            if let Some(ts) = &net.tunnel {
-                lines.push(kv(
-                    "Template",
-                    if ts.template_present {
-                        "~/.config/systemd/user/ssh-tunnel@.service"
-                    } else {
-                        "missing (run `dotfiles sync`)"
-                    },
-                    p,
-                ));
-                lines.push(kv("Supervision", "Type=forking · 1s → 64s (×2 backoff)", p));
-                lines.push(Line::raw(""));
-                lines.push(section_heading("Configured Targets", p));
-                for e in &ts.entries {
-                    lines.push(kv(
-                        &e.target,
-                        &format!(
-                            "{} ({}) · Host tunnel-{} · boot {}",
-                            tunnel_state_label(&e.service_state),
-                            e.service_state,
-                            e.target,
-                            if e.enabled { "enabled" } else { "disabled" }
-                        ),
-                        p,
-                    ));
-                }
-            }
-            "REVERSE SSH TUNNEL".to_string()
-        }
-        Some(NetworkItemKind::Alma) => {
-            if let Some(a) = &net.alma {
-                lines.push(kv(
-                    "Service",
-                    &format!(
-                        "{} ({} · {} · {} · boot {})",
-                        crate::alma::ALMA_UNIT,
-                        a.role,
-                        a.state,
-                        a.service_state,
-                        if a.enabled { "enabled" } else { "disabled" }
-                    ),
-                    p,
-                ));
-                if let Some(linger) = &a.linger {
-                    lines.push(kv("Linger", linger, p));
-                }
-                lines.push(kv(
-                    "Sandbox",
-                    if a.sandbox_present {
-                        "bwrap pid+allowlist · ALMA_TOOL_APPROVAL=deny"
-                    } else {
-                        "missing (run `dotfiles sync`)"
-                    },
-                    p,
-                ));
-                lines.push(kv(
-                    "Binary",
-                    if a.binary_present {
-                        "~/.local/opt/dotfiles/alma-server/current/bin/alma-server"
-                    } else {
-                        "missing (run `dotfiles fetch sync`)"
-                    },
-                    p,
-                ));
-                lines.push(kv(
-                    "Local Health",
-                    &format!(
-                        "http://127.0.0.1:{}/api/health ({})",
-                        a.port,
-                        if a.health_ok {
-                            "healthy"
-                        } else if a.local_listening {
-                            "listening"
-                        } else {
-                            "stopped"
-                        }
-                    ),
-                    p,
-                ));
-                lines.push(kv(
-                    "Herdr Socket",
-                    if a.herdr_socket_present {
-                        "~/.config/herdr/herdr.sock (bridge ready)"
-                    } else {
-                        "absent (start herdr to bridge panes)"
-                    },
-                    p,
-                ));
-                lines.push(kv(
-                    "Relay Endpoint",
-                    &a.relay_url
-                        .as_deref()
-                        .map(|u| mask_sensitive_addr(u, app.mask_ips))
-                        .unwrap_or_else(|| {
-                            "unconfigured (press e to set custom relay URL)".to_string()
-                        }),
-                    p,
-                ));
-                if let Some(note) = &a.detail {
-                    lines.push(Line::from(Span::styled(
-                        format!("{}  {note}", app.glyphs.warn),
-                        Style::default().fg(p.warn),
-                    )));
-                }
-
-                lines.push(Line::raw(""));
-                lines.push(section_heading("Service Providers (Fleet)", p));
-                if a.providers.is_empty() {
-                    lines.push(kv(
-                        machine,
-                        &format!("{} · {} · local", a.role, a.state),
-                        p,
-                    ));
-                } else {
-                    for prov in &a.providers {
-                        let source = if prov.is_local {
-                            "local"
-                        } else if prov.state == "unknown" {
-                            "no active ssh mux"
-                        } else {
-                            "via ssh mux"
-                        };
-                        let sock = if prov.herdr_socket_present {
-                            " · herdr.sock"
-                        } else {
-                            ""
-                        };
-                        lines.push(kv(
-                            &format!("{} ({})", prov.machine, prov.role),
-                            &format!("{}{sock} · {source}", prov.state),
-                            p,
-                        ));
-                    }
-                }
-
-                lines.push(Line::raw(""));
-                lines.push(section_heading("Paired & Connected Clients", p));
-                if a.clients.is_empty() {
-                    let msg = if a.paired == Some(true) {
-                        "  paired on relay · no mobile client details yet"
-                    } else {
-                        "  none paired — run `dotfiles network alma pair`"
-                    };
-                    lines.push(Line::from(Span::styled(msg, Style::default().fg(p.fg))));
-                } else {
-                    for (idx, dev) in a.clients.iter().enumerate() {
-                        let disp_name = mask_client_device_name(&dev.name, idx, app.mask_ips);
-                        let st_lbl = if dev.connected {
-                            "connected"
-                        } else {
-                            "paired (idle)"
-                        };
-                        let mut meta = vec![st_lbl.to_string(), dev.platform.clone()];
-                        if let Some(tr) = &dev.transport {
-                            meta.push(format!("via {tr}"));
-                        }
-                        if let Some(h) = &dev.host {
-                            meta.push(format!("on {h}"));
-                        }
-                        lines.push(kv(&disp_name, &meta.join(" · "), p));
-                    }
-                }
-
-                let paused_note = if !a.binary_present {
-                    Some("alma-server not synced — run `dotfiles fetch sync`".to_string())
-                } else if !a.active {
-                    Some("Alma Relay stopped — press Space to start".to_string())
-                } else if a.relay_url.is_none() {
-                    Some("No relay URL set — press e to configure Cloudflare Workers URL".to_string())
-                } else {
-                    None
-                };
-                push_latency_block(
-                    &mut lines,
-                    "Relay TCP RTT (:443)",
-                    app.latency_history.get("alma-relay"),
-                    paused_note.as_deref(),
-                    WAN_WARN_RTT_MS,
-                    p,
-                );
-            }
-            "ALMA MOBILE RELAY".to_string()
+        Some(NetworkItemKind::Connection(i)) => {
+            let card = &app.connection_cards[*i];
+            push_card(&mut lines, card, app, p);
+            card.heading.clone()
         }
         Some(NetworkItemKind::Peer(name)) => {
             if let Some(peer) = net.peers.iter().find(|pr| pr.name == *name) {
                 lines.push(kv("SSH Alias", &peer.alias, p));
                 lines.push(kv(
                     "Endpoint",
-                    &format!(
-                        "{}:{}",
-                        mask_sensitive_addr(&peer.hostname, app.mask_ips),
-                        peer.port
-                    ),
+                    &format!("{}:{}", private(&peer.hostname, app.mask_ips), peer.port),
                     p,
                 ));
-                lines.push(kv("Active Route", &peer.route_detail, p));
-                if let Some(wg_ip) = &peer.wg_address {
-                    lines.push(kv("Mesh Address", wg_ip, p));
-                }
-                if let Some(jump) = &peer.proxy_jump {
-                    lines.push(kv("ProxyJump", jump, p));
-                }
+                push_rows(&mut lines, &adapters::peer_rows(peer, app.mask_ips), app, p);
                 if let Some(fb) = &peer.fallback_alias {
-                    lines.push(kv("Fallback Alias", fb, p));
+                    lines.push(kv(
+                        "Fallback Alias",
+                        if app.mask_ips { "***" } else { fb },
+                        p,
+                    ));
                 }
-                if let Some(prov) = net
-                    .alma
-                    .as_ref()
-                    .and_then(|a| a.providers.iter().find(|pr| pr.machine == peer.name))
-                {
-                    let live_cnt = prov.clients.iter().filter(|c| c.connected).count();
-                    let alma_str = if live_cnt > 0 {
-                        format!("{} · {} · {live_cnt} client(s) connected", prov.role, prov.state)
-                    } else {
-                        format!("{} · {}", prov.role, prov.state)
-                    };
-                    lines.push(kv("Alma Service", &alma_str, p));
+                if let Some(row) = adapters::service(app, &peer.name, false) {
+                    push_rows(&mut lines, &[row], app, p);
                 }
 
                 let paused_note = if peer.is_campus && net.underlay.mode == "off-campus" {
-                    Some("campus host unreachable while VPN is off")
+                    Some("campus route unavailable")
                 } else if peer.probe_ip.is_none() {
                     Some("indirect route (no direct L3 ICMP probe IP)")
                 } else {
@@ -4298,14 +2687,16 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                 lines.push(Line::raw(""));
                 lines.push(section_heading("Active Sessions (SSH Mux & Mosh)", p));
                 let mux_str = match &peer.mux_state {
-                    MuxState::Alive { pid: Some(pid) } => format!("active (pid {pid}) — press 'x' to close"),
+                    MuxState::Alive { pid: Some(pid) } => {
+                        format!("active (pid {pid}) — press 'x' to close")
+                    }
                     MuxState::Alive { pid: None } => "active — press 'x' to close".to_string(),
                     MuxState::Stale => "stale socket detected — press 'x' to clean".to_string(),
                     MuxState::None => "none".to_string(),
                 };
                 lines.push(kv("ControlMaster", &mux_str, p));
                 if let Some(cp) = &peer.control_path {
-                    lines.push(kv("ControlPath", cp, p));
+                    lines.push(kv("ControlPath", if app.mask_ips { "***" } else { cp }, p));
                 }
                 let mosh_str = if peer.mosh_pids.is_empty() {
                     "none".to_string()
@@ -4417,6 +2808,86 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
     render_inspector_panel(frame, app, ctx, right, &title, lines);
 }
 
+fn visual(app: &App, p: TuiTheme, state: State) -> (&'static str, Color) {
+    let g = app.glyphs;
+    match state {
+        State::On => (g.on, p.ok),
+        State::Off => (g.off, p.fg),
+        State::Muted => (g.off, p.border),
+        State::Warn => (g.warn, p.warn),
+        State::Error => (g.warn, p.error),
+        State::Info => (g.ok, p.info),
+    }
+}
+fn push_rows(lines: &mut Vec<Line<'static>>, rows: &[CardRow], app: &App, p: TuiTheme) {
+    for row in rows {
+        lines.push(match row {
+            CardRow::Kv(k, v) => kv(k, v, p),
+            CardRow::Section(title) => section_heading(title, p),
+            CardRow::Text(s) => Line::styled(s.clone(), Style::default().fg(p.fg)),
+            CardRow::Dim(s) => Line::styled(s.clone(), Style::default().fg(p.border)),
+            CardRow::Warn(s) | CardRow::Error(s) => Line::styled(
+                format!("{}  {s}", app.glyphs.warn),
+                Style::default().fg(if matches!(row, CardRow::Error(_)) {
+                    p.error
+                } else {
+                    p.warn
+                }),
+            ),
+            CardRow::Device {
+                id,
+                name,
+                status,
+                state,
+                hint,
+            } => {
+                let (_, color) = visual(app, p, *state);
+                Line::from(vec![
+                    Span::styled(format!("{} ", app.glyphs.on), Style::default().fg(color)),
+                    Span::styled(
+                        format!("{id} "),
+                        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(name.clone(), Style::default().fg(p.fg_bright)),
+                    Span::styled(format!("  {status}"), Style::default().fg(color)),
+                    Span::styled(hint.clone(), Style::default().fg(p.fg)),
+                ])
+            }
+        });
+    }
+}
+fn push_card(lines: &mut Vec<Line<'static>>, card: &ControlCard, app: &App, p: TuiTheme) {
+    push_rows(lines, &card.presentation(app.mask_ips).rows, app, p);
+    if let Some(key) = &card.latency_key {
+        push_latency_block(
+            lines,
+            card.latency_title.as_deref().unwrap_or("RTT"),
+            app.latency_history.get(key),
+            card.latency_paused_msg.as_deref(),
+            card.latency_warn_ms.unwrap_or(f64::INFINITY),
+            p,
+        );
+    }
+    if let Some((kind, title)) = &card.interface
+        && let Some(iface) = app
+            .snapshot
+            .network
+            .underlay
+            .interfaces
+            .iter()
+            .find(|i| i.kind == *kind)
+    {
+        lines.push(Line::raw(""));
+        lines.push(section_heading(title, p));
+        push_interface_block(
+            lines,
+            iface,
+            app.iface_rates.get(&iface.name),
+            app.mask_ips,
+            p,
+        );
+    }
+}
 fn render_hardware(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let p = ctx.p;
     let (left, right) = split_workspace(frame, ctx, area, 40);
@@ -4427,93 +2898,39 @@ fn render_hardware(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
         ctx,
         lhdr,
         "HARDWARE CONTROLS",
-        &format!("{} active", app.hardware_controls.len()),
+        &format!("{} active", app.hardware_cards.len()),
         true,
     );
 
-    let h = &app.snapshot.host;
-    let items: Vec<ListItem> = if app.hardware_controls.is_empty() {
-        vec![ListItem::new(Line::from(Span::styled(
-            "  No managed hardware controls on this profile.",
-            Style::default().fg(p.fg),
-        )))]
-    } else {
-        app.hardware_controls
-            .iter()
-            .map(|kind| {
-                let (icon, col, state_txt, title, sub) = match kind {
-                    HardwareControlKind::Keymap => {
-                        let km = &h.keymap;
-                        if !km.installed {
-                            (app.glyphs.warn, p.warn, "missing", "Keymap (keyd)", "press 'a' to sync".to_string())
-                        } else if km.active {
-                            (app.glyphs.on, p.ok, "on", "Keymap (keyd)", format!("HHKB · {} keyboard(s)", km.keyboards.len()))
-                        } else {
-                            (app.glyphs.off, p.fg, "off", "Keymap (keyd)", "standard passthrough".to_string())
-                        }
-                    }
-                    HardwareControlKind::Dgpu => {
-                        let d = h.dgpu.as_ref().expect("dgpu present");
-                        let (ic, c, lbl) = match d.setting.as_str() {
-                            "on" => (app.glyphs.on, p.ok, "on"),
-                            "off" => (app.glyphs.off, p.info, "off"),
-                            _ => (app.glyphs.warn, p.warn, "warn"),
-                        };
-                        (ic, c, lbl, "dGPU Display", format!("GNOME: {}", d.gnome))
-                    }
-                    HardwareControlKind::Battery => {
-                        let b = h.battery.as_ref().expect("battery present");
-                        let (ic, c, lbl) = if !b.available {
-                            (app.glyphs.off, p.border, "n/a")
-                        } else if b.persistent_mode == "full" {
-                            (app.glyphs.warn, p.warn, "full")
-                        } else {
-                            (app.glyphs.ok, p.ok, "80%")
-                        };
-                        let live = b.live_mode.as_deref().unwrap_or("unavailable");
-                        (ic, c, lbl, "Battery Cap", format!("live {live} · mode {}", b.persistent_mode))
-                    }
-                    HardwareControlKind::Refresh => {
-                        let r = h.refresh.as_ref().expect("refresh present");
-                        let (ic, c, lbl) = if r.active {
-                            (app.glyphs.on, p.ok, "on")
-                        } else {
-                            (app.glyphs.off, p.fg, "off")
-                        };
-                        (ic, c, lbl, "Refresh Rate", format!("60 Hz on battery ({})", r.service_state))
-                    }
-                    HardwareControlKind::Logid => {
-                        let l = h.logid.as_ref().expect("logid present");
-                        let (ic, c, lbl) = if l.binary.is_none() {
-                            (app.glyphs.warn, p.warn, "missing")
-                        } else if l.active {
-                            (app.glyphs.on, p.ok, "on")
-                        } else {
-                            (app.glyphs.off, p.fg, "off")
-                        };
-                        (ic, c, lbl, "LogiOps (logid)", format!("MX mice ({})", l.service_state))
-                    }
-                };
-                ListItem::new(vec![
-                    Line::from(vec![
-                        Span::styled(format!(" {icon}  "), Style::default().fg(col)),
-                        Span::styled(
-                            format!("{title:<18}"),
-                            Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(state_txt, Style::default().fg(col)),
-                    ]),
-                    Line::from(vec![
-                        Span::raw("    "),
-                        Span::styled(sub, Style::default().fg(p.fg)),
-                    ]),
-                ])
-            })
-            .collect()
-    };
+    let items: Vec<ListItem> = app
+        .hardware_cards
+        .iter()
+        .map(|card| {
+            let (icon, col) = visual(app, p, card.state);
+            let title = &card.title;
+            let state_txt = card.state_label.as_str();
+            let sub = card.presentation(app.mask_ips).subtitle.as_str();
+            ListItem::new(vec![
+                Line::from(vec![
+                    Span::styled(format!(" {icon}  "), Style::default().fg(col)),
+                    Span::styled(
+                        format!("{title:<18}"),
+                        Style::default()
+                            .fg(p.fg_bright)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(state_txt, Style::default().fg(col)),
+                ]),
+                Line::from(vec![
+                    Span::raw("    "),
+                    Span::styled(sub, Style::default().fg(p.fg)),
+                ]),
+            ])
+        })
+        .collect();
 
     let mut state = ListState::default();
-    if !app.hardware_controls.is_empty() {
+    if !app.hardware_cards.is_empty() {
         state.select(Some(app.hardware_idx));
     }
     let list = List::new(items)
@@ -4523,161 +2940,11 @@ fn render_hardware(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
     frame.render_stateful_widget(list, lbody, &mut state);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let title = match app.hardware_controls.get(app.hardware_idx) {
-        Some(HardwareControlKind::Keymap) => {
-            let km = &h.keymap;
-            let boot_str = match km.enabled {
-                Some(true) => "enabled (starts at boot)",
-                Some(false) => "disabled",
-                None => "-",
-            };
-            lines.push(kv("Service", &format!("keyd.service ({})", km.service_state), p));
-            lines.push(kv("Boot", boot_str, p));
-            lines.push(kv(
-                "Config",
-                if km.config_present {
-                    "/etc/keyd/default.conf (present)"
-                } else {
-                    "/etc/keyd/default.conf (missing)"
-                },
-                p,
-            ));
-            lines.push(kv(
-                "Polkit Rule",
-                if km.polkit_rule_present {
-                    "passwordless toggle ready"
-                } else {
-                    "missing (press 'a' to sync)"
-                },
-                p,
-            ));
-            lines.push(Line::raw(""));
-            lines.push(section_heading("HHKB Mapping ([main] + [hhkb_fn])", p));
-            lines.push(kv("Base Layer", "CapsLock → Left Ctrl · Right Ctrl → Fn (hold)", p));
-            lines.push(kv("Diamond Arrows", "[ = Up · ; = Left · ' = Right · / = Down", p));
-            lines.push(kv("Navigation", "k = Home · , = End · l = PgUp · . = PgDn", p));
-            lines.push(kv("Audio", "a = Vol- · s = Vol+ · d = Mute", p));
-            lines.push(kv("Edit / Lock", "Bksp = Del · Tab = CapsLock · \\ = Ins · i = PrtSc", p));
-            lines.push(kv("Function Row", "1..0, -, =  →  F1..F12", p));
-            lines.push(Line::raw(""));
-            lines.push(section_heading("Connected Keyboards", p));
-            lines.push(kv(
-                "Excluded [ids]",
-                &if km.excluded_ids.is_empty() {
-                    "(none)".to_string()
-                } else {
-                    km.excluded_ids.join(" · ")
-                },
-                p,
-            ));
-            for kb in &km.keyboards {
-                let tag = if kb.internal { " (internal)" } else { "" };
-                let hint = if !kb.internal && !kb.excluded {
-                    format!("  (exclude: -{})", kb.id)
-                } else {
-                    String::new()
-                };
-                let color = match kb.state.as_str() {
-                    "remapped" => p.ok,
-                    "excluded" => p.info,
-                    _ => p.fg,
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(format!("{} ", app.glyphs.on), Style::default().fg(color)),
-                    Span::styled(
-                        format!("{} ", kb.id),
-                        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!("{}{}", kb.name, tag), Style::default().fg(p.fg_bright)),
-                    Span::styled(format!("  {}", kb.state), Style::default().fg(color)),
-                    Span::styled(hint, Style::default().fg(p.fg)),
-                ]));
-            }
-            "KEYMAP · KEYD"
-        }
-        Some(HardwareControlKind::Dgpu) => {
-            if let Some(dgpu) = &h.dgpu {
-                lines.push(kv("Device", dgpu.pci.as_deref().unwrap_or("-"), p));
-                lines.push(kv("Setting", &dgpu.setting, p));
-                lines.push(kv("GNOME", &dgpu.gnome, p));
-                lines.push(kv("Power", &dgpu.power, p));
-                lines.push(kv("Open By", &dgpu.open_by, p));
-                lines.push(kv("Backend", "/usr/local/libexec/dgpu-display", p));
-                if !dgpu.advice.is_empty() {
-                    lines.push(Line::raw(""));
-                    lines.push(section_heading("Advice", p));
-                    for line in &dgpu.advice {
-                        lines.push(Line::from(Span::styled(
-                            format!("{}  {line}", app.glyphs.warn),
-                            Style::default().fg(p.warn),
-                        )));
-                    }
-                }
-            }
-            "NVIDIA DGPU"
-        }
-        Some(HardwareControlKind::Battery) => {
-            if let Some(bat) = &h.battery {
-                lines.push(kv(
-                    "Persistent Mode",
-                    if bat.persistent_mode == "full" {
-                        "full (~100% Standard; marker present)"
-                    } else {
-                        "limit (~80% Long_Life; enforced at boot/resume)"
-                    },
-                    p,
-                ));
-                lines.push(kv("Live Sysfs", bat.live_mode.as_deref().unwrap_or("unavailable"), p));
-                lines.push(kv("Modes", &bat.available_modes.join(" · "), p));
-                lines.push(kv(
-                    "Boot Unit",
-                    match bat.service_enabled {
-                        Some(true) => "battery-charge-limit.service (enabled)",
-                        Some(false) => "battery-charge-limit.service (disabled)",
-                        None => "unknown",
-                    },
-                    p,
-                ));
-                lines.push(kv("Marker", "/var/lib/dotfiles/battery-full", p));
-            }
-            "BATTERY CAP"
-        }
-        Some(HardwareControlKind::Refresh) => {
-            if let Some(rf) = &h.refresh {
-                lines.push(kv("User Unit", &format!("refresh-rate-on-power.service ({})", rf.service_state), p));
-                lines.push(kv("Unit File", if rf.unit_present { "deployed" } else { "missing" }, p));
-                lines.push(kv("Helper", "~/.local/libexec/dotfiles/refresh-rate-on-power", p));
-                lines.push(kv("Behavior", "60 Hz on battery, full refresh rate on AC", p));
-            }
-            "REFRESH RATE"
-        }
-        Some(HardwareControlKind::Logid) => {
-            if let Some(lg) = &h.logid {
-                lines.push(kv("Service", &format!("logid.service ({})", lg.service_state), p));
-                lines.push(kv("Binary", lg.binary.as_deref().unwrap_or("not installed"), p));
-                lines.push(kv(
-                    "Config",
-                    if lg.config_present { "/etc/logid.cfg (present)" } else { "/etc/logid.cfg (missing)" },
-                    p,
-                ));
-                lines.push(kv("Source", "system/desktop/etc/logid.cfg", p));
-            }
-            "LOGIOPS · LOGID"
-        }
-        None => {
-            lines.push(kv("OS", &h.system.os_pretty, p));
-            lines.push(kv("Kernel", &h.system.kernel, p));
-            lines.push(kv("Uptime", &h.system.uptime, p));
-            lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled(
-                "No managed personal hardware switches on this profile.",
-                Style::default().fg(p.fg),
-            )));
-            "HARDWARE ENVIRONMENT"
-        }
-    };
-
-    render_inspector_panel(frame, app, ctx, right, title, lines);
+    if let Some(card) = app.selected_card() {
+        push_card(&mut lines, card, app, p);
+        let title = card.heading.clone();
+        render_inspector_panel(frame, app, ctx, right, &title, lines);
+    }
 }
 
 fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
@@ -4732,19 +2999,7 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
             Tab::Network => {
                 dynamic_pairs.push(("j/k", "select"));
                 match app.network_items.get(app.network_idx) {
-                    Some(NetworkItemKind::Vpn) => {
-                        dynamic_pairs.push(("Space", "toggle"));
-                        dynamic_pairs.push(("e", "edit"));
-                    }
-                    Some(NetworkItemKind::Wg | NetworkItemKind::Tunnel) => {
-                        dynamic_pairs.push(("Space", "toggle"));
-                        dynamic_pairs.push(("R", "restart"));
-                    }
-                    Some(NetworkItemKind::Alma) => {
-                        dynamic_pairs.push(("Space", "toggle"));
-                        dynamic_pairs.push(("R", "restart"));
-                        dynamic_pairs.push(("e", "relay url"));
-                    }
+                    Some(NetworkItemKind::Connection(_)) => dynamic_pairs.extend(card_hints(app)),
                     Some(NetworkItemKind::HerdrFederation(_)) => {
                         if let Some(entry) = app.selected_herdr_entry() {
                             if !entry.saved {
@@ -4778,15 +3033,11 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                 ]);
                 &dynamic_pairs
             }
-            Tab::Hardware => &[
-                ("Space", "toggle"),
-                ("R", "reload"),
-                ("e", "edit"),
-                ("a", "sync"),
-                ("r", "refresh"),
-                ("?", "help"),
-                ("q", "quit"),
-            ],
+            Tab::Hardware => {
+                dynamic_pairs.extend(card_hints(app));
+                dynamic_pairs.extend([("r", "refresh"), ("?", "help"), ("q", "quit")]);
+                &dynamic_pairs
+            }
             Tab::Machines => {
                 dynamic_pairs.push(("j/k", "select"));
                 match app.selected_machine_docs() {
@@ -4802,11 +3053,7 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                         dynamic_pairs.push(("J/K", "scroll"));
                     }
                 }
-                dynamic_pairs.extend_from_slice(&[
-                    ("r", "refresh"),
-                    ("?", "help"),
-                    ("q", "quit"),
-                ]);
+                dynamic_pairs.extend_from_slice(&[("r", "refresh"), ("?", "help"), ("q", "quit")]);
                 &dynamic_pairs
             }
             Tab::Safety => &[
@@ -4834,11 +3081,7 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                         dynamic_pairs.push(("f", "fetch sync"));
                     }
                 }
-                dynamic_pairs.extend_from_slice(&[
-                    ("r", "refresh"),
-                    ("?", "help"),
-                    ("q", "quit"),
-                ]);
+                dynamic_pairs.extend_from_slice(&[("r", "refresh"), ("?", "help"), ("q", "quit")]);
                 &dynamic_pairs
             }
             Tab::Themes => &[
@@ -4881,7 +3124,14 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
     );
 }
 
-fn render_help_modal(frame: &mut Frame, ctx: RenderCtx, area: Rect) {
+fn card_hints(app: &App) -> impl Iterator<Item = (&'static str, &str)> {
+    app.selected_card().into_iter().flat_map(|card| {
+        card.actions
+            .iter()
+            .map(|a| (a.key.hint(), a.label.as_str()))
+    })
+}
+fn render_help_modal(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
     if area.width < 12 || area.height < 6 {
         return;
     }
@@ -4895,23 +3145,76 @@ fn render_help_modal(frame: &mut Frame, ctx: RenderCtx, area: Rect) {
         height,
     };
     frame.render_widget(Clear, rect);
-    let lines = vec![
+    let mut lines = vec![
         Line::raw(""),
-        kv("1-6 / Tab / h,l", "Switch tabs (Network, Hardware, Machines, Safety, Tools, Themes)", p),
-        kv("j / k / ↑ / ↓", "Move selection (live-previews themes on Tab 6)", p),
-        kv("J / K / PgUp,Dn", "Scroll right inspector / skill doc panel", p),
-        kv("m", "Global privacy mask (hide IPs & encrypted machine skill docs)", p),
-        kv("r", "Async refresh doctor, hardware, network & skill docs", p),
-        kv("Space / R / v / e", "Network: toggle/probe / restart / topology view / edit", p),
-        kv("s / p / R / x", "Network (Herdr): sync / probe / reconnect / remove (or reset SSH mux)", p),
-        kv("Space / R / e / a", "Hardware: toggle / reload / edit config / dotfiles sync", p),
-        kv("[ / ] / e", "Machines: switch skill doc sub-pages / edit active doc in $EDITOR", p),
-        kv("x / s / u / d / c", "Safety: jail dry-run / sync / update / chezmoi diff / mise check", p),
-        kv("/ / x / S", "Tools: filter / agent jail dry-run / agent skills", p),
-        kv("U / u / f", "Tools: upgrade selected (or -i) / probe all layers / fetch sync", p),
-        kv("Enter / p", "Themes: apply selected theme / dry-run diff", p),
+        kv(
+            &format!("1-{} / Tab / h,l", app.visible_tabs().len()),
+            "Switch tabs",
+            p,
+        ),
+        kv("j / k / ↑ / ↓", "Move selection (live-previews themes)", p),
+        kv(
+            "J / K / PgUp,Dn",
+            "Scroll right inspector / skill doc panel",
+            p,
+        ),
+        kv(
+            "m",
+            "Global privacy mask (hide IPs & encrypted machine skill docs)",
+            p,
+        ),
+        kv(
+            "r",
+            "Async refresh doctor, hardware, network & skill docs",
+            p,
+        ),
+        kv(
+            "Space / R / v / e",
+            "Network: toggle/probe / restart / topology view / edit",
+            p,
+        ),
+        kv(
+            "s / p / R / x",
+            "Network (Herdr): sync / probe / reconnect / remove (or reset SSH mux)",
+            p,
+        ),
+        kv(
+            "[ / ] / e",
+            "Machines: switch skill doc sub-pages / edit active doc in $EDITOR",
+            p,
+        ),
+        kv(
+            "x / s / u / d / c",
+            "Safety: jail dry-run / sync / update / chezmoi diff / mise check",
+            p,
+        ),
+        kv(
+            "/ / x / S",
+            "Tools: filter / agent jail dry-run / agent skills",
+            p,
+        ),
+        kv(
+            "U / u / f",
+            "Tools: upgrade selected (or -i) / probe all layers / fetch sync",
+            p,
+        ),
+        kv(
+            "Enter / p",
+            "Themes: apply selected theme / dry-run diff",
+            p,
+        ),
         kv("? / Esc / q", "Close help / Clear filter / Quit", p),
     ];
+    if !app.hardware_cards.is_empty() {
+        lines.insert(
+            8,
+            kv(
+                "Space / R / e / a",
+                "Hardware: toggle / reload / edit config / dotfiles sync",
+                p,
+            ),
+        );
+    }
     let modal = Paragraph::new(lines)
         .block(
             Block::default()

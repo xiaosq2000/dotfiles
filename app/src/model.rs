@@ -84,6 +84,8 @@ pub struct MachineSpec {
     pub alma_always_on: bool,
     #[serde(rename = "networkOrder", default)]
     pub network_order: Option<u32>,
+    #[serde(rename = "networkTier", default)]
+    pub network_tier: Option<String>,
     #[serde(rename = "herdrMachines", default)]
     pub herdr_machines: Vec<String>,
     #[serde(rename = "virtual", default)]

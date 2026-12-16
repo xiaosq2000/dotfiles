@@ -137,6 +137,7 @@ impl Jobs {
             }
             Update::Hardware(report, message) => {
                 app.snapshot.host = *report;
+                app.refresh_hardware();
                 app.status_msg = Some(message);
             }
             Update::Foreground(action) => app.pending_action = Some(action),

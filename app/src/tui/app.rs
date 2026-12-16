@@ -1,6 +1,7 @@
+use super::{adapters, cards::ControlCard, topology::TopologyGraph};
 use crate::herdr::{HerdrFederationEntry, HerdrProbeUpdate};
 use crate::model::{FullSnapshot, ThemeSpec};
-use crate::network::{InterfaceRateState, LatencySeries, NetDevBytes, ProbeUpdate};
+use crate::network::{InterfaceRateState, LatencySeries, NetDevBytes};
 use crate::tui::docs::{MachineDocAvailability, MachineDocPage};
 use crate::tui::theme::TuiTheme;
 use crate::ui::Glyphs;
@@ -30,17 +31,6 @@ impl Tab {
         Tab::Themes,
     ];
 
-    pub fn number(self) -> &'static str {
-        match self {
-            Tab::Network => "1",
-            Tab::Hardware => "2",
-            Tab::Machines => "3",
-            Tab::Safety => "4",
-            Tab::Tools => "5",
-            Tab::Themes => "6",
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Tab::Network => "Network",
@@ -62,35 +52,16 @@ impl Tab {
             Tab::Themes => g.tab_themes,
         }
     }
-
-    pub fn index(self) -> usize {
-        match self {
-            Tab::Network => 0,
-            Tab::Hardware => 1,
-            Tab::Machines => 2,
-            Tab::Safety => 3,
-            Tab::Tools => 4,
-            Tab::Themes => 5,
-        }
-    }
-
-    pub fn next(self) -> Self {
-        Self::ALL[(self.index() + 1) % Self::ALL.len()]
-    }
-
-    pub fn prev(self) -> Self {
-        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
-    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PauseMode {
     Always,
     OnError,
     Never,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum PendingAction {
     RunCommand {
         label: String,
@@ -128,15 +99,6 @@ pub struct UpgradeProbeUpdate {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HardwareControlKind {
-    Keymap,
-    Dgpu,
-    Battery,
-    Refresh,
-    Logid,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SafetySection {
     Secrets,
     Sandboxes,
@@ -171,10 +133,7 @@ impl TopologyView {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkItemKind {
-    Vpn,
-    Wg,
-    Tunnel,
-    Alma,
+    Connection(usize),
     HerdrFederation(String),
     LocalHost,
     Peer(String),
@@ -182,7 +141,7 @@ pub enum NetworkItemKind {
 
 impl NetworkItemKind {
     pub fn is_connection(&self) -> bool {
-        matches!(self, Self::Vpn | Self::Wg | Self::Tunnel | Self::Alma)
+        matches!(self, Self::Connection(_))
     }
 
     pub fn is_herdr(&self) -> bool {
@@ -208,6 +167,7 @@ pub enum ToolItemKind {
 
 pub struct App {
     pub snapshot: FullSnapshot,
+    pub preview_user: String,
     pub tab: Tab,
     pub network_idx: usize,
     pub hardware_idx: usize,
@@ -230,7 +190,9 @@ pub struct App {
     pub machine_docs: BTreeMap<String, MachineDocAvailability>,
     pub shared_network_docs: MachineDocAvailability,
     pub machine_doc_cache: BTreeMap<PathBuf, Result<String, String>>,
-    pub hardware_controls: Vec<HardwareControlKind>,
+    pub hardware_cards: Vec<ControlCard>,
+    pub connection_cards: Vec<ControlCard>,
+    pub topology: TopologyGraph,
     pub network_items: Vec<NetworkItemKind>,
     pub latency_history: BTreeMap<String, LatencySeries>,
     pub iface_rates: BTreeMap<String, InterfaceRateState>,
@@ -263,6 +225,7 @@ impl App {
         let has_nerd_icons = !glyphs.tab_network.is_empty();
         let mut app = Self {
             snapshot,
+            preview_user: std::env::var("USER").unwrap_or_else(|_| "user".into()),
             tab: Tab::Network,
             network_idx: 0,
             hardware_idx: 0,
@@ -285,7 +248,9 @@ impl App {
             machine_docs: BTreeMap::new(),
             shared_network_docs: MachineDocAvailability::EncryptedUnavailable,
             machine_doc_cache: BTreeMap::new(),
-            hardware_controls: Vec::new(),
+            hardware_cards: vec![],
+            connection_cards: vec![],
+            topology: TopologyGraph::default(),
             network_items: Vec::new(),
             latency_history: BTreeMap::new(),
             iface_rates: BTreeMap::new(),
@@ -409,7 +374,11 @@ impl App {
                 .map(|m| {
                     let ver = compiled_cat
                         .as_ref()
-                        .and_then(|cat| cat.targets.iter().find(|t| t.layer == Layer::Mise && t.id == *tool_id))
+                        .and_then(|cat| {
+                            cat.targets
+                                .iter()
+                                .find(|t| t.layer == Layer::Mise && t.id == *tool_id)
+                        })
                         .map(|t| t.requested.as_str())
                         .unwrap_or(&m.version);
                     let ver = if ver.is_empty() { "unknown" } else { ver };
@@ -559,47 +528,57 @@ impl App {
         }
         self.clamp_machine_doc_tab();
 
-        // Build Tab 2 hardware controls.
-        let h = &self.snapshot.host;
-        let mut controls = Vec::new();
-        if h.desktop_selected || h.keymap.installed || h.keymap.config_present {
-            controls.push(HardwareControlKind::Keymap);
-        }
-        if h.dgpu.is_some() {
-            controls.push(HardwareControlKind::Dgpu);
-        }
-        if h.battery.is_some() {
-            controls.push(HardwareControlKind::Battery);
-        }
-        if h.refresh.is_some() {
-            controls.push(HardwareControlKind::Refresh);
-        }
-        if h.logid.is_some() {
-            controls.push(HardwareControlKind::Logid);
-        }
-        self.hardware_controls = controls;
-        if !self.hardware_controls.is_empty() {
-            self.hardware_idx = self.hardware_idx.min(self.hardware_controls.len() - 1);
-        } else {
-            self.hardware_idx = 0;
-        }
+        self.refresh_hardware();
+        self.refresh_connections();
+    }
 
-        // Build Tab 1 network items: CONNECTIONS, HERDR FEDERATION, HOSTS.
-        let prev_net_item = self.network_items.get(self.network_idx).cloned();
+    pub fn visible_tabs(&self) -> Vec<Tab> {
+        Tab::ALL
+            .into_iter()
+            .filter(|t| *t != Tab::Hardware || !self.hardware_cards.is_empty())
+            .collect()
+    }
+    pub fn cycle_tab(&mut self, forward: bool) {
+        let tabs = self.visible_tabs();
+        let pos = tabs.iter().position(|t| *t == self.tab).unwrap_or_default();
+        let step = if forward { 1 } else { tabs.len() - 1 };
+        self.set_tab(tabs[(pos + step) % tabs.len()]);
+    }
+    pub fn selected_card(&self) -> Option<&ControlCard> {
+        match self.tab {
+            Tab::Hardware => self.hardware_cards.get(self.hardware_idx),
+            Tab::Network => match self.network_items.get(self.network_idx)? {
+                NetworkItemKind::Connection(i) => self.connection_cards.get(*i),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    pub fn refresh_hardware(&mut self) {
+        self.hardware_cards = adapters::hardware(&self.snapshot.host);
+        self.hardware_idx = self
+            .hardware_idx
+            .min(self.hardware_cards.len().saturating_sub(1));
+        if self.hardware_cards.is_empty() && self.tab == Tab::Hardware {
+            self.set_tab(Tab::Network);
+        }
+    }
+    pub fn refresh_connections(&mut self) {
+        let mut prev_net_item = self.network_items.get(self.network_idx).cloned();
+        let (cards, parts) = adapters::connections(self);
+        if let Some(NetworkItemKind::Connection(i)) = prev_net_item {
+            prev_net_item = self
+                .connection_cards
+                .get(i)
+                .and_then(|old| cards.iter().position(|c| c.id == old.id))
+                .map(NetworkItemKind::Connection);
+        }
+        self.connection_cards = cards;
+        self.topology = TopologyGraph::build(self, parts);
         let net = &self.snapshot.network;
-        let mut net_items = Vec::new();
-        if net.vpn.is_some() {
-            net_items.push(NetworkItemKind::Vpn);
-        }
-        if net.wg.is_some() {
-            net_items.push(NetworkItemKind::Wg);
-        }
-        if net.tunnel.is_some() {
-            net_items.push(NetworkItemKind::Tunnel);
-        }
-        if net.alma.is_some() {
-            net_items.push(NetworkItemKind::Alma);
-        }
+        let mut net_items: Vec<_> = (0..self.connection_cards.len())
+            .map(NetworkItemKind::Connection)
+            .collect();
         if self.snapshot.herdr.dev_selected {
             for entry in &self.snapshot.herdr.entries {
                 net_items.push(NetworkItemKind::HerdrFederation(entry.key.clone()));
@@ -629,13 +608,12 @@ impl App {
                 .entry(iface.name.clone())
                 .or_insert_with(|| InterfaceRateState::new(iface.rx_bytes, iface.tx_bytes, now));
         }
-        if let Some(vs) = &net.vpn
-            && let Some(e) = vs.entries.first()
-            && let Some(ms) = e.rtt_ms
-        {
-            let series = self.latency_history.entry("vpn".to_string()).or_default();
-            if series.samples.is_empty() {
-                series.push(Some(ms as f64));
+        for card in &self.connection_cards {
+            if let (Some(key), Some(ms)) = (&card.latency_key, card.rtt_ms) {
+                let series = self.latency_history.entry(key.clone()).or_default();
+                if series.samples.is_empty() {
+                    series.push(Some(ms));
+                }
             }
         }
         for p in &net.peers {
@@ -644,17 +622,6 @@ impl App {
                 if series.samples.is_empty() {
                     series.push(Some(ms));
                 }
-            }
-        }
-        if let Some(a) = &net.alma
-            && let Some(ms) = a.rtt_ms
-        {
-            let series = self
-                .latency_history
-                .entry("alma-relay".to_string())
-                .or_default();
-            if series.samples.is_empty() {
-                series.push(Some(ms));
             }
         }
     }
@@ -672,70 +639,6 @@ impl App {
             }
         }
         self.last_rate_at = Some(now);
-    }
-
-    pub fn apply_probe_update(&mut self, upd: ProbeUpdate) {
-        self.last_probe_at = Some(Instant::now());
-        for (key, rtt) in upd.rtts {
-            self.latency_history.entry(key.clone()).or_default().push(rtt);
-            if key == "alma-relay" {
-                if let Some(a) = &mut self.snapshot.network.alma {
-                    a.rtt_ms = rtt;
-                }
-            } else if let Some(peer) = self
-                .snapshot
-                .network
-                .peers
-                .iter_mut()
-                .find(|p| p.name == key)
-            {
-                peer.rtt_ms = rtt;
-            }
-        }
-        for peer in &mut self.snapshot.network.peers {
-            if let Some(mux) = upd.mux_states.get(&peer.name) {
-                peer.mux_state = mux.clone();
-            }
-            if let Some(pids) = upd.mosh_by_peer.get(&peer.name) {
-                peer.mosh_pids = pids.clone();
-            }
-        }
-        if let Some(vs) = &mut self.snapshot.network.vpn
-            && let Some(e) = vs.entries.first_mut()
-            && let Some(st) = upd.vpn_state
-        {
-            e.state = st;
-            e.transport = upd.vpn_transport;
-            e.detail = upd.vpn_detail;
-            e.address = upd.vpn_address;
-            if let Some(svc) = upd.vpn_service_state {
-                e.service_state = svc;
-            }
-            e.rtt_ms = upd.vpn_rtt_ms;
-            if let Some(ms) = upd.vpn_rtt_ms {
-                self.latency_history
-                    .entry("vpn".to_string())
-                    .or_default()
-                    .push(Some(ms as f64));
-            }
-        }
-        if let Some(active) = upd.wg_active
-            && let Some(wg) = &mut self.snapshot.network.wg
-        {
-            wg.active = active;
-        }
-        if let Some(mut live_alma) = upd.alma {
-            if live_alma.rtt_ms.is_none()
-                && live_alma.active
-                && let Some(prev) = &self.snapshot.network.alma
-            {
-                live_alma.rtt_ms = prev.rtt_ms;
-            }
-            if !live_alma.active {
-                live_alma.rtt_ms = None;
-            }
-            self.snapshot.network.alma = Some(live_alma);
-        }
     }
 
     pub fn apply_herdr_probe_update(&mut self, upd: HerdrProbeUpdate) {
@@ -819,9 +722,9 @@ impl App {
 
     pub fn active_machine_doc_page(&self) -> Option<MachineDocPage> {
         match self.selected_machine_docs() {
-            MachineDocAvailability::Available(pages) if !pages.is_empty() => {
-                pages.get(self.machine_doc_tab_idx.min(pages.len() - 1)).cloned()
-            }
+            MachineDocAvailability::Available(pages) if !pages.is_empty() => pages
+                .get(self.machine_doc_tab_idx.min(pages.len() - 1))
+                .cloned(),
             _ => None,
         }
     }
@@ -916,6 +819,11 @@ impl App {
     }
 
     pub fn set_tab(&mut self, tab: Tab) {
+        let tab = if tab == Tab::Hardware && self.hardware_cards.is_empty() {
+            Tab::Network
+        } else {
+            tab
+        };
         if self.tab != tab {
             self.tab = tab;
             self.inspector_scroll = 0;
@@ -964,8 +872,8 @@ impl App {
             Tab::Network if !self.network_items.is_empty() => {
                 self.network_idx = (self.network_idx + 1) % self.network_items.len();
             }
-            Tab::Hardware if !self.hardware_controls.is_empty() => {
-                self.hardware_idx = (self.hardware_idx + 1) % self.hardware_controls.len();
+            Tab::Hardware if !self.hardware_cards.is_empty() => {
+                self.hardware_idx = (self.hardware_idx + 1) % self.hardware_cards.len();
             }
             Tab::Machines if !self.machine_entries.is_empty() => {
                 self.machine_idx = (self.machine_idx + 1) % self.machine_entries.len();
@@ -994,8 +902,8 @@ impl App {
                 let n = self.network_items.len();
                 self.network_idx = (self.network_idx + n - 1) % n;
             }
-            Tab::Hardware if !self.hardware_controls.is_empty() => {
-                let n = self.hardware_controls.len();
+            Tab::Hardware if !self.hardware_cards.is_empty() => {
+                let n = self.hardware_cards.len();
                 self.hardware_idx = (self.hardware_idx + n - 1) % n;
             }
             Tab::Machines if !self.machine_entries.is_empty() => {
