@@ -23,8 +23,3 @@ ignores `waypipe` SSH helpers. Layer remote LaTeX PDF preview on top:
   `waypipe`), declare `waypipe` and `poppler-utils` in
   `.chezmoidata/tools.toml`, and reuse existing `yazi` / `yazi.nvim`
   (`<localleader>-`) for quick PDF and figure previews.
-
-## Not bugs
-
-- Neovim's Mason installs language servers on a machine without the `dev`
-  bundle. That is the intended fallback.

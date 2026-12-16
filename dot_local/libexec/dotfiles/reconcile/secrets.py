@@ -55,7 +55,7 @@ def reconcile_secrets(ctx: ReconcileContext) -> DomainOutcome:
             status="deferred",
             summary="rbw not installed yet",
             reason="rbw_missing",
-            retry_hint="Run `dotfiles sync` after pixi installs rbw",
+            retry_hint="Run `dotfiles sync` after mise installs rbw",
         )
 
     unlocked = run_cmd([rbw, "unlocked"], env=ctx.env, timeout=15)

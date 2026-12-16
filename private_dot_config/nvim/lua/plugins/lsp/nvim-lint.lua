@@ -12,8 +12,6 @@ return {
 			text = { "codespell" },
 		}
 
-		local warned = false
-
 		local generation = {}
 		vim.api.nvim_create_autocmd({ "BufEnter", "BufWritePost", "InsertLeave" }, {
 			group = vim.api.nvim_create_augroup("user.lint", { clear = true }),
@@ -26,13 +24,6 @@ return {
 				end
 
 				if vim.fn.executable("codespell") == 0 then
-					if not warned then
-						warned = true
-						vim.notify(
-							"codespell not found — :MasonInstall codespell",
-							vim.log.levels.WARN
-						)
-					end
 					return
 				end
 

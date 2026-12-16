@@ -1,74 +1,25 @@
--- Servers configured under after/lsp/<name>.lua and enabled here, each with
--- the Mason package that installs it on a machine without the lsp bundle.
--- `:checkhealth vim.lsp` lists them and flags any whose binary is missing.
+-- :checkhealth vim.lsp reports missing server binaries.
 local servers = {
-	ruff = "ruff",
-	ty = "ty",
-	clangd = "clangd",
-	lua_ls = "lua-language-server",
-	bashls = "bash-language-server",
-	marksman = "marksman",
-	cmake = "cmake-language-server",
-	dockerls = "dockerfile-language-server",
-	yamlls = "yaml-language-server",
-	jsonls = "json-lsp",
-	taplo = "taplo",
+	"ruff",
+	"ty",
+	"clangd",
+	"rust_analyzer",
+	"lua_ls",
+	"bashls",
+	"marksman",
+	"cmake",
+	"dockerls",
+	"yamlls",
+	"jsonls",
+	"taplo",
 }
-
--- `cond`, not `enabled`: these are installed and managed as usual, just not
--- loaded when nvim is standing in as a terminal scrollback pager.
-local env = require("core.env")
-local cond = not env.scrollback_pager
 
 return {
 	{
-		"mason-org/mason.nvim",
-		cond = cond,
-		-- Not lazy-loaded: setup() is what puts mason's bin directory on PATH,
-		-- and the servers enabled below are resolved from it.
-		lazy = false,
-		opts = {},
-	},
-	{
 		"neovim/nvim-lspconfig",
-		cond = cond,
+		cond = not require("core.env").scrollback_pager,
 		lazy = false,
-		dependencies = { "mason-org/mason.nvim" },
 		config = function()
-			-- vim.lsp.enable() skips a server whose binary is missing without a
-			-- word, so say so once per session, when a file that wants it opens.
-			local hinted = {}
-			vim.api.nvim_create_autocmd("FileType", {
-				group = vim.api.nvim_create_augroup(
-					"user.lsp_missing_hint",
-					{ clear = true }
-				),
-				callback = function(args)
-					local ft = vim.bo[args.buf].filetype
-					for name, mason in pairs(servers) do
-						local config = not hinted[name] and vim.lsp.config[name]
-						local bin = config and type(config.cmd) == "table" and config.cmd[1]
-						if
-							bin
-							and vim.list_contains(config.filetypes or {}, ft)
-							and vim.fn.executable(bin) == 0
-						then
-							hinted[name] = true
-							local msg = env.can_mutate_runtime
-									and ("%s not found on PATH — install it externally or run :MasonInstall %s"):format(
-										bin,
-										mason
-									)
-								or ("%s not found on PATH (read-only sandbox; install it on the host)"):format(
-									bin
-								)
-							vim.notify(msg, vim.log.levels.WARN)
-						end
-					end
-				end,
-				desc = "Warn about missing LSP binaries",
-			})
-
 			vim.api.nvim_create_autocmd("LspAttach", {
 				group = vim.api.nvim_create_augroup(
 					"user.lsp_attach",
@@ -172,7 +123,7 @@ return {
 				desc = "LSP: buffer-local keymaps",
 			})
 
-			vim.lsp.enable(vim.tbl_keys(servers))
+			vim.lsp.enable(servers)
 		end,
 	},
 }

@@ -407,7 +407,7 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
     }
 
     // If reconciliation acquired a brand-new age identity (for instance on first
-    // deployment of dotfiles-reconcile or after pixi installed rbw), apply the
+    // deployment of dotfiles-reconcile or after mise installed rbw), apply the
     // newly decryptable targets and converge dependent domains in the same command.
     if !age_existed_before_apply && age_path.as_ref().is_some_and(|(p, _)| p.is_file()) {
         uerr.print_note_stderr(

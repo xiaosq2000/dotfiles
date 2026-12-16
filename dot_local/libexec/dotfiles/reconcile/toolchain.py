@@ -57,6 +57,45 @@ def _reconcile_pixi_cache(ctx: ReconcileContext, actions: list[str], issues: lis
     return True
 
 
+def _has_chezmoi_replacement(ctx: ReconcileContext, pixi_home: Path) -> bool:
+    shims = ctx.home / ".local/share/mise/shims"
+    dirs = [shims, ctx.home / ".local/bin"]
+    dirs.extend(Path(p) for p in ctx.env.get("PATH", "").split(os.pathsep) if p)
+    root = pixi_home.resolve()
+    for directory in dirs:
+        candidate = directory / "chezmoi"
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            continue
+        if directory.resolve().is_relative_to(root):
+            continue
+        target = candidate.resolve()
+        if not target.is_relative_to(root):
+            return True
+        # The shim can point to Pixi's retained mise, not its retiring chezmoi.
+        if directory == shims and target in (root / "bin/mise", root / "envs/mise/bin/mise"):
+            return True
+    return False
+
+
+def _pixi_would_drop_uninstalled_mise_tools(ctx: ReconcileContext) -> list[str]:
+    pixi_home = Path(ctx.env.get("PIXI_HOME") or (ctx.home / ".pixi"))
+    selection = ctx.config.get("selection") or {}
+    packages = selection.get("packages") or []
+    mise_bins = ctx.config.get("mise_bins") or {}
+    shims = ctx.home / ".local/share/mise/shims"
+    blocked = []
+    for tool_id in selection.get("mise") or []:
+        env = "huggingface_hub" if tool_id == "huggingface-hub" else tool_id
+        if env in packages:
+            continue
+        name = mise_bins.get(tool_id) or tool_id
+        if (shims / name).is_file() and os.access(shims / name, os.X_OK):
+            continue
+        if (pixi_home / "envs" / env).is_dir() or (pixi_home / "bin" / name).is_file():
+            blocked.append(tool_id)
+    return sorted(blocked)
+
+
 def _reconcile_pixi(
     ctx: ReconcileContext,
     prev_digests: dict[str, str],
@@ -108,8 +147,12 @@ def _reconcile_pixi(
         return False, False
 
     manifest_text = manifest.read_text(encoding="utf-8")
-    if (pixi_home / "bin/chezmoi").is_file() and "[envs.chezmoi]" not in manifest_text:
-        msg = "refusing pixi global sync: chezmoi is installed via pixi but absent from manifest"
+    if (
+        (pixi_home / "bin/chezmoi").is_file()
+        and "[envs.chezmoi]" not in manifest_text
+        and not _has_chezmoi_replacement(ctx, pixi_home)
+    ):
+        msg = "refusing pixi global sync: no replacement for pixi's chezmoi"
         ctx.warn(msg)
         issues.append(msg)
         return False, False
@@ -365,15 +408,28 @@ def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict | None = None) -
     new_digests = dict(prev_digests)
 
     cache_ok = _reconcile_pixi_cache(ctx, actions, issues)
-    pixi_ok, _ = _reconcile_pixi(ctx, prev_digests, prev_ok, digests, actions, issues)
+    args = (ctx, prev_digests, prev_ok, digests, actions, issues)
+    if resolve_tool("mise", ctx.env, ctx.home):
+        mise_ok, _ = _reconcile_mise(*args)
+        blocked = [] if mise_ok else _pixi_would_drop_uninstalled_mise_tools(ctx)
+        if blocked:
+            msg = f"deferred pixi global sync until mise installs migrated tool(s): {', '.join(blocked)}"
+            ctx.warn(msg)
+            issues.append(msg)
+            pixi_ok = False
+        else:
+            pixi_ok, _ = _reconcile_pixi(*args)
+    else:
+        # Pixi bootstraps mise on fresh hosts.
+        pixi_ok, _ = _reconcile_pixi(*args)
+        mise_ok, _ = _reconcile_mise(*args)
+
     if pixi_ok and digests.get("pixi_global"):
         new_digests["pixi_global"] = digests["pixi_global"]
-
-    mise_ok, _ = _reconcile_mise(ctx, prev_digests, prev_ok, digests, actions, issues)
     if mise_ok and digests.get("mise_config"):
         new_digests["mise_config"] = digests["mise_config"]
 
-    sheldon_ok, _ = _reconcile_sheldon(ctx, prev_digests, prev_ok, digests, actions, issues)
+    sheldon_ok, _ = _reconcile_sheldon(*args)
     if sheldon_ok and digests.get("sheldon_plugins"):
         new_digests["sheldon_plugins"] = digests["sheldon_plugins"]
 
@@ -384,7 +440,7 @@ def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict | None = None) -
         issues.append(msg)
         fetch_ok = False
     else:
-        fetch_ok, _ = _reconcile_fetch(ctx, prev_digests, prev_ok, digests, actions, issues)
+        fetch_ok, _ = _reconcile_fetch(*args)
         if fetch_ok and not ctx.no_externals and digests.get("downloads"):
             new_digests["downloads"] = digests["downloads"]
 
