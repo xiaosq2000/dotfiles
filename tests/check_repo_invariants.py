@@ -1031,6 +1031,16 @@ def check_markdown_links(tracked: list[tuple[str, str]]) -> None:
                     fail(f"{rel}:{lineno}: broken relative markdown link {raw_target!r}")
 
 
+def check_tui_fleet_independence() -> None:
+    personal = re.compile(r"\b(workstation|laptop|imrl|sicc|vps)\b", re.IGNORECASE)
+    for name in ("ui.rs", "topology.rs"):
+        path = ROOT / "app/src/tui" / name
+        production = path.read_text().split("#[cfg(test)]\nmod tests", 1)[0]
+        match = personal.search(production)
+        if match:
+            raise AssertionError(f"{path}: hardcoded fleet name: {match.group()}")
+
+
 def check_rust_passive_ssh_calls() -> None:
     if not (APP_SRC / "main.rs").is_file():
         fail("missing app/src/main.rs: cannot check passive SSH calls")
@@ -1204,6 +1214,7 @@ def main() -> int:
     check_systemd_unit_compatibility(tracked, machines)
     check_laptop_sshd_loopback_policy()
     check_rust_remote_shell_snippets()
+    check_tui_fleet_independence()
     check_rust_passive_ssh_calls()
     check_herdr_bin_path_validation(tracked)
     check_herdr_passive_reads(tracked)

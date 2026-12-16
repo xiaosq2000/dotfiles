@@ -35,6 +35,8 @@
 #                          (`dotfiles network alma`)
 #   almaAlwaysOn           enable by default unless overridden by persisted state
 #   networkOrder           optional display order; unranked hosts sort by name last
+#   networkTier            optional topology column (`edge`, `personal`, `cluster`);
+#                          inferred from bundles and roles when omitted
 #   moshPixi               use the Pixi mosh-server and start a login zsh
 #   herdrMachines          SSH machine aliases federated into Herdr on this host
 #                          via `dotfiles network herdr sync` (non-destructive; excludes
@@ -67,6 +69,7 @@ connection_name = "IMRL Mesh"
 [machines.workstation]
 almaAlwaysOn = true
 networkOrder = 20
+networkTier = "personal"
 description = "IMRL desktop, Lenovo ThinkStation P3 Tower, one RTX 4080"
 hostnamePattern = "^shuqixiao-ThinkStation-P3-Tower$"
 bundles = ["core", "secrets", "vault", "dev", "desktop"]
@@ -85,6 +88,7 @@ repodataDir = ""
 
 [machines.laptop]
 networkOrder = 40
+networkTier = "personal"
 description = "Lenovo Legion Y9000P IAH7H, one RTX 3070 Ti, works off campus"
 hostnamePattern = "^shuqixiao-Legion-Y9000P-IAH7H$"
 bundles = ["core", "secrets", "vault", "dev", "desktop", "laptop"]
@@ -104,6 +108,7 @@ repodataDir = ""
 
 [machines.imrl]
 networkOrder = 10
+networkTier = "cluster"
 # Checked on 2026-11-22: root services and hardware policy live in lab-infra.
 description = "Shared IMRL lab server (personal ~ only; system config lives in lab-infra)"
 hostnamePattern = "^capios-SYS-420GP-TNR$"
@@ -124,6 +129,7 @@ repodataDir = ""
 
 [machines.sicc]
 networkOrder = 30
+networkTier = "cluster"
 moshPixi = true
 description = "University of Macau SICC cluster login node, Slurm, no sudo"
 # login01, login02, ... Which one you land on is not stable.
@@ -142,6 +148,7 @@ repodataDir = "/tmp/pixi-repodata"
 
 [machines.vps]
 networkOrder = 50
+networkTier = "edge"
 description = "Public VPS, reverse proxy and network plumbing"
 hostnamePattern = ""
 bundles = ["core"]

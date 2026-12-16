@@ -137,6 +137,7 @@ impl Jobs {
             }
             Update::Hardware(report, message) => {
                 app.snapshot.host = *report;
+                app.refresh_hardware();
                 app.status_msg = Some(message);
             }
             Update::Foreground(action) => app.pending_action = Some(action),
@@ -356,6 +357,7 @@ mod tests {
     fn navigation_and_quit_work_while_a_control_is_pending() {
         use crossterm::event::{KeyCode, KeyModifiers};
         let mut app = App::new(build_bootstrap_snapshot());
+        let expected_tab = app.visible_tabs()[1];
         let mut jobs = Jobs::default();
         let (tx, rx) = mpsc::channel();
         jobs.run(&mut app, move || {
@@ -367,7 +369,7 @@ mod tests {
         for key in [KeyCode::Tab, KeyCode::Char('q')] {
             super::super::handle_key(&mut app, key, KeyModifiers::NONE, &mut jobs);
         }
-        assert_eq!(app.tab, Tab::Hardware);
+        assert_eq!(app.tab, expected_tab);
         assert!(app.should_quit);
         tx.send(()).unwrap();
     }
