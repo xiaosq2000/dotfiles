@@ -57,7 +57,12 @@ def _reconcile_pixi_cache(ctx: ReconcileContext, actions: list[str], issues: lis
     return True
 
 
-def _has_chezmoi_replacement(ctx: ReconcileContext, pixi_home: Path) -> bool:
+def _has_chezmoi_replacement(
+    ctx: ReconcileContext,
+    pixi_home: Path,
+    *,
+    mise_retained: bool,
+) -> bool:
     shims = ctx.home / ".local/share/mise/shims"
     dirs = [shims, ctx.home / ".local/bin"]
     dirs.extend(Path(p) for p in ctx.env.get("PATH", "").split(os.pathsep) if p)
@@ -71,8 +76,11 @@ def _has_chezmoi_replacement(ctx: ReconcileContext, pixi_home: Path) -> bool:
         target = candidate.resolve()
         if not target.is_relative_to(root):
             return True
-        # The shim can point to Pixi's retained mise, not its retiring chezmoi.
-        if directory == shims and target in (root / "bin/mise", root / "envs/mise/bin/mise"):
+        if (
+            mise_retained
+            and directory == shims
+            and (target == root / "bin/mise" or target.is_relative_to(root / "envs/mise"))
+        ):
             return True
     return False
 
@@ -81,6 +89,8 @@ def _pixi_would_drop_uninstalled_mise_tools(ctx: ReconcileContext) -> list[str]:
     pixi_home = Path(ctx.env.get("PIXI_HOME") or (ctx.home / ".pixi"))
     selection = ctx.config.get("selection") or {}
     packages = selection.get("packages") or []
+    if not packages:
+        return []
     mise_bins = ctx.config.get("mise_bins") or {}
     shims = ctx.home / ".local/share/mise/shims"
     blocked = []
@@ -150,7 +160,11 @@ def _reconcile_pixi(
     if (
         (pixi_home / "bin/chezmoi").is_file()
         and "[envs.chezmoi]" not in manifest_text
-        and not _has_chezmoi_replacement(ctx, pixi_home)
+        and not _has_chezmoi_replacement(
+            ctx,
+            pixi_home,
+            mise_retained="[envs.mise]" in manifest_text,
+        )
     ):
         msg = "refusing pixi global sync: no replacement for pixi's chezmoi"
         ctx.warn(msg)
@@ -411,7 +425,7 @@ def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict | None = None) -
     args = (ctx, prev_digests, prev_ok, digests, actions, issues)
     if resolve_tool("mise", ctx.env, ctx.home):
         mise_ok, _ = _reconcile_mise(*args)
-        blocked = [] if mise_ok else _pixi_would_drop_uninstalled_mise_tools(ctx)
+        blocked = [] if ctx.dry_run else _pixi_would_drop_uninstalled_mise_tools(ctx)
         if blocked:
             msg = f"deferred pixi global sync until mise installs migrated tool(s): {', '.join(blocked)}"
             ctx.warn(msg)

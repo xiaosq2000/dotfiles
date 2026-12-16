@@ -375,7 +375,16 @@ def test_failed_mise_defers_pixi_migrations() -> None:
         state = json.loads(res.stdout)["domains"]["toolchain"]["state"]
         assert "pixi_global" not in state["digests"], state
 
+        # Failed reshim (mise_ok=True without emitted shims) must also defer pixi sync.
+        (pixi / "bin/mise").write_text('#!/bin/sh\nif [ "$1" = reshim ]; then exit 1; fi\nexit 0\n')
+        dry = json.loads(run_rec(args + ["--dry-run"], env).stdout)
+        assert "pixi global sync" in dry["actions"], dry
+        res_reshim = run_rec(args, env, check=False)
+        assert res_reshim.returncode == 1 and "deferred pixi global sync" in res_reshim.stdout, res_reshim
+        assert not (home / "calls").exists()
+
         # An unrelated mise failure should not block a completed handoff.
+        (pixi / "bin/mise").write_text("#!/bin/sh\nexit 1\n")
         for name in ("codespell", "hf"):
             (home / ".local/share/mise/shims" / name).symlink_to(pixi / "bin/mise")
         res = run_rec(args, env, check=False)
@@ -398,6 +407,21 @@ def test_pixi_requires_independent_chezmoi() -> None:
         assert res.returncode == 1 and "refusing pixi global sync" in res.stdout, res
         assert not (home / "calls").exists()
 
+        # A mise shim pointing into pixi's mise env cannot stand in if [envs.mise] is also dropped.
+        mise_real = home / ".pixi/envs/mise/bin/mise"
+        mise_real.parent.mkdir(parents=True)
+        mise_real.write_text("#!/bin/sh\nexit 0\n")
+        mise_real.chmod(0o755)
+        shim = home / ".local/share/mise/shims/chezmoi"
+        shim.symlink_to(mise_real)
+        manifest = home / ".pixi/manifests/pixi-global.toml"
+        manifest.write_text("[envs.git]\n")
+        res_nomise = run_rec(args, env, check=False)
+        assert res_nomise.returncode == 1 and "refusing pixi global sync" in res_nomise.stdout, res_nomise
+        assert not (home / "calls").exists()
+
+        manifest.write_text("[envs.mise]\n")
+        shim.unlink()
         other.chmod(0o755)
         run_rec(args, env)
         assert (home / "calls").read_text() == "pixi global sync\n"
