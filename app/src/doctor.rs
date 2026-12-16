@@ -345,11 +345,15 @@ fn check_shell_and_git(home: &Path) -> ShellGitCheck {
 
     let sbc_bin = xdg_data_home(home).join("sbc/cli/sbc");
     let sbc_route = if sbc_bin.is_file() {
-        let (rc, out, _) = run_probe(&sbc_bin.to_string_lossy(), &["route"]);
-        (rc == 0)
-            .then(|| out.lines().next().map(|l| l.trim().to_string()))
-            .flatten()
-            .filter(|s| !s.is_empty())
+        crate::process::run_capture_timeout_env(
+            &sbc_bin.to_string_lossy(),
+            &["route"],
+            &[("NO_COLOR", "1")],
+            Duration::from_secs(10),
+        )
+        .filter(|(rc, _, _)| *rc == 0)
+        .map(|(_, out, _)| crate::ui::clean_sbc_route(&out))
+        .filter(|route| !route.is_empty())
     } else {
         None
     };

@@ -7,11 +7,11 @@ use crate::network::{
     format_ms, format_rate, semantic_route_label, warn_rtt_threshold_ms,
 };
 use crate::tui::app::{
-    AGENT_NAMES, App, MachineListEntry, NetworkItemKind, SafetySection, Tab, ToolItemKind,
+    AGENT_NAMES, App, ClickTarget, MachineListEntry, NetworkItemKind, SafetySection, Tab, ToolItemKind,
     TopologyView,
 };
-use crate::tui::docs::{MachineDocAvailability, render_markdown_lines};
-use crate::tui::theme::{TuiTheme, parse_hex};
+use crate::tui::docs::{MachineDocAvailability, MachineDocPage, render_markdown_lines};
+use crate::tui::theme::TuiTheme;
 use crate::ui::{clean_mode, clean_sbc_route};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -125,7 +125,7 @@ impl RenderCtx {
             "ok" | "on" => self.p.ok,
             "warn" => self.p.warn,
             "error" => self.p.error,
-            "pending" | "off" => self.p.border,
+            "pending" | "off" => self.p.fg_muted,
             _ => self.p.fg,
         }
     }
@@ -141,6 +141,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let ctx = RenderCtx { p, canvas };
     let area = frame.area();
     app.visible_tab_bounds.clear();
+    app.expire_toast();
+    app.click_targets.clear();
+    app.help_modal_rect = Rect::default();
     app.inspector_rect = Rect::default();
     app.topology_rect = Rect::default();
     if area.width == 0 || area.height == 0 {
@@ -156,9 +159,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(header_h), // sleek frameless top nav + hairline underline
+            Constraint::Length(header_h), // minimalist top nav + top-aligned hairline
             Constraint::Min(0),           // split content area
-            Constraint::Length(footer_h), // hairline/toast + keycap footer
+            Constraint::Length(footer_h), // hairline/toast + quiet typographic footer
         ])
         .split(area);
 
@@ -183,15 +186,16 @@ pub fn render(frame: &mut Frame, app: &mut App) {
 }
 
 /// Split main content into `(left_list, right_inspector)` with a subtle 1-cell hairline divider.
-fn split_workspace(frame: &mut Frame, ctx: RenderCtx, area: Rect, left_pct: u16) -> (Rect, Rect) {
+fn split_workspace(frame: &mut Frame, ctx: RenderCtx, area: Rect) -> (Rect, Rect) {
     if area.width == 0 || area.height == 0 {
         return (Rect::default(), Rect::default());
     }
     if area.width >= 78 {
+        let left_w = ((area.width as usize * 42) / 100).min(48) as u16;
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
-                Constraint::Percentage(left_pct),
+                Constraint::Length(left_w),
                 Constraint::Length(1),
                 Constraint::Min(0),
             ])
@@ -199,7 +203,7 @@ fn split_workspace(frame: &mut Frame, ctx: RenderCtx, area: Rect, left_pct: u16)
 
         // Single thin vertical divider between list and inspector.
         let bar_lines: Vec<Line> = (0..cols[1].height)
-            .map(|_| Line::from(Span::styled("│", Style::default().fg(ctx.p.border))))
+            .map(|_| Line::from(Span::styled("│", Style::default().fg(ctx.p.rule))))
             .collect();
         frame.render_widget(
             Paragraph::new(bar_lines).style(ctx.base_style()),
@@ -224,7 +228,7 @@ fn split_workspace(frame: &mut Frame, ctx: RenderCtx, area: Rect, left_pct: u16)
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 rule,
-                Style::default().fg(ctx.p.border),
+                Style::default().fg(ctx.p.rule),
             )))
             .style(ctx.base_style()),
             rows[1],
@@ -269,28 +273,28 @@ fn render_pane_header(
     ctx: RenderCtx,
     area: Rect,
     title: &str,
-    right_hint: &str,
-    focused: bool,
+    right_hint: impl Into<Line<'static>>,
 ) {
     if area.height == 0 || area.width == 0 {
         return;
     }
-    let title_color = if focused { ctx.p.primary } else { ctx.p.info };
+    let right_hint = right_hint.into();
     let title_w = display_width(title);
-    let hint_w = display_width(right_hint);
+    let hint_w = right_hint.width();
     let avail = area.width as usize;
 
     let mut spans = vec![Span::styled(
         title.to_string(),
-        Style::default().fg(title_color).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(ctx.p.fg_bright)
+            .add_modifier(Modifier::BOLD),
     )];
-    if !right_hint.is_empty() && avail > title_w + hint_w + 2 {
-        let gap = avail - title_w - hint_w;
-        spans.push(Span::raw(" ".repeat(gap)));
-        spans.push(Span::styled(
-            right_hint.to_string(),
-            Style::default().fg(ctx.p.fg),
-        ));
+    if hint_w > 0 && avail > title_w + hint_w + 2 {
+        spans.push(Span::raw(" ".repeat(avail - title_w - hint_w)));
+        spans.extend(right_hint.spans.into_iter().map(|mut span| {
+            span.style = Style::default().fg(ctx.p.fg_muted).patch(span.style);
+            span
+        }));
     }
     let header_area = Rect {
         x: area.x,
@@ -309,194 +313,210 @@ fn render_header(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         return;
     }
     let p = ctx.p;
-    let g = app.glyphs;
     let width = area.width as usize;
 
     let cz = &app.snapshot.report.checks.chezmoi;
-    let sg = &app.snapshot.report.checks.shell_git;
     let ag = &app.snapshot.report.checks.agents;
-
     let machine = cz.machine.as_deref().unwrap_or("unknown");
-    let theme = cz.theme.as_deref().unwrap_or("unknown");
 
-    // Row 0: brand + tabs on the left, responsive host status on the right.
-    let mut left_spans: Vec<Span> = vec![
-        Span::raw("  "),
-        Span::styled(g.brand, Style::default().fg(p.primary).add_modifier(Modifier::BOLD)),
-        Span::styled(
-            " dotfiles   ",
-            Style::default()
-                .fg(p.fg_bright)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ];
+    // Row 0: clean numbered tabs on the left (no redundant app title), calm status on the right.
+    let tabs = app.visible_tabs();
+    let active_vis = tabs
+        .iter()
+        .position(|&tab| tab == app.tab)
+        .unwrap_or_default();
+    let labels: Vec<_> = tabs
+        .iter()
+        .enumerate()
+        .map(|(i, tab)| format!("{} {}", i + 1, tab.label()))
+        .collect();
+    let tab_gap = 3usize;
+    let all_tabs_w = labels.iter().map(|s| display_width(s)).sum::<usize>()
+        + tab_gap * tabs.len().saturating_sub(1);
 
-    let mut left_used: usize = left_spans.iter().map(Span::width).sum();
+    let mut left_spans: Vec<Span> = Vec::new();
+    let mut left_used: usize = 0;
     let mut active_seg: Option<(usize, usize)> = None;
 
-    let tabs = app.visible_tabs();
-    for (i, &tab) in tabs.iter().enumerate() {
-        let mut tab_spans: Vec<Span> = Vec::new();
-        let is_active = tab == app.tab;
-        let num_style = if is_active {
+    let push_tab = |spans: &mut Vec<Span>,
+                    used: &mut usize,
+                    active_seg: &mut Option<(usize, usize)>,
+                    bounds: &mut Vec<(Tab, u16, u16)>,
+                    vis_idx: usize| {
+        let start = *used;
+        let label = &labels[vis_idx];
+        let end = start + display_width(label);
+        let style = if vis_idx == active_vis {
+            *active_seg = Some((start, end));
             Style::default().fg(p.primary).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(p.border)
+            Style::default().fg(p.fg_muted)
         };
-        let label_style = if is_active {
-            Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(p.fg)
-        };
-
-        tab_spans.push(Span::styled(format!("{} ", i + 1), num_style));
-        if app.has_nerd_icons {
-            let icon_style = if is_active {
-                Style::default().fg(p.primary)
-            } else {
-                Style::default().fg(p.fg)
-            };
-            tab_spans.push(Span::styled(format!("{} ", tab.icon(g)), icon_style));
-        }
-        tab_spans.push(Span::styled(tab.label(), label_style));
-
-        let seg_w: usize = tab_spans.iter().map(Span::width).sum();
-        let start = left_used;
-        let end = start + seg_w;
-        if end > width {
-            break;
-        }
-        if is_active {
-            active_seg = Some((start, end));
-        }
-        app.visible_tab_bounds.push((tab, start as u16, end as u16));
-        left_spans.extend(tab_spans);
-        left_used = end;
-
-        if i + 1 < tabs.len() && left_used + 3 <= width {
-            left_spans.push(Span::raw("   "));
-            left_used += 3;
-        }
-    }
-
-    // Build right-aligned status chunks progressively according to remaining columns.
-    let mut right_spans: Vec<Span> = Vec::new();
-    let mut right_w: usize = 0;
-    let max_right = width.saturating_sub(left_used + 3);
-
-    let push_right = |spans: &mut Vec<Span>, w: &mut usize, add: Vec<(String, Style)>| {
-        let add_w: usize = add.iter().map(|(s, _)| display_width(s)).sum();
-        if *w + add_w <= max_right {
-            for (s, st) in add {
-                spans.push(Span::styled(s, st));
-            }
-            *w += add_w;
-        }
+        spans.push(Span::styled(label.clone(), style));
+        bounds.push((tabs[vis_idx], start as u16, end as u16));
+        *used = end;
     };
 
-    if app.refreshing {
-        let spin = SPINNER[app.tick % SPINNER.len()];
-        push_right(
-            &mut right_spans,
-            &mut right_w,
-            vec![(
-                format!("{spin} "),
-                Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
-            )],
-        );
+    if width >= all_tabs_w + 4 {
+        left_spans.push(Span::raw("  "));
+        left_used = 2;
+        for i in 0..tabs.len() {
+            if i > 0 {
+                left_spans.push(Span::raw("   "));
+                left_used += tab_gap;
+            }
+            push_tab(
+                &mut left_spans,
+                &mut left_used,
+                &mut active_seg,
+                &mut app.visible_tab_bounds,
+                i,
+            );
+        }
+    } else {
+        // Narrow pane: sliding window anchored on the active tab so it stays visible and clickable.
+        let narrow_gap = 2usize;
+        let lead = if width >= 20 { 2 } else { usize::from(width > 2) };
+        let window_width = |lo: usize, hi: usize| -> usize {
+            let left_mark = if lo > 0 { 2 } else { 0 };
+            let right_mark = if hi + 1 < tabs.len() { 2 } else { 0 };
+            let tabs_w: usize = (lo..=hi)
+                .map(|i| display_width(&labels[i]))
+                .sum::<usize>()
+                + narrow_gap * hi.saturating_sub(lo);
+            lead + left_mark + tabs_w + right_mark
+        };
+
+        if window_width(active_vis, active_vis) <= width {
+            let mut lo = active_vis;
+            let mut hi = active_vis;
+            loop {
+                let mut expanded = false;
+                if hi + 1 < tabs.len() && window_width(lo, hi + 1) <= width {
+                    hi += 1;
+                    expanded = true;
+                }
+                if lo > 0 && window_width(lo - 1, hi) <= width {
+                    lo -= 1;
+                    expanded = true;
+                }
+                if !expanded {
+                    break;
+                }
+            }
+            if lead > 0 {
+                left_spans.push(Span::raw(" ".repeat(lead)));
+                left_used += lead;
+            }
+            if lo > 0 {
+                app.click_targets.push((
+                    Rect::new(area.x + left_used as u16, area.y, 1, 1),
+                    ClickTarget::Tab(tabs[(active_vis + tabs.len() - 1) % tabs.len()]),
+                ));
+                left_spans.push(Span::styled("‹ ", Style::default().fg(p.fg_muted)));
+                left_used += 2;
+            }
+            for idx in lo..=hi {
+                if idx > lo {
+                    left_spans.push(Span::raw("  "));
+                    left_used += narrow_gap;
+                }
+                push_tab(
+                    &mut left_spans,
+                    &mut left_used,
+                    &mut active_seg,
+                    &mut app.visible_tab_bounds,
+                    idx,
+                );
+            }
+            if hi + 1 < tabs.len() && left_used + 2 <= width {
+                app.click_targets.push((
+                    Rect::new(area.x + left_used as u16 + 1, area.y, 1, 1),
+                    ClickTarget::Tab(tabs[(active_vis + 1) % tabs.len()]),
+                ));
+                left_spans.push(Span::styled(" ›", Style::default().fg(p.fg_muted)));
+                left_used += 2;
+            }
+        } else {
+            // Ultra-narrow terminal (e.g. 10 cols): show active tab label without overflowing.
+            let label = truncate_to_width(app.tab.label(), width);
+            let seg_w = display_width(&label);
+            if seg_w > 0 {
+                active_seg = Some((0, seg_w));
+                if label == app.tab.label() {
+                    app.visible_tab_bounds.push((app.tab, 0, seg_w as u16));
+                }
+                left_spans.push(Span::styled(
+                    label,
+                    Style::default().fg(p.primary).add_modifier(Modifier::BOLD),
+                ));
+                left_used = seg_w;
+            }
+        }
     }
 
+    // Minimalist right status: persistent `● host` plus transient badges only when active.
     let status_dot = match app.snapshot.report.status.as_str() {
-        "ok" => g.on,
-        "warn" => g.warn,
-        "pending" => g.off,
-        _ => g.err,
+        "ok" => app.glyphs.on,
+        "warn" => app.glyphs.warn,
+        "pending" => app.glyphs.off,
+        _ => app.glyphs.err,
     };
     let status_col = ctx.status_color(&app.snapshot.report.status);
-    push_right(
-        &mut right_spans,
-        &mut right_w,
-        vec![
-            (format!("{status_dot} "), Style::default().fg(status_col)),
-            (
-                machine.to_string(),
-                Style::default()
-                    .fg(p.fg_bright)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ],
-    );
+    let core_spans = vec![
+        Span::styled(format!("{status_dot} "), Style::default().fg(status_col)),
+        Span::styled(machine.to_string(), Style::default().fg(p.fg)),
+    ];
+    let core_w: usize = core_spans.iter().map(Span::width).sum();
 
-    if app.is_previewing_other_theme() {
-        push_right(
-            &mut right_spans,
-            &mut right_w,
-            vec![
-                (" · ".to_string(), Style::default().fg(p.border)),
-                (
-                    "preview".to_string(),
-                    Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
-                ),
-            ],
-        );
-    } else {
-        push_right(
-            &mut right_spans,
-            &mut right_w,
-            vec![
-                (" · ".to_string(), Style::default().fg(p.border)),
-                (theme.to_string(), Style::default().fg(p.accent)),
-            ],
-        );
-    }
+    let right_margin = 2usize;
+    let min_gap = 3usize;
+    let avail_right = width.saturating_sub(left_used + min_gap + right_margin);
 
-    if let Some(active_jail) = &ag.active_jail {
-        push_right(
-            &mut right_spans,
-            &mut right_w,
-            vec![
-                (" · ".to_string(), Style::default().fg(p.border)),
-                (format!("jail:{active_jail}"), Style::default().fg(p.ok)),
-            ],
-        );
-    } else if let Some(route) = &sg.sbc_route {
-        push_right(
-            &mut right_spans,
-            &mut right_w,
-            vec![
-                (" · ".to_string(), Style::default().fg(p.border)),
-                (clean_sbc_route(route), Style::default().fg(p.vcs)),
-            ],
-        );
-    }
+    if app.refreshing && avail_right < core_w + 3 && width >= left_used + right_margin + 2 {
+        left_spans.push(Span::raw(" ".repeat(width - left_used - right_margin - 1)));
+        left_spans.push(Span::styled(SPINNER[app.tick % SPINNER.len()], p.warn));
+    } else if core_w <= avail_right {
+        let mut candidates: Vec<Span> = Vec::new();
+        if app.refreshing {
+            let spin = SPINNER[app.tick % SPINNER.len()];
+            candidates.push(Span::styled(
+                spin.to_string(),
+                Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
+            ));
+        }
+        if app.is_previewing_other_theme() {
+            candidates.push(Span::styled(
+                "preview",
+                Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
+            ));
+        }
+        if app.mask_ips {
+            candidates.push(Span::styled(
+                "private",
+                Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
+            ));
+        }
+        if let Some(active_jail) = &ag.active_jail {
+            candidates.push(Span::styled(
+                format!("jail:{active_jail}"),
+                Style::default().fg(p.ok),
+            ));
+        }
 
-    if app.mask_ips {
-        push_right(
-            &mut right_spans,
-            &mut right_w,
-            vec![
-                (" · ".to_string(), Style::default().fg(p.border)),
-                (
-                    "private".to_string(),
-                    Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
-                ),
-            ],
-        );
-    }
+        let mut right_spans: Vec<Span> = Vec::new();
+        let mut right_w = core_w;
+        for badge in candidates {
+            let bw = badge.width();
+            if right_w + bw + 2 <= avail_right {
+                right_spans.push(badge);
+                right_spans.push(Span::raw("  "));
+                right_w += bw + 2;
+            }
+        }
+        right_spans.extend(core_spans);
 
-    if let Some(badge) = adapters::hardware_badge(app) {
-        push_right(
-            &mut right_spans,
-            &mut right_w,
-            vec![
-                (" · ".to_string(), Style::default().fg(p.border)),
-                (badge.to_string(), Style::default().fg(p.ok)),
-            ],
-        );
-    }
-
-    if right_w > 0 && width > left_used + right_w + 2 {
-        let pad = width - left_used - right_w - 2;
+        let pad = width - left_used - right_w - right_margin;
         left_spans.push(Span::raw(" ".repeat(pad)));
         left_spans.extend(right_spans);
         left_spans.push(Span::raw("  "));
@@ -513,7 +533,8 @@ fn render_header(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         row0,
     );
 
-    // Row 1: full-width hairline with active-tab accent underline.
+    // Row 1: top-aligned hairline (`▔`) sits snug beneath tab text while its lower 7/8
+    // naturally provides breathing room above pane headers.
     if area.height >= 2 {
         let row1 = Rect {
             x: area.x,
@@ -521,32 +542,198 @@ fn render_header(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             width: area.width,
             height: 1,
         };
-        let mut rule_spans = Vec::new();
-        if let Some((start, end)) = active_seg {
-            let s = start.min(width);
-            let e = end.min(width);
-            if s > 0 {
-                rule_spans.push(Span::styled("─".repeat(s), Style::default().fg(p.border)));
-            }
-            if e > s {
-                rule_spans.push(Span::styled(
-                    "━".repeat(e - s),
-                    Style::default().fg(p.primary),
-                ));
-            }
-            if e < width {
-                rule_spans.push(Span::styled(
-                    "─".repeat(width - e),
-                    Style::default().fg(p.border),
-                ));
-            }
-        } else {
-            rule_spans.push(Span::styled("─".repeat(width), Style::default().fg(p.border)));
-        }
         frame.render_widget(
-            Paragraph::new(Line::from(rule_spans)).style(ctx.base_style()),
+            Paragraph::new(tab_rule(width, active_seg, p)).style(ctx.base_style()),
             row1,
         );
+    }
+}
+
+fn tab_rule(width: usize, active: Option<(usize, usize)>, p: TuiTheme) -> Line<'static> {
+    let (start, end) = active.unwrap_or_default();
+    let start = start.min(width);
+    let end = end.min(width);
+    Line::from(vec![
+        Span::styled("▔".repeat(start), p.rule),
+        Span::styled("▔".repeat(end - start), p.primary),
+        Span::styled("▔".repeat(width - end), p.rule),
+    ])
+}
+
+/// Keep the logical index separate from the visual index (which includes headings).
+struct ListRow {
+    index: Option<usize>,
+    lines: Vec<Line<'static>>,
+}
+
+impl ListRow {
+    fn message(text: &'static str) -> Self {
+        Self {
+            index: None,
+            lines: vec![Line::raw(text)],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ListLayout {
+    width: usize,
+    p: TuiTheme,
+}
+
+impl ListLayout {
+    fn new(area: Rect, p: TuiTheme) -> Self {
+        Self {
+            width: area.width as usize,
+            p,
+        }
+    }
+
+    fn group_header(self, label: &str, top_gap: bool) -> ListRow {
+        let prefix = format!("  {label} ");
+        let rest = self.width.saturating_sub(display_width(&prefix) + 1);
+        let mut lines = Vec::new();
+        if top_gap {
+            lines.push(Line::raw(""));
+        }
+        lines.push(Line::from(vec![
+            Span::styled(prefix, self.p.fg_muted),
+            Span::styled("─".repeat(rest), self.p.rule),
+        ]));
+        ListRow { index: None, lines }
+    }
+
+    // Reserve one cell for the gutter, three for the icon and one for right padding.
+    fn content_width(self) -> usize {
+        self.width.saturating_sub(5)
+    }
+
+    fn title(self, text: &str) -> Span<'static> {
+        Span::styled(
+            text.to_owned(),
+            Style::default()
+                .fg(self.p.fg_bright)
+                .add_modifier(Modifier::BOLD),
+        )
+    }
+
+    fn single_line_row(
+        self,
+        index: usize,
+        icon: (&str, Color),
+        title: impl Into<Line<'static>>,
+        status: impl Into<Line<'static>>,
+    ) -> ListRow {
+        let width = self.content_width();
+        let mut title = title.into();
+        let mut status = status.into();
+        // Long versions and probe messages must not crowd out the identifier.
+        fit_spans(&mut status, width.saturating_sub(title.width().min(8) + 2));
+        fit_spans(
+            &mut title,
+            if status.width() == 0 {
+                width
+            } else {
+                width.saturating_sub(status.width() + 2)
+            },
+        );
+        let mut spans = vec![Span::styled(format!(" {} ", icon.0), icon.1)];
+        let gap = width.saturating_sub(title.width() + status.width());
+        spans.extend(title.spans);
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.extend(status.spans);
+        spans.push(Span::raw(" "));
+        ListRow {
+            index: Some(index),
+            lines: vec![Line::from(spans)],
+        }
+    }
+
+    fn two_line_card(
+        self,
+        index: usize,
+        icon: (&str, Color),
+        title: &str,
+        status: impl Into<Line<'static>>,
+        subtitle: (&str, Color),
+    ) -> ListRow {
+        let mut row = self.single_line_row(index, icon, self.title(title), status);
+        row.lines.push(Line::from(vec![
+            Span::raw("   "),
+            Span::styled(
+                truncate_to_width(subtitle.0, self.content_width()),
+                subtitle.1,
+            ),
+        ]));
+        row
+    }
+
+    fn control_card(self, index: usize, card: &ControlCard, app: &App) -> ListRow {
+        let (icon, color) = visual(app, self.p, card.state);
+        self.two_line_card(
+            index,
+            (icon, color),
+            &card.title,
+            Span::styled(card.state_label.clone(), color),
+            (&card.presentation(app.mask_ips).subtitle, self.p.fg),
+        )
+    }
+}
+
+fn fit_spans(line: &mut Line<'static>, mut width: usize) {
+    if line.width() <= width {
+        return;
+    }
+    for (i, span) in line.spans.iter_mut().enumerate() {
+        if span.width() >= width {
+            span.content = truncate_to_width(&span.content, width).into();
+            line.spans.truncate(i + 1);
+            break;
+        }
+        width -= span.width();
+    }
+}
+
+fn render_selectable_list(
+    frame: &mut Frame,
+    targets: &mut Vec<(Rect, ClickTarget)>,
+    ctx: RenderCtx,
+    area: Rect,
+    rows: Vec<ListRow>,
+    selected: usize,
+) {
+    let mut state = ListState::default();
+    state.select(rows.iter().position(|row| row.index == Some(selected)));
+    let mut geometry = Vec::with_capacity(rows.len());
+    let items = rows.into_iter().map(|mut row| {
+        geometry.push((row.index, row.lines.len() as u16));
+        if let Some(idx) = row.index {
+            let gutter = if idx == selected {
+                Span::styled("▎", ctx.p.primary)
+            } else {
+                Span::raw(" ")
+            };
+            for line in &mut row.lines {
+                line.spans.insert(0, gutter.clone());
+            }
+        }
+        ListItem::new(row.lines)
+    });
+    let list = List::new(items)
+        .style(ctx.base_style())
+        .highlight_style(Style::default().bg(ctx.p.surface));
+    frame.render_stateful_widget(list, area, &mut state);
+
+    // Ratatui computes the offset during rendering and displays only whole items.
+    let mut y = area.y;
+    for (index, height) in geometry.into_iter().skip(state.offset()) {
+        if height > area.bottom().saturating_sub(y) {
+            break;
+        }
+        if let Some(idx) = index {
+            targets.push((Rect { y, height, ..area }, ClickTarget::Row(idx)));
+        }
+        y += height;
     }
 }
 
@@ -556,6 +743,7 @@ fn render_inspector_panel(
     ctx: RenderCtx,
     area: Rect,
     title: &str,
+    pinned: Vec<Line<'static>>,
     lines: Vec<Line<'static>>,
 ) {
     app.inspector_rect = area;
@@ -564,7 +752,16 @@ fn render_inspector_panel(
         app.inspector_scroll = 0;
         return;
     }
-    let (hdr, body) = split_pane_header(area);
+    let (hdr, mut body) = split_pane_header(area);
+    if !pinned.is_empty() {
+        let height = (pinned.len() as u16).min(body.height);
+        frame.render_widget(
+            Paragraph::new(pinned).style(ctx.base_style()),
+            Rect { height, ..body },
+        );
+        body.y += height;
+        body.height -= height;
+    }
     let content_h = wrapped_line_count(&lines, body.width);
     let view_h = body.height as usize;
     let max_scroll = content_h.saturating_sub(view_h).min(u16::MAX as usize) as u16;
@@ -582,7 +779,7 @@ fn render_inspector_panel(
         "↕ J/K scroll".to_string()
     };
 
-    render_pane_header(frame, ctx, hdr, title, &scroll_hint, false);
+    render_pane_header(frame, ctx, hdr, title, scroll_hint);
 
     if body.width > 0 && body.height > 0 {
         let panel = Paragraph::new(lines)
@@ -624,7 +821,7 @@ fn combine_status(a: &str, b: &str) -> &'static str {
 
 fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let p = ctx.p;
-    let (left, right) = split_workspace(frame, ctx, area, 40);
+    let (left, right) = split_workspace(frame, ctx, area);
     let (lhdr, lbody) = split_pane_header(left);
 
     let checks = &app.snapshot.report.checks;
@@ -764,40 +961,32 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     } else {
         format!("{ok_count}/{} ok", sections.len())
     };
-    render_pane_header(frame, ctx, lhdr, "SAFETY & INTEGRITY", &health_hint, true);
+    render_pane_header(frame, ctx, lhdr, "Safety & Integrity", health_hint);
 
-    let items: Vec<ListItem> = sections
+    let selected_idx = app.safety_idx.min(SafetySection::ALL.len() - 1);
+    let layout = ListLayout::new(lbody, p);
+    let items = sections
         .iter()
-        .map(|(_, name, status, summary)| {
+        .enumerate()
+        .map(|(i, (_, name, status, summary))| {
             let icon = glyph_for_status(status, app);
             let col = ctx.status_color(status);
-            let sub_col = if *status == "pending" { p.border } else { p.fg };
-            ListItem::new(vec![
-                Line::from(vec![
-                    Span::styled(format!(" {icon}  "), Style::default().fg(col)),
-                    Span::styled(
-                        *name,
-                        Style::default()
-                            .fg(p.fg_bright)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]),
-                Line::from(vec![
-                    Span::raw("    "),
-                    Span::styled(summary.clone(), Style::default().fg(sub_col)),
-                ]),
-            ])
+            let sub_col = if *status == "pending" {
+                p.fg_muted
+            } else {
+                p.fg
+            };
+            layout.two_line_card(i, (icon, col), name, "", (summary, sub_col))
         })
         .collect();
-
-    let mut list_state = ListState::default();
-    let selected_idx = app.safety_idx.min(SafetySection::ALL.len() - 1);
-    list_state.select(Some(selected_idx));
-    let list = List::new(items)
-        .style(ctx.base_style())
-        .highlight_style(Style::default().fg(p.primary).bg(p.surface))
-        .highlight_symbol("▎");
-    frame.render_stateful_widget(list, lbody, &mut list_state);
+    render_selectable_list(
+        frame,
+        &mut app.click_targets,
+        ctx,
+        lbody,
+        items,
+        selected_idx,
+    );
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let title = match SafetySection::ALL[selected_idx] {
@@ -813,18 +1002,10 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             lines.push(kv("Age Identity", age_val, p));
             lines.push(kv(
                 "policy.json",
-                if sec.policy_json_valid {
-                    "valid"
-                } else {
-                    "missing/invalid"
-                },
+                if sec.policy_json_valid { "valid" } else { "missing/invalid" },
                 p,
             ));
-            lines.push(kv(
-                "Loose SSH Keys",
-                &sec.loose_ssh_keys.len().to_string(),
-                p,
-            ));
+            lines.push(kv("Loose SSH Keys", &sec.loose_ssh_keys.len().to_string(), p));
             for lk in &sec.loose_ssh_keys {
                 lines.push(Line::from(vec![
                     Span::styled("│ ", Style::default().fg(p.error)),
@@ -841,10 +1022,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                 lines.push(kv("Masked Dirs", &policy.secrets.masked_dirs.join(", "), p));
                 lines.push(kv(
                     "Masked Files",
-                    &format!(
-                        "{} entries + ~/.ssh private keys",
-                        policy.secrets.masked_files.len()
-                    ),
+                    &format!("{} entries + ~/.ssh private keys", policy.secrets.masked_files.len()),
                     p,
                 ));
             }
@@ -866,7 +1044,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     )));
                 }
             }
-            "SECRETS & POLICY"
+            "Secrets & Policy"
         }
         SafetySection::Sandboxes => {
             if ag.status == "pending" {
@@ -926,9 +1104,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                             Span::styled(format!("{dot} "), Style::default().fg(col)),
                             Span::styled(
                                 format!("{name:<8} "),
-                                Style::default()
-                                    .fg(p.fg_bright)
-                                    .add_modifier(Modifier::BOLD),
+                                Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
                             ),
                             Span::styled(
                                 cov_lbl,
@@ -959,7 +1135,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     }
                 }
             }
-            "SANDBOXES & HOOKS"
+            "Sandboxes & Hooks"
         }
         SafetySection::Drift => {
             lines.push(section_heading("Home (~ · chezmoi)", p));
@@ -1001,11 +1177,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             } else {
                 lines.push(kv(
                     "State Ledger",
-                    if rec.state_present {
-                        "present"
-                    } else {
-                        "uninitialized"
-                    },
+                    if rec.state_present { "present" } else { "uninitialized" },
                     p,
                 ));
                 push_rows(&mut lines, &[adapters::process_status(app)], app, p);
@@ -1077,7 +1249,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     }
                 }
             }
-            "DRIFT · ~ & /"
+            "Drift · ~ & /"
         }
         SafetySection::Hygiene => {
             if sg.status == "pending" {
@@ -1099,16 +1271,10 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                 ));
                 lines.push(kv(
                     "diff.external",
-                    sg.git_diff_external
-                        .as_deref()
-                        .unwrap_or("(unset — native)"),
+                    sg.git_diff_external.as_deref().unwrap_or("(unset — native)"),
                     p,
                 ));
-                lines.push(kv(
-                    "zoxide",
-                    sg.zoxide.as_deref().unwrap_or("not installed"),
-                    p,
-                ));
+                lines.push(kv("zoxide", sg.zoxide.as_deref().unwrap_or("not installed"), p));
                 let sbc_display = sg.sbc_route.as_deref().map(clean_sbc_route);
                 lines.push(kv("sbc route", sbc_display.as_deref().unwrap_or("-"), p));
                 lines.push(kv(
@@ -1132,64 +1298,52 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     }
                 }
             }
-            "SHELL & GIT HYGIENE"
+            "Shell & Git Hygiene"
         }
     };
 
-    render_inspector_panel(frame, app, ctx, right, title, lines);
+    render_inspector_panel(frame, app, ctx, right, title, Vec::new(), lines);
 }
 
 fn render_themes(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let p = ctx.p;
-    let (left, right) = split_workspace(frame, ctx, area, 42);
+    let (left, right) = split_workspace(frame, ctx, area);
     let (lhdr, lbody) = split_pane_header(left);
 
     render_pane_header(
         frame,
         ctx,
         lhdr,
-        "THEME STUDIO",
-        &format!("{} variants", app.themes.len()),
-        true,
+        "Theme Studio",
+        format!("{} variants", app.themes.len()),
     );
 
-    let items: Vec<ListItem> = app
+    let layout = ListLayout::new(lbody, p);
+    let items = app
         .themes
         .iter()
-        .map(|item| {
-            let marker = if item.active { app.glyphs.star } else { " " };
-            let mode_col = if item.spec.appearance == "light" { p.warn } else { p.info };
-            ListItem::new(vec![
-                Line::from(vec![
-                    Span::styled(
-                        format!(" {marker} "),
-                        Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{:<20}", item.slug),
-                        Style::default()
-                            .fg(p.fg_bright)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(item.spec.appearance.clone(), Style::default().fg(mode_col)),
-                ]),
-                Line::from(vec![
-                    Span::raw("   "),
-                    Span::styled(item.spec.description.clone(), Style::default().fg(p.fg)),
-                ]),
-            ])
+        .enumerate()
+        .map(|(i, item)| {
+            let marker = if item.active { app.glyphs.on } else { " " };
+            let mode = &item.spec.appearance;
+            let mode_col = if mode == "light" { p.warn } else { p.info };
+            layout.two_line_card(
+                i,
+                (marker, p.ok),
+                &item.slug,
+                Span::styled(mode.clone(), mode_col),
+                (&item.spec.description, p.fg),
+            )
         })
         .collect();
-
-    let mut state = ListState::default();
-    if !app.themes.is_empty() {
-        state.select(Some(app.theme_idx));
-    }
-    let list = List::new(items)
-        .style(ctx.base_style())
-        .highlight_style(Style::default().fg(p.primary).bg(p.surface))
-        .highlight_symbol("▎");
-    frame.render_stateful_widget(list, lbody, &mut state);
+    render_selectable_list(
+        frame,
+        &mut app.click_targets,
+        ctx,
+        lbody,
+        items,
+        app.theme_idx,
+    );
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let Some(item) = app.themes.get(app.theme_idx) {
@@ -1206,21 +1360,24 @@ fn render_themes(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         lines.push(section_heading("Palette", p));
 
         let swatches = [
-            ("bg", &s.fzf.bg),
-            ("surface", &s.fzf.bg_plus),
-            ("fg", &s.fzf.fg),
-            ("bright", &s.fzf.fg_plus),
-            ("primary", &s.starship.primary),
-            ("accent", &s.starship.accent),
-            ("info", &s.starship.lang),
-            ("vcs", &s.starship.vcs),
-            ("warn", &s.starship.warn),
-            ("error", &s.starship.error),
+            ("bg", p.bg),
+            ("surface", p.surface),
+            ("bright", p.fg_bright),
+            ("fg", p.fg),
+            ("muted", p.fg_muted),
+            ("rule", p.rule),
+            ("primary", p.primary),
+            ("accent", p.accent),
+            ("info", p.info),
+            ("vcs", p.vcs),
+            ("warn", p.warn),
+            ("error", p.error),
         ];
         for chunk in swatches.chunks(2) {
             let mut spans = Vec::new();
-            for (label, hex) in chunk {
-                let col = parse_hex(hex).unwrap_or(p.fg);
+            for &(label, col) in chunk {
+                let Color::Rgb(r, g, b) = col else { continue };
+                let hex = format!("#{r:02x}{g:02x}{b:02x}");
                 spans.push(Span::styled("███ ", Style::default().fg(col)));
                 spans.push(Span::styled(
                     format!("{label:<8}"),
@@ -1248,11 +1405,20 @@ fn render_themes(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                 .unwrap_or("host")
         );
         lines.push(Line::from(vec![
-            Span::styled(user_host, Style::default().fg(p.primary).add_modifier(Modifier::BOLD)),
-            Span::styled("~/dotfiles ", Style::default().fg(p.info).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                user_host,
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "~/dotfiles ",
+                Style::default().fg(p.info).add_modifier(Modifier::BOLD),
+            ),
             Span::styled("main ", Style::default().fg(p.vcs)),
             Span::styled("pixi ", Style::default().fg(p.accent)),
-            Span::styled("❯ ", Style::default().fg(p.primary).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "❯ ",
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ),
             Span::styled("dotfiles doctor", Style::default().fg(p.fg_bright)),
         ]));
 
@@ -1281,16 +1447,16 @@ fn render_themes(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     }
 
     let preview_title = if app.is_previewing_other_theme() {
-        "LIVE PREVIEW (UNSAVED)"
+        "Live Preview (Unsaved)"
     } else {
-        "ACTIVE PALETTE"
+        "Active Palette"
     };
-    render_inspector_panel(frame, app, ctx, right, preview_title, lines);
+    render_inspector_panel(frame, app, ctx, right, preview_title, Vec::new(), lines);
 }
 
 fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let p = ctx.p;
-    let (left, right) = split_workspace(frame, ctx, area, 46);
+    let (left, right) = split_workspace(frame, ctx, area);
     let hdr_h = left.height.min(2);
     let filter_h = left.height.saturating_sub(hdr_h).min(2);
     let left_chunks = Layout::default()
@@ -1323,7 +1489,7 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     } else {
         format!("{} agents · {} pkgs", AGENT_NAMES.len(), app.toolchain_rows.len())
     };
-    render_pane_header(frame, ctx, left_chunks[0], "TOOLS", &count_label, true);
+    render_pane_header(frame, ctx, left_chunks[0], "Tools", count_label);
 
     // Inline filter bar (horizontally scrolled so cursor & newest chars stay visible)
     if left_chunks[1].width > 0 && left_chunks[1].height > 0 {
@@ -1335,10 +1501,10 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             Line::from(vec![
                 Span::styled(
                     icon_prefix,
-                    Style::default().fg(p.primary).add_modifier(Modifier::BOLD),
+                    Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(visible_q, Style::default().fg(p.fg_bright)),
-                Span::styled("▏", Style::default().fg(p.primary)),
+                Span::styled("▏", Style::default().fg(p.accent)),
             ])
         } else if !app.tools_filter.is_empty() {
             let hint = "  (Esc clear)";
@@ -1352,8 +1518,8 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             ])
         } else {
             Line::from(vec![
-                Span::styled(icon_prefix, Style::default().fg(p.border)),
-                Span::styled("Press / to filter agents & tools...", Style::default().fg(p.fg)),
+                Span::styled(icon_prefix, Style::default().fg(p.fg_muted)),
+                Span::styled("Press / to filter agents & tools...", Style::default().fg(p.fg_muted)),
             ])
         };
         let filter_area = Rect {
@@ -1373,82 +1539,61 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     }
 
     let ag = &app.snapshot.report.checks.agents;
-    let row_w = (left_chunks[2].width as usize).saturating_sub(1);
-    let make_group_header = |label: &str, top_gap: bool| -> ListItem<'static> {
-        let prefix = format!(" {label} ");
-        let rule_len = row_w.saturating_sub(display_width(&prefix) + 1);
-        let hdr_line = Line::from(vec![
-            Span::styled(
-                prefix,
-                Style::default().fg(p.info).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("─".repeat(rule_len), Style::default().fg(p.border)),
-        ]);
-        if top_gap {
-            ListItem::new(vec![Line::raw(""), hdr_line])
-        } else {
-            ListItem::new(vec![hdr_line])
-        }
-    };
-
-    let mut items: Vec<ListItem> = Vec::with_capacity(filtered.len() + 2);
-    let mut selected_visual_idx: Option<usize> = None;
+    let layout = ListLayout::new(left_chunks[2], p);
+    let mut items = Vec::with_capacity(filtered.len() + 2);
     let mut emitted_agents = false;
     let mut emitted_toolchain = false;
 
     if filtered.is_empty() {
-        items.push(ListItem::new(Line::from(Span::styled(
-            "  No matching agents or tools.",
-            Style::default().fg(p.fg),
-        ))));
+        items.push(ListRow::message("  No matching agents or tools."));
     } else {
         for (idx, kind) in filtered.iter().enumerate() {
             match kind {
                 ToolItemKind::Agent(name) => {
                     if !emitted_agents {
-                        items.push(make_group_header("AGENTS", false));
+                        items.push(layout.group_header("Agents", false));
                         emitted_agents = true;
-                    }
-                    if idx == app.tools_idx {
-                        selected_visual_idx = Some(items.len());
                     }
                     let entry = ag.agents.get(*name);
                     let installed = entry.and_then(|e| e.binary.as_ref()).is_some();
                     let notify_ok = entry.and_then(|e| e.notify_configured).unwrap_or(false);
                     let dot = if installed { app.glyphs.on } else { app.glyphs.off };
-                    let dot_col = if installed { p.ok } else { p.border };
+                    let dot_col = if installed { p.ok } else { p.fg_muted };
                     let state_lbl = if installed { "installed" } else { "absent" };
-                    items.push(ListItem::new(Line::from(vec![
-                        Span::styled(format!(" {dot} "), Style::default().fg(dot_col)),
-                        Span::styled(
-                            format!("{name:<10}"),
-                            Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            if notify_ok {
-                                format!("notify {} ", app.glyphs.ok)
-                            } else {
-                                format!("notify {} ", app.glyphs.err)
-                            },
-                            Style::default().fg(if notify_ok { p.vcs } else { p.warn }),
-                        ),
-                        Span::styled(
-                            state_lbl,
-                            Style::default().fg(if installed { p.fg } else { p.border }),
-                        ),
-                    ])));
+                    let mut status = Vec::new();
+                    if layout.content_width()
+                        >= display_width(name) + 2 + 10 + display_width(state_lbl)
+                    {
+                        let mark = if notify_ok {
+                            app.glyphs.ok
+                        } else {
+                            app.glyphs.err
+                        };
+                        status.push(Span::styled(
+                            format!("notify {mark}  "),
+                            if notify_ok { p.vcs } else { p.warn },
+                        ));
+                    }
+                    status.push(Span::styled(
+                        state_lbl,
+                        if installed { p.fg } else { p.fg_muted },
+                    ));
+                    items.push(layout.single_line_row(
+                        idx,
+                        (dot, dot_col),
+                        layout.title(name),
+                        Line::from(status),
+                    ));
                 }
                 ToolItemKind::Toolchain(row_idx) => {
                     if !emitted_toolchain {
-                        items.push(make_group_header("TOOLCHAIN", emitted_agents));
+                        items.push(layout.group_header("Toolchain", emitted_agents));
                         emitted_toolchain = true;
                     }
-                    if idx == app.tools_idx {
-                        selected_visual_idx = Some(items.len());
-                    }
+
                     if let Some(row) = app.toolchain_rows.get(*row_idx) {
                         let cat_color = match row.category {
-                            "mise" => p.primary,
+                            "mise" => p.accent,
                             "pixi" => p.info,
                             "fetch" => p.vcs,
                             "zsh" => p.ok,
@@ -1456,78 +1601,43 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                         };
                         let icon = if row.ok { app.glyphs.ok } else { app.glyphs.warn };
                         let icon_col = if row.ok { p.ok } else { p.warn };
-                        let mut spans = vec![
-                            Span::styled(format!(" {icon} "), Style::default().fg(icon_col)),
-                            Span::styled(
-                                format!("{:<6}", row.category),
-                                Style::default().fg(cat_color),
-                            ),
-                            Span::styled(
-                                format!("{:<20}", row.id),
-                                Style::default()
-                                    .fg(p.fg_bright)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                        ];
-                        if let Some(ust) = row.upgrade_status.as_deref() {
-                            match ust {
-                                "available" | "estimated" => {
-                                    let ver = row.upgrade_new.as_deref().unwrap_or("update");
-                                    spans.push(Span::styled(
-                                        format!("↑ {ver}"),
-                                        Style::default()
-                                            .fg(p.primary)
-                                            .add_modifier(Modifier::BOLD),
-                                    ));
-                                }
-                                "cooldown" => {
-                                    let ver = row.upgrade_new.as_deref().unwrap_or("");
-                                    spans.push(Span::styled(
-                                        format!("cooldown {ver}"),
-                                        Style::default().fg(p.warn),
-                                    ));
-                                }
-                                "pinned" => {
-                                    spans.push(Span::styled(
-                                        "pinned",
-                                        Style::default().fg(p.warn),
-                                    ));
-                                }
-                                "failed" => {
-                                    spans.push(Span::styled(
-                                        "probe err",
-                                        Style::default().fg(p.error),
-                                    ));
-                                }
-                                _ => {
-                                    spans.push(Span::styled(
-                                        row.status.clone(),
-                                        Style::default().fg(if row.ok { p.fg } else { p.warn }),
-                                    ));
-                                }
+                        let title = Line::from(vec![
+                            Span::styled(format!("{:<6} ", row.category), cat_color),
+                            layout.title(&row.id),
+                        ]);
+                        let status = match row.upgrade_status.as_deref() {
+                            Some("available" | "estimated") => {
+                                let ver = row.upgrade_new.as_deref().unwrap_or("update");
+                                Span::styled(format!("↑ {ver}"), p.ok)
                             }
-                        } else {
-                            spans.push(Span::styled(
-                                row.status.clone(),
-                                Style::default().fg(if row.ok { p.fg } else { p.warn }),
-                            ));
-                        }
-                        items.push(ListItem::new(Line::from(spans)));
+                            Some("cooldown") => {
+                                let ver = row.upgrade_new.as_deref().unwrap_or("");
+                                Span::styled(
+                                    format!("cooldown {ver}").trim_end().to_owned(),
+                                    p.warn,
+                                )
+                            }
+                            Some("pinned") => Span::styled("pinned", p.warn),
+                            Some("failed") => Span::styled("probe err", p.error),
+                            _ => {
+                                Span::styled(row.status.clone(), if row.ok { p.fg } else { p.warn })
+                            }
+                        };
+                        items.push(layout.single_line_row(idx, (icon, icon_col), title, status));
                     }
                 }
             }
         }
     }
 
-    let mut state = ListState::default();
-    if let Some(vis) = selected_visual_idx {
-        state.select(Some(vis));
-    }
-    let list = List::new(items)
-        .style(ctx.base_style())
-        .highlight_style(Style::default().fg(p.primary).bg(p.surface))
-        .highlight_symbol("▎");
-    frame.render_stateful_widget(list, left_chunks[2], &mut state);
+    render_selectable_list(
+        frame,
+        &mut app.click_targets,
+        ctx,
+        left_chunks[2],
+        items,
+        app.tools_idx,
+    );
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let title = match filtered.get(app.tools_idx).copied() {
@@ -1601,7 +1711,7 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     p,
                 ));
             }
-            format!("AGENT · {}", selected_agent.to_ascii_uppercase())
+            format!("Agent · {selected_agent}")
         }
         Some(ToolItemKind::Toolchain(row_idx)) => {
             let tc = &app.snapshot.report.checks.toolchain;
@@ -1642,24 +1752,78 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             if let Some(sum) = app.upgrade_probe_summary.as_deref() {
                 lines.push(kv("Probe", sum, p));
             }
-            "PACKAGE DETAIL".to_string()
+            "Package Detail".to_string()
         }
         None => {
             lines.push(Line::from(Span::styled(
                 "No item selected.",
                 Style::default().fg(p.fg),
             )));
-            "TOOLS".to_string()
+            "Tools".to_string()
         }
     };
 
-    render_inspector_panel(frame, app, ctx, right, &title, lines);
+    render_inspector_panel(frame, app, ctx, right, &title, Vec::new(), lines);
+}
+
+fn machine_page_tabs(
+    area: Rect,
+    pages: &[MachineDocPage],
+    active_idx: usize,
+    targets: &mut Vec<(Rect, ClickTarget)>,
+    p: TuiTheme,
+) -> [Line<'static>; 2] {
+    let mut tabs = Line::default();
+    let mut active = None;
+    let mut first = active_idx;
+    let mut used = display_width(&pages[first].label);
+    while first > 0 {
+        used += 2 + display_width(&pages[first - 1].label);
+        if used > area.width as usize {
+            break;
+        }
+        first -= 1;
+    }
+    for (i, pg) in pages.iter().enumerate().skip(first) {
+        if i > first {
+            tabs.push_span("  ");
+        }
+        let start = tabs.width();
+        let end = start + display_width(&pg.label);
+        let style = if i == active_idx {
+            active = Some((start, end));
+            Style::default().fg(p.primary).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(p.fg_muted)
+        };
+        tabs.push_span(Span::styled(pg.label.clone(), style));
+        if start < area.width as usize {
+            let width = end.min(area.width as usize) - start;
+            targets.push((
+                Rect::new(area.x + start as u16, area.y, width as u16, 2),
+                ClickTarget::MachinePage(i),
+            ));
+        }
+    }
+    let mut hint = Line::default();
+    if pages.len() > 1 {
+        hint.push_span(Span::styled("[/]", p.fg_bright));
+        hint.push_span(Span::styled(" page   ", p.fg_muted));
+    }
+    hint.push_span(Span::styled("e", p.fg_bright));
+    hint.push_span(Span::styled(" edit", p.fg_muted));
+    let gap = (area.width as usize).saturating_sub(tabs.width() + hint.width());
+    if gap >= 3 {
+        tabs.push_span(" ".repeat(gap));
+        tabs.spans.extend(hint.spans);
+    }
+    [tabs, tab_rule(area.width as usize, active, p)]
 }
 
 fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let p = ctx.p;
     let g = app.glyphs;
-    let (left, right) = split_workspace(frame, ctx, area, 34);
+    let (left, right) = split_workspace(frame, ctx, area);
     let (lhdr, lbody) = split_pane_header(left);
 
     let physical_count = app
@@ -1679,7 +1843,7 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
     } else {
         format!("{physical_count} hosts")
     };
-    render_pane_header(frame, ctx, lhdr, "MACHINES", &right_hint, true);
+    render_pane_header(frame, ctx, lhdr, "Machines", right_hint);
 
     let current = app
         .snapshot
@@ -1690,26 +1854,8 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
         .as_deref()
         .unwrap_or("");
 
-    let row_w = (lbody.width as usize).saturating_sub(1);
-    let make_group_header = |label: &str, top_gap: bool| -> ListItem<'static> {
-        let prefix = format!(" {label} ");
-        let rule_len = row_w.saturating_sub(display_width(&prefix) + 1);
-        let hdr_line = Line::from(vec![
-            Span::styled(
-                prefix,
-                Style::default().fg(p.info).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("─".repeat(rule_len), Style::default().fg(p.border)),
-        ]);
-        if top_gap {
-            ListItem::new(vec![Line::raw(""), hdr_line])
-        } else {
-            ListItem::new(vec![hdr_line])
-        }
-    };
-
-    let mut items: Vec<ListItem> = Vec::with_capacity(app.machine_entries.len() + 3);
-    let mut selected_visual_idx: Option<usize> = None;
+    let layout = ListLayout::new(lbody, p);
+    let mut items = Vec::with_capacity(app.machine_entries.len() + 3);
     let mut emitted_physical = false;
     let mut emitted_virtual = false;
     let mut emitted_shared = false;
@@ -1720,100 +1866,81 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
                 let spec = app.snapshot.data.as_ref().and_then(|d| d.machines.get(name));
                 let is_virtual = spec.is_some_and(|m| m.is_virtual);
                 if !is_virtual && !emitted_physical {
-                    items.push(make_group_header("MANAGED HOSTS", false));
+                    items.push(layout.group_header("Managed Hosts", false));
                     emitted_physical = true;
                 } else if is_virtual && !emitted_virtual {
-                    items.push(make_group_header("VIRTUAL PROFILES", emitted_physical));
+                    items.push(layout.group_header("Virtual Profiles", emitted_physical));
                     emitted_virtual = true;
-                }
-                if idx == app.machine_idx {
-                    selected_visual_idx = Some(items.len());
                 }
 
                 let is_cur = name == current;
                 let bundle_count = spec.map(|m| m.bundles.len()).unwrap_or(0);
-                let doc_badge = match app.machine_docs.get(name) {
+                let mut status = match app.machine_docs.get(name) {
                     Some(MachineDocAvailability::Available(pages)) => {
-                        (format!("{} docs", pages.len()), p.vcs)
+                        vec![Span::styled(format!("{} docs", pages.len()), p.vcs)]
                     }
                     Some(MachineDocAvailability::EncryptedUnavailable) => {
-                        ("locked".to_string(), p.border)
+                        vec![Span::styled("locked", p.fg_muted)]
                     }
-                    _ => (format!("{bundle_count}b"), p.info),
+                    _ => Vec::new(),
                 };
-                let mut spans = vec![
-                    Span::styled(
-                        if is_cur {
-                            format!(" {} ", g.star)
-                        } else {
-                            "   ".to_string()
-                        },
-                        Style::default().fg(p.warn).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{:<12}", truncate_to_width(name, 12)),
-                        Style::default()
-                            .fg(if is_virtual { p.fg } else { p.fg_bright })
-                            .add_modifier(if is_virtual {
-                                Modifier::empty()
-                            } else {
-                                Modifier::BOLD
-                            }),
-                    ),
-                    Span::styled(format!("{} ", doc_badge.0), Style::default().fg(doc_badge.1)),
-                ];
-                if !is_virtual {
-                    spans.push(Span::styled(
-                        format!("· {bundle_count}b"),
-                        Style::default().fg(p.fg),
-                    ));
+                if status.is_empty() {
+                    status.push(Span::styled(format!("{bundle_count}b"), p.info));
+                } else if !is_virtual {
+                    status.push(Span::styled(format!(" · {bundle_count}b"), p.fg));
                 }
-                items.push(ListItem::new(Line::from(spans)));
+                let title = if is_virtual {
+                    Span::styled(name.clone(), p.fg)
+                } else {
+                    layout.title(name)
+                };
+                let icon = if is_cur { "◉" } else { " " };
+                items.push(layout.single_line_row(idx, (icon, p.ok), title, Line::from(status)));
             }
             MachineListEntry::SharedNetwork => {
                 if !emitted_shared {
-                    items.push(make_group_header(
-                        "SHARED DOCS",
-                        emitted_physical || emitted_virtual,
-                    ));
+                    items.push(
+                        layout.group_header("Shared Docs", emitted_physical || emitted_virtual),
+                    );
                     emitted_shared = true;
                 }
-                if idx == app.machine_idx {
-                    selected_visual_idx = Some(items.len());
-                }
+
                 let doc_badge = match &app.shared_network_docs {
                     MachineDocAvailability::Available(pages) => {
                         (format!("{} docs", pages.len()), p.vcs)
                     }
-                    _ => ("locked".to_string(), p.border),
+                    _ => ("locked".to_string(), p.fg_muted),
                 };
-                items.push(ListItem::new(Line::from(vec![
-                    Span::styled("   ", Style::default().fg(p.info)),
-                    Span::styled(
-                        format!("{:<12}", "network"),
-                        Style::default()
-                            .fg(p.fg_bright)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(doc_badge.0, Style::default().fg(doc_badge.1)),
-                ])));
+                items.push(layout.single_line_row(
+                    idx,
+                    (" ", p.info),
+                    layout.title("network"),
+                    Span::styled(doc_badge.0, doc_badge.1),
+                ));
             }
         }
     }
 
-    let mut state = ListState::default();
-    if let Some(vis) = selected_visual_idx {
-        state.select(Some(vis));
-    }
-    let list = List::new(items)
-        .style(ctx.base_style())
-        .highlight_style(Style::default().fg(p.primary).bg(p.surface))
-        .highlight_symbol("▎");
-    frame.render_stateful_widget(list, lbody, &mut state);
+    render_selectable_list(
+        frame,
+        &mut app.click_targets,
+        ctx,
+        lbody,
+        items,
+        app.machine_idx,
+    );
 
     // Right inspector: compact pinned Profile + sub-page tab bar + scrollable Skill Doc reader.
     let Some(entry) = app.selected_machine_entry().cloned() else {
-        render_inspector_panel(frame, app, ctx, right, "MACHINE PROFILE", Vec::new());
+        render_inspector_panel(
+            frame,
+            app,
+            ctx,
+            right,
+            "Machine Profile",
+            Vec::new(),
+            Vec::new(),
+        );
         return;
     };
     let (name, spec, title) = match entry {
@@ -1824,13 +1951,13 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
                 .as_ref()
                 .and_then(|d| d.machines.get(&host_name))
                 .cloned();
-            let t = format!("MACHINE · {}", host_name.to_ascii_uppercase());
+            let t = format!("Machine · {host_name}");
             (host_name, s, t)
         }
         MachineListEntry::SharedNetwork => (
             "network".to_string(),
             None,
-            "SHARED · NETWORK DOCS".to_string(),
+            "Shared · Network Docs".to_string(),
         ),
     };
     let availability = app.selected_machine_docs();
@@ -1860,7 +1987,7 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
         };
         profile_header_lines.push(Line::from(vec![
             Span::styled(meta.join(" · "), Style::default().fg(p.info)),
-            Span::styled("   │   ", Style::default().fg(p.border)),
+            Span::styled("   │   ", Style::default().fg(p.rule)),
             Span::styled(bundles_txt, Style::default().fg(p.vcs)),
         ]));
     } else if name == "network" {
@@ -1875,38 +2002,29 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
             let active_idx = app.machine_doc_tab_idx.min(pages.len() - 1);
             let active_page = &pages[active_idx];
 
-            // Build sub-page pill bar.
-            let mut tab_spans: Vec<Span<'static>> = Vec::new();
-            for (i, pg) in pages.iter().enumerate() {
-                if i > 0 {
-                    tab_spans.push(Span::raw(" "));
-                }
-                if i == active_idx {
-                    tab_spans.push(Span::styled(
-                        format!(" {} ", pg.label),
-                        Style::default()
-                            .fg(p.primary)
-                            .bg(p.surface)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                } else {
-                    tab_spans.push(Span::styled(
-                        format!(" {} ", pg.label),
-                        Style::default().fg(p.fg),
-                    ));
-                }
+            let (_, body) = split_pane_header(right);
+            let mut pinned = Vec::new();
+            // Keep the page selector visible even when the profile has to scroll.
+            if body.height as usize >= profile_header_lines.len() + 4 {
+                pinned.append(&mut profile_header_lines);
             }
-            if pages.len() > 1 {
-                tab_spans.push(Span::styled(
-                    "   [/] switch · e edit",
-                    Style::default().fg(p.border),
+            if body.height >= 3 {
+                let bar = Rect {
+                    y: body.y + pinned.len() as u16,
+                    height: 2,
+                    ..body
+                };
+                pinned.extend(machine_page_tabs(
+                    bar,
+                    &pages,
+                    active_idx,
+                    &mut app.click_targets,
+                    p,
                 ));
-            } else {
-                tab_spans.push(Span::styled("   e edit", Style::default().fg(p.border)));
             }
 
             // Build scrollable body lines (privacy masked OR live Markdown).
-            let mut doc_lines: Vec<Line<'static>> = Vec::new();
+            let mut doc_lines = profile_header_lines;
             if app.mask_ips {
                 doc_lines.push(Line::raw(""));
                 doc_lines.push(Line::from(vec![
@@ -1958,72 +2076,11 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
                 doc_lines.push(Line::raw(""));
                 doc_lines.push(Line::from(Span::styled(
                     format!("Source: ~/{}  (edit with `e`, then `chezmoi re-add`)", active_page.rel_path),
-                    Style::default().fg(p.border),
+                    Style::default().fg(p.fg_muted),
                 )));
             }
 
-            // Pin compact profile + sub-page bar above the scrollable doc viewport when space allows.
-            if right.width == 0 || right.height == 0 {
-                app.inspector_rect = right;
-                app.inspector_max_scroll = 0;
-                app.inspector_scroll = 0;
-                return;
-            }
-            if right.height >= 12 {
-                let (hdr, rest) = split_pane_header(right);
-                let pin_h = (profile_header_lines.len() as u16) + 2; // profile + tabs + hairline
-                let pin_clamped = pin_h.min(rest.height.saturating_sub(2));
-                let sub_chunks = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([Constraint::Length(pin_clamped), Constraint::Min(0)])
-                    .split(rest);
-
-                let body = sub_chunks[1];
-                app.inspector_rect = right;
-                let content_h = wrapped_line_count(&doc_lines, body.width);
-                let view_h = body.height as usize;
-                let max_scroll = content_h.saturating_sub(view_h).min(u16::MAX as usize) as u16;
-                app.inspector_max_scroll = max_scroll;
-                app.inspector_scroll = app.inspector_scroll.min(max_scroll);
-                let scroll = app.inspector_scroll;
-
-                let scroll_hint = if max_scroll == 0 {
-                    String::new()
-                } else if scroll == 0 {
-                    "↓ J/K scroll".to_string()
-                } else if scroll >= max_scroll {
-                    "↑ J/K scroll".to_string()
-                } else {
-                    "↕ J/K scroll".to_string()
-                };
-                render_pane_header(frame, ctx, hdr, &title, &scroll_hint, false);
-
-                let mut pinned: Vec<Line<'static>> = profile_header_lines;
-                pinned.push(Line::from(tab_spans));
-                pinned.push(Line::from(Span::styled(
-                    "─".repeat(sub_chunks[0].width as usize),
-                    Style::default().fg(p.border),
-                )));
-                frame.render_widget(
-                    Paragraph::new(pinned).style(ctx.base_style()),
-                    sub_chunks[0],
-                );
-                if body.width > 0 && body.height > 0 {
-                    frame.render_widget(
-                        Paragraph::new(doc_lines)
-                            .style(ctx.base_style())
-                            .scroll((scroll, 0))
-                            .wrap(Wrap { trim: false }),
-                        body,
-                    );
-                }
-            } else {
-                let mut combined = profile_header_lines;
-                combined.push(Line::from(tab_spans));
-                combined.push(Line::raw(""));
-                combined.extend(doc_lines);
-                render_inspector_panel(frame, app, ctx, right, &title, combined);
-            }
+            render_inspector_panel(frame, app, ctx, right, &title, pinned, doc_lines);
         }
         other => {
             let mut lines: Vec<Line<'static>> = Vec::new();
@@ -2082,12 +2139,12 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
                     Style::default().fg(p.fg),
                 )));
             }
-            render_inspector_panel(frame, app, ctx, right, &title, lines);
+            render_inspector_panel(frame, app, ctx, right, &title, Vec::new(), lines);
         }
     }
 }
 
-pub(super) fn truncate_to_width(s: &str, max_cols: usize) -> String {
+pub(crate) fn truncate_to_width(s: &str, max_cols: usize) -> String {
     if max_cols == 0 {
         return String::new();
     }
@@ -2109,6 +2166,16 @@ pub(super) fn truncate_to_width(s: &str, max_cols: usize) -> String {
     out
 }
 
+pub(crate) fn pad_to_width(s: &str, target: usize) -> String {
+    let trimmed = truncate_to_width(s, target);
+    let w = display_width(&trimmed);
+    if w >= target {
+        trimmed
+    } else {
+        format!("{trimmed}{}", " ".repeat(target - w))
+    }
+}
+
 fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     app.topology_rect = area;
     if area.width == 0 || area.height == 0 {
@@ -2123,24 +2190,25 @@ fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area
     let (hdr, body) = split_pane_header(inner);
     let view = app.topology.view(app.topology_view, body);
     let title = match (view, app.mask_ips) {
-        (TopologyView::Layered, true) => "NETWORK TOPOLOGY · GLOBAL · MASKED",
-        (TopologyView::Layered, false) => "NETWORK TOPOLOGY · GLOBAL",
-        (TopologyView::Local, true) => "NETWORK TOPOLOGY · LOCAL · MASKED",
-        (TopologyView::Local, false) => "NETWORK TOPOLOGY · LOCAL",
+        (TopologyView::Layered, true) => "Topology · Global · Masked",
+        (TopologyView::Layered, false) => "Topology · Global",
+        (TopologyView::Local, true) => "Topology · Local · Masked",
+        (TopologyView::Local, false) => "Topology · Local",
     };
     let view_hint = match view {
-        TopologyView::Layered => "[v] local routes",
-        TopologyView::Local => "[v] global map",
+        TopologyView::Layered => " local routes",
+        TopologyView::Local => " global map",
     };
-    let right_hint = if app.probe_in_flight {
-        format!("{} probing · {view_hint}", SPINNER[app.tick % SPINNER.len()])
-    } else {
-        view_hint.to_string()
-    };
-    render_pane_header(frame, ctx, hdr, title, &right_hint, true);
-
+    let mut hint = Line::default();
+    if app.probe_in_flight {
+        hint.push_span("probing · ");
+    }
+    hint.push_span(Span::styled("v", p.fg_bright));
+    hint.push_span(Span::styled(view_hint, p.fg_muted));
+    render_pane_header(frame, ctx, hdr, title, hint);
     app.topology.draw(frame.buffer_mut(), body, app, p, view);
 }
+
 fn push_latency_block(
     lines: &mut Vec<Line<'static>>,
     title: &str,
@@ -2229,7 +2297,7 @@ fn push_interface_block(
         .map(|ip| private(ip, mask_ips))
         .unwrap_or_else(|| "no ipv4".to_string());
     let mtu_str = iface.mtu.map(|m| format!(" · MTU {m}")).unwrap_or_default();
-    let st_col = if iface.up { p.ok } else { p.border };
+    let st_col = if iface.up { p.ok } else { p.fg_muted };
     lines.push(Line::from(vec![
         Span::styled(
             format!("{} ", if iface.up { "●" } else { "○" }),
@@ -2279,57 +2347,33 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
         return;
     }
     let p = ctx.p;
-
-    let bottom_area = if area.height >= 19 && area.width >= 80 {
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(app.topology.height(area, app.topology_view)),
-                Constraint::Length(1),
-                Constraint::Min(0),
-            ])
-            .split(area);
-        render_topology_canvas(frame, app, ctx, rows[0]);
-        let rule = "─".repeat(rows[1].width as usize);
+    let bottom_area = if area.height >= 12 {
+        let height = if area.height >= 19 && area.width >= 80 {
+            app.topology.height(area, app.topology_view)
+        } else {
+            4
+        };
+        let [canvas, divider, workspace] = Layout::vertical([
+            Constraint::Length(height),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .areas(area);
+        render_topology_canvas(frame, app, ctx, canvas);
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                rule,
-                Style::default().fg(p.border),
-            )))
-            .style(ctx.base_style()),
-            rows[1],
+            Span::styled("─".repeat(divider.width as usize), p.rule),
+            divider,
         );
-        rows[2]
-    } else if area.height >= 12 {
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(4),
-                Constraint::Length(1),
-                Constraint::Min(0),
-            ])
-            .split(area);
-        render_topology_canvas(frame, app, ctx, rows[0]);
-        let rule = "─".repeat(rows[1].width as usize);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                rule,
-                Style::default().fg(p.border),
-            )))
-            .style(ctx.base_style()),
-            rows[1],
-        );
-        rows[2]
+        workspace
     } else {
         area
     };
-
-    let (left, right) = split_workspace(frame, ctx, bottom_area, 42);
+    let (left, right) = split_workspace(frame, ctx, bottom_area);
     let (lhdr, lbody) = split_pane_header(left);
 
     let net = &app.snapshot.network;
     let live_rate_hint = if app.herdr_probe_in_flight {
-        format!("{} probing herdr", SPINNER[app.tick % SPINNER.len()])
+        "probing herdr".to_string()
     } else {
         net.underlay
             .default_iface
@@ -2339,7 +2383,7 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
             .map(|r| format!("↓{} ↑{}", format_rate(r.rx_bps), format_rate(r.tx_bps)))
             .unwrap_or_default()
     };
-    render_pane_header(frame, ctx, lhdr, "NETWORK", &live_rate_hint, true);
+    render_pane_header(frame, ctx, lhdr, "Network", live_rate_hint);
 
     let machine = if net.machine.is_empty() {
         app.snapshot
@@ -2353,8 +2397,7 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
         net.machine.as_str()
     };
 
-    let row_w = (lbody.width as usize).saturating_sub(1);
-    let content_w = row_w.saturating_sub(1);
+    let layout = ListLayout::new(lbody, p);
     let has_connections = app.network_items.iter().any(NetworkItemKind::is_connection);
     let has_herdr = app.network_items.iter().any(NetworkItemKind::is_herdr);
     let has_hosts = app.network_items.iter().any(NetworkItemKind::is_host);
@@ -2368,48 +2411,26 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
         + usize::from(has_hosts);
     let group_top_gap = est_rows + 2 <= lbody.height as usize;
 
-    let make_group_header = |label: &str, top_gap: bool| -> ListItem<'static> {
-        let prefix = format!(" {label} ");
-        let rule_len = row_w.saturating_sub(display_width(&prefix) + 1);
-        let hdr_line = Line::from(vec![
-            Span::styled(
-                prefix,
-                Style::default().fg(p.info).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("─".repeat(rule_len), Style::default().fg(p.border)),
-        ]);
-        if top_gap {
-            ListItem::new(vec![Line::raw(""), hdr_line])
-        } else {
-            ListItem::new(vec![hdr_line])
-        }
-    };
-
-    let mut items: Vec<ListItem> = Vec::with_capacity(app.network_items.len() + 3);
-    let mut selected_visual_idx: Option<usize> = None;
+    let mut items = Vec::with_capacity(app.network_items.len() + 3);
     let mut emitted_connections = false;
     let mut emitted_herdr = false;
     let mut emitted_hosts = false;
 
     for (idx, kind) in app.network_items.iter().enumerate() {
         if kind.is_connection() && !emitted_connections {
-            items.push(make_group_header("CONNECTIONS", false));
+            items.push(layout.group_header("Connections", false));
             emitted_connections = true;
         } else if kind.is_herdr() && !emitted_herdr {
-            items.push(make_group_header(
-                "HERDR FEDERATION",
-                emitted_connections && group_top_gap,
-            ));
+            items.push(
+                layout.group_header("Herdr Federation", emitted_connections && group_top_gap),
+            );
             emitted_herdr = true;
         } else if kind.is_host() && !emitted_hosts {
-            items.push(make_group_header(
-                "HOSTS",
+            items.push(layout.group_header(
+                "Hosts",
                 (emitted_connections || emitted_herdr) && group_top_gap,
             ));
             emitted_hosts = true;
-        }
-        if idx == app.network_idx {
-            selected_visual_idx = Some(items.len());
         }
 
         if let NetworkItemKind::HerdrFederation(key) = kind {
@@ -2418,58 +2439,34 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                 let (icon, col, state_lbl) = if !entry.saved {
                     ("+", p.warn, "not added".to_string())
                 } else if !entry.enabled {
-                    (g.off, p.border, "disabled".to_string())
+                    (g.off, p.fg_muted, "disabled".to_string())
                 } else if let Some(st) = entry.probe_status.as_deref() {
                     match st {
                         "ready" | "connected" | "online" | "ok" => (g.on, p.ok, st.to_string()),
-                        "disabled" => (g.off, p.border, st.to_string()),
+                        "disabled" => (g.off, p.fg_muted, st.to_string()),
                         _ => (g.warn, p.warn, st.to_string()),
                     }
                 } else {
                     (g.on, p.ok, "enabled".to_string())
                 };
                 let origin = if entry.declared { "declared" } else { "extra" };
-                let prefix = format!(" {icon}  ");
-                let prefix_w = display_width(&prefix);
-                let right_meta = format!("{state_lbl} · {origin}");
-                let right_w = display_width(&right_meta);
-                let max_name = content_w.saturating_sub(prefix_w + right_w + 1);
-                let name_disp = truncate_to_width(&entry.name, max_name);
-                let name_w = display_width(&name_disp);
-                let mut spans = vec![
-                    Span::styled(prefix, Style::default().fg(col).add_modifier(Modifier::BOLD)),
-                    Span::styled(
-                        name_disp,
-                        Style::default()
-                            .fg(if entry.saved && !entry.enabled {
-                                p.fg
-                            } else {
-                                p.fg_bright
-                            })
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ];
-                if entry.selected {
-                    spans.push(Span::styled(" ★", Style::default().fg(p.accent)));
+                let mut status = vec![Span::styled(state_lbl, col)];
+                if layout.content_width() >= 2 + 8 + status[0].width() + 3 + display_width(origin) {
+                    status.push(Span::styled(format!(" · {origin}"), p.info));
                 }
-                let used = prefix_w + name_w + if entry.selected { 2 } else { 0 };
-                if content_w >= used + 1 + right_w {
-                    spans.push(Span::raw(" ".repeat(content_w - used - right_w)));
-                    spans.push(Span::styled(state_lbl, Style::default().fg(col)));
-                    spans.push(Span::styled(format!(" · {origin}"), Style::default().fg(p.info)));
-                } else if content_w > used + 1 {
-                    spans.push(Span::raw(" "));
-                    spans.push(Span::styled(
-                        truncate_to_width(&state_lbl, content_w - used - 1),
-                        Style::default().fg(col),
-                    ));
-                }
-                items.push(ListItem::new(Line::from(spans)));
+                let icon = if entry.selected && entry.saved && entry.enabled {
+                    "◉"
+                } else {
+                    icon
+                };
+                items.push(layout.single_line_row(
+                    idx,
+                    (icon, col),
+                    layout.title(&entry.name),
+                    Line::from(status),
+                ));
             } else {
-                items.push(ListItem::new(Line::from(Span::styled(
-                    format!("   {key}"),
-                    Style::default().fg(p.fg),
-                ))));
+                items.push(layout.single_line_row(idx, (" ", p.fg), layout.title(key), ""));
             }
             continue;
         }
@@ -2505,15 +2502,8 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                 )
             }
             NetworkItemKind::Connection(i) => {
-                let card = &app.connection_cards[*i];
-                let (icon, color) = visual(app, p, card.state);
-                (
-                    icon,
-                    color,
-                    card.state_label.clone(),
-                    card.title.clone(),
-                    card.presentation(app.mask_ips).subtitle.clone(),
-                )
+                items.push(layout.control_card(idx, &app.connection_cards[*i], app));
+                continue;
             }
             NetworkItemKind::Peer(name) => {
                 if let Some(peer) = net.peers.iter().find(|pr| pr.name == *name) {
@@ -2531,7 +2521,7 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                             (app.glyphs.warn, p.warn, "unreachable".to_string())
                         }
                         PeerVisualState::Unrouted | PeerVisualState::Pending => {
-                            (app.glyphs.off, p.border, String::new())
+                            (app.glyphs.off, p.fg_muted, String::new())
                         }
                     };
                     let mut badges: Vec<String> = Vec::new();
@@ -2553,62 +2543,27 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                     }
                     (ic, col, state_s, peer.name.clone(), badges.join(" · "))
                 } else {
-                    (app.glyphs.off, p.border, String::new(), name.clone(), String::new())
+                    (app.glyphs.off, p.fg_muted, String::new(), name.clone(), String::new())
                 }
             }
         };
 
-        let prefix = format!(" {icon}  ");
-        let prefix_w = display_width(&prefix);
-        let state_w = display_width(&state_txt);
-        let max_title = if state_w == 0 {
-            content_w.saturating_sub(prefix_w)
-        } else {
-            content_w.saturating_sub(prefix_w + state_w + 1)
-        };
-        let title_disp = truncate_to_width(&title, max_title);
-        let title_w = display_width(&title_disp);
-        let mut line0 = vec![
-            Span::styled(prefix, Style::default().fg(col)),
-            Span::styled(
-                title_disp,
-                Style::default()
-                    .fg(p.fg_bright)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ];
-        if !state_txt.is_empty() && content_w >= prefix_w + title_w + 1 + state_w {
-            let gap = content_w.saturating_sub(prefix_w + title_w + state_w);
-            line0.push(Span::raw(" ".repeat(gap)));
-            line0.push(Span::styled(state_txt, Style::default().fg(col)));
-        } else if !state_txt.is_empty() && content_w > prefix_w + title_w + 1 {
-            line0.push(Span::raw(" "));
-            let rem = content_w.saturating_sub(prefix_w + title_w + 1);
-            line0.push(Span::styled(
-                truncate_to_width(&state_txt, rem),
-                Style::default().fg(col),
-            ));
-        }
-
-        let sub_disp = truncate_to_width(&sub, content_w.saturating_sub(4));
-        items.push(ListItem::new(vec![
-            Line::from(line0),
-            Line::from(vec![
-                Span::raw("    "),
-                Span::styled(sub_disp, Style::default().fg(p.fg)),
-            ]),
-        ]));
+        items.push(layout.two_line_card(
+            idx,
+            (icon, col),
+            &title,
+            Span::styled(state_txt, col),
+            (&sub, p.fg),
+        ));
     }
-
-    let mut list_state = ListState::default();
-    if let Some(vis_idx) = selected_visual_idx {
-        list_state.select(Some(vis_idx));
-    }
-    let list = List::new(items)
-        .style(ctx.base_style())
-        .highlight_style(Style::default().fg(p.primary).bg(p.surface))
-        .highlight_symbol("▎");
-    frame.render_stateful_widget(list, lbody, &mut list_state);
+    render_selectable_list(
+        frame,
+        &mut app.click_targets,
+        ctx,
+        lbody,
+        items,
+        app.network_idx,
+    );
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let title = match app.network_items.get(app.network_idx) {
@@ -2641,7 +2596,7 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                     );
                 }
             }
-            "LOCAL INTERFACES".to_string()
+            "Local Interfaces".to_string()
         }
         Some(NetworkItemKind::Connection(i)) => {
             let card = &app.connection_cards[*i];
@@ -2711,7 +2666,7 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                 };
                 lines.push(kv("Mosh Clients", &mosh_str, p));
             }
-            "PEER TELEMETRY".to_string()
+            "Peer Telemetry".to_string()
         }
         Some(NetworkItemKind::HerdrFederation(key)) => {
             if let Some(entry) = app.snapshot.herdr.entries.iter().find(|e| &e.key == key) {
@@ -2797,15 +2752,15 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                         lines.push(kv("Skill Doc", &spec.docs, p));
                     }
                 }
-                format!("HERDR · {}", entry.name.to_ascii_uppercase())
+                format!("Herdr · {}", entry.name)
             } else {
-                "HERDR FEDERATION".to_string()
+                "Herdr Federation".to_string()
             }
         }
-        None => "NETWORK".to_string(),
+        None => "Network".to_string(),
     };
 
-    render_inspector_panel(frame, app, ctx, right, &title, lines);
+    render_inspector_panel(frame, app, ctx, right, &title, Vec::new(), lines);
 }
 
 fn visual(app: &App, p: TuiTheme, state: State) -> (&'static str, Color) {
@@ -2813,19 +2768,20 @@ fn visual(app: &App, p: TuiTheme, state: State) -> (&'static str, Color) {
     match state {
         State::On => (g.on, p.ok),
         State::Off => (g.off, p.fg),
-        State::Muted => (g.off, p.border),
+        State::Muted => (g.off, p.fg_muted),
         State::Warn => (g.warn, p.warn),
         State::Error => (g.warn, p.error),
         State::Info => (g.ok, p.info),
     }
 }
+
 fn push_rows(lines: &mut Vec<Line<'static>>, rows: &[CardRow], app: &App, p: TuiTheme) {
     for row in rows {
         lines.push(match row {
             CardRow::Kv(k, v) => kv(k, v, p),
             CardRow::Section(title) => section_heading(title, p),
             CardRow::Text(s) => Line::styled(s.clone(), Style::default().fg(p.fg)),
-            CardRow::Dim(s) => Line::styled(s.clone(), Style::default().fg(p.border)),
+            CardRow::Dim(s) => Line::styled(s.clone(), Style::default().fg(p.fg_muted)),
             CardRow::Warn(s) | CardRow::Error(s) => Line::styled(
                 format!("{}  {s}", app.glyphs.warn),
                 Style::default().fg(if matches!(row, CardRow::Error(_)) {
@@ -2856,6 +2812,7 @@ fn push_rows(lines: &mut Vec<Line<'static>>, rows: &[CardRow], app: &App, p: Tui
         });
     }
 }
+
 fn push_card(lines: &mut Vec<Line<'static>>, card: &ControlCard, app: &App, p: TuiTheme) {
     push_rows(lines, &card.presentation(app.mask_ips).rows, app, p);
     if let Some(key) = &card.latency_key {
@@ -2888,63 +2845,50 @@ fn push_card(lines: &mut Vec<Line<'static>>, card: &ControlCard, app: &App, p: T
         );
     }
 }
+
 fn render_hardware(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let p = ctx.p;
-    let (left, right) = split_workspace(frame, ctx, area, 40);
+    let (left, right) = split_workspace(frame, ctx, area);
     let (lhdr, lbody) = split_pane_header(left);
 
     render_pane_header(
         frame,
         ctx,
         lhdr,
-        "HARDWARE CONTROLS",
-        &format!("{} active", app.hardware_cards.len()),
-        true,
+        "Hardware Controls",
+        format!("{} active", app.hardware_cards.len()),
     );
 
-    let items: Vec<ListItem> = app
+    let layout = ListLayout::new(lbody, p);
+    let items = app
         .hardware_cards
         .iter()
-        .map(|card| {
-            let (icon, col) = visual(app, p, card.state);
-            let title = &card.title;
-            let state_txt = card.state_label.as_str();
-            let sub = card.presentation(app.mask_ips).subtitle.as_str();
-            ListItem::new(vec![
-                Line::from(vec![
-                    Span::styled(format!(" {icon}  "), Style::default().fg(col)),
-                    Span::styled(
-                        format!("{title:<18}"),
-                        Style::default()
-                            .fg(p.fg_bright)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(state_txt, Style::default().fg(col)),
-                ]),
-                Line::from(vec![
-                    Span::raw("    "),
-                    Span::styled(sub, Style::default().fg(p.fg)),
-                ]),
-            ])
-        })
+        .enumerate()
+        .map(|(idx, card)| layout.control_card(idx, card, app))
         .collect();
-
-    let mut state = ListState::default();
-    if !app.hardware_cards.is_empty() {
-        state.select(Some(app.hardware_idx));
-    }
-    let list = List::new(items)
-        .style(ctx.base_style())
-        .highlight_style(Style::default().fg(p.primary).bg(p.surface))
-        .highlight_symbol("▎");
-    frame.render_stateful_widget(list, lbody, &mut state);
+    render_selectable_list(
+        frame,
+        &mut app.click_targets,
+        ctx,
+        lbody,
+        items,
+        app.hardware_idx,
+    );
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let Some(card) = app.selected_card() {
         push_card(&mut lines, card, app, p);
         let title = card.heading.clone();
-        render_inspector_panel(frame, app, ctx, right, &title, lines);
+        render_inspector_panel(frame, app, ctx, right, &title, Vec::new(), lines);
     }
+}
+
+fn card_hints(app: &App) -> impl Iterator<Item = (&'static str, &str)> {
+    app.selected_card().into_iter().flat_map(|card| {
+        card.actions
+            .iter()
+            .map(|a| (a.key.hint(), a.label.as_str()))
+    })
 }
 
 fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
@@ -2954,35 +2898,28 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
     let p = ctx.p;
     let width = area.width as usize;
 
-    // Row 0: subtle horizontal hairline with optional transient status toast.
+    // Row 0: subtle horizontal hairline with optional transient status toast (zero PUA glyphs).
     let row0 = Rect {
         x: area.x,
         y: area.y,
         width: area.width,
         height: 1,
     };
-    let toast_line = if app.refreshing {
-        let spin = SPINNER[app.tick % SPINNER.len()];
-        let msg = app.status_msg.as_deref().unwrap_or("Refreshing...");
-        let prefix = format!("── {spin} {msg} ");
-        let rem = width.saturating_sub(display_width(&prefix));
+    let toast_line = if let Some(raw) = app
+        .status_msg
+        .as_deref()
+        .filter(|s| !s.is_empty() && width >= 8)
+    {
+        let msg = truncate_to_width(raw, width - 7);
+        let rem = width.saturating_sub(display_width(&msg) + 6);
         Line::from(vec![
-            Span::styled("── ", Style::default().fg(p.border)),
-            Span::styled(format!("{spin} "), Style::default().fg(p.warn)),
-            Span::styled(format!("{msg} "), Style::default().fg(p.accent)),
-            Span::styled("─".repeat(rem), Style::default().fg(p.border)),
-        ])
-    } else if let Some(msg) = &app.status_msg {
-        let prefix = format!("── {} {msg} ", app.glyphs.step);
-        let rem = width.saturating_sub(display_width(&prefix));
-        Line::from(vec![
-            Span::styled("── ", Style::default().fg(p.border)),
-            Span::styled(format!("{} ", app.glyphs.step), Style::default().fg(p.primary)),
-            Span::styled(format!("{msg} "), Style::default().fg(p.fg_bright)),
-            Span::styled("─".repeat(rem), Style::default().fg(p.border)),
+            Span::styled("── ", p.rule),
+            Span::styled(format!("{} ", app.glyphs.step), p.accent),
+            Span::styled(format!("{msg} "), p.fg_bright),
+            Span::styled("─".repeat(rem), p.rule),
         ])
     } else {
-        Line::from(Span::styled("─".repeat(width), Style::default().fg(p.border)))
+        Line::from(Span::styled("─".repeat(width), Style::default().fg(p.rule)))
     };
     frame.render_widget(Paragraph::new(toast_line).style(ctx.base_style()), row0);
 
@@ -2990,7 +2927,7 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
         return;
     }
 
-    // Row 1: modern keycap hints adapting cleanly to width.
+    // Row 1: quiet typographic hints on the left, global `? help   q quit` anchored on the right.
     let mut dynamic_pairs: Vec<(&str, &str)> = Vec::new();
     let pairs: &[(&str, &str)] = if app.filter_active {
         &[("Enter", "keep filter"), ("Esc", "clear"), ("↑/↓", "select")]
@@ -3028,14 +2965,13 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                     ("v", "view"),
                     ("m", if app.mask_ips { "unmask" } else { "mask" }),
                     ("r", "refresh"),
-                    ("?", "help"),
-                    ("q", "quit"),
                 ]);
                 &dynamic_pairs
             }
             Tab::Hardware => {
+                dynamic_pairs.push(("j/k", "select"));
                 dynamic_pairs.extend(card_hints(app));
-                dynamic_pairs.extend([("r", "refresh"), ("?", "help"), ("q", "quit")]);
+                dynamic_pairs.push(("r", "refresh"));
                 &dynamic_pairs
             }
             Tab::Machines => {
@@ -3053,7 +2989,7 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                         dynamic_pairs.push(("J/K", "scroll"));
                     }
                 }
-                dynamic_pairs.extend_from_slice(&[("r", "refresh"), ("?", "help"), ("q", "quit")]);
+                dynamic_pairs.push(("r", "refresh"));
                 &dynamic_pairs
             }
             Tab::Safety => &[
@@ -3064,8 +3000,6 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                 ("d", "diff"),
                 ("c", "check"),
                 ("r", "refresh"),
-                ("?", "help"),
-                ("q", "quit"),
             ],
             Tab::Tools => {
                 dynamic_pairs.push(("/", "filter"));
@@ -3081,62 +3015,96 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                         dynamic_pairs.push(("f", "fetch sync"));
                     }
                 }
-                dynamic_pairs.extend_from_slice(&[("r", "refresh"), ("?", "help"), ("q", "quit")]);
+                dynamic_pairs.push(("r", "refresh"));
                 &dynamic_pairs
             }
             Tab::Themes => &[
                 ("j/k", "preview"),
                 ("Enter", "apply"),
                 ("p", "dry-run"),
-                ("?", "help"),
-                ("q", "quit"),
+                ("r", "refresh"),
             ],
         }
     };
 
+    let right_pairs: &[(&str, &str)] = if app.filter_active {
+        &[]
+    } else {
+        &[("?", "help"), ("q", "quit")]
+    };
+    let row = Rect {
+        y: area.y + 1,
+        height: 1,
+        ..area
+    };
+    let hints = key_hints(width, p, pairs, right_pairs);
+    frame.render_widget(Paragraph::new(hints).style(ctx.base_style()), row);
+}
+
+pub(crate) fn key_hints<'a>(
+    width: usize,
+    p: TuiTheme,
+    pairs: &[(&'a str, &str)],
+    right_pairs: &[(&'a str, &str)],
+) -> Line<'a> {
+    let pair_width = |key: &str, desc: &str| display_width(key) + 1 + display_width(desc);
+    let right_w: usize = if right_pairs.is_empty() {
+        0
+    } else {
+        right_pairs.iter().map(|(k, d)| pair_width(k, d)).sum::<usize>()
+            + 3 * right_pairs.len().saturating_sub(1)
+    };
+    let right_margin = 2usize;
+    let show_right = !right_pairs.is_empty() && width >= right_w + right_margin + 2;
+    let left_budget = if show_right {
+        width.saturating_sub(right_w + right_margin + 3)
+    } else {
+        width.saturating_sub(2)
+    };
+
+    let key_style = Style::default().fg(p.fg_bright);
+    let desc_style = Style::default().fg(p.fg_muted);
+
     let mut spans = vec![Span::raw("  ")];
     let mut used = 2usize;
+    let mut first = true;
     for (key, desc) in pairs {
-        let chip_w = display_width(key) + 2 + 1 + display_width(desc) + 2;
-        if used + chip_w > width.saturating_sub(1) {
+        let sep_w = if first { 0 } else { 3 };
+        let pw = pair_width(key, desc);
+        if used + sep_w + pw > left_budget {
             break;
         }
-        spans.push(Span::styled(
-            format!(" {key} "),
-            Style::default()
-                .fg(p.fg_bright)
-                .bg(p.surface)
-                .add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(format!(" {desc}  "), Style::default().fg(p.fg)));
-        used += chip_w;
+        if !first {
+            spans.push(Span::raw("   "));
+            used += 3;
+        }
+        spans.push(Span::styled(*key, key_style));
+        spans.push(Span::styled(format!(" {desc}"), desc_style));
+        used += pw;
+        first = false;
     }
 
-    let row1 = Rect {
-        x: area.x,
-        y: area.y + 1,
-        width: area.width,
-        height: 1,
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(ctx.base_style()),
-        row1,
-    );
+    if show_right {
+        let pad = width.saturating_sub(used + right_w + right_margin);
+        spans.push(Span::raw(" ".repeat(pad)));
+        for (i, (key, desc)) in right_pairs.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw("   "));
+            }
+            spans.push(Span::styled(*key, key_style));
+            spans.push(Span::styled(format!(" {desc}"), desc_style));
+        }
+        spans.push(Span::raw("  "));
+    }
+    Line::from(spans)
 }
 
-fn card_hints(app: &App) -> impl Iterator<Item = (&'static str, &str)> {
-    app.selected_card().into_iter().flat_map(|card| {
-        card.actions
-            .iter()
-            .map(|a| (a.key.hint(), a.label.as_str()))
-    })
-}
-fn render_help_modal(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
+fn render_help_modal(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     if area.width < 12 || area.height < 6 {
         return;
     }
     let p = ctx.p;
-    let width = area.width.min(72);
+    let width = area.width.min(76);
     let height = area.height.min(22);
     let rect = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
@@ -3144,74 +3112,46 @@ fn render_help_modal(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
         width,
         height,
     };
+    app.help_modal_rect = rect;
     frame.render_widget(Clear, rect);
+    let help_row = |key: &str, val: &str| -> Line<'static> {
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                format!("{key:<18}  "),
+                Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(val.to_string(), Style::default().fg(p.fg)),
+        ])
+    };
+    let tabs = app.visible_tabs();
     let mut lines = vec![
         Line::raw(""),
-        kv(
-            &format!("1-{} / Tab / h,l", app.visible_tabs().len()),
-            "Switch tabs",
-            p,
-        ),
-        kv("j / k / ↑ / ↓", "Move selection (live-previews themes)", p),
-        kv(
-            "J / K / PgUp,Dn",
-            "Scroll right inspector / skill doc panel",
-            p,
-        ),
-        kv(
-            "m",
-            "Global privacy mask (hide IPs & encrypted machine skill docs)",
-            p,
-        ),
-        kv(
-            "r",
-            "Async refresh doctor, hardware, network & skill docs",
-            p,
-        ),
-        kv(
-            "Space / R / v / e",
-            "Network: toggle/probe / restart / topology view / edit",
-            p,
-        ),
-        kv(
-            "s / p / R / x",
-            "Network (Herdr): sync / probe / reconnect / remove (or reset SSH mux)",
-            p,
-        ),
-        kv(
-            "[ / ] / e",
-            "Machines: switch skill doc sub-pages / edit active doc in $EDITOR",
-            p,
-        ),
-        kv(
-            "x / s / u / d / c",
-            "Safety: jail dry-run / sync / update / chezmoi diff / mise check",
-            p,
-        ),
-        kv(
-            "/ / x / S",
-            "Tools: filter / agent jail dry-run / agent skills",
-            p,
-        ),
-        kv(
-            "U / u / f",
-            "Tools: upgrade selected (or -i) / probe all layers / fetch sync",
-            p,
-        ),
-        kv(
-            "Enter / p",
-            "Themes: apply selected theme / dry-run diff",
-            p,
-        ),
-        kv("? / Esc / q", "Close help / Clear filter / Quit", p),
+        help_row(&format!("1-{} / Tab / h,l", tabs.len()), "Switch tabs"),
+        help_row("j / k / ↑ / ↓", "Move selection (live-previews themes on Themes tab)"),
+        help_row("J / K / PgUp,Dn", "Scroll right inspector / skill doc panel"),
+        help_row("m", "Global privacy mask (hide IPs & encrypted machine skill docs)"),
+        help_row("r", "Async refresh doctor, hardware, network & skill docs"),
+        help_row("Space / R / v / e", "Network: toggle/probe · restart · topology view · edit"),
+        help_row("s / p / R / x", "Network (Herdr): sync · probe · reconnect · remove (or reset mux)"),
+        help_row("[ / ] / e", "Machines: switch skill doc sub-pages · edit active doc in $EDITOR"),
+        help_row("x / s / u / d / c", "Safety: jail dry-run · sync · update · chezmoi diff · mise check"),
+        help_row("/ / x / S", "Tools: filter · agent jail dry-run · agent skills"),
+        help_row("U / u / f", "Tools: upgrade selected (or -i) · probe all layers · fetch sync"),
+        help_row("Enter / p", "Themes: apply selected theme · dry-run diff"),
+        Line::raw(""),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled("Esc / ? / q", Style::default().fg(p.fg_bright)),
+            Span::styled(" close", Style::default().fg(p.fg_muted)),
+        ]),
     ];
-    if !app.hardware_cards.is_empty() {
+    if tabs.contains(&Tab::Hardware) {
         lines.insert(
             8,
-            kv(
+            help_row(
                 "Space / R / e / a",
-                "Hardware: toggle / reload / edit config / dotfiles sync",
-                p,
+                "Hardware: toggle · reload · edit config · dotfiles sync",
             ),
         );
     }
@@ -3220,12 +3160,14 @@ fn render_help_modal(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
             Block::default()
                 .title(Line::from(Span::styled(
                     " Keybindings ",
-                    Style::default().fg(p.primary).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(p.fg_bright)
+                        .add_modifier(Modifier::BOLD),
                 )))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(p.primary))
-                .style(Style::default().bg(p.bg).fg(p.fg)),
+                .border_style(Style::default().fg(p.fg_muted))
+                .style(Style::default().bg(p.surface).fg(p.fg)),
         )
         .wrap(Wrap { trim: false });
     frame.render_widget(modal, rect);
@@ -3233,7 +3175,7 @@ fn render_help_modal(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
 
 fn kv(key: &str, val: &str, p: TuiTheme) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!("{key:<16} "), Style::default().fg(p.fg)),
+        Span::styled(format!("{key:<16} "), Style::default().fg(p.fg_muted)),
         Span::styled(val.to_string(), Style::default().fg(p.fg_bright)),
     ])
 }
@@ -3241,6 +3183,8 @@ fn kv(key: &str, val: &str, p: TuiTheme) -> Line<'static> {
 fn section_heading(title: &str, p: TuiTheme) -> Line<'static> {
     Line::from(Span::styled(
         title.to_string(),
-        Style::default().fg(p.primary).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(p.fg_bright)
+            .add_modifier(Modifier::BOLD),
     ))
 }

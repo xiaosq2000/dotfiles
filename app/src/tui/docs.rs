@@ -386,7 +386,7 @@ pub fn render_markdown_lines(content: &str, p: TuiTheme, g: Glyphs) -> Vec<Line<
                 let lang = fence_rest.trim();
                 if !lang.is_empty() {
                     out.push(Line::from(vec![
-                        Span::styled("┌ ", Style::default().fg(p.border)),
+                        Span::styled("┌ ", Style::default().fg(p.rule)),
                         Span::styled(lang.to_string(), Style::default().fg(p.info)),
                     ]));
                 }
@@ -399,7 +399,7 @@ pub fn render_markdown_lines(content: &str, p: TuiTheme, g: Glyphs) -> Vec<Line<
 
         if in_code_block {
             out.push(Line::from(vec![
-                Span::styled("│ ", Style::default().fg(p.border)),
+                Span::styled("│ ", Style::default().fg(p.rule)),
                 Span::styled(line.to_string(), Style::default().fg(p.vcs)),
             ]));
             idx += 1;
@@ -443,7 +443,7 @@ pub fn render_markdown_lines(content: &str, p: TuiTheme, g: Glyphs) -> Vec<Line<
         {
             out.push(Line::from(Span::styled(
                 "────────────────────────────────────────",
-                Style::default().fg(p.border),
+                Style::default().fg(p.rule),
             )));
             idx += 1;
             continue;
@@ -456,7 +456,7 @@ pub fn render_markdown_lines(content: &str, p: TuiTheme, g: Glyphs) -> Vec<Line<
             }
             out.push(Line::from(Span::styled(
                 h1.trim().to_string(),
-                Style::default().fg(p.primary).add_modifier(Modifier::BOLD),
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             )));
             idx += 1;
             continue;
@@ -512,7 +512,7 @@ pub fn render_markdown_lines(content: &str, p: TuiTheme, g: Glyphs) -> Vec<Line<
             let bullet = if indent_len == 0 { g.step } else { "·" };
             let mut spans = vec![
                 Span::raw(indent),
-                Span::styled(format!("{bullet} "), Style::default().fg(p.primary)),
+                Span::styled(format!("{bullet} "), Style::default().fg(p.accent)),
             ];
             spans.extend(parse_inline_spans(item_body, Style::default().fg(p.fg_bright), p));
             out.push(Line::from(spans));
@@ -527,7 +527,7 @@ pub fn render_markdown_lines(content: &str, p: TuiTheme, g: Glyphs) -> Vec<Line<
                 Span::raw(indent),
                 Span::styled(
                     format!("{num_prefix} "),
-                    Style::default().fg(p.primary).add_modifier(Modifier::BOLD),
+                    Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
                 ),
             ];
             spans.extend(parse_inline_spans(rest, Style::default().fg(p.fg_bright), p));
@@ -612,7 +612,7 @@ fn render_table(rows: &[Vec<String>], p: TuiTheme, out: &mut Vec<Line<'static>>)
         let mut spans: Vec<Span<'static>> = Vec::new();
         for (c, &w) in widths.iter().enumerate() {
             if c > 0 {
-                spans.push(Span::styled(" │ ", Style::default().fg(p.border)));
+                spans.push(Span::styled(" │ ", Style::default().fg(p.rule)));
             }
             let cell = row.get(c).map(String::as_str).unwrap_or("");
             let plain = strip_inline_markers(cell);
@@ -638,7 +638,7 @@ fn render_table(rows: &[Vec<String>], p: TuiTheme, out: &mut Vec<Line<'static>>)
             let sep_parts: Vec<String> = widths.iter().map(|&w| "─".repeat(w.max(3))).collect();
             out.push(Line::from(Span::styled(
                 sep_parts.join("─┼─"),
-                Style::default().fg(p.border),
+                Style::default().fg(p.rule),
             )));
         }
     }
@@ -722,7 +722,7 @@ fn parse_inline_spans(text: &str, base: Style, p: TuiTheme) -> Vec<Span<'static>
             spans.push(Span::styled(
                 label.to_string(),
                 Style::default()
-                    .fg(p.primary)
+                    .fg(p.accent)
                     .add_modifier(Modifier::UNDERLINED),
             ));
             rest = &after_b[mid + 2 + end + 1..];

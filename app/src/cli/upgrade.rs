@@ -7,6 +7,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use crate::tui::{
+    theme::TuiTheme,
+    ui::{key_hints, pad_to_width, truncate_to_width},
+};
 use crate::ui::Ui;
 use crate::upgrade::{self, Catalog, Item, Layer, Options, Plan, Probe, Report};
 use anyhow::Result;
@@ -14,10 +18,10 @@ use clap::Args;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use serde_json::json;
 
@@ -541,8 +545,217 @@ enum PickerOutcome {
     Cancelled,
 }
 
+fn active_picker_palette() -> TuiTheme {
+    // The deployed context includes the active slug and chezmoidata palettes,
+    // with a live chezmoi data fallback on machines without a context file.
+    let (_, data) = crate::infra::deployed_context(&crate::infra::home_dir());
+    data.themes
+        .get(&data.theme)
+        .map(TuiTheme::from_spec)
+        .unwrap_or_default()
+}
+
+fn picker_row(
+    it: &Item,
+    cursor: bool,
+    selected: bool,
+    width: u16,
+    p: TuiTheme,
+) -> ListItem<'static> {
+    let (mark, mark_col) = if !it.is_selectable() {
+        ("–", p.fg_muted)
+    } else if selected {
+        ("✓", p.ok)
+    } else {
+        ("○", p.fg_muted)
+    };
+    let layer_col = match it.layer.as_str() {
+        "mise" => p.accent,
+        "pixi" => p.info,
+        "fetch" => p.vcs,
+        _ => p.ok,
+    };
+    let tag = match it.status.as_str() {
+        "cooldown" => Span::styled(" [cooldown]", p.warn),
+        "pinned" => Span::styled(" [pinned]", p.warn),
+        "rolling" => Span::styled(" [rolling]", p.info),
+        "estimated" => Span::styled(" [est]", p.fg_muted),
+        "failed" => Span::styled(" [failed]", p.error),
+        _ => Span::raw(""),
+    };
+    let id_style = Style::default().fg(if it.is_selectable() {
+        p.fg_bright
+    } else {
+        p.fg_muted
+    });
+    let old = it.old.as_deref().unwrap_or("-");
+    let new = it.new.as_deref().unwrap_or("-");
+    let versions = format!("{old} → {new}");
+    // Reserve the gutter, marker, layer and a two-cell gap before the versions.
+    let available = (width as usize).saturating_sub(4 + 8 + 2);
+    let version_w = Span::raw(&versions).width();
+    let tag = if version_w + tag.width() + 8 <= available {
+        tag
+    } else {
+        Span::raw("")
+    };
+    let id_w = available
+        .saturating_sub(version_w + tag.width())
+        .clamp(8, 22)
+        .min(available);
+    let versions = truncate_to_width(&versions, available - id_w - tag.width());
+    ListItem::new(Line::from(vec![
+        if cursor {
+            Span::styled("▎", p.primary)
+        } else {
+            Span::raw(" ")
+        },
+        Span::styled(format!(" {mark} "), mark_col),
+        Span::styled(pad_to_width(&it.layer, 8), layer_col),
+        Span::styled(
+            pad_to_width(&it.id, id_w),
+            if selected {
+                id_style.add_modifier(Modifier::BOLD)
+            } else {
+                id_style
+            },
+        ),
+        Span::raw("  "),
+        Span::styled(versions, p.fg),
+        tag,
+    ]))
+}
+
+fn render_picker(
+    frame: &mut ratatui::Frame,
+    state: &PickerState,
+    list_state: &mut ListState,
+    p: TuiTheme,
+) {
+    let area = frame.area();
+    let width = area.width as usize;
+    let [header, top, main, bottom, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let bold = Style::default()
+        .fg(p.fg_bright)
+        .add_modifier(Modifier::BOLD);
+    let cooldown = state
+        .items
+        .iter()
+        .filter(|it| it.status == "cooldown" && state.selected.contains(&it.key))
+        .count();
+    let mut head = Line::from(vec![
+        Span::styled("  Select Upgrades", bold),
+        Span::styled(format!("   {} selected", state.selected.len()), p.fg_muted),
+    ]);
+    if cooldown > 0 {
+        head.push_span(Span::styled(format!(" · {cooldown} cooldown"), p.fg_muted));
+    }
+    if state.filter_active || !state.filter.is_empty() {
+        let cursor = if state.filter_active { "▏" } else { "" };
+        head.push_span(Span::styled(
+            format!("   /{}{cursor}", state.filter),
+            p.primary,
+        ));
+    }
+    frame.render_widget(head, header);
+    frame.render_widget(Span::styled("▔".repeat(width), p.rule), top);
+
+    let list_area = if state.show_changelog && main.width >= 76 {
+        let [list, divider, drawer] = Layout::horizontal([
+            Constraint::Percentage(52),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .areas(main);
+        for row in divider.rows() {
+            frame.render_widget(Span::styled("│", p.rule), row);
+        }
+        let (title, body) = if let Some(cur) = state.current_item() {
+            if let Some((title, body, _)) = state.changelogs.get(&cur.key) {
+                (title.as_str(), body.as_str())
+            } else {
+                (cur.key.as_str(), "Loading changelog / metadata...")
+            }
+        } else {
+            ("Details", "No item selected.")
+        };
+        let [heading, content] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)])
+            .areas(drawer.inner(ratatui::layout::Margin::new(1, 0)));
+        frame.render_widget(Span::styled(title, bold), heading);
+        frame.render_widget(
+            Paragraph::new(body)
+                .style(Style::default().fg(p.fg))
+                .wrap(Wrap { trim: false })
+                .scroll((state.changelog_scroll, 0)),
+            content,
+        );
+        list
+    } else {
+        main
+    };
+
+    let visible = state.visible_indices();
+    list_state.select((!visible.is_empty()).then_some(state.cursor));
+    let rows: Vec<_> = if visible.is_empty() {
+        vec![ListItem::new(Span::styled(
+            "  No matching items.",
+            p.fg_muted,
+        ))]
+    } else {
+        visible
+            .into_iter()
+            .enumerate()
+            .map(|(row, idx)| {
+                let item = &state.items[idx];
+                picker_row(
+                    item,
+                    row == state.cursor,
+                    state.selected.contains(&item.key),
+                    list_area.width,
+                    p,
+                )
+            })
+            .collect()
+    };
+    let list = List::new(rows).highlight_style(Style::default().bg(p.surface));
+    frame.render_stateful_widget(list, list_area, list_state);
+
+    frame.render_widget(Span::styled("─".repeat(width), p.rule), bottom);
+    let hints = if state.filter_active {
+        key_hints(
+            width,
+            p,
+            &[("Enter/Esc", "finish filter"), ("Backspace", "delete")],
+            &[],
+        )
+    } else {
+        key_hints(
+            width,
+            p,
+            &[
+                ("Space", "toggle"),
+                ("a", "eligible"),
+                ("l", "layer"),
+                ("c", "cooldown"),
+                ("d", "details"),
+                ("/", "filter"),
+            ],
+            &[("Enter", "apply"), ("q", "cancel")],
+        )
+    };
+    frame.render_widget(hints, footer);
+}
+
 /// Interactive Ratatui `Viewport::Inline` multi-select picker with fuzzy filter & live changelog drawer.
 fn run_inline_picker(items: Vec<Item>, plan: &Plan) -> Result<PickerOutcome> {
+    let p = active_picker_palette();
     let mut state = PickerState::new(items);
     let height: u16 = ((state.items.len() + 6).clamp(10, 22)) as u16;
     let _raw_guard = RawModeGuard::enter()?;
@@ -587,178 +800,7 @@ fn run_inline_picker(items: Vec<Item>, plan: &Plan) -> Result<PickerOutcome> {
             state.loading_changelog = Some(cur.key.clone());
         }
         state.clamp_cursor();
-        let vis = state.visible_indices();
-        list_state.select(if vis.is_empty() {
-            None
-        } else {
-            Some(state.cursor)
-        });
-
-        terminal.draw(|frame| {
-            let area = frame.area();
-            let vchunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(1),
-                    Constraint::Min(3),
-                    Constraint::Length(1),
-                ])
-                .split(area);
-
-            // Header bar
-            let sel_count = state.selected.len();
-            let cd_selected = state
-                .items
-                .iter()
-                .filter(|it| it.status == "cooldown" && state.selected.contains(&it.key))
-                .count();
-            let mut hdr_spans = vec![
-                Span::styled(
-                    " ◆ Select upgrades ",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!(" ({sel_count} selected"),
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ];
-            if cd_selected > 0 {
-                hdr_spans.push(Span::styled(
-                    format!(", {cd_selected} cooldown"),
-                    Style::default().fg(Color::Yellow),
-                ));
-            }
-            hdr_spans.push(Span::styled(")", Style::default().fg(Color::DarkGray)));
-            if state.filter_active || !state.filter.is_empty() {
-                hdr_spans.push(Span::styled(
-                    format!(
-                        "   /{}{}",
-                        state.filter,
-                        if state.filter_active { "▏" } else { "" }
-                    ),
-                    Style::default().fg(Color::Cyan),
-                ));
-            }
-            frame.render_widget(Paragraph::new(Line::from(hdr_spans)), vchunks[0]);
-
-            // Main content: list alone OR list + changelog drawer side-by-side
-            let main_chunks = if state.show_changelog && vchunks[1].width >= 76 {
-                Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
-                    .split(vchunks[1])
-            } else {
-                Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([Constraint::Percentage(100)])
-                    .split(vchunks[1])
-            };
-
-            let rows: Vec<ListItem> = if vis.is_empty() {
-                vec![ListItem::new(Line::from(Span::styled(
-                    "  No matching items.",
-                    Style::default().fg(Color::DarkGray),
-                )))]
-            } else {
-                vis.iter()
-                    .map(|&idx| {
-                        let it = &state.items[idx];
-                        let is_sel = state.selected.contains(&it.key);
-                        let (mark, mark_col) = if !it.is_selectable() {
-                            ("⊘", Color::DarkGray)
-                        } else if is_sel {
-                            ("☑", Color::Green)
-                        } else {
-                            ("☐", Color::DarkGray)
-                        };
-                        let layer_col = match it.layer.as_str() {
-                            "mise" => Color::Cyan,
-                            "pixi" => Color::Magenta,
-                            "fetch" => Color::Blue,
-                            _ => Color::Green,
-                        };
-                        let status_tag = match it.status.as_str() {
-                            "cooldown" => Span::styled(" [cooldown]", Style::default().fg(Color::Yellow)),
-                            "pinned" => Span::styled(" [pinned]", Style::default().fg(Color::Yellow)),
-                            "rolling" => Span::styled(" [rolling]", Style::default().fg(Color::Blue)),
-                            "estimated" => Span::styled(" [est]", Style::default().fg(Color::DarkGray)),
-                            "failed" => Span::styled(" [failed]", Style::default().fg(Color::Red)),
-                            _ => Span::raw(""),
-                        };
-                        ListItem::new(Line::from(vec![
-                            Span::styled(format!(" {mark} "), Style::default().fg(mark_col)),
-                            Span::styled(format!("{:<8}", it.layer), Style::default().fg(layer_col)),
-                            Span::styled(
-                                format!("{:<22}", it.id),
-                                Style::default()
-                                    .fg(if it.is_selectable() {
-                                        Color::Reset
-                                    } else {
-                                        Color::DarkGray
-                                    })
-                                    .add_modifier(if is_sel { Modifier::BOLD } else { Modifier::empty() }),
-                            ),
-                            Span::styled(
-                                format!(
-                                    "{} → {}",
-                                    it.old.as_deref().unwrap_or("-"),
-                                    it.new.as_deref().unwrap_or("-")
-                                ),
-                                Style::default().fg(Color::DarkGray),
-                            ),
-                            status_tag,
-                        ]))
-                    })
-                    .collect()
-            };
-
-            let list = List::new(rows)
-                .block(Block::default().borders(Borders::TOP | Borders::BOTTOM))
-                .highlight_style(
-                    Style::default()
-                        .bg(Color::DarkGray)
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                );
-            frame.render_stateful_widget(list, main_chunks[0], &mut list_state);
-
-            if main_chunks.len() > 1 {
-                let (title, body) = if let Some(cur) = state.current_item() {
-                    if let Some((t, b, _)) = state.changelogs.get(&cur.key) {
-                        (t.as_str(), b.as_str())
-                    } else {
-                        (cur.key.as_str(), "Loading changelog / metadata...")
-                    }
-                } else {
-                    ("Details", "No item selected.")
-                };
-                let para = Paragraph::new(body)
-                    .block(
-                        Block::default()
-                            .title(format!(" {title} "))
-                            .borders(Borders::ALL),
-                    )
-                    .wrap(Wrap { trim: false })
-                    .scroll((state.changelog_scroll, 0));
-                frame.render_widget(para, main_chunks[1]);
-            }
-
-            // Footer hints
-            let footer = if state.filter_active {
-                " Type to filter · Enter/Esc finish filter · Backspace delete"
-            } else {
-                " Space toggle · a eligible · l layer · c cooldown · d details · / filter · Enter apply · q cancel"
-            };
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    footer,
-                    Style::default().fg(Color::DarkGray),
-                ))),
-                vchunks[2],
-            );
-        })?;
+        terminal.draw(|frame| render_picker(frame, &state, &mut list_state, p))?;
 
         if event::poll(Duration::from_millis(60))?
             && let Event::Key(key) = event::read()?
@@ -1182,6 +1224,42 @@ mod tests {
                 ..Default::default()
             },
         ]
+    }
+
+    #[test]
+    fn picker_chrome_preserves_semantic_colors_with_drawer_open() {
+        let mut state = PickerState::new(sample_items());
+        state.show_changelog = true;
+        state.items[0].id = "very-long-package-identifier-name".into();
+        let p = TuiTheme::default();
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 12)).unwrap();
+        terminal
+            .draw(|f| render_picker(f, &state, &mut ListState::default(), p))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let row = |y: u16| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        assert!(row(0).contains("Select Upgrades"));
+        assert_eq!(row(1), "▔".repeat(120));
+        assert_eq!(buf[(0, 2)].symbol(), "▎");
+        assert_eq!(buf[(0, 2)].fg, p.primary);
+        assert_eq!(buf[(2, 2)].symbol(), "✓");
+        assert_eq!(buf[(2, 2)].fg, p.ok);
+        assert_eq!(buf[(2, 2)].bg, p.surface);
+        assert_eq!(buf[(2, 3)].symbol(), "○");
+        assert_eq!(buf[(2, 4)].symbol(), "–");
+        assert!(row(2).contains("…  2.0 → 2.1"), "{}", row(2));
+        assert!(row(2).contains("│ mise:gh"));
+        assert_eq!(row(10), "─".repeat(120));
+        assert!(row(11).trim_end().ends_with("Enter apply   q cancel"));
+
+        let mut narrow = Terminal::new(ratatui::backend::TestBackend::new(76, 12)).unwrap();
+        narrow
+            .draw(|f| render_picker(f, &state, &mut ListState::default(), p))
+            .unwrap();
+        let first_row: String = (0..76)
+            .map(|x| narrow.backend().buffer()[(x, 2)].symbol())
+            .collect();
+        assert!(first_row.contains("…  2.0 → 2.1│"), "{first_row}");
     }
 
     #[test]

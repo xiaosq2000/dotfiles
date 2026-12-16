@@ -1,6 +1,15 @@
 use crate::tui::theme::parse_hex;
 use ratatui::style::Color;
 
+fn is_pua(ch: char) -> bool {
+    let cp = ch as u32;
+    (0xE000..=0xF8FF).contains(&cp) || (0xF0000..=0x10FFFF).contains(&cp)
+}
+
+fn buffer_row(buf: &ratatui::buffer::Buffer, y: u16, w: u16) -> String {
+    (0..w).map(|x| buf[(x, y)].symbol()).collect()
+}
+
 #[test]
 fn hex_parser_works() {
     assert_eq!(parse_hex("#eb6f92"), Some(Color::Rgb(0xeb, 0x6f, 0x92)));
@@ -16,7 +25,9 @@ fn tui_visible_tabs_render_and_hit_test() {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    let mut app = App::new(build_snapshot());
+    let mut snapshot = build_snapshot();
+    snapshot.host.desktop_selected = true;
+    let mut app = App::new(snapshot);
     assert_eq!(app.tab, Tab::Network);
     for tab in Tab::ALL {
         app.set_tab(tab);
@@ -49,36 +60,37 @@ fn tui_visible_tabs_render_and_hit_test() {
                 terminal
                     .draw(|f| ui::render(f, &mut app))
                     .expect("render tab");
+                for cell in terminal.backend().buffer().content() {
+                    assert!(!cell.symbol().chars().any(is_pua), "{tab:?}: {cell:?}");
+                    assert!(!cell.symbol().contains('★'), "{tab:?}: {cell:?}");
+                }
             }
         }
     }
     app.mask_ips = false;
 
-    // Verify mouse hit-testing matches actual rendered cells and never hits hidden tabs.
-    app.set_tab(Tab::Network);
-    app.glyphs = crate::ui::Glyphs::for_nerd_font(true);
-    app.has_nerd_icons = true;
-    let backend = TestBackend::new(80, 24);
-    let mut terminal = Terminal::new(backend).expect("test terminal");
-    terminal
-        .draw(|f| ui::render(f, &mut app))
-        .expect("render 80x24 nf");
-    let row0: String = (0..80)
-        .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
-        .collect();
-    for &(tab, start, end) in &app.visible_tab_bounds {
+    // Verify mouse hit-testing matches actual rendered cells across wide and narrow widths,
+    // and that active tab stays visible even in a narrow 40-col split pane.
+    for (tab, w) in [(Tab::Network, 80), (Tab::Themes, 60), (Tab::Themes, 40)] {
+        app.set_tab(tab);
+        let backend = TestBackend::new(w, 24);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|f| ui::render(f, &mut app)).expect("render tab width");
+        let row0 = buffer_row(terminal.backend().buffer(), 0, w);
         assert!(
             row0.contains(tab.label()),
-            "rendered row0 missing {tab:?}: {row0}"
+            "active tab {tab:?} must remain visible at width {w}: {row0}"
         );
-        assert_eq!(app.tab_at_column(start), Some(tab));
-        assert_eq!(app.tab_at_column(end - 1), Some(tab));
-    }
-    // Hidden tabs that did not fit in 80 columns must not be clickable.
-    for tab in Tab::ALL {
-        let rendered = row0.contains(tab.label());
-        let clickable = app.visible_tab_bounds.iter().any(|&(t, _, _)| t == tab);
-        assert_eq!(rendered, clickable, "mismatch for {tab:?} in row0: {row0}");
+        for &(t, start, end) in &app.visible_tab_bounds {
+            assert!(row0.contains(t.label()), "rendered row0 missing {t:?}: {row0}");
+            assert_eq!(app.tab_at_column(start), Some(t));
+            assert_eq!(app.tab_at_column(end - 1), Some(t));
+        }
+        for t in Tab::ALL {
+            let rendered = row0.contains(t.label());
+            let clickable = app.visible_tab_bounds.iter().any(|&(vt, _, _)| vt == t);
+            assert_eq!(rendered, clickable, "mismatch for {t:?} at w={w} in row0: {row0}");
+        }
     }
 
     // Verify inspector scroll clamps immediately to rendered max scroll.
@@ -123,8 +135,7 @@ fn dynamic_tabs_match_numbers_cycles_and_mouse_cells() {
     use super::{App, Tab};
     use crossterm::event::KeyCode::*;
     let mut app = App::new(crate::doctor::build_bootstrap_snapshot());
-    app.has_nerd_icons = false;
-    app.glyphs = crate::ui::Glyphs::for_nerd_font(false);
+
     for desktop in [true, false] {
         let mut next = app.snapshot.clone();
         let h = &mut next.host;
@@ -250,6 +261,48 @@ fn builtin_reports_keep_all_controls_and_foreground_modes() {
 }
 
 #[test]
+fn control_card_subtitles_select_the_corresponding_item() {
+    use super::{App, Tab, handle_mouse};
+    use crossterm::event::{MouseButton, MouseEventKind};
+    use ratatui::layout::Position;
+
+    let mut snapshot = super::tests::mesh_fixture();
+    snapshot.host = crate::host::collect_bootstrap_report(&["desktop".into(), "laptop".into()]);
+    let mut app = App::new(snapshot);
+    for tab in [Tab::Hardware, Tab::Network] {
+        app.set_tab(tab);
+        let cards = if tab == Tab::Hardware {
+            &app.hardware_cards
+        } else {
+            &app.connection_cards
+        };
+        let second = cards[1].clone();
+        let rows = screen(&mut app);
+        let title_y = rows
+            .iter()
+            .position(|row| {
+                row.split('│')
+                    .next()
+                    .unwrap_or_default()
+                    .contains(&second.title)
+            })
+            .expect("second card");
+        app.inspector_scroll = 5;
+        handle_mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            Position::new(4, title_y as u16 + 1),
+        );
+        assert_eq!(app.selected_card().unwrap().id, second.id);
+        assert_eq!(app.inspector_scroll, 0);
+        let updated = screen(&mut app);
+        for row in &updated[title_y..=title_y + 1] {
+            assert!(row.starts_with(" ▎"), "{row}");
+        }
+    }
+}
+
+#[test]
 fn serialized_cards_drive_both_panels_shortcuts_and_mask() {
     use super::{App, PauseMode, PendingAction, Tab, cards::*};
     use crossterm::event::KeyCode::{Char, Enter};
@@ -291,6 +344,9 @@ fn serialized_cards_drive_both_panels_shortcuts_and_mask() {
         }
         let raw = screen(&mut app);
         assert!(raw.join("\n").contains("Demo's iPhone"));
+        let footer = raw.last().unwrap();
+        assert!(footer.contains("j/k select"), "{footer}");
+        assert!(footer.trim_end().ends_with("? help   q quit"), "{footer}");
         for (code, key) in [
             (Char(' '), "Space"),
             (Enter, "Space"),
@@ -332,8 +388,6 @@ fn tui_bootstrap_pending_render_is_quiet_across_all_tabs() {
     let mut app = App::new(crate::doctor::build_bootstrap_snapshot());
     app.refreshing = true;
     app.initial_hydrating = true;
-    app.glyphs = crate::ui::Glyphs::for_nerd_font(false);
-    app.has_nerd_icons = false;
 
     for tab in Tab::ALL {
         app.set_tab(tab);
@@ -344,14 +398,399 @@ fn tui_bootstrap_pending_render_is_quiet_across_all_tabs() {
                 .draw(|f| ui::render(f, &mut app))
                 .expect("render bootstrap tab");
             if tab == Tab::Network && w == 120 && h == 34 {
-                let row0: String = (0..w)
-                    .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
-                    .collect();
+                assert_eq!(
+                    buffer_row(terminal.backend().buffer(), h - 2, w),
+                    "─".repeat(w as usize)
+                );
+                let row0 = buffer_row(terminal.backend().buffer(), 0, w);
                 assert!(
-                    !row0.contains(app.glyphs.err),
+                    !row0.contains('✗'),
                     "bootstrap header must not flash error glyph: {row0}"
                 );
             }
         }
     }
+}
+
+#[test]
+fn tui_chrome_is_minimalist_pua_free_and_aligned() {
+    use crate::tui::app::{App, Tab};
+    use crate::tui::ui;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let mut snap = crate::doctor::build_bootstrap_snapshot();
+    snap.report.status = "ok".to_string();
+    snap.report.checks.chezmoi.machine = Some("laptop".to_string());
+    snap.report.checks.chezmoi.theme = Some("rose-pine-dawn".to_string());
+    snap.report.checks.shell_git.sbc_route = Some(
+        "\x1b[1m\x1b[38;2;196;167;231m\u{f0483}\x1b[0m Active route: china-direct".to_string(),
+    );
+    snap.host.keymap.installed = true;
+    snap.host.keymap.active = true;
+
+    let mut app = App::new(snap);
+    app.set_tab(Tab::Hardware);
+    app.status_msg = Some("Saved layout.".to_string());
+
+    let (w, h) = (120u16, 30u16);
+    let backend = TestBackend::new(w, h);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal.draw(|f| ui::render(f, &mut app)).expect("render chrome");
+
+    let buf = terminal.backend().buffer();
+    let row0 = buffer_row(buf, 0, w);
+    let row1 = buffer_row(buf, 1, w);
+    let row2 = buffer_row(buf, 2, w);
+    let footer_rule = buffer_row(buf, h - 2, w);
+    let footer_keys = buffer_row(buf, h - 1, w);
+
+    // Zero PUA glyphs or raw ANSI escapes in header or footer chrome.
+    for (name, line) in [
+        ("header row0", &row0),
+        ("header row1", &row1),
+        ("footer rule", &footer_rule),
+        ("footer keys", &footer_keys),
+    ] {
+        assert!(
+            !line.chars().any(is_pua) && !line.contains('\x1b'),
+            "{name} leaked PUA or ANSI escape: {line:?}"
+        );
+    }
+
+    // Minimalist top bar: numbered tabs only (no redundant app title), right status is `● laptop`.
+    assert!(!row0.contains("dotfiles"), "redundant app title should be omitted: {row0}");
+    assert!(row0.contains("1 Network") && row0.contains("2 Hardware") && row0.contains("6 Themes"), "{row0}");
+    assert!(row0.contains("● laptop"), "{row0}");
+    assert!(!row0.contains("rose-pine-dawn"), "theme should not clutter header: {row0}");
+    assert!(!row0.contains("hhkb"), "hhkb should not clutter header: {row0}");
+    assert!(!row0.contains("china-direct"), "sbc route should not clutter header: {row0}");
+    assert!(!row0.contains("private"), "private badge should be absent when mask_ips=false: {row0}");
+
+    // Active tab underline (`▔`) sits snug under `2 Hardware` (pure typography, no box).
+    let &(_, start, end) = app
+        .visible_tab_bounds
+        .iter()
+        .find(|&&(t, _, _)| t == Tab::Hardware)
+        .expect("Hardware tab visible");
+    assert_eq!(usize::from(end - start), "2 Hardware".len());
+    assert!(!row0.contains('│'), "header should not draw a floating vertical stick: {row0}");
+    let p = app.active_palette();
+    for x in 0..w {
+        assert_ne!(
+            buf[(x, 0)].bg,
+            p.surface,
+            "header row0 should use pure typography without surface boxes (x={x})"
+        );
+        let cell = &buf[(x, 1)];
+        assert_eq!(cell.symbol(), "▔", "expected top-aligned hairline at x={x}: {row1}");
+        if x >= start && x < end {
+            assert_eq!(cell.fg, p.primary, "expected primary accent at x={x}");
+        } else {
+            assert_eq!(cell.fg, p.rule, "expected quiet rule color at x={x}");
+        }
+    }
+
+    // Pane header begins directly on row 2 (row 1's lower 7/8 supplies natural breathing space).
+    assert!(row2.contains("Hardware Controls"), "expected pane header on row2: {row2:?}");
+
+    // Footer: clean toast on hairline, right-aligned `? help   q quit`, no surface keycap boxes.
+    assert!(footer_rule.contains("▸ Saved layout."), "{footer_rule}");
+    assert!(footer_keys.trim_end().ends_with("? help   q quit"), "{footer_keys}");
+    for x in 0..w {
+        assert_ne!(
+            buf[(x, h - 1)].bg,
+            p.surface,
+            "footer key hints should not paint surface keycap blocks (x={x})"
+        );
+    }
+
+    // Transient badges appear when triggered (`private`, `jail`, refreshing spinner).
+    app.mask_ips = true;
+    app.refreshing = true;
+    app.snapshot.report.checks.agents.active_jail = Some("claude".to_string());
+    terminal.draw(|f| ui::render(f, &mut app)).expect("render transient badges");
+    let row0_active = buffer_row(terminal.backend().buffer(), 0, w);
+    assert!(row0_active.contains("private"), "{row0_active}");
+    assert!(row0_active.contains("jail:claude"), "{row0_active}");
+    assert!(row0_active.contains("● laptop"), "{row0_active}");
+}
+
+#[test]
+fn toast_expires_after_idle_ticks_even_with_periodic_probes() {
+    use crate::tui::{app::App, ui};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut app = App::new(crate::doctor::build_bootstrap_snapshot());
+    let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+    let mut draw = |app: &mut App, elapsed| {
+        app.tick += elapsed;
+        terminal.draw(|f| ui::render(f, app)).unwrap();
+        buffer_row(terminal.backend().buffer(), 22, 120)
+    };
+    app.status_msg = Some("Starting".into());
+    assert!(draw(&mut app, 0).contains("Starting"));
+    draw(&mut app, 50);
+    app.status_msg = Some("Saved".into());
+    assert!(draw(&mut app, 5).contains("Saved"));
+    for _ in 0..2 {
+        assert!(draw(&mut app, 27).contains("Saved"));
+        app.probe_in_flight = true;
+        assert!(draw(&mut app, 60).contains("Saved"));
+        app.probe_in_flight = false;
+    }
+    assert_eq!(draw(&mut app, 1), "─".repeat(120));
+    assert!(app.status_msg.is_none());
+}
+
+#[test]
+fn mouse_selects_scrolled_cards_and_skips_group_headers() {
+    use crate::tui::{
+        app::{App, Tab},
+        handle_mouse, ui,
+    };
+    use crossterm::event::{MouseButton, MouseEventKind};
+    use ratatui::{Terminal, backend::TestBackend, layout::Position};
+
+    let click = MouseEventKind::Down(MouseButton::Left);
+    let mut app = App::new(crate::doctor::build_bootstrap_snapshot());
+    app.set_tab(Tab::Safety);
+    app.safety_idx = 3;
+    let mut terminal = Terminal::new(TestBackend::new(100, 10)).unwrap();
+    terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+    // Four available lines: only cards 2 and 3 fit. Click card 2's subtitle.
+    app.inspector_scroll = 5;
+    handle_mouse(&mut app, click, Position::new(5, 5));
+    assert_eq!((app.safety_idx, app.inspector_scroll), (2, 0));
+
+    app.set_tab(Tab::Tools);
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+    assert!(buffer_row(terminal.backend().buffer(), 6, 100).contains("Agents"));
+    app.inspector_scroll = 4;
+    handle_mouse(&mut app, click, Position::new(5, 6));
+    assert_eq!((app.tools_idx, app.inspector_scroll), (0, 4));
+    handle_mouse(&mut app, click, Position::new(5, 8));
+    assert_eq!((app.tools_idx, app.inspector_scroll), (1, 0));
+}
+
+#[test]
+fn overflow_chevrons_move_one_tab_in_either_direction() {
+    use crate::tui::{
+        app::{App, Tab},
+        handle_mouse, ui,
+    };
+    use crossterm::event::{MouseButton, MouseEventKind};
+    use ratatui::{Terminal, backend::TestBackend, layout::Position};
+
+    let mut app = App::new(crate::doctor::build_bootstrap_snapshot());
+    app.hardware_cards.clear();
+    assert!(!app.visible_tabs().contains(&Tab::Hardware));
+    let mut terminal = Terminal::new(TestBackend::new(24, 16)).unwrap();
+    for (from, arrow, to) in [
+        (Tab::Network, "›", Tab::Machines),
+        (Tab::Machines, "‹", Tab::Network),
+        (Tab::Themes, "‹", Tab::Tools),
+    ] {
+        app.set_tab(from);
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        if from == Tab::Machines {
+            assert!(buffer_row(terminal.backend().buffer(), 0, 24).contains("2 Machines"));
+        }
+        let x = (0..24)
+            .find(|&x| terminal.backend().buffer()[(x, 0)].symbol() == arrow)
+            .unwrap();
+        handle_mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            Position::new(x, 0),
+        );
+        assert_eq!(app.tab, to);
+    }
+}
+
+fn theme_app() -> crate::tui::app::App {
+    use crate::model::{FzfPalette, StarshipPalette, ThemeSpec};
+    use crate::tui::app::{App, Tab};
+
+    let make_theme = |appearance: &str, desc: &str| ThemeSpec {
+        scheme: "test".to_string(),
+        description: desc.to_string(),
+        appearance: appearance.to_string(),
+        starship: StarshipPalette {
+            surface: "#f2e9e1".to_string(),
+            error: "#b4637a".to_string(),
+            warn: "#ea9d34".to_string(),
+            accent: "#d7827e".to_string(),
+            lang: "#286983".to_string(),
+            vcs: "#56949f".to_string(),
+            primary: "#907aa9".to_string(),
+        },
+        fzf: FzfPalette {
+            fg: "#797593".to_string(),
+            bg: "#faf4ed".to_string(),
+            hl: "#d7827e".to_string(),
+            fg_plus: "#575279".to_string(),
+            bg_plus: "#f2e9e1".to_string(),
+            border: "#dfdad9".to_string(),
+            header: "#286983".to_string(),
+            spinner: "#ea9d34".to_string(),
+            info: "#56949f".to_string(),
+            pointer: "#907aa9".to_string(),
+            marker: "#b4637a".to_string(),
+            prompt: "#797593".to_string(),
+        },
+    };
+
+    let mut data = crate::model::ChezmoiData::default();
+    let mut dark = make_theme("dark", "Catppuccin Macchiato — dark");
+    dark.starship.primary = "#c6a0f6".into();
+    data.themes.insert("catppuccin-macchiato".into(), dark);
+    data.themes.insert(
+        "rose-pine-dawn".into(),
+        make_theme("light", "Rosé Pine Dawn — light"),
+    );
+    let mut snapshot = crate::doctor::build_bootstrap_snapshot();
+    snapshot.report.checks.chezmoi.theme = Some("rose-pine-dawn".into());
+    snapshot.data = Some(data);
+    let mut app = App::new(snapshot);
+    app.set_tab(Tab::Themes);
+    app
+}
+
+#[test]
+fn help_consumes_clicks_and_wheel_without_changing_theme_or_tab() {
+    use crate::tui::{app::Tab, ui};
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = theme_app();
+    let p = app.active_palette();
+    let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+    use crate::tui::handle_mouse;
+    use crossterm::event::{MouseButton, MouseEventKind};
+    use ratatui::layout::Position;
+    let click = MouseEventKind::Down(MouseButton::Left);
+    app.show_help = true;
+    terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+    let inside = Position::new(60, 10);
+    assert_eq!(terminal.backend().buffer()[(60, 10)].bg, p.surface);
+    let modal = app.help_modal_rect;
+    assert_eq!(
+        terminal.backend().buffer()[(modal.x, modal.y)].fg,
+        p.fg_muted
+    );
+    handle_mouse(&mut app, click, inside);
+    handle_mouse(&mut app, MouseEventKind::ScrollUp, Position::new(5, 4));
+    assert!(app.show_help);
+    assert_eq!(app.theme_idx, 1);
+    handle_mouse(&mut app, click, Position::new(5, 4));
+    assert!(!app.show_help);
+    assert_eq!(app.theme_idx, 1);
+    app.show_help = true;
+    handle_mouse(&mut app, click, Position::new(5, 0));
+    assert!(!app.show_help);
+    assert_eq!(app.tab, Tab::Themes);
+    handle_mouse(&mut app, click, Position::new(5, 4));
+    assert_eq!(app.theme_idx, 0);
+    assert_eq!(app.active_palette().primary, app.themes[0].palette.primary);
+}
+
+#[test]
+fn tui_lists_span_full_height_gutter_and_separate_columns() {
+    use crate::tui::app::{Tab, ToolchainRow};
+    use crate::tui::ui;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    let mut app = theme_app();
+    assert_eq!(app.theme_idx, 1);
+    assert_eq!(app.active_theme_palette.bg, app.themes[1].palette.bg);
+    for width in 78..=81 {
+        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let row = buffer_row(buf, 6, width);
+        assert!(row.contains("light  │"), "{row}");
+        assert_eq!(buf[(width * 42 / 100, 6)].symbol(), "│");
+    }
+
+    let (w, h) = (120u16, 26u16);
+    let backend = TestBackend::new(w, h);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    terminal.draw(|f| ui::render(f, &mut app)).expect("render themes");
+    let buf = terminal.backend().buffer();
+    let p = app.active_palette();
+
+    let rows: Vec<String> = (0..h).map(|y| buffer_row(buf, y, w)).collect();
+    let macchiato_row = rows
+        .iter()
+        .find(|r| r.contains("catppuccin-macchiato"))
+        .expect("catppuccin-macchiato row");
+    let list_row = macchiato_row.split('│').next().unwrap();
+    assert!(list_row.ends_with("  dark  "), "{list_row}");
+    assert!(!list_row.contains('●'), "{list_row}");
+    assert_eq!(buf[(1, 2)].fg, p.fg_bright);
+    assert_eq!(buf[(48, 2)].fg, p.rule);
+    let dawn_y = rows
+        .iter()
+        .position(|r| r.split('│').next().unwrap_or("").contains("rose-pine-dawn"))
+        .expect("selected rose-pine-dawn row") as u16;
+    let active_row = rows[dawn_y as usize].split('│').next().unwrap();
+    assert_eq!(active_row.matches('●').count(), 1);
+    assert_eq!(buf[(3, dawn_y)].symbol(), "●");
+    assert_eq!(buf[(3, dawn_y)].fg, p.ok);
+    // Both lines of the selected 2-line card carry `▎` in primary color on `surface` bg.
+    for dy in [0u16, 1u16] {
+        let cell = &buf[(1, dawn_y + dy)];
+        assert_eq!(
+            cell.symbol(),
+            "▎",
+            "expected full-height left accent bar on line +{dy}: {:?}",
+            rows[(dawn_y + dy) as usize]
+        );
+        assert_eq!(cell.fg, p.primary);
+        assert_eq!(cell.bg, p.surface);
+    }
+    // Selected title retains bright foreground instead of being clobbered to monochrome primary.
+    let slug_x = 5;
+    assert_eq!(buf[(slug_x, dawn_y)].symbol(), "r");
+    assert_eq!(buf[(slug_x, dawn_y)].fg, p.fg_bright);
+    assert_eq!(buf[(slug_x, dawn_y)].bg, p.surface);
+
+    // Safety 2-line selected item also spans `▎` across both rows.
+    app.set_tab(Tab::Safety);
+    app.safety_idx = 0;
+    terminal.draw(|f| ui::render(f, &mut app)).expect("render safety");
+    let sbuf = terminal.backend().buffer();
+    let srows: Vec<String> = (0..h).map(|y| buffer_row(sbuf, y, w)).collect();
+    let sec_y = srows
+        .iter()
+        .position(|r| r.split('│').next().unwrap_or("").contains("Secrets & Policy"))
+        .expect("Secrets & Policy row") as u16;
+    assert_eq!(sbuf[(1, sec_y)].symbol(), "▎");
+    assert_eq!(sbuf[(1, sec_y + 1)].symbol(), "▎");
+
+    // Tools tab keeps at least 2 spaces between long package IDs and status badges.
+    app.toolchain_rows = vec![ToolchainRow {
+        layer: "mise",
+        category: "system",
+        id: "very-long-package-identifier-name".to_string(),
+        detail: "1.0.0".to_string(),
+        status: "installed".to_string(),
+        ok: true,
+        upgrade_status: None,
+        upgrade_new: None,
+        upgrade_note: None,
+        upgrade_bump: None,
+    }];
+    app.set_tab(Tab::Tools);
+    terminal.draw(|f| ui::render(f, &mut app)).expect("render tools");
+    let tbuf = terminal.backend().buffer();
+    let trows: Vec<String> = (0..h).map(|y| buffer_row(tbuf, y, w)).collect();
+    let pkg_row = trows
+        .iter()
+        .find(|r| r.contains("system") && r.contains("installed"))
+        .expect("long tool row");
+    assert!(
+        pkg_row.contains("system very-long") && pkg_row.contains("  installed"),
+        "category/id/status must never collide: {pkg_row}"
+    );
 }

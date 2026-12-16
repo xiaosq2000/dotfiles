@@ -20,7 +20,7 @@ use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::{Color, Modifier, Style},
-    text::Line,
+    text::{Line, Span},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -741,23 +741,13 @@ impl TopologyGraph {
                 for (lid, lr, rid, rr, edge) in &corridor_edges {
                     let is_sel = selected_card.is_some() && selected_card == edge.card.as_deref();
                     let active = matches!(edge.state, EdgeState::Active | EdgeState::Warn);
-                    let style = edge_style(edge.state, is_sel, p);
+                    let styles = edge_styles(edge.state, is_sel, p);
                     if lr == rr {
                         let y = oy + (*lr as u16) * ROW_STEP + 1;
                         let ch = if active { '━' } else { '╌' };
-                        let bidir = edge.label == "direct";
-                        let bar = if bidir {
-                            format!(
-                                "◀{}▶",
-                                fill_labeled(&edge.label, (corridor_w as usize).saturating_sub(2), ch)
-                            )
-                        } else {
-                            format!(
-                                "{}▶",
-                                fill_labeled(&edge.label, (corridor_w as usize).saturating_sub(1), ch)
-                            )
-                        };
-                        buf.set_stringn(left_x, y, bar, corridor_w as usize, style);
+                        let start = if edge.label == "direct" { "◀" } else { "" };
+                        let bar = fill_labeled(&edge.label, corridor_w, ch, (start, "▶"), styles);
+                        buf.set_line(left_x, y, &bar, corridor_w);
                     } else if lr < rr {
                         // Check whether any node occupies Col `c` strictly between `lr` and `rr`.
                         let blocked = self
@@ -773,9 +763,9 @@ impl TopologyGraph {
                             let start_y = oy + (*lr as u16) * ROW_STEP + BOX_H;
                             let gutter_y = oy + (*rr as u16) * ROW_STEP - 1;
                             for y in start_y..gutter_y {
-                                buf.set_string(left_stem_x, y, v_ch, style);
+                                buf.set_string(left_stem_x, y, v_ch, styles.0);
                             }
-                            let span_w = right_stem_x.saturating_sub(left_stem_x + 1) as usize;
+                            let span_w = right_stem_x - left_stem_x + 1;
                             let lbl = if edge.card.as_deref() == Some("alma")
                                 && matches!(edge.state, EdgeState::Info | EdgeState::Off)
                             {
@@ -783,14 +773,8 @@ impl TopologyGraph {
                             } else {
                                 edge.label.as_str()
                             };
-                            let elbow = format!("╰{}┐", fill_labeled(lbl, span_w, h_ch));
-                            buf.set_stringn(
-                                left_stem_x,
-                                gutter_y,
-                                elbow,
-                                (right_stem_x - left_stem_x + 1) as usize,
-                                style,
-                            );
+                            let elbow = fill_labeled(lbl, span_w, h_ch, ("╰", "┐"), styles);
+                            buf.set_line(left_stem_x, gutter_y, &elbow, span_w);
                         }
                     } else if lr > rr {
                         let blocked = self
@@ -805,17 +789,11 @@ impl TopologyGraph {
                             let h_ch = if active { '─' } else { '╌' };
                             let gutter_y = oy + (*rr as u16) * ROW_STEP + BOX_H;
                             let end_y = oy + (*lr as u16) * ROW_STEP;
-                            let span_w = right_stem_x.saturating_sub(left_stem_x + 1) as usize;
-                            let elbow = format!("╭{}┘", fill_labeled(&edge.label, span_w, h_ch));
-                            buf.set_stringn(
-                                left_stem_x,
-                                gutter_y,
-                                elbow,
-                                (right_stem_x - left_stem_x + 1) as usize,
-                                style,
-                            );
+                            let span_w = right_stem_x - left_stem_x + 1;
+                            let elbow = fill_labeled(&edge.label, span_w, h_ch, ("╭", "┘"), styles);
+                            buf.set_line(left_stem_x, gutter_y, &elbow, span_w);
                             for y in (gutter_y + 1)..end_y {
-                                buf.set_string(left_stem_x, y, v_ch, style);
+                                buf.set_string(left_stem_x, y, v_ch, styles.0);
                             }
                         }
                     }
@@ -845,11 +823,15 @@ impl TopologyGraph {
             let stem_x = ox + col_x[pf.col] + col_w[pf.col] / 2;
             let gutter_y = oy + (pf.row as u16) * ROW_STEP + BOX_H;
             let active = matches!(edge.state, EdgeState::Active | EdgeState::Warn);
-            let style = edge_style(edge.state, false, p);
+            let selected = selected_card.is_some() && selected_card == edge.card.as_deref();
+            let (stroke, label) = edge_styles(edge.state, selected, p);
             let pipe = if active { "│" } else { "╎" };
             let avail = area.right().saturating_sub(stem_x + 1) as usize;
             let text = truncate_to_width(&format!(" {}", edge.label), avail);
-            buf.set_string(stem_x, gutter_y, format!("{pipe}{text}"), style);
+            buf.set_string(stem_x, gutter_y, pipe, stroke);
+            if avail > 0 {
+                buf.set_string(stem_x + 1, gutter_y, text, label);
+            }
         }
 
         // 3. Draw rounded node boxes on top so borders stay crisp.
@@ -914,7 +896,7 @@ impl TopologyGraph {
         p: TuiTheme,
     ) {
         let spine_x = right_x.saturating_sub(4);
-        let left_span = spine_x.saturating_sub(left_x) as usize;
+        let left_span = spine_x.saturating_sub(left_x);
         let right_span = right_x.saturating_sub(spine_x + 1) as usize;
 
         // Best outgoing edge per left row.
@@ -973,16 +955,13 @@ impl TopologyGraph {
             if state_ord(edge.state) < state_ord(spine_state) {
                 spine_state = edge.state;
             }
-            let style = edge_style(edge.state, is_sel, p);
+            let styles = edge_styles(edge.state, is_sel, p);
             let ch = if active { '━' } else { '╌' };
             let bidir = edge.card.as_deref() == Some("wg") || edge.card.as_deref() == Some("tunnel");
-            let text = if bidir && left_span >= 4 {
-                format!("◀{}", fill_labeled(&edge.label, left_span - 1, ch))
-            } else {
-                fill_labeled(&edge.label, left_span, ch)
-            };
+            let start = if bidir && left_span >= 4 { "◀" } else { "" };
+            let text = fill_labeled(&edge.label, left_span, ch, (start, ""), styles);
             let y = oy + (lr as u16) * ROW_STEP + 1;
-            buf.set_stringn(left_x, y, text, left_span, style);
+            buf.set_line(left_x, y, &text, left_span);
         }
 
         // Draw right horizontal arrows out of the spine into each Cluster box.
@@ -1107,6 +1086,8 @@ impl TopologyGraph {
                     peer.name == n.id && adapters::route_card(peer) == Some(card.id.as_str())
                 }) {
                 highlight(p.primary, true, p)
+            } else if n.state == NodeState::Offline {
+                n.text_style(app, p)
             } else {
                 n.border_style(app, p)
             };
@@ -1142,24 +1123,28 @@ fn box_bot(w: u16, bot_conn: bool) -> String {
     }
 }
 
-fn fill_labeled(label: &str, width: usize, ch: char) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    let trimmed = truncate_to_width(label, width.saturating_sub(2));
-    let lw = Line::raw(&trimmed).width();
-    if !trimmed.is_empty() && lw + 2 <= width {
-        let rem = width - lw - 2;
-        let l = rem / 2;
-        let r = rem - l;
-        format!(
-            "{} {trimmed} {}",
-            ch.to_string().repeat(l),
-            ch.to_string().repeat(r)
-        )
+fn fill_labeled(
+    label: &str,
+    width: u16,
+    ch: char,
+    (start, end): (&str, &str),
+    (stroke, text): (Style, Style),
+) -> Line<'static> {
+    let inner = (width as usize).saturating_sub(Line::raw(start).width() + Line::raw(end).width());
+    let trimmed = truncate_to_width(label, inner.saturating_sub(2));
+    let caption = if trimmed.is_empty() {
+        String::new()
     } else {
-        ch.to_string().repeat(width)
-    }
+        format!(" {trimmed} ")
+    };
+    let rem = inner.saturating_sub(Line::raw(&caption).width());
+    let left = ch.to_string().repeat(rem / 2);
+    let right = ch.to_string().repeat(rem - rem / 2);
+    Line::from(vec![
+        Span::styled(format!("{start}{left}"), stroke),
+        Span::styled(caption, text),
+        Span::styled(format!("{right}{end}"), stroke),
+    ])
 }
 
 fn junction_glyph(u: bool, d: bool, l: bool, r: bool, heavy: bool) -> &'static str {
@@ -1211,12 +1196,22 @@ fn best_edge<'a>(chans: &'a [TopologyEdge], selected_card: Option<&str>) -> Opti
     chans.iter().min_by_key(|e| edge_rank(e, selected_card))
 }
 
+fn edge_styles(state: EdgeState, selected: bool, p: TuiTheme) -> (Style, Style) {
+    let stroke = edge_style(state, selected, p);
+    let text = if state == EdgeState::Off && !selected {
+        stroke.fg(p.fg_muted)
+    } else {
+        stroke
+    };
+    (stroke, text)
+}
+
 fn edge_style(state: EdgeState, selected: bool, p: TuiTheme) -> Style {
     let color = match state {
         EdgeState::Active => p.ok,
         EdgeState::Warn => p.warn,
         EdgeState::Info => p.info,
-        EdgeState::Off => p.border,
+        EdgeState::Off => p.rule,
     };
     highlight(color, selected, p)
 }
@@ -1248,7 +1243,7 @@ impl TopologyNode {
                 NodeState::Live => p.ok,
                 NodeState::Warn => p.warn,
                 NodeState::Unreachable => p.error,
-                NodeState::Offline => p.border,
+                NodeState::Offline => p.rule,
             },
             self.selected(app),
             p,
@@ -1261,7 +1256,7 @@ impl TopologyNode {
         } else if self.state == NodeState::Local {
             Style::default().fg(p.fg_bright).add_modifier(Modifier::BOLD)
         } else if self.state == NodeState::Offline {
-            Style::default().fg(p.fg)
+            Style::default().fg(p.fg_muted)
         } else {
             Style::default().fg(p.fg_bright)
         }
@@ -1289,6 +1284,54 @@ mod tests {
         },
     };
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn offline_edges_keep_labels_readable_and_highlight_selection() {
+        let p = TuiTheme::default();
+        for selected in [false, true] {
+            let styles = edge_styles(EdgeState::Off, selected, p);
+            let line = fill_labeled("direct", 16, '╌', ("◀", "▶"), styles);
+            assert_eq!(line.width(), 16);
+            assert_eq!(line.to_string(), "◀╌╌╌ direct ╌╌╌▶");
+            let stroke = if selected { p.primary } else { p.rule };
+            let text = if selected { p.primary } else { p.fg_muted };
+            assert_eq!(line.spans[0].style.fg, Some(stroke));
+            assert_eq!(line.spans[1].style.fg, Some(text));
+            assert_eq!(line.spans[2].style.fg, Some(stroke));
+        }
+    }
+
+    #[test]
+    fn offline_nodes_separate_frames_from_layered_and_local_text() {
+        let mut app = App::new(mesh_fixture());
+        app.network_idx = app
+            .network_items
+            .iter()
+            .position(|item| matches!(item, NetworkItemKind::LocalHost))
+            .unwrap();
+        let p = app.active_palette();
+        let id = &app.snapshot.network.peers[0].name;
+        let node = app.topology.nodes.get_mut(id).unwrap();
+        node.state = NodeState::Offline;
+        node.route = "offline route".into();
+        let node = &app.topology.nodes[id];
+        assert_eq!(node.border_style(&app, p).fg, Some(p.rule));
+        assert_eq!(node.text_style(&app, p).fg, Some(p.fg_muted));
+
+        let area = Rect::new(0, 0, 80, 12);
+        let mut buf = Buffer::empty(area);
+        app.topology.draw(&mut buf, area, &app, p, TopologyView::Local);
+        let cells = buf
+            .content()
+            .chunks(area.width as usize)
+            .find(|row| {
+                let text: String = row.iter().map(|cell| cell.symbol()).collect();
+                text.contains("offline route")
+            })
+            .expect("offline peer in local view");
+        assert_eq!(cells[6].symbol(), "o");
+        assert_eq!(cells[6].fg, p.fg_muted);
+    }
 
     fn fleet(extra: bool) -> App {
         let mut snapshot = mesh_fixture();
@@ -1408,7 +1451,7 @@ mod tests {
                             .iter()
                             .map(|c| c.symbol())
                             .collect::<String>()
-                            .contains("TOPOLOGY · GLOBAL")
+                            .contains("Topology · Global")
                     );
                 }
                 if w == 60 {
@@ -1419,7 +1462,7 @@ mod tests {
                             .iter()
                             .map(|c| c.symbol())
                             .collect::<String>()
-                            .contains("TOPOLOGY · LOCAL")
+                            .contains("Topology · Local")
                     );
                 }
             }
