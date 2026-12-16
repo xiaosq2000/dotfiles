@@ -1396,20 +1396,10 @@ impl MfaStabilityTracker {
     }
 }
 
-fn observe_external_targets(
-    devtools: &mut DevTools,
-    parsed_portal: &ParsedUrl,
-    allowed_domain: Option<&str>,
-    browser_timeout: Duration,
-    page_timeout: Duration,
-) -> ExternalTabState {
-    let Ok(res) = devtools.call("Target.getTargets", browser_timeout, None, json!({})) else {
-        return ExternalTabState::None;
-    };
-    let Some(infos) = res.get("targetInfos").and_then(Value::as_array) else {
-        return ExternalTabState::None;
-    };
-    let mut saw_loading = false;
+fn list_page_tabs(devtools: &mut DevTools, timeout: Duration) -> Option<Vec<(String, String)>> {
+    let res = devtools.call("Target.getTargets", timeout, None, json!({})).ok()?;
+    let infos = res.get("targetInfos").and_then(Value::as_array)?;
+    let mut tabs = Vec::new();
     for info in infos {
         if info.get("type").and_then(Value::as_str) != Some("page") {
             continue;
@@ -1418,6 +1408,20 @@ fn observe_external_targets(
             continue;
         };
         let raw_url = info.get("url").and_then(Value::as_str).unwrap_or("");
+        tabs.push((target_id.to_string(), raw_url.to_string()));
+    }
+    Some(tabs)
+}
+
+fn observe_external_targets(
+    devtools: &mut DevTools,
+    tabs: &[(String, String)],
+    parsed_portal: &ParsedUrl,
+    allowed_domain: Option<&str>,
+    page_timeout: Duration,
+) -> ExternalTabState {
+    let mut saw_loading = false;
+    for (target_id, raw_url) in tabs {
         if raw_url.starts_with("chrome-error://") {
             return ExternalTabState::NetworkError;
         }
@@ -1458,6 +1462,87 @@ fn observe_external_targets(
     } else {
         ExternalTabState::None
     }
+}
+
+// Auto-confirm Ivanti Connect Secure's `frmConfirmation` ("Confirmation Open Sessions" /
+// `welcome.cgi?p=user-confirm`) on the portal host so stale server-side sessions left behind
+// after an unclean disconnect do not stall reconnect until server-side expiry.
+const CONFIRM_IVANTI_SESSION: &str = r#"function (scheme, host) {
+    "use strict";
+    if (location.protocol !== scheme || location.hostname !== host) {
+        return "elsewhere";
+    }
+    if (document.readyState !== "complete") {
+        return "loading";
+    }
+    const form = document.forms.namedItem("frmConfirmation");
+    if (!form) {
+        return "none";
+    }
+    const btn = form.querySelector(
+        'input:not([type="hidden"])[name="btnContinue"], button[name="btnContinue"]'
+    );
+    if (!btn) {
+        return "unhandled";
+    }
+    let toggled = false;
+    for (const cb of form.querySelectorAll('input[type="checkbox"][name="postfixSID"]')) {
+        if (!cb.disabled && !cb.checked) {
+            cb.click();
+            toggled = true;
+        }
+    }
+    if (btn.disabled) {
+        return toggled ? "pending" : "disabled";
+    }
+    btn.click();
+    return "submitted";
+}"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IvantiConfirmOutcome {
+    None,
+    Pending,
+    Submitted,
+    ManualRequired,
+}
+
+fn try_confirm_ivanti_session(
+    devtools: &mut DevTools,
+    tabs: &[(String, String)],
+    parsed_portal: &ParsedUrl,
+    page_timeout: Duration,
+) -> IvantiConfirmOutcome {
+    let args = vec![
+        Value::String(format!("{}:", parsed_portal.scheme)),
+        Value::String(parsed_portal.host.clone()),
+    ];
+    for (target_id, raw_url) in tabs {
+        let Ok(parsed) = parse_portal_url(raw_url) else {
+            continue;
+        };
+        if parsed.scheme != parsed_portal.scheme
+            || !parsed.host.eq_ignore_ascii_case(&parsed_portal.host)
+        {
+            continue;
+        }
+        let Ok(Some(val)) = call_in_isolated_world(
+            devtools,
+            target_id,
+            CONFIRM_IVANTI_SESSION,
+            args.clone(),
+            page_timeout,
+        ) else {
+            continue;
+        };
+        match val.as_str() {
+            Some("submitted") => return IvantiConfirmOutcome::Submitted,
+            Some("pending") => return IvantiConfirmOutcome::Pending,
+            Some("disabled" | "unhandled") => return IvantiConfirmOutcome::ManualRequired,
+            _ => {}
+        }
+    }
+    IvantiConfirmOutcome::None
 }
 
 // Executed in an isolated world so page scripts cannot tamper with built-ins.
@@ -1607,35 +1692,20 @@ impl AdfsSignIn {
         }
     }
 
-    fn candidate_tabs(
-        &self,
-        devtools: &mut DevTools,
-        timeout: Duration,
-    ) -> Result<BTreeMap<String, String>, VpnError> {
+    fn candidate_tabs(&self, page_tabs: &[(String, String)]) -> BTreeMap<String, String> {
         let mut tabs = BTreeMap::new();
         let Some(domain) = &self.allowed_domain else {
-            return Ok(tabs);
+            return tabs;
         };
-        let res = devtools.call("Target.getTargets", timeout, None, json!({}))?;
-        let Some(infos) = res.get("targetInfos").and_then(Value::as_array) else {
-            return Ok(tabs);
-        };
-        for info in infos {
-            if info.get("type").and_then(Value::as_str) != Some("page") {
-                continue;
-            }
-            let Some(target_id) = info.get("targetId").and_then(Value::as_str) else {
-                continue;
-            };
-            let raw_url = info.get("url").and_then(Value::as_str).unwrap_or("");
+        for (target_id, raw_url) in page_tabs {
             if let Ok(parsed) = parse_portal_url(raw_url)
                 && parsed.scheme == self.scheme
                 && host_in_domain(&parsed.host, domain)
             {
-                tabs.insert(target_id.to_string(), parsed.host);
+                tabs.insert(target_id.clone(), parsed.host);
             }
         }
-        Ok(tabs)
+        tabs
     }
 
     fn probe_or_fill(
@@ -1678,7 +1748,7 @@ impl AdfsSignIn {
     fn step(
         &mut self,
         devtools: &mut DevTools,
-        browser_timeout: Duration,
+        page_tabs: &[(String, String)],
         page_timeout: Duration,
     ) -> &SignInProgress {
         match &self.state {
@@ -1690,9 +1760,7 @@ impl AdfsSignIn {
             _ => {}
         }
 
-        let Ok(tabs) = self.candidate_tabs(devtools, browser_timeout) else {
-            return &self.state;
-        };
+        let tabs = self.candidate_tabs(page_tabs);
 
         match self.state.clone() {
             SignInProgress::WaitingForForm => {
@@ -1845,6 +1913,7 @@ fn run_browser_attempt(
     let mut form = AdfsSignIn::new(parsed_portal, sign_in);
     let allowed_domain = form.allowed_domain.clone();
     let mut noted_submit = false;
+    let mut ivanti_confirm_done = false;
     let mut mfa_tracker = MfaStabilityTracker::default();
     let started = Instant::now();
     let deadline = started + timeout;
@@ -1860,8 +1929,13 @@ fn run_browser_attempt(
             }
 
             let browser_timeout = remaining_call_timeout(deadline, BROWSER_CALL_TIMEOUT);
+            let Some(tabs) = list_page_tabs(&mut devtools, browser_timeout) else {
+                thread::sleep(POLL_INTERVAL);
+                continue;
+            };
+
             let step_timeout = remaining_call_timeout(deadline, PAGE_CALL_TIMEOUT);
-            let progress = form.step(&mut devtools, browser_timeout, step_timeout).clone();
+            let progress = form.step(&mut devtools, &tabs, step_timeout).clone();
             if !noted_submit
                 && matches!(
                     progress,
@@ -1917,14 +1991,39 @@ fn run_browser_attempt(
                 _ => {}
             }
 
+            if !ivanti_confirm_done {
+                let confirm_timeout = remaining_call_timeout(deadline, PAGE_CALL_TIMEOUT);
+                match try_confirm_ivanti_session(&mut devtools, &tabs, parsed_portal, confirm_timeout) {
+                    IvantiConfirmOutcome::Submitted => {
+                        ivanti_confirm_done = true;
+                        form.saw_loaded_page = true;
+                    }
+                    IvantiConfirmOutcome::Pending => {
+                        form.saw_loaded_page = true;
+                    }
+                    IvantiConfirmOutcome::ManualRequired => {
+                        form.saw_loaded_page = true;
+                        let msg = "existing VPN session confirmation requires manual action";
+                        if headless {
+                            return Ok(AttemptResult::EscalateToGui {
+                                reason: msg.to_string(),
+                                keep_credentials: true,
+                            });
+                        }
+                        uerr.print_warn_stderr(msg, None);
+                        ivanti_confirm_done = true;
+                    }
+                    IvantiConfirmOutcome::None => {}
+                }
+            }
+
             if headless {
-                let obs_browser_timeout = remaining_call_timeout(deadline, BROWSER_CALL_TIMEOUT);
                 let obs_page_timeout = remaining_call_timeout(deadline, PAGE_CALL_TIMEOUT);
                 match observe_external_targets(
                     &mut devtools,
+                    &tabs,
                     parsed_portal,
                     allowed_domain.as_deref(),
-                    obs_browser_timeout,
                     obs_page_timeout,
                 ) {
                     ExternalTabState::NetworkError => {
@@ -4285,8 +4384,11 @@ var Login = {
         require_duo_on_headless: bool,
         duo_auto_transition: bool,
         hang_duo: bool,
+        confirm_html: Option<String>,
         signed_in: bool,
+        confirmed: bool,
         posts: Vec<(String, String)>,
+        confirm_posts: Vec<String>,
         duo_hits: usize,
     }
 
@@ -4349,14 +4451,36 @@ var Login = {
 
                             let mut guard = st.lock().unwrap();
                             let resp = if host == "sslvpn.um.localhost" {
-                                if guard.signed_in {
-                                    let html = "<!doctype html><title>portal</title>";
+                                if is_post && first.contains("/login.cgi") {
+                                    guard.confirm_posts.push(body.into_owned());
+                                    guard.confirmed = true;
                                     format!(
-                                        "HTTP/1.1 200 OK\r\nSet-Cookie: DSID={}; Path=/; HttpOnly\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                                        guard.dsid,
-                                        html.len(),
-                                        html
+                                        "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.um.localhost:{port}/dana/user/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                     )
+                                } else if guard.signed_in {
+                                    if let Some(html) = guard.confirm_html.clone()
+                                        && !guard.confirmed
+                                    {
+                                        if first.contains("p=user%2Dconfirm") {
+                                            format!(
+                                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                                html.len(),
+                                                html
+                                            )
+                                        } else {
+                                            format!(
+                                                "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.um.localhost:{port}/dana-na/auth/url_default/welcome.cgi?p=user%2Dconfirm\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                            )
+                                        }
+                                    } else {
+                                        let html = "<!doctype html><title>portal</title>";
+                                        format!(
+                                            "HTTP/1.1 200 OK\r\nSet-Cookie: DSID={}; Path=/; HttpOnly\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                            guard.dsid,
+                                            html.len(),
+                                            html
+                                        )
+                                    }
                                 } else {
                                     format!(
                                         "HTTP/1.1 302 Found\r\nLocation: http://websso1.um.localhost:{port}/adfs/ls/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -4514,13 +4638,7 @@ var Login = {
             expected_user: "s1234567@um.edu.mo".to_string(),
             expected_pass: secret_pw.to_string(),
             dsid: "dsid-happy-123".to_string(),
-            error_on_load: String::new(),
-            require_duo_on_headless: false,
-            duo_auto_transition: false,
-            hang_duo: false,
-            signed_in: false,
-            posts: Vec::new(),
-            duo_hits: 0,
+            ..Default::default()
         }));
         let (port1, stop1) = spawn_stand_in_portal(Arc::clone(&state1));
         let url1 = format!("http://sslvpn.um.localhost:{port1}/");
@@ -4561,13 +4679,7 @@ var Login = {
             expected_user: "s1234567@um.edu.mo".to_string(),
             expected_pass: "right-pw".to_string(),
             dsid: "dsid-never".to_string(),
-            error_on_load: String::new(),
-            require_duo_on_headless: false,
-            duo_auto_transition: false,
-            hang_duo: false,
-            signed_in: false,
-            posts: Vec::new(),
-            duo_hits: 0,
+            ..Default::default()
         }));
         let (port2, stop2) = spawn_stand_in_portal(Arc::clone(&state2));
         let url2 = format!("http://sslvpn.um.localhost:{port2}/");
@@ -4604,13 +4716,8 @@ var Login = {
             expected_user: "s1234567@um.edu.mo".to_string(),
             expected_pass: "right-pw".to_string(),
             dsid: "dsid-after-duo".to_string(),
-            error_on_load: String::new(),
             require_duo_on_headless: true,
-            duo_auto_transition: false,
-            hang_duo: false,
-            signed_in: false,
-            posts: Vec::new(),
-            duo_hits: 0,
+            ..Default::default()
         }));
         let (port3, stop3) = spawn_stand_in_portal(Arc::clone(&state3));
         let url3 = format!("http://sslvpn.um.localhost:{port3}/");
@@ -4669,13 +4776,9 @@ var Login = {
             expected_user: "s1234567@um.edu.mo".to_string(),
             expected_pass: "right-pw".to_string(),
             dsid: "dsid-never".to_string(),
-            error_on_load: String::new(),
             require_duo_on_headless: true,
-            duo_auto_transition: false,
             hang_duo: true,
-            signed_in: false,
-            posts: Vec::new(),
-            duo_hits: 0,
+            ..Default::default()
         }));
         let (port4, stop4) = spawn_stand_in_portal(Arc::clone(&state4));
         let url4 = format!("http://sslvpn.um.localhost:{port4}/");
@@ -4710,13 +4813,9 @@ var Login = {
             expected_user: "s1234567@um.edu.mo".to_string(),
             expected_pass: "right-pw".to_string(),
             dsid: "dsid-remembered-device".to_string(),
-            error_on_load: String::new(),
             require_duo_on_headless: true,
             duo_auto_transition: true,
-            hang_duo: false,
-            signed_in: false,
-            posts: Vec::new(),
-            duo_hits: 0,
+            ..Default::default()
         }));
         let (port5, stop5) = spawn_stand_in_portal(Arc::clone(&state5));
         let url5 = format!("http://sslvpn.um.localhost:{port5}/");
@@ -4742,6 +4841,162 @@ var Login = {
         match res5 {
             AttemptResult::Authenticated(dsid) => assert_eq!(dsid, "dsid-remembered-device"),
             other => panic!("expected silent Authenticated for transitioning Duo, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn headless_chrome_confirms_ivanti_open_sessions_and_escalates_when_unhandled() {
+        let tmp = env::temp_dir().join(format!("dotfiles-vpn-confirm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let Some(wrapper) = make_headless_test_browser(&tmp) else {
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        };
+        let browser_str = wrapper.to_string_lossy().into_owned();
+        let uerr = Ui::stderr();
+        let test_paths = VpnPaths::under_root(&tmp);
+        let test_grace = Duration::from_millis(1200);
+
+        // 1. Ivanti New-UX "Confirmation Open Sessions" (`welcome.cgi?p=user%2Dconfirm`):
+        //    `btnContinue` starts disabled until `postfixSID` checkboxes are clicked.
+        let open_sessions_html = r#"<!doctype html>
+<meta charset="utf-8"><title>UM SSL VPN - Confirmation Open Sessions</title>
+<form name="frmConfirmation" method="post" action="/dana-na/auth/url_default/login.cgi">
+  <input type="hidden" name="FormDataStr" value="tok-123">
+  <input type="checkbox" id="postfixSID_1" name="postfixSID" value="sid-old-1" onclick="syncBtn()">
+  <input type="checkbox" id="postfixSID_2" name="postfixSID" value="sid-old-2" onclick="syncBtn()">
+  <button type="submit" id="btnContinue_1" name="btnContinue" value="Close Selected Sessions and Log in" disabled>Close Selected Sessions and Log in</button>
+</form>
+<script>
+function syncBtn() {
+  var any = Array.from(document.querySelectorAll('input[name="postfixSID"]')).some(function(c){ return c.checked; });
+  document.getElementById("btnContinue_1").disabled = !any;
+}
+</script>"#;
+        let state1 = Arc::new(Mutex::new(StandInState {
+            expected_user: "s1234567@um.edu.mo".to_string(),
+            expected_pass: "right-pw".to_string(),
+            dsid: "dsid-after-open-sessions".to_string(),
+            require_duo_on_headless: true,
+            duo_auto_transition: true,
+            confirm_html: Some(open_sessions_html.to_string()),
+            ..Default::default()
+        }));
+        let (port1, stop1) = spawn_stand_in_portal(Arc::clone(&state1));
+        let url1 = format!("http://sslvpn.um.localhost:{port1}/");
+        let parsed1 = parse_portal_url(&url1).unwrap();
+        let res1 = run_browser_attempt(
+            BrowserAttempt {
+                paths: &test_paths,
+                profile_id: "um",
+                browser: &browser_str,
+                profile_dir: &tmp.join("c1"),
+                portal_url: &url1,
+                parsed_portal: &parsed1,
+                headless: true,
+                timeout: Duration::from_secs(20),
+                mfa_grace: test_grace,
+                sign_in: Some(("s1234567".to_string(), "right-pw".to_string())),
+                clear_keyring_on_reject: false,
+            },
+            &uerr,
+        )
+        .expect("open sessions confirm");
+        stop1.store(true, Ordering::Relaxed);
+        match res1 {
+            AttemptResult::Authenticated(dsid) => assert_eq!(dsid, "dsid-after-open-sessions"),
+            other => panic!("expected Authenticated after confirming open sessions, got {other:?}"),
+        }
+        let posts1 = state1.lock().unwrap().confirm_posts.clone();
+        assert_eq!(posts1.len(), 1, "confirmation form should submit exactly once");
+        assert!(posts1[0].contains("FormDataStr=tok-123"));
+        assert!(posts1[0].contains("postfixSID=sid-old-1"));
+        assert!(posts1[0].contains("postfixSID=sid-old-2"));
+        assert!(posts1[0].contains("btnContinue="));
+
+        // 2. Classic checkbox-free `frmConfirmation` with `<input type="submit" name="btnContinue">`.
+        let plain_confirm_html = r#"<!doctype html>
+<meta charset="utf-8"><title>Confirmation</title>
+<form name="frmConfirmation" method="post" action="/dana-na/auth/url_default/login.cgi">
+  <input type="hidden" name="FormDataStr" value="tok-plain">
+  <input type="submit" name="btnContinue" value="Continue the session">
+</form>"#;
+        let state2 = Arc::new(Mutex::new(StandInState {
+            expected_user: "s1234567@um.edu.mo".to_string(),
+            expected_pass: "right-pw".to_string(),
+            dsid: "dsid-plain-confirm".to_string(),
+            confirm_html: Some(plain_confirm_html.to_string()),
+            ..Default::default()
+        }));
+        let (port2, stop2) = spawn_stand_in_portal(Arc::clone(&state2));
+        let url2 = format!("http://sslvpn.um.localhost:{port2}/");
+        let parsed2 = parse_portal_url(&url2).unwrap();
+        let res2 = run_browser_attempt(
+            BrowserAttempt {
+                paths: &test_paths,
+                profile_id: "um",
+                browser: &browser_str,
+                profile_dir: &tmp.join("c2"),
+                portal_url: &url2,
+                parsed_portal: &parsed2,
+                headless: true,
+                timeout: Duration::from_secs(20),
+                mfa_grace: test_grace,
+                sign_in: Some(("s1234567".to_string(), "right-pw".to_string())),
+                clear_keyring_on_reject: false,
+            },
+            &uerr,
+        )
+        .expect("plain confirm");
+        stop2.store(true, Ordering::Relaxed);
+        match res2 {
+            AttemptResult::Authenticated(dsid) => assert_eq!(dsid, "dsid-plain-confirm"),
+            other => panic!("expected Authenticated for plain frmConfirmation, got {other:?}"),
+        }
+
+        // 3. Disabled `btnContinue` with no `postfixSID` checkboxes escalates cleanly
+        //    instead of hanging until headless timeout.
+        let blocked_confirm_html = r#"<!doctype html>
+<meta charset="utf-8"><title>Confirmation</title>
+<form name="frmConfirmation" method="post" action="/dana-na/auth/url_default/login.cgi">
+  <button type="submit" name="btnContinue" disabled>Continue</button>
+</form>"#;
+        let state3 = Arc::new(Mutex::new(StandInState {
+            expected_user: "s1234567@um.edu.mo".to_string(),
+            expected_pass: "right-pw".to_string(),
+            dsid: "dsid-never".to_string(),
+            confirm_html: Some(blocked_confirm_html.to_string()),
+            ..Default::default()
+        }));
+        let (port3, stop3) = spawn_stand_in_portal(Arc::clone(&state3));
+        let url3 = format!("http://sslvpn.um.localhost:{port3}/");
+        let parsed3 = parse_portal_url(&url3).unwrap();
+        let res3 = run_browser_attempt(
+            BrowserAttempt {
+                paths: &test_paths,
+                profile_id: "um",
+                browser: &browser_str,
+                profile_dir: &tmp.join("c3"),
+                portal_url: &url3,
+                parsed_portal: &parsed3,
+                headless: true,
+                timeout: Duration::from_secs(20),
+                mfa_grace: test_grace,
+                sign_in: Some(("s1234567".to_string(), "right-pw".to_string())),
+                clear_keyring_on_reject: false,
+            },
+            &uerr,
+        )
+        .expect("blocked confirm escalates");
+        stop3.store(true, Ordering::Relaxed);
+        match res3 {
+            AttemptResult::EscalateToGui {
+                keep_credentials, ..
+            } => assert!(keep_credentials),
+            other => panic!("expected EscalateToGui(keep_credentials=true), got {other:?}"),
         }
 
         let _ = fs::remove_dir_all(&tmp);
