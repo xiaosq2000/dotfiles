@@ -749,7 +749,7 @@ def _picker(env, args, keys, before_approval=None):
             if not answered_dsr and b"\x1b[6n" in captured:
                 os.write(master_fd, b"\x1b[10;1R")
                 answered_dsr = True
-            if not sent_key and b"Select upgrades" in captured:
+            if not sent_key and b"Select Upgrades" in captured:
                 if before_approval:
                     before_approval()
                 os.write(master_fd, keys)

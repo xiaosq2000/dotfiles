@@ -134,9 +134,9 @@ pub fn proxy_warning() -> Option<String> {
     .filter(|k| setting(k).is_some())
     .take(2)
     .collect::<Vec<_>>();
-    let route = which("sbc")
+    let raw = which("sbc")
         .and_then(|p| {
-            let result = run(Command::new(p).arg("route"), 2, false);
+            let result = run(Command::new(p).arg("route").env("NO_COLOR", "1"), 2, false);
             (result.code == 0).then_some(if result.out.is_empty() {
                 result.err
             } else {
@@ -144,14 +144,19 @@ pub fn proxy_warning() -> Option<String> {
             })
         })
         .unwrap_or_default();
+    proxy_warning_for_route(&raw, &vars)
+}
+
+fn proxy_warning_for_route(raw: &str, vars: &[&str]) -> Option<String> {
+    let route = crate::ui::clean_sbc_route(raw);
     if !route.is_empty()
-        && !["ai-only", "gfw-proxy", "direct", "off"]
+        && !["ai-only", "gfw-proxy", "china-direct", "direct", "off"]
             .iter()
-            .any(|s| route.to_lowercase().contains(s))
+            .any(|s| route.eq_ignore_ascii_case(s))
     {
         return Some(format!(
             "metered proxy route detected (`sbc route`: {}); switch to `ai-only`/`gfw-proxy` or unset proxy vars before large downloads",
-            route.lines().next()?
+            route
         ));
     }
     let hint = if route.is_empty() {
@@ -160,6 +165,22 @@ pub fn proxy_warning() -> Option<String> {
         "unset proxy vars before large downloads if routed through a metered proxy"
     };
     (!vars.is_empty()).then(|| format!("shell proxy env active ({}); {hint}", vars.join(", ")))
+}
+
+#[test]
+fn proxy_warning_matches_only_the_clean_route_token() {
+    let raw = "\x1b(B\x1b[m\u{f0483} Active route: metered\x1b[m\nother sites direct";
+    let warning = proxy_warning_for_route(raw, &[]).unwrap();
+    assert!(warning.contains(": metered)"));
+    assert!(!warning.contains(['\x1b', '\u{f0483}', '\n']));
+    assert_eq!(
+        proxy_warning_for_route("Active route: china-direct\n  China sites direct", &[]),
+        None
+    );
+    for route in ["ai-only", "gfw-proxy", "DIRECT", "off"] {
+        let raw = format!("\x1b(B\x1b[mActive route: {route}\x1b[m\nmetered");
+        assert_eq!(proxy_warning_for_route(&raw, &[]), None);
+    }
 }
 
 /// Bounded concurrency, deterministic output ordering.

@@ -41,17 +41,6 @@ impl Tab {
             Tab::Themes => "Themes",
         }
     }
-
-    pub fn icon(self, g: Glyphs) -> &'static str {
-        match self {
-            Tab::Network => g.tab_network,
-            Tab::Hardware => g.tab_hardware,
-            Tab::Machines => g.tab_machines,
-            Tab::Safety => g.tab_safety,
-            Tab::Tools => g.tab_tools,
-            Tab::Themes => g.tab_themes,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -75,6 +64,7 @@ pub enum PendingAction {
 pub struct ThemeListItem {
     pub slug: String,
     pub spec: ThemeSpec,
+    pub palette: TuiTheme,
     pub active: bool,
 }
 
@@ -165,6 +155,13 @@ pub enum ToolItemKind {
     Toolchain(usize),
 }
 
+#[derive(Clone, Copy)]
+pub enum ClickTarget {
+    Tab(Tab),
+    Row(usize),
+    MachinePage(usize),
+}
+
 pub struct App {
     pub snapshot: FullSnapshot,
     pub preview_user: String,
@@ -179,6 +176,9 @@ pub struct App {
     pub inspector_scroll: u16,
     pub inspector_max_scroll: u16,
     pub visible_tab_bounds: Vec<(Tab, u16, u16)>,
+    pub click_targets: Vec<(Rect, ClickTarget)>,
+    pub help_modal_rect: Rect,
+    pub active_theme_palette: TuiTheme,
     pub inspector_rect: Rect,
     pub topology_rect: Rect,
     pub tools_filter: String,
@@ -206,12 +206,14 @@ pub struct App {
     pub last_probe_at: Option<Instant>,
     pub last_rate_at: Option<Instant>,
     pub glyphs: Glyphs,
-    pub has_nerd_icons: bool,
     pub refreshing: bool,
     pub initial_hydrating: bool,
     pub user_interacted: bool,
     pub tick: usize,
     pub status_msg: Option<String>,
+    last_toast: Option<String>,
+    toast_tick: usize,
+    toast_age: usize,
     pub should_quit: bool,
     pub pending_action: Option<PendingAction>,
     pub show_help: bool,
@@ -221,8 +223,7 @@ pub const AGENT_NAMES: [&str; 4] = ["claude", "codex", "agy", "pi"];
 
 impl App {
     pub fn new(snapshot: FullSnapshot) -> Self {
-        let glyphs = Glyphs::detect();
-        let has_nerd_icons = !glyphs.tab_network.is_empty();
+        let glyphs = Glyphs::UNICODE;
         let mut app = Self {
             snapshot,
             preview_user: std::env::var("USER").unwrap_or_else(|_| "user".into()),
@@ -237,6 +238,9 @@ impl App {
             inspector_scroll: 0,
             inspector_max_scroll: 0,
             visible_tab_bounds: Vec::new(),
+            click_targets: Vec::new(),
+            help_modal_rect: Rect::default(),
+            active_theme_palette: TuiTheme::default(),
             inspector_rect: Rect::default(),
             topology_rect: Rect::default(),
             tools_filter: String::new(),
@@ -264,12 +268,14 @@ impl App {
             last_probe_at: None,
             last_rate_at: None,
             glyphs,
-            has_nerd_icons,
             refreshing: false,
             initial_hydrating: false,
             user_interacted: false,
             tick: 0,
             status_msg: None,
+            last_toast: None,
+            toast_tick: 0,
+            toast_age: 0,
             should_quit: false,
             pending_action: None,
             show_help: false,
@@ -312,6 +318,7 @@ impl App {
                         themes.push(ThemeListItem {
                             slug: slug.clone(),
                             spec: spec.clone(),
+                            palette: TuiTheme::from_spec(spec),
                             active: slug == &active_theme,
                         });
                     }
@@ -322,11 +329,17 @@ impl App {
                     themes.push(ThemeListItem {
                         slug: slug.clone(),
                         spec: spec.clone(),
+                        palette: TuiTheme::from_spec(spec),
                         active: slug == &active_theme,
                     });
                 }
             }
         }
+        self.active_theme_palette = themes
+            .iter()
+            .find(|item| item.active)
+            .map(|item| item.palette)
+            .unwrap_or_default();
         self.themes = themes;
         if select_defaults {
             if let Some(pos) = self.themes.iter().position(|t| t.active) {
@@ -845,25 +858,47 @@ impl App {
         if self.tab == Tab::Themes
             && let Some(item) = self.themes.get(self.theme_idx)
         {
-            return TuiTheme::from_spec(&item.spec);
+            return item.palette;
         }
-        let active_name = self
-            .snapshot
-            .report
-            .checks
-            .chezmoi
-            .theme
-            .as_deref()
-            .unwrap_or("");
-        if let Some(spec) = self
-            .snapshot
-            .data
-            .as_ref()
-            .and_then(|d| d.themes.get(active_name))
+        self.active_theme_palette
+    }
+
+    pub fn expire_toast(&mut self) {
+        let elapsed = self.tick.wrapping_sub(self.toast_tick);
+        self.toast_tick = self.tick;
+        if self.last_toast != self.status_msg {
+            self.last_toast.clone_from(&self.status_msg);
+            self.toast_age = 0;
+        } else if self.status_msg.is_some()
+            && !(self.refreshing
+                || self.probe_in_flight
+                || self.herdr_probe_in_flight
+                || self.upgrade_probe_in_flight)
         {
-            return TuiTheme::from_spec(spec);
+            // Periodic network probes pause the clock rather than restarting it.
+            self.toast_age = self.toast_age.saturating_add(elapsed);
+            if self.toast_age >= 55 {
+                self.status_msg = None;
+                self.last_toast = None;
+            }
         }
-        TuiTheme::default()
+    }
+
+    pub fn select_row(&mut self, idx: usize) {
+        self.inspector_scroll = 0;
+        match self.tab {
+            Tab::Network => self.network_idx = idx,
+            Tab::Hardware => self.hardware_idx = idx,
+            Tab::Machines => {
+                if self.machine_idx != idx {
+                    self.machine_doc_tab_idx = 0;
+                }
+                self.machine_idx = idx;
+            }
+            Tab::Safety => self.safety_idx = idx,
+            Tab::Tools => self.tools_idx = idx,
+            Tab::Themes => self.theme_idx = idx,
+        }
     }
 
     pub fn move_down(&mut self) {

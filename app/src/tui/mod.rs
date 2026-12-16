@@ -150,44 +150,7 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
                     );
                 }
                 Event::Mouse(mouse) => {
-                    let pos = Position::new(mouse.column, mouse.row);
-                    if mouse.kind == MouseEventKind::Down(MouseButton::Left) && mouse.row <= 1 {
-                        if let Some(tab) = app.tab_at_column(mouse.column) {
-                            app.user_interacted = true;
-                            app.set_tab(tab);
-                        }
-                    } else if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                        && app.tab == Tab::Network
-                        && app.topology_rect.height > 0
-                        && mouse.row == app.topology_rect.y
-                        && mouse.column >= app.topology_rect.x
-                        && mouse.column < app.topology_rect.x + app.topology_rect.width
-                    {
-                        app.user_interacted = true;
-                        app.topology_view = app.topology_view.toggle();
-                        app.status_msg = Some(match app.topology_view {
-                            crate::tui::app::TopologyView::Layered => {
-                                "Topology view: global layered".to_string()
-                            }
-                            crate::tui::app::TopologyView::Local => {
-                                "Topology view: local routes".to_string()
-                            }
-                        });
-                    } else if mouse.kind == MouseEventKind::ScrollDown {
-                        app.user_interacted = true;
-                        if app.inspector_rect.contains(pos) {
-                            app.scroll_inspector_down(2);
-                        } else {
-                            app.move_down();
-                        }
-                    } else if mouse.kind == MouseEventKind::ScrollUp {
-                        app.user_interacted = true;
-                        if app.inspector_rect.contains(pos) {
-                            app.scroll_inspector_up(2);
-                        } else {
-                            app.move_up();
-                        }
-                    }
+                    handle_mouse(&mut app, mouse.kind, Position::new(mouse.column, mouse.row))
                 }
                 _ => {}
             }
@@ -200,12 +163,59 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
     result
 }
 
-fn handle_key(
-    app: &mut App,
-    code: KeyCode,
-    mods: KeyModifiers,
-    jobs: &mut Jobs,
-) {
+fn toggle_topology(app: &mut App) {
+    app.topology_view = app.topology_view.toggle();
+    app.status_msg = Some(match app.topology_view {
+        app::TopologyView::Layered => "Topology view: global layered".to_string(),
+        app::TopologyView::Local => "Topology view: local routes".to_string(),
+    });
+}
+
+fn handle_mouse(app: &mut App, kind: MouseEventKind, pos: Position) {
+    use app::ClickTarget;
+    let click = kind == MouseEventKind::Down(MouseButton::Left);
+    if app.show_help {
+        if click && !app.help_modal_rect.contains(pos) {
+            app.show_help = false;
+        }
+        return;
+    }
+    if click {
+        let target = app
+            .click_targets
+            .iter()
+            .find(|(rect, _)| rect.contains(pos))
+            .map(|(_, target)| *target)
+            .or_else(|| {
+                app.tab_at_column(pos.x)
+                    .filter(|_| pos.y <= 1)
+                    .map(ClickTarget::Tab)
+            });
+        match target {
+            Some(ClickTarget::Tab(tab)) => app.set_tab(tab),
+            Some(ClickTarget::Row(idx)) => app.select_row(idx),
+            Some(ClickTarget::MachinePage(idx)) => {
+                app.machine_doc_tab_idx = idx;
+                app.inspector_scroll = 0;
+            }
+            None if app.topology_rect.contains(pos) && pos.y == app.topology_rect.y => {
+                toggle_topology(app)
+            }
+            None => return,
+        }
+    } else {
+        match (kind, app.inspector_rect.contains(pos)) {
+            (MouseEventKind::ScrollDown, true) => app.scroll_inspector_down(2),
+            (MouseEventKind::ScrollUp, true) => app.scroll_inspector_up(2),
+            (MouseEventKind::ScrollDown, false) => app.move_down(),
+            (MouseEventKind::ScrollUp, false) => app.move_up(),
+            _ => return,
+        }
+    }
+    app.user_interacted = true;
+}
+
+fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs) {
     if code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL) {
         app.should_quit = true;
         return;
@@ -513,15 +523,7 @@ fn handle_key(
                 clean_mux_in_tui(app, jobs);
             }
         }
-        KeyCode::Char('v') if app.tab == Tab::Network => {
-            app.topology_view = app.topology_view.toggle();
-            app.status_msg = Some(match app.topology_view {
-                crate::tui::app::TopologyView::Layered => {
-                    "Topology view: global layered".to_string()
-                }
-                crate::tui::app::TopologyView::Local => "Topology view: local routes".to_string(),
-            });
-        }
+        KeyCode::Char('v') if app.tab == Tab::Network => toggle_topology(app),
         KeyCode::Char('e') if matches!(app.tab, Tab::Network | Tab::Hardware) => {
             app.status_msg = Some("No editable config file for this item.".into())
         }
@@ -1113,20 +1115,24 @@ mod tests {
 
         // Selected: Vpn (University of Macau)
         let vpn_screen = render_text(&mut app, 110, 34);
-        let conn_pos = vpn_screen.find("CONNECTIONS").expect("CONNECTIONS header");
-        let um_pos = vpn_screen
-            .find("University of Macau")
-            .expect("University of Macau row");
-        let mesh_pos = vpn_screen.find("IMRL Mesh").expect("IMRL Mesh row");
-        let hosts_pos = vpn_screen.find("HOSTS").expect("HOSTS header");
-        let local_pos = vpn_screen.find("this host").expect("local host row");
+        // Inspect only list rows; the inspector now uses the same Title Case names.
+        let list = vpn_screen
+            .lines()
+            .map(|line| line.split('│').next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let conn_pos = list.find("Connections").expect("Connections header");
+        let um_pos = list.find("University of Macau").expect("University of Macau row");
+        let mesh_pos = list.find("IMRL Mesh").expect("IMRL Mesh row");
+        let hosts_pos = list.find("Hosts").expect("Hosts header");
+        let local_pos = list.find("this host").expect("local host row");
         assert!(
             conn_pos < um_pos && um_pos < mesh_pos && mesh_pos < hosts_pos && hosts_pos < local_pos
         );
         assert!(vpn_screen.contains("ssl vpn · connected"), "{vpn_screen}");
         assert!(vpn_screen.contains("wireguard · active"), "{vpn_screen}");
         assert!(vpn_screen.contains("imrl mesh"), "{vpn_screen}");
-        assert!(vpn_screen.contains("UNIVERSITY OF MACAU"), "{vpn_screen}");
+        assert!(vpn_screen.contains("University of Macau"), "{vpn_screen}");
         let vpn_footer = vpn_screen.lines().last().unwrap_or("");
         assert!(
             vpn_footer.contains("Space") && vpn_footer.contains("toggle"),
@@ -1138,7 +1144,7 @@ mod tests {
         // Selected: Wg (IMRL Mesh)
         app.network_idx = 1;
         let wg_screen = render_text(&mut app, 110, 34);
-        assert!(wg_screen.contains("IMRL MESH"), "{wg_screen}");
+        assert!(wg_screen.contains("IMRL Mesh"), "{wg_screen}");
         let wg_footer = wg_screen.lines().last().unwrap_or("");
         assert!(
             wg_footer.contains("toggle") && wg_footer.contains("restart"),
@@ -1148,7 +1154,7 @@ mod tests {
         // Selected: LocalHost (laptop)
         app.network_idx = 2;
         let local_screen = render_text(&mut app, 110, 34);
-        assert!(local_screen.contains("LOCAL INTERFACES"), "{local_screen}");
+        assert!(local_screen.contains("Local Interfaces"), "{local_screen}");
         let local_footer = local_screen.lines().last().unwrap_or("");
         assert!(local_footer.contains("probe"), "{local_footer}");
         assert!(!local_footer.contains("toggle"), "{local_footer}");
@@ -1156,14 +1162,14 @@ mod tests {
         // Selected: Peer (workstation with active ssh mux)
         app.network_idx = 3;
         let peer_screen = render_text(&mut app, 110, 34);
-        assert!(peer_screen.contains("PEER TELEMETRY"), "{peer_screen}");
+        assert!(peer_screen.contains("Peer Telemetry"), "{peer_screen}");
         let peer_footer = peer_screen.lines().last().unwrap_or("");
         assert!(
             peer_footer.contains("probe") && peer_footer.contains("reset ssh"),
             "{peer_footer}"
         );
 
-        // Host with no connections omits empty CONNECTIONS section.
+        // Host with no connections omits empty Connections section.
         let mut host_only_snap = build_bootstrap_snapshot();
         host_only_snap.network.machine = "vps".to_string();
         host_only_snap.network.vpn = None;
@@ -1179,9 +1185,9 @@ mod tests {
             vec![NetworkItemKind::LocalHost]
         );
         let host_only_screen = render_text(&mut host_only_app, 110, 34);
-        assert!(host_only_screen.contains("HOSTS"), "{host_only_screen}");
+        assert!(host_only_screen.contains("Hosts"), "{host_only_screen}");
         assert!(
-            !host_only_screen.contains("CONNECTIONS"),
+            !host_only_screen.contains("Connections"),
             "{host_only_screen}"
         );
     }
@@ -1215,14 +1221,14 @@ mod tests {
         app.network_idx = 0;
 
         let screen = render_text(&mut app, 110, 42);
-        assert!(screen.contains("NETWORK TOPOLOGY · GLOBAL"), "{screen}");
-        assert!(screen.contains("[v] local routes"), "{screen}");
-        assert!(screen.contains("CONNECTIONS"), "{screen}");
+        assert!(screen.contains("Topology · Global"), "{screen}");
+        assert!(screen.contains("v local routes"), "{screen}");
+        assert!(screen.contains("Connections"), "{screen}");
         assert!(screen.contains("Alma Relay"), "{screen}");
         assert!(screen.contains("alma relay"), "{screen}");
         assert!(!screen.contains("┼ relay ▼"), "{screen}");
         assert!(screen.contains("Demo's iPhone"), "{screen}");
-        assert!(screen.contains("ALMA MOBILE RELAY"), "{screen}");
+        assert!(screen.contains("Alma Mobile Relay"), "{screen}");
         assert!(screen.contains("Service Providers (Fleet)"), "{screen}");
         assert!(screen.contains("Paired & Connected Clients"), "{screen}");
         assert!(screen.contains("https://relay.secret.example.com/private/path"), "{screen}");
@@ -1240,8 +1246,8 @@ mod tests {
         handle_key(&mut app, KeyCode::Char('v'), KeyModifiers::NONE, &mut jobs);
         assert_eq!(app.topology_view, crate::tui::app::TopologyView::Local);
         let local_screen = render_text(&mut app, 110, 42);
-        assert!(local_screen.contains("NETWORK TOPOLOGY · LOCAL"), "{local_screen}");
-        assert!(local_screen.contains("[v] global map"), "{local_screen}");
+        assert!(local_screen.contains("Topology · Local"), "{local_screen}");
+        assert!(local_screen.contains("v global map"), "{local_screen}");
         assert!(local_screen.contains("workstation"), "{local_screen}");
         assert!(local_screen.contains("alma relay"), "{local_screen}");
         assert!(local_screen.contains("Demo's iPhone"), "{local_screen}");
@@ -1249,18 +1255,18 @@ mod tests {
 
         // Narrow (78 cols) width renders cleanly in both Local and Global views without panic.
         let narrow_local = render_text(&mut app, 82, 24);
-        assert!(narrow_local.contains("NETWORK TOPOLOGY · LOCAL"), "{narrow_local}");
+        assert!(narrow_local.contains("Topology · Local"), "{narrow_local}");
 
         app.mask_ips = true;
         let masked_local = render_text(&mut app, 110, 42);
-        assert!(masked_local.contains("NETWORK TOPOLOGY · LOCAL · MASKED"), "{masked_local}");
+        assert!(masked_local.contains("Topology · Local · Masked"), "{masked_local}");
         assert!(!masked_local.contains("Demo's iPhone"), "{masked_local}");
         assert!(masked_local.contains("iPhone #1"), "{masked_local}");
 
         handle_key(&mut app, KeyCode::Char('v'), KeyModifiers::NONE, &mut jobs);
         assert_eq!(app.topology_view, crate::tui::app::TopologyView::Layered);
         let masked_screen = render_text(&mut app, 110, 42);
-        assert!(masked_screen.contains("NETWORK TOPOLOGY · GLOBAL · MASKED"), "{masked_screen}");
+        assert!(masked_screen.contains("Topology · Global · Masked"), "{masked_screen}");
         assert!(!masked_screen.contains("relay.secret.example.com"), "{masked_screen}");
         assert!(!masked_screen.contains("/private/path"), "{masked_screen}");
         assert!(!masked_screen.contains("Demo's iPhone"), "{masked_screen}");
@@ -1451,11 +1457,11 @@ mod tests {
 
         let saved_screen = render_text(&mut app, 110, 34);
         let fed_pos = saved_screen
-            .find("HERDR FEDERATION")
-            .expect("HERDR FEDERATION header");
-        let hosts_pos = saved_screen.find("HOSTS").expect("HOSTS header");
+            .find("Herdr Federation")
+            .expect("Herdr Federation header");
+        let hosts_pos = saved_screen.find("Hosts").expect("Hosts header");
         assert!(fed_pos < hosts_pos, "{saved_screen}");
-        assert!(saved_screen.contains("HERDR · WORKSTATION"), "{saved_screen}");
+        assert!(saved_screen.contains("Herdr · workstation"), "{saved_screen}");
         let saved_footer = saved_screen.lines().last().unwrap_or("");
         assert!(
             saved_footer.contains("disable")
@@ -1532,14 +1538,17 @@ mod tests {
             other => panic!("expected sync action, got {other:?}"),
         }
 
-        // Non-dev host omits HERDR FEDERATION section on Network tab.
+        // Non-dev host omits Herdr Federation section on Network tab.
         let mut non_dev_snap = build_bootstrap_snapshot();
         non_dev_snap.data = Some(make_test_data());
         non_dev_snap.herdr.dev_selected = false;
         let mut non_dev_app = App::new(non_dev_snap);
         let non_dev_screen = render_text(&mut non_dev_app, 110, 34);
-        assert!(!non_dev_screen.contains("HERDR FEDERATION"), "{non_dev_screen}");
-        assert!(non_dev_screen.contains("HOSTS"), "{non_dev_screen}");
+        assert!(
+            !non_dev_screen.contains("Herdr Federation"),
+            "{non_dev_screen}"
+        );
+        assert!(non_dev_screen.contains("Hosts"), "{non_dev_screen}");
     }
 
     #[test]
@@ -1631,12 +1640,42 @@ mod tests {
         app.set_tab(Tab::Machines);
 
         let screen = render_text(&mut app, 120, 34);
-        assert!(screen.contains("MANAGED HOSTS"), "{screen}");
-        assert!(screen.contains("VIRTUAL PROFILES"), "{screen}");
-        assert!(!screen.contains("HERDR FEDERATION"), "{screen}");
+        assert!(screen.contains("Managed Hosts"), "{screen}");
+        assert!(screen.contains("Virtual Profiles"), "{screen}");
+        assert!(!screen.contains("Herdr Federation"), "{screen}");
         assert!(screen.contains("Workstation Overview"), "{screen}");
         assert!(screen.contains("RTX 4080"), "{screen}");
-        assert!(screen.contains("Overview") && screen.contains("Storage"), "{screen}");
+        assert!(
+            screen.contains("Overview") && screen.contains("Storage"),
+            "{screen}"
+        );
+        let tabs = screen
+            .lines()
+            .find(|line| line.contains("Overview  Storage"))
+            .unwrap();
+        assert!(tabs.ends_with("[/] page   e edit "), "{tabs}");
+        let (rect, _) = app
+            .click_targets
+            .iter()
+            .find(|(_, target)| matches!(target, app::ClickTarget::MachinePage(1)))
+            .copied()
+            .unwrap();
+        app.inspector_scroll = 5;
+        handle_mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            Position::new(rect.x, rect.y),
+        );
+        assert_eq!((app.machine_doc_tab_idx, app.inspector_scroll), (1, 0));
+        app.machine_doc_tab_idx = 0;
+
+        // One cell short of fitting the complete hint: omit it, not just its last character.
+        let narrow = render_text(&mut app, 38, 34);
+        let tabs = narrow
+            .lines()
+            .find(|line| line.contains("Overview  Storage"))
+            .unwrap();
+        assert!(tabs.trim_end().ends_with("Storage"), "{tabs}");
 
         // `]` switches to Storage sub-page; `e` schedules $EDITOR for Storage doc.
         let mut jobs = Jobs::default();
@@ -1700,9 +1739,9 @@ mod tests {
         app.machine_idx = app.machine_entries.len() - 1;
         app.machine_doc_tab_idx = 0;
         let shared_screen = render_text(&mut app, 120, 34);
-        assert!(shared_screen.contains("SHARED DOCS"), "{shared_screen}");
+        assert!(shared_screen.contains("Shared Docs"), "{shared_screen}");
         assert!(
-            shared_screen.contains("SHARED · NETWORK DOCS"),
+            shared_screen.contains("Shared · Network Docs"),
             "{shared_screen}"
         );
         assert!(
@@ -1743,10 +1782,10 @@ mod tests {
         // Top item is Agent ("claude"), followed by remaining agents, then Toolchain rows.
         assert_eq!(app.selected_tool_item(), Some(ToolItemKind::Agent("claude")));
         let agent_screen = render_text(&mut app, 110, 34);
-        let ag_pos = agent_screen.find("AGENTS").expect("AGENTS header");
-        let tc_pos = agent_screen.find("TOOLCHAIN").expect("TOOLCHAIN header");
+        let ag_pos = agent_screen.find("Agents").expect("Agents header");
+        let tc_pos = agent_screen.find("Toolchain").expect("Toolchain header");
         assert!(ag_pos < tc_pos, "{agent_screen}");
-        assert!(agent_screen.contains("AGENT · CLAUDE"), "{agent_screen}");
+        assert!(agent_screen.contains("Agent · claude"), "{agent_screen}");
         let agent_footer = agent_screen.lines().last().unwrap_or("");
         assert!(
             agent_footer.contains("jail dry-run") && agent_footer.contains("skills"),
@@ -1757,7 +1796,7 @@ mod tests {
         app.tools_idx = 4;
         assert_eq!(app.selected_tool_item(), Some(ToolItemKind::Toolchain(0)));
         let tc_screen = render_text(&mut app, 110, 34);
-        assert!(tc_screen.contains("PACKAGE DETAIL"), "{tc_screen}");
+        assert!(tc_screen.contains("Package Detail"), "{tc_screen}");
         assert!(tc_screen.contains("ripgrep"), "{tc_screen}");
         let tc_footer = tc_screen.lines().last().unwrap_or("");
         assert!(

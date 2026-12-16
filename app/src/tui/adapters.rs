@@ -103,11 +103,6 @@ pub fn private(value: &str, mask: bool) -> String {
     }
 }
 
-pub fn hardware_badge(app: &App) -> Option<&'static str> {
-    let km = &app.snapshot.host.keymap;
-    (km.installed && km.active).then_some("hhkb")
-}
-
 pub fn hardware(h: &host::HostReport) -> Vec<ControlCard> {
     let mut controls = Vec::new();
     if h.desktop_selected || h.keymap.installed || h.keymap.config_present {
@@ -293,7 +288,7 @@ pub fn hardware(h: &host::HostReport) -> Vec<ControlCard> {
                             hint,
                         });
                     }
-                    "KEYMAP · KEYD"
+                    "Keymap · keyd"
                 }
                 Control::Dgpu => {
                     if let Some(dgpu) = &h.dgpu {
@@ -311,7 +306,7 @@ pub fn hardware(h: &host::HostReport) -> Vec<ControlCard> {
                             }
                         }
                     }
-                    "NVIDIA DGPU"
+                    "NVIDIA dGPU"
                 }
                 Control::Battery => {
                     if let Some(bat) = &h.battery {
@@ -338,7 +333,7 @@ pub fn hardware(h: &host::HostReport) -> Vec<ControlCard> {
                         ));
                         lines.push(CardRow::kv("Marker", "/var/lib/dotfiles/battery-full"));
                     }
-                    "BATTERY CAP"
+                    "Battery Cap"
                 }
                 Control::Refresh => {
                     if let Some(rf) = &h.refresh {
@@ -363,7 +358,7 @@ pub fn hardware(h: &host::HostReport) -> Vec<ControlCard> {
                             "60 Hz on battery, full refresh rate on AC",
                         ));
                     }
-                    "REFRESH RATE"
+                    "Refresh Rate"
                 }
                 Control::Logid => {
                     if let Some(lg) = &h.logid {
@@ -385,7 +380,7 @@ pub fn hardware(h: &host::HostReport) -> Vec<ControlCard> {
                         ));
                         lines.push(CardRow::kv("Source", "system/desktop/etc/logid.cfg"));
                     }
-                    "LOGIOPS · LOGID"
+                    "LogiOps · logid"
                 }
                 _ => unreachable!(),
             }
@@ -657,10 +652,10 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
     let lines = &mut card.content.rows;
     card.heading = match kind {
         Control::Vpn => {
-            let mut vpn_title = "CAMPUS SSL VPN".to_string();
+            let mut vpn_title = "Campus SSL VPN".to_string();
             if let Some(vs) = &net.vpn {
                 if vs.entries.len() == 1 && !vs.entries[0].name.is_empty() {
-                    vpn_title = vs.entries[0].name.to_ascii_uppercase();
+                    vpn_title = vs.entries[0].name.clone();
                 }
                 lines.push(CardRow::kv(
                     "Template",
@@ -778,7 +773,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                 card.latency_warn_ms = Some(CAMPUS_WARN_RTT_MS);
                 card.interface = Some(("wg".into(), "WireGuard Interface".into()));
             }
-            net.wg_name().to_ascii_uppercase()
+            net.wg_name().to_string()
         }
         Control::Tunnel => {
             if let Some(ts) = &net.tunnel {
@@ -809,7 +804,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                     ));
                 }
             }
-            "REVERSE SSH TUNNEL".to_string()
+            "Reverse SSH Tunnel".to_string()
         }
         Control::Alma => {
             if let Some(a) = &net.alma {
@@ -965,7 +960,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                 card.latency_warn_ms = Some(WAN_WARN_RTT_MS);
                 card.rtt_ms = a.rtt_ms;
             }
-            "ALMA MOBILE RELAY".to_string()
+            "Alma Mobile Relay".to_string()
         }
         _ => unreachable!(),
     };
