@@ -1,5 +1,6 @@
-use crate::doctor::which;
-use crate::process::{run_probe, run_capture_timeout};
+use crate::infra::which;
+use crate::process::run_probe;
+use crate::platform::{HostSummary, collect_host_summary, unit_is_active, unit_is_enabled};
 use crate::keymap::{self, KeymapReport};
 use anyhow::Result;
 use serde::Serialize;
@@ -7,10 +8,6 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
-
-const SYSTEMCTL_QUERY_TIMEOUT: Duration = Duration::from_millis(1200);
-
 pub const DGPU_HELPER_PATH: &str = "/usr/local/libexec/dgpu-display";
 pub const BATTERY_CHARGE_TYPES_PATH: &str = "/sys/class/power_supply/BAT0/charge_types";
 pub const BATTERY_FULL_MARKER: &str = "/var/lib/dotfiles/battery-full";
@@ -52,13 +49,6 @@ pub struct LogidStatus {
     pub active: bool,
     pub service_state: String,
     pub config_present: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct HostSummary {
-    pub os_pretty: String,
-    pub kernel: String,
-    pub uptime: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -158,7 +148,7 @@ pub fn collect_bootstrap_report(bundles: &[String]) -> HostReport {
         }
     };
     let refresh = {
-        let unit_file = crate::doctor::xdg_config_home(&crate::doctor::home_dir())
+        let unit_file = crate::infra::xdg_config_home(&crate::infra::home_dir())
             .join("systemd/user")
             .join(REFRESH_USER_UNIT);
         let unit_present = unit_file.is_file();
@@ -199,80 +189,6 @@ pub fn collect_bootstrap_report(bundles: &[String]) -> HostReport {
         refresh,
         logid,
         system: collect_host_summary(),
-    }
-}
-
-fn collect_host_summary() -> HostSummary {
-    let os_pretty = fs::read_to_string("/etc/os-release")
-        .ok()
-        .and_then(|txt| {
-            txt.lines()
-                .find_map(|l| l.strip_prefix("PRETTY_NAME="))
-                .map(|v| v.trim().trim_matches('"').to_string())
-        })
-        .unwrap_or_else(|| "Linux".to_string());
-
-    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "-".to_string());
-    let uptime = fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|txt| txt.split_whitespace().next()?.parse::<f64>().ok())
-        .map(format_uptime)
-        .unwrap_or_else(|| "-".to_string());
-
-    HostSummary {
-        os_pretty,
-        kernel,
-        uptime,
-    }
-}
-
-fn format_uptime(secs: f64) -> String {
-    let total = secs.max(0.0) as u64;
-    let days = total / 86_400;
-    let hours = (total % 86_400) / 3_600;
-    let mins = (total % 3_600) / 60;
-    if days > 0 {
-        format!("{days}d {hours}h {mins}m")
-    } else if hours > 0 {
-        format!("{hours}h {mins}m")
-    } else {
-        format!("{mins}m")
-    }
-}
-
-pub(crate) fn unit_is_active(unit: &str, user: bool) -> (bool, String) {
-    if which("systemctl").is_none() {
-        return (false, "unavailable".to_string());
-    }
-    let args: Vec<&str> = if user {
-        vec!["--user", "is-active", unit]
-    } else {
-        vec!["is-active", unit]
-    };
-    let Some((_, out, _)) = run_capture_timeout("systemctl", &args, SYSTEMCTL_QUERY_TIMEOUT) else {
-        return (false, "timeout".to_string());
-    };
-    let state = if out.is_empty() {
-        "unknown".to_string()
-    } else {
-        out
-    };
-    (state == "active", state)
-}
-
-fn unit_is_enabled(unit: &str) -> Option<bool> {
-    which("systemctl")?;
-    let (rc, out, _) =
-        run_capture_timeout("systemctl", &["is-enabled", unit], SYSTEMCTL_QUERY_TIMEOUT)?;
-    match out.as_str() {
-        "enabled" | "enabled-runtime" => Some(true),
-        "disabled" | "masked" | "static" => Some(false),
-        _ if rc == 0 => Some(true),
-        _ => None,
     }
 }
 
@@ -392,7 +308,7 @@ pub fn parse_charge_types(content: &str) -> (Option<String>, Vec<String>) {
 }
 
 fn collect_refresh(laptop_selected: bool) -> Option<RefreshStatus> {
-    let unit_file = crate::doctor::xdg_config_home(&crate::doctor::home_dir())
+    let unit_file = crate::infra::xdg_config_home(&crate::infra::home_dir())
         .join("systemd/user")
         .join(REFRESH_USER_UNIT);
     let unit_present = unit_file.is_file();

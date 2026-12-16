@@ -1,6 +1,8 @@
 mod alma;
 mod cli;
 mod doctor;
+mod infra;
+mod platform;
 mod herdr;
 mod host;
 mod keymap;
@@ -10,6 +12,7 @@ mod process;
 mod tui;
 mod ui;
 mod upgrade;
+mod underlay;
 mod vpn;
 mod wg;
 

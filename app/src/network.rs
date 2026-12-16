@@ -1,9 +1,13 @@
 use crate::alma::{self, AlmaProviderSummary, AlmaStatusReport};
-use crate::doctor::{
-    home_dir, load_chezmoi_data, which,
+use crate::infra::{
+    home_dir, deployed_context, which,
 };
 use crate::process::{run_probe, run_capture_timeout_env};
-use crate::host::unit_is_active;
+pub(crate) use crate::platform::{NetDevBytes, read_proc_net_dev};
+use crate::platform::{MoshSession, default_physical_iface, ip_route_dev, read_iface_ipv4_addrs,
+    read_iface_mtu, read_iface_up, scan_mosh_clients, unit_is_active};
+#[cfg(test)]
+use crate::platform::{parse_mosh_cmdline, parse_proc_net_dev};
 use crate::model::{ChezmoiData, VpnProfileSpec};
 use crate::vpn::{self, VpnStatusReport};
 use crate::wg::{self, WgStatusReport, WgTopology};
@@ -12,7 +16,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -81,12 +85,6 @@ pub struct TunnelStatus {
     pub entries: Vec<TunnelEntry>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
-pub struct NetDevBytes {
-    pub rx_bytes: u64,
-    pub tx_bytes: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InterfaceInfo {
     pub name: String,
@@ -116,6 +114,7 @@ pub struct WgPeerSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WgTopologySummary {
     pub hub: String,
+    pub connection_name: Option<String>,
     pub listen_port: u16,
     pub mtu: u16,
     pub peers: BTreeMap<String, WgPeerSummary>,
@@ -127,13 +126,6 @@ pub enum MuxState {
     None,
     Alive { pid: Option<u32> },
     Stale,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct MoshSession {
-    pub pid: u32,
-    pub target_ip: Option<String>,
-    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -165,6 +157,8 @@ pub struct PeerStatus {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct NetworkReport {
     pub machine: String,
+    #[serde(skip)]
+    pub wg_connection_name: String,
     pub underlay: UnderlayStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vpn: Option<VpnStatusReport>,
@@ -396,33 +390,22 @@ struct NetworkInputs {
     tunnels: Vec<String>,
     vpns: Vec<String>,
     wg: bool,
-    alma: bool,
-    alma_hosts: Vec<String>,
+    wg_connection_name: String,
+    alma: Option<bool>,
+    alma_hosts: Vec<(String, bool)>,
     vpn_catalog: BTreeMap<String, VpnProfileSpec>,
     peer_candidates: Vec<String>,
 }
 
 fn current_network_inputs() -> NetworkInputs {
-    load_chezmoi_data()
-        .ok()
-        .map(|d| inputs_from_data(&d))
-        .unwrap_or(NetworkInputs {
-            machine: String::new(),
-            tunnels: Vec::new(),
-            vpns: Vec::new(),
-            wg: false,
-            alma: false,
-            alma_hosts: Vec::new(),
-            vpn_catalog: BTreeMap::new(),
-            peer_candidates: Vec::new(),
-        })
+    inputs_from_data(&deployed_context(&home_dir()).1)
 }
 
 fn inputs_from_data(d: &ChezmoiData) -> NetworkInputs {
     let (tunnels, vpns, wg, alma) = d
         .machines
         .get(&d.machine)
-        .map(|m| (m.tunnels.clone(), m.vpns.clone(), m.wg, m.alma))
+        .map(|m| (m.tunnels.clone(), m.vpns.clone(), m.wg, m.alma.then_some(m.alma_always_on)))
         .unwrap_or_default();
     let peer_candidates = ordered_peer_candidates(d);
     let alma_hosts = ordered_alma_hosts(d);
@@ -431,6 +414,7 @@ fn inputs_from_data(d: &ChezmoiData) -> NetworkInputs {
         tunnels,
         vpns,
         wg,
+        wg_connection_name: d.wireguard.connection_name.clone().unwrap_or_default(),
         alma,
         alma_hosts,
         vpn_catalog: d.vpns.clone(),
@@ -438,43 +422,20 @@ fn inputs_from_data(d: &ChezmoiData) -> NetworkInputs {
     }
 }
 
-fn ordered_alma_hosts(d: &ChezmoiData) -> Vec<String> {
-    let preferred = ["workstation", "laptop"];
-    let mut out = Vec::new();
-    for name in preferred {
-        if d.machines
-            .get(name)
-            .is_some_and(|spec| !spec.is_virtual && spec.alma)
-        {
-            out.push(name.to_string());
-        }
-    }
-    for (name, spec) in &d.machines {
-        if !spec.is_virtual && spec.alma && !out.iter().any(|h| h == name) {
-            out.push(name.clone());
-        }
-    }
-    out
+fn ordered_hosts(d: &ChezmoiData) -> Vec<(&String, &crate::model::MachineSpec)> {
+    let mut hosts: Vec<_> = d.machines.iter().filter(|(_, m)| !m.is_virtual).collect();
+    hosts.sort_by_key(|(_, m)| m.network_order.unwrap_or(u32::MAX));
+    hosts
+}
+
+fn ordered_alma_hosts(d: &ChezmoiData) -> Vec<(String, bool)> {
+    ordered_hosts(d).into_iter().filter(|(_, m)| m.alma)
+        .map(|(name, m)| (name.clone(), m.alma_always_on)).collect()
 }
 
 fn ordered_peer_candidates(d: &ChezmoiData) -> Vec<String> {
-    let preferred = ["imrl", "workstation", "sicc", "laptop", "vps"];
-    let mut out = Vec::new();
-    for name in preferred {
-        if name != d.machine
-            && d.machines
-                .get(name)
-                .is_some_and(|spec| !spec.is_virtual)
-        {
-            out.push(name.to_string());
-        }
-    }
-    for (name, spec) in &d.machines {
-        if name != &d.machine && !spec.is_virtual && !out.iter().any(|p| p == name) {
-            out.push(name.clone());
-        }
-    }
-    out
+    ordered_hosts(d).into_iter().filter(|(name, _)| *name != &d.machine)
+        .map(|(name, _)| name.clone()).collect()
 }
 
 pub fn format_rate(bps: f64) -> String {
@@ -511,16 +472,33 @@ pub fn format_ms(ms: f64) -> String {
     }
 }
 
-pub fn semantic_route_label(route_kind: &str) -> &'static str {
-    match route_kind {
-        "wg0" => "imrl mesh",
-        "ssh-tunnel" => "ssh tunnel",
-        "vpn0" => "um vpn",
-        "campus-lan" => "campus lan",
-        "wan" => "direct",
-        _ => "",
+impl NetworkReport {
+    pub fn wg_name(&self) -> &str {
+        self.wg_topology.as_ref().and_then(|t| t.connection_name.as_deref())
+            .or_else(|| (!self.wg_connection_name.is_empty()).then_some(self.wg_connection_name.as_str()))
+            .unwrap_or(wg::DEFAULT_CONNECTION_NAME)
     }
 }
+
+pub fn semantic_route_label(report: &NetworkReport, route_kind: &str) -> String {
+    match route_kind {
+        "wg0" => report.wg_name().to_lowercase(),
+        "ssh-tunnel" => "ssh tunnel".into(),
+        "vpn0" => report.vpn.as_ref().and_then(|v| {
+            v.entries.iter().find(|e| e.state == "on").or_else(|| v.entries.first())
+        }).map(|e| {
+            if e.id.is_empty() {
+                "vpn".into()
+            } else {
+                format!("{} vpn", e.id.to_lowercase())
+            }
+        }).unwrap_or_else(|| "vpn".into()),
+        "campus-lan" => "campus lan".into(),
+        "wan" => "direct".into(),
+        _ => String::new(),
+    }
+}
+
 
 /// Mask IPv4 addresses (`a.b.c.d` -> `a.b.*.*`) or domain hostnames when privacy mode is enabled.
 pub fn mask_sensitive_addr(raw: &str, mask: bool) -> String {
@@ -591,111 +569,10 @@ pub fn mask_client_device_name(name: &str, idx: usize, mask: bool) -> String {
     }
 }
 
-pub fn parse_proc_net_dev(content: &str) -> BTreeMap<String, NetDevBytes> {
-    let mut map = BTreeMap::new();
-    for line in content.lines().skip(2) {
-        let Some((iface_raw, rest)) = line.split_once(':') else {
-            continue;
-        };
-        let iface = iface_raw.trim();
-        if iface.is_empty() || iface == "lo" {
-            continue;
-        }
-        let cols: Vec<&str> = rest.split_whitespace().collect();
-        if cols.len() < 9 {
-            continue;
-        }
-        if let (Ok(rx_bytes), Ok(tx_bytes)) = (cols[0].parse::<u64>(), cols[8].parse::<u64>()) {
-            map.insert(iface.to_string(), NetDevBytes { rx_bytes, tx_bytes });
-        }
-    }
-    map
-}
-
-pub fn read_proc_net_dev() -> BTreeMap<String, NetDevBytes> {
-    fs::read_to_string("/proc/net/dev")
-        .map(|txt| parse_proc_net_dev(&txt))
-        .unwrap_or_default()
-}
-
-fn parse_default_physical_iface(route_txt: &str) -> Option<String> {
-    let mut fallback: Option<String> = None;
-    for line in route_txt.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 2 {
-            continue;
-        }
-        let iface = cols[0];
-        let dest = cols[1];
-        if dest != "00000000" || iface == "lo" {
-            continue;
-        }
-        if !is_tunnel_iface(iface) {
-            return Some(iface.to_string());
-        }
-        if fallback.is_none() {
-            fallback = Some(iface.to_string());
-        }
-    }
-    fallback
-}
-
-fn is_tunnel_iface(name: &str) -> bool {
-    name.starts_with("tun")
-        || name.starts_with("vpn")
-        || name.starts_with("wg")
-        || name.starts_with("docker")
-        || name.starts_with("br-")
-        || name.starts_with("veth")
-        || name.starts_with("virbr")
-}
-
-fn read_iface_ipv4_addrs() -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let (rc, text, _) = run_probe("ip", &["-4", "-o", "addr", "show"]);
-    if rc != 0 {
-        return out;
-    }
-    for line in text.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        // Format: `2: wlp0s20f3    inet 192.168.1.5/24 brd ...`
-        if cols.len() >= 4 && cols[2] == "inet" {
-            out.entry(cols[1].to_string())
-                .or_insert_with(|| cols[3].to_string());
-        }
-    }
-    out
-}
-
-fn read_iface_mtu(name: &str) -> Option<u32> {
-    fs::read_to_string(format!("/sys/class/net/{name}/mtu"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-}
-
-fn read_iface_up(name: &str) -> bool {
-    if let Ok(state) = fs::read_to_string(format!("/sys/class/net/{name}/operstate")) {
-        let st = state.trim();
-        if st == "up" {
-            return true;
-        }
-        // TUN/WireGuard devices frequently report `unknown` when IFF_UP is set.
-        if st == "unknown"
-            && let Ok(flags) = fs::read_to_string(format!("/sys/class/net/{name}/flags"))
-            && let Ok(val) = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16)
-        {
-            return (val & 0x1) != 0;
-        }
-    }
-    false
-}
-
 fn collect_underlay(vpn: Option<&VpnStatusReport>) -> UnderlayStatus {
     let counters = read_proc_net_dev();
     let addrs = read_iface_ipv4_addrs();
-    let default_iface = fs::read_to_string("/proc/net/route")
-        .ok()
-        .and_then(|txt| parse_default_physical_iface(&txt));
+    let default_iface = default_physical_iface();
 
     let mut chosen: Vec<(String, &'static str)> = Vec::new();
     if let Some(def) = &default_iface {
@@ -824,19 +701,6 @@ fn resolve_ssh_config(alias: &str) -> Option<SshHostConfig> {
     Some(cfg)
 }
 
-fn ip_route_dev(ip: &str) -> Option<String> {
-    which("ip")?;
-    let (rc, out, _) = run_probe("ip", &["-4", "route", "get", ip]);
-    if rc != 0 {
-        return None;
-    }
-    let tokens: Vec<&str> = out.split_whitespace().collect();
-    tokens
-        .windows(2)
-        .find(|w| w[0] == "dev")
-        .map(|w| w[1].to_string())
-}
-
 fn is_private_or_mesh_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 10
@@ -851,7 +715,7 @@ fn run_ssh_passive_with_timeout(
     timeout: Duration,
 ) -> Option<(i32, String, String)> {
     crate::process::capture(
-        Command::new("ssh").args(args).env("DOTFILES_VPN_AUTO", "0"),
+        Command::new("ssh").args(args).env("DOTFILES_PASSIVE_PROBE", "1").env("DOTFILES_VPN_AUTO", "0"),
         timeout,
     )
 }
@@ -924,88 +788,59 @@ pub fn clean_mux_socket(alias: &str, control_path: &str, force_alive: bool) -> M
     }
 }
 
-pub fn parse_mosh_cmdline(pid: u32, raw_cmdline: &[u8]) -> Option<MoshSession> {
-    let args: Vec<String> = raw_cmdline
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect();
-    let argv0 = args.first()?;
-    let bin = Path::new(argv0)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    if bin != "mosh-client" {
-        return None;
-    }
-    let mut target_ip = None;
-    let mut label = None;
-    let mut idx = 1;
-    while idx < args.len() {
-        let tok = &args[idx];
-        if tok == "-#" && idx + 1 < args.len() {
-            label = Some(args[idx + 1].clone());
-            idx += 2;
-            continue;
-        }
-        if target_ip.is_none() && tok.parse::<Ipv4Addr>().is_ok() {
-            target_ip = Some(tok.clone());
-        }
-        idx += 1;
-    }
-    Some(MoshSession {
-        pid,
-        target_ip,
-        label,
-    })
-}
-
-pub fn scan_mosh_clients() -> Vec<MoshSession> {
-    // SAFETY: `geteuid` is always safe and has no preconditions.
-    let my_uid = unsafe { libc::geteuid() };
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_string_lossy().parse::<u32>().ok() else {
-            continue;
-        };
-        let path = entry.path();
-        if let Ok(meta) = fs::metadata(&path)
-            && meta.uid() != my_uid
-        {
-            continue;
-        }
-        if let Ok(raw) = fs::read(path.join("cmdline"))
-            && let Some(sess) = parse_mosh_cmdline(pid, &raw)
-        {
-            found.push(sess);
-        }
-    }
-    found.sort_by_key(|s| s.pid);
-    found
-}
-
 fn match_mosh_pids(peer: &PeerStatus, sessions: &[MoshSession]) -> Vec<u32> {
+    matching_sessions(&peer.name, &peer.alias, &peer.hostname, peer.wg_address.as_deref(), sessions)
+}
+
+fn matching_sessions(name: &str, alias: &str, hostname: &str, wg_ip: Option<&str>, sessions: &[MoshSession]) -> Vec<u32> {
     sessions
         .iter()
         .filter(|s| {
             let ip_match = s.target_ip.as_deref().is_some_and(|ip| {
-                (!peer.hostname.is_empty() && ip == peer.hostname)
-                    || peer.wg_address.as_deref() == Some(ip)
+                (!hostname.is_empty() && ip == hostname)
+                    || wg_ip == Some(ip)
             });
             let lbl_match = s.label.as_deref().is_some_and(|l| {
-                l == peer.name
-                    || l == peer.alias
-                    || l.starts_with(&format!("{} ", peer.name))
-                    || l.ends_with(&format!("@{}", peer.name))
+                l == name
+                    || l == alias
+                    || l.starts_with(&format!("{} ", name))
+                    || l.ends_with(&format!("@{}", name))
             });
             ip_match || lbl_match
         })
         .map(|s| s.pid)
         .collect()
+}
+
+#[derive(Debug, Serialize)]
+pub struct MuxReportEntry {
+    pub peer: String,
+    pub route: String,
+    pub control_path: Option<String>,
+    pub mux: MuxState,
+    pub mosh_pids: Vec<u32>,
+}
+
+/// Resolve SSH aliases only; no route, service, VPN or mesh probes.
+pub fn collect_mux() -> (String, Vec<MuxReportEntry>) {
+    let (_, data) = deployed_context(&home_dir());
+    let peers = ordered_peer_candidates(&data);
+    let sessions = scan_mosh_clients();
+    thread::scope(|scope| {
+        let jobs: Vec<_> = peers.iter().map(|name| scope.spawn(|| {
+            let cfg = resolve_ssh_config(name)?;
+            let mux = cfg.control_path.as_deref().map(|cp| inspect_control_socket(name, cp))
+                .unwrap_or(MuxState::None);
+            let route = cfg.proxy_jump.map(|jump| format!("via {jump} (:{})", cfg.port))
+                .unwrap_or_else(|| format!("SSH :{}", cfg.port));
+            Some(MuxReportEntry {
+                peer: name.clone(), route, control_path: cfg.control_path, mux,
+                mosh_pids: matching_sessions(name, name, &cfg.hostname, None, &sessions),
+            })
+        })).collect();
+        let entries = jobs.into_iter().filter_map(|job| job.join().ok().flatten()).collect();
+        (data.machine, entries)
+    })
 }
 
 pub fn parse_ping_rtt_ms(stdout: &str) -> Option<f64> {
@@ -1138,6 +973,7 @@ fn load_wg_topology_summary() -> Option<WgTopologySummary> {
     }
     Some(WgTopologySummary {
         hub: topo.hub,
+        connection_name: topo.connection_name,
         listen_port: topo.listen_port,
         mtu: topo.mtu,
         peers,
@@ -1267,7 +1103,7 @@ fn collect_peer_one(
         ("unknown".to_string(), cfg.hostname.clone(), None, false)
     };
 
-    let fallback_alias = if name != hub_name && is_campus {
+    let fallback_alias = if !hub_name.is_empty() && name != hub_name && is_campus {
         let fb = format!("{name}-{hub_name}");
         resolve_ssh_config(&fb).map(|_| fb)
     } else {
@@ -1309,7 +1145,7 @@ fn collect_peers(
     mosh_sessions: &[MoshSession],
 ) -> Vec<PeerStatus> {
     let wg_active = wg_report.is_some_and(|w| w.active);
-    let hub_name = wg_topo.map(|t| t.hub.as_str()).unwrap_or(wg::DEFAULT_HUB);
+    let hub_name = wg_topo.map(|t| t.hub.as_str()).unwrap_or_default();
     let vpn_on = vpn_report.is_some_and(|v| v.entries.iter().any(|e| e.state == "on"));
 
     thread::scope(|scope| {
@@ -1353,7 +1189,7 @@ fn probe_remote_alma_via_mux(peer: &PeerStatus, mux: &MuxState) -> Option<AlmaSt
             "status",
             "--json",
         ],
-        &[("DOTFILES_VPN_AUTO", "0")],
+        &[("DOTFILES_PASSIVE_PROBE", "1"), ("DOTFILES_VPN_AUTO", "0")],
         REMOTE_ALMA_PROBE_TIMEOUT,
     )?;
     if rc != 0 || out.trim().is_empty() {
@@ -1366,13 +1202,13 @@ fn probe_remote_alma_via_mux(peer: &PeerStatus, mux: &MuxState) -> Option<AlmaSt
 
 fn populate_alma_providers(
     alma: &mut AlmaStatusReport,
-    alma_hosts: &[String],
+    alma_hosts: &[(String, bool)],
     local_machine: &str,
     peers: &[PeerStatus],
     mux_overrides: Option<&BTreeMap<String, MuxState>>,
     live_probe: bool,
 ) {
-    let mut hosts: Vec<String> = alma_hosts.to_vec();
+    let mut hosts: Vec<String> = alma_hosts.iter().map(|(name, _)| name.clone()).collect();
     if !local_machine.is_empty() && !hosts.iter().any(|h| h == local_machine) {
         hosts.push(local_machine.to_string());
     }
@@ -1409,7 +1245,7 @@ fn populate_alma_providers(
         }
         let mut summary = AlmaProviderSummary {
             machine: host.clone(),
-            role: alma::role_for_machine(host).to_string(),
+            role: alma::role_name(alma_hosts.iter().any(|(name, always_on)| name == host && *always_on)).into(),
             is_local: false,
             state: "unknown".to_string(),
             active: false,
@@ -1506,6 +1342,7 @@ fn collect_report_with_inputs(inputs: &NetworkInputs, live_probe: bool) -> Netwo
 
     NetworkReport {
         machine: machine.to_string(),
+        wg_connection_name: inputs.wg_connection_name.clone(),
         underlay,
         vpn,
         wg,
@@ -1518,9 +1355,7 @@ fn collect_report_with_inputs(inputs: &NetworkInputs, live_probe: bool) -> Netwo
 
 fn collect_underlay_bootstrap(vpn: Option<&VpnStatusReport>) -> UnderlayStatus {
     let counters = read_proc_net_dev();
-    let default_iface = fs::read_to_string("/proc/net/route")
-        .ok()
-        .and_then(|txt| parse_default_physical_iface(&txt));
+    let default_iface = default_physical_iface();
 
     let mut chosen: Vec<(String, &'static str)> = Vec::new();
     if let Some(def) = &default_iface {
@@ -1631,7 +1466,7 @@ pub fn collect_bootstrap_report(data: Option<&ChezmoiData>) -> NetworkReport {
     let hub_name = wg_topology
         .as_ref()
         .map(|t| t.hub.as_str())
-        .unwrap_or(wg::DEFAULT_HUB);
+        .unwrap_or_default();
     let ssh_present = home_dir().join(".ssh/config").is_file();
 
     let mut peers = Vec::new();
@@ -1685,6 +1520,7 @@ pub fn collect_bootstrap_report(data: Option<&ChezmoiData>) -> NetworkReport {
 
     NetworkReport {
         machine: inputs.machine,
+        wg_connection_name: inputs.wg_connection_name.clone(),
         underlay,
         vpn,
         wg,
@@ -1777,18 +1613,16 @@ pub fn run_probe_cycle(
     });
 
     let alma = if let Some(prev_alma) = &report.alma {
-        if let Some(mut live_alma) = alma::collect_alma(&report.machine, true, true) {
-            let alma_hosts: Vec<String> = if !prev_alma.providers.is_empty() {
+        let role = Some(prev_alma.role == "always-on");
+        if let Some(mut live_alma) = alma::collect_alma(&report.machine, role, true) {
+            let alma_hosts: Vec<_> = if !prev_alma.providers.is_empty() {
                 prev_alma
                     .providers
                     .iter()
-                    .map(|p| p.machine.clone())
+                    .map(|p| (p.machine.clone(), p.role == "always-on"))
                     .collect()
             } else {
-                load_chezmoi_data()
-                    .ok()
-                    .map(|d| ordered_alma_hosts(&d))
-                    .unwrap_or_default()
+                ordered_alma_hosts(&deployed_context(&home_dir()).1)
             };
             populate_alma_providers(
                 &mut live_alma,
@@ -1830,7 +1664,8 @@ pub fn resolve_tunnel_targets(explicit: Option<&str>) -> Vec<String> {
     if let Some(t) = explicit {
         return vec![t.to_string()];
     }
-    current_network_inputs().tunnels
+    let (_, data) = deployed_context(&home_dir());
+    data.machines.get(&data.machine).map(|m| m.tunnels.clone()).unwrap_or_default()
 }
 
 pub fn set_tunnel_targets(targets: &[String], enable: bool) -> Result<bool> {
@@ -1876,6 +1711,23 @@ pub fn restart_tunnel_targets(targets: &[String]) -> Result<bool> {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn peer_and_provider_order_uses_machine_capabilities() {
+        let data: ChezmoiData = serde_json::from_value(serde_json::json!({
+            "machine": "dev",
+            "machines": {
+                "dev": {"alma": true},
+                "box": {"alma": true, "almaAlwaysOn": true, "networkOrder": 2},
+                "node": {"networkOrder": 1},
+                "skip": {"alma": true, "virtual": true}
+            }
+        })).unwrap();
+        let inputs = inputs_from_data(&data);
+        assert_eq!(inputs.peer_candidates, ["node", "box"]);
+        assert_eq!(inputs.alma, Some(false));
+        assert_eq!(inputs.alma_hosts, [("box".into(), true), ("dev".into(), false)]);
+    }
 
     #[test]
     fn parses_tunnel_instance_names() {

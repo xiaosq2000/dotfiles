@@ -252,7 +252,7 @@ def check_zshrc_invariants() -> None:
         root = Path(tmp)
         home = root / "home"
         xdg_data = home / ".local/share"
-        pkg = xdg_data / "mise/installs/github-xiaosq2000-dotfiles"
+        pkg = xdg_data / "mise/installs/example-provider-dotfiles"
         old_dir = pkg / "0.7.2"
         new_dir = pkg / "0.8.0"
         dev_dir = root / "dev"
@@ -385,8 +385,14 @@ def check_mosh_wrapper_invariants() -> None:
         m_end = zshrc_text.index("\nfi\n", m_start) + 4
         snippet = zshrc_text[m_start:m_end]
 
+        config = Path(td) / "config"
+        (config / "dotfiles").mkdir(parents=True)
+        (config / "dotfiles/mosh-pixi-hosts").write_text("sicc\n")
+
         def run_mosh(cmd: str, extra_env: dict[str, str] | None = None) -> list[str]:
             env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+            env.pop("DOTFILES_MOSH_PIXI_HOSTS", None)
+            env["XDG_CONFIG_HOME"] = str(config)
             if extra_env:
                 env.update(extra_env)
             res = subprocess.run(
@@ -405,6 +411,8 @@ def check_mosh_wrapper_invariants() -> None:
             "workstation",
         ], ws
 
+        custom = run_mosh("mosh user@dev", {"DOTFILES_MOSH_PIXI_HOSTS": "gpu dev"})
+        assert custom[-3:] == ["--", "zsh", "-l"] and ".pixi/bin/mosh-server" in custom[1]
         sicc_port = run_mosh("mosh -p 60001 sicc")
         assert sicc_port == [
             "--ssh=ssh -o ControlMaster=no -o ControlPath=none",

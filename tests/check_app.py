@@ -219,8 +219,11 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     assert "codex" in ag_txt.stdout and "notify=ok" in ag_txt.stdout and "gh-agent configured" in ag_txt.stdout, ag_txt.stdout
 
     # Explicit `dotfiles jail --mask-gh -- codex` injects -s danger-full-access and --no-daemon.
+    workspace = home / "workspace"
+    workspace.mkdir()
     jail_res = subprocess.run(
-        [*CMD, "jail", "--backend", "bwrap", "--mask-gh", "--dry-run", "--", "codex", "resume", "--last"],
+        [*CMD, "jail", "--workspace", str(workspace), "--backend", "bwrap", "--mask-gh", "--dry-run",
+         "--", "codex", "resume", "--last"],
         env=test_env,
         text=True,
         capture_output=True,
@@ -239,6 +242,22 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
         check=True,
     )
     assert json.loads(alma_res.stdout) is None, alma_res.stdout
+
+    # Use a host that exists only in the rendered context. An unsupported schema
+    # must fall back to live chezmoi data (the container has no Alma service).
+    context_file = home / ".config/dotfiles/context.json"
+    original_context = context_file.read_text()
+    ctx = json.loads(original_context)
+    ctx["machines"]["dev-host"] = {"alma": True, "almaAlwaysOn": True}
+    ctx["machine"] = "dev-host"
+    context_file.write_text(json.dumps(ctx))
+    alma_cmd = [*CMD, "network", "alma", "status", "--json"]
+    cached = json.loads(subprocess.check_output(alma_cmd, env=test_env))
+    assert cached["role"] == "always-on" and cached["enabled"]
+    ctx["schema_version"] += 1
+    context_file.write_text(json.dumps(ctx))
+    assert json.loads(subprocess.check_output(alma_cmd, env=test_env)) is None
+    context_file.write_text(original_context)
 
     # On workstation profile override, `dotfiles network alma status --json` emits structured report
     # and `relay` subcommand persists/clears `~/.config/dotfiles/alma/relay.url` (mode 0600, symlink-safe).
@@ -508,12 +527,16 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     mux_ssh = mux_bin / "ssh"
     mux_ssh.write_text(
         "#!/bin/sh\n"
-        'test "$DOTFILES_VPN_AUTO" = 0 || exit 2\n'
+        'test "$DOTFILES_VPN_AUTO" = 0 && test "$DOTFILES_PASSIVE_PROBE" = 1 || exit 2\n'
         'echo "$*" >> "$HOME/mux-calls"\n'
         'sleep 8 &\n'
         'case " $* " in *" -G "*) echo "hostname 127.0.0.1"; echo "controlpath $HOME/.ssh/mux-demo.sock";; *) exit 1;; esac\n'
     )
     mux_ssh.chmod(0o755)
+    for name in ("nmcli", "systemctl", "ip", "sing-box"):
+        stub = mux_bin / name
+        stub.write_text('#!/bin/sh\ntouch "$HOME/unexpected-mux-probe"\nexit 1\n')
+        stub.chmod(0o755)
     mux_clean = subprocess.run(
         [*CMD, "network", "mux", "clean", "demo-peer"],
         env={**test_env, "PATH": f"{mux_bin}:{test_env['PATH']}"},
@@ -523,6 +546,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
         check=True,
     )
     assert mux_clean.returncode == 0 and not mux_sock.exists(), mux_clean.stdout + mux_clean.stderr
+    assert not (home / "unexpected-mux-probe").exists()
     calls = (home / "mux-calls").read_text()
     assert "-G demo-peer" in calls and "-O check demo-peer" in calls, calls
     (home / ".ssh/config").unlink()
@@ -1027,6 +1051,12 @@ exit 0
     assert dropin.is_file(), "wg on must write L3 10-dotfiles-wg.conf"
     lap_txt = dropin.read_text()
     assert "dotfiles network wg ensure" in lap_txt
+    passive = {**wg_env, "DOTFILES_PASSIVE_PROBE": "1", "DOTFILES_VPN_AUTO": "1"}
+    flags = nm_sys_net / "wg0/flags"
+    flags.write_text("0x0\n")
+    subprocess.run([*CMD, "network", "wg", "ensure"], env=passive, check=True)
+    assert flags.read_text().strip() == "0x0"
+    flags.write_text("0x91\n")
     assert "Host workstation workstation-wg\n" in lap_txt
     assert "HostName 100.64.0.2\n" in lap_txt
     assert "Host workstation-bulk\n" in lap_txt

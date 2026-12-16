@@ -17,6 +17,8 @@ import sys
 import tempfile
 import tomllib
 
+from policy_data import effective_policy
+
 ROOT = Path(__file__).resolve().parents[1]
 
 APP_SRC = ROOT / "app/src"
@@ -1171,7 +1173,19 @@ def check_herdr_passive_reads(tracked: list[tuple[str, str]]) -> None:
 
 def main() -> int:
     tracked = tracked_files_with_modes()
-    policy = tomllib.loads((ROOT / ".chezmoidata/policy.toml").read_text(encoding="utf-8"))["policy"]
+    wg = (ROOT / "app/src/wg.rs").read_text()
+    assert "crate::vpn" not in wg and 'Some("um")' not in wg
+    ensure = wg.split("fn cmd_ensure()", 1)[1].split("pub fn set_wg_inline", 1)[0]
+    lock = ensure.index("FileLock::acquire_blocking")
+    assert ensure.index("underlay::ready") < ensure.index("underlay::ensure") < lock
+    mux = (ROOT / "app/src/cli/network.rs").read_text().split("fn cmd_mux(", 1)[1].split("pub fn cmd_network", 1)[0]
+    assert "current_report" not in mux and "collect_mux()" in mux
+    policy = effective_policy(ROOT)
+    src = ROOT / "app/src"
+    for path in [*(src / "upgrade").rglob("*.rs"), *(
+        src / f"{name}.rs" for name in ("vpn", "wg", "alma", "herdr", "network", "host", "keymap", "infra")
+    )]:
+        assert "crate::doctor" not in path.read_text(), path
     machines = tomllib.loads((ROOT / ".chezmoidata/machines.toml").read_text(encoding="utf-8"))["machines"]
     tools = tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text(encoding="utf-8"))
     downloads = tomllib.loads((ROOT / ".chezmoidata/downloads.toml").read_text(encoding="utf-8"))

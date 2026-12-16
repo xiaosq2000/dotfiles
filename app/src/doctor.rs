@@ -1,97 +1,21 @@
 use crate::model::{
     AgentEntry, AgentsCheck, ChezmoiCheck, ChezmoiData, DEFAULT_SYSTEM_MANIFEST_PATH,
-    DoctorChecks, DoctorReport, FetchItemStatus, FullSnapshot, LooseKey, MachineSpec, PolicyFile,
-    ReconcileCheck, ReconcileDomainSummary, SchemeSpec, SecretsCheck, ShellGitCheck, SystemCheck,
-    SystemPolicy, ThemeSpec, ToolchainCheck, VpnProfileSpec,
+    DoctorChecks, DoctorReport, FetchItemStatus, FullSnapshot, LooseKey, PolicyFile,
+    ReconcileCheck, ReconcileDomainSummary, SecretsCheck, ShellGitCheck, SystemCheck,
+    SystemPolicy, ToolchainCheck,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use crate::process::{capture, run_capture_timeout, run_probe};
+use crate::process::{capture, run_probe};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
-pub fn home_dir() -> PathBuf {
-    env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
-}
-
-pub fn xdg_config_home(home: &Path) -> PathBuf {
-    env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"))
-}
-
-pub fn xdg_state_home(home: &Path) -> PathBuf {
-    env::var_os("XDG_STATE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local/state"))
-}
-
-pub fn xdg_data_home(home: &Path) -> PathBuf {
-    env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local/share"))
-}
-
-fn is_executable(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
-}
-
-pub fn which(name: &str) -> Option<PathBuf> {
-    if name.contains('/') {
-        let p = PathBuf::from(name);
-        return is_executable(&p).then_some(p);
-    }
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if is_executable(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-pub fn find_tool(home: &Path, name: &str) -> Option<String> {
-    let managed = [
-        home.join(".local/opt/dotfiles/bin"),
-        home.join(".local/share/mise/shims"),
-        home.join(".pixi/bin"),
-        home.join(".local/share/pnpm/bin"),
-        home.join(".local/bin"),
-    ];
-    for dir in &managed {
-        let candidate = dir.join(name);
-        if is_executable(&candidate) {
-            return Some(candidate.to_string_lossy().into_owned());
-        }
-    }
-    which(name).map(|p| p.to_string_lossy().into_owned())
-}
-
-pub fn load_chezmoi_data() -> Result<ChezmoiData, String> {
-    if which("chezmoi").is_none() {
-        return Err("chezmoi not found on PATH".to_string());
-    }
-    let (rc, out, err) = run_probe("chezmoi", &["data", "--format", "json"]);
-    if rc != 0 {
-        return Err(format!(
-            "chezmoi data failed: {}",
-            if err.is_empty() { out } else { err }
-        ));
-    }
-    serde_json::from_str::<ChezmoiData>(&out).map_err(|e| format!("invalid chezmoi data: {e}"))
-}
+use crate::infra::{deployed_context, find_tool, home_dir, is_executable, load_chezmoi_data,
+    sha256_hex, which, xdg_config_home, xdg_data_home, xdg_state_home};
 
 pub fn find_nested_chezmoidata(source_root: &Path) -> Vec<String> {
     fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
@@ -774,84 +698,6 @@ pub fn parse_manifest_entries(contents: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(data.len() + 72);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut w = [0u32; 64];
-    for chunk in msg.as_chunks::<64>().0 {
-        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{word:08x}");
-    }
-    out
-}
-
 pub fn compute_logind_manifest_sha256(entries: &[(&str, &[u8])]) -> Option<String> {
     let mut parts: Vec<(&str, String)> = entries
         .iter()
@@ -996,47 +842,13 @@ fn find_zotero_cli_packaged_skill(home: &Path, xdg_data: &Path) -> Option<PathBu
     None
 }
 
-fn collect_cgroup_pids(dir: &Path, depth: usize, pids: &mut BTreeSet<u32>) {
-    if depth > 8 {
-        return;
-    }
-    let procs = dir.join("cgroup.procs");
-    if let Ok(txt) = fs::read_to_string(&procs) {
-        for line in txt.lines() {
-            if let Ok(pid) = line.trim().parse::<u32>()
-                && pid > 0
-            {
-                pids.insert(pid);
-            }
-        }
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if let Ok(ft) = entry.file_type()
-            && ft.is_dir()
-        {
-            collect_cgroup_pids(&entry.path(), depth + 1, pids);
-        }
-    }
-}
-
 fn check_alma_running_stale(home: &Path) -> Option<String> {
     let alma_root = home.join(".local/opt/dotfiles/alma-server");
     let cur_path = alma_root.join("current");
-    if !cur_path.exists() || which("systemctl").is_none() {
+    if !cur_path.exists() {
         return None;
     }
-    let (act_rc, act_out, _) = run_capture_timeout(
-        "systemctl",
-        &["--user", "is-active", "alma-server.service"],
-        Duration::from_secs(2),
-    )?;
-    if act_rc != 0 || act_out.trim() != "active" {
-        return None;
-    }
-
+    let processes = crate::platform::active_user_processes("alma-server.service")?;
     let alma_root_real = fs::canonicalize(&alma_root).ok()?;
     let cur_real = fs::canonicalize(&cur_path).ok()?;
     let root_prefix = format!(
@@ -1046,48 +858,8 @@ fn check_alma_running_stale(home: &Path) -> Option<String> {
     let want_prefix = format!("{}/", cur_real.to_string_lossy().trim_end_matches('/'));
     let cur_link_prefix = format!("{}/", cur_path.to_string_lossy().trim_end_matches('/'));
 
-    let (show_rc, show_out, _) = run_capture_timeout(
-        "systemctl",
-        &[
-            "--user",
-            "show",
-            "-p",
-            "ControlGroup",
-            "-p",
-            "MainPID",
-            "alma-server.service",
-        ],
-        Duration::from_secs(2),
-    )?;
-    if show_rc != 0 {
-        return None;
-    }
-
-    let mut cg_rel = String::new();
-    let mut main_pid: u32 = 0;
-    for line in show_out.lines() {
-        if let Some(v) = line.strip_prefix("ControlGroup=") {
-            cg_rel = v.trim().trim_start_matches('/').to_string();
-        } else if let Some(v) = line.strip_prefix("MainPID=") {
-            main_pid = v.trim().parse().unwrap_or(0);
-        }
-    }
-
-    let mut pids = BTreeSet::new();
-    if !cg_rel.is_empty() {
-        for base in ["/sys/fs/cgroup", "/sys/fs/cgroup/systemd"] {
-            let cg_dir = Path::new(base).join(&cg_rel);
-            if cg_dir.is_dir() {
-                collect_cgroup_pids(&cg_dir, 0, &mut pids);
-            }
-        }
-    }
-    if pids.is_empty() && main_pid > 0 {
-        pids.insert(main_pid);
-    }
-
-    for pid in pids {
-        if let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) {
+    for (pid, exe, cmdline) in processes {
+        if let Some(exe) = exe {
             let target = exe.to_string_lossy();
             let clean = target.strip_suffix(" (deleted)").unwrap_or(&target);
             if clean.starts_with(&root_prefix)
@@ -1099,7 +871,7 @@ fn check_alma_running_stale(home: &Path) -> Option<String> {
                 ));
             }
         }
-        if let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) {
+        if let Some(raw) = cmdline {
             for part in raw.split(|&b| b == 0) {
                 if part.is_empty() {
                     continue;
@@ -1505,479 +1277,10 @@ pub fn inspect_system_plan() -> Result<(SystemCheck, Option<String>, Option<Stri
     Ok((check_system(&chezmoi, Some(&data)), machine, theme))
 }
 
-fn strip_toml_inline_comment(raw: &str) -> &str {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in raw.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '#' => return raw[..idx].trim(),
-            _ => {}
-        }
-    }
-    raw.trim()
-}
-
-fn parse_toml_string_val(raw: &str) -> Option<String> {
-    let v = strip_toml_inline_comment(raw);
-    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-        let inner = &v[1..v.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => out.push('\\'),
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        return Some(out);
-    }
-    if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
-        return Some(v[1..v.len() - 1].to_string());
-    }
-    None
-}
-
-fn parse_toml_bool_val(raw: &str) -> Option<bool> {
-    match strip_toml_inline_comment(raw) {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
-}
-
-fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
-    let v = strip_toml_inline_comment(raw);
-    let inner = v.strip_prefix('[')?.strip_suffix(']')?.trim();
-    if inner.is_empty() {
-        return Some(Vec::new());
-    }
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for ch in inner.chars() {
-        if escaped {
-            cur.push(ch);
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            cur.push(ch);
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-            continue;
-        }
-        if in_single {
-            cur.push(ch);
-            if ch == '\'' {
-                in_single = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => {
-                in_double = true;
-                cur.push(ch);
-            }
-            '\'' => {
-                in_single = true;
-                cur.push(ch);
-            }
-            ',' => {
-                if let Some(s) = parse_toml_string_val(cur.trim()) {
-                    out.push(s);
-                }
-                cur.clear();
-            }
-            _ => cur.push(ch),
-        }
-    }
-    if !cur.trim().is_empty()
-        && let Some(s) = parse_toml_string_val(cur.trim())
-    {
-        out.push(s);
-    }
-    Some(out)
-}
-
-fn parse_chezmoi_config_data(text: &str) -> (String, String) {
-    let mut section = String::new();
-    let mut machine = String::new();
-    let mut theme = String::new();
-    for raw in text.lines() {
-        let line = strip_toml_inline_comment(raw);
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            section = sec.trim().to_string();
-            continue;
-        }
-        if section != "data" {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        match k.trim() {
-            "machine" => {
-                if let Some(s) = parse_toml_string_val(v) {
-                    machine = s;
-                }
-            }
-            "theme" => {
-                if let Some(s) = parse_toml_string_val(v) {
-                    theme = s;
-                }
-            }
-            _ => {}
-        }
-    }
-    (machine, theme)
-}
-
-fn parse_machines_toml(text: &str) -> BTreeMap<String, MachineSpec> {
-    let mut machines: BTreeMap<String, MachineSpec> = BTreeMap::new();
-    let mut cur_host: Option<String> = None;
-    let mut in_pixi = false;
-    for raw in text.lines() {
-        let line = strip_toml_inline_comment(raw);
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let sec = sec.trim();
-            if let Some(rest) = sec.strip_prefix("machines.") {
-                if let Some(host) = rest.strip_suffix(".pixi") {
-                    cur_host = Some(host.to_string());
-                    in_pixi = true;
-                } else if !rest.contains('.') {
-                    cur_host = Some(rest.to_string());
-                    in_pixi = false;
-                    machines.entry(rest.to_string()).or_default();
-                } else {
-                    cur_host = None;
-                    in_pixi = false;
-                }
-            } else {
-                cur_host = None;
-                in_pixi = false;
-            }
-            continue;
-        }
-        let Some(host) = cur_host.as_ref() else {
-            continue;
-        };
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let spec = machines.entry(host.clone()).or_default();
-        if in_pixi {
-            match k.trim() {
-                "cacheDir" => {
-                    if let Some(s) = parse_toml_string_val(v) {
-                        spec.pixi.cache_dir = s;
-                    }
-                }
-                "detachedEnvironments" => {
-                    if let Some(s) = parse_toml_string_val(v) {
-                        spec.pixi.detached_environments = s;
-                    }
-                }
-                "repodataDir" => {
-                    if let Some(s) = parse_toml_string_val(v) {
-                        spec.pixi.repodata_dir = s;
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        match k.trim() {
-            "description" => {
-                if let Some(s) = parse_toml_string_val(v) {
-                    spec.description = s;
-                }
-            }
-            "bundles" => {
-                if let Some(arr) = parse_toml_string_array(v) {
-                    spec.bundles = arr;
-                }
-            }
-            "sudo" => {
-                if let Some(b) = parse_toml_bool_val(v) {
-                    spec.sudo = b;
-                }
-            }
-            "manageSystem" => {
-                if let Some(b) = parse_toml_bool_val(v) {
-                    spec.manage_system = b;
-                }
-            }
-            "tunnels" => {
-                if let Some(arr) = parse_toml_string_array(v) {
-                    spec.tunnels = arr;
-                }
-            }
-            "vpns" => {
-                if let Some(arr) = parse_toml_string_array(v) {
-                    spec.vpns = arr;
-                }
-            }
-            "wg" => {
-                if let Some(b) = parse_toml_bool_val(v) {
-                    spec.wg = b;
-                }
-            }
-            "alma" => {
-                if let Some(b) = parse_toml_bool_val(v) {
-                    spec.alma = b;
-                }
-            }
-            "herdrMachines" => {
-                if let Some(arr) = parse_toml_string_array(v) {
-                    spec.herdr_machines = arr;
-                }
-            }
-            "virtual" => {
-                if let Some(b) = parse_toml_bool_val(v) {
-                    spec.is_virtual = b;
-                }
-            }
-            "docs" => {
-                if let Some(s) = parse_toml_string_val(v) {
-                    spec.docs = s;
-                }
-            }
-            _ => {}
-        }
-    }
-    machines
-}
-
-fn parse_vpns_toml(text: &str) -> BTreeMap<String, VpnProfileSpec> {
-    let mut vpns: BTreeMap<String, VpnProfileSpec> = BTreeMap::new();
-    let mut cur_id: Option<String> = None;
-    for raw in text.lines() {
-        let line = strip_toml_inline_comment(raw);
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let sec = sec.trim();
-            if let Some(id) = sec.strip_prefix("vpns.")
-                && !id.contains('.')
-            {
-                cur_id = Some(id.to_string());
-                vpns.entry(id.to_string()).or_default();
-            } else {
-                cur_id = None;
-            }
-            continue;
-        }
-        let Some(id) = cur_id.as_ref() else {
-            continue;
-        };
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let Some(val) = parse_toml_string_val(v) else {
-            continue;
-        };
-        let spec = vpns.entry(id.clone()).or_default();
-        match k.trim() {
-            "name" => spec.name = val,
-            "provider" => spec.provider = val,
-            "portal" => spec.portal = val,
-            "campus_ssh_host" => spec.campus_ssh_host = val,
-            "description" => spec.description = val,
-            _ => {}
-        }
-    }
-    vpns
-}
-
-fn parse_themes_toml(
-    text: &str,
-    schemes: &mut BTreeMap<String, SchemeSpec>,
-    themes: &mut BTreeMap<String, ThemeSpec>,
-) {
-    enum Section {
-        None,
-        Scheme(String),
-        Theme(String),
-        Starship(String),
-        Fzf(String),
-    }
-    let mut sec = Section::None;
-    for raw in text.lines() {
-        let line = strip_toml_inline_comment(raw);
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(hdr) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let hdr = hdr.trim();
-            if let Some(name) = hdr.strip_prefix("schemes.")
-                && !name.contains('.')
-            {
-                schemes.entry(name.to_string()).or_default();
-                sec = Section::Scheme(name.to_string());
-            } else if let Some(rest) = hdr.strip_prefix("themes.") {
-                if let Some(slug) = rest.strip_suffix(".starship") {
-                    themes.entry(slug.to_string()).or_default();
-                    sec = Section::Starship(slug.to_string());
-                } else if let Some(slug) = rest.strip_suffix(".fzf") {
-                    themes.entry(slug.to_string()).or_default();
-                    sec = Section::Fzf(slug.to_string());
-                } else if !rest.contains('.') {
-                    themes.entry(rest.to_string()).or_default();
-                    sec = Section::Theme(rest.to_string());
-                } else {
-                    sec = Section::None;
-                }
-            } else {
-                sec = Section::None;
-            }
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            continue;
-        };
-        let Some(val) = parse_toml_string_val(v) else {
-            continue;
-        };
-        let key = k.trim();
-        match &sec {
-            Section::Scheme(name) => {
-                if key == "description" {
-                    schemes.entry(name.clone()).or_default().description = val;
-                }
-            }
-            Section::Theme(slug) => {
-                let spec = themes.entry(slug.clone()).or_default();
-                match key {
-                    "scheme" => spec.scheme = val,
-                    "description" => spec.description = val,
-                    "appearance" => spec.appearance = val,
-                    _ => {}
-                }
-            }
-            Section::Starship(slug) => {
-                let sp = &mut themes.entry(slug.clone()).or_default().starship;
-                match key {
-                    "surface" => sp.surface = val,
-                    "error" => sp.error = val,
-                    "warn" => sp.warn = val,
-                    "accent" => sp.accent = val,
-                    "lang" => sp.lang = val,
-                    "vcs" => sp.vcs = val,
-                    "primary" => sp.primary = val,
-                    _ => {}
-                }
-            }
-            Section::Fzf(slug) => {
-                let fp = &mut themes.entry(slug.clone()).or_default().fzf;
-                match key {
-                    "fg" => fp.fg = val,
-                    "bg" => fp.bg = val,
-                    "hl" => fp.hl = val,
-                    "fgPlus" => fp.fg_plus = val,
-                    "bgPlus" => fp.bg_plus = val,
-                    "border" => fp.border = val,
-                    "header" => fp.header = val,
-                    "spinner" => fp.spinner = val,
-                    "info" => fp.info = val,
-                    "pointer" => fp.pointer = val,
-                    "marker" => fp.marker = val,
-                    "prompt" => fp.prompt = val,
-                    _ => {}
-                }
-            }
-            Section::None => {}
-        }
-    }
-}
-
 fn load_fast_chezmoi_bootstrap(home: &Path) -> (ChezmoiCheck, Option<ChezmoiData>) {
-    let cfg_path = xdg_config_home(home).join("chezmoi/chezmoi.toml");
-    let (machine, theme) = fs::read_to_string(&cfg_path)
-        .map(|txt| parse_chezmoi_config_data(&txt))
-        .unwrap_or_default();
-
-    let source_dir = xdg_data_home(home).join("chezmoi");
-    let source_path = source_dir
-        .is_dir()
-        .then(|| source_dir.to_string_lossy().into_owned());
-    let data_dir = source_dir.join(".chezmoidata");
-
-    let mut data = ChezmoiData {
-        machine: machine.clone(),
-        theme: theme.clone(),
-        ..Default::default()
-    };
-
-    if data_dir.is_dir() {
-        if let Ok(txt) = fs::read_to_string(data_dir.join("machines.toml")) {
-            data.machines = parse_machines_toml(&txt);
-        }
-        if let Ok(txt) = fs::read_to_string(data_dir.join("vpns.toml")) {
-            data.vpns = parse_vpns_toml(&txt);
-        }
-        if let Ok(entries) = fs::read_dir(&data_dir) {
-            let mut theme_files: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.starts_with("themes-") && n.ends_with(".toml"))
-                })
-                .collect();
-            theme_files.sort();
-            for path in theme_files {
-                if let Ok(txt) = fs::read_to_string(&path) {
-                    parse_themes_toml(&txt, &mut data.schemes, &mut data.themes);
-                }
-            }
-        }
-    }
-
+    let (source_path, data) = deployed_context(home);
+    let machine = data.machine.clone();
+    let theme = data.theme.clone();
     let m_info = data.machines.get(&machine);
     let bundles = m_info.map(|m| m.bundles.clone()).unwrap_or_default();
     let description = m_info.map(|m| m.description.clone()).unwrap_or_default();
@@ -2003,9 +1306,7 @@ fn load_fast_chezmoi_bootstrap(home: &Path) -> (ChezmoiCheck, Option<ChezmoiData
     (check, has_any.then_some(data))
 }
 
-/// Zero-subprocess bootstrap snapshot for instant TUI first paint (<5 ms).
-/// Populates active theme palette, machine catalog, secrets metadata, host sysfs,
-/// and `/proc`+`/sys` network skeleton without spawning any external processes.
+/// First paint uses rendered context; older installations fall back to chezmoi data.
 pub fn build_bootstrap_snapshot() -> FullSnapshot {
     let home = home_dir();
     let (chezmoi, data) = load_fast_chezmoi_bootstrap(&home);
@@ -3006,92 +2307,6 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_toml_parsers_match_real_chezmoidata_and_stay_fast() {
-        use super::{
-            build_bootstrap_snapshot, parse_chezmoi_config_data, parse_machines_toml,
-            parse_themes_toml, parse_vpns_toml,
-        };
-        use std::path::Path;
-        use std::time::Instant;
-
-        let sample_cfg = r#"
-umask = 0o022
-[age]
-    identity = "/tmp/fake-key.txt"
-[data]
-    machine = "laptop" # host selector
-    theme = "rose-pine-moon"
-"#;
-        let (m, t) = parse_chezmoi_config_data(sample_cfg);
-        assert_eq!(m, "laptop");
-        assert_eq!(t, "rose-pine-moon");
-
-        let data_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.chezmoidata");
-        let machines = parse_machines_toml(
-            &fs::read_to_string(data_dir.join("machines.toml")).expect("machines.toml"),
-        );
-        let laptop = machines.get("laptop").expect("laptop machine");
-        assert!(laptop.wg);
-        assert!(laptop.alma);
-        assert_eq!(laptop.vpns, vec!["um".to_string()]);
-        assert_eq!(
-            laptop.herdr_machines,
-            vec!["workstation".to_string(), "imrl".to_string()]
-        );
-        assert!(laptop.bundles.iter().any(|b| b == "laptop"));
-        let workstation = machines.get("workstation").expect("workstation machine");
-        assert!(workstation.alma);
-        assert_eq!(workstation.herdr_machines, vec!["imrl".to_string()]);
-        assert!(machines.get("vps").is_some_and(|v| !v.alma));
-        assert!(machines.get("container").is_some_and(|c| c.is_virtual));
-
-        let vpns = parse_vpns_toml(
-            &fs::read_to_string(data_dir.join("vpns.toml")).expect("vpns.toml"),
-        );
-        let um = vpns.get("um").expect("um vpn");
-        assert_eq!(um.provider, "ivanti-nc");
-        assert_eq!(um.campus_ssh_host, "imrl");
-
-        let mut schemes = BTreeMap::new();
-        let mut themes = BTreeMap::new();
-        for file in ["themes-rose-pine.toml", "themes-catppuccin.toml"] {
-            parse_themes_toml(
-                &fs::read_to_string(data_dir.join(file)).expect(file),
-                &mut schemes,
-                &mut themes,
-            );
-        }
-        assert!(schemes.contains_key("rose-pine"));
-        assert!(schemes.contains_key("catppuccin"));
-        for slug in [
-            "rose-pine",
-            "rose-pine-moon",
-            "rose-pine-dawn",
-            "catppuccin-mocha",
-            "catppuccin-macchiato",
-            "catppuccin-frappe",
-            "catppuccin-latte",
-        ] {
-            let spec = themes.get(slug).unwrap_or_else(|| panic!("missing theme {slug}"));
-            assert!(spec.fzf.bg.starts_with('#'), "{slug} fzf.bg missing");
-            assert!(spec.starship.primary.starts_with('#'), "{slug} primary missing");
-        }
-        let moon = themes.get("rose-pine-moon").expect("rose-pine-moon");
-        assert_eq!(moon.fzf.bg, "#232136");
-        assert_eq!(moon.starship.primary, "#c4a7e7");
-
-        let t0 = Instant::now();
-        let snap = build_bootstrap_snapshot();
-        let elapsed = t0.elapsed();
-        assert_eq!(snap.report.status, "pending");
-        assert!(
-            elapsed.as_millis() < 50,
-            "build_bootstrap_snapshot() took {}ms (expected <50ms)",
-            elapsed.as_millis()
-        );
-    }
-
-    #[test]
     fn load_fetch_items_selects_alma_server_on_alma_enabled_hosts() {
         let mut data = ChezmoiData {
             machine: "workstation".to_string(),
@@ -3257,22 +2472,6 @@ umask = 0o022
         assert_eq!(audit.deferred_domains, vec!["integrations".to_string()]);
         assert!(audit.issues.iter().any(|i| i.contains("zotero-cli/SKILL.md")));
         assert!(audit.issues.iter().any(|i| i.contains("shadows mise tool 'agy'")));
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn collect_cgroup_pids_walks_child_cgroups_recursively() {
-        let base = std::env::temp_dir().join(format!("dotfiles-cg-walk-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let child = base.join("nested/payload");
-        fs::create_dir_all(&child).unwrap();
-        fs::write(base.join("cgroup.procs"), "101\n").unwrap();
-        fs::write(child.join("cgroup.procs"), "202\n303\n").unwrap();
-
-        let mut pids = std::collections::BTreeSet::new();
-        super::collect_cgroup_pids(&base, 0, &mut pids);
-        assert_eq!(pids, std::collections::BTreeSet::from([101, 202, 303]));
 
         let _ = fs::remove_dir_all(&base);
     }

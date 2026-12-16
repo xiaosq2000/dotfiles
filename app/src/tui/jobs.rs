@@ -1,7 +1,8 @@
 //! One receiver per kind of work. Replacing a receiver invalidates older replies.
 use super::app::{App, PendingAction, Tab, UpgradeProbeUpdate};
 use super::docs::{MachineDocAvailability, discover_machine_docs, discover_shared_network_docs};
-use crate::doctor::{build_snapshot, home_dir};
+use crate::doctor::build_snapshot;
+use crate::infra::home_dir;
 use crate::herdr::{self, HerdrProbeUpdate};
 use crate::host::HostReport;
 use crate::model::FullSnapshot;

@@ -1,6 +1,6 @@
 //! Only the applied reconcile.json can grant ownership of an upgrade target.
 
-use crate::doctor::{home_dir, xdg_config_home};
+use crate::infra::{home_dir, xdg_config_home};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};

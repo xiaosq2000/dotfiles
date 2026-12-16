@@ -1,4 +1,4 @@
-use crate::doctor::which;
+use crate::infra::which;
 use crate::process::run_probe;
 use crate::ui::Ui;
 use anyhow::Result;

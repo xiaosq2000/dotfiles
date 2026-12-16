@@ -1,7 +1,7 @@
 use crate::alma::{self, AlmaAction};
-use crate::host::unit_is_active;
+use crate::platform::unit_is_active;
 use crate::network::{
-    MuxCleanResult, MuxState, PeerStatus, clean_mux_socket, collect_tunnel, current_report,
+    MuxCleanResult, MuxState, MuxReportEntry, collect_mux, clean_mux_socket, collect_tunnel, current_report,
     format_ms, resolve_control_path, resolve_tunnel_targets, restart_tunnel_targets,
     semantic_route_label, set_tunnel_targets, tunnel_is_running_or_retrying, tunnel_state_label,
     tunnel_unit_name, warn_rtt_threshold_ms,
@@ -11,7 +11,6 @@ use crate::vpn::{self, VpnAction};
 use crate::wg::{self, WgAction};
 use anyhow::Result;
 use clap::Subcommand;
-use serde::Serialize;
 
 #[derive(Subcommand, Debug)]
 pub enum NetworkAction {
@@ -28,7 +27,7 @@ pub enum NetworkAction {
         #[command(subcommand)]
         action: Option<VpnAction>,
     },
-    /// Manage WireGuard L3 mesh (kernel wg0 via NetworkManager on peers; sing-box hub on imrl)
+    /// Manage WireGuard L3 mesh (kernel wg0 via NetworkManager on peers; sing-box on the hub)
     Wg {
         #[command(subcommand)]
         action: Option<WgAction>,
@@ -61,22 +60,22 @@ pub enum TunnelAction {
     Status,
     /// Start ssh-tunnel@<target>.service (all configured targets if omitted)
     On {
-        /// Specific tunnel target name (e.g. `imrl`)
+        /// Specific tunnel target name (e.g. `dev-host`)
         target: Option<String>,
     },
     /// Stop ssh-tunnel@<target>.service (all configured targets if omitted)
     Off {
-        /// Specific tunnel target name (e.g. `imrl`)
+        /// Specific tunnel target name (e.g. `dev-host`)
         target: Option<String>,
     },
     /// Restart ssh-tunnel@<target>.service (all configured targets if omitted)
     Restart {
-        /// Specific tunnel target name (e.g. `imrl`)
+        /// Specific tunnel target name (e.g. `dev-host`)
         target: Option<String>,
     },
     /// Toggle ssh-tunnel@<target>.service on/off (all configured targets if omitted)
     Toggle {
-        /// Specific tunnel target name (e.g. `imrl`)
+        /// Specific tunnel target name (e.g. `dev-host`)
         target: Option<String>,
     },
 }
@@ -91,7 +90,7 @@ pub enum MuxAction {
     },
     /// Clean stale SSH ControlMaster sockets, or close an explicit peer's mux socket (`--all` closes all)
     Clean {
-        /// Specific peer alias to close/clean (e.g. `imrl`, `workstation`)
+        /// Specific peer alias to close/clean (e.g. `dev-host`, `gpu-box`)
         target: Option<String>,
         /// Also close live SSH ControlMaster sessions, not just stale sockets
         #[arg(long)]
@@ -217,39 +216,19 @@ fn cmd_tunnel(action: TunnelAction) -> Result<i32> {
 
 // --- Mux subcommand ---------------------------------------------------------
 
-#[derive(Debug, Serialize)]
-struct MuxReportEntry {
-    peer: String,
-    route: String,
-    control_path: Option<String>,
-    mux: MuxState,
-    mosh_pids: Vec<u32>,
-}
-
 fn cmd_mux(action: MuxAction) -> Result<i32> {
-    let report = current_report(false);
+    let (machine, entries) = collect_mux();
     let u = Ui::stdout();
     let uerr = Ui::stderr();
     let sep = u.sep();
 
     match action {
         MuxAction::Status { json } => {
-            let entries: Vec<MuxReportEntry> = report
-                .peers
-                .iter()
-                .map(|p| MuxReportEntry {
-                    peer: p.name.clone(),
-                    route: p.route_detail.clone(),
-                    control_path: p.control_path.clone(),
-                    mux: p.mux_state.clone(),
-                    mosh_pids: p.mosh_pids.clone(),
-                })
-                .collect();
             if json {
                 println!("{}", serde_json::to_string_pretty(&entries)?);
                 return Ok(0);
             }
-            u.print_header("network mux", Some(&report.machine), None);
+            u.print_header("network mux", Some(&machine), None);
             println!();
             if entries.is_empty() {
                 u.print_submeta("no configured SSH peers discovered");
@@ -277,11 +256,9 @@ fn cmd_mux(action: MuxAction) -> Result<i32> {
             Ok(0)
         }
         MuxAction::Clean { target, all } => {
-            let selected: Vec<&PeerStatus> = if let Some(ref want) = target {
-                report.peers.iter().filter(|p| p.name == *want || p.alias == *want).collect()
-            } else {
-                report.peers.iter().collect()
-            };
+            let selected: Vec<&MuxReportEntry> = entries.iter()
+                .filter(|p| target.as_ref().is_none_or(|want| p.peer == *want))
+                .collect();
             if let Some(ref want) = target
                 && selected.is_empty()
             {
@@ -311,10 +288,10 @@ fn cmd_mux(action: MuxAction) -> Result<i32> {
                 let Some(cp) = &p.control_path else {
                     continue;
                 };
-                match clean_mux_socket(&p.alias, cp, force_alive) {
-                    MuxCleanResult::Closed => cleaned.push(format!("{} (closed)", p.name)),
-                    MuxCleanResult::RemovedStale => cleaned.push(format!("{} (stale)", p.name)),
-                    MuxCleanResult::Failed => failed.push(p.name.clone()),
+                match clean_mux_socket(&p.peer, cp, force_alive) {
+                    MuxCleanResult::Closed => cleaned.push(format!("{} (closed)", p.peer)),
+                    MuxCleanResult::RemovedStale => cleaned.push(format!("{} (stale)", p.peer)),
+                    MuxCleanResult::Failed => failed.push(p.peer.clone()),
                     MuxCleanResult::NotPresent | MuxCleanResult::SkippedAlive => {}
                 }
             }
@@ -530,7 +507,7 @@ fn cmd_status(json_out: bool) -> Result<i32> {
     if !report.peers.is_empty() {
         println!();
         for p in &report.peers {
-            let route_lbl = semantic_route_label(&p.route_kind);
+            let route_lbl = semantic_route_label(&report, &p.route_kind);
             let mut parts: Vec<String> = Vec::new();
             let st = match p.rtt_ms {
                 Some(ms) if ms >= warn_rtt_threshold_ms(p.is_campus) => {
@@ -549,7 +526,7 @@ fn cmd_status(json_out: bool) -> Result<i32> {
                 }
             };
             if !route_lbl.is_empty() {
-                parts.push(u.dim(route_lbl));
+                parts.push(u.dim(&route_lbl));
             }
             match &p.mux_state {
                 MuxState::Alive { .. } => parts.push(u.cyan("ssh mux")),

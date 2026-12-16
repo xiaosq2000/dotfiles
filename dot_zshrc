@@ -222,7 +222,7 @@ setup_fzf() {
 
 # Mosh defaults: auto-reap orphaned mosh-server processes after 72h, keep SSH
 # bootstrap non-multiplexed (never hijacked by kitten ssh or lingering ControlPersist),
-# and start login zsh on sicc (whose LDAP shell is pinned to /bin/bash).
+# and start a login zsh on hosts using the Pixi server.
 if has mosh; then
     mosh() {
         local tmout="${MOSH_SERVER_NETWORK_TMOUT:-259200}"
@@ -259,14 +259,26 @@ if has mosh; then
         if (( ! has_ssh_opt )); then
             extra_opts+=(--ssh="ssh -o ControlMaster=no -o ControlPath=none")
         fi
+        local hosts_file="${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/mosh-pixi-hosts"
+        local pixi_hosts=${DOTFILES_MOSH_PIXI_HOSTS-} host
+        local -i use_pixi=0
+        if [[ ! -v DOTFILES_MOSH_PIXI_HOSTS && -r $hosts_file ]]; then
+            pixi_hosts=$(<"$hosts_file")
+        fi
+        for host in ${=pixi_hosts}; do
+            if [[ ${target_host##*@} == "$host" ]]; then
+                use_pixi=1
+                break
+            fi
+        done
         if (( ! has_server_opt )); then
-            if [[ $target_host == "sicc" || $target_host == *@sicc ]]; then
+            if (( use_pixi )); then
                 extra_opts+=(--server="env MOSH_SERVER_NETWORK_TMOUT=${tmout} \$HOME/.pixi/bin/mosh-server")
             else
                 extra_opts+=(--server="env MOSH_SERVER_NETWORK_TMOUT=${tmout} mosh-server")
             fi
         fi
-        if [[ $target_host == "sicc" || $target_host == *@sicc ]] && (( ! has_remote_cmd )); then
+        if (( use_pixi && ! has_remote_cmd )); then
             command mosh "${extra_opts[@]}" "$@" -- zsh -l
             return
         fi
@@ -276,7 +288,7 @@ fi
 
 # `dotfiles` is an external binary, so it cannot change the environment of the
 # shell that ran it:
-# 1. When PATH inherited a pinned `mise/installs/github-xiaosq2000-dotfiles/<ver>`
+# 1. When PATH inherited a pinned `mise/installs/<pkg>/<ver>`
 #    directory from a mise-shimmed parent (herdr, tmux, nvim), redirect through the
 #    live `global` (or `latest`) symlink so `dotfiles update && dotfiles ...`
 #    (or `dotfiles sync --update && dotfiles ...`) immediately invokes the newly
@@ -286,8 +298,9 @@ fi
 #    `current-theme.zsh` after a theme switch or TUI session.
 dotfiles() {
     local _bin=${commands[dotfiles]:-}
-    local _mise_pkg="${XDG_DATA_HOME:-$HOME/.local/share}/mise/installs/github-xiaosq2000-dotfiles"
-    if [[ $_bin == "$_mise_pkg/"* ]]; then
+    local _mise_root="${XDG_DATA_HOME:-$HOME/.local/share}/mise/installs"
+    local _mise_pkg=${_bin:h:h}
+    if [[ ${_mise_pkg:h} == "$_mise_root" && ${_bin:t} == dotfiles ]]; then
         if [[ -x "$_mise_pkg/global/dotfiles" ]]; then
             _bin="$_mise_pkg/global/dotfiles"
         elif [[ -x "$_mise_pkg/latest/dotfiles" ]]; then
@@ -446,10 +459,8 @@ _zcompdump="${XDG_CACHE_HOME:-$HOME/.cache}/zsh/zcompdump-${ZSH_VERSION}"
 # compinit refuses a directory on fpath that is writable by group or other, and
 # checks the parent as well. The umask here is 002, so mkdir leaves both 0775,
 # and compinit would then stop on an interactive prompt asking whether to ignore
-# them. It does not do that on this laptop, because compaudit exempts a
-# group-writable directory when the primary group is named after the user and
-# has nobody else in it — which is true here and is not true on sicc, where the
-# group is shared. Two stats on a normal start, and the chmod runs once ever.
+# them. The compaudit exemption for a private primary group does not apply
+# on shared login nodes. Two stats on a normal start; chmod runs only once.
 if [[ -n ${_zcompcache}(#qNf:g+w:,f:o+w:) || -n ${_zcompcache:h}(#qNf:g+w:,f:o+w:) ]]; then
     chmod go-w "${_zcompcache:h}" "$_zcompcache"
 fi

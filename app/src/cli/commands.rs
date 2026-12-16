@@ -1,7 +1,8 @@
 use crate::doctor::{
-    build_doctor_snapshot, build_snapshot, home_dir, inspect_system_plan, load_chezmoi_data,
-    print_doctor_pretty, which,
+    build_doctor_snapshot, build_snapshot, inspect_system_plan,
+    print_doctor_pretty,
 };
+use crate::infra::{home_dir, load_chezmoi_data, which};
 use crate::process::run_capture;
 use crate::model::SystemCheck;
 use crate::ui::{Spinner, Ui, format_duration};

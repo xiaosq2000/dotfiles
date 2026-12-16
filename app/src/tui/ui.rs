@@ -3592,7 +3592,7 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                     ),
                     _ => (app.glyphs.off, p.border, String::new(), "wireguard".to_string()),
                 };
-                (ic, c, lbl, crate::wg::WG_NM_CONN_NAME.to_string(), sub)
+                (ic, c, lbl, net.wg_name().to_string(), sub)
             }
             NetworkItemKind::Tunnel => {
                 let t = net.tunnel.as_ref().expect("tunnel present");
@@ -3799,7 +3799,7 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                         }
                     };
                     let mut badges: Vec<String> = Vec::new();
-                    let route_lbl = semantic_route_label(&peer.route_kind);
+                    let route_lbl = semantic_route_label(net, &peer.route_kind);
                     if !route_lbl.is_empty() {
                         badges.push(route_lbl.to_string());
                     }
@@ -4034,7 +4034,7 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                 let paused = (!wg.active).then(|| {
                     format!(
                         "{} inactive — press Space to enable",
-                        crate::wg::WG_NM_CONN_NAME
+                        net.wg_name()
                     )
                 });
                 push_latency_block(
@@ -4057,7 +4057,7 @@ fn render_network(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) 
                     );
                 }
             }
-            crate::wg::WG_NM_CONN_NAME.to_ascii_uppercase()
+            net.wg_name().to_ascii_uppercase()
         }
         Some(NetworkItemKind::Tunnel) => {
             if let Some(ts) = &net.tunnel {

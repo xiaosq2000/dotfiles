@@ -1,10 +1,10 @@
-use crate::doctor::{
-    home_dir, load_chezmoi_data, which, xdg_state_home,
+use crate::infra::{
+    home_dir, deployed_context, current_machine, which, xdg_state_home,
 };
 use crate::process::{run_capture, run_probe};
 use crate::model::WgDoctorCheck;
 use crate::ui::Ui;
-use crate::vpn;
+use crate::underlay;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Subcommand;
 use serde_json::{Value, json};
@@ -26,11 +26,9 @@ pub const WG_UNIT: &str = "wg.service";
 pub const WG_IFACE: &str = "wg0";
 /// Human-readable NetworkManager connection profile name shown in desktop VPN trays.
 /// Decoupled from `WG_IFACE` (`wg0`), which remains the Linux kernel interface name.
-pub const WG_NM_CONN_NAME: &str = "IMRL Mesh";
+pub const DEFAULT_CONNECTION_NAME: &str = "dotfiles-wg";
 pub const WG_SUBNET_CIDR: &str = "100.64.0.0/24";
 pub const WG_SUBNET_PREFIX: u8 = 24;
-pub const DEFAULT_HUB: &str = "imrl";
-pub const DEFAULT_RESPONDER: &str = "workstation";
 pub const DEFAULT_LISTEN_PORT: u16 = 28518;
 pub const DEFAULT_MTU: u16 = 1280;
 pub const DEFAULT_PERSISTENT_KEEPALIVE: u16 = 25;
@@ -125,10 +123,10 @@ pub enum WgAction {
     },
     /// Collect public keys from mesh peers over SSH, encrypt topology.toml, and activate remote peers
     Bootstrap {
-        /// Hub host alias (default: imrl)
+        /// Hub host alias (default: topology or configured hub)
         #[arg(long)]
         hub: Option<String>,
-        /// Responder host alias (default: workstation)
+        /// Responder host alias (default: topology or configured responder)
         #[arg(long)]
         responder: Option<String>,
         /// Hub UDP listen port (default: 28518)
@@ -185,6 +183,8 @@ impl WgPeer {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WgTopology {
+    #[serde(default)]
+    pub connection_name: Option<String>,
     pub hub: String,
     pub listen_port: u16,
     pub mtu: u16,
@@ -275,27 +275,21 @@ impl WgPaths {
 }
 
 fn current_machine_and_vpns() -> (String, Vec<String>) {
-    if let Ok(override_m) = env::var("DOTFILES_MACHINE") {
-        let trimmed = override_m.trim().to_string();
-        if !trimmed.is_empty() {
-            let vpns = load_chezmoi_data()
-                .ok()
-                .and_then(|d| d.machines.get(&trimmed).map(|m| m.vpns.clone()))
-                .unwrap_or_default();
-            return (trimmed, vpns);
-        }
+    let (machine, spec) = current_machine();
+    (machine, spec.map(|m| m.vpns).unwrap_or_default())
+}
+
+fn connection_name(topo: Option<&WgTopology>) -> String {
+    topo.and_then(|t| t.connection_name.clone())
+        .or_else(|| deployed_context(&home_dir()).1.wireguard.connection_name)
+        .unwrap_or_else(|| DEFAULT_CONNECTION_NAME.to_string())
+}
+
+fn validate_connection_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() || name.chars().any(|c| c.is_control() || matches!(c, '\'' | '"' | '\\')) {
+        bail!("invalid NetworkManager connection name");
     }
-    load_chezmoi_data()
-        .ok()
-        .map(|d| {
-            let vpns = d
-                .machines
-                .get(&d.machine)
-                .map(|m| m.vpns.clone())
-                .unwrap_or_default();
-            (d.machine, vpns)
-        })
-        .unwrap_or_default()
+    Ok(())
 }
 
 fn parse_sing_box_version_output(output: &str) -> Result<((u32, u32, u32), bool, bool)> {
@@ -792,7 +786,8 @@ fn parse_toml_u16(val: &str, lineno: usize, field: &str) -> Result<u16> {
 }
 
 pub fn parse_topology_toml(text: &str) -> Result<WgTopology> {
-    let mut hub = DEFAULT_HUB.to_string();
+    let mut hub = None;
+    let mut connection_name = None;
     let mut listen_port = DEFAULT_LISTEN_PORT;
     let mut mtu = DEFAULT_MTU;
     let mut raw_peers: BTreeMap<String, BTreeMap<String, (usize, String)>> = BTreeMap::new();
@@ -839,7 +834,8 @@ pub fn parse_topology_toml(text: &str) -> Result<WgTopology> {
             }
         } else {
             match key {
-                "hub" => hub = parse_toml_string(val, lineno)?,
+                "hub" => hub = Some(parse_toml_string(val, lineno)?),
+                "connection_name" => connection_name = Some(parse_toml_string(val, lineno)?),
                 "listen_port" => listen_port = parse_toml_u16(val, lineno, "listen_port")?,
                 "mtu" => mtu = parse_toml_u16(val, lineno, "mtu")?,
                 // Tolerate legacy loopback port-forward keys from pre-L3 encrypted topology files.
@@ -896,7 +892,9 @@ pub fn parse_topology_toml(text: &str) -> Result<WgTopology> {
     }
 
     let topo = WgTopology {
-        hub,
+        connection_name,
+        hub: hub.or_else(|| peers.iter().find(|(_, p)| p.role == "hub").map(|(name, _)| name.clone()))
+            .context("missing hub peer")?,
         listen_port,
         mtu,
         peers,
@@ -906,6 +904,9 @@ pub fn parse_topology_toml(text: &str) -> Result<WgTopology> {
 }
 
 pub fn validate_topology(topo: &WgTopology) -> Result<()> {
+    if let Some(name) = &topo.connection_name {
+        validate_connection_name(name)?;
+    }
     if topo.listen_port == 0 {
         bail!("topology listen_port must be > 0");
     }
@@ -968,6 +969,9 @@ pub fn serialize_topology_toml(topo: &WgTopology) -> String {
     out.push_str("# WireGuard L3 mesh topology (encrypted at rest via chezmoi age).\n");
     out.push_str("# Campus UDP hub endpoint is resolved dynamically via `DOTFILES_VPN_AUTO=0 ssh -G <hub>`.\n\n");
     out.push_str(&format!("hub = \"{}\"\n", topo.hub));
+    if let Some(name) = &topo.connection_name {
+        out.push_str(&format!("connection_name = \"{name}\"\n"));
+    }
     out.push_str(&format!("listen_port = {}\n", topo.listen_port));
     out.push_str(&format!("mtu = {}\n", topo.mtu));
     for (name, peer) in &topo.peers {
@@ -1085,7 +1089,7 @@ fn resolve_hub_udp_endpoint(topo: &WgTopology) -> Result<(String, u16)> {
     if let Some(ep) = &hub.endpoint {
         return parse_endpoint_host_port(ep, topo.listen_port);
     }
-    let ssh_ep = vpn::resolve_ssh_campus_endpoint_pub(&topo.hub).ok_or_else(|| {
+    let ssh_ep = underlay::endpoint(&topo.hub).ok_or_else(|| {
         anyhow!(
             "unable to resolve campus hostname for hub {:?} via `DOTFILES_VPN_AUTO=0 ssh -G {}`",
             topo.hub,
@@ -1100,7 +1104,7 @@ fn resolve_hub_udp_endpoint(topo: &WgTopology) -> Result<(String, u16)> {
     Ok((host, topo.listen_port))
 }
 
-/// Build the minimal 2-rule sing-box 1.14+ subnet hub config for `role == "hub"` (e.g. `imrl`).
+/// Build the minimal 2-rule sing-box 1.14+ subnet hub config for `role == "hub"`.
 /// Relays all TCP + UDP across mesh peers (`100.64.0.0/24`) and terminates mesh traffic
 /// addressed to the hub's own `/32` IP (`127.0.0.1/32` after sing-box rewrite) onto local loopback.
 pub fn build_hub_sing_box_config(
@@ -1238,9 +1242,11 @@ fn is_safe_gvariant_token(s: &str) -> bool {
 }
 
 /// Build the exact NetworkManager `a{sa{sv}}` GVariant string for user-scoped kernel `wg0`
-/// (displayed in desktop VPN trays as `WG_NM_CONN_NAME`).
+/// (displayed in desktop VPN trays as `conn_name`).
 /// Uses `private-key-flags = 2` (`NOT_SAVED`) so the private key is never stored under `/etc`.
-pub fn format_nm_wg_gvariant(
+#[allow(clippy::too_many_arguments)]
+fn format_nm_wg_gvariant(
+    conn_name: &str,
     user: &str,
     self_ip: Ipv4Addr,
     mtu: u16,
@@ -1249,6 +1255,7 @@ pub fn format_nm_wg_gvariant(
     keepalive: u16,
     existing_uuid: Option<&str>,
 ) -> Result<String> {
+    validate_connection_name(conn_name)?;
     if !is_safe_gvariant_token(user) {
         bail!("unsafe username for NetworkManager permissions: {user:?}");
     }
@@ -1269,7 +1276,7 @@ pub fn format_nm_wg_gvariant(
     };
     let pub_trimmed = hub_pubkey.trim();
     Ok(format!(
-        "{{'connection': {{{uuid_part}'id': <'{WG_NM_CONN_NAME}'>, 'type': <'wireguard'>, 'interface-name': <'{WG_IFACE}'>, 'autoconnect': <false>, 'permissions': <['user:{user}:']>}}, 'wireguard': {{'mtu': <uint32 {mtu}>, 'private-key-flags': <uint32 2>, 'peers': <[{{'public-key': <'{pub_trimmed}'>, 'endpoint': <'{hub_endpoint}'>, 'persistent-keepalive': <uint32 {keepalive}>, 'allowed-ips': <['{WG_SUBNET_CIDR}']>}}]>}}, 'ipv4': {{'method': <'manual'>, 'address-data': <[{{'address': <'{self_ip}'>, 'prefix': <uint32 {WG_SUBNET_PREFIX}>}}]>, 'never-default': <true>}}, 'ipv6': {{'method': <'disabled'>}}}}"
+        "{{'connection': {{{uuid_part}'id': <'{conn_name}'>, 'type': <'wireguard'>, 'interface-name': <'{WG_IFACE}'>, 'autoconnect': <false>, 'permissions': <['user:{user}:']>}}, 'wireguard': {{'mtu': <uint32 {mtu}>, 'private-key-flags': <uint32 2>, 'peers': <[{{'public-key': <'{pub_trimmed}'>, 'endpoint': <'{hub_endpoint}'>, 'persistent-keepalive': <uint32 {keepalive}>, 'allowed-ips': <['{WG_SUBNET_CIDR}']>}}]>}}, 'ipv4': {{'method': <'manual'>, 'address-data': <[{{'address': <'{self_ip}'>, 'prefix': <uint32 {WG_SUBNET_PREFIX}>}}]>, 'never-default': <true>}}, 'ipv6': {{'method': <'disabled'>}}}}"
     ))
 }
 
@@ -1382,15 +1389,15 @@ fn nm_wg_lookup_managed_uuid_by_id(conn_id: &str, user: &str) -> Result<Option<S
     validate_nm_wg_profile(conn_id, &profiles, user)
 }
 
-/// Inspect NetworkManager for an existing managed WireGuard connection (`WG_NM_CONN_NAME`,
+/// Inspect NetworkManager for an existing managed WireGuard connection (`conn_name`,
 /// falling back to legacy `WG_IFACE` for seamless in-place rename) owned exclusively by `user`
 /// with type `wireguard` and interface `wg0`. Returns `Err` on collision with an
 /// unrelated/system profile so we never overwrite or disconnect another connection.
-fn nm_wg_existing_managed_uuid(user: &str) -> Result<Option<String>> {
-    if let Some(uuid) = nm_wg_lookup_managed_uuid_by_id(WG_NM_CONN_NAME, user)? {
+fn nm_wg_existing_managed_uuid(conn_name: &str, user: &str) -> Result<Option<String>> {
+    if let Some(uuid) = nm_wg_lookup_managed_uuid_by_id(conn_name, user)? {
         return Ok(Some(uuid));
     }
-    if WG_NM_CONN_NAME != WG_IFACE {
+    if conn_name != WG_IFACE {
         return nm_wg_lookup_managed_uuid_by_id(WG_IFACE, user);
     }
     Ok(None)
@@ -1433,8 +1440,11 @@ fn ensure_nm_wg_connection(
     let (hub_host, hub_port) = resolve_hub_udp_endpoint(topo)?;
     let hub_endpoint = format_udp_host_port(&hub_host, hub_port);
     let user = current_username();
-    let existing_uuid = nm_wg_existing_managed_uuid(&user)?;
+    let conn_name = connection_name(Some(topo));
+    validate_connection_name(&conn_name)?;
+    let existing_uuid = nm_wg_existing_managed_uuid(&conn_name, &user)?;
     let gvariant = format_nm_wg_gvariant(
+        &conn_name,
         &user,
         self_ip,
         topo.mtu,
@@ -1480,7 +1490,7 @@ fn ensure_nm_wg_connection(
             ],
         );
         if u_rc != 0 {
-            bail!("NetworkManager Update('{WG_NM_CONN_NAME}') failed: {u_err}");
+            bail!("NetworkManager Update('{conn_name}') failed: {u_err}");
         }
         Ok(uuid)
     } else {
@@ -1499,10 +1509,10 @@ fn ensure_nm_wg_connection(
             ],
         );
         if a_rc != 0 {
-            bail!("NetworkManager AddConnection('{WG_NM_CONN_NAME}') failed: {a_err}");
+            bail!("NetworkManager AddConnection('{conn_name}') failed: {a_err}");
         }
-        nm_wg_lookup_managed_uuid_by_id(WG_NM_CONN_NAME, &user)?
-            .ok_or_else(|| anyhow!("NetworkManager created '{WG_NM_CONN_NAME}' but UUID lookup failed"))
+        nm_wg_lookup_managed_uuid_by_id(&conn_name, &user)?
+            .ok_or_else(|| anyhow!("NetworkManager created '{conn_name}' but UUID lookup failed"))
     }
 }
 
@@ -1553,7 +1563,7 @@ fn activate_nm_wg0_with_bin(nmcli_bin: &Path, conn_target: &str, private_key: &s
     if !out.status.success() {
         let stderr = redact_private_key(&String::from_utf8_lossy(&out.stderr), Some(trimmed));
         bail!(
-            "nmcli connection up '{WG_NM_CONN_NAME}' ({WG_IFACE}) failed: {}",
+            "nmcli connection up '{conn_target}' ({WG_IFACE}) failed: {}",
             stderr.trim()
         );
     }
@@ -1565,12 +1575,14 @@ fn activate_nm_wg0(uuid: &str, private_key: &str) -> Result<()> {
     activate_nm_wg0_with_bin(&nmcli, uuid, private_key)
 }
 
-fn deactivate_nm_wg0() -> Result<()> {
+fn deactivate_nm_wg0(topo: Option<&WgTopology>) -> Result<()> {
     if which("nmcli").is_none() {
         return Ok(());
     }
     let user = current_username();
-    let Some(uuid) = nm_wg_existing_managed_uuid(&user)? else {
+    let conn_name = connection_name(topo);
+    validate_connection_name(&conn_name)?;
+    let Some(uuid) = nm_wg_existing_managed_uuid(&conn_name, &user)? else {
         return Ok(());
     };
     if !wg0_iface_up() {
@@ -1579,7 +1591,7 @@ fn deactivate_nm_wg0() -> Result<()> {
     let (rc, _, err) = run_capture("nmcli", &["connection", "down", "uuid", &uuid]);
     if rc != 0 && wg0_iface_up() {
         bail!(
-            "nmcli connection down '{WG_NM_CONN_NAME}' ({uuid}) failed: {}",
+            "nmcli connection down '{conn_name}' ({uuid}) failed: {}",
             err.trim()
         );
     }
@@ -1588,7 +1600,7 @@ fn deactivate_nm_wg0() -> Result<()> {
 
 // --- SSH drop-in rendering -------------------------------------------------
 
-fn resolve_ssh_user_for_host(alias: &str) -> Option<String> {
+fn resolve_ssh_user_for_host(alias: &str, hub: &str) -> Option<String> {
     if let Ok(override_user) = env::var("DOTFILES_WG_SSH_USER") {
         let trimmed = override_user.trim();
         if !trimmed.is_empty() && is_safe_ssh_token(trimmed) {
@@ -1596,9 +1608,9 @@ fn resolve_ssh_user_for_host(alias: &str) -> Option<String> {
         }
     }
     which("ssh")?;
-    for candidate in [alias, &format!("{alias}-imrl")] {
+    for candidate in [alias, &format!("{alias}-{hub}")] {
         let (rc, stdout, _) = crate::process::capture(
-            Command::new("ssh").args(["-G", candidate]).env("DOTFILES_VPN_AUTO", "0"),
+            Command::new("ssh").args(["-G", candidate]).env("DOTFILES_PASSIVE_PROBE", "1").env("DOTFILES_VPN_AUTO", "0"),
             Duration::from_secs(10),
         )?;
         if rc != 0 {
@@ -1772,8 +1784,8 @@ fn write_initiator_ssh_dropin(paths: &WgPaths, topo: &WgTopology) -> Result<()> 
         .peers
         .get(&topo.hub)
         .ok_or_else(|| anyhow!("hub peer missing"))?;
-    let ssh_user = resolve_ssh_user_for_host(&responder);
-    let hub_user = resolve_ssh_user_for_host(&topo.hub);
+    let ssh_user = resolve_ssh_user_for_host(&responder, &topo.hub);
+    let hub_user = resolve_ssh_user_for_host(&topo.hub, &topo.hub);
     let content = render_ssh_dropin(
         SshPeerTarget {
             alias: &responder,
@@ -1800,8 +1812,8 @@ fn write_responder_ssh_dropin(paths: &WgPaths, topo: &WgTopology, initiator: &st
         .peers
         .get(&topo.hub)
         .ok_or_else(|| anyhow!("hub peer missing"))?;
-    let ssh_user = resolve_ssh_user_for_host(initiator);
-    let hub_user = resolve_ssh_user_for_host(&topo.hub);
+    let ssh_user = resolve_ssh_user_for_host(initiator, &topo.hub);
+    let hub_user = resolve_ssh_user_for_host(&topo.hub, &topo.hub);
     let content = render_responder_ssh_dropin(
         SshPeerTarget {
             alias: initiator,
@@ -1889,13 +1901,6 @@ fn remove_ssh_dropin(paths: &WgPaths) -> Result<()> {
 }
 
 fn primary_responder_name(topo: &WgTopology) -> Result<String> {
-    if topo
-        .peers
-        .get(DEFAULT_RESPONDER)
-        .is_some_and(|p| p.role == "responder")
-    {
-        return Ok(DEFAULT_RESPONDER.to_string());
-    }
     topo.peers
         .iter()
         .find(|(_, p)| p.role == "responder")
@@ -1904,13 +1909,6 @@ fn primary_responder_name(topo: &WgTopology) -> Result<String> {
 }
 
 fn primary_initiator_name(topo: &WgTopology) -> Option<String> {
-    if topo
-        .peers
-        .get("laptop")
-        .is_some_and(|p| p.role == "initiator")
-    {
-        return Some("laptop".to_string());
-    }
     topo.peers
         .iter()
         .find(|(_, p)| p.role == "initiator")
@@ -2073,18 +2071,8 @@ fn ensure_authorized_keys_entries(home: &Path, pubkey_lines: &[String]) -> Resul
 // --- Systemd & network probes ----------------------------------------------
 
 fn unit_service_state() -> (bool, bool, String) {
-    if which("systemctl").is_none() {
-        return (false, false, "unavailable".to_string());
-    }
-    let (_, out, _) = run_probe("systemctl", &["--user", "is-active", WG_UNIT]);
-    let state = if out.is_empty() {
-        "unknown".to_string()
-    } else {
-        out
-    };
-    let (en_rc, en_out, _) = run_probe("systemctl", &["--user", "is-enabled", WG_UNIT]);
-    let enabled = en_rc == 0 && en_out == "enabled";
-    (state == "active", enabled, state)
+    let (active, state) = crate::platform::user_unit_state(WG_UNIT);
+    (active, crate::platform::user_unit_enabled(WG_UNIT), state)
 }
 
 fn systemctl_user(args: &[&str]) -> Result<bool> {
@@ -2209,13 +2197,13 @@ pub fn sync_wg_for_campus_change(campus_available: bool) {
             let _ = activate_nm_wg0(&uuid, &priv_key);
         }
     } else if wg0_iface_up() {
-        let direct_lan = vpn::resolve_ssh_campus_endpoint_pub(&topo.hub)
+        let direct_lan = underlay::endpoint(&topo.hub)
             .is_some_and(|ep| {
                 route_info(&ep).is_some_and(|ri| !ri.is_vpn && ri.dev != "lo")
                     && tcp_reachable(&ep, CAMPUS_PROBE_TIMEOUT)
             });
         if !direct_lan {
-            let _ = deactivate_nm_wg0();
+            let _ = deactivate_nm_wg0(Some(&topo));
         }
     }
 }
@@ -2294,7 +2282,7 @@ pub fn collect_wg(
     };
 
     let has_vpn_profile = !vpns.is_empty();
-    let campus_vpn_active = has_vpn_profile && vpn::has_active_campus_vpn(vpns);
+    let campus_vpn_active = has_vpn_profile && underlay::active(vpns);
 
     let mut route: Option<String> = None;
     let mut hub_reachable: Option<bool> = None;
@@ -2311,11 +2299,7 @@ pub fn collect_wg(
                 route = Some("standby (vpn off)".to_string());
             }
         } else {
-            let hub_alias = topo
-                .as_ref()
-                .map(|t| t.hub.as_str())
-                .unwrap_or(DEFAULT_HUB);
-            let campus_ssh_ep = vpn::resolve_ssh_campus_endpoint_pub(hub_alias);
+            let campus_ssh_ep = topo.as_ref().and_then(|t| underlay::endpoint(&t.hub));
             if campus_vpn_active {
                 route = Some("vpn0".to_string());
             } else if let Some(ep) = &campus_ssh_ep {
@@ -2359,8 +2343,7 @@ pub fn collect_wg(
                     hub_reachable = Some(reach);
                     if reach {
                         detail.get_or_insert_with(|| {
-                            "hub reachable, but end-to-end WG SSH probe to workstation timed out"
-                                .to_string()
+                            format!("hub reachable, but end-to-end WG SSH probe to {resp_name} timed out")
                         });
                     } else if campus_vpn_active
                         || route.as_deref().is_some_and(|r| r.starts_with("vpn"))
@@ -2383,7 +2366,7 @@ pub fn collect_wg(
                 "inactive".to_string()
             });
         } else if let Some(t) = &topo
-            && let Some(ep) = vpn::resolve_ssh_campus_endpoint_pub(&t.hub)
+            && let Some(ep) = underlay::endpoint(&t.hub)
         {
             if let Some(ri) = route_info(&ep) {
                 route = Some(format!("campus LAN ({})", ri.dev));
@@ -2749,11 +2732,9 @@ pub fn cmd_wg(action: Option<WgAction>) -> Result<i32> {
 }
 
 fn cmd_status(json_out: bool) -> Result<i32> {
-    let (machine, vpns) = current_machine_and_vpns();
-    let wg_declared = load_chezmoi_data()
-        .ok()
-        .and_then(|d| d.machines.get(&machine).map(|m| m.wg))
-        .unwrap_or(true);
+    let (machine, spec) = current_machine();
+    let wg_declared = spec.as_ref().is_none_or(|m| m.wg);
+    let vpns = spec.map(|m| m.vpns).unwrap_or_default();
     let report = collect_wg(&machine, wg_declared, &vpns, true).unwrap_or_else(|| WgStatusReport {
         machine: machine.clone(),
         role: None,
@@ -2823,7 +2804,7 @@ fn cmd_status(json_out: bool) -> Result<i32> {
         let peer_name = load_topology(&WgPaths::from_env())
             .ok()
             .and_then(|t| primary_initiator_name(&t))
-            .unwrap_or_else(|| "laptop".to_string());
+            .unwrap_or_else(|| "initiator".to_string());
         if let Some(ms) = report.rtt_ms {
             u.print_detail("dim", &format!("peer {peer_name}: online ({ms} ms)"));
         } else {
@@ -2833,7 +2814,7 @@ fn cmd_status(json_out: bool) -> Result<i32> {
     if report.state == "uninitialized" {
         u.print_detail(
             "dim",
-            "run `dotfiles network wg bootstrap` on laptop (or `dotfiles network wg init` locally)",
+            "run `dotfiles network wg bootstrap` on an initiator (or `dotfiles network wg init` locally)",
         );
     }
     if let Some(detail) = &report.detail {
@@ -2967,8 +2948,6 @@ fn cmd_bootstrap(
         return Ok(1);
     }
 
-    let hub_name = hub_arg.unwrap_or(DEFAULT_HUB).to_string();
-    let responder_name = responder_arg.unwrap_or(DEFAULT_RESPONDER).to_string();
     let existing = if paths.topology.exists() || fs::symlink_metadata(&paths.topology).is_ok() {
         Some(
             load_topology(&paths)
@@ -2977,6 +2956,14 @@ fn cmd_bootstrap(
     } else {
         None
     };
+
+    let defaults = deployed_context(&paths.home).1.wireguard;
+    let hub_name = hub_arg.map(str::to_owned)
+        .or_else(|| existing.as_ref().map(|t| t.hub.clone()))
+        .or(defaults.hub).context("specify --hub or configure wireguard.hub")?;
+    let responder_name = responder_arg.map(str::to_owned)
+        .or_else(|| existing.as_ref().and_then(|t| primary_responder_name(t).ok()))
+        .or(defaults.responder).context("specify --responder or configure wireguard.responder")?;
 
     let listen_port = listen_port_arg
         .or_else(|| existing.as_ref().map(|t| t.listen_port))
@@ -3006,7 +2993,7 @@ fn cmd_bootstrap(
     if (machine == hub_name || machine == responder_name) && !has_existing_initiator {
         uerr.print_err_stderr(
             &format!("cannot bootstrap initial topology from {machine:?} (hub/responder)"),
-            Some("run `dotfiles network wg bootstrap` on an initiator host (e.g. laptop); use `dotfiles network wg init` here"),
+            Some("run `dotfiles network wg bootstrap` on an initiator host; use `dotfiles network wg init` here"),
         );
         return Ok(1);
     }
@@ -3084,6 +3071,10 @@ fn cmd_bootstrap(
     }
 
     let topo = WgTopology {
+        connection_name: existing
+            .as_ref()
+            .and_then(|t| t.connection_name.clone())
+            .or(defaults.connection_name),
         hub: hub_name.clone(),
         listen_port,
         mtu,
@@ -3290,8 +3281,8 @@ fn cmd_run() -> Result<i32> {
                 let _ = write_atomic_private(&paths.enabled_file, "1\n");
                 let _ = write_initiator_ssh_dropin(&paths, &topo);
                 let (_, vpns) = current_machine_and_vpns();
-                let campus_ok = (!vpns.is_empty() && vpn::has_active_campus_vpn(&vpns))
-                    || vpn::resolve_ssh_campus_endpoint_pub(&topo.hub)
+                let campus_ok = (!vpns.is_empty() && underlay::active(&vpns))
+                    || underlay::endpoint(&topo.hub)
                         .is_some_and(|ep| tcp_reachable(&ep, CAMPUS_PROBE_TIMEOUT));
                 if campus_ok
                     && !wg0_iface_up()
@@ -3523,10 +3514,10 @@ fn on_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
             let uuid = ensure_nm_wg_connection(&machine, &topo)
                 .map_err(|e| op_err("failed to configure NetworkManager wg0", Some(e.to_string())))?;
 
-            let campus_vpn_active = !vpns.is_empty() && vpn::has_active_campus_vpn(&vpns);
+            let campus_vpn_active = !vpns.is_empty() && underlay::active(&vpns);
             let hub_ep = resolve_hub_udp_endpoint(&topo).ok();
             let loopback_hub = hub_ep.as_ref().is_some_and(|(h, _)| h == "127.0.0.1");
-            let direct_lan = vpn::resolve_ssh_campus_endpoint_pub(&topo.hub)
+            let direct_lan = underlay::endpoint(&topo.hub)
                 .is_some_and(|ep| tcp_reachable(&ep, CAMPUS_PROBE_TIMEOUT));
 
             let activated = if campus_vpn_active || direct_lan || loopback_hub || vpns.is_empty() {
@@ -3571,8 +3562,8 @@ fn cmd_on() -> Result<i32> {
 fn off_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
     let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
     let (machine, _) = current_machine_and_vpns();
-    let role = load_topology(paths)
-        .ok()
+    let topo = load_topology(paths).ok();
+    let role = topo.as_ref()
         .and_then(|t| t.peers.get(&machine).map(|p| p.role.clone()));
     let is_hub = role.as_deref() == Some("hub");
 
@@ -3589,7 +3580,7 @@ fn off_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
         }
     }
     if !is_hub {
-        deactivate_nm_wg0()
+        deactivate_nm_wg0(topo.as_ref())
             .map_err(|e| op_err(format!("failed to deactivate kernel {WG_IFACE}"), Some(e.to_string())))?;
     }
 
@@ -3648,7 +3639,7 @@ fn restart_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
         "responder" => {
             let priv_key = load_private_key(paths)?;
             let uuid = ensure_nm_wg_connection(&machine, &topo)?;
-            deactivate_nm_wg0()?;
+            deactivate_nm_wg0(Some(&topo))?;
             activate_nm_wg0(&uuid, &priv_key)?;
             if paths.unit_file.is_file() && unit_service_state().0 && !systemctl_user(&["restart", WG_UNIT])? {
                 return Err(op_err("failed to restart wg.service", Some(WG_UNIT.to_string())));
@@ -3662,9 +3653,9 @@ fn restart_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
             let priv_key = load_private_key(paths)?;
             disable_legacy_initiator_unit();
             let uuid = ensure_nm_wg_connection(&machine, &topo)?;
-            deactivate_nm_wg0()?;
-            let campus_vpn_active = !vpns.is_empty() && vpn::has_active_campus_vpn(&vpns);
-            let direct_lan = vpn::resolve_ssh_campus_endpoint_pub(&topo.hub)
+            deactivate_nm_wg0(Some(&topo))?;
+            let campus_vpn_active = !vpns.is_empty() && underlay::active(&vpns);
+            let direct_lan = underlay::endpoint(&topo.hub)
                 .is_some_and(|ep| tcp_reachable(&ep, CAMPUS_PROBE_TIMEOUT));
             if campus_vpn_active || direct_lan || vpns.is_empty() {
                 activate_nm_wg0(&uuid, &priv_key)?;
@@ -3686,6 +3677,7 @@ fn cmd_restart() -> Result<i32> {
 fn cmd_ensure() -> Result<i32> {
     if env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1")
         || env::var("DOTFILES_VPN_AUTO").as_deref() == Ok("0")
+        || env::var("DOTFILES_PASSIVE_PROBE").as_deref() == Ok("1")
     {
         return Ok(0);
     }
@@ -3694,32 +3686,20 @@ fn cmd_ensure() -> Result<i32> {
         return Ok(0);
     }
 
-    // <1ms zero-subprocess fast path when kernel wg0 is up and VPN cache is fresh (or unnecessary).
-    if wg0_iface_up() {
-        let has_vpn_unit = paths
-            .home
-            .join(".config/systemd/user/vpn@.service")
-            .is_file();
-        if !has_vpn_unit || vpn::is_fast_path_ready(Some("um")) {
-            return Ok(0);
-        }
+    let up = wg0_iface_up();
+    if up && !paths.home.join(".config/systemd/user/vpn@.service").is_file() {
+        return Ok(0);
     }
-
-    // Resolve campus reachability and trigger VPN recovery *before* acquiring
-    // `lifecycle_lock`, because `vpn::ensure_campus_for_wg` calls back into
-    // `sync_wg_for_campus_change` which acquires `lifecycle_lock`.
     let (machine, vpns) = current_machine_and_vpns();
+    if up && underlay::ready(&vpns) {
+        return Ok(0);
+    }
     let Ok(topo) = load_topology(&paths) else {
         return Ok(0);
     };
-    let hub_ssh_probe = vpn::resolve_ssh_campus_endpoint_pub(&topo.hub);
-    let direct_campus_ok = hub_ssh_probe
-        .as_deref()
-        .is_some_and(|ep| tcp_reachable(ep, CAMPUS_PROBE_TIMEOUT));
-
-    if !direct_campus_ok && !vpns.is_empty() {
-        let _ = vpn::ensure_campus_for_wg(vpns.first().map(String::as_str), hub_ssh_probe);
-    }
+    // Recovery may call sync_wg_for_campus_change, which takes lifecycle_lock.
+    // Never hold that lock while checking or starting the underlay.
+    underlay::ensure(&vpns, &topo.hub, |ep| tcp_reachable(ep, CAMPUS_PROBE_TIMEOUT));
 
     let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
     if !paths.ssh_dropin.is_file() {
@@ -3829,6 +3809,7 @@ mod tests {
             },
         );
         WgTopology {
+            connection_name: None,
             hub: "imrl".to_string(),
             listen_port: 28518,
             mtu: 1280,
@@ -3896,6 +3877,17 @@ mod tests {
     }
 
     #[test]
+    fn topology_supplies_connection_name_and_hub_role() {
+        let mut topo = sample_topology();
+        topo.connection_name = Some("Demo Mesh".into());
+        let text = serialize_topology_toml(&topo);
+        let legacy = text.lines().filter(|l| !l.starts_with("hub =")).collect::<Vec<_>>().join("\n");
+        assert_eq!(parse_topology_toml(&legacy).unwrap(), topo);
+        assert_eq!(connection_name(Some(&topo)), "Demo Mesh");
+        assert!(parse_topology_toml(&text.replace("Demo Mesh", "bad'name")).is_err());
+    }
+
+    #[test]
     fn topology_roundtrip_and_legacy_port_keys_tolerated() {
         let topo = sample_topology();
         let text = serialize_topology_toml(&topo);
@@ -3958,6 +3950,7 @@ mod tests {
     #[test]
     fn formats_nm_wg_gvariant_and_streams_private_key_via_pipe() {
         let gv = format_nm_wg_gvariant(
+            "Demo Mesh",
             "alice",
             Ipv4Addr::new(100, 64, 0, 3),
             1280,
@@ -3967,7 +3960,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(gv.contains("'id': <'IMRL Mesh'>"));
+        assert!(gv.contains("'id': <'Demo Mesh'>"));
         assert!(gv.contains("'interface-name': <'wg0'>"));
         assert!(gv.contains("'permissions': <['user:alice:']>"));
         assert!(gv.contains("'private-key-flags': <uint32 2>"));
@@ -3980,11 +3973,11 @@ mod tests {
         let parsed = parse_nm_profile_meta(valid_out);
         assert_eq!(parsed.len(), 1);
         assert_eq!(
-            validate_nm_wg_profile(WG_NM_CONN_NAME, &parsed, "alice").unwrap().as_deref(),
+            validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, &parsed, "alice").unwrap().as_deref(),
             Some("11111111-2222-3333-4444-555555555555")
         );
-        assert!(validate_nm_wg_profile(WG_NM_CONN_NAME, &[], "alice").unwrap().is_none());
-        assert!(validate_nm_wg_profile(WG_NM_CONN_NAME, &parsed, "bob").is_err());
+        assert!(validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, &[], "alice").unwrap().is_none());
+        assert!(validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, &parsed, "bob").is_err());
 
         let wrong_iface = parse_nm_profile_meta(
             "connection.uuid:11111111-2222-3333-4444-555555555555\nconnection.type:wireguard\nconnection.interface-name:wg1\nconnection.permissions:user:alice\n",
@@ -3994,12 +3987,12 @@ mod tests {
         let wrong_type = parse_nm_profile_meta(
             "connection.uuid:11111111-2222-3333-4444-555555555555\nconnection.type:802-3-ethernet\nconnection.interface-name:wg0\nconnection.permissions:user:alice\n",
         );
-        assert!(validate_nm_wg_profile(WG_NM_CONN_NAME, &wrong_type, "alice").is_err());
+        assert!(validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, &wrong_type, "alice").is_err());
 
         let duplicate = parse_nm_profile_meta(&format!("{valid_out}{valid_out}"));
         assert_eq!(duplicate.len(), 2);
         assert!(
-            validate_nm_wg_profile(WG_NM_CONN_NAME, &duplicate, "alice")
+            validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, &duplicate, "alice")
                 .unwrap_err()
                 .to_string()
                 .contains("ambiguous NetworkManager profile")
@@ -4014,6 +4007,7 @@ mod tests {
         assert!(!nm_permissions_owned_by("user:alice,user:bob", "alice"));
 
         let gv_upd = format_nm_wg_gvariant(
+            "Demo Mesh",
             "alice",
             Ipv4Addr::new(100, 64, 0, 2),
             1280,
@@ -4027,6 +4021,7 @@ mod tests {
 
         // Reject injection attempts.
         assert!(format_nm_wg_gvariant(
+            "Demo Mesh",
             "alice'bad",
             Ipv4Addr::new(100, 64, 0, 3),
             1280,

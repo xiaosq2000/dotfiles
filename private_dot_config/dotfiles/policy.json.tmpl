@@ -10,6 +10,25 @@
 {{-     $machineRw = append $machineRw $v -}}
 {{-   end -}}
 {{- end -}}
-{{- $jail := mergeOverwrite (dict) .policy.jail (dict "machine_rw_dirs" $machineRw) -}}
-{{- $out := mergeOverwrite (dict) .policy (dict "jail" $jail) -}}
+{{- $out := deepCopy (omit .policy "overlays") -}}
+{{- $_ := set $out.jail "machine_rw_dirs" $machineRw -}}
+{{- $fields := dict
+    "secrets" (list "masked_dirs" "masked_files")
+    "jail" (list "hide_home_dirs" "blocked_tcp_ports" "home_ro_dirs" "home_ro_files" "common_rw_dirs")
+    "repo" (list "unexposed_config_dirs") -}}
+{{- $overlays := get .policy "overlays" | default dict -}}
+{{- range $section, $names := $fields -}}
+  {{- $base := get $out $section | default dict -}}
+  {{- $_ := set $out $section $base -}}
+  {{- range $field := $names -}}
+    {{- $items := get $base $field | default list -}}
+    {{- range $key := keys $overlays | sortAlpha -}}
+      {{- $extra := get (get $overlays $key) $section | default dict -}}
+      {{- if hasKey $extra $field -}}
+        {{- $items = concat $items (get $extra $field) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $_ := set $base $field (uniq $items) -}}
+  {{- end -}}
+{{- end -}}
 {{ $out | toPrettyJson }}
