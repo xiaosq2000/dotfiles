@@ -1,5 +1,5 @@
 //! Construct child environments without changing the caller or its proxy settings.
-use crate::doctor::{home_dir, which, xdg_data_home};
+use crate::infra::{home_dir, which, xdg_data_home};
 use crate::process::capture_output;
 use anyhow::{Result, ensure};
 use std::ffi::OsString;

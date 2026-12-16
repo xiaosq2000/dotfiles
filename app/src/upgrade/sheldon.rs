@@ -1,6 +1,6 @@
 //! Resolve only catalog-owned plugins. Never ask Sheldon to update an entire layer.
 use super::{Catalog, Change, Item, Layer, Outcome, Probe, Target, runner};
-use crate::doctor::{home_dir, xdg_data_home};
+use crate::infra::{home_dir, xdg_data_home};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::collections::BTreeMap;

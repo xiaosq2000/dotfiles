@@ -1,9 +1,9 @@
-use crate::doctor::{
+use crate::infra::{
     home_dir, load_chezmoi_data, which,
     xdg_state_home,
 };
 use crate::process::{run_capture_timeout, run_capture_timeout_env};
-use crate::host::unit_is_active;
+use crate::platform::unit_is_active;
 use crate::ui::Ui;
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;

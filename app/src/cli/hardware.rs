@@ -1,7 +1,8 @@
-use crate::doctor::load_chezmoi_data;
+use crate::infra::load_chezmoi_data;
+use crate::platform::unit_is_active;
 use crate::host::{
     BATTERY_CHARGE_TYPES_PATH, BATTERY_FULL_MARKER, DGPU_HELPER_PATH, LOGID_UNIT, REFRESH_USER_UNIT,
-    collect_battery, collect_logid, collect_report, find_logid_bin, set_refresh_inline, unit_is_active,
+    collect_battery, collect_logid, collect_report, find_logid_bin, set_refresh_inline,
 };
 use crate::keymap::{self, KeymapAction};
 use crate::ui::Ui;

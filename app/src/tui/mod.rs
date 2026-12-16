@@ -6,7 +6,8 @@ mod render_tests;
 pub mod theme;
 pub mod ui;
 
-use crate::doctor::{build_bootstrap_snapshot, home_dir};
+use crate::doctor::build_bootstrap_snapshot;
+use crate::infra::home_dir;
 use crate::{herdr, host, keymap};
 use crate::network::{self, MuxCleanResult};
 use app::{App, HardwareControlKind, NetworkItemKind, PauseMode, PendingAction, Tab, ToolItemKind};

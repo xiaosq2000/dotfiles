@@ -1,6 +1,8 @@
 mod alma;
 mod cli;
 mod doctor;
+mod infra;
+mod platform;
 mod herdr;
 mod host;
 mod keymap;

@@ -11,12 +11,12 @@ import sys
 import tempfile
 import threading
 import time
-import tomllib
+from policy_data import effective_policy
 
 ROOT = Path(__file__).resolve().parents[1]
 JAIL = ROOT / "dot_local/libexec/dotfiles/executable_agent-jail"
 ALMA_SANDBOX = ROOT / "dot_local/libexec/dotfiles/executable_alma-server-sandbox"
-POLICY = tomllib.loads((ROOT / ".chezmoidata/policy.toml").read_text())["policy"]
+POLICY = effective_policy(ROOT)
 
 # Verify check-secrets.py reads the exact same policy.toml lists.
 sys.dont_write_bytecode = True
@@ -559,10 +559,13 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     )
     jail_mod = importlib.util.module_from_spec(jail_mod_spec)
     jail_mod_spec.loader.exec_module(jail_mod)
-    assert jail_mod.DEFAULT_POLICY["secrets"] == POLICY["secrets"]
+    # Embedded fallbacks retain their legacy order; compare the complete sets.
+    assert sorted(jail_mod.DEFAULT_POLICY["secrets"]["masked_dirs"]) == sorted(POLICY["secrets"]["masked_dirs"])
+    assert {**jail_mod.DEFAULT_POLICY["secrets"], "masked_dirs": POLICY["secrets"]["masked_dirs"]} == POLICY["secrets"]
+    assert sorted(jail_mod.DEFAULT_POLICY["jail"]["home_ro_dirs"]) == sorted(POLICY["jail"]["home_ro_dirs"])
     assert {
         k: v for k, v in jail_mod.DEFAULT_POLICY["jail"].items() if k != "machine_rw_dirs"
-    } == POLICY["jail"]
+    } == {**POLICY["jail"], "home_ro_dirs": jail_mod.DEFAULT_POLICY["jail"]["home_ro_dirs"]}
     assert jail_mod.DEFAULT_POLICY["jail"]["machine_rw_dirs"] == []
     has_landlock_net = jail_mod.landlock_abi_version() >= 4
     if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and not has_landlock_net:
@@ -926,7 +929,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     )
     alma_mod = importlib.util.module_from_spec(alma_mod_spec)
     alma_mod_spec.loader.exec_module(alma_mod)
-    assert alma_mod.DEFAULT_POLICY["secrets"]["masked_dirs"] == POLICY["secrets"]["masked_dirs"]
+    assert sorted(alma_mod.DEFAULT_POLICY["secrets"]["masked_dirs"]) == sorted(POLICY["secrets"]["masked_dirs"])
     assert alma_mod.DEFAULT_POLICY["secrets"]["masked_files"] == POLICY["secrets"]["masked_files"]
 
     # Partial policy.json must union-merge with embedded defaults rather than dropping masks.

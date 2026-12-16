@@ -1,4 +1,4 @@
-use crate::doctor::{
+use crate::infra::{
     home_dir, load_chezmoi_data, which, xdg_data_home, xdg_state_home,
 };
 use crate::process::{run_capture, run_probe};

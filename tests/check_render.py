@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import tomllib
 
+from policy_data import effective_policy
+
 ROOT = Path(__file__).resolve().parents[1]
 machines = tomllib.loads((ROOT / ".chezmoidata/machines.toml").read_text())["machines"]
 app_version = tomllib.loads((ROOT / "app/Cargo.toml").read_text())["package"]["version"]
@@ -35,6 +37,16 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
                    "--promptString", "theme=rose-pine"],
         env=environment, check=True,
     )
+
+    # Deliberately supply namespaces out of order, including duplicate base masks.
+    overlay = {"z": {"secrets": {"masked_dirs": [".secrets", "last"]}},
+               "a": {"secrets": {"masked_dirs": [".config/rbw", "first", "first"]}}}
+    probe = '{{ $_ := set .policy "overlays" (merge .policy.overlays (fromJson `' + json.dumps(overlay) + '`)) }}'
+    probe += (ROOT / "private_dot_config/dotfiles/policy.json.tmpl").read_text()
+    merged = json.loads(subprocess.check_output(command + ["execute-template", probe], env=environment))
+    masks = merged["secrets"]["masked_dirs"]
+    assert masks.index("first") < masks.index(".config/dotfiles/alma") < masks.index("last")
+    assert len(masks) == len(set(masks)) and ".secrets" in masks and ".config/rbw" in masks
 
     for machine in machines:
         print(f"Rendering machine={machine}", flush=True)
@@ -68,7 +80,21 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         assert starship_cfg.get("pixi", {}).get("detect_files") == [], starship_cfg.get("pixi")
         assert starship_cfg.get("python", {}).get("detect_files") == [], starship_cfg.get("python")
         assert starship_cfg.get("python", {}).get("detect_extensions") == [], starship_cfg.get("python")
-        json.loads(entries[".config/dotfiles/policy.json"]["contents"])
+        context = json.loads(entries[".config/dotfiles/context.json"]["contents"])
+        assert context["schema_version"] == 1 and context["machine"] == machine
+        assert context["machines"] == machines and context["themes"] == themes
+        assert context["source_dir"] == str(ROOT) and context["working_tree"]
+        assert context["theme"] in themes and context["bundles"] and context["vpns"]
+        assert set(context["secrets"]) == {"ageIdentity"}
+        policy = json.loads(entries[".config/dotfiles/policy.json"]["contents"])
+        policy["jail"].pop("machine_rw_dirs")
+        assert policy == effective_policy(ROOT)
+        assert {".secrets", ".config/rbw", ".local/share/dotfiles/vpn",
+                ".local/share/um-vpn", ".local/share/dotfiles/wg", ".local/share/dotfiles/alma",
+                ".config/dotfiles/alma"} <= set(policy["secrets"]["masked_dirs"])
+        assert ".config/chezmoi/key.txt" in policy["secrets"]["masked_files"]
+        assert 23001 in policy["jail"]["blocked_tcp_ports"]
+        assert ".local/share/sbc" in policy["jail"]["home_ro_dirs"]
         rec_cfg = json.loads(entries[".config/dotfiles/reconcile.json"]["contents"])
         assert rec_cfg["machine"] == machine, f"reconcile.json machine mismatch on {machine}"
         downloads = json.loads(entries[".config/dotfiles/downloads.json"]["contents"])

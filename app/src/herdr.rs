@@ -1,4 +1,4 @@
-use crate::doctor::{find_tool, home_dir, load_chezmoi_data, which, xdg_config_home};
+use crate::infra::{find_tool, home_dir, load_chezmoi_data, which, xdg_config_home};
 use crate::process::{run_capture, run_probe};
 use crate::model::{ChezmoiData, HerdrDoctorCheck};
 use crate::ui::{Spinner, Ui};

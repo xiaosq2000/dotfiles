@@ -1,6 +1,6 @@
 //! Node-local lock, durable pending record, and disposable read-only probe cache.
 use super::{Catalog, Layer, Options, Probe, Selection, runner, sheldon};
-use crate::doctor::{home_dir, sha256_hex, xdg_config_home, xdg_data_home, xdg_state_home};
+use crate::infra::{home_dir, sha256_hex, xdg_config_home, xdg_data_home, xdg_state_home};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

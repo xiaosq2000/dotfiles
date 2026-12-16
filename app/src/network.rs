@@ -1,9 +1,13 @@
 use crate::alma::{self, AlmaProviderSummary, AlmaStatusReport};
-use crate::doctor::{
+use crate::infra::{
     home_dir, load_chezmoi_data, which,
 };
 use crate::process::{run_probe, run_capture_timeout_env};
-use crate::host::unit_is_active;
+pub(crate) use crate::platform::{NetDevBytes, read_proc_net_dev};
+use crate::platform::{MoshSession, default_physical_iface, ip_route_dev, read_iface_ipv4_addrs,
+    read_iface_mtu, read_iface_up, scan_mosh_clients, unit_is_active};
+#[cfg(test)]
+use crate::platform::{parse_mosh_cmdline, parse_proc_net_dev};
 use crate::model::{ChezmoiData, VpnProfileSpec};
 use crate::vpn::{self, VpnStatusReport};
 use crate::wg::{self, WgStatusReport, WgTopology};
@@ -12,7 +16,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -81,12 +85,6 @@ pub struct TunnelStatus {
     pub entries: Vec<TunnelEntry>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
-pub struct NetDevBytes {
-    pub rx_bytes: u64,
-    pub tx_bytes: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InterfaceInfo {
     pub name: String,
@@ -127,13 +125,6 @@ pub enum MuxState {
     None,
     Alive { pid: Option<u32> },
     Stale,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct MoshSession {
-    pub pid: u32,
-    pub target_ip: Option<String>,
-    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -591,111 +582,10 @@ pub fn mask_client_device_name(name: &str, idx: usize, mask: bool) -> String {
     }
 }
 
-pub fn parse_proc_net_dev(content: &str) -> BTreeMap<String, NetDevBytes> {
-    let mut map = BTreeMap::new();
-    for line in content.lines().skip(2) {
-        let Some((iface_raw, rest)) = line.split_once(':') else {
-            continue;
-        };
-        let iface = iface_raw.trim();
-        if iface.is_empty() || iface == "lo" {
-            continue;
-        }
-        let cols: Vec<&str> = rest.split_whitespace().collect();
-        if cols.len() < 9 {
-            continue;
-        }
-        if let (Ok(rx_bytes), Ok(tx_bytes)) = (cols[0].parse::<u64>(), cols[8].parse::<u64>()) {
-            map.insert(iface.to_string(), NetDevBytes { rx_bytes, tx_bytes });
-        }
-    }
-    map
-}
-
-pub fn read_proc_net_dev() -> BTreeMap<String, NetDevBytes> {
-    fs::read_to_string("/proc/net/dev")
-        .map(|txt| parse_proc_net_dev(&txt))
-        .unwrap_or_default()
-}
-
-fn parse_default_physical_iface(route_txt: &str) -> Option<String> {
-    let mut fallback: Option<String> = None;
-    for line in route_txt.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 2 {
-            continue;
-        }
-        let iface = cols[0];
-        let dest = cols[1];
-        if dest != "00000000" || iface == "lo" {
-            continue;
-        }
-        if !is_tunnel_iface(iface) {
-            return Some(iface.to_string());
-        }
-        if fallback.is_none() {
-            fallback = Some(iface.to_string());
-        }
-    }
-    fallback
-}
-
-fn is_tunnel_iface(name: &str) -> bool {
-    name.starts_with("tun")
-        || name.starts_with("vpn")
-        || name.starts_with("wg")
-        || name.starts_with("docker")
-        || name.starts_with("br-")
-        || name.starts_with("veth")
-        || name.starts_with("virbr")
-}
-
-fn read_iface_ipv4_addrs() -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let (rc, text, _) = run_probe("ip", &["-4", "-o", "addr", "show"]);
-    if rc != 0 {
-        return out;
-    }
-    for line in text.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        // Format: `2: wlp0s20f3    inet 192.168.1.5/24 brd ...`
-        if cols.len() >= 4 && cols[2] == "inet" {
-            out.entry(cols[1].to_string())
-                .or_insert_with(|| cols[3].to_string());
-        }
-    }
-    out
-}
-
-fn read_iface_mtu(name: &str) -> Option<u32> {
-    fs::read_to_string(format!("/sys/class/net/{name}/mtu"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-}
-
-fn read_iface_up(name: &str) -> bool {
-    if let Ok(state) = fs::read_to_string(format!("/sys/class/net/{name}/operstate")) {
-        let st = state.trim();
-        if st == "up" {
-            return true;
-        }
-        // TUN/WireGuard devices frequently report `unknown` when IFF_UP is set.
-        if st == "unknown"
-            && let Ok(flags) = fs::read_to_string(format!("/sys/class/net/{name}/flags"))
-            && let Ok(val) = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16)
-        {
-            return (val & 0x1) != 0;
-        }
-    }
-    false
-}
-
 fn collect_underlay(vpn: Option<&VpnStatusReport>) -> UnderlayStatus {
     let counters = read_proc_net_dev();
     let addrs = read_iface_ipv4_addrs();
-    let default_iface = fs::read_to_string("/proc/net/route")
-        .ok()
-        .and_then(|txt| parse_default_physical_iface(&txt));
+    let default_iface = default_physical_iface();
 
     let mut chosen: Vec<(String, &'static str)> = Vec::new();
     if let Some(def) = &default_iface {
@@ -824,19 +714,6 @@ fn resolve_ssh_config(alias: &str) -> Option<SshHostConfig> {
     Some(cfg)
 }
 
-fn ip_route_dev(ip: &str) -> Option<String> {
-    which("ip")?;
-    let (rc, out, _) = run_probe("ip", &["-4", "route", "get", ip]);
-    if rc != 0 {
-        return None;
-    }
-    let tokens: Vec<&str> = out.split_whitespace().collect();
-    tokens
-        .windows(2)
-        .find(|w| w[0] == "dev")
-        .map(|w| w[1].to_string())
-}
-
 fn is_private_or_mesh_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 10
@@ -922,70 +799,6 @@ pub fn clean_mux_socket(alias: &str, control_path: &str, force_alive: bool) -> M
             }
         }
     }
-}
-
-pub fn parse_mosh_cmdline(pid: u32, raw_cmdline: &[u8]) -> Option<MoshSession> {
-    let args: Vec<String> = raw_cmdline
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect();
-    let argv0 = args.first()?;
-    let bin = Path::new(argv0)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    if bin != "mosh-client" {
-        return None;
-    }
-    let mut target_ip = None;
-    let mut label = None;
-    let mut idx = 1;
-    while idx < args.len() {
-        let tok = &args[idx];
-        if tok == "-#" && idx + 1 < args.len() {
-            label = Some(args[idx + 1].clone());
-            idx += 2;
-            continue;
-        }
-        if target_ip.is_none() && tok.parse::<Ipv4Addr>().is_ok() {
-            target_ip = Some(tok.clone());
-        }
-        idx += 1;
-    }
-    Some(MoshSession {
-        pid,
-        target_ip,
-        label,
-    })
-}
-
-pub fn scan_mosh_clients() -> Vec<MoshSession> {
-    // SAFETY: `geteuid` is always safe and has no preconditions.
-    let my_uid = unsafe { libc::geteuid() };
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_string_lossy().parse::<u32>().ok() else {
-            continue;
-        };
-        let path = entry.path();
-        if let Ok(meta) = fs::metadata(&path)
-            && meta.uid() != my_uid
-        {
-            continue;
-        }
-        if let Ok(raw) = fs::read(path.join("cmdline"))
-            && let Some(sess) = parse_mosh_cmdline(pid, &raw)
-        {
-            found.push(sess);
-        }
-    }
-    found.sort_by_key(|s| s.pid);
-    found
 }
 
 fn match_mosh_pids(peer: &PeerStatus, sessions: &[MoshSession]) -> Vec<u32> {
@@ -1518,9 +1331,7 @@ fn collect_report_with_inputs(inputs: &NetworkInputs, live_probe: bool) -> Netwo
 
 fn collect_underlay_bootstrap(vpn: Option<&VpnStatusReport>) -> UnderlayStatus {
     let counters = read_proc_net_dev();
-    let default_iface = fs::read_to_string("/proc/net/route")
-        .ok()
-        .and_then(|txt| parse_default_physical_iface(&txt));
+    let default_iface = default_physical_iface();
 
     let mut chosen: Vec<(String, &'static str)> = Vec::new();
     if let Some(def) = &default_iface {

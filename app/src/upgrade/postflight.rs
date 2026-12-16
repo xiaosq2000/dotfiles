@@ -134,7 +134,7 @@ pub fn reconcile(layers: &BTreeSet<Layer>, verbose: bool) -> Postflight {
 
 pub fn doctor() -> Postflight {
     let start = Instant::now();
-    let Some(bin) = crate::doctor::which("dotfiles") else {
+    let Some(bin) = crate::infra::which("dotfiles") else {
         return Postflight::skipped("dotfiles");
     };
     let output = runner::run(

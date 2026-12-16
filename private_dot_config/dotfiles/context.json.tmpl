@@ -1,0 +1,14 @@
+{{- /* Deployed context, not a dump of chezmoi's environment or secret values. */ -}}
+{{- dict
+    "schema_version" 1
+    "source_dir" .chezmoi.sourceDir
+    "working_tree" .chezmoi.workingTree
+    "machine" .machine
+    "theme" .theme
+    "machines" (get . "machines" | default dict)
+    "themes" (get . "themes" | default dict)
+    "schemes" (get . "schemes" | default dict)
+    "bundles" (get . "bundles" | default dict)
+    "vpns" (get . "vpns" | default dict)
+    "secrets" (pick (get . "secrets" | default dict) "ageIdentity")
+    | toJson }}
