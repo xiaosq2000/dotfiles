@@ -1,10 +1,9 @@
 # Named software bundles combining four complementary layers:
 #
-#   packages         conda-forge pixi global environments (kept slim for rootless
-#                    HPC ABI strongholds, C/C++ shared-lib tools, and Python CLIs)
-#   mise             cross-platform CLIs, runtimes, LSPs, and coding agents from
-#                    .chezmoidata/mise.toml (floating latest, upgraded locally via
-#                    dotfiles upgrade)
+#   packages         pixi global environments for the rootless shell, mise,
+#                    Git, Mosh, SQLite, Clang tools, and FFmpeg
+#   mise             CLIs (including Python tools), runtimes, LSPs, and coding
+#                    agents from .chezmoidata/mise.toml
 #   downloads        kitty, fonts, and sandboxed
 #                    private payloads from .chezmoidata/downloads.toml (dotfiles-fetch)
 #   system_packages  distro packages installed by `dotfiles sync` on hosts with
@@ -19,7 +18,7 @@
 #   desktop   GUI apps, keyd/logid, fonts (8 Fetch + 6 APT), and Zotero with plugins
 #   laptop    off-campus VPN and battery refresh-rate service
 #
-# Checked on 2026-12-10.
+# Bundle selection: 2026-12-16.
 
 ################################################################################
 # Bundles
@@ -27,15 +26,9 @@
 
 [bundles.core]
 description = "Shell, editor, navigation, and dotfiles. Every machine, including VPS and login nodes."
-packages = [
-    "chezmoi",
-    "git",
-    "mise",
-    "zsh",
-    "mosh",
-    "sqlite",
-]
+packages = ["git", "mise", "mosh", "sqlite", "zsh"]
 mise = [
+    "chezmoi",
     "dotfiles",
     "sheldon",
     "neovim",
@@ -71,24 +64,13 @@ mise = [
 
 [bundles.vault]
 description = "Personal Bitwarden CLI (rbw) and desktop keyring tools (solo personal hosts only; never on shared servers or VPS)."
-packages = [
-    "rbw",
-    "libsecret",
-]
-mise = []
+packages = []
+mise = ["rbw"]
+system_packages = ["libsecret-tools"]
 
 [bundles.dev]
 description = "Full development, Python/ML, C++/Web/LaTeX, LSPs, 4-agent control plane, and Herdr."
-packages = [
-    "clang-format",
-    "clang-tools",
-    "cmake-language-server",
-    "codespell",
-    "ffmpeg",
-    "huggingface_hub",
-    "speedtest-cli",
-    "git-filter-repo",
-]
+packages = ["clang-tools", "ffmpeg"]
 mise = [
     # 4 coding agents and workspace manager
     "agy",
@@ -109,6 +91,8 @@ mise = [
     "ninja",
     "tex-fmt",
     # Language servers and linters
+    "cmake-language-server",
+    "codespell",
     "lua-language-server",
     "taplo",
     "marksman",
@@ -119,6 +103,9 @@ mise = [
     "vscode-langservers-extracted",
     "dockerfile-language-server-nodejs",
     # Diagnostics and convenience
+    "git-filter-repo",
+    "huggingface-hub",
+    "speedtest-cli",
     "tre",
     "fastfetch",
     "lazydocker",
@@ -212,11 +199,9 @@ exposed = ["sqlite3"]
 exposed = ["mosh", "mosh-client", "mosh-server"]
 
 [packages.clang-tools]
-# Deliberately four of the sixty binaries this package ships. The rest are
-# either versioned duplicates (clang-tidy-23 beside clang-tidy) or tools no
-# editor here calls.
 exposed = [
     "clangd",
+    "clang-format",
     "clang-tidy",
     "clang-apply-replacements",
     "run-clang-tidy",
@@ -224,18 +209,6 @@ exposed = [
 
 [packages.ffmpeg]
 exposed = ["ffmpeg", "ffplay", "ffprobe"]
-
-[packages.rbw]
-exposed = ["rbw", "rbw-agent"]
-
-[packages.libsecret]
-exposed = ["secret-tool"]
-
-[packages.speedtest-cli]
-exposed = ["speedtest", "speedtest-cli"]
-
-[packages.huggingface_hub]
-exposed = ["hf", "huggingface-cli", "tiny-agents"]
 
 [packages.zsh]
 # The package also ships a zsh-5.9 binary; expose only `zsh` so upgrades keep matching.
@@ -278,8 +251,10 @@ mise = [
     "ty",
     "tex-fmt",
     "shellcheck",
+    "cmake-language-server",
+    "codespell",
 ]
-packages = ["clang-tools", "clang-format", "cmake-language-server"]
+packages = ["clang-tools"]
 
 [upgrade_groups.runtimes]
 description = "Language runtimes and build systems"
@@ -395,6 +370,14 @@ dnf = ["logiops"]
 pacman = ["logiops"]
 zypper = ["logiops"]
 enable_unit = "logid.service"
+
+[system_packages.libsecret-tools]
+description = "Secret Service keyring CLI (secret-tool)"
+probe = ["/usr/bin/secret-tool", "/usr/local/bin/secret-tool"]
+apt = ["libsecret-tools"]
+dnf = ["libsecret"]
+pacman = ["libsecret"]
+zypper = ["libsecret-tools"]
 
 [system_packages.bubblewrap]
 description = "Primary unprivileged mount-namespace backend for agent-jail"

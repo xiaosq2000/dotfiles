@@ -1,10 +1,6 @@
-# Cross-platform CLIs, language runtimes, LSPs, and coding agents managed by
-# `mise`. Versions follow upstream latest by default (`lockfile = false`,
-# verified by mise's built-in SLSA / cosign / GitHub attestation / npm
-# provenance checks; existing installed copies stay put until upgraded).
-#
-# A bundle in .chezmoidata/tools.toml selects entries by id; chezmoi renders
-# ~/.config/mise/config.toml and runs `mise install`.
+# mise manages CLIs (including Python tools), runtimes, LSPs, and coding agents.
+# Pixi supplies mise. Bundles in .chezmoidata/tools.toml select tools by ID;
+# chezmoi renders ~/.config/mise/config.toml and Reconcile runs `mise install`.
 # Optional fields:
 #   version              explicit version or track (defaults to "latest"; e.g. "lts")
 #   bin                  shim/binary name checked by `dotfiles doctor` (defaults to id)
@@ -13,7 +9,7 @@
 #   reconcile_on_change  emit per-tool mise postinstall hook calling dotfiles-reconcile
 #
 # Upgrade anytime on any host with `dotfiles upgrade` (or `mise upgrade [tool]`).
-# Checked on 2026-12-11.
+# Tool selection: 2026-12-16.
 
 ################################################################################
 # Core shell, editor, navigation, and repo guardrails
@@ -24,6 +20,9 @@
 tool = "github:xiaosq2000/dotfiles"
 version_prefix = "v"
 reconcile_on_change = true
+
+[mise.chezmoi]
+tool = "aqua:twpayne/chezmoi"
 
 [mise.sheldon]
 tool = "aqua:rossmacarthur/sheldon"
@@ -137,6 +136,12 @@ tool = "github:WGUNDERWOOD/tex-fmt"
 # Language servers and linters
 ################################################################################
 
+[mise.cmake-language-server]
+tool = "pypi:cmake-language-server"
+
+[mise.codespell]
+tool = "pypi:codespell"
+
 [mise.lua-language-server]
 tool = "aqua:LuaLS/lua-language-server"
 
@@ -178,6 +183,19 @@ tool = "aqua:getsops/sops"
 
 [mise.gh]
 tool = "aqua:cli/cli"
+
+[mise.rbw]
+tool = "github:doy/rbw"
+
+[mise.git-filter-repo]
+tool = "pypi:git-filter-repo"
+
+[mise.huggingface-hub]
+tool = "pypi:huggingface-hub"
+bin = "hf"
+
+[mise.speedtest-cli]
+tool = "pypi:speedtest-cli"
 
 [mise.tre]
 tool = "github:dduan/tre"

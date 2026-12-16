@@ -271,7 +271,6 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
       "bundles" (get $m "bundles" | default list)
       "source_dir" .chezmoi.sourceDir
       "working_tree" .chezmoi.workingTree
-      "chezmoi_executable" .chezmoi.executable
       "sudo" (get $m "sudo" | default false)
       "manage_system" (get $m "manageSystem" | default false)
       "wg" (get $m "wg" | default false)

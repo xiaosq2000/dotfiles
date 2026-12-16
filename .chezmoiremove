@@ -22,3 +22,6 @@
 .codex/RTK.md
 .local/share/rtk
 .config/rtk
+
+# Neovim uses language tools from PATH.
+.local/share/nvim/mason

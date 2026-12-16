@@ -42,7 +42,7 @@ repos:
       - id: conventional-pre-commit
         stages: [commit-msg]
         args: []
-  # shellcheck comes from the pixi global manifest, so use the installed
+  # mise provides shellcheck, so use the installed
   # binary rather than the upstream hook, which runs inside Docker.
   #
   # Selected explicitly rather than by `types: [shell]`, because the source
