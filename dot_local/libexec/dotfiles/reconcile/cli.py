@@ -56,7 +56,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--tool",
-        help="Tool id for --trigger mise (zotero-mcp-server, herdr, pnpm, rtk, dotfiles)",
+        help="Tool id for --trigger mise (zotero-mcp-server, herdr, pnpm, dotfiles)",
     )
     parser.add_argument(
         "--layers",
@@ -100,11 +100,9 @@ def _plan_domains(ctx: ReconcileContext, explicit_domains: list[str] | None) -> 
             return [("integrations", {"herdr"})]
         if ctx.tool == "pnpm":
             return [("integrations", {"pnpm"})]
-        if ctx.tool == "rtk":
-            return [("integrations", {"rtk"})]
         if ctx.tool == "dotfiles":
             return [("user-services", {"wg"})]
-        return [("skills", None), ("integrations", {"pnpm", "herdr", "rtk"}), ("user-services", {"wg"})]
+        return [("skills", None), ("integrations", {"pnpm", "herdr"}), ("user-services", {"wg"})]
 
     if ctx.trigger == "fetch":
         return [("user-services", {"alma"})]
@@ -115,7 +113,7 @@ def _plan_domains(ctx: ReconcileContext, explicit_domains: list[str] | None) -> 
         layers = ctx.layers or {"mise", "pixi", "fetch", "sheldon"}
         if "mise" in layers:
             plan.append(("skills", None))
-            plan.append(("integrations", {"pnpm", "herdr", "rtk"}))
+            plan.append(("integrations", {"pnpm", "herdr"}))
         usvc: set[str] = set()
         if "mise" in layers:
             usvc.add("wg")

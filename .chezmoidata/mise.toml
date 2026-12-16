@@ -210,10 +210,6 @@ bin = "claude"
 [mise.pi]
 tool = "github:earendil-works/pi"
 
-[mise.rtk]
-tool = "github:rtk-ai/rtk"
-reconcile_on_change = true
-
 [mise.herdr]
 tool = "github:herdrdev/herdr"
 reconcile_on_change = true

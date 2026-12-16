@@ -312,7 +312,7 @@ _dotfiles_dynamic_reconcile() {
         'secrets:Bitwarden age identity bootstrap'
         'toolchain:pixi, mise, sheldon, and dotfiles-fetch'
         'skills:zotero-cli skill sync and shared ~/.agents/skills symlinks'
-        'integrations:pnpm, herdr, Antigravity RTK hooks, source repo, and Zotero profile'
+        'integrations:pnpm, herdr, source repo, and Zotero profile'
         'user-services:User systemd units, WG drop-in, and Alma live version'
         'system:Root-owned / system files, packages, and initramfs'
     )

@@ -241,7 +241,6 @@ def fixtures(box, catalog):
     manual = {
         home / ".local/bin/kitty": "manual kitty\n",
         home / ".local/bin/pi": "manual pi\n",
-        home / ".local/bin/rtk": "manual rtk\n",
         home / ".local/bin/agy": "manual agy\n",
         home / ".pi/agent/settings.json": '{"theme":"custom"}\n',
         home / ".pi/agent/sessions/fixture.jsonl": "local session\n",

@@ -11,3 +11,14 @@
 
 # Superseded standalone shell script (merged into dotfiles-reconcile skills domain).
 .local/libexec/dotfiles/agent-skills.sh
+
+# Retired RTK agent integrations and local state/config.
+.pi/agent/extensions/rtk.ts
+.pi/agent/extensions/.rtk-agents
+.gemini/config/plugins/rtk
+.gemini/antigravity-cli/plugin_data/rtk
+.claude/hooks/rtk-rewrite.sh
+.claude/RTK.md
+.codex/RTK.md
+.local/share/rtk
+.config/rtk

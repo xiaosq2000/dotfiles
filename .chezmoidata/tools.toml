@@ -95,7 +95,6 @@ mise = [
     "codex",
     "claude-code",
     "pi",
-    "rtk",
     "herdr",
     # Language runtimes, build systems, and formatters
     "uv",
@@ -255,7 +254,7 @@ exposed = ["git"]
 
 [upgrade_groups.agents]
 description = "Coding agents and workspace tools"
-mise = ["agy", "codex", "claude-code", "pi", "rtk", "herdr"]
+mise = ["agy", "codex", "claude-code", "pi", "herdr"]
 downloads = ["alma-server"]
 
 [upgrade_groups.zotero]

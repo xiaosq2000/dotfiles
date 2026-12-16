@@ -7,9 +7,9 @@ reconciled file to stdout. Always fails open (returns stdin verbatim with a
 warning on stderr) so malformed local state or missing optional tools never
 abort `chezmoi apply`.
 
-Also strips legacy key-guard hook/sandbox entries left behind by earlier
-dotfiles versions, since secret isolation is now enforced uniformly at the OS
-level by agent-jail.
+Also strips legacy key-guard and retired RTK hook/sandbox entries left behind
+by earlier dotfiles versions (secret isolation is enforced uniformly at the OS
+level by agent-jail).
 
 Compatible with Python 3.10+ (Ubuntu 22.04 on imrl). Only `codex-config` needs
 `tomllib` (Python 3.11+) or `tomli`.
@@ -34,6 +34,10 @@ MANAGED_CODEX_COMMENTS = set(CODEX_COMMENT) | {
 }
 
 LEGACY_KEY_GUARD_CMD = "~/.agents/hooks/key-guard.py"
+LEGACY_RTK_HOOK_RE = re.compile(
+    r"(?:^|[\s/'\"])rtk-rewrite\.sh(?:$|[\s'\"])"
+    r"|(?:^|[\s/'\"])rtk\s+hook\b"
+)
 LEGACY_PI_GUARD_EXT = "~/.pi/agent/extensions/dotfiles-guard.ts"
 PI_SETTINGS_SCHEMA = "https://pi.dev/schemas/settings.schema.json"
 PI_MCP_SCHEMA = "https://pi.dev/schemas/mcp.schema.json"
@@ -118,8 +122,14 @@ def upsert_hook_group(groups, command, matcher, hook_entry):
     return merged
 
 
-def remove_hook_command(groups, command):
-    """Remove any hook entry matching command, dropping now-empty groups."""
+def is_retired_pre_tool_command(command):
+    return isinstance(command, str) and (
+        command == LEGACY_KEY_GUARD_CMD or bool(LEGACY_RTK_HOOK_RE.search(command))
+    )
+
+
+def remove_hook_commands(groups, predicate):
+    """Remove any hook entry whose command satisfies predicate, dropping now-empty groups."""
     kept = []
     for group in groups:
         if not isinstance(group, dict):
@@ -129,7 +139,7 @@ def remove_hook_command(groups, command):
         if not isinstance(hooks, list):
             kept.append(group)
             continue
-        remaining = [h for h in hooks if not (isinstance(h, dict) and h.get("command") == command)]
+        remaining = [h for h in hooks if not (isinstance(h, dict) and predicate(h.get("command")))]
         if remaining:
             entry = copy.deepcopy(group)
             entry["hooks"] = remaining
@@ -179,7 +189,7 @@ def reconcile_claude_settings(raw, spec):
     if pre is not None:
         if not isinstance(pre, list):
             raise ValueError("'hooks.PreToolUse' is not a JSON array")
-        cleaned_pre = remove_hook_command(pre, LEGACY_KEY_GUARD_CMD)
+        cleaned_pre = remove_hook_commands(pre, is_retired_pre_tool_command)
         if cleaned_pre:
             hooks["PreToolUse"] = cleaned_pre
         else:
@@ -213,7 +223,7 @@ def reconcile_codex_hooks(raw, spec):
     if pre is not None:
         if not isinstance(pre, list):
             raise ValueError("'hooks.PreToolUse' is not a JSON array")
-        cleaned_pre = remove_hook_command(pre, LEGACY_KEY_GUARD_CMD)
+        cleaned_pre = remove_hook_commands(pre, is_retired_pre_tool_command)
         if cleaned_pre:
             hooks["PreToolUse"] = cleaned_pre
         else:
@@ -646,7 +656,7 @@ def main():
             "dotfiles-key-guard",
             "permissions.key-guard",
         )
-        if any(marker in raw for marker in retired_markers):
+        if any(marker in raw for marker in retired_markers) or LEGACY_RTK_HOOK_RE.search(raw):
             warn(
                 args.target,
                 f"reconciliation failed while retired hook references remain (target left unchanged): {error}",

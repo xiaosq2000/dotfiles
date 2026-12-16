@@ -7,12 +7,10 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 RECONCILE = ROOT / "dot_local/libexec/dotfiles/executable_agent-reconcile.py"
-RUNTIME_RECONCILE = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"
 NOTIFY = ROOT / "private_dot_agents/hooks/executable_agent-notify.py"
 AGENTS = tomllib.loads((ROOT / ".chezmoidata/agents.toml").read_text())["agents"]
 
@@ -35,7 +33,7 @@ base_spec = {
 }
 
 # 1. Claude settings: strict vs remote-control privacy, gh deny/ask, Stop hook,
-#    and automatic cleanup of retired key-guard.py PreToolUse hook.
+#    and automatic cleanup of retired key-guard.py and RTK PreToolUse hooks.
 claude_in = json.dumps({
     "theme": "dark",
     "env": {"CUSTOM_VAR": "keep", "DO_NOT_TRACK": "1"},
@@ -43,6 +41,10 @@ claude_in = json.dumps({
     "hooks": {
         "PreToolUse": [
             {"matcher": "Bash", "hooks": [{"type": "command", "command": "other-hook"}]},
+            {"matcher": "Bash", "hooks": [
+                {"type": "command", "command": "rtk hook claude"},
+                {"type": "command", "command": "~/.claude/hooks/rtk-rewrite.sh"},
+            ]},
             {"matcher": "Bash|Read", "hooks": [{"type": "command", "command": "~/.agents/hooks/key-guard.py"}]},
         ]
     },
@@ -56,16 +58,12 @@ assert strict_out["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
 assert "Read(~/.custom)" in strict_out["permissions"]["deny"]
 assert "Bash(gh repo delete:*)" in strict_out["permissions"]["deny"]
 assert "Bash(gh api:*)" in strict_out["permissions"]["ask"]
-assert all(
-    h["command"] != "~/.agents/hooks/key-guard.py"
+claude_pre_cmds = [
+    h["command"]
     for g in strict_out["hooks"].get("PreToolUse", [])
     for h in g["hooks"]
-), strict_out["hooks"]
-assert any(
-    h["command"] == "other-hook"
-    for g in strict_out["hooks"]["PreToolUse"]
-    for h in g["hooks"]
-)
+]
+assert claude_pre_cmds == ["other-hook"], strict_out["hooks"]
 assert any(
     h["command"] == AGENTS["hooks"]["notify"]
     for g in strict_out["hooks"]["Stop"]
@@ -130,10 +128,11 @@ assert codex_parsed["mcp_servers"]["demo"] == {
 assert "skipped" not in codex_parsed["mcp_servers"]
 assert run_reconcile("codex-config", codex_res.stdout, mcp_spec).stdout == codex_res.stdout
 
-# 3. Codex hooks: preserves Herdr SessionStart and RTK PreToolUse, strips retired key-guard, adds Stop notify
+# 3. Codex hooks: preserves Herdr SessionStart and unrelated PreToolUse, strips retired key-guard and RTK, adds Stop notify
 codex_hooks_in = json.dumps({
     "hooks": {
         "PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "custom-codex-hook"}]},
             {"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook codex"}]},
             {"matcher": "Bash|mcp__.*", "hooks": [{"type": "command", "command": "~/.agents/hooks/key-guard.py"}]},
         ],
@@ -143,7 +142,7 @@ codex_hooks_in = json.dumps({
 ch_res = run_reconcile("codex-hooks", codex_hooks_in, base_spec)
 ch_out = json.loads(ch_res.stdout)
 assert len(ch_out["hooks"]["PreToolUse"]) == 1
-assert ch_out["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == "rtk hook codex"
+assert ch_out["hooks"]["PreToolUse"][0]["hooks"][0]["command"] == "custom-codex-hook"
 assert len(ch_out["hooks"]["SessionStart"]) == 1
 assert len(ch_out["hooks"]["Stop"]) == 1
 assert run_reconcile("codex-hooks", ch_res.stdout, base_spec).stdout == ch_res.stdout
@@ -159,70 +158,6 @@ assert "herdr" in ah_out
 assert "dotfiles-key-guard" not in ah_out
 assert ah_out["dotfiles-agent-notify"]["Stop"][0]["command"] == AGENTS["hooks"]["notify"]
 assert run_reconcile("agy-hooks", ah_res.stdout, base_spec).stdout == ah_res.stdout
-
-# Antigravity RTK plugin hook is wrapped fail-open by dotfiles-reconcile (integrations domain)
-# without chezmoi touching ~/.gemini/config/plugins/rtk/hooks.json when RTK is absent.
-with tempfile.TemporaryDirectory(prefix="dotfiles-rtk-hook-") as rtk_tmp:
-    rtk_home = Path(rtk_tmp)
-    rtk_hooks = rtk_home / ".gemini/config/plugins/rtk/hooks.json"
-    rtk_hooks.parent.mkdir(parents=True)
-    rtk_hooks.write_text(
-        json.dumps(
-            {
-                "rtk-rewrite": {
-                    "enabled": True,
-                    "PreToolUse": [
-                        {
-                            "matcher": "run_command",
-                            "hooks": [{"type": "command", "command": "rtk hook antigravity", "timeout": 10}],
-                        }
-                    ],
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    rtk_cfg = rtk_home / "reconcile.json"
-    rtk_cfg.write_text(
-        json.dumps({"schema_version": 1, "machine": "workstation", "bundles": ["dev"]}),
-        encoding="utf-8",
-    )
-    rtk_env = {
-        "HOME": str(rtk_home),
-        "XDG_CONFIG_HOME": str(rtk_home / ".config"),
-        "XDG_STATE_HOME": str(rtk_home / ".local/state"),
-        "XDG_DATA_HOME": str(rtk_home / ".local/share"),
-        "PATH": "/usr/bin:/bin",
-    }
-    subprocess.run(
-        [sys.executable, "-B", str(RUNTIME_RECONCILE), "--domain", "integrations", "--config", str(rtk_cfg)],
-        env=rtk_env,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    first_rtk = rtk_hooks.read_text(encoding="utf-8")
-    rtk_out = json.loads(first_rtk)
-    rtk_cmd = rtk_out["rtk-rewrite"]["PreToolUse"][0]["hooks"][0]["command"]
-    assert rtk_cmd != "rtk hook antigravity" and "rtk hook antigravity" in rtk_cmd, rtk_cmd
-    # Idempotency on second run
-    subprocess.run(
-        [sys.executable, "-B", str(RUNTIME_RECONCILE), "--domain", "integrations", "--config", str(rtk_cfg)],
-        env=rtk_env,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert rtk_hooks.read_text(encoding="utf-8") == first_rtk
-    fallback = subprocess.run(
-        ["sh", "-c", rtk_cmd],
-        env={"PATH": "/usr/bin:/bin"},
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    assert json.loads(fallback.stdout) == {"decision": "allow"}, fallback
-    assert fallback.stderr == "", fallback
 
 # Empty MCP config stays valid JSON object when no managed servers apply
 assert run_reconcile("agy-mcp", "", base_spec).stdout == "{}\n"
@@ -453,15 +388,20 @@ assert claude_stop.stdout == ""
 # Malformed config containing a retired hook reference must fail non-zero rather
 # than returning exit 0 while .chezmoiremove retires legacy hooks; unrelated
 # malformed configs still leave the file unchanged with a stderr warning.
-bad_retired = subprocess.run(
-    [sys.executable, str(RECONCILE), "claude-settings", "--spec", json.dumps(base_spec)],
-    input='{"hooks": "~/.agents/hooks/key-guard.py" BROKEN',
-    text=True,
-    capture_output=True,
-    check=False,
-)
-assert bad_retired.returncode != 0 and "retired hook references remain" in bad_retired.stderr, bad_retired
-assert bad_retired.stdout == "", bad_retired
+for bad_target, bad_body in (
+    ("claude-settings", '{"hooks": "~/.agents/hooks/key-guard.py" BROKEN'),
+    ("claude-settings", '{"hooks": "~/.claude/hooks/rtk-rewrite.sh" BROKEN'),
+    ("codex-hooks", '{"hooks": "rtk hook codex" BROKEN'),
+):
+    bad_retired = subprocess.run(
+        [sys.executable, str(RECONCILE), bad_target, "--spec", json.dumps(base_spec)],
+        input=bad_body,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert bad_retired.returncode != 0 and "retired hook references remain" in bad_retired.stderr, bad_retired
+    assert bad_retired.stdout == "", bad_retired
 bad_plain = subprocess.run(
     [sys.executable, str(RECONCILE), "claude-settings", "--spec", json.dumps(base_spec)],
     input="{not valid json",

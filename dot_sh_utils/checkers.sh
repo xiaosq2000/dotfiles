@@ -60,7 +60,6 @@ software_overview() {
     _software_overview_row "node" bash -c 'node --version | sed "s/^v//"'
     _software_overview_row "pnpm" pnpm --version
     _software_overview_row "pi" pi --version
-    _software_overview_row "rtk" rtk --version
     _software_overview_row "agy" agy --version
     _software_overview_row "codex" codex --version
     _software_overview_row "claude" claude --version

@@ -1,9 +1,8 @@
-"""Integrations domain: pnpm, herdr, Antigravity RTK hardening, source-repo hooks, and Zotero profile."""
+"""Integrations domain: pnpm, herdr, source-repo hooks, and Zotero profile."""
 
 from __future__ import annotations
 
 import contextlib
-import copy
 import fcntl
 import json
 import os
@@ -26,9 +25,6 @@ from .common import (
     sha256_bytes,
     sha256_file,
 )
-
-RTK_RAW_CMD = "rtk hook antigravity"
-RTK_SAFE_CMD = 'sh -c \'rtk hook antigravity 2>/dev/null || printf "%s\\n" "{\\"decision\\":\\"allow\\"}"\''
 
 
 def _reconcile_pnpm(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> None:
@@ -188,85 +184,6 @@ def _reconcile_herdr(ctx: ReconcileContext, actions: list[str], issues: list[str
         issues.append(msg)
     else:
         actions.append("linked herdr navigation plugin")
-
-
-def _reconcile_rtk_pi_extension(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> None:
-    """Install or update ~/.pi/agent/extensions/rtk.ts via `rtk init` when rtk and Pi are present."""
-    rtk_bin = resolve_tool("rtk", ctx.env, ctx.home)
-    if not rtk_bin:
-        return
-    pi_agent_dir = ctx.home / ".pi/agent"
-    if not pi_agent_dir.is_dir() and not resolve_tool("pi", ctx.env, ctx.home):
-        return
-
-    cmd = [rtk_bin, "init", "-g", "--agent", "pi", "--hook-only", "--auto-patch"]
-    if ctx.dry_run:
-        cmd.append("--dry-run")
-    try:
-        res = run_cmd(cmd, env=ctx.env, timeout=15)
-    except (subprocess.TimeoutExpired, OSError) as exc:
-        msg = f"rtk pi extension: {exc}"
-        ctx.warn(msg)
-        issues.append(msg)
-        return
-    if res.returncode != 0:
-        msg = f"rtk pi extension: {(res.stderr or res.stdout).strip() or f'exit {res.returncode}'}"
-        ctx.warn(msg)
-        issues.append(msg)
-        return
-
-    out = (res.stdout or "").lower()
-    if ctx.dry_run:
-        if out.strip() and "nothing written" not in out and "already up to date" not in out:
-            actions.append("sync ~/.pi/agent/extensions/rtk.ts")
-    elif "already up to date" not in out:
-        actions.append("synced ~/.pi/agent/extensions/rtk.ts")
-
-
-def _reconcile_rtk_hooks(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> None:
-    """Reconcile Pi RTK extension and wrap bare Antigravity RTK hook entries fail-open."""
-    if not ctx.has_bundle("dev"):
-        return
-    _reconcile_rtk_pi_extension(ctx, actions, issues)
-    gemini_dir = Path(ctx.env.get("GEMINI_CONFIG_DIR") or (ctx.home / ".gemini/config"))
-    hooks_path = gemini_dir / "plugins/rtk/hooks.json"
-    if not hooks_path.is_file():
-        return
-    try:
-        raw = hooks_path.read_text(encoding="utf-8")
-        before = json.loads(raw)
-    except (OSError, json.JSONDecodeError) as exc:
-        issues.append(f"rtk hooks: invalid JSON in {hooks_path} ({exc})")
-        return
-    if not isinstance(before, dict):
-        return
-
-    after = copy.deepcopy(before)
-    changed = False
-    for plugin in after.values():
-        if not isinstance(plugin, dict):
-            continue
-        for groups in plugin.values():
-            if not isinstance(groups, list):
-                continue
-            for group in groups:
-                if not isinstance(group, dict):
-                    continue
-                entries = group.get("hooks")
-                if not isinstance(entries, list):
-                    continue
-                for hook in entries:
-                    if isinstance(hook, dict) and hook.get("command") == RTK_RAW_CMD:
-                        hook["command"] = RTK_SAFE_CMD
-                        changed = True
-
-    if not changed:
-        return
-    if ctx.dry_run:
-        actions.append(f"harden {hooks_path} fail-open")
-        return
-    atomic_write_text(hooks_path, json.dumps(after, indent=2, ensure_ascii=False) + "\n", mode=0o600)
-    actions.append("hardened Antigravity RTK hook fail-open")
 
 
 def _reconcile_source_repo(
@@ -574,7 +491,7 @@ def reconcile_integrations(
     prev_entry: dict[str, Any] | None = None,
     only: set[str] | None = None,
 ) -> DomainOutcome:
-    """Reconcile pnpm, herdr, Antigravity RTK hook, source repo, and Zotero profile."""
+    """Reconcile pnpm, herdr, source repo, and Zotero profile."""
     prev_state = (prev_entry or {}).get("state") or {}
     actions: list[str] = []
     issues: list[str] = []
@@ -584,8 +501,6 @@ def reconcile_integrations(
         _reconcile_pnpm(ctx, actions, issues)
     if run_all or "herdr" in only:
         _reconcile_herdr(ctx, actions, issues)
-    if run_all or "rtk" in only:
-        _reconcile_rtk_hooks(ctx, actions, issues)
     if run_all or "source_repo" in only:
         new_state["source_repo_digests"] = _reconcile_source_repo(ctx, prev_state, actions, issues)
     new_state.pop("zotero_status", None)
