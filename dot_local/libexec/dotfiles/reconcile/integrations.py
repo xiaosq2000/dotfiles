@@ -209,7 +209,7 @@ def _reconcile_source_repo(
     secrets = ctx.config.get("secrets") or {}
     identity_rel = str(secrets.get("ageIdentity") or ".config/chezmoi/key.txt")
     identity = ctx.home / identity_rel
-    chezmoi_exe = str(ctx.config.get("chezmoi_executable") or resolve_tool("chezmoi", ctx.env, ctx.home) or "chezmoi")
+    chezmoi_exe = resolve_tool("chezmoi", ctx.env, ctx.home) or "chezmoi"
     want_textconv = f"{chezmoi_exe} decrypt"
 
     cur_tc = run_cmd([git_bin, "-C", str(src), "config", "--get", "diff.age.textconv"], env=ctx.env, timeout=10)

@@ -932,6 +932,50 @@ def test_retired_rtk_cleanup_on_dev_apply() -> None:
         assert ver.returncode == 0, f"chezmoi verify failed after RTK retirement: {ver.stdout}\n{ver.stderr}"
 
 
+def test_integrations_age_textconv_uses_live_chezmoi() -> None:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return
+    with tempfile.TemporaryDirectory(prefix="dotfiles-rec-textconv-") as tmp:
+        home = Path(tmp)
+        repo = home / "repo"
+        subprocess.run([git_bin, "init", "-q", str(repo)], check=True)
+        subprocess.run(
+            [git_bin, "-C", str(repo), "config", "diff.age.textconv", "/deleted/.pixi/envs/chezmoi/bin/chezmoi decrypt"],
+            check=True,
+        )
+        key = home / ".config/chezmoi/key.txt"
+        key.parent.mkdir(parents=True)
+        key.write_text("AGE-SECRET-KEY-1TEST\n", encoding="utf-8")
+        shim = home / ".local/share/mise/shims/chezmoi"
+        shim.parent.mkdir(parents=True)
+        shim.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        shim.chmod(0o755)
+        cfg = home / ".config/dotfiles/reconcile.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "machine": "workstation",
+                "bundles": ["core"],
+                "working_tree": str(repo),
+                "chezmoi_executable": "/deleted/.pixi/envs/chezmoi/bin/chezmoi",
+                "secrets": {"ageIdentity": ".config/chezmoi/key.txt"},
+            }),
+            encoding="utf-8",
+        )
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "PATH": f"{Path(git_bin).parent}:/usr/bin:/bin",
+        }
+        run_rec(["--domain", "integrations", "--config", str(cfg)], env=env)
+        got = subprocess.check_output([git_bin, "-C", str(repo), "config", "--get", "diff.age.textconv"], text=True).strip()
+        assert got == f"{shim} decrypt", got
+
+
 def main() -> int:
     test_trigger_scoping_and_reentrancy()
     test_skills_zotero_cli_sync_and_cli_subcommand()
@@ -946,6 +990,7 @@ def main() -> int:
     test_apt_handoff()
     test_single_pass_chezmoi_apply_and_verify_without_exclude_scripts()
     test_retired_rtk_cleanup_on_dev_apply()
+    test_integrations_age_textconv_uses_live_chezmoi()
     print("ok       dotfiles-reconcile: trigger scoping, fail-closed guards, skills -I, pnpm, shadow cleanup, WG/secrets, and single-pass verify pass")
     return 0
 
