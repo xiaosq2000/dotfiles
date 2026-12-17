@@ -18,6 +18,38 @@ local function native_spec(spec)
 	return { name = spec.name, src = spec.src, version = version }
 end
 
+local built_this_run = {}
+
+local function has_worktree(path)
+	for entry in vim.fs.dir(path) do
+		if entry ~= ".git" then
+			return true
+		end
+	end
+	return false
+end
+
+local function has_blink_binary(path)
+	local dir = path .. "/target/release/"
+	for _, name in ipairs({
+		"libblink_cmp_fuzzy.so",
+		"libblink_cmp_fuzzy.dylib",
+		"blink_cmp_fuzzy.dll",
+	}) do
+		if vim.uv.fs_stat(dir .. name) then
+			return true
+		end
+	end
+	return false
+end
+
+local function build_luasnip(path)
+	local result = vim
+		.system({ "make", "install_jsregexp" }, { cwd = path })
+		:wait()
+	assert(result.code == 0, result.stderr)
+end
+
 local function build_blink()
 	vim.cmd.packadd("blink.cmp")
 	-- setup() starts a second download. Use the downloader directly, and
@@ -53,18 +85,18 @@ vim.api.nvim_create_autocmd("PackChanged", {
 		end
 		local spec = declared[data.spec.name]
 		if spec and spec.build == "luasnip" then
-			local result = vim
-				.system({ "make", "install_jsregexp" }, { cwd = data.path })
-				:wait()
-			assert(result.code == 0, result.stderr)
+			build_luasnip(data.path)
+			built_this_run[data.spec.name] = true
 		elseif spec and spec.build == "blink" then
 			build_blink()
+			built_this_run[data.spec.name] = true
 		elseif spec and spec.build == "treesitter" then
 			vim.cmd.packadd("nvim-treesitter")
 			assert(
 				require("nvim-treesitter").update():wait(300000),
 				"Tree-sitter parser update failed"
 			)
+			built_this_run[data.spec.name] = true
 		end
 	end,
 })
@@ -215,15 +247,43 @@ local function snapshot()
 	return plugins
 end
 
+local INSTALL_BATCH_SIZE = 3
+
 function M.reconcile(opts)
 	assert(env.can_mutate_runtime)
-	snapshot()
+	built_this_run = {}
 	local offline = opts and opts.no_externals
+	-- Remove partial checkouts left behind if a previous vim.pack clone hit its
+	-- 120s timeout mid-checkout (only .git present, empty working tree).
 	if not offline then
-		vim.pack.add(
-			vim.tbl_map(native_spec, catalog.plugins),
-			{ confirm = false, load = false }
-		)
+		for name, kind in vim.fs.dir(root) do
+			local path = root .. name
+			if declared[name] and kind == "directory" and not has_worktree(path) then
+				vim.fs.rm(path, { recursive = true, force = true })
+			end
+		end
+	end
+	local installed = snapshot()
+	if not offline then
+		local existing, missing = {}, {}
+		for _, spec in ipairs(catalog.plugins) do
+			table.insert(
+				installed[spec.name] and existing or missing,
+				native_spec(spec)
+			)
+		end
+		if #existing > 0 then
+			vim.pack.add(existing, { confirm = false, load = false })
+		end
+		-- Neovim's vim.pack.add shares one 120s timeout across all specs in a
+		-- single call. Batch missing clones so large repos never starve each other.
+		for i = 1, #missing, INSTALL_BATCH_SIZE do
+			local batch = {}
+			for j = i, math.min(i + INSTALL_BATCH_SIZE - 1, #missing) do
+				table.insert(batch, missing[j])
+			end
+			vim.pack.add(batch, { confirm = false, load = false })
+		end
 	end
 	local stale = {}
 	for _, plugin in ipairs(vim.pack.get(nil, { info = false })) do
@@ -233,6 +293,23 @@ function M.reconcile(opts)
 	end
 	if #stale > 0 then
 		vim.pack.del(stale)
+	end
+	if not offline then
+		-- Recover missing build artifacts when a prior install cloned a plugin
+		-- before another plugin in the batch timed out prior to PackChanged.
+		for _, spec in ipairs(catalog.plugins) do
+			local path = root .. spec.name
+			if not built_this_run[spec.name] and vim.fn.isdirectory(path) == 1 then
+				if
+					spec.build == "luasnip"
+					and not vim.uv.fs_stat(path .. "/deps/luasnip-jsregexp.so")
+				then
+					build_luasnip(path)
+				elseif spec.build == "blink" and not has_blink_binary(path) then
+					build_blink()
+				end
+			end
+		end
 	end
 	if not offline and declared["nvim-treesitter"] then
 		vim.cmd.packadd("nvim-treesitter")

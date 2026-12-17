@@ -58,12 +58,33 @@ local function check_pack()
 	end
 	pack.reconcile({ no_externals = true })
 	assert(downloads == 0 and not vim.uv.fs_stat(root))
+	-- A prior interrupted clone leaving only .git must be removed and re-cloned.
+	vim.fs.mkdir(root .. blink.name .. "/.git", { parents = true })
 	pack.reconcile({})
 	assert(require("nvim-treesitter").installed)
 	changed(ts.name, "update")
 	assert(require("nvim-treesitter").updated)
 	changed(blink.name, "update")
 	assert(downloads == 2 and not binaries.download)
+	-- Missing build artifact on an already-cloned checkout must be recovered.
+	vim.fs.mkdir(root .. blink.name .. "/.git", { parents = true })
+	vim.fs.mkdir(root .. blink.name .. "/lua", { parents = true })
+	vim.pack.add = function() end
+	local orig_system = vim.system
+	vim.system = function(cmd)
+		if cmd[1] == "git" and cmd[2] == "rev-parse" then
+			return {
+				wait = function()
+					return { code = 0, stdout = string.rep("a", 40), stderr = "" }
+				end,
+			}
+		end
+		return orig_system(cmd)
+	end
+	vim.fs.mkdir(root .. ts.name .. "/.git", { parents = true })
+	pack.reconcile({})
+	vim.system = orig_system
+	assert(downloads == 3 and not binaries.download)
 end
 
 local function check_redraw()
