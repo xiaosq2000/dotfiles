@@ -27,5 +27,6 @@
 .local/share/nvim/mason
 .local/share/nvim/lazy
 .config/nvim/lazy-lock.json
+.config/nvim/lua/config/pack_specs.lua
 .config/nvim/lua/core/herdr_nav.lua
 .config/nvim/lua/core/herdr_scrollback.lua

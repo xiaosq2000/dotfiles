@@ -106,7 +106,7 @@ enum Commands {
         args: Vec<String>,
     },
 
-    /// Upgrade managed toolchains locally (mise, pixi, fetch, sheldon, nvim)
+    /// Upgrade managed toolchains locally (mise, pixi, fetch, sheldon)
     Upgrade(upgrade::UpgradeArgs),
 
     /// Run repository pre-commit hooks and full test suite via `mise run check`
@@ -287,7 +287,6 @@ _dotfiles_dynamic_upgrade_layers() {
         'pixi:Global pixi environments'
         'fetch:Managed apps and fonts'
         'sheldon:Zsh plugins'
-        'nvim:Neovim plugins'
     )
     _describe -t layers 'upgrade layer' layers
 }
@@ -306,12 +305,12 @@ _dotfiles_dynamic_reconcile() {
         '--verbose:Print detailed output'
         '--no-sudo:Skip / system reconciliation'
         '--no-initramfs:Skip initramfs rebuild'
-        '--no-externals:Skip Fetch sync and plugin downloads for Neovim and Zotero'
+        '--no-externals:Skip Fetch sync and Zotero plugin downloads'
         '--no-prune:Do not prune dangling agent skill symlinks'
     )
     domains=(
         'secrets:Bitwarden age identity bootstrap'
-        'toolchain:pixi, mise, sheldon, nvim, and dotfiles-fetch'
+        'toolchain:pixi, mise, sheldon, and dotfiles-fetch'
         'skills:zotero-cli skill sync and shared ~/.agents/skills symlinks'
         'integrations:pnpm, herdr, source repo, and Zotero profile'
         'user-services:User systemd units, WG drop-in, and Alma live version'
@@ -649,7 +648,6 @@ mod tests {
         assert!(script.contains("'*::args:_dotfiles_dynamic_jail'"));
         assert!(script.contains(":TARGET:_dotfiles_dynamic_upgrade_targets"));
         assert!(script.contains(":LAYERS:_dotfiles_dynamic_upgrade_layers"));
-        assert!(script.contains("nvim:Neovim plugins"));
         assert!(script.contains("Omit to check all layers:_dotfiles_dynamic_upgrade_targets"));
         assert!(script.contains("dotfiles __complete upgrade-targets"));
         assert!(script.contains("--yes["));

@@ -9,6 +9,7 @@ local DIRECTIONS = {
 	{
 		lhs = "<C-h>",
 		vim = "h",
+		tmux = "-L",
 		herdr = "left",
 		kitty = "left",
 		desc = "Navigate left (split/pane/window)",
@@ -16,6 +17,7 @@ local DIRECTIONS = {
 	{
 		lhs = "<C-j>",
 		vim = "j",
+		tmux = "-D",
 		herdr = "down",
 		kitty = "bottom",
 		desc = "Navigate down (split/pane/window)",
@@ -23,6 +25,7 @@ local DIRECTIONS = {
 	{
 		lhs = "<C-k>",
 		vim = "k",
+		tmux = "-U",
 		herdr = "up",
 		kitty = "top",
 		desc = "Navigate up (split/pane/window)",
@@ -30,6 +33,7 @@ local DIRECTIONS = {
 	{
 		lhs = "<C-l>",
 		vim = "l",
+		tmux = "-R",
 		herdr = "right",
 		kitty = "right",
 		desc = "Navigate right (split/pane/window)",
@@ -127,8 +131,7 @@ local function navigate(dir)
 	end
 
 	if env.in_tmux then
-		local flags = { h = "-L", j = "-D", k = "-U", l = "-R" }
-		vim.system({ "tmux", "select-pane", flags[dir.vim] })
+		vim.system({ "tmux", "select-pane", dir.tmux })
 		return
 	end
 

@@ -1,12 +1,27 @@
+local env = require("core.env")
+
+local function implementation()
+	if env.can_mutate_runtime then
+		return "prefer_rust"
+	end
+	local dir = vim.fn.stdpath("data")
+		.. "/site/pack/core/opt/blink.cmp/target/release/"
+	for _, ext in ipairs({ "so", "dylib", "dll" }) do
+		if vim.uv.fs_stat(dir .. "libblink_cmp_fuzzy." .. ext) then
+			return "prefer_rust"
+		end
+	end
+	return vim.uv.fs_stat(dir .. "blink_cmp_fuzzy.dll") and "prefer_rust" or "lua"
+end
+
 return function(present)
 	local tex = present.vimtex
 		and present["cmp-vimtex"]
 		and present["blink.compat"]
 	require("blink.cmp").setup({
 		fuzzy = {
-			implementation = "prefer_rust",
-			-- Only the PackChanged hook may fetch binaries.
-			prebuilt_binaries = { download = false },
+			implementation = implementation(),
+			frecency = { enabled = env.can_persist_global_state },
 		},
 		keymap = {
 			preset = "default",

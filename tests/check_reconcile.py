@@ -3,9 +3,7 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-import re
 import shutil
 import subprocess
 import sys
@@ -332,136 +330,6 @@ def toolchain_fixture(home: Path, mise_bins: dict[str, str]) -> dict[str, str]:
     return {"HOME": str(home), "PATH": f"{pixi}/bin:{home}/other"}
 
 
-def test_nvim_reconcile() -> None:
-    with tempfile.TemporaryDirectory(prefix="dotfiles-nvim-reconcile-") as tmp:
-        home = Path(tmp)
-        env = toolchain_fixture(home, {"neovim": "nvim"})
-        env.update(GIT_ALLOW_PROTOCOL="file", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
-        bin_dir = home / ".pixi/bin"
-        (bin_dir / "mise").symlink_to("/bin/true")
-        shim = home / ".local/share/mise/shims/nvim"
-        cfg = home / ".config/dotfiles/reconcile.json"
-        manifest = json.loads(cfg.read_text())
-        manifest["nvim_plugins"] = ["demo"]
-
-        def digest(value: str) -> None:
-            manifest["digests"]["nvim_plugins"] = value
-            cfg.write_text(json.dumps(manifest))
-
-        def reconcile(*flags: str, error: str = "") -> dict:
-            res = run_rec(["--domain", "toolchain", "--json", *flags], env, check=False)
-            assert res.returncode == (1 if error else 0), res
-            payload = json.loads(res.stdout)
-            outcome = payload["domains"]["toolchain"]
-            outcome["actions"] = payload["actions"]
-            if error:
-                assert error in "\n".join(outcome["issues"]), outcome
-            return outcome
-
-        digest("first")
-        plan = reconcile("--dry-run")
-        assert "nvim pack reconcile (1 missing, 0 stale)" in plan["actions"], plan
-        missing = reconcile(error="nvim not found; retry after mise installs neovim")
-        assert "nvim_plugins" not in missing["state"]["digests"]
-        # Only Neovim's Git subprocesses need system utilities, not the resolver.
-        shim.write_text('#!/bin/sh\necho run >> "$HOME/nvim-calls"\nPATH="$PATH:/usr/bin:/bin" exec "$TEST_NVIM" "$@"\n')
-        shim.chmod(0o755)
-        reconcile(error="pack_specs.lua")
-        assert not (home / "nvim-calls").exists()
-
-        nvim = shutil.which("nvim")
-        if not nvim:
-            return
-        env["TEST_NVIM"] = nvim
-        git = shutil.which("git")
-        assert git
-        (bin_dir / "git").symlink_to(git)
-        # Borrow one existing revision as a disposable local plugin, without
-        # committing anything or allowing Git to contact an external remote.
-        origin = home / "origin.git"
-        subprocess.run(
-            [git, "clone", "--quiet", "--bare", "--depth=1", "--no-tags", ROOT.as_uri(), str(origin)],
-            env=env, check=True,
-        )
-        # CI may check out a detached HEAD. Give vim.pack a default branch.
-        subprocess.run([git, "-C", str(origin), "branch", "fixture", "HEAD"], env=env, check=True)
-        subprocess.run([git, "-C", str(origin), "symbolic-ref", "HEAD", "refs/heads/fixture"], env=env, check=True)
-        for name, script in {
-            "gh": 'test "$*" = "auth token" && echo fixture',
-            "make": (
-                'test "$DOTFILES_RECONCILE_ACTIVE" = 1 && test "$GITHUB_TOKEN" = fixture && '
-                'test "$*" = install_jsregexp && echo built > built'
-            ),
-        }.items():
-            stub = bin_dir / name
-            stub.write_text("#!/bin/sh\n" + script + "\n")
-            stub.chmod(0o755)
-
-        lua = home / ".config/nvim/lua"
-        (lua / "config").mkdir(parents=True)
-        (lua / "core").mkdir()
-        source = ROOT / "private_dot_config/nvim/lua"
-        for module in ("config/pack.lua", "core/env.lua"):
-            shutil.copyfile(source / module, lua / module)
-        specs = lua / "config/pack_specs.lua"
-        specs.write_text(
-            'return { plugins = { { name = "demo", build = "luasnip", src = "'
-            + origin.as_uri() + '" } } }\n'
-        )
-        opt = home / ".local/share/nvim/site/pack/core/opt"
-        lock = home / ".local/state/nvim/nvim-pack-lock.json"
-        calls = home / "nvim-calls"
-        first = reconcile()
-        assert first["state"]["digests"]["nvim_plugins"] == "first", first
-        assert (opt / "demo/built").is_file()
-        assert list(json.loads(lock.read_text())["plugins"]) == ["demo"]
-        assert not reconcile()["actions"]
-        assert calls.read_text().splitlines() == ["run"]
-
-        # Missing alone can wait. Drift plus an orphan needs an offline pass
-        # but must not consume the new digest or install the missing plugin.
-        (opt / "demo").rename(home / "aside")
-        assert not reconcile("--no-externals")["actions"]
-        assert calls.read_text().splitlines() == ["run"]
-        (home / "aside").rename(opt / "orphan")
-        digest("second")
-        offline = reconcile("--no-externals")
-        assert offline["state"]["digests"]["nvim_plugins"] == "first", offline
-        assert not (opt / "orphan").exists() and not (opt / "demo").exists()
-        assert not json.loads(lock.read_text())["plugins"]
-        assert reconcile()["state"]["digests"]["nvim_plugins"] == "second"
-        assert (opt / "demo/built").is_file()
-        digest("third")
-        assert reconcile("--no-externals")["state"]["digests"]["nvim_plugins"] == "third"
-        assert calls.read_text().splitlines() == ["run"] * 4
-
-        digest("failed")
-        shim.chmod(0o644)
-        assert reconcile(error="nvim not found")["state"]["digests"]["nvim_plugins"] == "third"
-        shim.chmod(0o755)
-        for body in (
-            'error("fixture failure")',
-            'vim.api.nvim_create_autocmd("PackChanged", {callback=function() error("fixture failure") end}); '
-            'vim.api.nvim_exec_autocmds("PackChanged", {})',
-        ):
-            (lua / "config/pack.lua").write_text("return {reconcile = function() " + body + " end}\n")
-            failed = reconcile(error="fixture failure")
-            assert "exit 1" in failed["issues"][0], failed
-            assert failed["state"]["digests"]["nvim_plugins"] == "third", failed
-
-        # Older Neovim (< 0.13) must fail before loading pack.lua with a clean upgrade hint.
-        shim.write_text(
-            '#!/bin/sh\n'
-            'PATH="$PATH:/usr/bin:/bin" exec "$TEST_NVIM" '
-            '--cmd "lua local o=vim.fn; vim.fn=setmetatable({has=function() return 0 end},{__index=o}); '
-            'vim.version=function() return {major=0,minor=12,patch=1} end" "$@"\n'
-        )
-        shim.chmod(0o755)
-        old = reconcile(error="Neovim >= 0.13 required (found 0.12.1); run `dotfiles upgrade neovim` then `dotfiles sync`")
-        assert "stack traceback" not in old["issues"][0], old
-        assert old["state"]["digests"]["nvim_plugins"] == "third", old
-
-
 def test_pixi_mise_order_and_chezmoi_handoff() -> None:
     for fresh in (False, True):
         with tempfile.TemporaryDirectory() as tmp:
@@ -487,7 +355,15 @@ def test_pixi_mise_order_and_chezmoi_handoff() -> None:
                 assert calls[0:2] == ["pixi global sync", "mise install"], calls
             else:
                 assert calls[0] == "mise install" and calls[-2:] == ["mise reshim", "pixi global sync"], calls
+            state_file = home / ".local/state/dotfiles/reconcile-state.json"
+            state = json.loads(state_file.read_text())
+            digests = state["domains"]["toolchain"]["state"]["digests"]
+            expected = dict(digests)
+            digests["nvim_plugins"] = "retired"
+            state_file.write_text(json.dumps(state))
             run_rec(["--domain", "toolchain", "--json"], env)
+            saved = json.loads(state_file.read_text())["domains"]["toolchain"]
+            assert saved["state"]["digests"] == expected, saved
             assert (home / "calls").read_text().splitlines() == calls, "second pass should be a no-op"
 
 
@@ -814,29 +690,10 @@ def test_system_tree_digest_in_reconcile_json() -> None:
             text=True,
         )
         parsed = json.loads(raw)
-        config_dir = ROOT / "private_dot_config/nvim/lua/config"
-        rendered = subprocess.check_output([
-            "chezmoi", "--source", str(ROOT), "--no-tty", "--override-data", json.dumps({"machine": machine}),
-            "execute-template", "--file", str(config_dir / "pack_specs.lua.tmpl"),
-        ])
-        names = re.findall(r'^\t\t\tname = "([^"]+)",', rendered.decode(), re.MULTILINE)
-        assert len(names) == 21 and names == sorted(set(names)), names
-        selected = "neovim" in parsed["selection"]["mise"]
-        assert parsed["nvim_plugins"] == (names if selected else []), machine
         catalog = parsed["upgrade_catalog"]
-        plugins = {t["id"]: t for t in catalog["targets"] if t["layer"] == "nvim"}
-        assert list(plugins) == parsed["nvim_plugins"], machine
-        keys = [f"nvim:{name}" for name in plugins]
-        assert catalog["groups"]["nvim"]["members"] == keys
-        assert catalog["groups"]["editor"]["members"] == (["mise:neovim", *keys] if selected else [])
-        if selected:
-            assert plugins["catppuccin"]["backend_id"] == "catppuccin/nvim"
-            assert plugins["rose-pine"]["requested"] == "HEAD"
-            assert plugins["nvim-treesitter"]["version_kind"] == "branch"
-            assert plugins["blink.cmp"]["version_kind"] == "semver"
-            assert all(t["kind"] == "nvim" and not t["aliases"] and t["description"] for t in plugins.values())
-            assert all(t["policy"] == ("track" if t["version_kind"] else "latest") for t in plugins.values())
-        assert parsed["digests"]["nvim_plugins"] == hashlib.sha256(rendered + (config_dir / "pack.lua").read_bytes()).hexdigest()
+        layers = {"mise", "pixi", "fetch", "sheldon"}
+        assert layers <= catalog["groups"].keys()
+        assert {t["layer"] for t in catalog["targets"]} <= layers
         sys_digest = parsed["digests"]["system_tree"]
         if expect_nonempty:
             assert len(sys_digest) == 64, (machine, sys_digest)
@@ -1138,7 +995,6 @@ def main() -> int:
     test_trigger_scoping_and_reentrancy()
     test_skills_zotero_cli_sync_and_cli_subcommand()
     test_pnpm_store_shadow_cleanup_and_legacy_markers()
-    test_nvim_reconcile()
     test_pixi_mise_order_and_chezmoi_handoff()
     test_failed_mise_defers_pixi_migrations()
     test_pixi_requires_independent_chezmoi()

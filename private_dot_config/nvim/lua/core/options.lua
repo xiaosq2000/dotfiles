@@ -87,19 +87,21 @@ vim.diagnostic.config({
 ---------------------------------- message ui ----------------------------------
 --------------------------------------------------------------------------------
 vim.opt.messagesopt:append({ "timeout:2500", "maxheight:35" })
-require("vim._core.ui2").enable({
-	msg = {
-		targets = {
-			default = "msg",
-			list_cmd = "pager",
-			shell_out = "pager",
-			shell_err = "pager",
-			verbose = "pager",
-			lua_error = "pager",
-			rpc_error = "pager",
+pcall(function()
+	require("vim._core.ui2").enable({
+		msg = {
+			targets = {
+				default = "msg",
+				list_cmd = "pager",
+				shell_out = "pager",
+				shell_err = "pager",
+				verbose = "pager",
+				lua_error = "pager",
+				rpc_error = "pager",
+			},
+			msg = { height = 0.25 },
+			dialog = { height = 0.45 },
+			pager = { height = 0.7 },
 		},
-		msg = { height = 0.25 },
-		dialog = { height = 0.45 },
-		pager = { height = 0.7 },
-	},
-})
+	})
+end)

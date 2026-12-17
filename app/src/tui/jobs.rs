@@ -4,11 +4,11 @@ use super::docs::{MachineDocAvailability, discover_machine_docs, discover_shared
 use crate::doctor::build_snapshot;
 use crate::herdr::{self, HerdrProbeUpdate};
 use crate::host::HostReport;
-use crate::infra::{home_dir, xdg_data_home};
+use crate::infra::home_dir;
 use crate::model::FullSnapshot;
 use crate::network::{self, MuxState, NetDevBytes, ProbeUpdate};
-use crate::upgrade::{Catalog, Layer, Options, Plan};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::upgrade::{Catalog, Options, Plan};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -17,7 +17,6 @@ use std::time::Duration;
 pub(super) struct Dashboard {
     state: FullSnapshot,
     catalog: Option<Catalog>,
-    installed_nvim: BTreeSet<String>,
     docs: BTreeMap<String, MachineDocAvailability>,
     shared: MachineDocAvailability,
 }
@@ -32,18 +31,9 @@ impl Dashboard {
             .flat_map(|data| &data.machines)
             .map(|(name, spec)| (name.clone(), discover_machine_docs(&home, name, &spec.docs)))
             .collect();
-        let catalog = Catalog::load().ok();
-        let opt = xdg_data_home(&home).join("nvim/site/pack/core/opt");
-        let installed_nvim = catalog
-            .iter()
-            .flat_map(|c| &c.targets)
-            .filter(|t| t.layer == Layer::Nvim && opt.join(&t.id).is_dir())
-            .map(|t| t.id.clone())
-            .collect();
         Self {
             state,
-            catalog,
-            installed_nvim,
+            catalog: Catalog::load().ok(),
             docs,
             shared: discover_shared_network_docs(&home),
         }
@@ -123,11 +113,7 @@ impl Jobs {
                 app.last_rate_at = None;
                 app.machine_docs = dashboard.docs;
                 app.shared_network_docs = dashboard.shared;
-                app.update_snapshot(
-                    dashboard.state,
-                    dashboard.catalog,
-                    &dashboard.installed_nvim,
-                );
+                app.update_snapshot(dashboard.state, dashboard.catalog);
                 if message.is_some() {
                     app.status_msg = message;
                 }
@@ -197,7 +183,7 @@ impl Jobs {
             app.request_upgrade_probe = false;
             app.upgrade_probe_in_flight = true;
             app.status_msg =
-                Some("Probing upstream updates (mise, pixi, fetch, sheldon, nvim)...".into());
+                Some("Probing upstream updates (mise, pixi, fetch, sheldon)...".into());
             self.upgrade = Some(spawn(probe_upgrade));
         }
         if app.tab == Tab::Machines
@@ -332,30 +318,6 @@ mod tests {
     }
 
     #[test]
-    fn nvim_rows_use_only_snapshot_presence() {
-        let mut app = App::new(build_bootstrap_snapshot());
-        let catalog = Catalog::parse(
-            r#"{"upgrade_catalog":{"schema_version":1,"groups":{},"targets":[
-            {"layer":"nvim","id":"demo","backend_id":"owner/demo","policy":"latest"}
-        ]}}"#,
-        )
-        .unwrap();
-        for installed in [false, true] {
-            let mut plugins = BTreeSet::new();
-            if installed {
-                plugins.insert("demo".into());
-            }
-            app.update_snapshot(build_bootstrap_snapshot(), Some(catalog.clone()), &plugins);
-            let row = app.toolchain_rows.iter().find(|r| r.id == "demo").unwrap();
-            assert_eq!(
-                (row.layer, row.category, row.ok),
-                ("nvim", "nvim", installed)
-            );
-            assert_eq!(row.status, if installed { "installed" } else { "missing" });
-        }
-    }
-
-    #[test]
     fn refresh_invalidates_already_queued_probes_and_document_reads() {
         let mut app = App::new(build_bootstrap_snapshot());
         app.initial_hydrating = true;
@@ -379,7 +341,6 @@ mod tests {
         let dashboard = Dashboard {
             state: build_bootstrap_snapshot(),
             catalog: None,
-            installed_nvim: BTreeSet::new(),
             docs: BTreeMap::new(),
             shared: MachineDocAvailability::NoSkillDocs,
         };

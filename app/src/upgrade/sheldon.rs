@@ -59,7 +59,7 @@ pub fn dirs(catalog: &Catalog) -> Dirs {
         .collect()
 }
 
-pub fn git(path: &Path, args: &[&str], timeout: u64) -> Result<String> {
+fn git(path: &Path, args: &[&str], timeout: u64) -> Result<String> {
     let mut cmd = runner::command("git", false);
     // An exported worktree must not redirect a catalog-owned checkout.
     cmd.env_remove("GIT_DIR")
@@ -79,7 +79,11 @@ pub fn git(path: &Path, args: &[&str], timeout: u64) -> Result<String> {
     runner::run(&mut cmd, timeout, false).checked()
 }
 
-pub(super) fn valid_sha(sha: &str) -> bool {
+pub(super) fn recent_log(path: &Path) -> Result<String> {
+    git(path, &["log", "--oneline", "-n", "12", "HEAD"], 5)
+}
+
+fn valid_sha(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64) && sha.bytes().all(|c| c.is_ascii_hexdigit())
 }
 

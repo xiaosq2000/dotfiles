@@ -1597,7 +1597,6 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                             "pixi" => p.info,
                             "fetch" => p.vcs,
                             "zsh" => p.ok,
-                            "nvim" => p.primary,
                             _ => p.accent,
                         };
                         let icon = if row.ok { app.glyphs.ok } else { app.glyphs.warn };

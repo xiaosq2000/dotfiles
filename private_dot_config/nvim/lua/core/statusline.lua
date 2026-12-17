@@ -43,6 +43,7 @@ local function colors()
 end
 colors()
 api.nvim_create_autocmd("ColorScheme", { group = group, callback = colors })
+local redraw_pending = false
 api.nvim_create_autocmd({
 	"Progress",
 	"RecordingEnter",
@@ -53,7 +54,14 @@ api.nvim_create_autocmd({
 }, {
 	group = group,
 	callback = function()
-		vim.schedule(vim.cmd.redrawstatus)
+		if redraw_pending then
+			return
+		end
+		redraw_pending = true
+		vim.schedule(function()
+			redraw_pending = false
+			vim.cmd.redrawstatus()
+		end)
 	end,
 })
 
@@ -99,7 +107,7 @@ local function render()
 		if ok and count.total and count.total > 0 then
 			table.insert(
 				parts,
-				literal(vim.fn.getreg("/"))
+				literal(vim.fn.strcharpart(vim.fn.strtrans(vim.fn.getreg("/")), 0, 32))
 					.. ("[%d/%d]"):format(count.current, count.total)
 			)
 		end

@@ -58,7 +58,7 @@ pub struct UpgradeArgs {
     #[arg(long = "now")]
     pub now: bool,
 
-    /// Limit to specific layers (comma-separated: mise,pixi,fetch,sheldon,nvim)
+    /// Limit to specific layers (comma-separated: mise,pixi,fetch,sheldon)
     #[arg(long = "only", value_name = "LAYERS")]
     pub only: Vec<String>,
 
@@ -573,7 +573,6 @@ fn picker_row(
         "mise" => p.accent,
         "pixi" => p.info,
         "fetch" => p.vcs,
-        "nvim" => p.primary,
         _ => p.ok,
     };
     let tag = match it.status.as_str() {
@@ -984,7 +983,7 @@ fn list_targets(catalog: &Catalog, json: bool) -> Result<i32> {
             .collect::<Vec<_>>();
         rows.sort_by_key(|t| &t.id);
         if json {
-            targets.insert(layer,rows.iter().map(|t|json!({"id":t.id,"backend_id":t.backend_id,"kind":t.kind,"policy":t.policy,"requested":t.requested,"version_kind":t.version_kind,"aliases":t.aliases,"description":t.description})).collect::<Vec<_>>());
+            targets.insert(layer,rows.iter().map(|t|json!({"id":t.id,"backend_id":t.backend_id,"kind":t.kind,"policy":t.policy,"requested":t.requested,"aliases":t.aliases,"description":t.description})).collect::<Vec<_>>());
         } else {
             println!("{layer}:");
             for row in rows {
