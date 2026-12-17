@@ -1,7 +1,7 @@
 local api = vim.api
 local group = api.nvim_create_augroup("user.dir", { clear = true })
-local up = "<Plug>(nvim-dir-up)"
-vim.keymap.set("n", "<localleader>-", up, { desc = "Open parent directory" })
+-- Global `-` is mapped to <C-x>, which makes dir.lua skip its default `-` map.
+-- Restore dir.lua's built-in `-` locally inside directory buffers.
 api.nvim_create_autocmd("FileType", {
 	group = group,
 	pattern = "directory",
@@ -9,7 +9,7 @@ api.nvim_create_autocmd("FileType", {
 		vim.keymap.set(
 			"n",
 			"-",
-			up,
+			"<Plug>(nvim-dir-up)",
 			{ buffer = ev.buf, desc = "Open parent directory" }
 		)
 	end,
