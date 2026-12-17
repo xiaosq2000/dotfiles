@@ -39,9 +39,27 @@ local function warn(message)
 	vim.notify(tostring(message), vim.log.levels.WARN)
 end
 
+local building = false
 local function built(result)
+	building = false
 	if result.code ~= 0 then
 		warn("LuaSnip jsregexp build failed: " .. (result.stderr or result.code))
+	end
+end
+
+local function build_luasnip(path)
+	if building or vim.fn.executable("make") ~= 1 then
+		return
+	end
+	local ok, err = pcall(
+		vim.system,
+		{ "make", "install_jsregexp" },
+		{ cwd = path },
+		vim.schedule_wrap(built)
+	)
+	building = ok
+	if not ok then
+		warn(err)
 	end
 end
 
@@ -54,12 +72,7 @@ vim.api.nvim_create_autocmd("PackChanged", {
 		end
 		local name, kind = data.spec.name, data.kind
 		if name == "LuaSnip" and (kind == "install" or kind == "update") then
-			local cmd = { "make", "install_jsregexp" }
-			local ok, err =
-				pcall(vim.system, cmd, { cwd = data.path }, vim.schedule_wrap(built))
-			if not ok then
-				warn(err)
-			end
+			build_luasnip(data.path)
 		elseif name == "nvim-treesitter" and kind == "update" then
 			if not data.active then
 				vim.cmd.packadd({ "nvim-treesitter", bang = true })
@@ -82,6 +95,87 @@ local function applicable(name)
 	return true
 end
 
+local function has_worktree(path)
+	if vim.fn.isdirectory(path) == 1 then
+		for name in vim.fs.dir(path) do
+			if name ~= ".git" then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function acquire(path)
+	local fd, err, code = vim.uv.fs_open(path, "wx", 384)
+	if code ~= "EEXIST" then
+		return fd, err
+	end
+	local busy = "Another nvim instance is installing plugins"
+	local reader = vim.uv.fs_open(path, "r", 0)
+	if not reader then
+		return nil, busy
+	end
+	local stat = vim.uv.fs_fstat(reader)
+	-- The winner may be between exclusive creation and writing its PID.
+	if stat and stat.size == 0 then
+		vim.uv.sleep(10)
+	end
+	local value = vim.uv.fs_read(reader, 32, 0)
+	vim.uv.fs_close(reader)
+	if not value then
+		return nil, busy
+	end
+	local pid = tonumber(value)
+	if pid and pid > 0 and pid <= 2147483647 and pid % 1 == 0 then
+		local alive, _, reason = vim.uv.kill(pid, 0)
+		if alive == 0 or reason == "EPERM" then
+			return nil, busy
+		end
+	end
+	-- Don't unlink a replacement lock while reclaiming a stale one.
+	local current = vim.uv.fs_stat(path)
+	if
+		not current
+		or not stat
+		or current.ino ~= stat.ino
+		or not vim.uv.fs_unlink(path)
+	then
+		return nil, busy
+	end
+	return vim.uv.fs_open(path, "wx", 384), busy
+end
+
+local function add(active_specs)
+	local missing = vim.tbl_filter(function(spec)
+		return not has_worktree(root .. spec.name)
+	end, active_specs)
+	if #missing == 0 then
+		return pcall(vim.pack.add, active_specs)
+	end
+
+	local state = vim.fn.stdpath("state")
+	vim.fn.mkdir(state, "p")
+	local lock = state .. "/nvim-pack-install.lock"
+	local fd, err = acquire(lock)
+	if not fd then
+		return nil, err
+	end
+	local ok, failure = pcall(function()
+		assert(vim.uv.fs_write(fd, tostring(vim.fn.getpid()), 0))
+		for _, spec in ipairs(missing) do
+			local path = root .. spec.name
+			if vim.fn.isdirectory(path) == 1 and not has_worktree(path) then
+				vim.fs.rm(path, { recursive = true, force = true })
+			end
+		end
+		vim.pack.add(active_specs)
+	end)
+	vim.uv.fs_close(fd)
+	vim.uv.fs_unlink(lock)
+	return ok, failure
+end
+
 function M.setup()
 	local host = env.can_mutate_runtime and not env.scrollback_pager
 	if not env.can_mutate_runtime then
@@ -102,12 +196,15 @@ function M.setup()
 	end
 
 	local loaded
+	local offline = not host
 	if host then
-		local ok, err = pcall(vim.pack.add, active_specs)
+		local ok, err = add(active_specs)
 		if not ok then
 			vim.schedule_wrap(warn)(err)
-			-- An early install error can leave checkouts off runtimepath.
-			loaded = vim.opt.rtp:get()
+			offline = ok == nil
+			if not offline then
+				loaded = vim.opt.rtp:get()
+			end
 		end
 	end
 
@@ -116,7 +213,7 @@ function M.setup()
 		local name = spec.name
 		local path = root .. name
 		if
-			vim.fn.isdirectory(path) == 0
+			not has_worktree(path)
 			or (loaded and not vim.tbl_contains(loaded, path))
 		then
 			if not host then
@@ -130,12 +227,12 @@ function M.setup()
 			and not (present["blink.cmp"] and present["blink.compat"])
 		then
 			-- Native add may already have queued its after/plugin script.
-			if host then
+			if not offline then
 				vim.opt.rtp:remove(path .. "/after")
 			end
 		else
-			if not host then
-				vim.cmd.packadd({ name, bang = vim.v.vim_did_init == 0 })
+			if offline then
+				vim.cmd.packadd({ name, bang = host or vim.v.vim_did_init == 0 })
 			end
 			present[name] = true
 		end
@@ -158,6 +255,12 @@ function M.setup()
 	end
 
 	if present.LuaSnip then
+		if
+			not offline
+			and not vim.uv.fs_stat(root .. "LuaSnip/deps/luasnip-jsregexp.so")
+		then
+			build_luasnip(root .. "LuaSnip")
+		end
 		require("plugins.lsp.luasnip")
 	end
 	if present["blink.cmp"] then

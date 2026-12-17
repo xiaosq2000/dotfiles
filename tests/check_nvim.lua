@@ -4,6 +4,89 @@ vim.opt.rtp:prepend(vim.fn.getcwd() .. "/private_dot_config/nvim")
 local root = vim.fn.stdpath("data") .. "/site/pack/core/opt/"
 assert(root:find("dotfiles-nvim-", 1, true) and not vim.uv.fs_stat(root))
 
+local function check_native_install()
+	local base = vim.fn.stdpath("data")
+	local repo = base .. "/fixture.git"
+	local function git(...)
+		local result = vim.system({ "git", "-C", base, ... }):wait()
+		assert(result.code == 0, result.stderr)
+	end
+	vim.fn.mkdir(base, "p")
+	git("init", "--bare", repo)
+	git("init", "seed")
+	vim.fn.writefile({ "installed" }, base .. "/seed/README")
+	git("-C", "seed", "add", "README")
+	git(
+		"-C",
+		"seed",
+		"-c",
+		"user.name=Test",
+		"-c",
+		"user.email=test@example.invalid",
+		"commit",
+		"--no-gpg-sign",
+		"-m",
+		"fixture"
+	)
+	git("-C", "seed", "push", repo, "HEAD")
+
+	local lock = vim.fn.stdpath("state") .. "/nvim-pack-install.lock"
+	vim.fn.mkdir(vim.fn.stdpath("state"), "p")
+	local partial = root .. "partial"
+	vim.fn.mkdir(partial .. "/.git", "p")
+	vim.fn.writefile({ "stale" }, partial .. "/.git/sentinel")
+	package.loaded["config.theme"] = {
+		active = { plugin = "unused" },
+		plugins = {
+			{ name = "fresh", src = "file://" .. repo },
+			{ name = "partial", src = "file://" .. repo },
+		},
+	}
+	local pack = require("config.pack")
+	local add, notify = vim.pack.add, vim.notify
+	local calls, warnings = 0, {}
+	vim.notify = function(msg, level)
+		if level == vim.log.levels.WARN then
+			table.insert(warnings, msg)
+		end
+	end
+	-- Keep the real installer and lockfile, but give it only local sources.
+	vim.pack.add = function(specs)
+		calls = calls + 1
+		assert(tonumber(vim.fn.readfile(lock)[1]) == vim.fn.getpid())
+		assert(not vim.uv.fs_stat(partial))
+		local echo = api.nvim_echo
+		api.nvim_echo = function(chunks, history, opts)
+			if not opts or opts.source ~= "vim.pack" then
+				return echo(chunks, history, opts)
+			end
+		end
+		add({ specs[1], specs[2] }, { confirm = false })
+		vim.schedule(function()
+			api.nvim_echo = echo
+		end)
+	end
+	vim.fn.writefile({ tostring(vim.fn.getpid()) }, lock)
+	pack.setup()
+	assert(vim.wait(200, function()
+		return #warnings > 0
+	end))
+	assert(
+		warnings[1] == "Another nvim instance is installing plugins" and calls == 0
+	)
+	assert(vim.uv.fs_stat(partial .. "/.git/sentinel") and vim.uv.fs_stat(lock))
+	assert(not vim.o.rtp:find(partial, 1, true))
+	vim.fn.writefile({ "2147483647" }, lock)
+	pack.setup()
+	assert(calls == 1 and not vim.uv.fs_stat(lock))
+	for _, name in ipairs({ "fresh", "partial" }) do
+		assert(vim.uv.fs_stat(root .. name .. "/README"), vim.inspect(warnings))
+		assert(vim.uv.fs_stat(root .. name .. "/.git/HEAD"))
+	end
+	vim.pack.add, vim.notify = add, notify
+	package.loaded["config.pack"] = nil
+end
+
 local function check_pack()
 	local env = require("core.env")
 	local original = { vim.pack, vim.cmd.packadd, vim.system, vim.notify }
@@ -43,6 +126,7 @@ local function check_pack()
 			if mode == "install" then
 				for _, name in ipairs({ "blink.cmp", "blink.compat", "cmp-vimtex" }) do
 					vim.fn.mkdir(root .. name, "p")
+					vim.fn.writefile({ "fixture" }, root .. name .. "/README")
 				end
 			end
 		end,
@@ -101,9 +185,12 @@ local function check_pack()
 		})
 	end
 	changed("LuaSnip", "install")
+	assert(vim.wait(200, function()
+		return #warnings == 2
+	end))
 	changed("LuaSnip", "update")
 	changed("nvim-treesitter", "install", false)
-	assert(builds == 0 and updates == 0)
+	assert(builds == 1 and updates == 0)
 	assert(vim.wait(200, function()
 		return #warnings == 3
 	end))
@@ -121,6 +208,7 @@ local function check_pack()
 	assert(#loaded == 1)
 
 	env.can_mutate_runtime = false
+	assert(vim.uv.fs_unlink(root .. "blink.compat/README"))
 	assert(vim.uv.fs_rmdir(root .. "blink.compat"))
 	loaded = {}
 	pack.setup()
@@ -135,7 +223,136 @@ local function check_pack()
 	)
 	assert(warnings[4] == "Missing Neovim plugins; open nvim interactively once")
 	env.can_mutate_runtime = true
+	mode = "cancel"
+	package.loaded["plugins.lsp.luasnip"] = true
+	vim.fn.mkdir(root .. "LuaSnip", "p")
+	vim.fn.writefile({ "fixture" }, root .. "LuaSnip/README")
+	pack.setup()
+	assert(vim.wait(200, function()
+		return #warnings == 5
+	end) and builds == 3)
 	vim.pack, vim.cmd.packadd, vim.system, vim.notify = unpack(original)
+end
+
+local function check_codespell()
+	local executable, system, defer = vim.fn.executable, vim.system, vim.defer_fn
+	vim.fn.executable = function()
+		return 1
+	end
+	local parse = require("core.codespell").parse
+	vim.fn.executable = executable
+	local lines = {
+		"Tehran has teh best teh",
+		"foo-teh teh",
+		"你好teh teh",
+		"teh's teh",
+		"teh。",
+	}
+	local output = {}
+	for _, row in ipairs({ 1, 1, 2, 3, 4, 5 }) do
+		table.insert(output, row .. ": teh ==> the")
+	end
+	local diagnostics = parse(table.concat(output, "\n"), lines)
+	assert(#diagnostics == 6)
+	for i, col in ipairs({ 11, 20, 8, 10, 6, 0 }) do
+		local d = diagnostics[i]
+		assert(
+			d.lnum == math.max(i - 2, 0) and d.col == col and d.end_col == col + 3,
+			vim.inspect(d)
+		)
+	end
+	local timer, calls = nil, 0
+	vim.defer_fn = function(cb)
+		timer = cb
+		return {
+			close = function() end,
+			is_closing = function()
+				return false
+			end,
+		}
+	end
+	vim.system = function()
+		calls = calls + 1
+		error("spawn failed")
+	end
+	vim.bo.filetype = "markdown"
+	local cancelled = timer
+	vim.bo.filetype = "lua"
+	cancelled()
+	vim.bo.filetype = "text"
+	cancelled()
+	assert(calls == 0)
+	timer()
+	assert(calls == 1)
+	vim.bo.filetype = ""
+	vim.system, vim.defer_fn = system, defer
+end
+
+local function check_treesitter()
+	local ts = vim.treesitter
+	local get, stop, add = ts.query.get, ts.stop, ts.language.add
+	local notify, once, exec = vim.notify, vim.notify_once, vim.fn.executable
+	local cleared, stopped, warnings, missing = 0, 0, 0, 0
+	local forced, finish
+	vim.fn.executable = function()
+		return 1
+	end
+	vim.notify = function(_, level)
+		if level == vim.log.levels.WARN then
+			warnings = warnings + 1
+		end
+	end
+	vim.notify_once = function()
+		missing = missing + 1
+	end
+	ts.query.get = {
+		clear = function()
+			cleared = cleared + 1
+		end,
+	}
+	ts.stop = function()
+		stopped = stopped + 1
+	end
+	ts.language.add = function()
+		return false
+	end
+	package.loaded["nvim-treesitter.parsers"] = { python = { tier = 1 } }
+	package.loaded["nvim-treesitter.config"] = {
+		get_installed = function(kind)
+			return kind == "queries" and { "python" } or {}
+		end,
+	}
+	package.loaded["nvim-treesitter"] = {
+		install = function(langs, opts)
+			if not opts then
+				error("synchronous failure")
+			end
+			forced = opts.force and vim.deep_equal(langs, { "python" })
+			return {
+				await = function(_, cb)
+					finish = cb
+				end,
+			}
+		end,
+	}
+	require("plugins.lsp.treesitter")
+	vim.bo.filetype = "python"
+	assert(vim.wait(200, function()
+		return finish ~= nil
+	end))
+	assert(forced and warnings == 1 and cleared == 0 and missing == 0)
+	finish(nil, false)
+	assert(vim.wait(200, function()
+		return cleared == 1
+	end))
+	assert(missing == 1 and warnings == 2)
+	vim.bo.indentexpr = "v:lua.require'nvim-treesitter'.indentexpr()"
+	vim.bo.filetype = "tex"
+	assert(stopped == 1 and vim.bo.indentexpr == "")
+	vim.bo.filetype = ""
+	api.nvim_del_augroup_by_name("nvim-treesitter-start")
+	ts.query.get, ts.stop, ts.language.add = get, stop, add
+	vim.notify, vim.notify_once, vim.fn.executable = notify, once, exec
 end
 
 local function check_statusline()
@@ -192,7 +409,10 @@ end
 
 vim.defer_fn(function()
 	vim.cmd("cquit")
-end, 3000)
+end, 6000)
+check_native_install()
 check_pack()
+check_codespell()
+check_treesitter()
 check_statusline()
 check_redraw()

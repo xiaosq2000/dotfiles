@@ -43,6 +43,70 @@ return {
 
 with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     base = Path(tmp)
+    # Exercise the version gate independently of bwrap, using real Git and files.
+    if shutil.which("nvim"):
+        blink = base / "data/nvim/site/pack/core/opt/blink.cmp"
+        blink.mkdir(parents=True)
+        for args in (
+            ["init", "-q"],
+            ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "commit", "--allow-empty", "--no-gpg-sign", "-qm", "fixture"],
+            ["tag", "v1.0.0"],
+        ):
+            subprocess.run(["git", *args], cwd=blink, check=True)
+        matrix = base / "blink.lua"
+        matrix.write_text("""
+vim.opt.rtp:prepend("private_dot_config/nvim")
+local env = require("core.env")
+assert(not env.can_mutate_runtime)
+local fuzzy
+package.loaded["blink.cmp"] = { setup = function(opts) fuzzy = opts.fuzzy end }
+local setup = require("plugins.lsp.blink-cmp")
+local function expect(implementation)
+  setup({})
+  assert(fuzzy.implementation == implementation, fuzzy.implementation)
+end
+local plugin = vim.fn.stdpath("data") .. "/site/pack/core/opt/blink.cmp"
+local dir = plugin .. "/target/release/"
+vim.fn.mkdir(dir, "p")
+local so, marker = dir .. "libblink_cmp_fuzzy.so", dir .. "version"
+local sha = vim.system({"git", "-C", plugin, "rev-parse", "HEAD"}):wait().stdout:sub(1, 40)
+local function write(path, value)
+  assert(vim.fn.writefile({value}, path, "b") == 0)
+end
+local stale = string.rep("0", 40)
+write(marker, stale)
+expect("lua")
+assert(vim.fn.readfile(marker)[1] == stale)
+env.can_mutate_runtime = true
+expect("prefer_rust")
+assert(not vim.uv.fs_stat(marker))
+env.can_mutate_runtime = false
+write(so, "binary")
+expect("prefer_rust")
+write(marker, stale)
+expect("lua")
+assert(vim.fn.readfile(marker)[1] == stale)
+write(marker, sha)
+expect("prefer_rust")
+write(marker, "v1.0.0")
+expect("lua")
+if vim.fn.executable("sha256sum") == 1 then
+  write(so .. ".sha256", vim.fn.sha256("wrong"))
+  expect("lua")
+end
+write(so .. ".sha256", vim.fn.sha256("binary") .. "  binary")
+expect("prefer_rust")
+write(marker, "v0.1.0")
+expect("lua")
+assert(vim.fn.readfile(marker)[1] == "v0.1.0")
+""")
+        subprocess.run(
+            ["nvim", "-i", "NONE", "-l", str(matrix)], cwd=ROOT, check=True,
+            env={**os.environ, "DOTFILES_AGENT_JAIL": "1", "NVIM_APPNAME": "nvim",
+                 **{f"XDG_{key}_HOME": str(base / key.lower()) for key in ("CONFIG", "DATA", "STATE", "CACHE")}},
+        )
+
     home = base / "home"
     ws = home / "work"
     (ws / ".git/hooks").mkdir(parents=True)
@@ -1397,6 +1461,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
         opt = ro_nvim_data / "site/pack/core/opt"
         for plugin in ("dooing", "vim-suda", "friendly-snippets"):
             (opt / plugin).mkdir(parents=True)
+            (opt / plugin / "README").write_text("fixture")
         theme = opt / "catppuccin/lua"
         theme.mkdir(parents=True)
         (theme / "catppuccin.lua").write_text(
@@ -1449,15 +1514,6 @@ package.loaded["blink.cmp"] = {{ setup = function(opts) fuzzy = opts.fuzzy end }
 local setup = require("plugins.lsp.blink-cmp")
 setup({{}})
 assert(fuzzy.implementation == "lua" and fuzzy.frecency.enabled == false)
-local stat = vim.uv.fs_stat
-local so = vim.fn.stdpath("data") .. "/site/pack/core/opt/blink.cmp/target/release/libblink_cmp_fuzzy.so"
-vim.uv.fs_stat = function(path, ...)
-  if path == so then return {{type = "file"}} end
-  return stat(path, ...)
-end
-setup({{}})
-vim.uv.fs_stat = stat
-assert(fuzzy.implementation == "prefer_rust" and fuzzy.frecency.enabled == false)
 assert(calls == 0)
 """,
                 encoding="utf-8",

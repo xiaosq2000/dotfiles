@@ -87,8 +87,9 @@ vim.diagnostic.config({
 ---------------------------------- message ui ----------------------------------
 --------------------------------------------------------------------------------
 vim.opt.messagesopt:append({ "timeout:2500", "maxheight:35" })
-pcall(function()
-	require("vim._core.ui2").enable({
+local ok, ui2 = pcall(require, "vim._core.ui2")
+if ok then
+	local enabled, err = pcall(ui2.enable, {
 		msg = {
 			targets = {
 				default = "msg",
@@ -104,4 +105,9 @@ pcall(function()
 			pager = { height = 0.7 },
 		},
 	})
-end)
+	if not enabled then
+		vim.schedule(function()
+			vim.notify_once("ui2: " .. tostring(err), vim.log.levels.WARN)
+		end)
+	end
+end

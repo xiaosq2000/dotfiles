@@ -6,7 +6,7 @@ if vim.fn.has("nvim-0.13") == 0 then
 	return
 end
 
-vim.loader.enable()
+pcall(vim.loader.enable)
 require("core.options")
 require("core.keymaps")
 require("core.autocmds")

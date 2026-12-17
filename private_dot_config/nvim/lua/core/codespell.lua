@@ -1,11 +1,36 @@
-if vim.fn.executable("codespell") == 0 then
-	return
-end
-
 local ns = vim.api.nvim_create_namespace("user.codespell")
 local group = vim.api.nvim_create_augroup("user.codespell", { clear = true })
 local prose = { gitcommit = true, markdown = true, tex = true, text = true }
-local pending, running = {}, {}
+local pending, running, gen = {}, {}, {}
+
+-- charclass separates punctuation (1) and emoji (3) from word scripts.
+local function word(line, i)
+	if i < 1 or i > #line then
+		return false
+	end
+	i = i + vim.str_utf_start(line, i)
+	local char = line:sub(i, i + vim.str_utf_end(line, i))
+	local class = vim.fn.charclass(char)
+	return class == 2
+		or class > 3
+		or char == "_"
+		or char == "-"
+		or char == "'"
+		or char == "’"
+end
+
+local function locate(line, typo, from)
+	while true do
+		local first, last = line:find(typo, from, true)
+		if not first then
+			return
+		end
+		if not word(line, first - 1) and not word(line, last + 1) then
+			return first, last
+		end
+		from = last + 1
+	end
+end
 
 local function parse(output, lines)
 	local diagnostics, cursors, folded = {}, {}, {}
@@ -14,12 +39,8 @@ local function parse(output, lines)
 		local row = tonumber(n)
 		local line = lines[row]
 		if line then
-			local pattern = "%f[%w_]" .. vim.pesc(typo:lower()) .. "%f[^%w_]"
 			folded[row] = folded[row] or line:lower()
-			local first, last = folded[row]:find(pattern, cursors[row] or 1)
-			if not first then
-				first, last = folded[row]:find(typo:lower(), cursors[row] or 1, true)
-			end
+			local first, last = locate(folded[row], typo:lower(), cursors[row] or 1)
 			if first then
 				cursors[row] = last + 1
 				table.insert(diagnostics, {
@@ -36,8 +57,24 @@ local function parse(output, lines)
 	return diagnostics
 end
 
+if vim.fn.executable("codespell") == 0 then
+	return { parse = parse }
+end
+
+local function eligible(buf)
+	local count = vim.api.nvim_buf_line_count(buf)
+	return prose[vim.bo[buf].filetype]
+		and vim.bo[buf].buftype == ""
+		and count <= 5000
+		and vim.api.nvim_buf_get_offset(buf, count) <= 512 * 1024
+end
+
 local function check(buf)
 	if not vim.api.nvim_buf_is_loaded(buf) then
+		return
+	end
+	if not eligible(buf) then
+		vim.diagnostic.reset(ns, buf)
 		return
 	end
 	local tick = vim.api.nvim_buf_get_changedtick(buf)
@@ -50,8 +87,9 @@ local function check(buf)
 			opts.cwd = dir
 		end
 	end
-	local proc
-	proc = vim.system(
+	local ok, proc
+	ok, proc = pcall(
+		vim.system,
 		{ "codespell", "-d", "--stdin-single-line", "-" },
 		opts,
 		vim.schedule_wrap(function(result)
@@ -72,44 +110,55 @@ local function check(buf)
 			end
 		end)
 	)
-	running[buf] = proc
+	if ok then
+		running[buf] = proc
+	else
+		vim.diagnostic.reset(ns, buf)
+	end
 end
 
-vim.api.nvim_create_autocmd(
-	{ "FileType", "TextChanged", "TextChangedI", "BufWritePost", "BufUnload" },
-	{
-		group = group,
-		callback = function(ev)
-			local buf = ev.buf
-			if pending[buf] then
+vim.api.nvim_create_autocmd({
+	"FileType",
+	"TextChanged",
+	"TextChangedI",
+	"BufWritePost",
+	"BufUnload",
+	"BufWipeout",
+}, {
+	group = group,
+	callback = function(ev)
+		local buf = ev.buf
+		local expected = (gen[buf] or 0) + 1
+		gen[buf] = expected
+		if pending[buf] then
+			if not pending[buf]:is_closing() then
 				pending[buf]:close()
-				pending[buf] = nil
 			end
-			local proc = running[buf]
-			if proc then
-				running[buf] = nil
-				pcall(proc.kill, proc, 15)
-			end
-			if ev.event == "BufUnload" then
+			pending[buf] = nil
+		end
+		local proc = running[buf]
+		if proc then
+			running[buf] = nil
+			pcall(proc.kill, proc, 15)
+		end
+		if ev.event == "BufWipeout" then
+			gen[buf] = nil
+			return
+		end
+		if ev.event == "BufUnload" then
+			return
+		end
+		if not eligible(buf) then
+			vim.diagnostic.reset(ns, buf)
+			return
+		end
+		pending[buf] = vim.defer_fn(function()
+			if gen[buf] ~= expected then
 				return
 			end
-			if not prose[vim.bo[buf].filetype] or vim.bo[buf].buftype ~= "" then
-				if ev.event == "FileType" then
-					vim.diagnostic.reset(ns, buf)
-				end
-				return
-			end
-			local count = vim.api.nvim_buf_line_count(buf)
-			if
-				count > 5000 or vim.api.nvim_buf_get_offset(buf, count) > 512 * 1024
-			then
-				vim.diagnostic.reset(ns, buf)
-				return
-			end
-			pending[buf] = vim.defer_fn(function()
-				pending[buf] = nil
-				check(buf)
-			end, 350)
-		end,
-	}
-)
+			pending[buf] = nil
+			check(buf)
+		end, 350)
+	end,
+})
+return { parse = parse }

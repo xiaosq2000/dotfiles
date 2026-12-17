@@ -27,6 +27,7 @@ local ensure_installed = {
 -- syntax, indent and folding clash with tree-sitter's.
 local disabled = {
 	latex = true,
+	tex = true,
 }
 
 local treesitter = require("nvim-treesitter")
@@ -47,7 +48,14 @@ local function start(buf, only)
 	end
 
 	local lang = vim.treesitter.language.get_lang(filetype)
-	if not lang or disabled[lang] or (only and not only[lang]) then
+	if disabled[lang] then
+		vim.treesitter.stop(buf)
+		if vim.bo[buf].indentexpr == ts_indentexpr then
+			vim.bo[buf].indentexpr = ""
+		end
+		return
+	end
+	if not lang or (only and not only[lang]) then
 		return
 	end
 
@@ -88,30 +96,63 @@ if not require("core.env").can_mutate_runtime then
 	return
 end
 
-local installed = require("nvim-treesitter.config").get_installed("parsers")
-local missing = vim.tbl_filter(function(lang)
-	return not vim.tbl_contains(installed, lang)
-end, ensure_installed)
+local config = require("nvim-treesitter.config")
+local parsers = config.get_installed("parsers")
+local queries = config.get_installed("queries")
+local missing, broken = {}, {}
+for _, lang in ipairs(ensure_installed) do
+	local parser = vim.tbl_contains(parsers, lang)
+	local query = vim.tbl_contains(queries, lang)
+	if not (parser and query) then
+		table.insert((parser or query) and broken or missing, lang)
+		installing[lang] = true
+	end
+end
 if
-	#missing == 0
+	not next(installing)
 	or vim.fn.executable("tree-sitter") ~= 1
 	or vim.fn.executable("curl") ~= 1
 then
+	installing = {}
 	return
 end
 
-for _, lang in ipairs(missing) do
-	installing[lang] = true
-end
 local function on_complete()
 	local requested = installing
 	installing = {}
+	pcall(vim.treesitter.query.get.clear, vim.treesitter.query.get)
 	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
 		if vim.api.nvim_buf_is_loaded(buf) then
-			start(buf, requested)
+			pcall(start, buf, requested)
 		end
 	end
 end
+
 vim.schedule(function()
-	treesitter.install(missing):await(vim.schedule_wrap(on_complete))
+	local remaining = (#missing > 0 and 1 or 0) + (#broken > 0 and 1 or 0)
+	local function done(err, ok)
+		remaining = remaining - 1
+		if remaining == 0 then
+			on_complete()
+		end
+		if err or ok == false then
+			vim.notify(
+				"Tree-sitter install failed: " .. tostring(err or "check :messages"),
+				vim.log.levels.WARN
+			)
+		end
+	end
+	local function install(langs, opts)
+		if #langs == 0 then
+			return
+		end
+		local ok, err = pcall(function()
+			treesitter.install(langs, opts):await(vim.schedule_wrap(done))
+		end)
+		if not ok then
+			done(err)
+		end
+	end
+	install(missing)
+	install(broken, { force = true })
 end)
