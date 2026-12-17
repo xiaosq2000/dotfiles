@@ -1,22 +1,13 @@
--- auto-complete
-return {
-	"saghen/blink.cmp",
-	cond = not require("core.env").scrollback_pager,
-	dependencies = {
-		{ "rafamadriz/friendly-snippets" },
-		"L3MON4D3/LuaSnip",
-		{
-			"micangl/cmp-vimtex",
-			dependencies = { "saghen/blink.compat", version = "*" },
+return function(present)
+	local tex = present.vimtex
+		and present["cmp-vimtex"]
+		and present["blink.compat"]
+	require("blink.cmp").setup({
+		fuzzy = {
+			implementation = "prefer_rust",
+			-- Only the PackChanged hook may fetch binaries.
+			prebuilt_binaries = { download = false },
 		},
-	},
-
-	-- A release tag, because releases ship the prebuilt fuzzy matcher.
-	version = "1.*",
-
-	---@module 'blink.cmp'
-	---@type blink.cmp.Config
-	opts = {
 		keymap = {
 			preset = "default",
 		},
@@ -48,14 +39,14 @@ return {
 		},
 
 		snippets = {
-			preset = "luasnip",
+			preset = present.LuaSnip and "luasnip" or "default",
 		},
 		sources = {
 			default = { "lsp", "path", "snippets", "buffer" },
-			per_filetype = {
+			per_filetype = tex and {
 				tex = { inherit_defaults = true, "vimtex" },
 				plaintex = { inherit_defaults = true, "vimtex" },
-			},
+			} or {},
 			providers = {
 				path = {
 					opts = {
@@ -69,6 +60,5 @@ return {
 				},
 			},
 		},
-	},
-	opts_extend = { "sources.default" },
-}
+	})
+end

@@ -129,13 +129,12 @@ with tempfile.TemporaryDirectory(prefix="herdr-theme-") as temporary:
         # Rendered Neovim colorscheme must enable catppuccin term_colors so ANSI 16
         # scrollback spans never fall back to a stale palette.
         cs_rendered = subprocess.check_output(
-            command + ["execute-template", "--file", str(ROOT / "private_dot_config/nvim/lua/plugins/ui/colorscheme.lua.tmpl")],
+            command + ["execute-template", "--file", str(ROOT / "private_dot_config/nvim/lua/config/pack_specs.lua.tmpl")],
             text=True,
         )
-        if variant.startswith("catppuccin-"):
-            assert 'require("catppuccin").setup({ term_colors = true })' in cs_rendered, (variant, cs_rendered)
-        else:
-            assert "opts = { term_colors = true }" in cs_rendered, (variant, cs_rendered)
+        term_colors = "true" if variant.startswith("catppuccin-") else "false"
+        assert f"term_colors = {term_colors}" in cs_rendered, (variant, cs_rendered)
+        assert cs_rendered.count('src = "https://github.com/') == 21, cs_rendered
 
     script = subprocess.check_output(command + ["execute-template", "--file",
         str(ROOT / "private_dot_config/herdr/modify_config.toml.tmpl")], text=True)

@@ -28,7 +28,9 @@ RECONCILE = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"
 
 FORBIDDEN_MANAGED_PREFIXES = (
     ".terminfo",
-    ".config/nvim/lazy-lock.json",
+    # lazy-lock.json is a removal target, not a deployed lockfile.
+    ".config/nvim/nvim-pack-lock.json",
+    ".local/state/nvim/nvim-pack-lock.json",
     ".config/mise/mise.lock",
     ".pixi/envs",
     ".local/opt/dotfiles",

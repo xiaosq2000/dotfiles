@@ -69,7 +69,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", help="Emit JSON summary")
     parser.add_argument("--no-sudo", action="store_true", help="Skip / system reconciliation")
     parser.add_argument("--no-initramfs", action="store_true", help="Skip initramfs rebuild")
-    parser.add_argument("--no-externals", action="store_true", help="Skip Fetch sync and Zotero plugin downloads")
+    parser.add_argument("--no-externals", action="store_true", help="Skip Fetch sync and plugin downloads for Neovim and Zotero")
     parser.add_argument("--prune", action="store_true", default=True, help="Prune dangling agent skill symlinks")
     parser.add_argument("--no-prune", dest="prune", action="store_false", help="Do not prune dangling agent skill symlinks")
     return parser
@@ -108,9 +108,9 @@ def _plan_domains(ctx: ReconcileContext, explicit_domains: list[str] | None) -> 
         return [("user-services", {"alma"})]
 
     if ctx.trigger == "upgrade":
-        # Reconcile downstream derived state after upgrade layers finish.
+        # Sheldon and nvim refresh their own locks; only route downstream work here.
         plan: list[tuple[str, set[str] | None]] = []
-        layers = ctx.layers or {"mise", "pixi", "fetch", "sheldon"}
+        layers = ctx.layers or {"mise", "pixi", "fetch", "sheldon", "nvim"}
         if "mise" in layers:
             plan.append(("skills", None))
             plan.append(("integrations", {"pnpm", "herdr"}))

@@ -21,5 +21,4 @@ ignores `waypipe` SSH helpers. Layer remote LaTeX PDF preview on top:
   force `GDK_BACKEND=x11` under SSH only when `WAYLAND_DISPLAY` is unset
   (keeping native Wayland HiDPI rendering and bidirectional SyncTeX over
   `waypipe`), declare `waypipe` and `poppler-utils` in
-  `.chezmoidata/tools.toml`, and reuse existing `yazi` / `yazi.nvim`
-  (`<localleader>-`) for quick PDF and figure previews.
+  `.chezmoidata/tools.toml`, and reuse standalone `yazi` for quick PDF and figure previews.

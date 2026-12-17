@@ -7,7 +7,7 @@ use crate::tui::theme::TuiTheme;
 use crate::ui::Glyphs;
 use crate::upgrade::{Catalog, Layer};
 use ratatui::layout::Rect;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -280,18 +280,28 @@ impl App {
             pending_action: None,
             show_help: false,
         };
-        app.rebuild_derived(true, None);
+        app.rebuild_derived(true, None, &BTreeSet::new());
         app
     }
 
-    pub fn update_snapshot(&mut self, snapshot: FullSnapshot, catalog: Option<Catalog>) {
+    pub fn update_snapshot(
+        &mut self,
+        snapshot: FullSnapshot,
+        catalog: Option<Catalog>,
+        installed_nvim: &BTreeSet<String>,
+    ) {
         let select_defaults = self.initial_hydrating && !self.user_interacted;
         self.snapshot = snapshot;
         self.machine_doc_cache.clear();
-        self.rebuild_derived(select_defaults, catalog);
+        self.rebuild_derived(select_defaults, catalog, installed_nvim);
     }
 
-    fn rebuild_derived(&mut self, select_defaults: bool, compiled_cat: Option<Catalog>) {
+    fn rebuild_derived(
+        &mut self,
+        select_defaults: bool,
+        compiled_cat: Option<Catalog>,
+        installed_nvim: &BTreeSet<String>,
+    ) {
         let active_theme = self
             .snapshot
             .report
@@ -349,7 +359,7 @@ impl App {
             self.theme_idx = self.theme_idx.min(self.themes.len() - 1);
         }
 
-        // Build unified 4-layer toolchain rows (mise + pixi + dotfiles-fetch + sheldon),
+        // Build unified 5-layer toolchain rows (mise + pixi + dotfiles-fetch + sheldon + nvim),
         // preserving any live upgrade probe badges already attached to matching rows.
         #[derive(Clone, Default)]
         struct SavedBadge {
@@ -472,22 +482,30 @@ impl App {
         }
         if let Some(ref cat) = compiled_cat {
             for t in &cat.targets {
-                if t.layer == Layer::Sheldon {
+                if matches!(t.layer, Layer::Sheldon | Layer::Nvim) {
+                    let layer = t.layer.name();
+                    let (category, status, ok) = if t.layer == Layer::Sheldon {
+                        ("zsh", "plugin", true)
+                    } else if installed_nvim.contains(&t.id) {
+                        ("nvim", "installed", true)
+                    } else {
+                        ("nvim", "missing", false)
+                    };
                     let b = prev_badges
-                        .get(&("sheldon", t.id.clone()))
+                        .get(&(layer, t.id.clone()))
                         .cloned()
                         .unwrap_or_default();
                     rows.push(ToolchainRow {
-                        layer: "sheldon",
-                        category: "zsh",
+                        layer,
+                        category,
                         id: t.id.clone(),
                         detail: if t.description.is_empty() {
-                            "sheldon zsh plugin".to_string()
+                            format!("{layer} plugin")
                         } else {
                             t.description.clone()
                         },
-                        status: "plugin".to_string(),
-                        ok: true,
+                        status: status.to_string(),
+                        ok,
                         upgrade_status: b.status,
                         upgrade_new: b.new_ver,
                         upgrade_note: b.note,

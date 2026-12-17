@@ -4,6 +4,7 @@ mod engine;
 mod fetch;
 mod github;
 mod mise;
+mod nvim;
 mod pixi;
 mod postflight;
 mod runner;
@@ -63,6 +64,8 @@ pub struct Item {
     pub default_selected: bool,
     pub planned_ref: Option<String>,
     pub planned_commit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub planned_head: Option<String>,
 }
 
 impl Item {
@@ -71,6 +74,7 @@ impl Item {
             Layer::Mise => "cli",
             Layer::Pixi => "env",
             Layer::Sheldon => "zsh",
+            Layer::Nvim => "nvim",
             Layer::Fetch => &t.kind,
         };
         Self {
@@ -157,7 +161,7 @@ impl Probe {
         self.items.sort_by(|a, b| a.id.cmp(&b.id));
         if self.failed > 0 && self.status != "error" {
             self.status = "warn".into();
-            let action = if layer == Layer::Sheldon {
+            let action = if matches!(layer, Layer::Sheldon | Layer::Nvim) {
                 "probe"
             } else {
                 "lookup"

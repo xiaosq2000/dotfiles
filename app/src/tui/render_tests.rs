@@ -146,7 +146,7 @@ fn dynamic_tabs_match_numbers_cycles_and_mouse_cells() {
         h.refresh = None;
         h.battery = None;
         h.logid = None;
-        app.update_snapshot(next, None);
+        app.update_snapshot(next, None, &Default::default());
         let tabs = app.visible_tabs();
         assert_eq!(app.tab, Tab::Network);
         assert_eq!(tabs.len(), if desktop { 6 } else { 5 });

@@ -29,8 +29,7 @@ description = "Rosé Pine — all natural pine, faux fur and a bit of soho vibes
 # %s is the variant's per-tool token below.
 btopURL = "https://raw.githubusercontent.com/rose-pine/btop/main/%s.theme"
 kittyURL = "https://raw.githubusercontent.com/rose-pine/kitty/main/dist/%s.conf"
-# lazy.nvim plugin spec. `name` is what the plugin registers itself as, which is
-# not always the repository's basename.
+# vim.pack uses the plugin name, not the repository basename.
 nvimRepo = "rose-pine/neovim"
 nvimName = "rose-pine"
 

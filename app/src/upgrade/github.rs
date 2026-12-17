@@ -1,5 +1,5 @@
 //! Best-effort release metadata. A custom API must never receive GitHub credentials.
-use super::{Changelog, Item, runner, sheldon};
+use super::{Changelog, Item, nvim, runner, sheldon};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{io::Write, process::Stdio, time::SystemTime};
@@ -9,7 +9,7 @@ fn official(base: &str) -> bool {
         || base.eq_ignore_ascii_case("https://api.github.com:443")
 }
 
-fn token() -> Option<String> {
+pub(super) fn token() -> Option<String> {
     runner::setting("GITHUB_TOKEN")
         .or_else(|| runner::setting("GH_TOKEN"))
         .or_else(|| {
@@ -23,6 +23,12 @@ fn token() -> Option<String> {
             .ok()
         })
         .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
+}
+
+enum Lookup {
+    Metadata,
+    Changelog,
+    ExactTag,
 }
 
 struct Api {
@@ -50,12 +56,13 @@ impl Api {
         })
     }
 
-    fn release(&self, repo: &str, tag: &str, metadata: bool) -> Option<(String, Value)> {
+    fn release(&self, repo: &str, tag: &str, lookup: Lookup) -> Option<(String, Value)> {
+        let metadata = matches!(lookup, Lookup::Metadata);
         if metadata && self.auto && official(&self.base) && self.token.is_none() {
             return None;
         }
         let mut tags = vec![tag.to_string()];
-        if !tag.starts_with('v') {
+        if !matches!(lookup, Lookup::ExactTag) && !tag.starts_with('v') {
             tags.insert(0, format!("v{tag}"));
         }
         for candidate in tags {
@@ -143,7 +150,9 @@ pub fn enrich(items: &mut [Item]) {
     let Some(api) = Api::new() else {
         return;
     };
-    let replies = runner::parallel(&selected, 6, |(_, name, v)| api.release(name, v, true));
+    let replies = runner::parallel(&selected, 6, |(_, name, v)| {
+        api.release(name, v, Lookup::Metadata)
+    });
     for ((i, name, _), entry) in selected.into_iter().zip(replies) {
         if let Some((_, data)) = entry {
             items[i].published_at = data["published_at"].as_str().map(str::to_string);
@@ -168,40 +177,35 @@ fn age(raw: &str) -> Option<String> {
     })
 }
 
-pub fn changelog(item: &Item, dirs: &sheldon::Dirs) -> Changelog {
+pub fn changelog(item: &Item, dirs: &sheldon::Dirs, nvim_dirs: &nvim::Dirs) -> Changelog {
     let old = item.old.as_deref().unwrap_or("-");
     let new = item.new.as_deref().unwrap_or("-");
     let key = item.key.clone();
     let mut url = item.release_url.clone().unwrap_or_default();
     let title = format!("{key} ({old} -> {new})");
-    if item.layer == "sheldon"
-        && let Some(dir) = dirs.get(&item.id)
-    {
-        let mut body = format!("Local HEAD: {old} -> Upstream: {new}");
-        if !url.is_empty() {
-            body.push_str(&format!("\nCompare:    {url}"));
-        }
-        if let Ok(log) = sheldon::git(dir, &["log", "--oneline", "-n", "12", "HEAD"], 5) {
-            body.push_str("\n\nRecent local commits:");
-            for line in log.lines().take(10) {
-                body.push_str(&format!("\n  {line}"));
-            }
-        }
-        return Changelog {
-            key,
-            title,
-            body,
-            url,
-        };
-    }
-    let source = url
-        .strip_prefix("https://github.com/")
-        .and_then(|s| s.split_once("/releases/tag/"))
-        .map(|(r, t)| (r.to_owned(), t.to_owned()))
-        .or_else(|| Some((repo(item)?, new.into())));
+    let source = if item.layer == "nvim" {
+        item.planned_ref
+            .as_deref()
+            .and_then(|r| r.strip_prefix("refs/tags/"))
+            .map(|tag| (item.backend_id.clone(), tag.to_owned()))
+    } else if item.layer == "sheldon" {
+        None
+    } else {
+        url.strip_prefix("https://github.com/")
+            .and_then(|s| s.split_once("/releases/tag/"))
+            .map(|(r, t)| (r.to_owned(), t.to_owned()))
+            .or_else(|| Some((repo(item)?, new.into())))
+    };
+    // A vim.pack tag is an exact Git ref, not a version needing a v-prefix guess.
+    let lookup = if item.layer == "nvim" {
+        Lookup::ExactTag
+    } else {
+        Lookup::Changelog
+    };
     if let Some((repo, tag)) = source
         && let Some(api) = Api::new()
-        && let Some((candidate, data)) = api.release(&repo, &tag, false)
+        && let Some((candidate, data)) = api.release(&repo, &tag, lookup)
+        && (item.layer != "nvim" || data["body"].as_str().is_some_and(|s| !s.trim().is_empty()))
     {
         let name = data["name"]
             .as_str()
@@ -221,8 +225,31 @@ pub fn changelog(item: &Item, dirs: &sheldon::Dirs) -> Changelog {
         } else {
             raw.into()
         };
-        if url.is_empty() {
-            url = format!("https://github.com/{repo}/releases/tag/{tag}");
+        if url.is_empty() || item.layer == "nvim" {
+            url = format!("https://github.com/{repo}/releases/tag/{candidate}");
+        }
+        return Changelog {
+            key,
+            title,
+            body,
+            url,
+        };
+    }
+    let dir = match item.layer.as_str() {
+        "sheldon" => dirs.get(&item.id),
+        "nvim" => nvim_dirs.get(&item.id),
+        _ => None,
+    };
+    if let Some(dir) = dir {
+        let mut body = format!("Local HEAD: {old} -> Upstream: {new}");
+        if !url.is_empty() {
+            body.push_str(&format!("\nCompare:    {url}"));
+        }
+        if let Ok(log) = sheldon::git(dir, &["log", "--oneline", "-n", "12", "HEAD"], 5) {
+            body.push_str("\n\nRecent local commits:");
+            for line in log.lines().take(10) {
+                body.push_str(&format!("\n  {line}"));
+            }
         }
         return Changelog {
             key,

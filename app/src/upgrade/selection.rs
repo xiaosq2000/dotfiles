@@ -6,7 +6,13 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 
 impl Layer {
-    pub const ALL: [Self; 4] = [Self::Mise, Self::Pixi, Self::Fetch, Self::Sheldon];
+    pub const ALL: [Self; 5] = [
+        Self::Mise,
+        Self::Pixi,
+        Self::Fetch,
+        Self::Sheldon,
+        Self::Nvim,
+    ];
 
     fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|l| l.name() == name)
@@ -254,12 +260,15 @@ mod tests {
                 {"layer":"pixi","id":"mise","backend_id":"mise","policy":"latest"},
                 {"layer":"pixi","id":"dup","backend_id":"dup","policy":"latest","aliases":["gh"]},
                 {"layer":"fetch","id":"dup","backend_id":"dup","policy":"rolling","aliases":["shared"]},
-                {"layer":"sheldon","id":"fzf","backend_id":"fzf","policy":"latest"}
+                {"layer":"sheldon","id":"fzf","backend_id":"fzf","policy":"latest"},
+                {"layer":"nvim","id":"flash.nvim","backend_id":"folke/flash.nvim","policy":"latest"}
             ],"groups":{
                 "mise":{"members":["mise:gh"]},
                 "agents":{"members":["mise:gh","pixi:mise","sheldon:missing"]},
                 "empty":{"members":[]},
-                "sheldon":{"members":["sheldon:fzf"]}
+                "sheldon":{"members":["sheldon:fzf"]},
+                "nvim":{"members":["nvim:flash.nvim"]},
+                "editor":{"members":["mise:gh","nvim:flash.nvim"]}
             }}}"#).unwrap()
     }
 
@@ -282,6 +291,20 @@ mod tests {
         assert!(plan.notices[0].contains("@mise"));
         let plan = cat.select(&["sheldon".into()], &[], &[]).unwrap();
         assert_eq!(plan.notices, ["note: 'sheldon' matched layer @sheldon"]);
+    }
+
+    #[test]
+    fn nvim_group_obeys_layer_and_exclusions() {
+        let cat = catalog();
+        for token in ["@editor", "@nvim", "nvim:flash.nvim"] {
+            let plan = cat.select(&[token.into()], &[], &["nvim".into()]).unwrap();
+            assert_eq!(plan.layers, [Layer::Nvim]);
+            assert_eq!(plan.keys, BTreeSet::from(["nvim:flash.nvim".into()]));
+        }
+        let plan = cat
+            .select(&["@editor".into()], &["@nvim".into()], &[])
+            .unwrap();
+        assert_eq!(plan.layers, [Layer::Mise]);
     }
 
     #[test]

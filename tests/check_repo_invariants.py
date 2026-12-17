@@ -780,6 +780,36 @@ def check_rust_remote_shell_snippets() -> None:
         fail(f"expected at least 3 REMOTE_*_SH constants in app/src/, found {found}")
 
 
+def check_nvim_plugins(schemes: dict) -> None:
+    data = tomllib.loads((ROOT / ".chezmoidata/nvim.toml").read_text(encoding="utf-8"))
+    plugins = data.get("nvim", {}).get("plugins")
+    if not isinstance(plugins, dict) or not plugins:
+        fail("nvim.toml: expected non-empty [nvim.plugins] table")
+        return
+    theme_names = {scheme.get("nvimName") for scheme in schemes.values()}
+    for name, spec in plugins.items():
+        key = f"nvim.plugins.{name}"
+        if name in theme_names:
+            fail(f"{key}: collides with theme nvimName")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) or not isinstance(spec, dict):
+            fail(f"{key}: invalid plugin name or table")
+            continue
+        repo = spec.get("repo")
+        if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9_.-]*", repo):
+            fail(f"{key}.repo must be owner/repo")
+        if "version" in spec:
+            if not isinstance(spec["version"], str) or not spec["version"].strip():
+                fail(f"{key}.version must be a non-empty string")
+            if spec.get("version_kind") not in ("semver", "branch"):
+                fail(f"{key}.version_kind must be semver or branch")
+        elif "version_kind" in spec:
+            fail(f"{key}.version_kind requires version")
+        if "build" in spec and spec["build"] not in ("luasnip", "blink", "treesitter"):
+            fail(f"{key}.build must be luasnip, blink or treesitter")
+        if not isinstance(spec.get("description"), str) or not spec["description"].strip():
+            fail(f"{key}.description must be a non-empty string")
+
+
 def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, vpns: dict) -> None:
     bundles = tools["bundles"]
 
@@ -879,6 +909,7 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
         schemes.update(data.get("schemes", {}))
         themes.update(data.get("themes", {}))
 
+    check_nvim_plugins(schemes)
     if not themes:
         fail("no themes defined in .chezmoidata/themes-*.toml")
     for slug, t_spec in themes.items():

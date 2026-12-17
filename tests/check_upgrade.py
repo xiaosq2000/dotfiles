@@ -8,6 +8,7 @@ import json
 import os
 import pty
 import select
+import shutil
 import stat
 import struct
 import subprocess
@@ -1030,6 +1031,171 @@ def test_sheldon_never_widens_and_pins_planned_commit() -> None:
         assert rc == 1 and not log_file.exists(), out
 
 
+def test_nvim_exact_git_plans_and_lock_sync() -> None:
+    with tempfile.TemporaryDirectory(prefix="dotfiles-nvim-upgrade-") as td:
+        tmp = Path(td)
+        env, _, paths = _make_sandbox(tmp)
+        env["GIT_ALLOW_PROTOCOL"] = "file"
+        home = Path(env["HOME"])
+        opt = Path(env["XDG_DATA_HOME"]) / "nvim/site/pack/core/opt"
+        opt.mkdir(parents=True)
+        lock = Path(env["XDG_STATE_HOME"]) / "nvim/nvim-pack-lock.json"
+        calls = tmp / "nvim-calls"
+        hooks = tmp / "build-hooks"
+        env.update(TEST_NVIM_CALLS=str(calls), TEST_NVIM_HOOKS=str(hooks))
+        real = shutil.which("nvim")
+        if real:
+            env["TEST_NVIM"] = real
+        _write_exec(home / ".local/bin/nvim", """#!/bin/sh
+set -eu
+test "$NVIM_APPNAME" = nvim
+test "$DOTFILES_RECONCILE_ACTIVE" = 1
+echo "$DOTFILES_NVIM_UPDATED_JSON" >> "$TEST_NVIM_CALLS"
+if [ -n "${TEST_NVIM:-}" ]; then exec "$TEST_NVIM" "$@"; fi
+""")
+        _write_exec(home / ".local/bin/make", """#!/bin/sh
+test "$*" = install_jsregexp && echo "$PWD" >> "$TEST_NVIM_HOOKS"
+""")
+
+        def git(repo: Path, *args: str) -> str:
+            return subprocess.check_output(
+                ["git", "-C", str(repo), *args], env=_git_env(), text=True, stderr=subprocess.PIPE
+            ).strip()
+
+        # One attached branch, one detached release checkout, and a plugin
+        # outside the catalog. A layer selection must never touch the latter.
+        alpha = paths["alpha_dir"].rename(opt / "alpha")
+        beta = paths["beta_dir"].rename(opt / "beta")
+        _, _, extra, extra_old, _ = _make_git_plugin(tmp, "unowned")
+        extra = extra.rename(opt / "unowned")
+        work = paths["beta_work"]
+        old = git(beta, "rev-parse", "HEAD")
+        git(beta, "checkout", "--detach", old)
+        git(beta, "tag", "v1.0.0", old)
+        release = git(work, "rev-parse", "HEAD")
+        git(work, "tag", "-a", "v1.2.0", "-m", "stable")
+        _push_commit(work, "newer", "unapproved")
+        git(work, "tag", "v1.3.0-rc.1")
+        git(work, "tag", "v2.0.0")
+        git(work, "push", "--tags", "origin")
+        alpha_before = git(alpha, "rev-parse", "HEAD")
+        alpha_after = git(paths["alpha_work"], "rev-parse", "HEAD")
+
+        cfg = paths["reconcile_json"]
+        rec = json.loads(cfg.read_text())
+        catalog = rec["upgrade_catalog"]
+        for name, kind, requested in (("alpha", "branch", "main"), ("beta", "semver", "1.*")):
+            catalog["targets"].append({
+                "layer": "nvim", "kind": "nvim", "id": name, "backend_id": f"owner/{name}",
+                "version_kind": kind, "requested": requested, "policy": "track",
+            })
+        catalog["groups"]["nvim"] = {"members": ["nvim:alpha", "nvim:beta"]}
+        cfg.write_text(json.dumps(rec))
+        lua = home / ".config/nvim/lua"
+        source = Path(__file__).resolve().parents[1] / "private_dot_config/nvim/lua"
+        for module in ("config/pack.lua", "core/env.lua"):
+            (lua / module).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / module, lua / module)
+        specs = lua / "config/pack_specs.lua"
+        specs.write_text("""return { plugins = {
+            {name="alpha", src="https://github.com/owner/alpha", build="luasnip", version_kind="branch", version="main"},
+            {name="beta", src="https://github.com/owner/beta", build="luasnip", version_kind="semver", version="1.*"},
+        } }
+""")
+        all_layers = _run(["-n", "--json"], env)
+        assert set(json.loads(all_layers.stdout)["probes"]) == {"mise", "pixi", "fetch", "sheldon", "nvim"}
+        dry = _run(["--only", "nvim", "-n", "--json"], env)
+        assert dry.returncode == 0, dry
+        items = {i["id"]: i for i in json.loads(dry.stdout)["probes"]["nvim"]["items"]}
+        assert set(items) == {"alpha", "beta"}, items
+        assert items["alpha"]["planned_ref"] == "refs/heads/main"
+        assert items["alpha"]["planned_commit"] == alpha_after
+        assert items["beta"]["old"] == "v1.0.0" and items["beta"]["new"] == "v1.2.0"
+        assert items["beta"]["planned_commit"] == release
+        assert items["beta"]["planned_ref"] == "refs/tags/v1.2.0"
+        assert not calls.exists() and not lock.exists()
+        assert git(alpha, "rev-parse", "HEAD") == alpha_before and git(beta, "rev-parse", "HEAD") == old
+        assert not git(beta, "tag", "-l", "v1.2.0")
+        assert not any((repo / ".git/FETCH_HEAD").exists() for repo in [alpha, beta, extra])
+
+        # A structurally valid cached tag cannot widen the declared 1.* range.
+        cache = Path(env["XDG_CACHE_HOME"]) / "dotfiles/upgrade-probe.json"
+        data = json.loads(cache.read_text())
+        cached = next(i for i in data["probes"]["nvim"]["items"] if i["id"] == "beta")
+        cached.update(new="v2.0.0", planned_ref="refs/tags/v2.0.0", planned_commit=git(work, "rev-parse", "HEAD"))
+        cache.write_text(json.dumps(data))
+        reprobe = _run(["--only", "nvim", "-n", "--json"], env)
+        assert json.loads(reprobe.stdout)["probes"]["nvim"]["items"][1]["new"] == "v1.2.0"
+
+        args = ["--changelog", "nvim:beta", "--json"]
+        fallback = json.loads(_run(args, env).stdout)
+        assert "Recent local commits" in fallback["body"] and "/compare/" in fallback["url"]
+        _write_exec(home / ".local/bin/curl", """#!/bin/sh
+for url do :; done
+case "$url" in
+  */repos/owner/beta/releases/tags/v1.2.0) echo '{"body":"stable notes"}' ;;
+  *) exit 1 ;;
+esac
+""")
+        notes = _run(args, env | {"DOTFILES_UPGRADE_GITHUB_API": "on", "DOTFILES_GITHUB_API": "http://fixture"})
+        assert json.loads(notes.stdout)["body"] == "stable notes", notes
+
+        applied = _run(["--only", "nvim", "--yes", "--no-doctor", "--json"], env)
+        assert applied.returncode == 0, applied
+        assert git(alpha, "rev-parse", "HEAD") == alpha_after and git(alpha, "branch", "--show-current") == "main"
+        assert git(beta, "rev-parse", "HEAD") == release and not git(beta, "branch", "--show-current")
+        assert git(beta, "describe", "--exact-match", "--tags") == "v1.2.0"
+        assert git(extra, "rev-parse", "HEAD") == extra_old
+        assert [json.loads(line) for line in calls.read_text().splitlines()] == [["alpha", "beta"]]
+        if real:
+            locked = json.loads(lock.read_text())["plugins"]
+            assert locked["alpha"]["rev"] == alpha_after and locked["beta"]["rev"] == release
+            assert hooks.read_text().splitlines() == [str(alpha), str(beta)]
+        assert not json.loads(_run(["@nvim", "-n", "--json"], env).stdout)["probes"]["nvim"]["items"]
+
+        # Default-branch discovery must work for detached as well as attached HEAD.
+        for target in catalog["targets"]:
+            if target["layer"] == "nvim":
+                target.update(version_kind="", requested="HEAD", policy="latest")
+        cfg.write_text(json.dumps(rec))
+        _push_commit(paths["alpha_work"], "approved", "candidate")
+        dry = _run(["@nvim", "-n", "--json"], env)
+        items = json.loads(dry.stdout)["probes"]["nvim"]["items"]
+        assert len(items) == 2 and all(i["planned_ref"] == "refs/heads/main" for i in items), items
+
+        rc, out = _picker(
+            env, ["nvim:alpha", "--refresh"], b"\r",
+            lambda: _push_commit(paths["alpha_work"], "stale", "not approved"),
+        )
+        assert rc == 1 and "stale plan" in out, out
+        assert git(alpha, "rev-parse", "HEAD") == alpha_after
+        assert len(calls.read_text().splitlines()) == 1
+
+        # A fresh plan for a rewritten branch still must not rewind local HEAD.
+        git(tmp / "origin-alpha.git", "update-ref", "refs/heads/main", alpha_before)
+        refused = _run(["nvim:alpha", "--refresh", "-y", "--no-doctor", "--json"], env)
+        assert refused.returncode == 1 and "non-fast-forward" in refused.stdout, refused
+        assert git(alpha, "rev-parse", "HEAD") == alpha_after
+
+        moved = tmp / "moved"
+        rc, out = _picker(env, ["nvim:beta", "--refresh"], b"\r", lambda: beta.rename(moved))
+        assert rc == 1 and "catalog changed" in out, out
+        moved.rename(beta)
+        assert len(calls.read_text().splitlines()) == 1
+
+        if real:
+            # Missing origin/HEAD falls back to remote HEAD. The new commit
+            # lands, but the failed PackChanged callback must fail the result.
+            git(beta, "remote", "set-head", "origin", "--delete")
+            _write_exec(home / ".local/bin/make", "#!/bin/sh\necho build-failed >&2\nexit 1\n")
+            failed = _run(["nvim:beta", "--refresh", "-y", "--no-doctor", "--json"], env)
+            report = json.loads(failed.stdout)
+            assert report["probes"]["nvim"]["items"][0]["planned_ref"] == "HEAD"
+            assert failed.returncode == 1 and "nvim pack sync failed" in failed.stdout, failed
+            assert git(beta, "rev-parse", "HEAD") == git(work, "rev-parse", "HEAD")
+            assert json.loads(calls.read_text().splitlines()[-1]) == ["beta"]
+
+
 def test_noop_deferred_reconcile_fail_closed_marker_and_lock() -> None:
     """P0 + P1 (#7, #8): no-op never reconciles; deferred keeps marker; symlinked marker fails closed; lock excludes."""
     with tempfile.TemporaryDirectory() as td:
@@ -1480,6 +1646,7 @@ def main() -> int:
     test_picker_approval_and_production_reconcile_contract()
     test_pixi_fallback_preserves_exclusions_and_rolling_opt_in()
     test_sheldon_never_widens_and_pins_planned_commit()
+    test_nvim_exact_git_plans_and_lock_sync()
     test_noop_deferred_reconcile_fail_closed_marker_and_lock()
     test_explicit_recovery_without_new_upgrades()
     test_reject_stale_approval()

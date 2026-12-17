@@ -1,4 +1,4 @@
-"""Toolchain domain: rattler cache, pixi, mise, sheldon, and dotfiles-fetch."""
+"""Toolchain domain: rattler cache, pixi, mise, sheldon, Neovim plugins, and dotfiles-fetch."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import datetime
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
 from .common import DomainOutcome, ReconcileContext, resolve_tool, run_cmd
@@ -182,6 +183,18 @@ def _reconcile_pixi(
     return True, True
 
 
+def _github_env(ctx: ReconcileContext, *, offline: bool = False) -> dict[str, str]:
+    env = {**ctx.env, "DOTFILES_RECONCILE_ACTIVE": "1"}
+    if not offline and not env.get("GITHUB_TOKEN") and not env.get("GH_TOKEN"):
+        gh = resolve_tool("gh", env, ctx.home)
+        if gh:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                tok = run_cmd([gh, "auth", "token"], env=env, timeout=5)
+                if tok.returncode == 0 and tok.stdout.strip():
+                    env["GITHUB_TOKEN"] = tok.stdout.strip()
+    return env
+
+
 def _reconcile_mise(
     ctx: ReconcileContext,
     prev_digests: dict[str, str],
@@ -217,13 +230,7 @@ def _reconcile_mise(
         issues.append(msg)
         return False, False
 
-    mise_env = {**ctx.env, "MISE_YES": "1", "DOTFILES_RECONCILE_ACTIVE": "1"}
-    if not mise_env.get("GITHUB_TOKEN") and not mise_env.get("GH_TOKEN"):
-        gh = resolve_tool("gh", mise_env, ctx.home)
-        if gh:
-            tok = run_cmd([gh, "auth", "token"], env=mise_env, timeout=5)
-            if tok.returncode == 0 and tok.stdout.strip():
-                mise_env["GITHUB_TOKEN"] = tok.stdout.strip()
+    mise_env = {**_github_env(ctx), "MISE_YES": "1"}
 
     ctx.log(f"mise: syncing tools from {ctx.xdg_config / 'mise/config.toml'}")
     res = run_cmd([mise_bin, "install"], env=mise_env, cwd=ctx.home, capture=not ctx.verbose)
@@ -296,6 +303,74 @@ def _reconcile_sheldon(
         return False, False
     actions.append("sheldon lock")
     return True, True
+
+
+def _reconcile_nvim(
+    ctx: ReconcileContext,
+    prev_digests: dict[str, str],
+    prev_ok: bool,
+    digests: dict[str, str],
+    actions: list[str],
+    issues: list[str],
+) -> tuple[bool, bool]:
+    """Return success and whether this pass can advance the plugin digest."""
+    selection = ctx.config.get("selection") or {}
+    declared = set(ctx.config.get("nvim_plugins") or [])
+    if "neovim" not in (selection.get("mise") or []) or not declared:
+        return True, False
+
+    opt_dir = ctx.xdg_data / "nvim/site/pack/core/opt"
+    lock_path = ctx.xdg_state / "nvim/nvim-pack-lock.json"
+    installed = {p.name for p in opt_dir.iterdir() if p.is_dir()} if opt_dir.is_dir() else set()
+    missing = sorted(declared - installed)
+    stale = sorted(installed - declared)
+    digest_changed = prev_digests.get("nvim_plugins") != digests.get("nvim_plugins")
+    if not stale and lock_path.is_file() and not digest_changed:
+        if ctx.no_externals or (prev_ok and not missing):
+            return True, False
+
+    action = "nvim pack reconcile"
+    if missing or stale:
+        action += f" ({len(missing)} missing, {len(stale)} stale)"
+    if ctx.dry_run:
+        actions.append(action)
+        return True, False
+
+    def fail(msg: str) -> tuple[bool, bool]:
+        ctx.warn(msg)
+        issues.append(msg)
+        return False, False
+
+    nvim_bin = resolve_tool("nvim", ctx.env, ctx.home)
+    if not nvim_bin:
+        return fail("nvim not found; retry after mise installs neovim")
+    specs = ctx.xdg_config / "nvim/lua/config/pack_specs.lua"
+    if not specs.is_file():
+        return fail(f"Neovim plugin manifest missing at {specs}; run dotfiles sync")
+
+    env = _github_env(ctx, offline=ctx.no_externals)
+    env["NVIM_APPNAME"] = "nvim"
+    # :qa! alone exits zero on Lua errors. PackChanged callback failures
+    # can also bypass xpcall and only set v:errmsg.
+    lua = (
+        "lua local ok, err = xpcall(function() "
+        f"require('config.pack').reconcile({{ no_externals = {str(ctx.no_externals).lower()} }}) "
+        "if vim.v.errmsg ~= '' then error(vim.v.errmsg) end "
+        "end, debug.traceback); "
+        "if not ok then io.stderr:write(tostring(err), '\\n'); vim.cmd('cq 1') end"
+    )
+    ctx.log(action)
+    try:
+        res = run_cmd(
+            [nvim_bin, "--headless", "-i", "NONE", "-u", "NONE", "-c", lua, "-c", "qa!"],
+            env=env, cwd=ctx.home, timeout=600,
+        )
+    except subprocess.TimeoutExpired:
+        return fail("nvim pack reconcile timed out after 600 seconds")
+    if res.returncode != 0:
+        return fail(f"nvim pack reconcile failed (exit {res.returncode}): {(res.stderr or res.stdout).strip()}")
+    actions.append(action)
+    return True, not (ctx.no_externals and missing)
 
 
 def _cleanup_shadow_fetch_bins(ctx: ReconcileContext, actions: list[str]) -> None:
@@ -410,7 +485,7 @@ def _reconcile_fetch(
 
 
 def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict | None = None) -> DomainOutcome:
-    """Reconcile rattler cache, pixi, mise, sheldon, and downloads."""
+    """Reconcile rattler cache, pixi, mise, sheldon, Neovim plugins, and downloads."""
     prev_state = (prev_entry or {}).get("state") or {}
     stored = prev_state.get("digests")
     prev_digests = stored if isinstance(stored, dict) else {}
@@ -447,6 +522,10 @@ def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict | None = None) -
     if sheldon_ok and digests.get("sheldon_plugins"):
         new_digests["sheldon_plugins"] = digests["sheldon_plugins"]
 
+    nvim_ok, nvim_synced = _reconcile_nvim(*args)
+    if nvim_ok and nvim_synced and digests.get("nvim_plugins"):
+        new_digests["nvim_plugins"] = digests["nvim_plugins"]
+
     blocked_migrations = [] if mise_ok else _fetch_would_drop_uninstalled_mise_tools(ctx)
     if blocked_migrations:
         msg = f"downloads: deferred fetch sync until mise installs migrated tool(s): {', '.join(blocked_migrations)}"
@@ -458,7 +537,7 @@ def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict | None = None) -
         if fetch_ok and not ctx.no_externals and digests.get("downloads"):
             new_digests["downloads"] = digests["downloads"]
 
-    all_ok = cache_ok and pixi_ok and mise_ok and sheldon_ok and fetch_ok
+    all_ok = cache_ok and pixi_ok and mise_ok and sheldon_ok and nvim_ok and fetch_ok
     state_out = {"digests": new_digests}
     if not all_ok:
         return DomainOutcome(

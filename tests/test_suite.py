@@ -142,6 +142,20 @@ class UnitChecks(unittest.TestCase):
     def test_agent_jail_and_policy(self):
         _run_script([sys.executable, str(TESTS / "check_agent_jail.py")])
 
+    @unittest.skipUnless(shutil.which("nvim"), "requires Neovim")
+    def test_nvim_native(self):
+        with tempfile.TemporaryDirectory(prefix="dotfiles-nvim-") as tmp:
+            env = {**os.environ, "DOTFILES_AGENT_JAIL": "0", "HERDR_SCROLLBACK_PAGER": "0",
+                   "DOTFILES_SCROLLBACK_PAGER": "0", "NVIM_APPNAME": "nvim"}
+            for key in ("CONFIG", "DATA", "STATE", "CACHE"):
+                env[f"XDG_{key}_HOME"] = str(Path(tmp) / key.lower())
+            result = subprocess.run(
+                ["nvim", "--headless", "-u", "NONE", "-i", "NONE", "-c", "luafile tests/check_nvim.lua"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, "")
+
     def test_ste_lint_selftest(self):
         _run_script([
             sys.executable,

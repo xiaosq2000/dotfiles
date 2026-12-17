@@ -15,6 +15,7 @@ pub enum Layer {
     Pixi,
     Fetch,
     Sheldon,
+    Nvim,
 }
 
 impl Layer {
@@ -24,6 +25,7 @@ impl Layer {
             Self::Pixi => "pixi",
             Self::Fetch => "fetch",
             Self::Sheldon => "sheldon",
+            Self::Nvim => "nvim",
         }
     }
 }
@@ -53,6 +55,8 @@ pub struct Target {
     pub kind: String,
     #[serde(default = "latest")]
     pub requested: String,
+    #[serde(default)]
+    pub version_kind: String,
     #[serde(default)]
     pub aliases: Vec<String>,
     #[serde(default = "default_channels")]
@@ -128,6 +132,19 @@ impl Catalog {
                         && !field.contains('*')
                         && !field.chars().any(char::is_control),
                     "invalid upgrade target identifier"
+                );
+            }
+            if target.layer == Layer::Nvim {
+                // Plugin IDs become a single checkout path component.
+                ensure!(
+                    target.id.as_bytes()[0].is_ascii_alphanumeric()
+                        && target
+                            .id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                        && matches!(target.version_kind.as_str(), "" | "branch" | "semver"),
+                    "invalid nvim target {}",
+                    target.id
                 );
             }
             ensure!(
@@ -221,6 +238,28 @@ mod tests {
         let mut duplicate = valid;
         duplicate["targets"] = json!([target, target]);
         assert!(parse(duplicate).is_err());
+    }
+
+    #[test]
+    fn nvim_targets_are_single_checkout_names() {
+        let parse = |id: &str| {
+            Catalog::parse(
+                &serde_json::json!({"upgrade_catalog":{
+                    "schema_version":1, "groups":{}, "targets":[
+                        {"layer":"nvim","id":id,"backend_id":"org/plugin","policy":"track",
+                         "requested":"1.*","version_kind":"semver"}
+                    ]
+                }})
+                .to_string(),
+            )
+        };
+        let cat = parse("blink.cmp").unwrap();
+        assert_eq!(cat.targets[0].key(), "nvim:blink.cmp");
+        assert_eq!(cat.targets[0].version_kind, "semver");
+        assert_eq!(cat.completions()[0].0, "blink.cmp");
+        for id in ["..", "../outside", "/absolute", "nested/plugin"] {
+            assert!(parse(id).is_err());
+        }
     }
 
     #[test]

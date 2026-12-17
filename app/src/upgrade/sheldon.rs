@@ -60,15 +60,26 @@ pub fn dirs(catalog: &Catalog) -> Dirs {
 }
 
 pub fn git(path: &Path, args: &[&str], timeout: u64) -> Result<String> {
-    runner::run(
-        runner::command("git", false).arg("-C").arg(path).args(args),
-        timeout,
-        false,
-    )
-    .checked()
+    let mut cmd = runner::command("git", false);
+    // An exported worktree must not redirect a catalog-owned checkout.
+    cmd.env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .arg("-C")
+        .arg(path)
+        .args(args);
+    if matches!(
+        args.first(),
+        Some(&("rev-parse" | "symbolic-ref" | "tag" | "ls-remote" | "log"))
+    ) {
+        // Do not materialize missing objects in a partial clone during review.
+        cmd.env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0");
+    }
+    runner::run(&mut cmd, timeout, false).checked()
 }
 
-fn valid_sha(sha: &str) -> bool {
+pub(super) fn valid_sha(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64) && sha.bytes().all(|c| c.is_ascii_hexdigit())
 }
 

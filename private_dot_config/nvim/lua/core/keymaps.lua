@@ -11,6 +11,19 @@ end
 --------------------------------------------------------------------------------
 ------------------------------------ modes -------------------------------------
 --------------------------------------------------------------------------------
+if not require("core.env").scrollback_pager then
+	local ns = vim.api.nvim_create_namespace("nvim.multicursor")
+	map("n", "<Esc>", function()
+		if #vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, { limit = 1 }) > 0 then
+			vim.api.nvim_buf_clear_namespace(0, ns, 0, -1)
+			-- An empty expression mapping doesn't emit CmdAtom.
+			vim.schedule(vim.cmd.redrawstatus)
+			return ""
+		end
+		return "<Esc>"
+	end, { expr = true, desc = "Clear multicursors or escape" })
+end
+
 map("i", "jk", "<esc>", { desc = "Leave insert mode" })
 map("t", "<esc>", [[<C-\><C-n>]], { desc = "Leave terminal mode" })
 

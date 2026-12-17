@@ -1,0 +1,262 @@
+local M = {}
+local env = require("core.env")
+local catalog = require("config.pack_specs")
+local theme = catalog.active_theme
+local root = vim.fn.stdpath("data") .. "/site/pack/core/opt/"
+vim.o.packlockfile = vim.fn.stdpath("state") .. "/nvim-pack-lock.json"
+
+local declared = {}
+for _, spec in ipairs(catalog.plugins) do
+	declared[spec.name] = spec
+end
+
+local function native_spec(spec)
+	local version = spec.version
+	if spec.version_kind == "semver" then
+		version = assert(vim.version.range(version))
+	end
+	return { name = spec.name, src = spec.src, version = version }
+end
+
+local function build_blink()
+	vim.cmd.packadd("blink.cmp")
+	-- setup() starts a second download. Use the downloader directly, and
+	-- restore the offline startup policy even on errors or timeouts.
+	local fuzzy = require("blink.cmp.config").fuzzy
+	local download = require("blink.cmp.fuzzy.download")
+	local previous = fuzzy.prebuilt_binaries.download
+	fuzzy.prebuilt_binaries.download = true
+	local done, failure, implementation
+	local ok, err = pcall(download.ensure_downloaded, function(reason, backend)
+		done, failure, implementation = true, reason, backend
+	end)
+	local completed = ok and vim.wait(120000, function()
+		return done
+	end)
+	fuzzy.prebuilt_binaries.download = previous
+	assert(ok, err)
+	assert(completed, "Timed out downloading blink.cmp fuzzy matcher")
+	assert(not failure, failure)
+	-- prefer_rust can report a successful Lua fallback after a failed fetch.
+	assert(implementation ~= "lua", "blink.cmp Rust fuzzy matcher unavailable")
+end
+
+vim.api.nvim_create_autocmd("PackChanged", {
+	group = vim.api.nvim_create_augroup("user.pack", { clear = true }),
+	callback = function(ev)
+		local data = ev.data
+		if
+			not env.can_mutate_runtime
+			or (data.kind ~= "install" and data.kind ~= "update")
+		then
+			return
+		end
+		local spec = declared[data.spec.name]
+		if spec and spec.build == "luasnip" then
+			local result = vim
+				.system({ "make", "install_jsregexp" }, { cwd = data.path })
+				:wait()
+			assert(result.code == 0, result.stderr)
+		elseif spec and spec.build == "blink" then
+			build_blink()
+		elseif spec and spec.build == "treesitter" then
+			vim.cmd.packadd("nvim-treesitter")
+			assert(
+				require("nvim-treesitter").update():wait(300000),
+				"Tree-sitter parser update failed"
+			)
+		end
+	end,
+})
+
+local function applicable(name)
+	if env.scrollback_pager then
+		return name == theme.plugin or name == "flash.nvim"
+	end
+	if name == "dooing" then
+		return env.can_persist_global_state
+	end
+	if name == "vim-suda" then
+		return env.can_elevate_privs
+	end
+	return true
+end
+
+local function codediff()
+	vim.api.nvim_create_user_command("CodeDiff", function(args)
+		vim.api.nvim_del_user_command("CodeDiff")
+		vim.cmd.packadd("codediff.nvim")
+		vim.cmd.CodeDiff({ args = args.fargs, mods = args.smods })
+	end, { nargs = "*", complete = "file", desc = "Compare revisions or files" })
+end
+
+-- Even vim.pack.get() can install absent lock entries on first use. Only
+-- :packadd is safe during startup. Let normal startup source plugin/ once.
+function M.setup()
+	local present, missing = {}, false
+	for _, spec in ipairs(catalog.plugins) do
+		local name = spec.name
+		if applicable(name) then
+			if vim.fn.isdirectory(root .. name) == 0 then
+				missing = true
+			elseif
+				name == "cmp-vimtex"
+				and not (present["blink.cmp"] and present["blink.compat"])
+			then
+				-- Its after/plugin script requires the compatibility shim.
+				-- The missing dependency is already reported above.
+			elseif name == "codediff.nvim" then
+				codediff()
+			else
+				present[name] = true
+				if name == "dooing" then
+					vim.g.loaded_dooing = 1
+				end
+				if name == "vim-suda" then
+					require("plugins.tools.suda")
+				end
+				if name == "vimtex" then
+					require("plugins.lang.vimtex")
+				end
+				vim.cmd.packadd({ name, bang = vim.v.vim_did_init == 0 })
+			end
+		end
+	end
+	if missing then
+		vim.schedule(function()
+			vim.notify_once(
+				"Missing Neovim plugins; run dotfiles reconcile",
+				vim.log.levels.WARN
+			)
+		end)
+	end
+	-- Configure before any runtime switch: auto-detection calls vim.pack.get(),
+	-- which can clone even when Catppuccin wasn't the startup theme.
+	if present.catppuccin then
+		require("catppuccin").setup({
+			term_colors = true,
+			auto_integrations = false,
+		})
+	end
+	if present[theme.plugin] then
+		vim.cmd.colorscheme(theme.scheme)
+	end
+	if present["flash.nvim"] then
+		require("plugins.editor.flash")
+	end
+	if env.scrollback_pager then
+		return
+	end
+
+	if present.LuaSnip then
+		require("plugins.lsp.luasnip")
+	end
+	if present["blink.cmp"] then
+		if present["blink.compat"] then
+			require("blink.compat").setup({})
+		end
+		require("plugins.lsp.blink-cmp")(present)
+	end
+	for name, module in pairs({
+		["conform.nvim"] = "lsp.conform",
+		["nvim-lspconfig"] = "lsp.lspconfig",
+		["nvim-treesitter"] = "lsp.treesitter",
+		["fzf-lua"] = "tools.fzf-lua",
+		["mini.pairs"] = "editor.mini-pairs",
+		["quicker.nvim"] = "editor.quicker",
+		["markview.nvim"] = "ui.markview",
+		["which-key.nvim"] = "ui.which-key",
+		dooing = "tools.dooing",
+	}) do
+		if present[name] then
+			require("plugins." .. module)
+		end
+	end
+end
+
+local function git(path, ...)
+	local result = vim.system({ "git", ... }, { cwd = path, text = true }):wait()
+	assert(result.code == 0, path .. ": " .. result.stderr)
+	return vim.trim(result.stdout)
+end
+
+-- Seed the 0.13 lock from disk *before* vim.pack reads it. Otherwise stale
+-- entries cause implicit clones, and external checkouts retain the old rev.
+-- vim.pack.update(offline=true) would also move HEAD to a resolved target.
+local function snapshot()
+	local plugins = vim.empty_dict()
+	for name, kind in vim.fs.dir(root) do
+		local path = root .. name
+		assert(
+			kind == "directory" and vim.uv.fs_stat(path .. "/.git"),
+			"Not a plugin checkout: " .. path
+		)
+		local spec = declared[name]
+		local entry = {
+			src = spec and spec.src or git(path, "remote", "get-url", "origin"),
+			rev = git(path, "rev-parse", "HEAD"),
+		}
+		if spec and spec.version then
+			entry.version = spec.version_kind == "branch"
+					and ("'%s'"):format(spec.version)
+				or tostring(native_spec(spec).version)
+		end
+		plugins[name] = entry
+	end
+	local lock = vim.o.packlockfile
+	vim.fs.mkdir(vim.fs.dirname(lock), { parents = true })
+	local json = vim.json.encode(
+		{ plugins = plugins },
+		{ indent = "  ", sort_keys = true }
+	)
+	local tmp = lock .. "." .. vim.fn.getpid()
+	assert(vim.fn.writefile(vim.split(json, "\n"), tmp) == 0)
+	assert(vim.uv.fs_rename(tmp, lock))
+	return plugins
+end
+
+function M.reconcile(opts)
+	assert(env.can_mutate_runtime)
+	snapshot()
+	local offline = opts and opts.no_externals
+	if not offline then
+		vim.pack.add(
+			vim.tbl_map(native_spec, catalog.plugins),
+			{ confirm = false, load = false }
+		)
+	end
+	local stale = {}
+	for _, plugin in ipairs(vim.pack.get(nil, { info = false })) do
+		if not plugin.active and not declared[plugin.spec.name] then
+			table.insert(stale, plugin.spec.name)
+		end
+	end
+	if #stale > 0 then
+		vim.pack.del(stale)
+	end
+	if not offline and declared["nvim-treesitter"] then
+		vim.cmd.packadd("nvim-treesitter")
+		local install = require("plugins.lsp.treesitter")
+		assert(install():wait(300000), "Tree-sitter parser installation failed")
+	end
+end
+
+function M.sync_after_upgrade(updated_names)
+	assert(env.can_mutate_runtime)
+	local installed = snapshot()
+	for _, name in ipairs(updated_names) do
+		local spec = assert(declared[name], "Unknown plugin: " .. name)
+		assert(installed[name], "Missing plugin: " .. name)
+		vim.api.nvim_exec_autocmds("PackChanged", {
+			pattern = root .. name,
+			data = {
+				kind = "update",
+				path = root .. name,
+				spec = native_spec(spec),
+				active = false,
+			},
+		})
+	end
+end
+
+return M

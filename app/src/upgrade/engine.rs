@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 pub struct Plan {
     catalog: Catalog,
     dirs: sheldon::Dirs,
+    nvim_dirs: nvim::Dirs,
     options: Options,
     start: Instant,
     report: Report,
@@ -14,6 +15,7 @@ fn probe(
     layer: Layer,
     catalog: &Catalog,
     dirs: &sheldon::Dirs,
+    nvim_dirs: &nvim::Dirs,
     filter: &Selection,
     options: Options,
 ) -> Probe {
@@ -30,6 +32,7 @@ fn probe(
         Layer::Pixi => ("pixi", "environments"),
         Layer::Fetch => ("dotfiles-fetch", "downloads"),
         Layer::Sheldon => ("sheldon", "plugins"),
+        Layer::Nvim => ("nvim", "plugins"),
     };
     if runner::find(name).is_none() {
         return Probe {
@@ -49,6 +52,7 @@ fn probe(
         Layer::Pixi => Ok(pixi::probe(&targets, rolling)),
         Layer::Fetch => fetch::probe(&targets, rolling),
         Layer::Sheldon => sheldon::probe(&targets, dirs),
+        Layer::Nvim => nvim::probe(&targets, nvim_dirs),
     };
     match result {
         Ok(mut probe) => {
@@ -70,7 +74,11 @@ fn probe(
         Err(error) => Probe {
             failed: targets.len(),
             status: "error".into(),
-            summary: Some(format!("{name} outdated failed")),
+            summary: Some(if matches!(layer, Layer::Sheldon | Layer::Nvim) {
+                format!("{name} probe failed")
+            } else {
+                format!("{name} outdated failed")
+            }),
             error_output: format!("{error:#}"),
             elapsed: elapsed(start),
             ..Probe::new(targets.len())
@@ -113,6 +121,7 @@ fn valid_cache(
                         && item.backend_id == target.backend_id
                         && item.default_selected == selected
                         && (layer != Layer::Sheldon || sheldon::validate(item))
+                        && (layer != Layer::Nvim || nvim::valid_cache(item, target))
                 })
             })
         })
@@ -126,8 +135,13 @@ impl Plan {
         } else {
             Default::default()
         };
+        let nvim_dirs = if filter.layers.contains(&Layer::Nvim) {
+            nvim::dirs(&catalog)
+        } else {
+            Default::default()
+        };
         let proxy_warning = runner::proxy_warning();
-        let key = state::Key::new(&catalog, &dirs, &filter, options)?;
+        let key = state::Key::new(&catalog, &dirs, &nvim_dirs, &filter, options)?;
         let cached = if options.refresh {
             None
         } else {
@@ -137,10 +151,10 @@ impl Plan {
         let (probes, cache_age) = if let Some((probes, age)) = cached {
             (probes, Some(age))
         } else {
-            let results = runner::parallel(&filter.layers, 4, |&layer| {
+            let results = runner::parallel(&filter.layers, Layer::ALL.len(), |&layer| {
                 (
                     layer.to_string(),
-                    probe(layer, &catalog, &dirs, &filter, options),
+                    probe(layer, &catalog, &dirs, &nvim_dirs, &filter, options),
                 )
             });
             let probes = results.into_iter().collect();
@@ -164,6 +178,7 @@ impl Plan {
         Ok(Self {
             catalog,
             dirs,
+            nvim_dirs,
             options,
             start,
             report,
@@ -184,7 +199,8 @@ impl Plan {
     pub fn load_changelog(&self, item: &Item) -> impl FnOnce() -> Changelog + Send + use<> {
         let item = item.clone();
         let dirs = self.dirs.clone();
-        move || github::changelog(&item, &dirs)
+        let nvim_dirs = self.nvim_dirs.clone();
+        move || github::changelog(&item, &dirs, &nvim_dirs)
     }
 
     // Resolve keys once, before mutation. Never accept backend arguments from the UI.
@@ -215,7 +231,9 @@ impl Plan {
         ensure!(
             Catalog::load()? == self.catalog
                 && (!self.report.filter.layers.contains(&Layer::Sheldon)
-                    || sheldon::dirs(&self.catalog) == self.dirs),
+                    || sheldon::dirs(&self.catalog) == self.dirs)
+                && (!self.report.filter.layers.contains(&Layer::Nvim)
+                    || nvim::dirs(&self.catalog) == self.nvim_dirs),
             "upgrade catalog changed; review a new plan"
         );
         let mut pending = state::pending()?;
@@ -240,6 +258,7 @@ impl Plan {
                 Layer::Pixi => pixi::apply(&ops, verbose),
                 Layer::Fetch => fetch::apply(&ops, verbose),
                 Layer::Sheldon => sheldon::apply(&ops, &self.dirs, verbose),
+                Layer::Nvim => nvim::apply(&ops, &self.nvim_dirs, verbose),
             };
             result.elapsed = elapsed(start);
             if result.mutated && matches!(layer, Layer::Mise | Layer::Fetch) {
@@ -356,6 +375,7 @@ mod tests {
             catalog,
             report,
             dirs: Default::default(),
+            nvim_dirs: Default::default(),
             options: Options::default(),
             cache_age: None,
             start: Instant::now(),
