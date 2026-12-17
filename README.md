@@ -77,6 +77,14 @@ On Ubuntu desktops, `dotfiles sync` installs six font packages and [Zotero](http
 
 The desktop recommendations in `[zotero_plugins]` in `.chezmoidata/tools.toml` apply once per plugin ID per default profile. Existing plugins (including disabled ones) are adopted without downloads. The profile's `.dotfiles-bootstrap.json` records only completed IDs; removing a recommendation never uninstalls it, and removing a plugin never causes a reinstall. `--no-externals` skips new downloads. Shared preferences still use `user.js`; Zotero's APT package supplies the desktop launcher.
 
+## Dashboard
+
+Run `dotfiles` or preview the checkout with `mise run app:run`. Use `h`/`l` to switch tabs, `j`/`k` to move, `gg`/`G` to jump to the first/last visible row, and `?` for help.
+
+- **Software** groups this host's managed assets by purpose, not installer. Press `Enter` or `za` to toggle a branch, `zM` to collapse all, and `zR` to expand all. Search with `/` (including category, source or `outdated`); `Esc` restores the previous view. Groups summarize descendants, not upgrade targets.
+- **Software → Development → Editors → Neovim**: use `[`/`]` for the overview, plugin directories, configured language servers and core mappings. These inspect deployed configuration, not a running editor session. `e` edits the chezmoi source.
+- **Agents** shows agent configuration, jail checks and skills. Agent packages remain under Software → Development → AI.
+
 ## App direction
 
 - **One binary.** `app/` builds `dotfiles` as one Rust package. Share logic across the CLI, inline picker, and full-screen TUI. Keep I/O out of rendering; feed background results into the event loop.

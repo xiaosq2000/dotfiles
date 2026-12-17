@@ -36,7 +36,7 @@ fn tui_visible_tabs_render_and_hit_test() {
             Tab::Hardware => app.hardware_cards.len().max(1),
             Tab::Machines => app.machine_entries.len().max(1),
             Tab::Safety => SafetySection::ALL.len(),
-            Tab::Tools => app.filtered_tool_items().len().clamp(1, 6),
+            Tab::Software | Tab::Agents => app.filtered_tool_items().len().clamp(1, 6),
             Tab::Themes => 1,
         };
         for idx in 0..iterations {
@@ -51,7 +51,7 @@ fn tui_visible_tabs_render_and_hit_test() {
                     app.mask_ips = idx % 2 == 1;
                 }
                 Tab::Safety => app.safety_idx = idx,
-                Tab::Tools => app.tools_idx = idx,
+                Tab::Software | Tab::Agents => app.tools_idx = idx,
                 Tab::Themes => {}
             }
             for (w, h) in [(120, 34), (80, 24), (60, 24), (40, 8), (40, 5), (10, 2)] {
@@ -131,6 +131,169 @@ fn press(app: &mut super::App, key: crossterm::event::KeyCode) {
 }
 
 #[test]
+fn jumps_follow_filtered_rows_and_leave_search_input_alone() {
+    use crossterm::event::KeyCode::*;
+    let mut app = super::App::new(crate::doctor::build_bootstrap_snapshot());
+    app.set_tab(super::Tab::Agents);
+    press(&mut app, Char('/'));
+    for c in "agent".chars() {
+        press(&mut app, Char(c));
+    }
+    assert_eq!(app.tools_filter, "agent");
+    press(&mut app, Enter);
+    press(&mut app, Char('G'));
+    let last = app.filtered_tool_items().len() - 1;
+    assert!(last > 0);
+    assert_eq!(app.tools_idx, last);
+    press(&mut app, Char('g'));
+    assert_eq!(app.tools_idx, last);
+    press(&mut app, Char('g'));
+    assert_eq!(app.tools_idx, 0);
+    press(&mut app, Char('g'));
+    press(&mut app, End);
+    press(&mut app, Char('g'));
+    assert_eq!(app.tools_idx, last);
+    press(&mut app, Home);
+    assert_eq!(app.tools_idx, 0);
+    app.tools_filter = "nothing matches".into();
+    press(&mut app, End);
+    assert_eq!(app.tools_idx, 0);
+}
+
+#[test]
+fn software_tree_folds_searches_and_keeps_upgrade_identity() {
+    use super::app::ToolItemKind::*;
+    use crossterm::event::KeyCode::*;
+    let mut snapshot = crate::doctor::build_bootstrap_snapshot();
+    snapshot.report.checks.toolchain.selected_mise_tools =
+        ["herdr", "neovim", "zotero-mcp-server", "tree-sitter"]
+            .map(String::from)
+            .into();
+    snapshot.report.checks.system.selected_system_packages =
+        ["fonts-inter", "keyd"].map(String::from).into();
+    snapshot.report.checks.system.missing_packages = vec!["keyd".into()];
+    let mut app = super::App::new(snapshot);
+    app.set_tab(super::Tab::Software);
+    let roots = app.filtered_tool_items();
+    assert_eq!(roots.len(), 5);
+    assert_eq!(roots[0], Group(&["Terminal & Shell"]));
+    press(&mut app, Enter);
+    press(&mut app, Down);
+    assert_eq!(
+        app.selected_tool_item(),
+        Some(Group(&["Terminal & Shell", "Terminal"]))
+    );
+    press(&mut app, Char('z'));
+    press(&mut app, Char('a'));
+    let open = app.filtered_tool_items();
+    assert_eq!(open.len(), 7);
+    press(&mut app, Char('U'));
+    assert!(app.pending_action.is_none());
+    for c in "/editors".chars() {
+        press(&mut app, Char(c));
+    }
+    press(&mut app, Enter);
+    assert!(app.on_neovim());
+    press(&mut app, Char('U'));
+    let super::PendingAction::RunCommand { args, .. } = app.pending_action.take().unwrap();
+    assert_eq!(args, ["upgrade", "mise:neovim"]);
+    press(&mut app, Esc);
+    assert_eq!(app.filtered_tool_items(), open);
+    assert_eq!(app.tools_idx, 1);
+    press(&mut app, Char('z'));
+    press(&mut app, Char('R'));
+    assert_eq!(
+        app.filtered_tool_items()
+            .iter()
+            .filter(|i| matches!(i, Toolchain(_)))
+            .count(),
+        6
+    );
+    press(&mut app, End);
+    press(&mut app, Char('U'));
+    assert!(app.pending_action.is_none());
+    press(&mut app, Char('z'));
+    press(&mut app, Char('M'));
+    assert_eq!(app.filtered_tool_items(), roots);
+    assert_eq!(app.selected_tool_item(), Some(Group(&["System"])));
+    assert!(
+        screen(&mut app)
+            .iter()
+            .any(|line| line.contains("Missing") && line.contains('1'))
+    );
+}
+
+#[test]
+fn software_merges_managed_sources_without_expanding_upgrade_scope() {
+    use crate::model::{BundleSpec, ChezmoiData, FetchItemStatus};
+    let mut snapshot = crate::doctor::build_bootstrap_snapshot();
+    let mut data = ChezmoiData::default();
+    data.bundles.insert(
+        "core".into(),
+        BundleSpec {
+            packages: vec!["git".into()],
+            ..Default::default()
+        },
+    );
+    snapshot.data = Some(data);
+    snapshot.report.checks.chezmoi.bundles = vec!["core".into()];
+    snapshot.report.checks.toolchain.status = "warn".into();
+    snapshot.report.checks.system.selected_system_packages = vec!["fonts-inter".into()];
+    for (id, selected) in [("maple-mono", true), ("pingfang", false)] {
+        snapshot.fetch_items.push(FetchItemStatus {
+            id: id.into(),
+            kind: "font".into(),
+            source: "fixture".into(),
+            installed_version: None,
+            selected,
+        });
+    }
+    let mut app = super::App::new(snapshot);
+    app.set_tab(super::Tab::Software);
+    app.tools_filter = "fonts".into();
+    assert_eq!(app.filtered_tool_items().len(), 2);
+    assert!(!app.toolchain_rows.iter().any(|r| r.id == "pingfang"));
+    let git = app.toolchain_rows.iter().find(|r| r.id == "git").unwrap();
+    assert_eq!(git.status, "unverified");
+    assert!(git.managed_by_sync());
+    app.tools_filter = "git".into();
+    press(&mut app, crossterm::event::KeyCode::Char('U'));
+    assert!(app.pending_action.is_none());
+}
+
+#[test]
+fn neovim_pages_wrap_and_edit_the_source() {
+    use crossterm::event::KeyCode::Char;
+    let mut snapshot = crate::doctor::build_bootstrap_snapshot();
+    snapshot.report.checks.toolchain.selected_mise_tools = vec!["neovim".into()];
+    let mut app = super::App::new(snapshot);
+    app.set_tab(super::Tab::Software);
+    app.tools_filter = "nvim".into();
+    app.nvim = Some(super::nvim::Report {
+        version: "NVIM vTEST".into(),
+        plugins: vec![("flash.nvim".into(), true)],
+        servers: vec![("lua_ls".into(), Some("lua-language-server".into()), true)],
+        mappings: vec![("i jk".into(), "Leave insert mode".into())],
+        ..Default::default()
+    });
+    for text in [
+        "NVIM vTEST",
+        "flash.nvim",
+        "lua-language-server",
+        "Leave insert mode",
+    ] {
+        assert!(screen(&mut app).join("\n").contains(text), "{text}");
+        press(&mut app, Char(']'));
+    }
+    assert_eq!(app.nvim_page, 0);
+    press(&mut app, Char('['));
+    assert_eq!(app.nvim_page, 3);
+    press(&mut app, Char('e'));
+    let super::PendingAction::RunCommand { args, .. } = app.pending_action.unwrap();
+    assert!(args[0].ends_with("private_dot_config/nvim/init.lua"));
+}
+
+#[test]
 fn dynamic_tabs_match_numbers_cycles_and_mouse_cells() {
     use super::{App, Tab};
     use crossterm::event::KeyCode::*;
@@ -149,7 +312,7 @@ fn dynamic_tabs_match_numbers_cycles_and_mouse_cells() {
         app.update_snapshot(next, None);
         let tabs = app.visible_tabs();
         assert_eq!(app.tab, Tab::Network);
-        assert_eq!(tabs.len(), if desktop { 6 } else { 5 });
+        assert_eq!(tabs.len(), if desktop { 7 } else { 6 });
         assert_eq!(tabs.contains(&Tab::Hardware), desktop);
         let header = &screen(&mut app)[0];
         assert_eq!(app.visible_tab_bounds.len(), tabs.len());
@@ -175,7 +338,7 @@ fn dynamic_tabs_match_numbers_cycles_and_mouse_cells() {
             app.set_tab(Tab::Hardware);
         } else {
             press(&mut app, Char('1'));
-            press(&mut app, Char('6'));
+            press(&mut app, Char('7'));
             assert_eq!(app.tab, Tab::Network);
         }
     }
@@ -460,7 +623,7 @@ fn tui_chrome_is_minimalist_pua_free_and_aligned() {
 
     // Minimalist top bar: numbered tabs only (no redundant app title), right status is `● laptop`.
     assert!(!row0.contains("dotfiles"), "redundant app title should be omitted: {row0}");
-    assert!(row0.contains("1 Network") && row0.contains("2 Hardware") && row0.contains("6 Themes"), "{row0}");
+    assert!(row0.contains("1 Network") && row0.contains("2 Hardware") && row0.contains("7 Themes"), "{row0}");
     assert!(row0.contains("● laptop"), "{row0}");
     assert!(!row0.contains("rose-pine-dawn"), "theme should not clutter header: {row0}");
     assert!(!row0.contains("hhkb"), "hhkb should not clutter header: {row0}");
@@ -563,7 +726,7 @@ fn mouse_selects_scrolled_cards_and_skips_group_headers() {
     handle_mouse(&mut app, click, Position::new(5, 5));
     assert_eq!((app.safety_idx, app.inspector_scroll), (2, 0));
 
-    app.set_tab(Tab::Tools);
+    app.set_tab(Tab::Agents);
     let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
     terminal.draw(|f| ui::render(f, &mut app)).unwrap();
     assert!(buffer_row(terminal.backend().buffer(), 6, 100).contains("Agents"));
@@ -588,14 +751,14 @@ fn overflow_chevrons_move_one_tab_in_either_direction() {
     assert!(!app.visible_tabs().contains(&Tab::Hardware));
     let mut terminal = Terminal::new(TestBackend::new(24, 16)).unwrap();
     for (from, arrow, to) in [
-        (Tab::Network, "›", Tab::Machines),
-        (Tab::Machines, "‹", Tab::Network),
-        (Tab::Themes, "‹", Tab::Tools),
+        (Tab::Network, "›", Tab::Software),
+        (Tab::Software, "‹", Tab::Network),
+        (Tab::Themes, "‹", Tab::Safety),
     ] {
         app.set_tab(from);
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        if from == Tab::Machines {
-            assert!(buffer_row(terminal.backend().buffer(), 0, 24).contains("2 Machines"));
+        if from == Tab::Software {
+            assert!(buffer_row(terminal.backend().buffer(), 0, 24).contains("2 Software"));
         }
         let x = (0..24)
             .find(|&x| terminal.backend().buffer()[(x, 0)].symbol() == arrow)
@@ -768,10 +931,10 @@ fn tui_lists_span_full_height_gutter_and_separate_columns() {
     assert_eq!(sbuf[(1, sec_y)].symbol(), "▎");
     assert_eq!(sbuf[(1, sec_y + 1)].symbol(), "▎");
 
-    // Tools tab keeps at least 2 spaces between long package IDs and status badges.
+    // Software tab keeps at least 2 spaces between long package IDs and status badges.
     app.toolchain_rows = vec![ToolchainRow {
         layer: "mise",
-        category: "system",
+        category: "mise",
         id: "very-long-package-identifier-name".to_string(),
         detail: "1.0.0".to_string(),
         status: "installed".to_string(),
@@ -781,16 +944,17 @@ fn tui_lists_span_full_height_gutter_and_separate_columns() {
         upgrade_note: None,
         upgrade_bump: None,
     }];
-    app.set_tab(Tab::Tools);
+    app.set_tab(Tab::Software);
+    app.fold('R');
     terminal.draw(|f| ui::render(f, &mut app)).expect("render tools");
     let tbuf = terminal.backend().buffer();
     let trows: Vec<String> = (0..h).map(|y| buffer_row(tbuf, y, w)).collect();
     let pkg_row = trows
         .iter()
-        .find(|r| r.contains("system") && r.contains("installed"))
+        .find(|r| r.contains("very-long") && r.contains("installed"))
         .expect("long tool row");
     assert!(
-        pkg_row.contains("system very-long") && pkg_row.contains("  installed"),
-        "category/id/status must never collide: {pkg_row}"
+        pkg_row.contains("  installed"),
+        "leave space before status: {pkg_row}"
     );
 }

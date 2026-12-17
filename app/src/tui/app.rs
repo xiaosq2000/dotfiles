@@ -15,19 +15,21 @@ use std::time::Instant;
 pub enum Tab {
     Network,
     Hardware,
+    Software,
     Machines,
+    Agents,
     Safety,
-    Tools,
     Themes,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Network,
         Tab::Hardware,
+        Tab::Software,
         Tab::Machines,
+        Tab::Agents,
         Tab::Safety,
-        Tab::Tools,
         Tab::Themes,
     ];
 
@@ -37,7 +39,8 @@ impl Tab {
             Tab::Hardware => "Hardware",
             Tab::Machines => "Machines",
             Tab::Safety => "Safety",
-            Tab::Tools => "Tools",
+            Tab::Agents => "Agents",
+            Tab::Software => "Software",
             Tab::Themes => "Themes",
         }
     }
@@ -68,7 +71,7 @@ pub struct ThemeListItem {
     pub active: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ToolchainRow {
     pub layer: &'static str,
     pub category: &'static str,
@@ -152,6 +155,7 @@ pub enum MachineListEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolItemKind {
     Agent(&'static str),
+    Group(super::software::Path),
     Toolchain(usize),
 }
 
@@ -160,6 +164,7 @@ pub enum ClickTarget {
     Tab(Tab),
     Row(usize),
     MachinePage(usize),
+    NvimPage(usize),
 }
 
 pub struct App {
@@ -173,6 +178,9 @@ pub struct App {
     pub safety_idx: usize,
     pub tools_idx: usize,
     pub theme_idx: usize,
+    pub(super) pending_g: Option<Instant>,
+    pub(super) nvim: Option<super::nvim::Report>,
+    pub(super) nvim_page: usize,
     pub inspector_scroll: u16,
     pub inspector_max_scroll: u16,
     pub visible_tab_bounds: Vec<(Tab, u16, u16)>,
@@ -185,6 +193,11 @@ pub struct App {
     pub filter_active: bool,
     pub themes: Vec<ThemeListItem>,
     pub toolchain_rows: Vec<ToolchainRow>,
+    pub(super) inventory: super::software::Inventory,
+    pub(super) expanded: std::collections::BTreeSet<super::software::Path>,
+    pub(super) pending_z: Option<Instant>,
+    other_list: (usize, String, Option<usize>),
+    pub(super) before_search: Option<usize>,
     pub machine_names: Vec<String>,
     pub machine_entries: Vec<MachineListEntry>,
     pub machine_docs: BTreeMap<String, MachineDocAvailability>,
@@ -235,6 +248,9 @@ impl App {
             safety_idx: 0,
             tools_idx: 0,
             theme_idx: 0,
+            pending_g: None,
+            nvim: None,
+            nvim_page: 0,
             inspector_scroll: 0,
             inspector_max_scroll: 0,
             visible_tab_bounds: Vec::new(),
@@ -247,6 +263,11 @@ impl App {
             filter_active: false,
             themes: Vec::new(),
             toolchain_rows: Vec::new(),
+            inventory: Default::default(),
+            expanded: Default::default(),
+            pending_z: None,
+            other_list: Default::default(),
+            before_search: None,
             machine_names: Vec::new(),
             machine_entries: Vec::new(),
             machine_docs: BTreeMap::new(),
@@ -415,34 +436,33 @@ impl App {
                 upgrade_bump: b.bump,
             });
         }
-        if let Some(ref cat) = compiled_cat {
+        if let Some(cat) = compiled_cat {
             for t in &cat.targets {
-                if t.layer == Layer::Pixi {
-                    let b = prev_badges
-                        .get(&("pixi", t.id.clone()))
-                        .cloned()
-                        .unwrap_or_default();
-                    rows.push(ToolchainRow {
-                        layer: "pixi",
-                        category: "pixi",
-                        id: t.id.clone(),
-                        detail: if t.description.is_empty() {
-                            "pixi global environment".to_string()
-                        } else {
-                            t.description.clone()
-                        },
-                        status: if tc.pixi.is_some() {
-                            "managed".to_string()
-                        } else {
-                            "pixi missing".to_string()
-                        },
-                        ok: tc.pixi.is_some(),
-                        upgrade_status: b.status,
-                        upgrade_new: b.new_ver,
-                        upgrade_note: b.note,
-                        upgrade_bump: b.bump,
-                    });
-                }
+                let (category, fallback) = match t.layer {
+                    Layer::Pixi => ("pixi", "pixi global environment"),
+                    Layer::Sheldon => ("zsh", "sheldon zsh plugin"),
+                    _ => continue,
+                };
+                let layer = t.layer.name();
+                let b = prev_badges
+                    .get(&(layer, t.id.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                rows.push(ToolchainRow {
+                    layer,
+                    category,
+                    id: t.id.clone(),
+                    detail: if t.description.is_empty() {
+                        fallback.into()
+                    } else {
+                        t.description.clone()
+                    },
+                    upgrade_status: b.status,
+                    upgrade_new: b.new_ver,
+                    upgrade_note: b.note,
+                    upgrade_bump: b.bump,
+                    ..Default::default()
+                });
             }
         }
         for item in &self.snapshot.fetch_items {
@@ -470,32 +490,8 @@ impl App {
                 upgrade_bump: b.bump,
             });
         }
-        if let Some(ref cat) = compiled_cat {
-            for t in &cat.targets {
-                if t.layer == Layer::Sheldon {
-                    let b = prev_badges
-                        .get(&("sheldon", t.id.clone()))
-                        .cloned()
-                        .unwrap_or_default();
-                    rows.push(ToolchainRow {
-                        layer: "sheldon",
-                        category: "zsh",
-                        id: t.id.clone(),
-                        detail: if t.description.is_empty() {
-                            "sheldon zsh plugin".to_string()
-                        } else {
-                            t.description.clone()
-                        },
-                        status: "plugin".to_string(),
-                        ok: true,
-                        upgrade_status: b.status,
-                        upgrade_new: b.new_ver,
-                        upgrade_note: b.note,
-                        upgrade_bump: b.bump,
-                    });
-                }
-            }
-        }
+        self.inventory.complete(&mut rows, &self.snapshot);
+        rows.sort_by_key(|row| super::software::order(row.path()));
         self.toolchain_rows = rows;
         self.clamp_tools_idx();
 
@@ -775,6 +771,9 @@ impl App {
     pub fn filtered_tool_items(&self) -> Vec<ToolItemKind> {
         let q = self.tools_filter.trim().to_ascii_lowercase();
         let mut out = Vec::new();
+        if self.tab != Tab::Agents {
+            return super::software::visible(&self.toolchain_rows, &self.expanded, &q);
+        }
         let ag = &self.snapshot.report.checks.agents;
         for &name in &AGENT_NAMES {
             let matches_agent = if q.is_empty() {
@@ -793,29 +792,17 @@ impl App {
                 out.push(ToolItemKind::Agent(name));
             }
         }
-        for (i, r) in self.toolchain_rows.iter().enumerate() {
-            let matches_row = if q.is_empty() {
-                true
-            } else {
-                r.id.to_ascii_lowercase().contains(&q)
-                    || r.layer.to_ascii_lowercase().contains(&q)
-                    || r.category.to_ascii_lowercase().contains(&q)
-                    || r.detail.to_ascii_lowercase().contains(&q)
-                    || r.status.to_ascii_lowercase().contains(&q)
-                    || r.upgrade_status
-                        .as_deref()
-                        .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
-                    || (q == "outdated"
-                        && matches!(
-                            r.upgrade_status.as_deref(),
-                            Some("available" | "estimated" | "cooldown")
-                        ))
-            };
-            if matches_row {
-                out.push(ToolItemKind::Toolchain(i));
-            }
-        }
         out
+    }
+
+    pub(super) fn clear_filter(&mut self) {
+        self.filter_active = false;
+        self.tools_filter.clear();
+        if let Some(idx) = self.before_search.take() {
+            self.tools_idx = idx;
+        }
+        self.clamp_tools_idx();
+        self.inspector_scroll = 0;
     }
 
     pub fn clamp_tools_idx(&mut self) {
@@ -838,7 +825,13 @@ impl App {
             tab
         };
         if self.tab != tab {
+            if (self.tab == Tab::Agents) != (tab == Tab::Agents) {
+                std::mem::swap(&mut self.tools_idx, &mut self.other_list.0);
+                std::mem::swap(&mut self.tools_filter, &mut self.other_list.1);
+                std::mem::swap(&mut self.before_search, &mut self.other_list.2);
+            }
             self.tab = tab;
+            self.clamp_tools_idx();
             self.inspector_scroll = 0;
             self.filter_active = false;
         }
@@ -896,8 +889,28 @@ impl App {
                 self.machine_idx = idx;
             }
             Tab::Safety => self.safety_idx = idx,
-            Tab::Tools => self.tools_idx = idx,
+            Tab::Agents | Tab::Software => self.tools_idx = idx,
             Tab::Themes => self.theme_idx = idx,
+        }
+    }
+
+    pub(super) fn on_neovim(&self) -> bool {
+        self.tab == Tab::Software
+            && matches!(self.selected_tool_item(), Some(ToolItemKind::Toolchain(i))
+                if self.toolchain_rows[i].layer == "mise" && self.toolchain_rows[i].id == "neovim")
+    }
+
+    pub(super) fn jump(&mut self, last: bool) {
+        let count = match self.tab {
+            Tab::Network => self.network_items.len(),
+            Tab::Hardware => self.hardware_cards.len(),
+            Tab::Machines => self.machine_entries.len(),
+            Tab::Safety => SafetySection::ALL.len(),
+            Tab::Agents | Tab::Software => self.filtered_tool_items().len(),
+            Tab::Themes => self.themes.len(),
+        };
+        if count > 0 {
+            self.select_row(if last { count - 1 } else { 0 });
         }
     }
 
@@ -917,7 +930,7 @@ impl App {
             Tab::Safety => {
                 self.safety_idx = (self.safety_idx + 1) % SafetySection::ALL.len();
             }
-            Tab::Tools => {
+            Tab::Software | Tab::Agents => {
                 let n = self.filtered_tool_items().len();
                 if n > 0 {
                     self.tools_idx = (self.tools_idx + 1) % n;
@@ -950,7 +963,7 @@ impl App {
                 let n = SafetySection::ALL.len();
                 self.safety_idx = (self.safety_idx + n - 1) % n;
             }
-            Tab::Tools => {
+            Tab::Software | Tab::Agents => {
                 let n = self.filtered_tool_items().len();
                 if n > 0 {
                     self.tools_idx = (self.tools_idx + n - 1) % n;
