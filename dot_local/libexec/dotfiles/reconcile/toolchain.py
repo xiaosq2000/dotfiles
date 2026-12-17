@@ -353,7 +353,13 @@ def _reconcile_nvim(
     # :qa! alone exits zero on Lua errors. PackChanged callback failures
     # can also bypass xpcall and only set v:errmsg.
     lua = (
-        "lua local ok, err = xpcall(function() "
+        "lua if vim.fn.has('nvim-0.13') == 0 then "
+        "local v = vim.version and vim.version(); "
+        "local found = v and string.format('%d.%d.%d', v.major, v.minor, v.patch) or 'unknown'; "
+        "io.stderr:write(string.format("
+        "'Neovim >= 0.13 required (found %s); run `dotfiles upgrade neovim` then `dotfiles sync`\\n', found)); "
+        "vim.cmd('cq 2') end "
+        "local ok, err = xpcall(function() "
         f"require('config.pack').reconcile({{ no_externals = {str(ctx.no_externals).lower()} }}) "
         "if vim.v.errmsg ~= '' then error(vim.v.errmsg) end "
         "end, debug.traceback); "
@@ -368,7 +374,10 @@ def _reconcile_nvim(
     except subprocess.TimeoutExpired:
         return fail("nvim pack reconcile timed out after 600 seconds")
     if res.returncode != 0:
-        return fail(f"nvim pack reconcile failed (exit {res.returncode}): {(res.stderr or res.stdout).strip()}")
+        detail = (res.stderr or res.stdout).strip()
+        if res.returncode == 2:
+            return fail(detail)
+        return fail(f"nvim pack reconcile failed (exit {res.returncode}): {detail}")
     actions.append(action)
     return True, not (ctx.no_externals and missing)
 

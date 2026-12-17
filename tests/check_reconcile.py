@@ -449,6 +449,18 @@ def test_nvim_reconcile() -> None:
             assert "exit 1" in failed["issues"][0], failed
             assert failed["state"]["digests"]["nvim_plugins"] == "third", failed
 
+        # Older Neovim (< 0.13) must fail before loading pack.lua with a clean upgrade hint.
+        shim.write_text(
+            '#!/bin/sh\n'
+            'PATH="$PATH:/usr/bin:/bin" exec "$TEST_NVIM" '
+            '--cmd "lua local o=vim.fn; vim.fn=setmetatable({has=function() return 0 end},{__index=o}); '
+            'vim.version=function() return {major=0,minor=12,patch=1} end" "$@"\n'
+        )
+        shim.chmod(0o755)
+        old = reconcile(error="Neovim >= 0.13 required (found 0.12.1); run `dotfiles upgrade neovim` then `dotfiles sync`")
+        assert "stack traceback" not in old["issues"][0], old
+        assert old["state"]["digests"]["nvim_plugins"] == "third", old
+
 
 def test_pixi_mise_order_and_chezmoi_handoff() -> None:
     for fresh in (False, True):

@@ -1,3 +1,11 @@
+if vim.fn.has("nvim-0.13") == 0 then
+	vim.notify(
+		"Neovim >= 0.13 required; run `dotfiles upgrade neovim` then `dotfiles sync`",
+		vim.log.levels.ERROR
+	)
+	return
+end
+
 require("core.options")
 require("core.keymaps")
 require("core.autocmds")

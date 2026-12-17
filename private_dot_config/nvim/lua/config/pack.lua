@@ -1,3 +1,8 @@
+assert(
+	vim.fn.has("nvim-0.13") == 1,
+	"Neovim >= 0.13 required; run `dotfiles upgrade neovim` then `dotfiles sync`"
+)
+
 local M = {}
 local env = require("core.env")
 local catalog = require("config.pack_specs")
