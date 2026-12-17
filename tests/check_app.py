@@ -605,7 +605,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
             assert "@agents:" in fast_res.stdout and "@fonts:" in fast_res.stdout, fast_res.stdout
             assert "neovim:" in fast_res.stdout and "kitty:" in fast_res.stdout, fast_res.stdout
             assert "zsh-vi-mode:" in fast_res.stdout, fast_res.stdout
-            for token in ("@editor:", "@nvim:", "blink.cmp:", "catppuccin:"):
+            for token in ("@mise:", "@pixi:", "@fetch:", "@sheldon:"):
                 assert token in fast_res.stdout, fast_res.stdout
             if expect_alma:
                 assert "alma-server:" in fast_res.stdout, fast_res.stdout

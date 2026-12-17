@@ -1,5 +1,5 @@
 //! Node-local lock, durable pending record, and disposable read-only probe cache.
-use super::{Catalog, Layer, Options, Probe, Selection, nvim, runner, sheldon};
+use super::{Catalog, Layer, Options, Probe, Selection, runner, sheldon};
 use crate::infra::{home_dir, sha256_hex, xdg_config_home, xdg_data_home, xdg_state_home};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
@@ -164,8 +164,6 @@ fn fingerprint() -> Vec<u128> {
         runner::pixi_home().join("manifests/pixi-global.toml"),
         config.join("dotfiles/downloads.json"),
         dir().join("downloads.lock.json"),
-        config.join("nvim/lua/config/pack_specs.lua"),
-        xdg_state_home(&home).join("nvim/nvim-pack-lock.json"),
         config.join("sheldon/plugins.toml"),
         xdg_data_home(&home).join("sheldon/plugins.lock"),
     ] {
@@ -208,7 +206,6 @@ impl Key {
     pub fn new(
         catalog: &Catalog,
         dirs: &sheldon::Dirs,
-        nvim_dirs: &nvim::Dirs,
         selection: &Selection,
         options: Options,
     ) -> Result<Self> {
@@ -216,7 +213,6 @@ impl Key {
         let signature = sha256_hex(&serde_json::to_vec(&(
             catalog,
             dirs,
-            nvim_dirs,
             selection,
             options.now,
             options.check_rolling,

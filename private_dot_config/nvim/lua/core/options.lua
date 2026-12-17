@@ -87,19 +87,27 @@ vim.diagnostic.config({
 ---------------------------------- message ui ----------------------------------
 --------------------------------------------------------------------------------
 vim.opt.messagesopt:append({ "timeout:2500", "maxheight:35" })
-require("vim._core.ui2").enable({
-	msg = {
-		targets = {
-			default = "msg",
-			list_cmd = "pager",
-			shell_out = "pager",
-			shell_err = "pager",
-			verbose = "pager",
-			lua_error = "pager",
-			rpc_error = "pager",
+local ok, ui2 = pcall(require, "vim._core.ui2")
+if ok then
+	local enabled, err = pcall(ui2.enable, {
+		msg = {
+			targets = {
+				default = "msg",
+				list_cmd = "pager",
+				shell_out = "pager",
+				shell_err = "pager",
+				verbose = "pager",
+				lua_error = "pager",
+				rpc_error = "pager",
+			},
+			msg = { height = 0.25 },
+			dialog = { height = 0.45 },
+			pager = { height = 0.7 },
 		},
-		msg = { height = 0.25 },
-		dialog = { height = 0.45 },
-		pager = { height = 0.7 },
-	},
-})
+	})
+	if not enabled then
+		vim.schedule(function()
+			vim.notify_once("ui2: " .. tostring(err), vim.log.levels.WARN)
+		end)
+	end
+end

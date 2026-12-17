@@ -260,11 +260,6 @@ packages = ["clang-tools"]
 description = "Language runtimes and build systems"
 mise = ["uv", "node", "pnpm", "deno", "rust", "cmake", "ninja"]
 
-[upgrade_groups.editor]
-description = "Neovim and vim.pack plugins"
-mise = ["neovim"]
-nvim_all = true
-
 [upgrade_groups.shell]
 description = "Zsh, prompt, navigation, and shell plugins"
 aliases = ["zsh"]

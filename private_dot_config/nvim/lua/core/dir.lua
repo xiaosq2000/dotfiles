@@ -50,7 +50,8 @@ api.nvim_set_decoration_provider(ns, {
 		for i, line in ipairs(api.nvim_buf_get_lines(buf, first, stop, false)) do
 			local row = first + i - 1
 			if cache[row] == nil then
-				local name = line:gsub("/$", "")
+				local raw = line:gsub("%z", "\n")
+				local name = raw:gsub("/$", "")
 				cache[row] = marker(vim.fs.joinpath(cache.dir, name))
 			end
 			if cache[row] then

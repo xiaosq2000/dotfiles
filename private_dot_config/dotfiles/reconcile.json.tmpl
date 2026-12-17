@@ -31,19 +31,7 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
 {{- if $sysParts -}}
 {{-   $systemTreeDigest = (join "\n" $sysParts | sha256sum) -}}
 {{- end -}}
-{{- $nvimPlugins := dict -}}
-{{- if has "neovim" $selection.mise -}}
-{{-   $nvimPlugins = deepCopy .nvim.plugins -}}
-{{-   range $name, $scheme := .schemes -}}
-{{-     $_ := set $nvimPlugins $scheme.nvimName (dict
-          "repo" $scheme.nvimRepo
-          "description" (get $scheme "description" | default (printf "%s Neovim theme" $name))
-        ) -}}
-{{-   end -}}
-{{- end -}}
-{{- $nvimSpecs := includeTemplate "private_dot_config/nvim/lua/config/pack_specs.lua.tmpl" . -}}
 {{- $digests := dict
-      "nvim_plugins" (printf "%s%s" $nvimSpecs (include "private_dot_config/nvim/lua/config/pack.lua") | sha256sum)
       "pixi_global" (includeTemplate "dot_pixi/manifests/pixi-global.toml.tmpl" . | sha256sum)
       "mise_config" (includeTemplate "private_dot_config/mise/config.toml.tmpl" . | sha256sum)
       "sheldon_plugins" (include "private_dot_config/sheldon/plugins.toml" | sha256sum)
@@ -70,7 +58,7 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
 {{-   $_ := set $miseBins $id (get $spec "bin" | default $id) -}}
 {{- end -}}
 {{- /*
-  Unified 5-layer upgrade catalog compiled once from .chezmoidata/* +
+  Unified 4-layer upgrade catalog compiled once from .chezmoidata/* +
   software-selection + sheldon plugins.toml (zero $HOME probes).
   Used by `dotfiles` for upgrades, dashboard rows, and completion.
 */ -}}
@@ -221,26 +209,7 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
         "description" (ternary (printf "sheldon plugin (%s)" $gh) "sheldon zsh plugin" (ne $gh ""))
       ) -}}
 {{- end -}}
-{{- $nvimKeys := list -}}
-{{- range $name, $spec := $nvimPlugins -}}
-{{-   $key := printf "nvim:%s" $name -}}
-{{-   $_ := set $activeKeys $key true -}}
-{{-   $nvimKeys = append $nvimKeys $key -}}
-{{-   $version := get $spec "version" -}}
-{{-   $upgTargets = append $upgTargets (dict
-        "layer" "nvim"
-        "id" $name
-        "backend_id" $spec.repo
-        "kind" "nvim"
-        "policy" (ternary "track" "latest" (ne $version ""))
-        "requested" (default "HEAD" $version)
-        "version_kind" (get $spec "version_kind")
-        "aliases" (list)
-        "description" $spec.description
-      ) -}}
-{{- end -}}
 {{- $upgGroups := dict
-      "nvim" (dict "description" "All nvim items (Neovim vim.pack plugins)" "members" ($nvimKeys | sortAlpha))
       "mise" (dict "description" "All mise items (CLIs, runtimes, LSPs, and agents)" "members" ($miseKeys | sortAlpha))
       "pixi" (dict "description" "All pixi items (Global environments)" "members" ($pixiKeys | sortAlpha))
       "fetch" (dict "description" "All fetch items (managed apps and fonts)" "members" ($fetchKeys | sortAlpha))
@@ -264,9 +233,6 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
 {{-   end -}}
 {{-   if (get $gspec "sheldon_all" | default false) -}}
 {{-     $members = concat $members $sheldonKeys -}}
-{{-   end -}}
-{{-   if (get $gspec "nvim_all" | default false) -}}
-{{-     $members = concat $members $nvimKeys -}}
 {{-   end -}}
 {{-   $entry := dict "description" (get $gspec "description" | default $gname) "members" ($members | uniq | sortAlpha) -}}
 {{-   $_ := set $upgGroups $gname $entry -}}
@@ -316,7 +282,6 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
       "secrets" .secrets
       "selection" $selection
       "mise_bins" $miseBins
-      "nvim_plugins" (keys $nvimPlugins | sortAlpha)
       "zotero_plugins" (ternary .zotero_plugins (dict) (has "zotero" $selection.system_packages))
       "upgrade_catalog" $upgradeCatalog
       "herdr_plugin_manifest" $herdrManifest

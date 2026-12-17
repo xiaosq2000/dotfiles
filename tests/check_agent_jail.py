@@ -30,19 +30,83 @@ spec.loader.exec_module(cs)
 assert list(cs.PROTECTED) == POLICY["repo"]["protected_source_dirs"]
 assert cs.HOME_EXCEPTIONS == set(POLICY["repo"]["home_path_exceptions"])
 
-PACK_NOTICE = "Missing Neovim plugins; run dotfiles reconcile"
-PACK_FIXTURE = """
+PACK_NOTICE = "Missing Neovim plugins; open nvim interactively once"
+THEME_FIXTURE = """
 return {
-  active_theme = {plugin = "catppuccin", scheme = "default", term_colors = true},
+  active = {plugin = "catppuccin", scheme = "default"},
   plugins = {
-    {name = "dooing"}, {name = "vim-suda"}, {name = "missing"},
-    {name = "catppuccin"}, {name = "friendly-snippets"},
+    {name = "catppuccin", src = "https://github.com/catppuccin/nvim"},
+    {name = "rose-pine", src = "https://github.com/rose-pine/neovim"},
   },
 }
 """
 
 with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     base = Path(tmp)
+    # Exercise the version gate independently of bwrap, using real Git and files.
+    if shutil.which("nvim"):
+        blink = base / "data/nvim/site/pack/core/opt/blink.cmp"
+        blink.mkdir(parents=True)
+        for args in (
+            ["init", "-q"],
+            ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "commit", "--allow-empty", "--no-gpg-sign", "-qm", "fixture"],
+            ["tag", "v1.0.0"],
+        ):
+            subprocess.run(["git", *args], cwd=blink, check=True)
+        matrix = base / "blink.lua"
+        matrix.write_text("""
+vim.opt.rtp:prepend("private_dot_config/nvim")
+local env = require("core.env")
+assert(not env.can_mutate_runtime)
+local fuzzy
+package.loaded["blink.cmp"] = { setup = function(opts) fuzzy = opts.fuzzy end }
+local setup = require("plugins.lsp.blink-cmp")
+local function expect(implementation)
+  setup({})
+  assert(fuzzy.implementation == implementation, fuzzy.implementation)
+end
+local plugin = vim.fn.stdpath("data") .. "/site/pack/core/opt/blink.cmp"
+local dir = plugin .. "/target/release/"
+vim.fn.mkdir(dir, "p")
+local so, marker = dir .. "libblink_cmp_fuzzy.so", dir .. "version"
+local sha = vim.system({"git", "-C", plugin, "rev-parse", "HEAD"}):wait().stdout:sub(1, 40)
+local function write(path, value)
+  assert(vim.fn.writefile({value}, path, "b") == 0)
+end
+local stale = string.rep("0", 40)
+write(marker, stale)
+expect("lua")
+assert(vim.fn.readfile(marker)[1] == stale)
+env.can_mutate_runtime = true
+expect("prefer_rust")
+assert(not vim.uv.fs_stat(marker))
+env.can_mutate_runtime = false
+write(so, "binary")
+expect("prefer_rust")
+write(marker, stale)
+expect("lua")
+assert(vim.fn.readfile(marker)[1] == stale)
+write(marker, sha)
+expect("prefer_rust")
+write(marker, "v1.0.0")
+expect("lua")
+if vim.fn.executable("sha256sum") == 1 then
+  write(so .. ".sha256", vim.fn.sha256("wrong"))
+  expect("lua")
+end
+write(so .. ".sha256", vim.fn.sha256("binary") .. "  binary")
+expect("prefer_rust")
+write(marker, "v0.1.0")
+expect("lua")
+assert(vim.fn.readfile(marker)[1] == "v0.1.0")
+""")
+        subprocess.run(
+            ["nvim", "-i", "NONE", "-l", str(matrix)], cwd=ROOT, check=True,
+            env={**os.environ, "DOTFILES_AGENT_JAIL": "1", "NVIM_APPNAME": "nvim",
+                 **{f"XDG_{key}_HOME": str(base / key.lower()) for key in ("CONFIG", "DATA", "STATE", "CACHE")}},
+        )
+
     home = base / "home"
     ws = home / "work"
     (ws / ".git/hooks").mkdir(parents=True)
@@ -870,7 +934,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
                     home / ".config/nvim",
                     ignore=shutil.ignore_patterns("*.tmpl"),
                 )
-                (home / ".config/nvim/lua/config/pack_specs.lua").write_text(PACK_FIXTURE)
+                (home / ".config/nvim/lua/config/theme.lua").write_text(THEME_FIXTURE)
                 r_nvim = run_jail(
                     "--backend",
                     "bwrap",
@@ -1393,14 +1457,15 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             ro_cfg / "nvim",
             ignore=shutil.ignore_patterns("*.tmpl"),
         )
-        (ro_cfg / "nvim/lua/config/pack_specs.lua").write_text(PACK_FIXTURE)
+        (ro_cfg / "nvim/lua/config/theme.lua").write_text(THEME_FIXTURE)
         opt = ro_nvim_data / "site/pack/core/opt"
         for plugin in ("dooing", "vim-suda", "friendly-snippets"):
             (opt / plugin).mkdir(parents=True)
+            (opt / plugin / "README").write_text("fixture")
         theme = opt / "catppuccin/lua"
         theme.mkdir(parents=True)
         (theme / "catppuccin.lua").write_text(
-            "return {setup = function(opts) assert(opts.term_colors and opts.auto_integrations == false) end}\n"
+            "return {setup = function(opts) assert(opts.term_colors and opts.auto_integrations == false); vim.g.theme_ready = 1 end}\n"
         )
         opt.chmod(0o555)
         ro_nvim_data.chmod(0o555)
@@ -1415,19 +1480,22 @@ assert(env.in_agent_jail == true, "expected env.in_agent_jail == true")
 assert(env.can_mutate_runtime == false, "expected can_mutate_runtime == false")
 assert(env.can_persist_global_state == false, "expected can_persist_global_state == false")
 assert(env.can_elevate_privs == false, "expected can_elevate_privs == false")
-local notices = 0
-vim.notify_once = function(msg)
-  assert(msg:find("dotfiles reconcile"))
+local notices, calls = 0, 0
+vim.notify = function(msg, level)
+  assert(msg == {json.dumps(PACK_NOTICE)} and level == vim.log.levels.WARN, msg)
   notices = notices + 1
 end
-vim.pack.add = function() error("startup must not call vim.pack.add") end
-vim.pack.get = function() error("startup must not sync the lockfile") end
+vim.pack = setmetatable({{}}, {{__index = function(_, key)
+  calls = calls + 1
+  error("unexpected vim.pack." .. key)
+end}})
 vim.system = function() error("startup must not spawn git") end
 -- Even an inactive Catppuccin must be safe to switch to later.
-require("config.pack_specs").active_theme = {{plugin = "rose-pine", term_colors = false}}
+require("config.theme").active.plugin = "rose-pine"
 require("config.pack").setup()
-assert(package.loaded.catppuccin)
-assert(vim.wait(100, function() return notices == 1 end))
+assert(vim.g.theme_ready == 1 and notices == 1 and calls == 0)
+assert(vim.env.VSCODE_DIFF_NO_AUTO_INSTALL == "1")
+assert(vim.env.CODEDIFF_WATCHER_NO_AUTO_INSTALL == "1")
 assert(vim.o.packlockfile == vim.fn.stdpath("state") .. "/nvim-pack-lock.json")
 assert(not vim.uv.fs_stat(vim.o.packlockfile))
 assert(vim.o.rtp:find("/opt/friendly-snippets", 1, true))
@@ -1435,17 +1503,18 @@ assert(not vim.o.rtp:find("/opt/dooing", 1, true))
 assert(not vim.o.rtp:find("/opt/vim-suda", 1, true))
 -- treesitter config must skip install() inside agent-jail.
 local installed = false
-package.loaded["nvim-treesitter"] = {{
-  install = function()
-    installed = true
-  end,
-  indentexpr = function()
-    return 0
-  end,
-}}
+package.loaded["nvim-treesitter"] = {{ install = function() installed = true end }}
 package.loaded["nvim-treesitter.parsers"] = {{}}
-require("plugins.lsp.treesitter")()
-assert(installed == false, "treesitter.install must be skipped in agent-jail")
+require("plugins.lsp.treesitter")
+vim.wait(20)
+assert(not installed, "treesitter.install must be skipped in agent-jail")
+
+local fuzzy
+package.loaded["blink.cmp"] = {{ setup = function(opts) fuzzy = opts.fuzzy end }}
+local setup = require("plugins.lsp.blink-cmp")
+setup({{}})
+assert(fuzzy.implementation == "lua" and fuzzy.frecency.enabled == false)
+assert(calls == 0)
 """,
                 encoding="utf-8",
             )
@@ -1494,8 +1563,9 @@ assert(installed == false, "treesitter.install must be skipped in agent-jail")
 vim.opt.rtp:prepend({json.dumps(str(ROOT / "private_dot_config/nvim"))})
 local env = require("core.env")
 assert(env.scrollback_pager == true and env.can_mutate_runtime == false)
+vim.pack = setmetatable({{}}, {{__index = function(_, key) error("unexpected vim.pack." .. key) end}})
 require("config.pack").setup()
-assert(package.loaded.catppuccin)
+assert(vim.g.theme_ready == 1 and not package.loaded["plugins.tools.suda"])
 assert(not vim.o.rtp:find("/opt/friendly-snippets", 1, true))
 """,
                 encoding="utf-8",
