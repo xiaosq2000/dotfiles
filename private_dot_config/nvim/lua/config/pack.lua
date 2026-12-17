@@ -20,6 +20,12 @@ end
 
 local built_this_run = {}
 
+local function git(path, ...)
+	local result = vim.system({ "git", ... }, { cwd = path, text = true }):wait()
+	assert(result.code == 0, path .. ": " .. result.stderr)
+	return vim.trim(result.stdout)
+end
+
 local function has_worktree(path)
 	for entry in vim.fs.dir(path) do
 		if entry ~= ".git" then
@@ -29,7 +35,7 @@ local function has_worktree(path)
 	return false
 end
 
-local function has_blink_binary(path)
+local function has_blink_so(path)
 	local dir = path .. "/target/release/"
 	for _, name in ipairs({
 		"libblink_cmp_fuzzy.so",
@@ -43,6 +49,35 @@ local function has_blink_binary(path)
 	return false
 end
 
+local function read_blink_version(path)
+	local file = io.open(path .. "/target/release/version", "rb")
+	if not file then
+		return nil
+	end
+	local content = file:read("*a")
+	file:close()
+	return content
+end
+
+local function write_blink_version(path, version)
+	local dir = path .. "/target/release"
+	vim.fs.mkdir(dir, { parents = true })
+	local dest = dir .. "/version"
+	local tmp = dest .. "." .. vim.fn.getpid()
+	-- Binary mode omits the trailing newline; blink.cmp requires #version == 40
+	-- to accept a pre-populated binary when prebuilt_binaries.download = false.
+	assert(vim.fn.writefile({ version }, tmp, "b") == 0)
+	assert(vim.uv.fs_rename(tmp, dest))
+end
+
+local function has_blink_binary(path)
+	if not has_blink_so(path) then
+		return false
+	end
+	local sha = git(path, "rev-parse", "HEAD")
+	return #sha == 40 and read_blink_version(path) == sha
+end
+
 local function build_luasnip(path)
 	local result = vim
 		.system({ "make", "install_jsregexp" }, { cwd = path })
@@ -50,8 +85,21 @@ local function build_luasnip(path)
 	assert(result.code == 0, result.stderr)
 end
 
-local function build_blink()
+local function build_blink(path)
 	vim.cmd.packadd("blink.cmp")
+	local sha = git(path, "rev-parse", "HEAD")
+	assert(#sha == 40, "Invalid blink.cmp HEAD SHA: " .. sha)
+	local current = read_blink_version(path)
+	-- A 40-char SHA makes blink.cmp treat the binary as locally built: if it is
+	-- missing or stale, reset to a sentinel tag so ensure_downloaded fetches
+	-- cleanly instead of refusing or warning about an outdated local build.
+	if
+		current
+		and #current == 40
+		and (current ~= sha or not has_blink_so(path))
+	then
+		write_blink_version(path, "v0.0.0")
+	end
 	-- setup() starts a second download. Use the downloader directly, and
 	-- restore the offline startup policy even on errors or timeouts.
 	local fuzzy = require("blink.cmp.config").fuzzy
@@ -71,6 +119,9 @@ local function build_blink()
 	assert(not failure, failure)
 	-- prefer_rust can report a successful Lua fallback after a failed fetch.
 	assert(implementation ~= "lua", "blink.cmp Rust fuzzy matcher unavailable")
+	-- Stamp HEAD's 40-char SHA so offline startup (download = false) validates
+	-- the checkout revision without trying to contact GitHub.
+	write_blink_version(path, sha)
 end
 
 vim.api.nvim_create_autocmd("PackChanged", {
@@ -88,7 +139,7 @@ vim.api.nvim_create_autocmd("PackChanged", {
 			build_luasnip(data.path)
 			built_this_run[data.spec.name] = true
 		elseif spec and spec.build == "blink" then
-			build_blink()
+			build_blink(data.path)
 			built_this_run[data.spec.name] = true
 		elseif spec and spec.build == "treesitter" then
 			vim.cmd.packadd("nvim-treesitter")
@@ -206,12 +257,6 @@ function M.setup()
 	end
 end
 
-local function git(path, ...)
-	local result = vim.system({ "git", ... }, { cwd = path, text = true }):wait()
-	assert(result.code == 0, path .. ": " .. result.stderr)
-	return vim.trim(result.stdout)
-end
-
 -- Seed the 0.13 lock from disk *before* vim.pack reads it. Otherwise stale
 -- entries cause implicit clones, and external checkouts retain the old rev.
 -- vim.pack.update(offline=true) would also move HEAD to a resolved target.
@@ -306,7 +351,7 @@ function M.reconcile(opts)
 				then
 					build_luasnip(path)
 				elseif spec.build == "blink" and not has_blink_binary(path) then
-					build_blink()
+					build_blink(path)
 				end
 			end
 		end
