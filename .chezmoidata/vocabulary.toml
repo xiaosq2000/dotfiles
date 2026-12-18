@@ -1,0 +1,30 @@
+# Controlled terms for software browsing only. Installation and upgrades do not consult them.
+[vocabulary]
+roles = [
+    "agent-orchestrator", "archiver", "build-tool", "coding-agent", "configuration",
+    "credential-manager", "data-processor", "database", "diff", "document-viewer",
+    "editor", "encryption", "file-manager", "font", "formatter",
+    "git-client", "hook-manager", "input-method", "input-service", "language-server",
+    "linter", "mcp-server", "model-hub", "monitor", "multiplexer",
+    "navigation", "network-diagnostic", "notification", "package-manager", "parser",
+    "plugin-manager", "prompt", "reference-manager", "remote-access", "runtime",
+    "runtime-manager", "sandbox", "search", "secret-scanner", "shell",
+    "shell-plugin", "terminal-emulator", "toolchain", "type-checker", "version-control",
+    "vpn",
+]
+ecosystems = [
+    "cpp", "docker", "git", "javascript", "json",
+    "latex", "lua", "markdown", "python", "rust",
+    "shell", "toml", "yaml", "zotero", "zsh",
+]
+features = [
+    "cjk", "emoji", "monospace", "nerd-font", "remote",
+    "sans-serif", "serif", "terminal",
+]
+
+# These sources have no per-asset declarations in the dotfiles catalog.
+[software_defaults.bootstrap]
+tags = { roles = ["package-manager"] }
+
+[software_defaults.sheldon]
+tags = { roles = ["shell-plugin"], ecosystems = ["zsh"] }

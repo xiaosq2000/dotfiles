@@ -51,7 +51,7 @@ fn tui_visible_tabs_render_and_hit_test() {
                     app.mask_ips = idx % 2 == 1;
                 }
                 Tab::Safety => app.safety_idx = idx,
-                Tab::Software | Tab::Agents => app.tools_idx = idx,
+                Tab::Software | Tab::Agents => app.browser_mut().index = idx,
                 Tab::Themes => {}
             }
             for (w, h) in [(120, 34), (80, 24), (60, 24), (40, 8), (40, 5), (10, 2)] {
@@ -139,88 +139,87 @@ fn jumps_follow_filtered_rows_and_leave_search_input_alone() {
     for c in "agent".chars() {
         press(&mut app, Char(c));
     }
-    assert_eq!(app.tools_filter, "agent");
+    assert_eq!(app.agents.query, "agent");
     press(&mut app, Enter);
     press(&mut app, Char('G'));
     let last = app.filtered_tool_items().len() - 1;
     assert!(last > 0);
-    assert_eq!(app.tools_idx, last);
+    assert_eq!(app.agents.index, last);
     press(&mut app, Char('g'));
-    assert_eq!(app.tools_idx, last);
+    assert_eq!(app.agents.index, last);
     press(&mut app, Char('g'));
-    assert_eq!(app.tools_idx, 0);
+    assert_eq!(app.agents.index, 0);
     press(&mut app, Char('g'));
     press(&mut app, End);
     press(&mut app, Char('g'));
-    assert_eq!(app.tools_idx, last);
+    assert_eq!(app.agents.index, last);
     press(&mut app, Home);
-    assert_eq!(app.tools_idx, 0);
-    app.tools_filter = "nothing matches".into();
+    assert_eq!(app.agents.index, 0);
+    app.agents.query = "nothing matches".into();
     press(&mut app, End);
-    assert_eq!(app.tools_idx, 0);
+    assert_eq!(app.agents.index, 0);
 }
 
 #[test]
-fn software_tree_folds_searches_and_keeps_upgrade_identity() {
-    use super::app::ToolItemKind::*;
+fn software_collections_overlap_without_duplicating_assets() {
     use crossterm::event::KeyCode::*;
-    let mut snapshot = crate::doctor::build_bootstrap_snapshot();
-    snapshot.report.checks.toolchain.selected_mise_tools =
-        ["herdr", "neovim", "zotero-mcp-server", "tree-sitter"]
-            .map(String::from)
-            .into();
-    snapshot.report.checks.system.selected_system_packages =
-        ["fonts-inter", "keyd"].map(String::from).into();
-    snapshot.report.checks.system.missing_packages = vec!["keyd".into()];
-    let mut app = super::App::new(snapshot);
+    let mut snap = crate::doctor::build_bootstrap_snapshot();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.chezmoidata");
+    let data = super::software::Inventory::preview(&dir).expect("checkout metadata");
+    snap.data = Some(data);
+    snap.report.checks.toolchain.selected_mise_tools =
+        ["herdr", "tmux", "ruff", "stylua", "uv"].map(String::from).into();
+    let mut app = super::App::new(snap);
     app.set_tab(super::Tab::Software);
-    let roots = app.filtered_tool_items();
-    assert_eq!(roots.len(), 5);
-    assert_eq!(roots[0], Group(&["Terminal & Shell"]));
-    press(&mut app, Enter);
+    let members = |path: &str| {
+        app.library
+            .groups
+            .iter()
+            .find(|g| g.path == path)
+            .unwrap()
+            .members
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(members("Terminal & Shell › Terminal › Multiplexers"), [0, 1]);
+    assert_eq!(members("Development › AI › Orchestration"), [0]);
+    assert_eq!(members("Development › Languages › Python › Formatters"), [2]);
+    assert_eq!(members("Development › Languages › Python › Linters"), [2]);
+    assert_eq!(members("Development › Code Intelligence › Formatters"), [2, 3]);
+    assert_eq!(members("Development"), [0, 2, 3, 4]);
+    assert_eq!(app.filtered_tool_items().len(), 5);
+    let rendered = screen(&mut app).join("\n");
+    for label in ["Collections", "Software", "Package Detail", "Roles"] {
+        assert!(rendered.contains(label), "{label}");
+    }
+    press(&mut app, Char('['));
     press(&mut app, Down);
-    assert_eq!(
-        app.selected_tool_item(),
-        Some(Group(&["Terminal & Shell", "Terminal"]))
-    );
-    press(&mut app, Char('z'));
-    press(&mut app, Char('a'));
-    let open = app.filtered_tool_items();
-    assert_eq!(open.len(), 7);
+    press(&mut app, Enter);
+    let open = app.library.visible();
+    assert!(open.len() > 4);
+    assert_eq!(app.filtered_tool_items().len(), 2);
     press(&mut app, Char('U'));
     assert!(app.pending_action.is_none());
-    for c in "/editors".chars() {
+    for c in "/linter".chars() {
         press(&mut app, Char(c));
     }
     press(&mut app, Enter);
-    assert!(app.on_neovim());
+    assert_eq!(app.filtered_tool_items().len(), 1);
     press(&mut app, Char('U'));
     let super::PendingAction::RunCommand { args, .. } = app.pending_action.take().unwrap();
-    assert_eq!(args, ["upgrade", "mise:neovim"]);
+    assert_eq!(args, ["upgrade", "mise:ruff"]);
     press(&mut app, Esc);
-    assert_eq!(app.filtered_tool_items(), open);
-    assert_eq!(app.tools_idx, 1);
-    press(&mut app, Char('z'));
-    press(&mut app, Char('R'));
-    assert_eq!(
-        app.filtered_tool_items()
-            .iter()
-            .filter(|i| matches!(i, Toolchain(_)))
-            .count(),
-        6
-    );
-    press(&mut app, End);
-    press(&mut app, Char('U'));
-    assert!(app.pending_action.is_none());
-    press(&mut app, Char('z'));
-    press(&mut app, Char('M'));
-    assert_eq!(app.filtered_tool_items(), roots);
-    assert_eq!(app.selected_tool_item(), Some(Group(&["System"])));
-    assert!(
-        screen(&mut app)
-            .iter()
-            .any(|line| line.contains("Missing") && line.contains('1'))
-    );
+    assert_eq!(app.library.visible(), open);
+    assert_eq!(app.filtered_tool_items().len(), 2);
+    for c in "zR".chars() {
+        press(&mut app, Char(c));
+    }
+    assert_eq!(app.library.visible().len(), app.library.groups.len());
+    for c in "zM".chars() {
+        press(&mut app, Char(c));
+    }
+    assert_eq!(app.library.visible().len(), 4);
 }
 
 #[test]
@@ -250,47 +249,31 @@ fn software_merges_managed_sources_without_expanding_upgrade_scope() {
     }
     let mut app = super::App::new(snapshot);
     app.set_tab(super::Tab::Software);
-    app.tools_filter = "fonts".into();
+    app.software.query = "font".into();
     assert_eq!(app.filtered_tool_items().len(), 2);
     assert!(!app.toolchain_rows.iter().any(|r| r.id == "pingfang"));
     let git = app.toolchain_rows.iter().find(|r| r.id == "git").unwrap();
     assert_eq!(git.status, "unverified");
     assert!(git.managed_by_sync());
-    app.tools_filter = "git".into();
+    app.software.query = "git".into();
     press(&mut app, crossterm::event::KeyCode::Char('U'));
     assert!(app.pending_action.is_none());
 }
 
 #[test]
-fn neovim_pages_wrap_and_edit_the_source() {
+fn software_panes_work_in_narrow_terminals() {
     use crossterm::event::KeyCode::Char;
-    let mut snapshot = crate::doctor::build_bootstrap_snapshot();
-    snapshot.report.checks.toolchain.selected_mise_tools = vec!["neovim".into()];
-    let mut app = super::App::new(snapshot);
+    let mut app = super::App::new(crate::doctor::build_bootstrap_snapshot());
     app.set_tab(super::Tab::Software);
-    app.tools_filter = "nvim".into();
-    app.nvim = Some(super::nvim::Report {
-        version: "NVIM vTEST".into(),
-        plugins: vec![("flash.nvim".into(), true)],
-        servers: vec![("lua_ls".into(), Some("lua-language-server".into()), true)],
-        mappings: vec![("i jk".into(), "Leave insert mode".into())],
-        ..Default::default()
-    });
-    for text in [
-        "NVIM vTEST",
-        "flash.nvim",
-        "lua-language-server",
-        "Leave insert mode",
-    ] {
-        assert!(screen(&mut app).join("\n").contains(text), "{text}");
-        press(&mut app, Char(']'));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    for (key, visible) in [('[', true), (']', false)] {
+        press(&mut app, Char(key));
+        terminal.draw(|f| super::ui::render(f, &mut app)).unwrap();
+        assert_eq!(
+            buffer_row(terminal.backend().buffer(), 2, 80).contains("Collections"),
+            visible
+        );
     }
-    assert_eq!(app.nvim_page, 0);
-    press(&mut app, Char('['));
-    assert_eq!(app.nvim_page, 3);
-    press(&mut app, Char('e'));
-    let super::PendingAction::RunCommand { args, .. } = app.pending_action.unwrap();
-    assert!(args[0].ends_with("private_dot_config/nvim/init.lua"));
 }
 
 #[test]
@@ -732,9 +715,9 @@ fn mouse_selects_scrolled_cards_and_skips_group_headers() {
     assert!(buffer_row(terminal.backend().buffer(), 6, 100).contains("Agents"));
     app.inspector_scroll = 4;
     handle_mouse(&mut app, click, Position::new(5, 6));
-    assert_eq!((app.tools_idx, app.inspector_scroll), (0, 4));
+    assert_eq!((app.agents.index, app.inspector_scroll), (0, 4));
     handle_mouse(&mut app, click, Position::new(5, 8));
-    assert_eq!((app.tools_idx, app.inspector_scroll), (1, 0));
+    assert_eq!((app.agents.index, app.inspector_scroll), (1, 0));
 }
 
 #[test]
@@ -933,19 +916,17 @@ fn tui_lists_span_full_height_gutter_and_separate_columns() {
 
     // Software tab keeps at least 2 spaces between long package IDs and status badges.
     app.toolchain_rows = vec![ToolchainRow {
+        tags: Default::default(),
         layer: "mise",
         category: "mise",
         id: "very-long-package-identifier-name".to_string(),
         detail: "1.0.0".to_string(),
         status: "installed".to_string(),
         ok: true,
-        upgrade_status: None,
-        upgrade_new: None,
-        upgrade_note: None,
-        upgrade_bump: None,
+        upgrade: None,
     }];
     app.set_tab(Tab::Software);
-    app.fold('R');
+    app.library.rebuild(&app.toolchain_rows, &[]);
     terminal.draw(|f| ui::render(f, &mut app)).expect("render tools");
     let tbuf = terminal.backend().buffer();
     let trows: Vec<String> = (0..h).map(|y| buffer_row(tbuf, y, w)).collect();

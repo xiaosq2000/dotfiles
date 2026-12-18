@@ -58,6 +58,49 @@ class UnitChecks(unittest.TestCase):
         self.assertEqual(app_cargo["package"]["name"], "dotfiles")
         self.assertNotIn("version", catalog["dotfiles"], "only app/Cargo.toml owns the app version")
 
+    def test_software_vocabulary(self):
+        def data(name):
+            return tomllib.loads((ROOT / f".chezmoidata/{name}.toml").read_text())
+
+        metadata = data("vocabulary")
+        vocab = metadata["vocabulary"]
+        self.assertEqual(set(vocab), {"roles", "ecosystems", "features"})
+
+        def validate(tags, context):
+            for dimension, terms in tags.items():
+                self.assertIn(dimension, vocab, context)
+                self.assertIsInstance(terms, list, context)
+                self.assertTrue(terms, context)
+                self.assertEqual(len(set(terms)), len(terms), context)
+                self.assertFalse(set(terms) - set(vocab[dimension]), context)
+
+        validate(vocab, "vocabulary")
+        tools = data("tools")
+        for source in (data("mise")["mise"], data("downloads")["downloads"],
+                       tools["packages"], tools["system_packages"], metadata["software_defaults"]):
+            for name, spec in source.items():
+                self.assertIn("roles", spec.get("tags", {}), name)
+                validate(spec["tags"], name)
+        for bundle in tools["bundles"].values():
+            self.assertFalse(set(bundle.get("packages", [])) - tools["packages"].keys())
+
+        def check_tree(nodes):
+            seen = set()
+            for node in nodes:
+                name = node["name"]
+                self.assertTrue(name.strip())
+                self.assertNotIn(name, seen)
+                seen.add(name)
+                rules = {k: v for k, v in node.items() if k not in ("name", "children")}
+                children = node.get("children", [])
+                self.assertTrue(rules or children, name)
+                validate(rules, name)
+                check_tree(children)
+
+        roots = data("collections")["collections"]
+        self.assertLessEqual(len(roots), 5)
+        check_tree(roots)
+
     def test_system_packages_schema(self):
         tools = tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text(encoding="utf-8"))
         sys_pkgs = tools.get("system_packages", {})

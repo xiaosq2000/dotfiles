@@ -3,7 +3,6 @@ pub mod app;
 mod cards;
 pub mod docs;
 mod jobs;
-mod nvim;
 mod software;
 #[cfg(test)]
 mod render_tests;
@@ -197,11 +196,11 @@ fn handle_mouse(app: &mut App, kind: MouseEventKind, pos: Position) {
             });
         match target {
             Some(ClickTarget::Tab(tab)) => app.set_tab(tab),
-            Some(ClickTarget::Row(idx)) => app.select_row(idx),
-            Some(ClickTarget::NvimPage(idx)) => {
-                app.nvim_page = idx;
-                app.inspector_scroll = 0;
+            Some(ClickTarget::Row(idx)) => {
+                if app.tab == Tab::Software { app.library.focused = false; }
+                app.select_row(idx);
             }
+            Some(ClickTarget::Collection(id)) => app.select_collection(id),
             Some(ClickTarget::MachinePage(idx)) => {
                 app.machine_doc_tab_idx = idx;
                 app.inspector_scroll = 0;
@@ -243,19 +242,19 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
             KeyCode::Esc => app.clear_filter(),
             KeyCode::Enter => {
                 app.filter_active = false;
-                if app.tools_filter.is_empty() {
-                    app.before_search = None;
+                if app.browser().query.is_empty() {
+                    app.browser_mut().before_search = None;
                 }
             }
             KeyCode::Backspace => {
-                app.tools_filter.pop();
+                app.browser_mut().query.pop();
                 app.clamp_tools_idx();
             }
             KeyCode::Down => app.move_down(),
             KeyCode::Up => app.move_up(),
             KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) => {
-                app.tools_filter.push(c);
-                app.tools_idx = 0;
+                app.browser_mut().query.push(c);
+                app.browser_mut().index = 0;
                 app.inspector_scroll = 0;
             }
             _ => {}
@@ -271,7 +270,13 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
         if let KeyCode::Char(c @ ('M' | 'R' | 'a')) = code
             && pending_z.is_some_and(|at| at.elapsed() < Duration::from_secs(1))
         {
-            app.fold(c);
+            app.clear_filter();
+            app.library.focused = true;
+            let current = app.library.current;
+            app.library.fold(c);
+            if current != app.library.current {
+                app.software.index = 0;
+            }
             return;
         }
     }
@@ -324,7 +329,7 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
     }
     match code {
         KeyCode::Esc => {
-            if matches!(app.tab, Tab::Software | Tab::Agents) && (!app.tools_filter.is_empty() || app.before_search.is_some()) {
+            if matches!(app.tab, Tab::Software | Tab::Agents) && (!app.browser().query.is_empty() || app.browser().before_search.is_some()) {
                 app.clear_filter();
             } else {
                 app.should_quit = true;
@@ -343,24 +348,11 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
         KeyCode::End | KeyCode::Char('G') if (mods - KeyModifiers::SHIFT).is_empty() => {
             app.jump(true)
         }
-        KeyCode::Char('[' | ']') if app.on_neovim() => {
-            let n = nvim::PAGES.len();
-            let step = if code == KeyCode::Char(']') { 1 } else { n - 1 };
-            app.nvim_page = (app.nvim_page + step) % n;
-            app.inspector_scroll = 0;
+        KeyCode::Char('[') if app.tab == Tab::Software => {
+            app.clear_filter();
+            app.library.focused = true;
         }
-        KeyCode::Char('e') if app.on_neovim() => {
-            let source = app
-                .snapshot
-                .report
-                .checks
-                .chezmoi
-                .source_path
-                .as_deref()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| crate::infra::xdg_data_home(&home_dir()).join("chezmoi"));
-            app.pending_action = Some(edit_config(source.join("private_dot_config/nvim/init.lua")));
-        }
+        KeyCode::Char(']') if app.tab == Tab::Software => app.library.focused = false,
         KeyCode::Down | KeyCode::Char('j') => app.move_down(),
         KeyCode::Up | KeyCode::Char('k') => app.move_up(),
         KeyCode::Char('J') | KeyCode::PageDown => app.scroll_inspector_down(3),
@@ -380,7 +372,9 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
             app.next_machine_doc_page();
         }
         KeyCode::Char('/') if matches!(app.tab, Tab::Software | Tab::Agents) => {
-            app.before_search.get_or_insert(app.tools_idx);
+            if app.tab == Tab::Software { app.library.focused = false; }
+            let list = app.browser_mut();
+            list.before_search.get_or_insert(list.index);
             app.filter_active = true;
         }
         KeyCode::Char('r') => {
@@ -463,9 +457,11 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
                 });
             }
         }
-        KeyCode::Enter if app.tab == Tab::Software => {
-            if matches!(app.selected_tool_item(), Some(ToolItemKind::Group(_))) {
-                app.fold('a');
+        KeyCode::Enter if app.browsing_collections() => {
+            if app.library.groups[app.library.current].branch {
+                app.library.fold('a');
+            } else {
+                app.library.focused = false;
             }
         }
         KeyCode::Enter | KeyCode::Char('x') if app.tab == Tab::Agents => {
@@ -497,28 +493,18 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
                 app.request_upgrade_probe = true;
             }
         }
-        KeyCode::Char('U') if app.tab == Tab::Software => {
-            let (label, args) = match app.selected_tool_item() {
-                Some(ToolItemKind::Group(_)) => return,
-                Some(ToolItemKind::Toolchain(idx))
-                    if app.toolchain_rows.get(idx).is_some() =>
-                {
-                    let row = &app.toolchain_rows[idx];
-                    if row.managed_by_sync() {
-                        app.status_msg = Some("Not an upgrade target. Managed by dotfiles sync.".into());
-                        return;
-                    }
-                    let target = format!("{}:{}", row.layer, row.id);
-                    (
-                        format!("dotfiles upgrade {target}"),
-                        vec!["upgrade".to_string(), target],
-                    )
-                }
-                _ => (
-                    "dotfiles upgrade -i".to_string(),
-                    vec!["upgrade".to_string(), "-i".to_string()],
-                ),
+        KeyCode::Char('U') if app.tab == Tab::Software && !app.library.focused => {
+            let Some(ToolItemKind::Toolchain(idx)) = app.selected_tool_item() else {
+                return;
             };
+            let row = &app.toolchain_rows[idx];
+            if row.managed_by_sync() {
+                app.status_msg = Some("Not an upgrade target. Managed by dotfiles sync.".into());
+                return;
+            }
+            let target = format!("{}:{}", row.layer, row.id);
+            let label = format!("dotfiles upgrade {target}");
+            let args = vec!["upgrade".to_string(), target];
             app.pending_action = Some(PendingAction::RunCommand {
                 label,
                 prog: current_dotfiles_exe(),
@@ -1850,11 +1836,9 @@ mod tests {
             "{agent_footer}"
         );
 
-        app.tools_filter = "claude".into();
+        app.agents.query = "claude".into();
         app.set_tab(Tab::Software);
-        assert!(app.tools_filter.is_empty());
-        app.fold('R');
-        app.tools_idx = 3;
+        assert!(app.software.query.is_empty());
         assert_eq!(app.selected_tool_item(), Some(ToolItemKind::Toolchain(0)));
         let tc_screen = render_text(&mut app, 110, 34);
         assert!(tc_screen.contains("Package Detail"), "{tc_screen}");
@@ -1888,17 +1872,17 @@ mod tests {
         });
         let probed_screen = render_text(&mut app, 110, 34);
         assert!(probed_screen.contains("14.1.1"), "{probed_screen}");
-        app.tools_filter = "outdated".to_string();
+        app.software.query = "outdated".to_string();
         app.clamp_tools_idx();
         assert_eq!(app.filtered_tool_items(), vec![ToolItemKind::Toolchain(0)]);
 
         // Clearing badges after a mutating upgrade removes stale indicators and clamps selection.
         app.clear_upgrade_badges();
         assert!(app.filtered_tool_items().is_empty());
-        assert_eq!(app.tools_idx, 0);
+        assert_eq!(app.software.index, 0);
 
         // Filter narrows cleanly across both groups.
-        app.tools_filter = "ripgrep".to_string();
+        app.software.query = "ripgrep".to_string();
         app.clamp_tools_idx();
         assert_eq!(app.filtered_tool_items(), vec![ToolItemKind::Toolchain(0)]);
     }

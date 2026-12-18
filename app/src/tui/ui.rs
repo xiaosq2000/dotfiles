@@ -10,7 +10,7 @@ use crate::tui::app::{
     AGENT_NAMES, App, ClickTarget, MachineListEntry, NetworkItemKind, SafetySection, Tab, ToolItemKind,
     TopologyView,
 };
-use crate::tui::docs::{MachineDocAvailability, render_markdown_lines};
+use crate::tui::docs::{MachineDocAvailability, MachineDocPage, render_markdown_lines};
 use crate::tui::theme::TuiTheme;
 use crate::ui::{clean_mode, clean_sbc_route};
 use ratatui::Frame;
@@ -1454,9 +1454,73 @@ fn render_themes(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     render_inspector_panel(frame, app, ctx, right, preview_title, Vec::new(), lines);
 }
 
+fn render_collections(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
+    let (header, body) = split_pane_header(area);
+    let tree = &app.library;
+    render_pane_header(
+        frame,
+        ctx,
+        header,
+        "Collections",
+        if tree.focused { "●" } else { "[" },
+    );
+    let layout = ListLayout::new(body, ctx.p);
+    let rows = tree
+        .visible()
+        .into_iter()
+        .map(|id| {
+            let group = &tree.groups[id];
+            let arrow = if !group.branch {
+                " "
+            } else if tree.open(id) {
+                "▾"
+            } else {
+                "▸"
+            };
+            let label = group.path.rsplit(" › ").next().unwrap_or_default();
+            let title = format!("{}{arrow} {label}", "  ".repeat(group.depth));
+            layout.single_line_row(
+                id,
+                (" ", ctx.p.accent),
+                layout.title(&title),
+                Span::styled(group.members.len().to_string(), ctx.p.fg_muted),
+            )
+        })
+        .collect();
+    let start = app.click_targets.len();
+    let active = if app.software.query.trim().is_empty() {
+        tree.current
+    } else {
+        0
+    };
+    render_selectable_list(frame, &mut app.click_targets, ctx, body, rows, active);
+    for (_, target) in &mut app.click_targets[start..] {
+        if let ClickTarget::Row(i) = *target {
+            *target = ClickTarget::Collection(i);
+        }
+    }
+}
+
 fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let p = ctx.p;
-    let (left, right) = split_workspace(frame, ctx, area);
+    let agents = app.tab == Tab::Agents;
+    let (left, right) = if !agents && area.width >= 112 {
+        let [tree, divider, rest] =
+            Layout::horizontal([Constraint::Length(32), Constraint::Length(1), Constraint::Min(0)])
+                .areas(area);
+        render_collections(frame, app, ctx, inset_horizontal(tree, 1, 1));
+        frame.render_widget(
+            Paragraph::new("│\n".repeat(area.height.into())).style(Style::default().fg(p.rule)),
+            divider,
+        );
+        split_workspace(frame, ctx, rest)
+    } else if app.browsing_collections() {
+        let (tree, list) = split_workspace(frame, ctx, area);
+        render_collections(frame, app, ctx, tree);
+        (list, Rect::default())
+    } else {
+        split_workspace(frame, ctx, area)
+    };
     let hdr_h = left.height.min(2);
     let filter_h = left.height.saturating_sub(hdr_h).min(2);
     let left_chunks = Layout::default()
@@ -1469,27 +1533,26 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         .split(left);
 
     let filtered = app.filtered_tool_items();
-    let agents = app.tab == Tab::Agents;
-    let total = if agents {
-        AGENT_NAMES.len()
+    let list = app.browser();
+    let selected = list.index;
+    let count_label: String = if !agents && app.upgrade_probe_in_flight {
+        "checking…".into()
     } else {
-        app.toolchain_rows.len()
-    };
-    let count_label = if !app.tools_filter.trim().is_empty() {
-        format!("{}/{} matching", filtered.len(), total)
-    } else if agents {
-        format!("{total} agents")
-    } else if app.upgrade_probe_in_flight {
-        "probing updates...".into()
-    } else {
-        let updates = app.toolchain_rows.iter().filter(|r| r.has_update()).count();
-        if updates == 0 {
-            format!("{total} assets")
+        let total = if agents {
+            AGENT_NAMES.len()
         } else {
-            format!("{total} assets · ↑{updates}")
-        }
+            app.toolchain_rows.len()
+        };
+        format!("{}/{}", filtered.len(), total)
     };
-    render_pane_header(frame, ctx, left_chunks[0], app.tab.label(), count_label);
+    let heading = if agents {
+        "Agents"
+    } else if app.library.focused {
+        "Software  ]"
+    } else {
+        "Software  ●"
+    };
+    render_pane_header(frame, ctx, left_chunks[0], heading, count_label);
 
     // Inline filter bar (horizontally scrolled so cursor & newest chars stay visible)
     if left_chunks[1].width > 0 && left_chunks[1].height > 0 {
@@ -1497,7 +1560,7 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         let prefix_w = display_width(&icon_prefix);
         let max_q = (left_chunks[1].width as usize).saturating_sub(prefix_w + 1);
         let filter_line = if app.filter_active {
-            let visible_q = tail_fitting_width(&app.tools_filter, max_q);
+            let visible_q = tail_fitting_width(&list.query, max_q);
             Line::from(vec![
                 Span::styled(
                     icon_prefix,
@@ -1506,11 +1569,11 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                 Span::styled(visible_q, Style::default().fg(p.fg_bright)),
                 Span::styled("▏", Style::default().fg(p.accent)),
             ])
-        } else if !app.tools_filter.is_empty() {
+        } else if !list.query.is_empty() {
             let hint = "  (Esc clear)";
             let q_budget = (left_chunks[1].width as usize)
                 .saturating_sub(prefix_w + display_width(hint));
-            let visible_q = tail_fitting_width(&app.tools_filter, q_budget.max(4));
+            let visible_q = tail_fitting_width(&list.query, q_budget.max(4));
             Line::from(vec![
                 Span::styled(icon_prefix, Style::default().fg(p.vcs)),
                 Span::styled(visible_q, Style::default().fg(p.fg_bright)),
@@ -1519,7 +1582,9 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         } else {
             Line::from(vec![
                 Span::styled(icon_prefix, Style::default().fg(p.fg_muted)),
-                Span::styled(if agents { "Press / to filter agents..." } else { "Press / to search software..." }, Style::default().fg(p.fg_muted)),
+                Span::styled(if agents { "Press / to filter agents..." } else {
+                    &app.library.groups[app.library.current].path
+                }.to_owned(), Style::default().fg(p.fg_muted)),
             ])
         };
         let filter_area = Rect {
@@ -1542,7 +1607,6 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let layout = ListLayout::new(left_chunks[2], p);
     let mut items = Vec::with_capacity(filtered.len() + 2);
     let mut emitted_agents = false;
-    let mut search_group = None;
 
     if filtered.is_empty() {
         items.push(ListRow::message("  No matches."));
@@ -1585,23 +1649,8 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                         Line::from(status),
                     ));
                 }
-                ToolItemKind::Group(path) => {
-                    let open = app.expanded.contains(path);
-                    let count = app.toolchain_rows.iter().filter(|r| r.path().starts_with(path)).count();
-                    let indent = "  ".repeat(path.len() - 1);
-                    let label = format!("{indent}{} {}", if open { "▾" } else { "▸" }, path.last().unwrap());
-                    items.push(layout.single_line_row(idx, (" ", p.accent),
-                        Span::styled(label, if path.len() == 1 { p.accent } else { p.fg_bright }),
-                        Span::styled(count.to_string(), p.fg_muted)));
-                }
                 ToolItemKind::Toolchain(row_idx) => {
                     if let Some(row) = app.toolchain_rows.get(*row_idx) {
-                        let path = row.path();
-                        let searching = !app.tools_filter.trim().is_empty();
-                        if searching && search_group != Some(path) {
-                            items.push(layout.group_header(&path.join(" › "), false));
-                            search_group = Some(path);
-                        }
                         let (icon, icon_col) = if row.status == "unverified" {
                             ("?", p.fg_muted)
                         } else if row.ok {
@@ -1609,19 +1658,18 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                         } else {
                             (app.glyphs.warn, p.warn)
                         };
-                        let indent = if searching { String::new() } else { "  ".repeat(path.len()) };
                         let title = Line::from(vec![
-                            Span::raw(indent),
                             layout.title(&row.id),
                             Span::styled(format!("  {}", row.layer), p.fg_muted),
                         ]);
-                        let status = match row.upgrade_status.as_deref() {
+                        let version = row.upgrade.as_ref().and_then(|it| it.new.as_deref());
+                        let status = match row.upgrade_status() {
                             Some("available" | "estimated") => {
-                                let ver = row.upgrade_new.as_deref().unwrap_or("update");
+                                let ver = version.unwrap_or("update");
                                 Span::styled(format!("↑ {ver}"), p.ok)
                             }
                             Some("cooldown") => {
-                                let ver = row.upgrade_new.as_deref().unwrap_or("");
+                                let ver = version.unwrap_or("");
                                 Span::styled(
                                     format!("cooldown {ver}").trim_end().to_owned(),
                                     p.warn,
@@ -1646,11 +1694,11 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         ctx,
         left_chunks[2],
         items,
-        app.tools_idx,
+        selected,
     );
 
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let title = match filtered.get(app.tools_idx).copied() {
+    let title = match filtered.get(selected).copied() {
         Some(ToolItemKind::Agent(selected_agent)) => {
             if let Some(entry) = ag.agents.get(selected_agent) {
                 lines.push(kv(
@@ -1723,46 +1771,24 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             }
             format!("Agent · {selected_agent}")
         }
-        Some(ToolItemKind::Group(path)) => {
-            let rows: Vec<_> = app
-                .toolchain_rows
-                .iter()
-                .filter(|r| r.path().starts_with(path))
-                .collect();
-            let missing = rows.iter().filter(|r| !r.ok).count();
-            let updates = rows.iter().filter(|r| r.has_update()).count();
-            lines.push(kv("Assets", &rows.len().to_string(), p));
-            lines.push(kv("Missing", &missing.to_string(), p));
-            let unknown = rows.iter().filter(|r| r.status == "unverified").count();
-            if unknown > 0 {
-                lines.push(kv("Unverified", &unknown.to_string(), p));
-            }
-            let update_count = if app.upgrade_probe_summary.is_some() {
-                updates.to_string()
-            } else {
-                "not checked".into()
-            };
-            lines.push(kv("Updates found", &update_count, p));
-            lines.push(Line::raw(""));
-            for row in rows {
-                let status = if row.has_update() {
-                    format!(
-                        "{} · ↑ {}",
-                        row.status,
-                        row.upgrade_new.as_deref().unwrap_or("update")
-                    )
-                } else {
-                    row.status.clone()
-                };
-                lines.push(kv(&row.id, &format!("{} · {status}", row.layer), p));
-            }
-            path.join(" › ")
-        }
         Some(ToolItemKind::Toolchain(row_idx)) => {
             let tc = &app.snapshot.report.checks.toolchain;
             if let Some(row) = app.toolchain_rows.get(row_idx) {
                 lines.push(kv("Package", &format!("{}:{}", row.layer, row.id), p));
-                lines.push(kv("Category", &row.path().join(" › "), p));
+                for (label, values) in row.tags.fields() {
+                    if !values.is_empty() {
+                        lines.push(kv(label, &values.join(", "), p));
+                    }
+                }
+                for group in app
+                    .library
+                    .groups
+                    .iter()
+                    .skip(1)
+                    .filter(|g| !g.heading && g.members.contains(&row_idx))
+                {
+                    lines.push(kv("Collection", &group.path, p));
+                }
                 lines.push(kv("Layer", row.layer, p));
                 lines.push(kv("Source", &row.detail, p));
                 lines.push(kv("Status", &row.status, p));
@@ -1772,26 +1798,23 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                 if row.managed_by_sync() {
                     lines.push(kv("Managed by", "dotfiles sync", p));
                 }
-                if let Some(ust) = row.upgrade_status.as_deref() {
-                    let target = row.upgrade_new.as_deref().unwrap_or("-");
-                    let bump = row
-                        .upgrade_bump
+                if let Some(upgrade) = &row.upgrade {
+                    let ust = &upgrade.status;
+                    let target = upgrade.new.as_deref().unwrap_or("-");
+                    let bump = upgrade
+                        .bump
                         .as_deref()
                         .map(|b| format!(" [{b}]"))
                         .unwrap_or_default();
                     lines.push(kv("Upstream", &format!("{ust} → {target}{bump}"), p));
-                    if let Some(note) = row.upgrade_note.as_deref()
+                    if let Some(note) = upgrade.note.as_deref()
                         && !note.is_empty()
                     {
                         lines.push(kv("Detail", note, p));
                     }
                 }
                 if row.category == "mise"
-                    && let Some(spec) = app
-                        .snapshot
-                        .data
-                        .as_ref()
-                        .and_then(|d| d.mise.get(&row.id))
+                    && let Some(spec) = app.snapshot.data.as_ref().and_then(|d| d.mise.get(&row.id))
                     && !spec.description.is_empty()
                 {
                     lines.push(kv("Notes", &spec.description, p));
@@ -1815,112 +1838,12 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         }
     };
 
-    let mut pinned = Vec::new();
-    let title = if app.on_neovim() {
-        let (_, body) = split_pane_header(right);
-        if body.height >= 3 {
-            pinned.extend(page_tabs(
-                body,
-                &super::nvim::PAGES,
-                ClickTarget::NvimPage,
-                app.nvim_page,
-                &mut app.click_targets,
-                p,
-            ));
-        }
-        let mut detail = nvim_lines(app, p);
-        if app.nvim_page == 0 {
-            detail.push(Line::raw(""));
-            detail.extend(lines);
-        }
-        lines = detail;
-        "Neovim"
-    } else {
-        &title
-    };
-    render_inspector_panel(frame, app, ctx, right, title, pinned, lines);
+    render_inspector_panel(frame, app, ctx, right, &title, Vec::new(), lines);
 }
 
-fn nvim_lines(app: &App, p: TuiTheme) -> Vec<Line<'static>> {
-    let Some(report) = &app.nvim else {
-        return vec![Line::raw("Checking local Neovim configuration…")];
-    };
-    let mut lines = Vec::new();
-    match app.nvim_page {
-        0 => {
-            lines.push(kv("Version", &report.version, p));
-            lines.push(kv("Config", &report.config, p));
-            lines.push(kv("Colorscheme", &report.scheme, p));
-            let count = |found, total| {
-                if total == 0 {
-                    "unknown".into()
-                } else {
-                    format!("{found}/{total}")
-                }
-            };
-            lines.push(kv(
-                "Plugin dirs",
-                &count(
-                    report.plugins.iter().filter(|r| r.1).count(),
-                    report.plugins.len(),
-                ),
-                p,
-            ));
-            lines.push(kv(
-                "LSP on PATH",
-                &count(
-                    report.servers.iter().filter(|r| r.2).count(),
-                    report.servers.len(),
-                ),
-                p,
-            ));
-            lines.push(kv("Edit source", "private_dot_config/nvim/init.lua", p));
-        }
-        1 => {
-            for (name, present) in &report.plugins {
-                lines.push(kv(if *present { "present" } else { "missing" }, name, p));
-            }
-        }
-        2 => {
-            for (name, cmd, found) in &report.servers {
-                let value = match cmd {
-                    Some(bin) => format!("{bin} · {}", if *found { "on PATH" } else { "missing" }),
-                    None => "command unknown".into(),
-                };
-                lines.push(kv(name, &value, p));
-            }
-        }
-        _ => {
-            for (key, desc) in &report.mappings {
-                lines.push(kv(key, desc, p));
-            }
-        }
-    }
-    if lines.is_empty() {
-        lines.push(Line::raw(
-            "No declarations found in the deployed configuration.",
-        ));
-    } else if app.nvim_page != 0 {
-        lines.insert(
-            0,
-            section_heading(
-                [
-                    "",
-                    "vim.pack · local directories",
-                    "Configured servers · executable lookup",
-                    "core/keymaps.lua · mode and key",
-                ][app.nvim_page],
-                p,
-            ),
-        );
-    }
-    lines
-}
-
-fn page_tabs(
+fn machine_page_tabs(
     area: Rect,
-    pages: &[&str],
-    target: fn(usize) -> ClickTarget,
+    pages: &[MachineDocPage],
     active_idx: usize,
     targets: &mut Vec<(Rect, ClickTarget)>,
     p: TuiTheme,
@@ -1928,9 +1851,9 @@ fn page_tabs(
     let mut tabs = Line::default();
     let mut active = None;
     let mut first = active_idx;
-    let mut used = display_width(pages[first]);
+    let mut used = display_width(&pages[first].label);
     while first > 0 {
-        used += 2 + display_width(pages[first - 1]);
+        used += 2 + display_width(&pages[first - 1].label);
         if used > area.width as usize {
             break;
         }
@@ -1941,19 +1864,19 @@ fn page_tabs(
             tabs.push_span("  ");
         }
         let start = tabs.width();
-        let end = start + display_width(pg);
+        let end = start + display_width(&pg.label);
         let style = if i == active_idx {
             active = Some((start, end));
             Style::default().fg(p.primary).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(p.fg_muted)
         };
-        tabs.push_span(Span::styled(pg.to_string(), style));
+        tabs.push_span(Span::styled(pg.label.clone(), style));
         if start < area.width as usize {
             let width = end.min(area.width as usize) - start;
             targets.push((
                 Rect::new(area.x + start as u16, area.y, width as u16, 2),
-                target(i),
+                ClickTarget::MachinePage(i),
             ));
         }
     }
@@ -2166,10 +2089,9 @@ fn render_machines(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
                     height: 2,
                     ..body
                 };
-                pinned.extend(page_tabs(
+                pinned.extend(machine_page_tabs(
                     bar,
-                    &pages.iter().map(|pg| pg.label.as_str()).collect::<Vec<_>>(),
-                    ClickTarget::MachinePage,
+                    &pages,
                     active_idx,
                     &mut app.click_targets,
                     p,
@@ -3157,30 +3079,21 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
             Tab::Software | Tab::Agents => {
                 dynamic_pairs.push(("/", "filter"));
                 dynamic_pairs.push(("j/k", "select"));
-                match app.selected_tool_item() {
-                    Some(ToolItemKind::Agent(_)) => {
-                        dynamic_pairs.push(("x", "jail dry-run"));
-                        dynamic_pairs.push(("S", "skills"));
-                    }
-                    Some(ToolItemKind::Group(path)) => {
-                        let action = if app.expanded.contains(path) { "collapse" } else { "expand" };
-                        dynamic_pairs.push(("Enter", action));
-                        dynamic_pairs.push(("zM/zR", "fold/unfold all"));
-                        dynamic_pairs.push(("u", "probe all"));
-                    }
-                    Some(ToolItemKind::Toolchain(i)) if app.toolchain_rows[i].managed_by_sync() => {
-                        dynamic_pairs.push(("u", "probe all"));
-                    }
-                    None => {}
-                    Some(ToolItemKind::Toolchain(_)) => {
-                        if app.on_neovim() {
-                            dynamic_pairs.push(("[/]", "page"));
-                            dynamic_pairs.push(("e", "edit source"));
-                        }
-                        dynamic_pairs.push(("u", "probe all"));
+                if app.tab == Tab::Agents {
+                    dynamic_pairs.push(("x", "jail dry-run"));
+                    dynamic_pairs.push(("S", "skills"));
+                } else if app.library.focused {
+                    dynamic_pairs.push(("]", "software"));
+                    dynamic_pairs.push(("Enter", "open"));
+                    dynamic_pairs.push(("zM/zR", "fold/unfold"));
+                } else {
+                    dynamic_pairs.push(("[", "collections"));
+                    dynamic_pairs.push(("u", "probe all"));
+                    if let Some(ToolItemKind::Toolchain(i)) = app.selected_tool_item()
+                        && !app.toolchain_rows[i].managed_by_sync() {
                         dynamic_pairs.push(("U", "upgrade"));
-                        dynamic_pairs.push(("f", "fetch sync"));
                     }
+                    dynamic_pairs.push(("f", "fetch sync"));
                 }
                 dynamic_pairs.push(("r", "refresh"));
                 &dynamic_pairs
@@ -3304,7 +3217,7 @@ fn render_help_modal(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         help_row("s / p / R / x", "Network (Herdr): sync · probe · reconnect · remove (or reset mux)"),
         help_row("[ / ] / e", "Machines: switch skill doc sub-pages · edit active doc in $EDITOR"),
         help_row("x / s / u / d / c", "Safety: jail dry-run · sync · update · chezmoi diff · mise check"),
-        help_row("[ / ] / e", "Software → Neovim: switch pages · edit init.lua source"),
+        help_row("[ / ]", "Software: focus collections / software list"),
         help_row("Enter / za", "Software: toggle group · / search across all branches"),
         help_row("zM / zR", "Software: collapse / expand all"),
         help_row("x / S", "Agents: jail dry-run · skills"),

@@ -54,7 +54,6 @@ pub(super) enum Update {
 #[derive(Default)]
 pub(super) struct Jobs {
     refresh: Option<Receiver<Update>>,
-    nvim: Option<Receiver<super::nvim::Report>>,
     network: Option<Receiver<ProbeUpdate>>,
     herdr: Option<Receiver<HerdrProbeUpdate>>,
     upgrade: Option<Receiver<UpgradeProbeUpdate>>,
@@ -115,7 +114,6 @@ impl Jobs {
                 *self = Self::default();
                 app.last_probe_at = None;
                 app.last_rate_at = None;
-                app.nvim = None;
                 app.inventory = dashboard.inventory;
                 app.machine_docs = dashboard.docs;
                 app.shared_network_docs = dashboard.shared;
@@ -161,9 +159,6 @@ impl Jobs {
             app.refreshing = false;
             app.initial_hydrating = false;
         }
-        if let Some(report) = take(&mut self.nvim, app) {
-            app.nvim = Some(report);
-        }
         if let Some(upd) = take(&mut self.network, app) {
             app.apply_probe_update(upd);
         }
@@ -187,9 +182,6 @@ impl Jobs {
     pub(super) fn schedule(&mut self, app: &mut App) {
         if app.refreshing || app.pending_action.is_some() || app.should_quit {
             return;
-        }
-        if app.nvim.is_none() && self.nvim.is_none() && app.on_neovim() {
-            self.nvim = Some(spawn(super::nvim::probe));
         }
         if app.request_upgrade_probe && self.upgrade.is_none() {
             app.request_upgrade_probe = false;

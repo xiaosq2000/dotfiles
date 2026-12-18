@@ -1,22 +1,26 @@
-//! Presentation paths never grant installation or upgrade authority.
-use super::app::{App, ToolItemKind, ToolchainRow};
-use crate::model::FullSnapshot;
+//! Collections are views over the host's assets, never upgrade or installation targets.
+use super::app::ToolchainRow;
+use crate::model::{ChezmoiData, Collection, FullSnapshot, Tags};
 use crate::upgrade::{Catalog, Layer};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub type Path = &'static [&'static str];
-const TERMINAL: &str = "Terminal & Shell";
-const DEV: &str = "Development";
-const RESEARCH: &str = "Research & Writing";
-const DESKTOP: &str = "Desktop";
-const SYSTEM: &str = "System";
-const ROOTS: [&str; 5] = [TERMINAL, DEV, RESEARCH, DESKTOP, SYSTEM];
+impl Tags {
+    pub(super) fn fields(&self) -> [(&'static str, &[String]); 3] {
+        [
+            ("Roles", &self.roles),
+            ("Ecosystems", &self.ecosystems),
+            ("Features", &self.features),
+        ]
+    }
 
-pub(super) fn order(path: Path) -> (usize, Path) {
-    (
-        ROOTS.iter().position(|root| *root == path[0]).unwrap(),
-        path,
-    )
+    fn matches(&self, rule: &Self) -> bool {
+        self.fields()
+            .into_iter()
+            .zip(rule.fields())
+            .all(|((_, actual), (_, wanted))| {
+                wanted.is_empty() || wanted.iter().any(|tag| actual.contains(tag))
+            })
+    }
 }
 
 impl ToolchainRow {
@@ -24,86 +28,8 @@ impl ToolchainRow {
         matches!(self.layer, "system" | "bootstrap") || self.category == "uncatalogued"
     }
 
-    pub(super) fn has_update(&self) -> bool {
-        matches!(
-            self.upgrade_status.as_deref(),
-            Some("available" | "estimated")
-        )
-    }
-
-    pub(super) fn path(&self) -> Path {
-        if self.layer == "sheldon" {
-            return &[TERMINAL, "Shell", "Plugins"];
-        }
-        let id = self.id.as_str();
-        if self.category == "font" || id.starts_with("fonts-") {
-            return match id {
-                "maple-mono"
-                | "fira"
-                | "san-francisco-mono"
-                | "nerd-font-fira-code"
-                | "fonts-jetbrains-mono" => &[DESKTOP, "Fonts", "Monospace"],
-                "pingfang" | "source-han-sans-sc" | "source-han-serif-cn" => {
-                    &[DESKTOP, "Fonts", "CJK"]
-                }
-                "fonts-noto-color-emoji" | "apple-color-emoji" => {
-                    &[DESKTOP, "Fonts", "Symbols & Emoji"]
-                }
-                "source-serif" | "new-york" | "libertinus" | "newsreader" => {
-                    &[DESKTOP, "Fonts", "Serif"]
-                }
-                "fonts-inter" | "san-francisco-pro" => &[DESKTOP, "Fonts", "Sans Serif"],
-                _ => &[DESKTOP, "Fonts", "Collections"],
-            };
-        }
-        match id {
-            "herdr" | "tmux" => &[TERMINAL, "Terminal", "Multiplexers"],
-            "kitty" => &[TERMINAL, "Terminal", "Emulators"],
-            "sheldon" | "zsh" => &[TERMINAL, "Shell", "Runtime"],
-            "starship" => &[TERMINAL, "Shell", "Prompt"],
-            "fzf" | "zoxide" | "yazi" => &[TERMINAL, "Utilities", "Navigation"],
-            "fd" | "ripgrep" | "eza" | "tre" => &[TERMINAL, "Utilities", "Files & Search"],
-            "jq" | "7zip" | "sqlite" | "ffmpeg" => &[TERMINAL, "Utilities", "Data Processing"],
-            "neovim" => &[DEV, "Editors"],
-            "agy" | "codex" | "claude-code" | "pi" => &[DEV, "AI", "Coding Agents"],
-            "uv" => &[DEV, "Toolchains", "Python"],
-            "node" | "pnpm" | "deno" => &[DEV, "Toolchains", "JavaScript"],
-            "rust" => &[DEV, "Toolchains", "Rust"],
-            "clang-tools" | "cmake" | "ninja" => &[DEV, "Toolchains", "C/C++"],
-            "prettierd" | "stylua" | "shfmt" => &[DEV, "Code Intelligence", "Formatters"],
-            "codespell" | "shellcheck" | "ruff" => &[DEV, "Code Intelligence", "Linters"],
-            "tree-sitter" => &[DEV, "Code Intelligence", "Parsers"],
-            "ty"
-            | "taplo"
-            | "marksman"
-            | "vscode-langservers-extracted"
-            | "dockerfile-language-server-nodejs" => {
-                &[DEV, "Code Intelligence", "Language Servers"]
-            }
-            name if name.ends_with("-language-server") => {
-                &[DEV, "Code Intelligence", "Language Servers"]
-            }
-            "gh" | "lazygit" => &[DEV, "Version Control", "Clients"],
-            "pre-commit" | "difftastic" => &[DEV, "Version Control", "Quality"],
-            "git" | "git-lfs" | "git-filter-repo" => &[DEV, "Version Control", "Git"],
-            "zotero" | "zotero-mcp-server" => &[RESEARCH, "References"],
-            "tex-fmt" | "texlive" => &[RESEARCH, "Typesetting"],
-            "zathura" => &[RESEARCH, "Documents"],
-            "huggingface-hub" => &[RESEARCH, "Data & Models"],
-            "fcitx5" | "fcitx5-pinyin" => &[DESKTOP, "Input"],
-            "libnotify" => &[DESKTOP, "Integration"],
-            "dotfiles" | "chezmoi" => &[SYSTEM, "Environment", "Dotfiles"],
-            "mise" | "pixi" => &[SYSTEM, "Environment", "Package Managers"],
-            "keyd" | "logiops" => &[SYSTEM, "Hardware Services"],
-            "mosh" | "openssh-server" | "alma-server" => &[SYSTEM, "Networking", "Remote Access"],
-            "openconnect-nm" => &[SYSTEM, "Networking", "VPN"],
-            "speedtest-cli" => &[SYSTEM, "Networking", "Diagnostics"],
-            "age" | "sops" => &[SYSTEM, "Security", "Encryption"],
-            "libsecret-tools" | "rbw" | "gitleaks" => &[SYSTEM, "Security", "Credentials"],
-            "bubblewrap" => &[SYSTEM, "Security", "Isolation"],
-            "btop" | "dust" | "fastfetch" | "lazydocker" => &[SYSTEM, "Monitoring"],
-            _ => &[SYSTEM, "Other"],
-        }
+    pub(super) fn upgrade_status(&self) -> Option<&str> {
+        self.upgrade.as_ref().map(|it| it.status.as_str())
     }
 
     pub(super) fn matches(&self, q: &str) -> bool {
@@ -117,14 +43,150 @@ impl ToolchainRow {
         ]
         .into_iter()
         .any(contains)
-            || (self.id == "neovim" && "nvim".contains(q))
-            || self.path().iter().any(|s| contains(s))
-            || self.upgrade_status.as_deref().is_some_and(contains)
+            || self
+                .tags
+                .fields()
+                .iter()
+                .any(|(_, values)| values.iter().any(|v| contains(v)))
+            || self.upgrade_status().is_some_and(contains)
             || (q == "outdated"
                 && matches!(
-                    self.upgrade_status.as_deref(),
+                    self.upgrade_status(),
                     Some("available" | "estimated" | "cooldown")
                 ))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Library {
+    pub groups: Vec<Group>,
+    pub current: usize,
+    pub focused: bool,
+    expanded: BTreeSet<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Group {
+    pub path: String,
+    pub depth: usize,
+    pub members: BTreeSet<usize>,
+    pub parent: Option<usize>,
+    pub branch: bool,
+    pub heading: bool,
+}
+
+impl Library {
+    pub fn rebuild(&mut self, rows: &[ToolchainRow], rules: &[Collection]) {
+        let previous = self.groups.get(self.current).map(|g| g.path.clone());
+        self.groups = vec![Group {
+            path: "All Software".into(),
+            members: (0..rows.len()).collect(),
+            ..Group::default()
+        }];
+        let mut unfiled = self.groups[0].members.clone();
+        for rule in rules {
+            let members = self.add(rows, rule, None);
+            unfiled.retain(|i| !members.contains(i));
+        }
+        if !unfiled.is_empty() && !rules.is_empty() {
+            self.groups.push(Group {
+                path: "Unclassified".into(),
+                members: unfiled,
+                ..Group::default()
+            });
+        }
+        self.current = self
+            .groups
+            .iter()
+            .position(|g| Some(&g.path) == previous.as_ref())
+            .unwrap_or(0);
+    }
+
+    // Parent predicates narrow the candidates before recursion. Pure headings
+    // instead take the union afterwards. Every membership refers to one row.
+    fn add(
+        &mut self,
+        rows: &[ToolchainRow],
+        rule: &Collection,
+        parent: Option<usize>,
+    ) -> BTreeSet<usize> {
+        let scope = &self.groups[parent.unwrap_or(0)];
+        let candidates: BTreeSet<_> = scope
+            .members
+            .iter()
+            .copied()
+            .filter(|&i| rows[i].tags.matches(&rule.rule))
+            .collect();
+        if candidates.is_empty() {
+            return candidates;
+        }
+        let index = self.groups.len();
+        self.groups.push(Group {
+            path: if parent.is_some() {
+                format!("{} › {}", scope.path, rule.name)
+            } else {
+                rule.name.clone()
+            },
+            depth: parent.map_or(0, |_| scope.depth + 1),
+            members: candidates,
+            parent,
+            branch: false,
+            heading: rule.rule.fields().iter().all(|(_, terms)| terms.is_empty()),
+        });
+        let mut union = BTreeSet::new();
+        for child in &rule.children {
+            union.extend(self.add(rows, child, Some(index)));
+        }
+        let group = &mut self.groups[index];
+        group.branch = !union.is_empty();
+        if group.heading {
+            group.members = union;
+        }
+        if group.members.is_empty() {
+            self.groups.pop();
+            return BTreeSet::new();
+        }
+        group.members.clone()
+    }
+
+    pub fn open(&self, i: usize) -> bool {
+        self.expanded.contains(&self.groups[i].path)
+    }
+
+    pub fn visible(&self) -> Vec<usize> {
+        let mut visible = Vec::new();
+        let mut limit = 0;
+        for (i, group) in self.groups.iter().enumerate() {
+            if group.depth <= limit {
+                visible.push(i);
+                limit = group.depth + usize::from(self.open(i));
+            }
+        }
+        visible
+    }
+
+    pub fn fold(&mut self, key: char) {
+        let Some(group) = self.groups.get(self.current) else {
+            return;
+        };
+        match key {
+            'M' => {
+                self.expanded.clear();
+                while let Some(parent) = self.groups[self.current].parent {
+                    self.current = parent;
+                }
+            }
+            'R' => self.expanded.extend(
+                self.groups
+                    .iter()
+                    .filter(|g| g.branch)
+                    .map(|g| g.path.clone()),
+            ),
+            'a' if group.branch && !self.expanded.remove(&group.path) => {
+                self.expanded.insert(group.path.clone());
+            }
+            _ => {}
+        }
     }
 }
 
@@ -136,6 +198,8 @@ pub(super) struct Inventory {
     herdr_plugin_manifest: Option<Plugin>,
     #[serde(skip)]
     present: BTreeSet<String>,
+    #[serde(skip)]
+    preview: Option<ChezmoiData>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -145,10 +209,12 @@ struct Plugin {
 
 impl Inventory {
     pub(super) fn load() -> (Option<Catalog>, Self) {
-        let Ok(raw) = std::fs::read_to_string(Catalog::path()) else {
-            return (None, Self::default());
-        };
+        let raw = std::fs::read_to_string(Catalog::path()).unwrap_or_default();
         let mut inventory: Self = serde_json::from_str(&raw).unwrap_or_default();
+        // A worktree preview may change labels and rules, never the host selection or catalog.
+        if let Some(dir) = std::env::var_os("DOTFILES_SOFTWARE_PREVIEW") {
+            inventory.preview = Self::preview(&std::path::PathBuf::from(dir));
+        }
         let catalog = Catalog::parse(&raw).ok();
         if let Some(cat) = &catalog {
             let envs = crate::upgrade::pixi_home().join("envs");
@@ -167,6 +233,15 @@ impl Inventory {
         (catalog, inventory)
     }
 
+    pub(super) fn preview(dir: &std::path::Path) -> Option<ChezmoiData> {
+        let mut source = String::new();
+        for file in ["collections", "vocabulary", "mise", "downloads", "tools"] {
+            source.push_str(&std::fs::read_to_string(dir.join(format!("{file}.toml"))).ok()?);
+            source.push('\n');
+        }
+        basic_toml::from_str(&source).ok()
+    }
+
     pub(super) fn plugins(&self, row: &ToolchainRow) -> Vec<&str> {
         match (row.layer, row.id.as_str()) {
             ("system", "zotero") => self
@@ -183,7 +258,12 @@ impl Inventory {
         }
     }
 
-    pub(super) fn complete(&self, rows: &mut Vec<ToolchainRow>, snapshot: &FullSnapshot) {
+    pub(super) fn complete(
+        &self,
+        rows: &mut Vec<ToolchainRow>,
+        snapshot: &FullSnapshot,
+        library: &mut Library,
+    ) {
         for row in rows
             .iter_mut()
             .filter(|r| matches!(r.layer, "pixi" | "sheldon"))
@@ -228,13 +308,28 @@ impl Inventory {
                 }
                 .into(),
                 ok: pixi.is_some(),
-                upgrade_status: None,
-                upgrade_new: None,
-                upgrade_note: None,
-                upgrade_bump: None,
+                ..Default::default()
             });
         }
         add_system(rows, snapshot);
+        let metadata = self.preview.as_ref().or(snapshot.data.as_ref());
+        if let Some(data) = metadata {
+            for row in rows.iter_mut() {
+                row.tags = match row.layer {
+                    "mise" => data.mise.get(&row.id).map(|s| &s.tags),
+                    "fetch" => data.downloads.get(&row.id).map(|s| &s.tags),
+                    "system" => data.system_packages.get(&row.id).map(|s| &s.tags),
+                    "pixi" => data.packages.get(&row.id).map(|s| &s.tags),
+                    layer => data.software_defaults.get(layer).map(|s| &s.tags),
+                }
+                .cloned()
+                .unwrap_or_default();
+            }
+        }
+        library.rebuild(
+            rows,
+            metadata.map_or(&[], |data| data.collections.as_slice()),
+        );
     }
 }
 
@@ -260,85 +355,7 @@ fn add_system(rows: &mut Vec<ToolchainRow>, snapshot: &FullSnapshot) {
             }
             .into(),
             ok,
-            upgrade_status: None,
-            upgrade_new: None,
-            upgrade_note: None,
-            upgrade_bump: None,
+            ..Default::default()
         });
-    }
-}
-
-// Rows are sorted by path; only emit the new suffix of each successive path.
-pub(super) fn visible(
-    rows: &[ToolchainRow],
-    expanded: &BTreeSet<Path>,
-    q: &str,
-) -> Vec<ToolItemKind> {
-    let mut items = Vec::new();
-    let mut previous: Path = &[];
-    for (i, row) in rows.iter().enumerate() {
-        if !q.is_empty() {
-            if row.matches(q) {
-                items.push(ToolItemKind::Toolchain(i));
-            }
-            continue;
-        }
-        let path = row.path();
-        let mut shown = true;
-        for depth in 1..=path.len() {
-            let group = &path[..depth];
-            if !previous.starts_with(group) {
-                items.push(ToolItemKind::Group(group));
-            }
-            if !expanded.contains(group) {
-                shown = false;
-                break;
-            }
-        }
-        previous = path;
-        if shown {
-            items.push(ToolItemKind::Toolchain(i));
-        }
-    }
-    items
-}
-
-impl App {
-    pub(super) fn fold(&mut self, command: char) {
-        if !self.tools_filter.trim().is_empty() {
-            return;
-        }
-        let selected = self.selected_tool_item();
-        let anchor = match selected {
-            Some(ToolItemKind::Group(group)) => group,
-            Some(ToolItemKind::Toolchain(i)) => self.toolchain_rows[i].path(),
-            _ => return,
-        };
-        let mut target = selected;
-        match command {
-            'M' => {
-                self.expanded.clear();
-                target = Some(ToolItemKind::Group(&anchor[..1]));
-            }
-            'R' => {
-                for row in &self.toolchain_rows {
-                    let path = row.path();
-                    self.expanded.extend((1..=path.len()).map(|n| &path[..n]));
-                }
-            }
-            'a' => {
-                if !self.expanded.remove(anchor) {
-                    self.expanded.insert(anchor);
-                }
-                target = Some(ToolItemKind::Group(anchor));
-            }
-            _ => return,
-        }
-        self.tools_idx = self
-            .filtered_tool_items()
-            .iter()
-            .position(|item| Some(*item) == target)
-            .unwrap_or_default();
-        self.inspector_scroll = 0;
     }
 }

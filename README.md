@@ -81,8 +81,8 @@ The desktop recommendations in `[zotero_plugins]` in `.chezmoidata/tools.toml` a
 
 Run `dotfiles` or preview the checkout with `mise run app:run`. Use `h`/`l` to switch tabs, `j`/`k` to move, `gg`/`G` to jump to the first/last visible row, and `?` for help.
 
-- **Software** groups this host's managed assets by purpose, not installer. Press `Enter` or `za` to toggle a branch, `zM` to collapse all, and `zR` to expand all. Search with `/` (including category, source or `outdated`); `Esc` restores the previous view. Groups summarize descendants, not upgrade targets.
-- **Software → Development → Editors → Neovim**: use `[`/`]` for the overview, plugin directories, configured language servers and core mappings. These inspect deployed configuration, not a running editor session. `e` edits the chezmoi source.
+- **Software** shows collections, matching software and details. Use `[` / `]` to focus collections / software; narrow terminals show two panes at a time. `Enter` or `za` toggles a branch, `zM` collapses all, `zR` expands all. `/` searches all software by name, tag, source or status (including `outdated`); `Esc` restores the prior list.
+- **Metadata** lives on each software declaration: `tags = { roles = ["formatter", "linter"], ecosystems = ["python"] }`. Only `roles` is required. Use terms from [vocabulary.toml](.chezmoidata/vocabulary.toml). [Collections](.chezmoidata/collections.toml) match any listed value within a dimension and all specified dimensions. Children narrow the parent; headings without rules aggregate their children without duplicates. Tags do not select installs or authorize upgrades. Checkout previews use local metadata against the host inventory.
 - **Agents** shows agent configuration, jail checks and skills. Agent packages remain under Software → Development → AI.
 
 ## App direction
