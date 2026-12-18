@@ -15,19 +15,21 @@ use std::time::Instant;
 pub enum Tab {
     Network,
     Hardware,
+    Software,
     Machines,
+    Agents,
     Safety,
-    Tools,
     Themes,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Network,
         Tab::Hardware,
+        Tab::Software,
         Tab::Machines,
+        Tab::Agents,
         Tab::Safety,
-        Tab::Tools,
         Tab::Themes,
     ];
 
@@ -37,7 +39,8 @@ impl Tab {
             Tab::Hardware => "Hardware",
             Tab::Machines => "Machines",
             Tab::Safety => "Safety",
-            Tab::Tools => "Tools",
+            Tab::Agents => "Agents",
+            Tab::Software => "Software",
             Tab::Themes => "Themes",
         }
     }
@@ -68,18 +71,16 @@ pub struct ThemeListItem {
     pub active: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ToolchainRow {
+    pub tags: crate::model::Tags,
     pub layer: &'static str,
     pub category: &'static str,
     pub id: String,
     pub detail: String,
     pub status: String,
     pub ok: bool,
-    pub upgrade_status: Option<String>,
-    pub upgrade_new: Option<String>,
-    pub upgrade_note: Option<String>,
-    pub upgrade_bump: Option<String>,
+    pub upgrade: Option<crate::upgrade::Item>,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +161,14 @@ pub enum ClickTarget {
     Tab(Tab),
     Row(usize),
     MachinePage(usize),
+    Collection(usize),
+}
+
+#[derive(Default)]
+pub(super) struct Browser {
+    pub index: usize,
+    pub query: String,
+    pub before_search: Option<usize>,
 }
 
 pub struct App {
@@ -171,8 +180,11 @@ pub struct App {
     pub machine_idx: usize,
     pub machine_doc_tab_idx: usize,
     pub safety_idx: usize,
-    pub tools_idx: usize,
+    pub(super) software: Browser,
+    pub(super) agents: Browser,
+    pub(super) library: super::software::Library,
     pub theme_idx: usize,
+    pub(super) pending_g: Option<Instant>,
     pub inspector_scroll: u16,
     pub inspector_max_scroll: u16,
     pub visible_tab_bounds: Vec<(Tab, u16, u16)>,
@@ -181,10 +193,11 @@ pub struct App {
     pub active_theme_palette: TuiTheme,
     pub inspector_rect: Rect,
     pub topology_rect: Rect,
-    pub tools_filter: String,
     pub filter_active: bool,
     pub themes: Vec<ThemeListItem>,
     pub toolchain_rows: Vec<ToolchainRow>,
+    pub(super) inventory: super::software::Inventory,
+    pub(super) pending_z: Option<Instant>,
     pub machine_names: Vec<String>,
     pub machine_entries: Vec<MachineListEntry>,
     pub machine_docs: BTreeMap<String, MachineDocAvailability>,
@@ -233,8 +246,11 @@ impl App {
             machine_idx: 0,
             machine_doc_tab_idx: 0,
             safety_idx: 0,
-            tools_idx: 0,
+            software: Browser::default(),
+            agents: Browser::default(),
+            library: Default::default(),
             theme_idx: 0,
+            pending_g: None,
             inspector_scroll: 0,
             inspector_max_scroll: 0,
             visible_tab_bounds: Vec::new(),
@@ -243,10 +259,11 @@ impl App {
             active_theme_palette: TuiTheme::default(),
             inspector_rect: Rect::default(),
             topology_rect: Rect::default(),
-            tools_filter: String::new(),
             filter_active: false,
             themes: Vec::new(),
             toolchain_rows: Vec::new(),
+            inventory: Default::default(),
+            pending_z: None,
             machine_names: Vec::new(),
             machine_entries: Vec::new(),
             machine_docs: BTreeMap::new(),
@@ -349,32 +366,12 @@ impl App {
             self.theme_idx = self.theme_idx.min(self.themes.len() - 1);
         }
 
-        // Build unified 4-layer toolchain rows (mise + pixi + dotfiles-fetch + sheldon),
-        // preserving any live upgrade probe badges already attached to matching rows.
-        #[derive(Clone, Default)]
-        struct SavedBadge {
-            status: Option<String>,
-            new_ver: Option<String>,
-            note: Option<String>,
-            bump: Option<String>,
-        }
-        let prev_badges: BTreeMap<(&'static str, String), SavedBadge> = self
+        // Keep probe results attached to the same source and ID across refreshes.
+        let mut badges: BTreeMap<_, _> = self
             .toolchain_rows
-            .iter()
-            .filter(|r| r.upgrade_status.is_some())
-            .map(|r| {
-                (
-                    (r.layer, r.id.clone()),
-                    SavedBadge {
-                        status: r.upgrade_status.clone(),
-                        new_ver: r.upgrade_new.clone(),
-                        note: r.upgrade_note.clone(),
-                        bump: r.upgrade_bump.clone(),
-                    },
-                )
-            })
+            .drain(..)
+            .filter_map(|r| Some(((r.layer, r.id), r.upgrade?)))
             .collect();
-
         let mut rows = Vec::new();
         let tc = &self.snapshot.report.checks.toolchain;
         for tool_id in &tc.selected_mise_tools {
@@ -398,10 +395,6 @@ impl App {
                     format!("{} @ {ver}", m.tool)
                 })
                 .unwrap_or_else(|| "mise".to_string());
-            let b = prev_badges
-                .get(&("mise", tool_id.clone()))
-                .cloned()
-                .unwrap_or_default();
             rows.push(ToolchainRow {
                 layer: "mise",
                 category: "mise",
@@ -409,40 +402,28 @@ impl App {
                 detail: spec_info,
                 status: if missing { "missing shim" } else { "installed" }.to_string(),
                 ok: !missing,
-                upgrade_status: b.status,
-                upgrade_new: b.new_ver,
-                upgrade_note: b.note,
-                upgrade_bump: b.bump,
+                ..Default::default()
             });
         }
-        if let Some(ref cat) = compiled_cat {
+        if let Some(cat) = compiled_cat {
             for t in &cat.targets {
-                if t.layer == Layer::Pixi {
-                    let b = prev_badges
-                        .get(&("pixi", t.id.clone()))
-                        .cloned()
-                        .unwrap_or_default();
-                    rows.push(ToolchainRow {
-                        layer: "pixi",
-                        category: "pixi",
-                        id: t.id.clone(),
-                        detail: if t.description.is_empty() {
-                            "pixi global environment".to_string()
-                        } else {
-                            t.description.clone()
-                        },
-                        status: if tc.pixi.is_some() {
-                            "managed".to_string()
-                        } else {
-                            "pixi missing".to_string()
-                        },
-                        ok: tc.pixi.is_some(),
-                        upgrade_status: b.status,
-                        upgrade_new: b.new_ver,
-                        upgrade_note: b.note,
-                        upgrade_bump: b.bump,
-                    });
-                }
+                let (category, fallback) = match t.layer {
+                    Layer::Pixi => ("pixi", "pixi global environment"),
+                    Layer::Sheldon => ("zsh", "sheldon zsh plugin"),
+                    _ => continue,
+                };
+                let layer = t.layer.name();
+                rows.push(ToolchainRow {
+                    layer,
+                    category,
+                    id: t.id.clone(),
+                    detail: if t.description.is_empty() {
+                        fallback.into()
+                    } else {
+                        t.description.clone()
+                    },
+                    ..Default::default()
+                });
             }
         }
         for item in &self.snapshot.fetch_items {
@@ -450,10 +431,6 @@ impl App {
                 continue;
             }
             let ok = item.installed_version.is_some();
-            let b = prev_badges
-                .get(&("fetch", item.id.clone()))
-                .cloned()
-                .unwrap_or_default();
             rows.push(ToolchainRow {
                 layer: "fetch",
                 category: if item.kind == "font" { "font" } else { "fetch" },
@@ -464,37 +441,13 @@ impl App {
                     .clone()
                     .unwrap_or_else(|| "not synced".to_string()),
                 ok,
-                upgrade_status: b.status,
-                upgrade_new: b.new_ver,
-                upgrade_note: b.note,
-                upgrade_bump: b.bump,
+                ..Default::default()
             });
         }
-        if let Some(ref cat) = compiled_cat {
-            for t in &cat.targets {
-                if t.layer == Layer::Sheldon {
-                    let b = prev_badges
-                        .get(&("sheldon", t.id.clone()))
-                        .cloned()
-                        .unwrap_or_default();
-                    rows.push(ToolchainRow {
-                        layer: "sheldon",
-                        category: "zsh",
-                        id: t.id.clone(),
-                        detail: if t.description.is_empty() {
-                            "sheldon zsh plugin".to_string()
-                        } else {
-                            t.description.clone()
-                        },
-                        status: "plugin".to_string(),
-                        ok: true,
-                        upgrade_status: b.status,
-                        upgrade_new: b.new_ver,
-                        upgrade_note: b.note,
-                        upgrade_bump: b.bump,
-                    });
-                }
-            }
+        self.inventory
+            .complete(&mut rows, &self.snapshot, &mut self.library);
+        for row in &mut rows {
+            row.upgrade = badges.remove(&(row.layer, row.id.clone()));
         }
         self.toolchain_rows = rows;
         self.clamp_tools_idx();
@@ -675,23 +628,9 @@ impl App {
     }
 
     pub fn apply_upgrade_probe_update(&mut self, upd: UpgradeProbeUpdate) {
-        let by_key: BTreeMap<(&str, &str), &crate::upgrade::Item> = upd
-            .items
-            .iter()
-            .map(|it| ((it.layer.as_str(), it.id.as_str()), it))
-            .collect();
+        let mut by_key: BTreeMap<_, _> = upd.items.into_iter().map(|it| (it.key.clone(), it)).collect();
         for row in &mut self.toolchain_rows {
-            if let Some(it) = by_key.get(&(row.layer, row.id.as_str())) {
-                row.upgrade_status = Some(it.status.clone());
-                row.upgrade_new = it.new.clone();
-                row.upgrade_note = it.note.clone();
-                row.upgrade_bump = it.bump.clone();
-            } else {
-                row.upgrade_status = None;
-                row.upgrade_new = None;
-                row.upgrade_note = None;
-                row.upgrade_bump = None;
-            }
+            row.upgrade = by_key.remove(&format!("{}:{}", row.layer, row.id));
         }
         self.upgrade_probe_summary = Some(upd.summary.clone());
         self.status_msg = Some(upd.summary);
@@ -700,10 +639,7 @@ impl App {
 
     pub fn clear_upgrade_badges(&mut self) {
         for row in &mut self.toolchain_rows {
-            row.upgrade_status = None;
-            row.upgrade_new = None;
-            row.upgrade_note = None;
-            row.upgrade_bump = None;
+            row.upgrade = None;
         }
         self.upgrade_probe_summary = None;
         self.clamp_tools_idx();
@@ -772,63 +708,88 @@ impl App {
         }
     }
 
+    pub(super) fn browser(&self) -> &Browser {
+        if self.tab == Tab::Agents {
+            &self.agents
+        } else {
+            &self.software
+        }
+    }
+
+    pub(super) fn browser_mut(&mut self) -> &mut Browser {
+        if self.tab == Tab::Agents {
+            &mut self.agents
+        } else {
+            &mut self.software
+        }
+    }
+
     pub fn filtered_tool_items(&self) -> Vec<ToolItemKind> {
-        let q = self.tools_filter.trim().to_ascii_lowercase();
-        let mut out = Vec::new();
-        let ag = &self.snapshot.report.checks.agents;
-        for &name in &AGENT_NAMES {
-            let matches_agent = if q.is_empty() {
-                true
-            } else {
-                let bin = ag
-                    .agents
-                    .get(name)
-                    .and_then(|e| e.binary.as_deref())
-                    .unwrap_or("");
-                name.to_ascii_lowercase().contains(&q)
-                    || "agent".contains(&q)
-                    || bin.to_ascii_lowercase().contains(&q)
-            };
-            if matches_agent {
-                out.push(ToolItemKind::Agent(name));
-            }
+        let q = self.browser().query.trim().to_ascii_lowercase();
+        if self.tab == Tab::Agents {
+            let agents = &self.snapshot.report.checks.agents.agents;
+            return AGENT_NAMES
+                .into_iter()
+                .filter(|name| {
+                    name.contains(&q)
+                        || "agent".contains(&q)
+                        || agents
+                            .get(*name)
+                            .and_then(|entry| entry.binary.as_ref())
+                            .is_some_and(|bin| bin.to_ascii_lowercase().contains(&q))
+                })
+                .map(ToolItemKind::Agent)
+                .collect();
         }
-        for (i, r) in self.toolchain_rows.iter().enumerate() {
-            let matches_row = if q.is_empty() {
-                true
-            } else {
-                r.id.to_ascii_lowercase().contains(&q)
-                    || r.layer.to_ascii_lowercase().contains(&q)
-                    || r.category.to_ascii_lowercase().contains(&q)
-                    || r.detail.to_ascii_lowercase().contains(&q)
-                    || r.status.to_ascii_lowercase().contains(&q)
-                    || r.upgrade_status
-                        .as_deref()
-                        .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
-                    || (q == "outdated"
-                        && matches!(
-                            r.upgrade_status.as_deref(),
-                            Some("available" | "estimated" | "cooldown")
-                        ))
-            };
-            if matches_row {
-                out.push(ToolItemKind::Toolchain(i));
-            }
+        if q.is_empty() {
+            return self.library.groups[self.library.current]
+                .members
+                .iter()
+                .copied()
+                .map(ToolItemKind::Toolchain)
+                .collect();
         }
-        out
+        self.toolchain_rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.matches(&q))
+            .map(|(i, _)| ToolItemKind::Toolchain(i))
+            .collect()
+    }
+
+    pub(super) fn clear_filter(&mut self) {
+        self.filter_active = false;
+        let list = self.browser_mut();
+        list.query.clear();
+        if let Some(idx) = list.before_search.take() {
+            list.index = idx;
+        }
+        self.clamp_tools_idx();
+        self.inspector_scroll = 0;
     }
 
     pub fn clamp_tools_idx(&mut self) {
-        let count = self.filtered_tool_items().len();
-        if count == 0 {
-            self.tools_idx = 0;
-        } else {
-            self.tools_idx = self.tools_idx.min(count - 1);
-        }
+        let last = self.filtered_tool_items().len().saturating_sub(1);
+        let list = self.browser_mut();
+        list.index = list.index.min(last);
     }
 
     pub fn selected_tool_item(&self) -> Option<ToolItemKind> {
-        self.filtered_tool_items().get(self.tools_idx).copied()
+        self.filtered_tool_items().get(self.browser().index).copied()
+    }
+
+    pub(super) fn browsing_collections(&self) -> bool {
+        self.tab == Tab::Software && self.library.focused
+    }
+
+    pub(super) fn select_collection(&mut self, id: usize) {
+        self.library.focused = true;
+        self.filter_active = false;
+        if self.library.current != id || !self.software.query.is_empty() {
+            self.library.current = id;
+            self.software = Browser::default();
+        }
+        self.inspector_scroll = 0;
     }
 
     pub fn set_tab(&mut self, tab: Tab) {
@@ -839,6 +800,7 @@ impl App {
         };
         if self.tab != tab {
             self.tab = tab;
+            self.clamp_tools_idx();
             self.inspector_scroll = 0;
             self.filter_active = false;
         }
@@ -896,70 +858,54 @@ impl App {
                 self.machine_idx = idx;
             }
             Tab::Safety => self.safety_idx = idx,
-            Tab::Tools => self.tools_idx = idx,
+            Tab::Software if self.library.focused => {
+                if let Some(&id) = self.library.visible().get(idx) {
+                    self.select_collection(id);
+                }
+            }
+            Tab::Agents | Tab::Software => self.browser_mut().index = idx,
             Tab::Themes => self.theme_idx = idx,
         }
     }
 
-    pub fn move_down(&mut self) {
-        self.inspector_scroll = 0;
+    fn position(&self) -> (usize, usize) {
         match self.tab {
-            Tab::Network if !self.network_items.is_empty() => {
-                self.network_idx = (self.network_idx + 1) % self.network_items.len();
+            Tab::Network => (self.network_idx, self.network_items.len()),
+            Tab::Hardware => (self.hardware_idx, self.hardware_cards.len()),
+            Tab::Machines => (self.machine_idx, self.machine_entries.len()),
+            Tab::Safety => (self.safety_idx, SafetySection::ALL.len()),
+            Tab::Software if self.library.focused => {
+                let ids = self.library.visible();
+                (
+                    ids.iter()
+                        .position(|&id| id == self.library.current)
+                        .unwrap_or_default(),
+                    ids.len(),
+                )
             }
-            Tab::Hardware if !self.hardware_cards.is_empty() => {
-                self.hardware_idx = (self.hardware_idx + 1) % self.hardware_cards.len();
-            }
-            Tab::Machines if !self.machine_entries.is_empty() => {
-                self.machine_idx = (self.machine_idx + 1) % self.machine_entries.len();
-                self.machine_doc_tab_idx = 0;
-            }
-            Tab::Safety => {
-                self.safety_idx = (self.safety_idx + 1) % SafetySection::ALL.len();
-            }
-            Tab::Tools => {
-                let n = self.filtered_tool_items().len();
-                if n > 0 {
-                    self.tools_idx = (self.tools_idx + 1) % n;
-                }
-            }
-            Tab::Themes if !self.themes.is_empty() => {
-                self.theme_idx = (self.theme_idx + 1) % self.themes.len();
-            }
-            _ => {}
+            Tab::Agents | Tab::Software => (self.browser().index, self.filtered_tool_items().len()),
+            Tab::Themes => (self.theme_idx, self.themes.len()),
+        }
+    }
+
+    pub(super) fn jump(&mut self, last: bool) {
+        let (_, count) = self.position();
+        if count > 0 {
+            self.select_row(if last { count - 1 } else { 0 });
+        }
+    }
+
+    pub fn move_down(&mut self) {
+        let (i, count) = self.position();
+        if count > 0 {
+            self.select_row((i + 1) % count);
         }
     }
 
     pub fn move_up(&mut self) {
-        self.inspector_scroll = 0;
-        match self.tab {
-            Tab::Network if !self.network_items.is_empty() => {
-                let n = self.network_items.len();
-                self.network_idx = (self.network_idx + n - 1) % n;
-            }
-            Tab::Hardware if !self.hardware_cards.is_empty() => {
-                let n = self.hardware_cards.len();
-                self.hardware_idx = (self.hardware_idx + n - 1) % n;
-            }
-            Tab::Machines if !self.machine_entries.is_empty() => {
-                let n = self.machine_entries.len();
-                self.machine_idx = (self.machine_idx + n - 1) % n;
-                self.machine_doc_tab_idx = 0;
-            }
-            Tab::Safety => {
-                let n = SafetySection::ALL.len();
-                self.safety_idx = (self.safety_idx + n - 1) % n;
-            }
-            Tab::Tools => {
-                let n = self.filtered_tool_items().len();
-                if n > 0 {
-                    self.tools_idx = (self.tools_idx + n - 1) % n;
-                }
-            }
-            Tab::Themes if !self.themes.is_empty() => {
-                self.theme_idx = (self.theme_idx + self.themes.len() - 1) % self.themes.len();
-            }
-            _ => {}
+        let (i, count) = self.position();
+        if count > 0 {
+            self.select_row((i + count - 1) % count);
         }
     }
 

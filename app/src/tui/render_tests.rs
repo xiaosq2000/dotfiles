@@ -36,7 +36,7 @@ fn tui_visible_tabs_render_and_hit_test() {
             Tab::Hardware => app.hardware_cards.len().max(1),
             Tab::Machines => app.machine_entries.len().max(1),
             Tab::Safety => SafetySection::ALL.len(),
-            Tab::Tools => app.filtered_tool_items().len().clamp(1, 6),
+            Tab::Software | Tab::Agents => app.filtered_tool_items().len().clamp(1, 6),
             Tab::Themes => 1,
         };
         for idx in 0..iterations {
@@ -51,7 +51,7 @@ fn tui_visible_tabs_render_and_hit_test() {
                     app.mask_ips = idx % 2 == 1;
                 }
                 Tab::Safety => app.safety_idx = idx,
-                Tab::Tools => app.tools_idx = idx,
+                Tab::Software | Tab::Agents => app.browser_mut().index = idx,
                 Tab::Themes => {}
             }
             for (w, h) in [(120, 34), (80, 24), (60, 24), (40, 8), (40, 5), (10, 2)] {
@@ -131,6 +131,152 @@ fn press(app: &mut super::App, key: crossterm::event::KeyCode) {
 }
 
 #[test]
+fn jumps_follow_filtered_rows_and_leave_search_input_alone() {
+    use crossterm::event::KeyCode::*;
+    let mut app = super::App::new(crate::doctor::build_bootstrap_snapshot());
+    app.set_tab(super::Tab::Agents);
+    press(&mut app, Char('/'));
+    for c in "agent".chars() {
+        press(&mut app, Char(c));
+    }
+    assert_eq!(app.agents.query, "agent");
+    press(&mut app, Enter);
+    press(&mut app, Char('G'));
+    let last = app.filtered_tool_items().len() - 1;
+    assert!(last > 0);
+    assert_eq!(app.agents.index, last);
+    press(&mut app, Char('g'));
+    assert_eq!(app.agents.index, last);
+    press(&mut app, Char('g'));
+    assert_eq!(app.agents.index, 0);
+    press(&mut app, Char('g'));
+    press(&mut app, End);
+    press(&mut app, Char('g'));
+    assert_eq!(app.agents.index, last);
+    press(&mut app, Home);
+    assert_eq!(app.agents.index, 0);
+    app.agents.query = "nothing matches".into();
+    press(&mut app, End);
+    assert_eq!(app.agents.index, 0);
+}
+
+#[test]
+fn software_collections_overlap_without_duplicating_assets() {
+    use crossterm::event::KeyCode::*;
+    let mut snap = crate::doctor::build_bootstrap_snapshot();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.chezmoidata");
+    let data = super::software::Inventory::preview(&dir).expect("checkout metadata");
+    snap.data = Some(data);
+    snap.report.checks.toolchain.selected_mise_tools =
+        ["herdr", "tmux", "ruff", "stylua", "uv"].map(String::from).into();
+    let mut app = super::App::new(snap);
+    app.set_tab(super::Tab::Software);
+    let members = |path: &str| {
+        app.library
+            .groups
+            .iter()
+            .find(|g| g.path == path)
+            .unwrap()
+            .members
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(members("Terminal & Shell › Terminal › Multiplexers"), [0, 1]);
+    assert_eq!(members("Development › AI › Orchestration"), [0]);
+    assert_eq!(members("Development › Languages › Python › Formatters"), [2]);
+    assert_eq!(members("Development › Languages › Python › Linters"), [2]);
+    assert_eq!(members("Development › Code Intelligence › Formatters"), [2, 3]);
+    assert_eq!(members("Development"), [0, 2, 3, 4]);
+    assert_eq!(app.filtered_tool_items().len(), 5);
+    let rendered = screen(&mut app).join("\n");
+    for label in ["Collections", "Software", "Package Detail", "Roles"] {
+        assert!(rendered.contains(label), "{label}");
+    }
+    press(&mut app, Char('['));
+    press(&mut app, Down);
+    press(&mut app, Enter);
+    let open = app.library.visible();
+    assert!(open.len() > 4);
+    assert_eq!(app.filtered_tool_items().len(), 2);
+    press(&mut app, Char('U'));
+    assert!(app.pending_action.is_none());
+    for c in "/linter".chars() {
+        press(&mut app, Char(c));
+    }
+    press(&mut app, Enter);
+    assert_eq!(app.filtered_tool_items().len(), 1);
+    press(&mut app, Char('U'));
+    let super::PendingAction::RunCommand { args, .. } = app.pending_action.take().unwrap();
+    assert_eq!(args, ["upgrade", "mise:ruff"]);
+    press(&mut app, Esc);
+    assert_eq!(app.library.visible(), open);
+    assert_eq!(app.filtered_tool_items().len(), 2);
+    for c in "zR".chars() {
+        press(&mut app, Char(c));
+    }
+    assert_eq!(app.library.visible().len(), app.library.groups.len());
+    for c in "zM".chars() {
+        press(&mut app, Char(c));
+    }
+    assert_eq!(app.library.visible().len(), 4);
+}
+
+#[test]
+fn software_merges_managed_sources_without_expanding_upgrade_scope() {
+    use crate::model::{BundleSpec, ChezmoiData, FetchItemStatus};
+    let mut snapshot = crate::doctor::build_bootstrap_snapshot();
+    let mut data = ChezmoiData::default();
+    data.bundles.insert(
+        "core".into(),
+        BundleSpec {
+            packages: vec!["git".into()],
+            ..Default::default()
+        },
+    );
+    snapshot.data = Some(data);
+    snapshot.report.checks.chezmoi.bundles = vec!["core".into()];
+    snapshot.report.checks.toolchain.status = "warn".into();
+    snapshot.report.checks.system.selected_system_packages = vec!["fonts-inter".into()];
+    for (id, selected) in [("maple-mono", true), ("pingfang", false)] {
+        snapshot.fetch_items.push(FetchItemStatus {
+            id: id.into(),
+            kind: "font".into(),
+            source: "fixture".into(),
+            installed_version: None,
+            selected,
+        });
+    }
+    let mut app = super::App::new(snapshot);
+    app.set_tab(super::Tab::Software);
+    app.software.query = "font".into();
+    assert_eq!(app.filtered_tool_items().len(), 2);
+    assert!(!app.toolchain_rows.iter().any(|r| r.id == "pingfang"));
+    let git = app.toolchain_rows.iter().find(|r| r.id == "git").unwrap();
+    assert_eq!(git.status, "unverified");
+    assert!(git.managed_by_sync());
+    app.software.query = "git".into();
+    press(&mut app, crossterm::event::KeyCode::Char('U'));
+    assert!(app.pending_action.is_none());
+}
+
+#[test]
+fn software_panes_work_in_narrow_terminals() {
+    use crossterm::event::KeyCode::Char;
+    let mut app = super::App::new(crate::doctor::build_bootstrap_snapshot());
+    app.set_tab(super::Tab::Software);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    for (key, visible) in [('[', true), (']', false)] {
+        press(&mut app, Char(key));
+        terminal.draw(|f| super::ui::render(f, &mut app)).unwrap();
+        assert_eq!(
+            buffer_row(terminal.backend().buffer(), 2, 80).contains("Collections"),
+            visible
+        );
+    }
+}
+
+#[test]
 fn dynamic_tabs_match_numbers_cycles_and_mouse_cells() {
     use super::{App, Tab};
     use crossterm::event::KeyCode::*;
@@ -149,7 +295,7 @@ fn dynamic_tabs_match_numbers_cycles_and_mouse_cells() {
         app.update_snapshot(next, None);
         let tabs = app.visible_tabs();
         assert_eq!(app.tab, Tab::Network);
-        assert_eq!(tabs.len(), if desktop { 6 } else { 5 });
+        assert_eq!(tabs.len(), if desktop { 7 } else { 6 });
         assert_eq!(tabs.contains(&Tab::Hardware), desktop);
         let header = &screen(&mut app)[0];
         assert_eq!(app.visible_tab_bounds.len(), tabs.len());
@@ -175,7 +321,7 @@ fn dynamic_tabs_match_numbers_cycles_and_mouse_cells() {
             app.set_tab(Tab::Hardware);
         } else {
             press(&mut app, Char('1'));
-            press(&mut app, Char('6'));
+            press(&mut app, Char('7'));
             assert_eq!(app.tab, Tab::Network);
         }
     }
@@ -460,7 +606,7 @@ fn tui_chrome_is_minimalist_pua_free_and_aligned() {
 
     // Minimalist top bar: numbered tabs only (no redundant app title), right status is `● laptop`.
     assert!(!row0.contains("dotfiles"), "redundant app title should be omitted: {row0}");
-    assert!(row0.contains("1 Network") && row0.contains("2 Hardware") && row0.contains("6 Themes"), "{row0}");
+    assert!(row0.contains("1 Network") && row0.contains("2 Hardware") && row0.contains("7 Themes"), "{row0}");
     assert!(row0.contains("● laptop"), "{row0}");
     assert!(!row0.contains("rose-pine-dawn"), "theme should not clutter header: {row0}");
     assert!(!row0.contains("hhkb"), "hhkb should not clutter header: {row0}");
@@ -563,15 +709,15 @@ fn mouse_selects_scrolled_cards_and_skips_group_headers() {
     handle_mouse(&mut app, click, Position::new(5, 5));
     assert_eq!((app.safety_idx, app.inspector_scroll), (2, 0));
 
-    app.set_tab(Tab::Tools);
+    app.set_tab(Tab::Agents);
     let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
     terminal.draw(|f| ui::render(f, &mut app)).unwrap();
     assert!(buffer_row(terminal.backend().buffer(), 6, 100).contains("Agents"));
     app.inspector_scroll = 4;
     handle_mouse(&mut app, click, Position::new(5, 6));
-    assert_eq!((app.tools_idx, app.inspector_scroll), (0, 4));
+    assert_eq!((app.agents.index, app.inspector_scroll), (0, 4));
     handle_mouse(&mut app, click, Position::new(5, 8));
-    assert_eq!((app.tools_idx, app.inspector_scroll), (1, 0));
+    assert_eq!((app.agents.index, app.inspector_scroll), (1, 0));
 }
 
 #[test]
@@ -588,14 +734,14 @@ fn overflow_chevrons_move_one_tab_in_either_direction() {
     assert!(!app.visible_tabs().contains(&Tab::Hardware));
     let mut terminal = Terminal::new(TestBackend::new(24, 16)).unwrap();
     for (from, arrow, to) in [
-        (Tab::Network, "›", Tab::Machines),
-        (Tab::Machines, "‹", Tab::Network),
-        (Tab::Themes, "‹", Tab::Tools),
+        (Tab::Network, "›", Tab::Software),
+        (Tab::Software, "‹", Tab::Network),
+        (Tab::Themes, "‹", Tab::Safety),
     ] {
         app.set_tab(from);
         terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-        if from == Tab::Machines {
-            assert!(buffer_row(terminal.backend().buffer(), 0, 24).contains("2 Machines"));
+        if from == Tab::Software {
+            assert!(buffer_row(terminal.backend().buffer(), 0, 24).contains("2 Software"));
         }
         let x = (0..24)
             .find(|&x| terminal.backend().buffer()[(x, 0)].symbol() == arrow)
@@ -768,29 +914,28 @@ fn tui_lists_span_full_height_gutter_and_separate_columns() {
     assert_eq!(sbuf[(1, sec_y)].symbol(), "▎");
     assert_eq!(sbuf[(1, sec_y + 1)].symbol(), "▎");
 
-    // Tools tab keeps at least 2 spaces between long package IDs and status badges.
+    // Software tab keeps at least 2 spaces between long package IDs and status badges.
     app.toolchain_rows = vec![ToolchainRow {
+        tags: Default::default(),
         layer: "mise",
-        category: "system",
+        category: "mise",
         id: "very-long-package-identifier-name".to_string(),
         detail: "1.0.0".to_string(),
         status: "installed".to_string(),
         ok: true,
-        upgrade_status: None,
-        upgrade_new: None,
-        upgrade_note: None,
-        upgrade_bump: None,
+        upgrade: None,
     }];
-    app.set_tab(Tab::Tools);
+    app.set_tab(Tab::Software);
+    app.library.rebuild(&app.toolchain_rows, &[]);
     terminal.draw(|f| ui::render(f, &mut app)).expect("render tools");
     let tbuf = terminal.backend().buffer();
     let trows: Vec<String> = (0..h).map(|y| buffer_row(tbuf, y, w)).collect();
     let pkg_row = trows
         .iter()
-        .find(|r| r.contains("system") && r.contains("installed"))
+        .find(|r| r.contains("very-long") && r.contains("installed"))
         .expect("long tool row");
     assert!(
-        pkg_row.contains("system very-long") && pkg_row.contains("  installed"),
-        "category/id/status must never collide: {pkg_row}"
+        pkg_row.contains("  installed"),
+        "leave space before status: {pkg_row}"
     );
 }

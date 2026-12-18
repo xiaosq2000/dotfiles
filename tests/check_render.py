@@ -115,6 +115,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         assert context["wireguard"]["connection_name"] == "IMRL Mesh"
         assert rec_cfg["machine"] == machine, f"reconcile.json machine mismatch on {machine}"
         downloads = json.loads(entries[".config/dotfiles/downloads.json"]["contents"])
+        assert all("tags" not in spec for spec in downloads["resources"].values())
+        assert all("tags" not in spec for spec in rec_cfg["system_packages"].values())
         replacements = downloads["system_replacements"]
         assert replacements.keys().isdisjoint(downloads["resources"]), machine
         desktop = ".local/share/applications/zotero.desktop"

@@ -13,6 +13,8 @@ mod state;
 mod version;
 
 pub use catalog::{Catalog, Layer};
+pub(crate) use runner::pixi_home;
+pub(crate) use sheldon::dirs as sheldon_dirs;
 use catalog::{Policy, Target};
 pub use engine::{Plan, recover};
 use selection::Selection;

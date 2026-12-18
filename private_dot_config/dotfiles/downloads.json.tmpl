@@ -6,7 +6,7 @@
 {{- $selection := includeTemplate "software-selection" . | fromJson -}}
 {{- $resources := dict -}}
 {{- range $id := $selection.downloads -}}
-{{-   $_ := set $resources $id (index $.downloads $id) -}}
+{{-   $_ := set $resources $id (omit (index $.downloads $id) "tags") -}}
 {{- end -}}
 {{- $replacements := dict -}}
 {{- range $id := $selection.system_packages -}}

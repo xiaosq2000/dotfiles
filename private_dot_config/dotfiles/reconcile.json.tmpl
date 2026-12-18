@@ -5,6 +5,10 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
 {{- $m := index .machines .machine -}}
 {{- $selection := includeTemplate "software-selection" . | fromJson -}}
 {{- $herdrManifest := include "dot_local/libexec/dotfiles/herdr-nav-plugin/herdr-plugin.toml" | fromToml -}}
+{{- $systemPackages := dict -}}
+{{- range $id, $spec := .system_packages -}}
+{{-   $_ := set $systemPackages $id (omit $spec "tags") -}}
+{{- end -}}
 {{- $sysParts := list -}}
 {{- if and (get $m "sudo" | default false) (get $m "manageSystem" | default false) -}}
 {{-   $sysRoots := list -}}
@@ -287,6 +291,6 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
       "herdr_plugin_manifest" $herdrManifest
       "dotfiles_version" $selection.mise_versions.dotfiles
       "system_policy" (get . "system_policy" | default dict)
-      "system_packages" (get . "system_packages" | default dict)
+      "system_packages" $systemPackages
       "digests" $digests
     | toPrettyJson }}
