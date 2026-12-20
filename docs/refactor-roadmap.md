@@ -1,122 +1,204 @@
-# Refactoring & Open-Source Distribution Roadmap
+# One dotfiles for a new researcher and an existing installation
 
-> Status checked on **2026-12-16** against `main` (`b016143`).
-> Keep this document updated as phases land; delete or archive once the open-source split completes.
+**Next demonstration:** run the same build twice. A new researcher gets a useful
+Linux environment without the maintainer's data. An existing user keeps their
+shortcuts, hardware controls, network, credentials and agent protections.
+Neither user maintains a second copy of the app.
 
-## 1. Goal & Architectural Consensus
+This is a plan, not installation instructions. Baseline: 2026-12-20, `main`
+at `e5a03cd`. Follow [App direction](../README.md#app-direction) and
+[repository rules](../AGENTS.md). Keep the current name and one CLI/TUI.
+Do not split repositories, publish a release or move live resources to run the first demo.
 
-Refactor `dotfiles` into a high-cohesion, low-coupling **Research R&D Environment Distribution** (LazyVim model) while preserving 100% of daily UX across active machines and preparing for **macOS + Linux** first-class support:
+## What users must be able to do
 
-| Dimension | Decision |
-| --- | --- |
-| **Positioning** | Cross-fleet R&D environment for AI-era researchers: local desktop/laptop + GPU servers + rootless Slurm HPC, OS-level coding-agent sandboxing, and academic workflows. |
-| **3-Layer Split** | **1. Public Engine** (single Cargo workspace: cross-platform `core` + public optional Linux `ext-labnet` WG Mesh/Alma addon + versioned `runtime/`). **2. Public Starter** (thin forkable config template, 6–8 coarse bundles, zero personal data, `AI_ADOPT.md`). **3. Personal Layer** (N=1 campus SSL VPN, OEM laptop hardware, encrypted host data, plugged into the single TUI via stateless extension seams). |
-| **Daily UX Contract** | Zero regression during migration: keep `Hardware` tab (dynamically hidden when empty) and layered 3-tier global topology (grid-snapped for arbitrary fleets with `TOPOLOGY · LOCAL` fallback); never maintain a second TUI in the personal layer. |
-| **Naming & Releases** | Keep the `dotfiles` name until the public-repo split; follow [App direction](../README.md#app-direction) and [AGENTS.md](../AGENTS.md) (no unasked version bumps or releases). |
-
----
-
-## 2. Completed Milestones (on `main`)
-
-| Phase | PR / Commit | What Landed |
+| User | What they do | What must not happen |
 | --- | --- | --- |
-| **PR 1: Foundation & De-hardcoding** | `#41` (`0c7145d`) | • Extracted [infra.rs](../app/src/infra.rs) and [platform/mod.rs](../app/src/platform/mod.rs) (Linux boundary), breaking `doctor ↔ domain` circular imports.<br>• Added rendered versioned [context.json.tmpl](../private_dot_config/dotfiles/context.json.tmpl) (removes ad-hoc TOML parsing from TUI startup).<br>• Added namespaced `[policy.overlays.*]` in [policy.toml](../.chezmoidata/policy.toml) + [policy.json.tmpl](../private_dot_config/dotfiles/policy.json.tmpl) to prevent Chezmoi array overwrite.<br>• Extracted [underlay.rs](../app/src/underlay.rs) to decouple [wg.rs](../app/src/wg.rs) from [vpn.rs](../app/src/vpn.rs).<br>• Moved host roles to declarative fields (`almaAlwaysOn`, `networkOrder`, `moshPixi`), purified `collect_mux()`, and neutralized shell/CLI help text. |
-| **PR 2a: TUI Cards & Dynamic Topology** | `#43` (`557e2a6`) | • Unified Hardware and Network controls on serializable `ControlCard` ([cards.rs](../app/src/tui/cards.rs)) + in-process adapters ([adapters.rs](../app/src/tui/adapters.rs), [actions.rs](../app/src/tui/adapters/actions.rs)).<br>• Made the `Hardware` tab dynamic (`1..6` when cards exist, `1..5` when empty), including help modal and mouse hit-testing.<br>• Replaced hardcoded 6-node canvas with grid-snapped 3-tier bus topology ([topology.rs](../app/src/tui/topology.rs)) driven by optional `networkTier` in [machines.toml](../.chezmoidata/machines.toml), supporting `Wide`/`Standard`/`Compact`/`LOCAL` scales, explicit `ProxyJump`-only intra-column stems, and `◉` local glyph.<br>• Added `check_tui_fleet_independence()` in [check_repo_invariants.py](../tests/check_repo_invariants.py). |
-| **TUI Visual Unification** | `#42` (`b016143`) | • Frameless navigation, unified control card styling, and inline upgrade picker polish on top of PR 2a. |
+| New Linux user | Preview a small install, select tools, apply, open Software, change theme and inspect an upgrade plan. | No personal machine names, credentials, private assets or lab connections required. Existing file conflicts are visible before writes. |
+| Researcher on a shared server | Install user tools without administrator rights or a desktop session. See what was skipped and why. | No password prompt for system work; a missing desktop or user service manager does not block shell setup. |
+| Existing laptop or workstation user | Use the same keys, hardware controls, topology, VPN, remote access, agent isolation and upgrade recovery. | No silent removal of software, services or profiles. No extra login just for opening a page. |
+| Returning user on another machine | Install the public version, supply their own profile, authorize private access and sync. | No engine edits, copied application code or requirement to adopt the maintainer's network. |
 
----
+## What belongs where
 
-## 3. Next Todo Roadmap
+| Part | Provides | Can change without |
+| --- | --- | --- |
+| Engine | One CLI/TUI, sync, upgrade, recovery, diagnostics, sandbox mechanisms, platform adapters and matching runtime. | Replacing personal settings. |
+| Starter | A small, forkable Chezmoi template, sample profiles, themes and recommended software bundles. | Rebuilding the engine. |
+| Optional capabilities | Application integrations, hardware support and the optional Linux lab network add-on (`ext-labnet`: WireGuard and Alma). | Making every user install them. |
+| Personal layer | Private inventory, encrypted data, policy overrides, custom system files and the user's own VPN/device companion (`ops`). | Forking the CLI/TUI or publishing personal data. |
 
-### Step 1 (Next Immediate PR): PR 2b — External Extension Seams
+These are product responsibilities, not four repositories. A bundle selects
+what to install; a collection helps users find it; an approved upgrade plan
+determines what may change. Editing tags or a theme must not grant upgrade
+permission. Start with Core and Development. Candidate choices for later:
+AI Agents, Research, Desktop, CJK, Secrets and Lab Network. Selecting Secrets
+must not implicitly opt a shared host into a personal vault.
 
-Keep the extension surface minimal (<250 LOC on the engine side, stateless JSON, zero IPC daemon) so both public addons (`ext-labnet`) and private companions (`ops`) plug into the single CLI and TUI through identical contracts:
+## Delivery order and acceptance tests
 
-1. **Git-style external subcommand forwarding** ([cli/mod.rs](../app/src/cli/mod.rs))
-   - Enable `#[command(external_subcommand)]` on top-level `Cli` (and/or `network` / `hardware` namespaces as needed).
-   - Resolve `~/.local/libexec/dotfiles/ext/dotfiles-<cmd>` first, then `$PATH`, and `exec()` forwarding argv/env/exit code.
-   - Surface discovered extensions automatically in `--help`.
-2. **TUI stateless JSON card & topology providers** ([cards.rs](../app/src/tui/cards.rs), [topology.rs](../app/src/tui/topology.rs), [jobs.rs](../app/src/tui/jobs.rs))
-   - Discover executable providers in `~/.local/libexec/dotfiles/hardware.d/*` and `~/.local/libexec/dotfiles/fleet.d/*` (invoked with `--json`, bounded timeout e.g. 2s, concurrent on the background `Jobs` worker, never blocking render).
-   - Deserialize into existing `ControlCard` + optional `TopologyContribution` payloads (preserving `masked` privacy variants, `Execution::Foreground(PendingAction::RunCommand)` for interactive MFA/sudo flows, and `Execution::Background`).
-   - Empty `hardware.d` + no built-in hardware cards continues to hide the `Hardware` tab automatically.
-3. **Doctor JSON hook (`doctor.d/* --json`)**
-   - Bounded 2s timeout returning `{status, summary, issues}` merged into CLI `dotfiles doctor` and TUI `Safety` tab.
-   - Distinguish `not_selected` / `unsupported` / `misconfigured` cleanly.
-4. **Declarative reconcile hooks (`reconcile.d/*.json`)**
-   - Declarative manifest specifying `domain`, `triggers`, input digests, and command, honoring the existing domain order (`secrets → toolchain → skills → integrations → user-services → system`).
-   - Return `deferred` (not a hard error) when a declared companion binary is not yet installed during first-boot `sync`.
+### M1 — Show a clean environment alongside the current one (next PR)
 
-**PR 2b Acceptance Criteria**:
-- Fixture tests with mock scripts in `ext/`, `hardware.d/`, `fleet.d/`, `doctor.d/`, and `reconcile.d/` verify: forwarding, `--help` listing, dynamic `Hardware` tab activation/hiding from an external JSON card, topology node/edge injection, privacy masking (`m`), timeout isolation (a hung provider never stalls the TUI), and `reconcile.d` `deferred` status.
-- `mise run app:check`, `unset DOTFILES_APP_BIN && mise run check`, and headless-`HOME` TUI tests all pass.
+1. Build a **small, explicitly selected sample source** in this repository.
+   Use a fictional profile, a theme and a useful set of tools. Include no
+   personal overlays, encrypted files, private inventory or companion binaries.
+   An empty home with the full personal source tree is not this test.
+2. Reuse the isolation pattern in [the container fixture](../tests/chezmoi_fixture.py):
+   separate home, configuration, state, cache and disposable source repository.
+   Keep the caller's Git hooks, login files and services untouched. Use offline
+   fixtures in CI; distinguish simulated installs from a real container smoke test.
+3. Show a preview listing planned tools, file conflicts, system work and
+   credential requirements. Seed an existing user file; cancelling leaves it
+   unchanged. Apply the accepted plan, open the dashboard, preview an upgrade,
+   change only the theme and repeat sync. The second unchanged sync should do
+   no additional managed work.
+4. Run that **same binary** against a representative existing profile in
+   isolation. Compare selected tools, visible actions, shortcuts, privacy
+   masking, agent restrictions and topology with the baseline. Use synthetic
+   data for public tests; check real devices privately before removing old paths.
 
----
+**Exit:** one reproducible demo command, both profiles passing, and a short
+list of any remaining assumptions about the original user. Treat a hidden
+dependency as a finding to fix, not a reason to copy private files into the sample.
+No new installer UI or general plugin framework is needed for this milestone.
 
-### Step 2: PR 3 — Cargo Workspace Split & Versioned Runtime Packaging
+### M2 — Move one hardware control without changing its use (PR 2b)
 
-1. **Workspace split under `app/` (or root Workspace)**
-   - `crates/common`: paths, process helpers, `platform::{linux, macos}` boundary.
-   - `crates/core`: cross-platform main binary (`sync`, `reconcile`, `upgrade`, `doctor`, `theme`, `agent`, `jail`, `herdr`, pure SSH mux/tunnel, dynamic 5/6-tab TUI, PR 2b extension loaders).
-   - `crates/ext-labnet`: public optional Linux addon containing de-hardcoded WireGuard Mesh (`sing-box` hub + `wg0`, [wg.rs](../app/src/wg.rs)) and sandboxed Alma mobile relay ([alma.rs](../app/src/alma.rs)), wired back into `core` via `ext/` + `fleet.d/` + `reconcile.d/` and optional underlay hook ([underlay.rs](../app/src/underlay.rs)).
-2. **Personal companion extraction**
-   - Move N=1 campus SSL VPN ([vpn.rs](../app/src/vpn.rs)) and OEM hardware controls ([host.rs](../app/src/host.rs), [keymap.rs](../app/src/keymap.rs)) into a single companion ops binary plugged in via PR 2b seams (`ext/`, `fleet.d/`, `hardware.d/`, `doctor.d/`, `reconcile.d/`).
-3. **Versioned runtime release archive** ([release.yml](../.github/workflows/release.yml))
-   - Bundle `runtime/` (`reconcile/`, `dotfiles-fetch`, `agent-jail`, schemas) alongside the compiled Rust binaries in each release tarball so downstream Starter repos pin only an engine version.
-4. **Verify zero-regression cutover** on all active hosts before removing legacy built-in wiring.
+Pilot the battery charge limit. A supported laptop still shows the same
+control and shortcut. A server with no hardware cards hides Hardware.
+Changing the device implementation must not require an engine rebuild.
+Keep the built-in fallback until a side-by-side comparison passes; only one
+implementation may act on the device at a time.
 
----
+- Start with a read-only card and an explicit user action. Keep the external
+  data format small and versioned. Adapt it to [ControlCard](../app/src/tui/cards.rs)
+  internally. Expose stable action IDs, not internal Rust enums or arbitrary
+  commands supplied by a status response.
+- Use short-lived processes, no daemon. Share discovery, version checks,
+  output limits, error reporting and timeouts. Test invalid JSON, incompatible
+  versions, duplicate IDs, missing tools, masked output and a stuck provider.
+  Run probes in [background jobs](../app/src/tui/jobs.rs), never during rendering.
+- Keep passive probes separate from authorized writes. Discovering help must
+  not execute an arbitrary provider. Only explicitly trusted providers may
+  run automatically. Do not forward secrets by default. Interactive authentication
+  belongs to an explicit foreground action.
 
-### Step 3: Public Repository Split & Starter Template
+Candidate entry points from PR 2b, **not a frozen API**:
 
-1. Finalize distribution brand name `<brand>`.
-2. Create two clean-history public repositories:
-   - `<brand>`: public engine Workspace + bundled `runtime/` (CI verifies Linux `amd64`/`arm64` tests + `darwin` compilation + rootless/keyless container smoke test).
-   - `<brand>-starter`: thin forkable Chezmoi template with 6–8 coarse bundles (`core`, `dev`, `agents`, `research`, `secrets`/`vault`, `desktop-linux`, `cjk`, `labnet`), example profiles (`machines.example.toml`, `agents.example.toml`), one-line container tryout, and `AI_ADOPT.md` (module extraction guide for coding agents).
-3. Cut `xiaosq2000/dotfiles` over to a personal instance derived from `<brand>-starter` (keeping encrypted files, `[policy.overlays.personal]`, personal `system/`, and companion `ops`).
+| Entry | First acceptance test |
+| --- | --- |
+| `ext/dotfiles-<cmd>` | Help lists the command; explicit invocation preserves arguments and exit status without shadowing built-ins. |
+| `hardware.d/` | A provider adds a card; missing, malformed or slow output does not stall other pages. Target a two-second probe deadline. |
+| `fleet.d/` | Synthetic nodes and edges render at all supported widths, including local-only fallback. Privacy mode hides sensitive details. |
+| `doctor.d/` | CLI and Safety report the same finding; querying does not start a connection or request credentials. |
+| `reconcile.d/` | **M3 only:** a selected but not-yet-installed companion reports pending; no unrelated domain runs or deletes its resources. |
 
----
+Prove the hardware path first. Add the other entry points as real consumers
+need them, rather than implementing five separate execution systems.
 
-### Step 4: Organic Open-Source Launch Assets
+### M3 — Make sync safe to interrupt and easy to resume (PR 2c)
 
-1. **README hero**: one-sentence positioning + architecture diagram + 3 reproducible terminal recordings (`vhs`/`asciinema`):
-   - TUI dashboard & live Theme Studio switching.
-   - `agent-jail` blocking a simulated prompt-injected agent from reading `~/.ssh` / `~/.config/gh`.
-   - Rootless HPC login-node bootstrap.
-2. **Zero-risk entry points**: container tryout image, `Use this template` Starter, and `AI_ADOPT.md` copy-paste extraction prompts.
-3. **Single high-signal launch**: targeted posts (e.g. `r/neovim`, `r/unixporn`, `r/MachineLearning`, `r/ClaudeAI`), relevant Awesome lists, and GitHub Topics.
+| User sees | Meaning | Next step |
+| --- | --- | --- |
+| Ready | The requested result was verified. | None. |
+| Pending | A selected task needs a prerequisite, permission or credential. | Name the missing condition and how to retry. |
+| Not selected | The user did not request this capability. | No action and no warning. |
+| Unsupported | This machine cannot provide it. | Explain the limitation; never silently bypass isolation. |
+| Failed | An attempted operation failed. | Identify the affected item and a safe recovery action. |
 
----
+These are display semantics, not replacements for existing machine-readable
+statuses or exit codes. Distinguish optional pending work from an unmet
+required task. Never claim the whole machine is ready when a required task failed.
 
-### Step 5: First-Class macOS + Linux Support
+- **First install:** deploy ordinary files and the tools needed for credentials
+  without requiring a key. Use an existing identity when available. Otherwise
+  obtain one only on authorized hosts, then apply protected targets. Verify that
+  unlocking later does not reinstall unrelated tools or repeat the entire sync.
+- **Do not blindly reorder domains.** The [current order](../dot_local/libexec/dotfiles/reconcile/common.py)
+  is `secrets → system → toolchain → skills → integrations → user-services`.
+  Preserve system installation before Fetch cleanup. Test first boot without
+  a vault client, a locked vault, a shared host and a host without system privileges.
+- **Upgrade:** keep sync separate from upgrade. Revalidate the approved catalog
+  under lock, record work before mutation, reconcile only affected domains,
+  then confirm completion. A failed or deferred acknowledgement retains the
+  recovery record. [Recovery tests](../tests/check_upgrade.py) must show that
+  `upgrade --recover` does not approve more upgrades.
+- **Ownership:** name the current owner of each managed file, service or
+  artifact. Stage and verify the replacement before transferring ownership.
+  On failure keep the old resource usable. Test both package handoff and an
+  interrupted move to an extension before enabling automatic cleanup.
+- **Automatic hooks:** specify owner, domain, triggers and inputs. Respect
+  dry-run, permission limits, skipped external downloads and existing trigger
+  restrictions. Hooks must not recursively launch a full sync.
 
-Fill in the reserved cross-platform seams once a macOS host is available:
-- `platform::macos` implementations (network interfaces, process inspection, service supervision, OS summary).
-- [executable_dotfiles-fetch](../dot_local/libexec/dotfiles/executable_dotfiles-fetch) `darwin-arm64` assets & macOS font directories.
-- `DarwinSeatbeltBackend` alongside `LinuxBwrapBackend` in [executable_agent-jail](../dot_local/libexec/dotfiles/executable_agent-jail) (never silently degrade to unsandboxed execution when a backend is unavailable).
+### M4 — Deliver the engine and runtime together (PR 3a/3b)
 
----
+1. Package the binary, Reconcile, Fetch, agent jail and schemas as a matched
+   release. Test the unpacked archive without this checkout. Reject an
+   incompatible runtime before writes. Keep the previous working version
+   available until verification succeeds. The Starter pins one engine version.
+2. Use a Cargo workspace for shared platform helpers, the core binary and
+   optional Linux lab networking. Keep generic SSH, tunnels and multiplexing
+   usable without lab networking. Move personal VPN and device logic to
+   `ops` only after the M2 and M3 tests pass.
+3. Preserve passive SSH guards (`DOTFILES_PASSIVE_PROBE=1`,
+   `DOTFILES_VPN_AUTO=0`). Run [underlay setup](../app/src/underlay.rs)
+   **before** taking the [WireGuard lifecycle lock](../app/src/wg.rs).
+   Test direct reachability without a VPN and prevent recursive recovery.
+4. Compare both profiles and verify daily workflows on active machines before
+   retiring built-ins. Keep a documented way back for each cutover.
 
-## 4. Engineering Guardrails & Known Pitfalls
+## How to review independence
 
-1. **Chezmoi array overwrite**: Chezmoi merges maps across `.chezmoidata/*.toml` but replaces same-name arrays. Always add machine/personal policy additions via namespaced `[policy.overlays.<name>]` tables, never by redefining top-level arrays.
-2. **Reconcile pruning during cutover**: [user_services.py](../dot_local/libexec/dotfiles/reconcile/user_services.py) and [executable_dotfiles-fetch](../dot_local/libexec/dotfiles/executable_dotfiles-fetch) actively remove undeclared units/artifacts. Wire `reconcile.d` ownership **before** removing old declarations.
-3. **Bundle `runtime/` with engine releases**: Do not ship bare Rust binaries without matching `reconcile/`/`fetch`/`agent-jail` runtime scripts and schemas.
-4. **Passive SSH probe guard**: Background probes in [network.rs](../app/src/network.rs) must keep setting the passive-probe environment guard (`DOTFILES_VPN_AUTO=0` / generic `DOTFILES_PASSIVE_PROBE=1`) so TUI refresh never auto-triggers personal VPN logins.
-5. **Companion binary bootstrap ordering**: Companion binaries install in the `toolchain` domain; `reconcile.d` hooks must return `deferred` when a companion binary is not yet present.
-6. **Underlay ↔ WireGuard lock ordering**: Keep invoking `underlay_ensure_cmd` **before** acquiring `wg.rs`'s `lifecycle_lock` and forbid re-entrant loops.
+Use this table when reviewing a change. A row names a user requirement (FR),
+the mechanism responsible (DP) and a concrete check that another result stays
+independent. Delivery milestones are not the order in which every command runs.
 
----
+| FR | Responsible design (DP) | Change one thing; check what stays unchanged |
+| --- | --- | --- |
+| 1. Run a compatible version | Versioned engine and runtime | Upgrade the engine; personal files survive. |
+| 2. Choose the desired environment | Profile and bundle selection | Edit tags; install targets and upgrade eligibility stay fixed. |
+| 3. Establish a usable base | Ordinary files and tool installation | Remove credentials; shell and selected user tools still work. |
+| 4. Protect private resources | Identity, protected files and sandbox policy | Remove a sandbox backend; the agent never runs unprotected. |
+| 5. Apply only authorized changes | Approved plan and executor | Change the catalog after approval; no stale operation runs. |
+| 6. Add optional capabilities | Provider contracts and adapters | Remove lab networking; generic SSH and local controls remain. |
+| 7. Finish or recover a change | Ownership checks and completion records | Interrupt a handoff; the existing resource remains usable. |
+| 8. Inspect the environment | Passive probes and diagnostics | Refresh status; no login, service start or package change. |
+| 9. Operate through one interface | CLI/TUI and action dispatch | Remove hardware cards; other pages and shortcuts still work. |
 
-## 5. Multi-Device Session Handoff Checklist
+The design goal is a **lower-triangular** dependency matrix: later choices
+must not force earlier requirements to be redesigned. Two splits matter most:
+ordinary vs protected files, and executing an approved change vs confirming
+its completion. Verify each direction with tests; a drawing or a crate split
+alone does not prove independence. Track first-run success, unchanged second
+syncs and successful recovery separately for each user scenario.
 
-When picking up a phase in a new session or on another machine:
-1. Create an isolated worktree outside this repository (`git worktree add /tmp/dotfiles-<phase> -b refactor/<phase> main`).
-2. Keep production TUI code free of personal hostnames (`check_tui_fleet_independence()` enforces this on `ui.rs` and `topology.rs`).
-3. Verify locally before pushing:
-   ```bash
-   mise run app:check
-   unset DOTFILES_APP_BIN && mise run check
-   HOME=/tmp/ci-empty-home XDG_CONFIG_HOME=/tmp/ci-empty-home/.config cargo test --locked --manifest-path app/Cargo.toml tui::
-   ```
-4. Never commit secrets, plaintext `/home/<user>/` paths, or unasked version bumps.
+## After the four demonstrations
+
+- Split into a public engine and a thin Starter only after checking the
+  exported trees and history for private data. Keep personal policy additions
+  in namespaced overlays: Chezmoi replaces same-name arrays. Preserve the
+  [software collection rules](../README.md#dashboard) and native Neovim
+  plugin ownership. Do not hard-code tab counts or fleet names.
+- Add a disposable container trial, adoption guide (`AI_ADOPT.md`) and short
+  recordings of the dashboard, agent isolation and rootless setup. Do not
+  advertise live platform support based only on fixture tests.
+- Verify Linux amd64/arm64 archives. Prepare macOS compilation separately
+  from device testing of services, process/network probes, downloads, fonts
+  and sandbox enforcement. Never fall back to unisolated agent execution.
+
+## Verification for each implementation PR
+
+Use an isolated worktree outside this source tree. Record the tested commit,
+profile, checks and any skipped live tests. Keep personal outputs out of PRs.
+
+```sh
+mise run app:check
+unset DOTFILES_APP_BIN
+mise run check
+```
+
+Also run TUI tests with an empty temporary home and isolated XDG directories,
+keeping Cargo and Rust toolchain caches available. Run the milestone-specific
+fixtures above as they land. The repository checks alone do not prove that
+a clean install or a live migration works.
