@@ -30,8 +30,83 @@ spec.loader.exec_module(cs)
 assert list(cs.PROTECTED) == POLICY["repo"]["protected_source_dirs"]
 assert cs.HOME_EXCEPTIONS == set(POLICY["repo"]["home_path_exceptions"])
 
+PACK_NOTICE = "Missing Neovim plugins; open nvim interactively once"
+THEME_FIXTURE = """
+return {
+  active = {plugin = "catppuccin", scheme = "default"},
+  plugins = {
+    {name = "catppuccin", src = "https://github.com/catppuccin/nvim"},
+    {name = "rose-pine", src = "https://github.com/rose-pine/neovim"},
+  },
+}
+"""
+
 with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     base = Path(tmp)
+    # Exercise the version gate independently of bwrap, using real Git and files.
+    if shutil.which("nvim"):
+        blink = base / "data/nvim/site/pack/core/opt/blink.cmp"
+        blink.mkdir(parents=True)
+        for args in (
+            ["init", "-q"],
+            ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "commit", "--allow-empty", "--no-gpg-sign", "-qm", "fixture"],
+            ["tag", "v1.0.0"],
+        ):
+            subprocess.run(["git", *args], cwd=blink, check=True)
+        matrix = base / "blink.lua"
+        matrix.write_text("""
+vim.opt.rtp:prepend("private_dot_config/nvim")
+local env = require("core.env")
+assert(not env.can_mutate_runtime)
+local fuzzy
+package.loaded["blink.cmp"] = { setup = function(opts) fuzzy = opts.fuzzy end }
+local setup = require("plugins.lsp.blink-cmp")
+local function expect(implementation)
+  setup({})
+  assert(fuzzy.implementation == implementation, fuzzy.implementation)
+end
+local plugin = vim.fn.stdpath("data") .. "/site/pack/core/opt/blink.cmp"
+local dir = plugin .. "/target/release/"
+vim.fn.mkdir(dir, "p")
+local so, marker = dir .. "libblink_cmp_fuzzy.so", dir .. "version"
+local sha = vim.system({"git", "-C", plugin, "rev-parse", "HEAD"}):wait().stdout:sub(1, 40)
+local function write(path, value)
+  assert(vim.fn.writefile({value}, path, "b") == 0)
+end
+local stale = string.rep("0", 40)
+write(marker, stale)
+expect("lua")
+assert(vim.fn.readfile(marker)[1] == stale)
+env.can_mutate_runtime = true
+expect("prefer_rust")
+assert(not vim.uv.fs_stat(marker))
+env.can_mutate_runtime = false
+write(so, "binary")
+expect("prefer_rust")
+write(marker, stale)
+expect("lua")
+assert(vim.fn.readfile(marker)[1] == stale)
+write(marker, sha)
+expect("prefer_rust")
+write(marker, "v1.0.0")
+expect("lua")
+if vim.fn.executable("sha256sum") == 1 then
+  write(so .. ".sha256", vim.fn.sha256("wrong"))
+  expect("lua")
+end
+write(so .. ".sha256", vim.fn.sha256("binary") .. "  binary")
+expect("prefer_rust")
+write(marker, "v0.1.0")
+expect("lua")
+assert(vim.fn.readfile(marker)[1] == "v0.1.0")
+""")
+        subprocess.run(
+            ["nvim", "-i", "NONE", "-l", str(matrix)], cwd=ROOT, check=True,
+            env={**os.environ, "DOTFILES_AGENT_JAIL": "1", "NVIM_APPNAME": "nvim",
+                 **{f"XDG_{key}_HOME": str(base / key.lower()) for key in ("CONFIG", "DATA", "STATE", "CACHE")}},
+        )
+
     home = base / "home"
     ws = home / "work"
     (ws / ".git/hooks").mkdir(parents=True)
@@ -75,8 +150,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
     (home / ".config/git/config").write_text("[core]\n\tautocrlf = false\n")
     (home / ".config/nvim").mkdir(parents=True)
     (home / ".config/nvim/init.lua").write_text("-- host nvim init\n")
-    (home / ".local/share/nvim/lazy").mkdir(parents=True)
-    (home / ".local/share/nvim/lazy/demo.lua").write_text("-- host lazy plugin\n")
+    (home / ".local/share/nvim/site/pack/core/opt").mkdir(parents=True)
+    (home / ".local/share/nvim/site/pack/core/opt/demo.lua").write_text("-- host native plugin\n")
     for rel_cfg, content in (
         (".config/yazi/yazi.toml", "[mgr]\nshow_hidden = true\n"),
         (".config/lazygit/config.yml", "git:\n  diffRenderers: []\n"),
@@ -708,8 +783,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             # Neovim and interactive CLI/TUI configs are readable RO inside agent-jail.
             r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/nvim/init.lua"))
             assert r.returncode == 0 and "host nvim init" in r.stdout, r
-            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".local/share/nvim/lazy/demo.lua"))
-            assert r.returncode == 0 and "host lazy plugin" in r.stdout, r
+            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".local/share/nvim/site/pack/core/opt/demo.lua"))
+            assert r.returncode == 0 and "host native plugin" in r.stdout, r
             for ro_cfg, expected in (
                 (".config/yazi/yazi.toml", "show_hidden = true"),
                 (".config/lazygit/config.yml", "diffRenderers"),
@@ -721,7 +796,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
                 assert r.returncode == 0 and expected in r.stdout, (ro_cfg, r)
             for ro_nvim in (
                 home / ".config/nvim/pwn.lua",
-                home / ".local/share/nvim/lazy/pwn.lua",
+                home / ".local/share/nvim/site/pack/core/opt/pwn.lua",
                 home / ".config/yazi/pwn.toml",
             ):
                 r = run_jail("--backend", "bwrap", "--", "/bin/sh", "-c", f"echo pwn > {ro_nvim}")
@@ -851,7 +926,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             assert r.returncode != 0, "bwrap allowed write to linked worktree common .git/config"
 
             # Real Neovim end-to-end test inside live bwrap using the repo's real nvim config
-            # mounted RO, verifying UTF-8 edit/save, zero stderr errors, and untouched host .cache/nvim.
+            # mounted RO, verifying UTF-8 edit/save, only the missing-plugin notice, and untouched host .cache/nvim.
             if shutil.which("nvim"):
                 shutil.rmtree(home / ".config/nvim")
                 shutil.copytree(
@@ -859,7 +934,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
                     home / ".config/nvim",
                     ignore=shutil.ignore_patterns("*.tmpl"),
                 )
-                (home / ".config/nvim/lua/plugins/ui/colorscheme.lua").write_text("return {}\n")
+                (home / ".config/nvim/lua/config/theme.lua").write_text(THEME_FIXTURE)
                 r_nvim = run_jail(
                     "--backend",
                     "bwrap",
@@ -871,7 +946,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
                     "+silent w",
                     "+qa!",
                 )
-                assert r_nvim.returncode == 0 and r_nvim.stderr == "", (r_nvim.returncode, r_nvim.stdout, r_nvim.stderr)
+                assert r_nvim.returncode == 0 and r_nvim.stderr.strip() in ("", PACK_NOTICE), (r_nvim.returncode, r_nvim.stdout, r_nvim.stderr)
                 assert (ws / "edit_e2e.txt").read_text(encoding="utf-8") == "你好 agent-jail\n"
                 assert "host nvim bytecode cache" in (home / ".cache/nvim/luac/init.lua").read_text()
 
@@ -1382,7 +1457,17 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
             ro_cfg / "nvim",
             ignore=shutil.ignore_patterns("*.tmpl"),
         )
-        (ro_cfg / "nvim/lua/plugins/ui/colorscheme.lua").write_text("return {}\n")
+        (ro_cfg / "nvim/lua/config/theme.lua").write_text(THEME_FIXTURE)
+        opt = ro_nvim_data / "site/pack/core/opt"
+        for plugin in ("dooing", "vim-suda", "friendly-snippets"):
+            (opt / plugin).mkdir(parents=True)
+            (opt / plugin / "README").write_text("fixture")
+        theme = opt / "catppuccin/lua"
+        theme.mkdir(parents=True)
+        (theme / "catppuccin.lua").write_text(
+            "return {setup = function(opts) assert(opts.term_colors and opts.auto_integrations == false); vim.g.theme_ready = 1 end}\n"
+        )
+        opt.chmod(0o555)
         ro_nvim_data.chmod(0o555)
         ro_data.chmod(0o555)
         try:
@@ -1395,25 +1480,41 @@ assert(env.in_agent_jail == true, "expected env.in_agent_jail == true")
 assert(env.can_mutate_runtime == false, "expected can_mutate_runtime == false")
 assert(env.can_persist_global_state == false, "expected can_persist_global_state == false")
 assert(env.can_elevate_privs == false, "expected can_elevate_privs == false")
--- Missing lazy.nvim inside RO stdpath("data") must return cleanly without attempting git clone.
-require("config.lazy")
--- auto-session, dooing, and suda specs must stay disabled inside agent-jail.
-assert(require("plugins.editor.auto-session").cond == false, "auto-session must be disabled in agent-jail")
-assert(require("plugins.tools.dooing").cond == false, "dooing must be disabled in agent-jail")
-assert(require("plugins.tools.suda").cond == false, "suda must be disabled in agent-jail")
+local notices, calls = 0, 0
+vim.notify = function(msg, level)
+  assert(msg == {json.dumps(PACK_NOTICE)} and level == vim.log.levels.WARN, msg)
+  notices = notices + 1
+end
+vim.pack = setmetatable({{}}, {{__index = function(_, key)
+  calls = calls + 1
+  error("unexpected vim.pack." .. key)
+end}})
+vim.system = function() error("startup must not spawn git") end
+-- Even an inactive Catppuccin must be safe to switch to later.
+require("config.theme").active.plugin = "rose-pine"
+require("config.pack").setup()
+assert(vim.g.theme_ready == 1 and notices == 1 and calls == 0)
+assert(vim.env.VSCODE_DIFF_NO_AUTO_INSTALL == "1")
+assert(vim.env.CODEDIFF_WATCHER_NO_AUTO_INSTALL == "1")
+assert(vim.o.packlockfile == vim.fn.stdpath("state") .. "/nvim-pack-lock.json")
+assert(not vim.uv.fs_stat(vim.o.packlockfile))
+assert(vim.o.rtp:find("/opt/friendly-snippets", 1, true))
+assert(not vim.o.rtp:find("/opt/dooing", 1, true))
+assert(not vim.o.rtp:find("/opt/vim-suda", 1, true))
 -- treesitter config must skip install() inside agent-jail.
 local installed = false
-package.loaded["nvim-treesitter"] = {{
-  install = function()
-    installed = true
-  end,
-  indentexpr = function()
-    return 0
-  end,
-}}
+package.loaded["nvim-treesitter"] = {{ install = function() installed = true end }}
 package.loaded["nvim-treesitter.parsers"] = {{}}
-require("plugins.lsp.treesitter").config()
-assert(installed == false, "treesitter.install must be skipped in agent-jail")
+require("plugins.lsp.treesitter")
+vim.wait(20)
+assert(not installed, "treesitter.install must be skipped in agent-jail")
+
+local fuzzy
+package.loaded["blink.cmp"] = {{ setup = function(opts) fuzzy = opts.fuzzy end }}
+local setup = require("plugins.lsp.blink-cmp")
+setup({{}})
+assert(fuzzy.implementation == "lua" and fuzzy.frecency.enabled == false)
+assert(calls == 0)
 """,
                 encoding="utf-8",
             )
@@ -1450,19 +1551,22 @@ assert(installed == false, "treesitter.install must be skipped in agent-jail")
                 capture_output=True,
                 check=False,
             )
-            assert nvim_e2e.returncode == 0 and nvim_e2e.stderr == "", (
+            assert nvim_e2e.returncode == 0 and nvim_e2e.stderr.strip() in ("", PACK_NOTICE), (
                 f"nvim headless RO check failed (rc={nvim_e2e.returncode}):\n{nvim_e2e.stdout}\n{nvim_e2e.stderr}"
             )
             assert (ro_ws / "edit_ro.txt").read_text(encoding="utf-8") == "你好 ro-jail\n"
 
-            # Scrollback pager mode must also skip missing lazy.nvim without attempting git clone.
+            # Scrollback must skip unrelated installed plugins and never clone.
             pager_check = base / "check_nvim_pager.lua"
             pager_check.write_text(
                 f"""
 vim.opt.rtp:prepend({json.dumps(str(ROOT / "private_dot_config/nvim"))})
 local env = require("core.env")
 assert(env.scrollback_pager == true and env.can_mutate_runtime == false)
-require("config.lazy")
+vim.pack = setmetatable({{}}, {{__index = function(_, key) error("unexpected vim.pack." .. key) end}})
+require("config.pack").setup()
+assert(vim.g.theme_ready == 1 and not package.loaded["plugins.tools.suda"])
+assert(not vim.o.rtp:find("/opt/friendly-snippets", 1, true))
 """,
                 encoding="utf-8",
             )
@@ -1472,6 +1576,7 @@ require("config.lazy")
             pager_env.update(
                 {
                     "HERDR_SCROLLBACK_PAGER": "1",
+                    "XDG_CONFIG_HOME": str(ro_cfg),
                     "XDG_DATA_HOME": str(ro_data),
                     "XDG_STATE_HOME": str(ro_state),
                     "XDG_CACHE_HOME": str(ro_cache),
@@ -1487,6 +1592,7 @@ require("config.lazy")
             assert pager_res.returncode == 0, f"nvim pager RO check failed:\n{pager_res.stdout}\n{pager_res.stderr}"
         finally:
             ro_data.chmod(0o755)
+            opt.chmod(0o755)
             ro_nvim_data.chmod(0o755)
 
     if shutil.which("lua-language-server"):

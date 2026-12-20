@@ -1,10 +1,6 @@
-# Cross-platform CLIs, language runtimes, LSPs, and coding agents managed by
-# `mise`. Versions follow upstream latest by default (`lockfile = false`,
-# verified by mise's built-in SLSA / cosign / GitHub attestation / npm
-# provenance checks; existing installed copies stay put until upgraded).
-#
-# A bundle in .chezmoidata/tools.toml selects entries by id; chezmoi renders
-# ~/.config/mise/config.toml and runs `mise install`.
+# mise manages CLIs (including Python tools), runtimes, LSPs, and coding agents.
+# Pixi supplies mise. Bundles in .chezmoidata/tools.toml select tools by ID;
+# chezmoi renders ~/.config/mise/config.toml and Reconcile runs `mise install`.
 # Optional fields:
 #   version              explicit version or track (defaults to "latest"; e.g. "lts")
 #   bin                  shim/binary name checked by `dotfiles doctor` (defaults to id)
@@ -13,7 +9,7 @@
 #   reconcile_on_change  emit per-tool mise postinstall hook calling dotfiles-reconcile
 #
 # Upgrade anytime on any host with `dotfiles upgrade` (or `mise upgrade [tool]`).
-# Checked on 2026-12-11.
+# Tool selection: 2026-12-16.
 
 ################################################################################
 # Core shell, editor, navigation, and repo guardrails
@@ -21,75 +17,101 @@
 
 # Version comes from app/Cargo.toml via software-selection.
 [mise.dotfiles]
+tags = { roles = ["configuration"] }
 tool = "github:xiaosq2000/dotfiles"
 version_prefix = "v"
 reconcile_on_change = true
 
+[mise.chezmoi]
+tags = { roles = ["configuration"] }
+tool = "aqua:twpayne/chezmoi"
+
 [mise.sheldon]
+tags = { roles = ["plugin-manager"], ecosystems = ["zsh"] }
 tool = "aqua:rossmacarthur/sheldon"
 
 [mise.neovim]
+tags = { roles = ["editor"], features = ["terminal"] }
 tool = "aqua:neovim/neovim"
 bin = "nvim"
 
 [mise.tree-sitter]
+tags = { roles = ["parser"] }
 tool = "aqua:tree-sitter/tree-sitter"
 
 [mise.fzf]
+tags = { roles = ["navigation", "search"] }
 tool = "aqua:junegunn/fzf"
 
 [mise.starship]
+tags = { roles = ["prompt"] }
 tool = "aqua:starship/starship"
 
 [mise.eza]
+tags = { roles = ["file-manager"] }
 tool = "aqua:eza-community/eza"
 
 [mise.ripgrep]
+tags = { roles = ["search"] }
 tool = "aqua:BurntSushi/ripgrep"
 bin = "rg"
 
 [mise.fd]
+tags = { roles = ["search"] }
 tool = "aqua:sharkdp/fd"
 
 [mise.jq]
+tags = { roles = ["data-processor"] }
 tool = "aqua:jqlang/jq"
 
 [mise.yazi]
+tags = { roles = ["navigation", "file-manager"] }
 tool = "aqua:sxyazi/yazi"
 
 [mise.tmux]
+tags = { roles = ["multiplexer"] }
 tool = "aqua:tmux/tmux-builds"
 
 [mise.btop]
+tags = { roles = ["monitor"] }
 tool = "aqua:aristocratos/btop"
 
 [mise.dust]
+tags = { roles = ["monitor"] }
 tool = "aqua:bootandy/dust"
 
 [mise.7zip]
+tags = { roles = ["archiver"] }
 tool = "aqua:ip7z/7zip"
 bin = "7zz"
 
 [mise.git-lfs]
+tags = { roles = ["version-control"], ecosystems = ["git"] }
 tool = "aqua:git-lfs/git-lfs"
 
 [mise.lazygit]
+tags = { roles = ["git-client"], ecosystems = ["git"] }
 tool = "aqua:jesseduffield/lazygit"
 
 [mise.difftastic]
+tags = { roles = ["diff"], ecosystems = ["git"] }
 tool = "aqua:Wilfred/difftastic"
 bin = "difft"
 
 [mise.pre-commit]
+tags = { roles = ["hook-manager"], ecosystems = ["git"] }
 tool = "aqua:pre-commit/pre-commit"
 
 [mise.shellcheck]
+tags = { roles = ["linter"], ecosystems = ["shell"] }
 tool = "aqua:koalaman/shellcheck"
 
 [mise.gitleaks]
+tags = { roles = ["secret-scanner"], ecosystems = ["git"] }
 tool = "aqua:gitleaks/gitleaks"
 
 [mise.zoxide]
+tags = { roles = ["navigation"] }
 tool = "aqua:ajeetdsouza/zoxide"
 
 ################################################################################
@@ -97,72 +119,100 @@ tool = "aqua:ajeetdsouza/zoxide"
 ################################################################################
 
 [mise.cmake]
+tags = { roles = ["build-tool"], ecosystems = ["cpp"] }
 tool = "aqua:Kitware/CMake"
 
 [mise.ninja]
+tags = { roles = ["build-tool"], ecosystems = ["cpp"] }
 tool = "aqua:ninja-build/ninja"
 
 [mise.uv]
+tags = { roles = ["package-manager", "runtime-manager"], ecosystems = ["python"] }
 tool = "aqua:astral-sh/uv"
 
 [mise.ruff]
+tags = { roles = ["formatter", "linter"], ecosystems = ["python"] }
 tool = "aqua:astral-sh/ruff"
 
 [mise.ty]
+tags = { roles = ["language-server", "type-checker"], ecosystems = ["python"] }
 tool = "aqua:astral-sh/ty"
 
 [mise.node]
+tags = { roles = ["runtime"], ecosystems = ["javascript"] }
 tool = "node"
 version = "lts"
 
 [mise.pnpm]
+tags = { roles = ["package-manager"], ecosystems = ["javascript"] }
 tool = "aqua:pnpm/pnpm"
 reconcile_on_change = true
 
 [mise.deno]
+tags = { roles = ["runtime"], ecosystems = ["javascript"] }
 tool = "deno"
 
 [mise.rust]
+tags = { roles = ["toolchain"], ecosystems = ["rust"] }
 tool = "rust"
 bin = "cargo"
 components = ["rust-analyzer", "rust-src"]
 
 [mise.prettierd]
+tags = { roles = ["formatter"], ecosystems = ["javascript"] }
 tool = "npm:@fsouza/prettierd"
 
 [mise.tex-fmt]
+tags = { roles = ["formatter"], ecosystems = ["latex"] }
 tool = "github:WGUNDERWOOD/tex-fmt"
 
 ################################################################################
 # Language servers and linters
 ################################################################################
 
+[mise.cmake-language-server]
+tags = { roles = ["language-server"], ecosystems = ["cpp"] }
+tool = "pypi:cmake-language-server"
+
+[mise.codespell]
+tags = { roles = ["linter"] }
+tool = "pypi:codespell"
+
 [mise.lua-language-server]
+tags = { roles = ["language-server"], ecosystems = ["lua"] }
 tool = "aqua:LuaLS/lua-language-server"
 
 [mise.taplo]
+tags = { roles = ["language-server", "formatter"], ecosystems = ["toml"] }
 tool = "aqua:tamasfe/taplo"
 
 [mise.marksman]
+tags = { roles = ["language-server"], ecosystems = ["markdown"] }
 tool = "aqua:artempyanykh/marksman"
 
 [mise.stylua]
+tags = { roles = ["formatter"], ecosystems = ["lua"] }
 tool = "aqua:JohnnyMorganz/StyLua"
 
 [mise.shfmt]
+tags = { roles = ["formatter"], ecosystems = ["shell"] }
 tool = "aqua:mvdan/sh"
 
 [mise.bash-language-server]
+tags = { roles = ["language-server"], ecosystems = ["shell"] }
 tool = "npm:bash-language-server"
 
 [mise.yaml-language-server]
+tags = { roles = ["language-server"], ecosystems = ["yaml"] }
 tool = "npm:yaml-language-server"
 
 [mise.vscode-langservers-extracted]
+tags = { roles = ["language-server"], ecosystems = ["javascript", "json"] }
 tool = "npm:vscode-langservers-extracted"
 bin = "vscode-json-language-server"
 
 [mise.dockerfile-language-server-nodejs]
+tags = { roles = ["language-server"], ecosystems = ["docker"] }
 tool = "npm:dockerfile-language-server-nodejs"
 bin = "docker-langserver"
 
@@ -171,24 +221,48 @@ bin = "docker-langserver"
 ################################################################################
 
 [mise.age]
+tags = { roles = ["encryption"] }
 tool = "aqua:FiloSottile/age"
 
 [mise.sops]
+tags = { roles = ["encryption"] }
 tool = "aqua:getsops/sops"
 
 [mise.gh]
+tags = { roles = ["git-client"], ecosystems = ["git"] }
 tool = "aqua:cli/cli"
 
+[mise.rbw]
+tags = { roles = ["credential-manager"] }
+tool = "github:doy/rbw"
+
+[mise.git-filter-repo]
+tags = { roles = ["version-control"], ecosystems = ["git"] }
+tool = "pypi:git-filter-repo"
+
+[mise.huggingface-hub]
+tags = { roles = ["model-hub"] }
+tool = "pypi:huggingface-hub"
+bin = "hf"
+
+[mise.speedtest-cli]
+tags = { roles = ["network-diagnostic"] }
+tool = "pypi:speedtest-cli"
+
 [mise.tre]
+tags = { roles = ["file-manager"] }
 tool = "github:dduan/tre"
 
 [mise.fastfetch]
+tags = { roles = ["monitor"] }
 tool = "aqua:fastfetch-cli/fastfetch"
 
 [mise.lazydocker]
+tags = { roles = ["monitor"], ecosystems = ["docker"] }
 tool = "aqua:jesseduffield/lazydocker"
 
 [mise.zotero-mcp-server]
+tags = { roles = ["mcp-server"], ecosystems = ["zotero"] }
 tool = "pypi:zotero-mcp-server"
 bin = "zotero-cli"
 reconcile_on_change = true
@@ -198,18 +272,23 @@ reconcile_on_change = true
 ################################################################################
 
 [mise.agy]
+tags = { roles = ["coding-agent"] }
 tool = "aqua:google-antigravity/antigravity-cli"
 
 [mise.codex]
+tags = { roles = ["coding-agent"] }
 tool = "aqua:openai/codex"
 
 [mise.claude-code]
+tags = { roles = ["coding-agent"] }
 tool = "aqua:anthropics/claude-code"
 bin = "claude"
 
 [mise.pi]
+tags = { roles = ["coding-agent"] }
 tool = "github:earendil-works/pi"
 
 [mise.herdr]
+tags = { roles = ["multiplexer", "agent-orchestrator"], features = ["remote"] }
 tool = "github:herdrdev/herdr"
 reconcile_on_change = true

@@ -1,10 +1,9 @@
 # Named software bundles combining four complementary layers:
 #
-#   packages         conda-forge pixi global environments (kept slim for rootless
-#                    HPC ABI strongholds, C/C++ shared-lib tools, and Python CLIs)
-#   mise             cross-platform CLIs, runtimes, LSPs, and coding agents from
-#                    .chezmoidata/mise.toml (floating latest, upgraded locally via
-#                    dotfiles upgrade)
+#   packages         pixi global environments for the rootless shell, mise,
+#                    Git, Mosh, SQLite, Clang tools, and FFmpeg
+#   mise             CLIs (including Python tools), runtimes, LSPs, and coding
+#                    agents from .chezmoidata/mise.toml
 #   downloads        kitty, fonts, and sandboxed
 #                    private payloads from .chezmoidata/downloads.toml (dotfiles-fetch)
 #   system_packages  distro packages installed by `dotfiles sync` on hosts with
@@ -19,7 +18,7 @@
 #   desktop   GUI apps, keyd/logid, fonts (8 Fetch + 6 APT), and Zotero with plugins
 #   laptop    off-campus VPN and battery refresh-rate service
 #
-# Checked on 2026-12-10.
+# Bundle selection: 2026-12-16.
 
 ################################################################################
 # Bundles
@@ -27,15 +26,9 @@
 
 [bundles.core]
 description = "Shell, editor, navigation, and dotfiles. Every machine, including VPS and login nodes."
-packages = [
-    "chezmoi",
-    "git",
-    "mise",
-    "zsh",
-    "mosh",
-    "sqlite",
-]
+packages = ["git", "mise", "mosh", "sqlite", "zsh"]
 mise = [
+    "chezmoi",
     "dotfiles",
     "sheldon",
     "neovim",
@@ -71,24 +64,13 @@ mise = [
 
 [bundles.vault]
 description = "Personal Bitwarden CLI (rbw) and desktop keyring tools (solo personal hosts only; never on shared servers or VPS)."
-packages = [
-    "rbw",
-    "libsecret",
-]
-mise = []
+packages = []
+mise = ["rbw"]
+system_packages = ["libsecret-tools"]
 
 [bundles.dev]
 description = "Full development, Python/ML, C++/Web/LaTeX, LSPs, 4-agent control plane, and Herdr."
-packages = [
-    "clang-format",
-    "clang-tools",
-    "cmake-language-server",
-    "codespell",
-    "ffmpeg",
-    "huggingface_hub",
-    "speedtest-cli",
-    "git-filter-repo",
-]
+packages = ["clang-tools", "ffmpeg"]
 mise = [
     # 4 coding agents and workspace manager
     "agy",
@@ -109,6 +91,8 @@ mise = [
     "ninja",
     "tex-fmt",
     # Language servers and linters
+    "cmake-language-server",
+    "codespell",
     "lua-language-server",
     "taplo",
     "marksman",
@@ -119,6 +103,9 @@ mise = [
     "vscode-langservers-extracted",
     "dockerfile-language-server-nodejs",
     # Diagnostics and convenience
+    "git-filter-repo",
+    "huggingface-hub",
+    "speedtest-cli",
     "tre",
     "fastfetch",
     "lazydocker",
@@ -204,44 +191,40 @@ config = [
 # package. Only the exceptions are listed.
 ################################################################################
 
+[packages.mise]
+exposed = ["mise"]
+tags = { roles = ["package-manager", "runtime-manager"] }
+
 [packages.sqlite]
+tags = { roles = ["database"] }
 exposed = ["sqlite3"]
 
 [packages.mosh]
+tags = { roles = ["remote-access"] }
 # The launcher calls mosh-client, and remote sessions need mosh-server.
 exposed = ["mosh", "mosh-client", "mosh-server"]
 
 [packages.clang-tools]
-# Deliberately four of the sixty binaries this package ships. The rest are
-# either versioned duplicates (clang-tidy-23 beside clang-tidy) or tools no
-# editor here calls.
+tags = { roles = ["toolchain"], ecosystems = ["cpp"] }
 exposed = [
     "clangd",
+    "clang-format",
     "clang-tidy",
     "clang-apply-replacements",
     "run-clang-tidy",
 ]
 
 [packages.ffmpeg]
+tags = { roles = ["data-processor"] }
 exposed = ["ffmpeg", "ffplay", "ffprobe"]
 
-[packages.rbw]
-exposed = ["rbw", "rbw-agent"]
-
-[packages.libsecret]
-exposed = ["secret-tool"]
-
-[packages.speedtest-cli]
-exposed = ["speedtest", "speedtest-cli"]
-
-[packages.huggingface_hub]
-exposed = ["hf", "huggingface-cli", "tiny-agents"]
-
 [packages.zsh]
+tags = { roles = ["shell"], ecosystems = ["zsh"] }
 # The package also ships a zsh-5.9 binary; expose only `zsh` so upgrades keep matching.
 exposed = ["zsh"]
 
 [packages.git]
+tags = { roles = ["version-control"], ecosystems = ["git"] }
 # Expose only `git`; subcommands resolve through git-exec-path inside the pixi env.
 exposed = ["git"]
 
@@ -278,8 +261,10 @@ mise = [
     "ty",
     "tex-fmt",
     "shellcheck",
+    "cmake-language-server",
+    "codespell",
 ]
-packages = ["clang-tools", "clang-format", "cmake-language-server"]
+packages = ["clang-tools"]
 
 [upgrade_groups.runtimes]
 description = "Language runtimes and build systems"
@@ -305,48 +290,56 @@ sheldon_all = true
 # On Ubuntu desktops, retain each replaced Fetch installation until dpkg
 # reports the package installed and its payload is available.
 [system_packages.fonts-texgyre]
+tags = { roles = ["font"], features = ["serif", "sans-serif", "monospace"] }
 description = "TeX Gyre Pagella"
 probe = ["/usr/share/texmf/fonts/opentype/public/tex-gyre/texgyrepagella-regular.otf"]
 apt = ["fonts-texgyre"]
 replaces_download = "tex-gyre-pagella"
 
 [system_packages.fonts-adobe-sourcesans3]
+tags = { roles = ["font"], features = ["sans-serif"] }
 description = "Source Sans 3"
 probe = ["/usr/share/fonts/opentype/sourcesans3/SourceSans3-Regular.otf"]
 apt = ["fonts-adobe-sourcesans3"]
 replaces_download = "source-sans"
 
 [system_packages.fonts-noto-color-emoji]
+tags = { roles = ["font"], features = ["emoji"] }
 description = "Noto Color Emoji"
 probe = ["/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf"]
 apt = ["fonts-noto-color-emoji"]
 replaces_download = "noto-color-emoji"
 
 [system_packages.fonts-inter]
+tags = { roles = ["font"], features = ["sans-serif"] }
 description = "Inter and Inter Display"
 probe = ["/usr/share/fonts/opentype/inter/Inter-Regular.otf"]
 apt = ["fonts-inter"]
 replaces_download = "inter"
 
 [system_packages.fonts-jetbrains-mono]
+tags = { roles = ["font"], features = ["monospace"] }
 description = "JetBrains Mono"
 probe = ["/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf"]
 apt = ["fonts-jetbrains-mono"]
 replaces_download = "jetbrains-mono"
 
 [system_packages.fonts-noto-core]
+tags = { roles = ["font"], features = ["serif", "sans-serif"] }
 description = "Noto Sans Math"
 probe = ["/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf"]
 apt = ["fonts-noto-core"]
 replaces_download = "noto-sans-math"
 
 [system_packages.zotero]
+tags = { roles = ["reference-manager"], ecosystems = ["zotero"] }
 description = "Zotero desktop (zotero-deb)"
 probe = ["/usr/bin/zotero"]
 apt = ["zotero"]
 replaces_download = "zotero"
 
 [system_packages.keyd]
+tags = { roles = ["input-service"] }
 description = "System-wide HHKB keyboard remapping daemon"
 probe = ["/usr/bin/keyd.rvaiya", "/usr/bin/keyd", "/usr/local/bin/keyd"]
 apt = ["keyd"]
@@ -356,6 +349,7 @@ zypper = ["keyd"]
 enable_unit = "keyd.service"
 
 [system_packages.zathura]
+tags = { roles = ["document-viewer"] }
 description = "Minimalist PDF viewer with poppler backend"
 probe = ["/usr/bin/zathura", "/usr/local/bin/zathura"]
 apt = ["zathura", "zathura-pdf-poppler"]
@@ -364,6 +358,7 @@ pacman = ["zathura", "zathura-pdf-poppler"]
 zypper = ["zathura", "zathura-plugin-pdf-poppler"]
 
 [system_packages.fcitx5]
+tags = { roles = ["input-method"] }
 description = "Fcitx5 input method framework with GTK/Qt frontends and config UI"
 probe = ["/usr/bin/fcitx5", "/usr/local/bin/fcitx5"]
 apt = ["fcitx5", "fcitx5-frontend-all", "fcitx5-config-qt"]
@@ -372,6 +367,7 @@ pacman = ["fcitx5", "fcitx5-gtk", "fcitx5-qt", "fcitx5-configtool"]
 zypper = ["fcitx5", "fcitx5-gtk", "fcitx5-qt", "fcitx5-configtool"]
 
 [system_packages.fcitx5-pinyin]
+tags = { roles = ["input-method"] }
 description = "Fcitx5 Chinese addons (pinyin and punctuation modules)"
 probe = ["/usr/share/fcitx5/inputmethod/pinyin.conf"]
 apt = ["fcitx5-chinese-addons"]
@@ -380,6 +376,7 @@ pacman = ["fcitx5-chinese-addons"]
 zypper = ["fcitx5-chinese-addons"]
 
 [system_packages.libnotify]
+tags = { roles = ["notification"] }
 description = "Desktop notifications (notify-send) for agent-notify and dotfiles hardware"
 probe = ["/usr/bin/notify-send", "/usr/local/bin/notify-send"]
 apt = ["libnotify-bin"]
@@ -388,6 +385,7 @@ pacman = ["libnotify"]
 zypper = ["libnotify-tools"]
 
 [system_packages.logiops]
+tags = { roles = ["input-service"] }
 description = "Logitech HID++ daemon (logid) for MX mice (MX Master 3, MX Anywhere 2S)"
 probe = ["/usr/local/bin/logid", "/usr/bin/logid"]
 apt = ["logiops"]
@@ -396,7 +394,17 @@ pacman = ["logiops"]
 zypper = ["logiops"]
 enable_unit = "logid.service"
 
+[system_packages.libsecret-tools]
+tags = { roles = ["credential-manager"] }
+description = "Secret Service keyring CLI (secret-tool)"
+probe = ["/usr/bin/secret-tool", "/usr/local/bin/secret-tool"]
+apt = ["libsecret-tools"]
+dnf = ["libsecret"]
+pacman = ["libsecret"]
+zypper = ["libsecret-tools"]
+
 [system_packages.bubblewrap]
+tags = { roles = ["sandbox"] }
 description = "Primary unprivileged mount-namespace backend for agent-jail"
 probe = ["/usr/bin/bwrap", "/usr/local/bin/bwrap"]
 apt = ["bubblewrap"]
@@ -405,6 +413,7 @@ pacman = ["bubblewrap"]
 zypper = ["bubblewrap"]
 
 [system_packages.openconnect-nm]
+tags = { roles = ["vpn"] }
 description = "NetworkManager OpenConnect VPN plugin for campus SSL VPN tunnels"
 probe = [
     "/usr/lib/NetworkManager/VPN/nm-openconnect-service.name",
@@ -417,6 +426,7 @@ pacman = ["networkmanager-openconnect"]
 zypper = ["NetworkManager-openconnect"]
 
 [system_packages.openssh-server]
+tags = { roles = ["remote-access"] }
 description = "OpenSSH server (bound strictly to 127.0.0.1:22 on laptop for WireGuard mesh ingress)"
 probe = ["/usr/sbin/sshd", "/usr/bin/sshd"]
 apt = ["openssh-server"]

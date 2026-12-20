@@ -26,6 +26,7 @@
 description = "Catppuccin — soothing pastel theme"
 btopURL = "https://raw.githubusercontent.com/catppuccin/btop/main/themes/%s.theme"
 kittyURL = "https://raw.githubusercontent.com/catppuccin/kitty/main/themes/%s.conf"
+# vim.pack uses the plugin name, not the repository basename.
 nvimRepo = "catppuccin/nvim"
 nvimName = "catppuccin"
 

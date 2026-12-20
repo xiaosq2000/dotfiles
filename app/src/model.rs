@@ -11,6 +11,12 @@ pub struct WireguardDefaults {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ChezmoiData {
     #[serde(default)]
+    pub collections: Vec<Collection>,
+    #[serde(default)]
+    pub packages: BTreeMap<String, Tagged>,
+    #[serde(default)]
+    pub software_defaults: BTreeMap<String, Tagged>,
+    #[serde(default)]
     pub wireguard: WireguardDefaults,
     #[serde(default)]
     pub machine: String,
@@ -123,9 +129,34 @@ pub struct BundleSpec {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct SystemPackageSpec {
     #[serde(default)]
+    pub tags: Tags,
+    #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub probe: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Tagged {
+    #[serde(default)]
+    pub tags: Tags,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Tags {
+    pub roles: Vec<String>,
+    pub ecosystems: Vec<String>,
+    pub features: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Collection {
+    pub name: String,
+    #[serde(flatten)]
+    pub rule: Tags,
+    #[serde(default)]
+    pub children: Vec<Collection>,
 }
 
 pub const DEFAULT_SYSTEM_MANIFEST_PATH: &str = "/var/lib/dotfiles/managed-system-files";
@@ -165,6 +196,8 @@ pub struct SupersededFileSpec {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct MiseToolSpec {
     #[serde(default)]
+    pub tags: Tags,
+    #[serde(default)]
     pub tool: String,
     #[serde(default)]
     pub version: String,
@@ -176,6 +209,8 @@ pub struct MiseToolSpec {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct DownloadSpec {
+    #[serde(default)]
+    pub tags: Tags,
     #[serde(default)]
     pub github: Option<String>,
     #[serde(default)]

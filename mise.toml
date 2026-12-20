@@ -43,7 +43,7 @@ run = "cargo build --locked --release"
 [tasks."app:run"]
 description = "Run dotfiles from this checkout"
 dir = "app"
-run = "cargo run --locked --"
+run = "DOTFILES_SOFTWARE_PREVIEW=../.chezmoidata cargo run --locked --"
 
 [tasks."app:release"]
 description = "Publish a reviewed release commit and fast-forward origin/main"

@@ -879,6 +879,15 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
         schemes.update(data.get("schemes", {}))
         themes.update(data.get("themes", {}))
 
+    for slug, scheme in schemes.items():
+        repo, name = scheme.get("nvimRepo"), scheme.get("nvimName")
+        if not isinstance(repo, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9_.-]*", repo):
+            fail(f"schemes.{slug}.nvimRepo must be owner/repo")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+            fail(f"schemes.{slug}.nvimName must be a plugin name")
+    retired = ".config/nvim/lua/config/pack_specs.lua"
+    if retired not in (ROOT / ".chezmoiremove").read_text(encoding="utf-8").splitlines():
+        fail(f".chezmoiremove must remove {retired}")
     if not themes:
         fail("no themes defined in .chezmoidata/themes-*.toml")
     for slug, t_spec in themes.items():

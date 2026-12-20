@@ -1,4 +1,4 @@
---- Unified <C-hjkl> navigation across Neovim splits, Herdr panes, and Kitty windows.
+--- Unified <C-hjkl> navigation across Neovim splits, tmux, Herdr panes, and Kitty windows.
 --- Pairs with ~/.config/kitty/dotfiles_bridge.py (in-process Kitty kitten) and
 --- ~/.local/libexec/dotfiles/herdr-nav-plugin (Herdr plugin_action).
 local env = require("core.env")
@@ -6,10 +6,38 @@ local env = require("core.env")
 local M = {}
 
 local DIRECTIONS = {
-	{ lhs = "<C-h>", vim = "h", herdr = "left", kitty = "left", desc = "Navigate left (split/pane/window)" },
-	{ lhs = "<C-j>", vim = "j", herdr = "down", kitty = "bottom", desc = "Navigate down (split/pane/window)" },
-	{ lhs = "<C-k>", vim = "k", herdr = "up", kitty = "top", desc = "Navigate up (split/pane/window)" },
-	{ lhs = "<C-l>", vim = "l", herdr = "right", kitty = "right", desc = "Navigate right (split/pane/window)" },
+	{
+		lhs = "<C-h>",
+		vim = "h",
+		tmux = "-L",
+		herdr = "left",
+		kitty = "left",
+		desc = "Navigate left (split/pane/window)",
+	},
+	{
+		lhs = "<C-j>",
+		vim = "j",
+		tmux = "-D",
+		herdr = "down",
+		kitty = "bottom",
+		desc = "Navigate down (split/pane/window)",
+	},
+	{
+		lhs = "<C-k>",
+		vim = "k",
+		tmux = "-U",
+		herdr = "up",
+		kitty = "top",
+		desc = "Navigate up (split/pane/window)",
+	},
+	{
+		lhs = "<C-l>",
+		vim = "l",
+		tmux = "-R",
+		herdr = "right",
+		kitty = "right",
+		desc = "Navigate right (split/pane/window)",
+	},
 }
 
 local function socket_pointer_path()
@@ -17,7 +45,8 @@ local function socket_pointer_path()
 	if runtime_dir and runtime_dir ~= "" then
 		return runtime_dir .. "/dotfiles-kitty-socket"
 	end
-	local state_home = vim.env.XDG_STATE_HOME or (vim.fn.expand("~") .. "/.local/state")
+	local state_home = vim.env.XDG_STATE_HOME
+		or (vim.fn.expand("~") .. "/.local/state")
 	return state_home .. "/dotfiles/kitty-socket"
 end
 
@@ -101,6 +130,11 @@ local function navigate(dir)
 		return
 	end
 
+	if env.in_tmux then
+		vim.system({ "tmux", "select-pane", dir.tmux })
+		return
+	end
+
 	if env.in_kitty then
 		local sock = M.read_fresh_kitty_socket(60) or vim.env.KITTY_LISTEN_ON
 		focus_kitty_neighbor(dir.kitty, sock)
@@ -136,8 +170,16 @@ local function navigate(dir)
 end
 
 function M.setup()
-	if env.scrollback_pager or not (env.in_herdr or env.in_kitty) then
+	if
+		env.scrollback_pager or not (env.in_tmux or env.in_herdr or env.in_kitty)
+	then
 		return
+	end
+
+	if env.in_tmux then
+		vim.keymap.set("n", "<C-\\>", function()
+			vim.system({ "tmux", "select-pane", "-l" })
+		end, { silent = true, desc = "Navigate to previous pane" })
 	end
 
 	for _, dir in ipairs(DIRECTIONS) do

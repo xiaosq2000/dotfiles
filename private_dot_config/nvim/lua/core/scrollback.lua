@@ -1138,7 +1138,10 @@ end
 local function hints_pick(buf, pager, action_kind)
 	local ok, flash = pcall(require, "flash")
 	if not ok then
-		vim.notify("flash.nvim is not installed yet (run :Lazy sync)", vim.log.levels.WARN)
+		vim.notify(
+			"flash.nvim is not installed yet (open nvim interactively once)",
+			vim.log.levels.WARN
+		)
 		return
 	end
 	flash.jump({

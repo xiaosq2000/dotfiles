@@ -59,13 +59,28 @@ pub fn dirs(catalog: &Catalog) -> Dirs {
         .collect()
 }
 
-pub fn git(path: &Path, args: &[&str], timeout: u64) -> Result<String> {
-    runner::run(
-        runner::command("git", false).arg("-C").arg(path).args(args),
-        timeout,
-        false,
-    )
-    .checked()
+fn git(path: &Path, args: &[&str], timeout: u64) -> Result<String> {
+    let mut cmd = runner::command("git", false);
+    // An exported worktree must not redirect a catalog-owned checkout.
+    cmd.env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .arg("-C")
+        .arg(path)
+        .args(args);
+    if matches!(
+        args.first(),
+        Some(&("rev-parse" | "symbolic-ref" | "tag" | "ls-remote" | "log"))
+    ) {
+        // Do not materialize missing objects in a partial clone during review.
+        cmd.env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0");
+    }
+    runner::run(&mut cmd, timeout, false).checked()
+}
+
+pub(super) fn recent_log(path: &Path) -> Result<String> {
+    git(path, &["log", "--oneline", "-n", "12", "HEAD"], 5)
 }
 
 fn valid_sha(sha: &str) -> bool {

@@ -1,0 +1,83 @@
+# Siblings may overlap. A rule narrows its parent's result; a heading without
+# rules is the union of its children. Order here is the sidebar order.
+[[collections]]
+name = "Terminal & Shell"
+children = [
+    { name = "Terminal", children = [
+        { name = "Emulators", roles = ["terminal-emulator"] },
+        { name = "Multiplexers", roles = ["multiplexer"] },
+    ] },
+    { name = "Shell", children = [
+        { name = "Runtime & Prompt", roles = ["shell", "prompt", "plugin-manager"] },
+        { name = "Plugins", roles = ["shell-plugin"] },
+    ] },
+    { name = "Utilities", children = [
+        { name = "Navigation", roles = ["navigation"] },
+        { name = "Files & Search", roles = ["file-manager", "search", "archiver"] },
+        { name = "Data Processing", roles = ["database", "data-processor"] },
+    ] },
+]
+
+[[collections]]
+name = "Development"
+children = [
+    { name = "Editors", roles = ["editor"] },
+    { name = "AI", children = [
+        { name = "Coding Agents", roles = ["coding-agent"] },
+        { name = "Orchestration", roles = ["agent-orchestrator"] },
+        { name = "Integrations", roles = ["mcp-server"] },
+    ] },
+    { name = "Languages", children = [
+        { name = "Python", ecosystems = ["python"], children = [
+            { name = "Formatters", roles = ["formatter"] },
+            { name = "Linters", roles = ["linter"] },
+        ] },
+        { name = "JavaScript", ecosystems = ["javascript"] },
+        { name = "Rust", ecosystems = ["rust"] },
+        { name = "C/C++", ecosystems = ["cpp"] },
+        { name = "Lua", ecosystems = ["lua"] },
+    ] },
+    { name = "Code Intelligence", children = [
+        { name = "Language Servers", roles = ["language-server"] },
+        { name = "Formatters", roles = ["formatter"] },
+        { name = "Linters", roles = ["linter", "type-checker"] },
+        { name = "Parsers", roles = ["parser"] },
+    ] },
+    { name = "Version Control", ecosystems = ["git"] },
+]
+
+[[collections]]
+name = "Research & Writing"
+children = [
+    { name = "References", ecosystems = ["zotero"] },
+    { name = "Typesetting", ecosystems = ["latex"] },
+    { name = "Documents", roles = ["document-viewer", "editor"] },
+    { name = "Data & Models", roles = ["model-hub"] },
+]
+
+[[collections]]
+name = "Desktop"
+children = [
+    { name = "Fonts", roles = ["font"], children = [
+        { name = "Monospace", features = ["monospace"] },
+        { name = "Sans Serif", features = ["sans-serif"] },
+        { name = "Serif", features = ["serif"] },
+        { name = "CJK", features = ["cjk"] },
+        { name = "Symbols & Emoji", features = ["nerd-font", "emoji"] },
+    ] },
+    { name = "Input", roles = ["input-method"] },
+    { name = "Integration", roles = ["notification"] },
+]
+
+[[collections]]
+name = "System"
+children = [
+    { name = "Environment", children = [
+        { name = "Dotfiles", roles = ["configuration"] },
+        { name = "Package Managers", roles = ["package-manager", "runtime-manager"] },
+    ] },
+    { name = "Hardware Services", roles = ["input-service"] },
+    { name = "Networking", roles = ["remote-access", "network-diagnostic", "vpn"] },
+    { name = "Security", roles = ["encryption", "credential-manager", "sandbox", "secret-scanner"] },
+    { name = "Monitoring", roles = ["monitor"] },
+]

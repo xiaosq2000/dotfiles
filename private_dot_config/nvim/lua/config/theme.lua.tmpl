@@ -1,0 +1,14 @@
+{{- $variant := get . "theme" | default "rose-pine" -}}
+{{- $theme := index .themes $variant -}}
+{{- $scheme := index .schemes $theme.scheme -}}
+return {
+	active = {
+		plugin = {{ $scheme.nvimName | quote }},
+		scheme = {{ $theme.nvim | quote }},
+	},
+	plugins = {
+{{- range .schemes }}
+		{ name = {{ .nvimName | quote }}, src = "https://github.com/{{ .nvimRepo }}" },
+{{- end }}
+	},
+}

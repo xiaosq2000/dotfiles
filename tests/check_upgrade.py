@@ -8,6 +8,7 @@ import json
 import os
 import pty
 import select
+import shutil
 import stat
 import struct
 import subprocess
@@ -828,6 +829,7 @@ def test_catalog_and_authoritative_bounds() -> None:
             assert result.returncode == 0, result.stderr
             return json.loads(result.stdout)
 
+        assert set(probe()["probes"]) == {"mise", "pixi", "fetch", "sheldon"}
         bare = probe("mise")["filter"]
         assert bare["layers"] == ["pixi"] and any("@mise" in n for n in bare["notices"])
         assert probe("@agents", "-x", "kitty")["filter"]["layers"] == ["mise"]

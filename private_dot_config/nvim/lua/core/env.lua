@@ -6,7 +6,8 @@ local M = {}
 M.herdr_scrollback = vim.env.HERDR_SCROLLBACK_PAGER == "1"
 
 --- True when nvim is running as Kitty's overlay scrollback pager (dotfiles_bridge.py).
-M.kitty_scrollback = vim.env.DOTFILES_SCROLLBACK_PAGER == "1" and vim.env.DOTFILES_SCROLLBACK_BACKEND == "kitty"
+M.kitty_scrollback = vim.env.DOTFILES_SCROLLBACK_PAGER == "1"
+	and vim.env.DOTFILES_SCROLLBACK_BACKEND == "kitty"
 
 --- True when nvim is acting as a transient scrollback pager, where most of the
 --- editing stack is dead weight and some of it actively breaks the pager UI.
@@ -17,7 +18,7 @@ M.scrollback_pager = M.herdr_scrollback or M.kitty_scrollback
 --- `$HOME` (`~/.local/state/nvim`, `~/.cache/nvim`) stays ephemeral tmpfs.
 M.in_agent_jail = vim.env.DOTFILES_AGENT_JAIL == "1"
 
---- Derived runtime capabilities consumed by plugin specs and lazy.nvim so
+--- Derived runtime capabilities consumed by config.pack so
 --- read-only / jailed rules live in one place.
 M.can_mutate_runtime = not M.scrollback_pager and not M.in_agent_jail
 M.can_persist_global_state = not M.scrollback_pager and not M.in_agent_jail

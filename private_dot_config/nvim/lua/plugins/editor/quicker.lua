@@ -1,8 +1,2 @@
 -- Improved UI and workflow for the Neovim quickfix window.
-return {
-	"stevearc/quicker.nvim",
-	event = "FileType qf",
-	---@module "quicker"
-	---@type quicker.SetupOptions
-	opts = {},
-}
+require("quicker").setup({})

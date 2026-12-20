@@ -7,6 +7,7 @@ import datetime
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
 from .common import DomainOutcome, ReconcileContext, resolve_tool, run_cmd
@@ -55,6 +56,55 @@ def _reconcile_pixi_cache(ctx: ReconcileContext, actions: list[str], issues: lis
     actions.append(f"pixi-cache: {link} -> {cache_dir_raw}")
     ctx.log(f"pixi-cache: {link} -> {cache_dir_raw}")
     return True
+
+
+def _has_chezmoi_replacement(
+    ctx: ReconcileContext,
+    pixi_home: Path,
+    *,
+    mise_retained: bool,
+) -> bool:
+    shims = ctx.home / ".local/share/mise/shims"
+    dirs = [shims, ctx.home / ".local/bin"]
+    dirs.extend(Path(p) for p in ctx.env.get("PATH", "").split(os.pathsep) if p)
+    root = pixi_home.resolve()
+    for directory in dirs:
+        candidate = directory / "chezmoi"
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            continue
+        if directory.resolve().is_relative_to(root):
+            continue
+        target = candidate.resolve()
+        if not target.is_relative_to(root):
+            return True
+        if (
+            mise_retained
+            and directory == shims
+            and (target == root / "bin/mise" or target.is_relative_to(root / "envs/mise"))
+        ):
+            return True
+    return False
+
+
+def _pixi_would_drop_uninstalled_mise_tools(ctx: ReconcileContext) -> list[str]:
+    pixi_home = Path(ctx.env.get("PIXI_HOME") or (ctx.home / ".pixi"))
+    selection = ctx.config.get("selection") or {}
+    packages = selection.get("packages") or []
+    if not packages:
+        return []
+    mise_bins = ctx.config.get("mise_bins") or {}
+    shims = ctx.home / ".local/share/mise/shims"
+    blocked = []
+    for tool_id in selection.get("mise") or []:
+        env = "huggingface_hub" if tool_id == "huggingface-hub" else tool_id
+        if env in packages:
+            continue
+        name = mise_bins.get(tool_id) or tool_id
+        if (shims / name).is_file() and os.access(shims / name, os.X_OK):
+            continue
+        if (pixi_home / "envs" / env).is_dir() or (pixi_home / "bin" / name).is_file():
+            blocked.append(tool_id)
+    return sorted(blocked)
 
 
 def _reconcile_pixi(
@@ -108,8 +158,16 @@ def _reconcile_pixi(
         return False, False
 
     manifest_text = manifest.read_text(encoding="utf-8")
-    if (pixi_home / "bin/chezmoi").is_file() and "[envs.chezmoi]" not in manifest_text:
-        msg = "refusing pixi global sync: chezmoi is installed via pixi but absent from manifest"
+    if (
+        (pixi_home / "bin/chezmoi").is_file()
+        and "[envs.chezmoi]" not in manifest_text
+        and not _has_chezmoi_replacement(
+            ctx,
+            pixi_home,
+            mise_retained="[envs.mise]" in manifest_text,
+        )
+    ):
+        msg = "refusing pixi global sync: no replacement for pixi's chezmoi"
         ctx.warn(msg)
         issues.append(msg)
         return False, False
@@ -123,6 +181,18 @@ def _reconcile_pixi(
         return False, False
     actions.append("pixi global sync")
     return True, True
+
+
+def _github_env(ctx: ReconcileContext) -> dict[str, str]:
+    env = {**ctx.env, "DOTFILES_RECONCILE_ACTIVE": "1"}
+    if not env.get("GITHUB_TOKEN") and not env.get("GH_TOKEN"):
+        gh = resolve_tool("gh", env, ctx.home)
+        if gh:
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                tok = run_cmd([gh, "auth", "token"], env=env, timeout=5)
+                if tok.returncode == 0 and tok.stdout.strip():
+                    env["GITHUB_TOKEN"] = tok.stdout.strip()
+    return env
 
 
 def _reconcile_mise(
@@ -160,13 +230,7 @@ def _reconcile_mise(
         issues.append(msg)
         return False, False
 
-    mise_env = {**ctx.env, "MISE_YES": "1", "DOTFILES_RECONCILE_ACTIVE": "1"}
-    if not mise_env.get("GITHUB_TOKEN") and not mise_env.get("GH_TOKEN"):
-        gh = resolve_tool("gh", mise_env, ctx.home)
-        if gh:
-            tok = run_cmd([gh, "auth", "token"], env=mise_env, timeout=5)
-            if tok.returncode == 0 and tok.stdout.strip():
-                mise_env["GITHUB_TOKEN"] = tok.stdout.strip()
+    mise_env = {**_github_env(ctx), "MISE_YES": "1"}
 
     ctx.log(f"mise: syncing tools from {ctx.xdg_config / 'mise/config.toml'}")
     res = run_cmd([mise_bin, "install"], env=mise_env, cwd=ctx.home, capture=not ctx.verbose)
@@ -363,17 +427,31 @@ def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict | None = None) -
     actions: list[str] = []
     issues: list[str] = []
     new_digests = dict(prev_digests)
+    new_digests.pop("nvim_plugins", None)
 
     cache_ok = _reconcile_pixi_cache(ctx, actions, issues)
-    pixi_ok, _ = _reconcile_pixi(ctx, prev_digests, prev_ok, digests, actions, issues)
+    args = (ctx, prev_digests, prev_ok, digests, actions, issues)
+    if resolve_tool("mise", ctx.env, ctx.home):
+        mise_ok, _ = _reconcile_mise(*args)
+        blocked = [] if ctx.dry_run else _pixi_would_drop_uninstalled_mise_tools(ctx)
+        if blocked:
+            msg = f"deferred pixi global sync until mise installs migrated tool(s): {', '.join(blocked)}"
+            ctx.warn(msg)
+            issues.append(msg)
+            pixi_ok = False
+        else:
+            pixi_ok, _ = _reconcile_pixi(*args)
+    else:
+        # Pixi bootstraps mise on fresh hosts.
+        pixi_ok, _ = _reconcile_pixi(*args)
+        mise_ok, _ = _reconcile_mise(*args)
+
     if pixi_ok and digests.get("pixi_global"):
         new_digests["pixi_global"] = digests["pixi_global"]
-
-    mise_ok, _ = _reconcile_mise(ctx, prev_digests, prev_ok, digests, actions, issues)
     if mise_ok and digests.get("mise_config"):
         new_digests["mise_config"] = digests["mise_config"]
 
-    sheldon_ok, _ = _reconcile_sheldon(ctx, prev_digests, prev_ok, digests, actions, issues)
+    sheldon_ok, _ = _reconcile_sheldon(*args)
     if sheldon_ok and digests.get("sheldon_plugins"):
         new_digests["sheldon_plugins"] = digests["sheldon_plugins"]
 
@@ -384,7 +462,7 @@ def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict | None = None) -
         issues.append(msg)
         fetch_ok = False
     else:
-        fetch_ok, _ = _reconcile_fetch(ctx, prev_digests, prev_ok, digests, actions, issues)
+        fetch_ok, _ = _reconcile_fetch(*args)
         if fetch_ok and not ctx.no_externals and digests.get("downloads"):
             new_digests["downloads"] = digests["downloads"]
 

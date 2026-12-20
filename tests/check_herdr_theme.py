@@ -126,16 +126,17 @@ with tempfile.TemporaryDirectory(prefix="herdr-theme-") as temporary:
             subprocess.run([herdr_check_bin, "config", "check"], check=True,
                            env={**os.environ, "HERDR_CONFIG_PATH": str(target)}, capture_output=True)
 
-        # Rendered Neovim colorscheme must enable catppuccin term_colors so ANSI 16
-        # scrollback spans never fall back to a stale palette.
-        cs_rendered = subprocess.check_output(
-            command + ["execute-template", "--file", str(ROOT / "private_dot_config/nvim/lua/plugins/ui/colorscheme.lua.tmpl")],
+        theme = subprocess.check_output(
+            command + ["execute-template", "--file", str(ROOT / "private_dot_config/nvim/lua/config/theme.lua.tmpl")],
             text=True,
         )
-        if variant.startswith("catppuccin-"):
-            assert 'require("catppuccin").setup({ term_colors = true })' in cs_rendered, (variant, cs_rendered)
-        else:
-            assert "opts = { term_colors = true }" in cs_rendered, (variant, cs_rendered)
+        plugin = "catppuccin" if variant.startswith("catppuccin-") else "rose-pine"
+        scheme = "rose-pine-main" if variant == "rose-pine" else variant
+        assert f'plugin = "{plugin}"' in theme and f'scheme = "{scheme}"' in theme, theme
+        assert [line.strip() for line in theme.splitlines() if "src =" in line] == [
+            '{ name = "catppuccin", src = "https://github.com/catppuccin/nvim" },',
+            '{ name = "rose-pine", src = "https://github.com/rose-pine/neovim" },',
+        ], theme
 
     script = subprocess.check_output(command + ["execute-template", "--file",
         str(ROOT / "private_dot_config/herdr/modify_config.toml.tmpl")], text=True)

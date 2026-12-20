@@ -39,6 +39,7 @@ terminalFamily = "Maple Mono NF CN"
 ################################################################################
 
 [downloads.kitty]
+tags = { roles = ["terminal-emulator"] }
 github = "kovidgoyal/kitty"
 asset = { linux-amd64 = "kitty-*-x86_64.txz", linux-arm64 = "kitty-*-arm64.txz" }
 bin = ["bin/kitty", "bin/kitten"]
@@ -54,6 +55,7 @@ copy = { ".terminfo/x/xterm-kitty" = "lib/kitty/terminfo/x/xterm-kitty", ".termi
 # exposes a bwrap-sandboxed wrapper on $PATH with pinned ALMA_DATA_DIR.
 # Checked on 2026-12-07.
 [downloads.alma-server]
+tags = { roles = ["remote-access"] }
 github = "yetone/alma-releases"
 asset = { linux-amd64 = "alma-server-*-linux-x64.tar.gz", linux-arm64 = "alma-server-*-linux-arm64.tar.gz" }
 strip = 1
@@ -64,6 +66,7 @@ verify = ["bin/alma-server"]
 ################################################################################
 
 [downloads.maple-mono]
+tags = { roles = ["font"], features = ["monospace", "cjk", "nerd-font"] }
 github = "subframe7536/maple-font"
 asset = "MapleMono-NF-CN-unhinted.zip"
 fonts = ["*.ttf"]
@@ -71,22 +74,27 @@ fonts = ["*.ttf"]
 # These upstreams publish fonts in the repository without release assets, so
 # they follow a branch. The archive's other formats are left out.
 [downloads.fira]
+tags = { roles = ["font"], features = ["monospace", "sans-serif"] }
 url = "https://codeload.github.com/mozilla/Fira/zip/refs/heads/master"
 fonts = ["*/otf/*.otf"]
 
 [downloads.san-francisco-pro]
+tags = { roles = ["font"], features = ["sans-serif"] }
 url = "https://codeload.github.com/sahibjotsaggu/San-Francisco-Pro-Fonts/zip/refs/heads/master"
 fonts = ["*.otf"]
 
 [downloads.san-francisco-mono]
+tags = { roles = ["font"], features = ["monospace"] }
 url = "https://codeload.github.com/supercomputra/SF-Mono-Font/zip/refs/heads/master"
 fonts = ["*.otf"]
 
 [downloads.new-york]
+tags = { roles = ["font"], features = ["serif"] }
 url = "https://codeload.github.com/yell0wsuit/New-York-fonts/zip/refs/heads/master"
 fonts = ["*.otf"]
 
 [downloads.pingfang]
+tags = { roles = ["font"], features = ["cjk", "sans-serif"] }
 url = "https://codeload.github.com/jimmyctk/PingFang-OTF-Fonts/zip/refs/heads/main"
 fonts = ["*.otf"]
 
@@ -94,35 +102,42 @@ fonts = ["*.otf"]
 # "Newsreader 72pt" for titles. The variable files are left out because
 # presentation programs handle static ones better.
 [downloads.newsreader]
+tags = { roles = ["font"], features = ["serif"] }
 url = "https://codeload.github.com/productiontype/Newsreader/zip/refs/heads/master"
 fonts = ["*/static/ttf/*.ttf"]
 
 [downloads.nerd-font-fira-code]
+tags = { roles = ["font"], features = ["monospace", "nerd-font"] }
 github = "ryanoasis/nerd-fonts"
 asset = "FiraCode.zip"
 fonts = ["*.ttf"]
 
 [downloads.libertinus]
+tags = { roles = ["font"], features = ["serif"] }
 github = "alerque/libertinus"
 asset = "Libertinus-*.zip"
 fonts = ["*.otf"]
 
 [downloads.source-serif]
+tags = { roles = ["font"], features = ["serif"] }
 github = "adobe-fonts/source-serif"
 asset = "source-serif-*_Desktop.zip"
 fonts = ["*.otf"]
 
 [downloads.source-han-sans-sc]
+tags = { roles = ["font"], features = ["cjk", "sans-serif"] }
 github = "adobe-fonts/source-han-sans"
 asset = "09_SourceHanSansSC.zip"
 fonts = ["*.otf"]
 
 [downloads.source-han-serif-cn]
+tags = { roles = ["font"], features = ["cjk", "serif"] }
 github = "adobe-fonts/source-han-serif"
 asset = "14_SourceHanSerifCN.zip"
 fonts = ["*.otf"]
 
 [downloads.apple-color-emoji]
+tags = { roles = ["font"], features = ["emoji"] }
 github = "samuelngs/apple-emoji-ttf"
 asset = "AppleColorEmoji-Linux.ttf"
 fonts = ["*.ttf"]

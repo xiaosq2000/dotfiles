@@ -21,10 +21,4 @@ ignores `waypipe` SSH helpers. Layer remote LaTeX PDF preview on top:
   force `GDK_BACKEND=x11` under SSH only when `WAYLAND_DISPLAY` is unset
   (keeping native Wayland HiDPI rendering and bidirectional SyncTeX over
   `waypipe`), declare `waypipe` and `poppler-utils` in
-  `.chezmoidata/tools.toml`, and reuse existing `yazi` / `yazi.nvim`
-  (`<localleader>-`) for quick PDF and figure previews.
-
-## Not bugs
-
-- Neovim's Mason installs language servers on a machine without the `dev`
-  bundle. That is the intended fallback.
+  `.chezmoidata/tools.toml`, and reuse standalone `yazi` for quick PDF and figure previews.

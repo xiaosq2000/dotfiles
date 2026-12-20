@@ -70,7 +70,11 @@ fn probe(
         Err(error) => Probe {
             failed: targets.len(),
             status: "error".into(),
-            summary: Some(format!("{name} outdated failed")),
+            summary: Some(if layer == Layer::Sheldon {
+                format!("{name} probe failed")
+            } else {
+                format!("{name} outdated failed")
+            }),
             error_output: format!("{error:#}"),
             elapsed: elapsed(start),
             ..Probe::new(targets.len())
@@ -137,7 +141,7 @@ impl Plan {
         let (probes, cache_age) = if let Some((probes, age)) = cached {
             (probes, Some(age))
         } else {
-            let results = runner::parallel(&filter.layers, 4, |&layer| {
+            let results = runner::parallel(&filter.layers, Layer::ALL.len(), |&layer| {
                 (
                     layer.to_string(),
                     probe(layer, &catalog, &dirs, &filter, options),

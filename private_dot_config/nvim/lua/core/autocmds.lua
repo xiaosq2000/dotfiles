@@ -19,7 +19,7 @@ vim.api.nvim_create_autocmd("BufWritePre", {
 
 		local parent = vim.fs.dirname(file)
 		if parent and vim.uv.fs_stat(parent) == nil then
-			vim.fn.mkdir(parent, "p")
+			vim.fs.mkdir(parent, { parents = true })
 		end
 	end,
 	desc = "Create missing parent directories before writing",
@@ -80,10 +80,10 @@ vim.api.nvim_create_autocmd("FileType", {
 	end,
 })
 
--- Keep sentence breaks in source. Wrap TeX text only on screen.
+-- Keep sentence breaks in source. Wrap prose only on screen.
 vim.api.nvim_create_autocmd("FileType", {
-	group = augroup("tex_prose"),
-	pattern = { "tex", "plaintex", "latex" },
+	group = augroup("wrap_prose"),
+	pattern = { "tex", "plaintex", "latex", "markdown" },
 	callback = function()
 		vim.opt_local.wrap = true
 		vim.opt_local.linebreak = true
@@ -92,5 +92,22 @@ vim.api.nvim_create_autocmd("FileType", {
 		vim.opt_local.wrapmargin = 0
 		vim.opt_local.formatoptions:remove({ "t", "a" })
 	end,
-	desc = "Preserve TeX sentence lines",
+	desc = "Preserve sentence lines",
 })
+
+local function jinja(path)
+	local base = path:gsub("%.[^.]+$", "")
+	local ft = base:match("%.[^./]+$") and vim.filetype.match({ filename = base })
+	return ft and ft .. ".jinja" or "jinja"
+end
+vim.filetype.add({ extension = { j2 = jinja, jinja = jinja, jinja2 = jinja } })
+
+if not require("core.env").scrollback_pager then
+	vim.api.nvim_create_autocmd({ "TextYankPost", "TextPutPost" }, {
+		group = augroup("highlight_op"),
+		callback = function()
+			vim.hl.hl_op()
+		end,
+	})
+	require("core.codespell")
+end

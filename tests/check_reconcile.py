@@ -303,6 +303,138 @@ def test_pnpm_store_shadow_cleanup_and_legacy_markers() -> None:
         assert "deferred fetch sync" in res_mig.stdout, res_mig.stdout
 
 
+def toolchain_fixture(home: Path, mise_bins: dict[str, str]) -> dict[str, str]:
+    pixi = home / ".pixi"
+    (pixi / "bin").mkdir(parents=True)
+    (pixi / "manifests").mkdir()
+    (pixi / "manifests/pixi-global.toml").write_text("[envs.mise]\n")
+    (home / ".local/share/mise/shims").mkdir(parents=True)
+    cfg = home / ".config/dotfiles/reconcile.json"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(json.dumps({
+        "schema_version": 1,
+        "machine": "generic",
+        "bundles": ["core"],
+        "selection": {"packages": ["mise"], "mise": list(mise_bins)},
+        "mise_bins": mise_bins,
+        "digests": {"mise_config": "new", "pixi_global": "new"},
+    }))
+    stub = pixi / "bin/pixi"
+    stub.write_text(
+        '#!/bin/sh\n'
+        'echo "pixi $*" >> "$HOME/calls"\n'
+        'if [ -f "$HOME/bootstrap" ]; then /bin/ln -s "$HOME/bootstrap" "$HOME/.pixi/bin/mise"; fi\n'
+    )
+    stub.chmod(0o755)
+    # No system chezmoi, mise, or gh on PATH.
+    return {"HOME": str(home), "PATH": f"{pixi}/bin:{home}/other"}
+
+
+def test_pixi_mise_order_and_chezmoi_handoff() -> None:
+    for fresh in (False, True):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            env = toolchain_fixture(home, {"chezmoi": "chezmoi"})
+            pixi = home / ".pixi"
+            mise = home / "bootstrap" if fresh else pixi / "envs/mise/bin/mise"
+            mise.parent.mkdir(parents=True, exist_ok=True)
+            mise.write_text(
+                '#!/bin/sh\n'
+                'echo "mise $*" >> "$HOME/calls"\n'
+                'if [ "$1" = reshim ]; then /bin/ln -s "$0" "$HOME/.local/share/mise/shims/chezmoi"; fi\n'
+            )
+            mise.chmod(0o755)
+            if not fresh:
+                (pixi / "bin/mise").symlink_to(mise)
+                (pixi / "bin/chezmoi").symlink_to(pixi / "bin/pixi")
+            res = run_rec(["--domain", "toolchain", "--json"], env)
+            calls = (home / "calls").read_text().splitlines()
+            assert (home / ".local/share/mise/shims/chezmoi").is_file(), res
+            assert calls.count("pixi global sync") == 1, calls
+            if fresh:
+                assert calls[0:2] == ["pixi global sync", "mise install"], calls
+            else:
+                assert calls[0] == "mise install" and calls[-2:] == ["mise reshim", "pixi global sync"], calls
+            state_file = home / ".local/state/dotfiles/reconcile-state.json"
+            state = json.loads(state_file.read_text())
+            digests = state["domains"]["toolchain"]["state"]["digests"]
+            expected = dict(digests)
+            digests["nvim_plugins"] = "retired"
+            state_file.write_text(json.dumps(state))
+            run_rec(["--domain", "toolchain", "--json"], env)
+            saved = json.loads(state_file.read_text())["domains"]["toolchain"]
+            assert saved["state"]["digests"] == expected, saved
+            assert (home / "calls").read_text().splitlines() == calls, "second pass should be a no-op"
+
+
+def test_failed_mise_defers_pixi_migrations() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        env = toolchain_fixture(home, {"codespell": "codespell", "huggingface-hub": "hf"})
+        pixi = home / ".pixi"
+        (pixi / "bin/mise").write_text("#!/bin/sh\nexit 1\n")
+        (pixi / "bin/mise").chmod(0o755)
+        (pixi / "bin/codespell").symlink_to(pixi / "bin/pixi")
+        (pixi / "envs/huggingface_hub").mkdir(parents=True)
+        args = ["--domain", "toolchain", "--json"]
+        res = run_rec(args, env, check=False)
+        assert res.returncode == 1 and "deferred pixi global sync" in res.stdout, res
+        assert "codespell, huggingface-hub" in res.stdout and not (home / "calls").exists(), res
+        state = json.loads(res.stdout)["domains"]["toolchain"]["state"]
+        assert "pixi_global" not in state["digests"], state
+
+        # Failed reshim (mise_ok=True without emitted shims) must also defer pixi sync.
+        (pixi / "bin/mise").write_text('#!/bin/sh\nif [ "$1" = reshim ]; then exit 1; fi\nexit 0\n')
+        dry = json.loads(run_rec(args + ["--dry-run"], env).stdout)
+        assert "pixi global sync" in dry["actions"], dry
+        res_reshim = run_rec(args, env, check=False)
+        assert res_reshim.returncode == 1 and "deferred pixi global sync" in res_reshim.stdout, res_reshim
+        assert not (home / "calls").exists()
+
+        # An unrelated mise failure should not block a completed handoff.
+        (pixi / "bin/mise").write_text("#!/bin/sh\nexit 1\n")
+        for name in ("codespell", "hf"):
+            (home / ".local/share/mise/shims" / name).symlink_to(pixi / "bin/mise")
+        res = run_rec(args, env, check=False)
+        assert res.returncode == 1 and (home / "calls").read_text() == "pixi global sync\n", res
+
+
+def test_pixi_requires_independent_chezmoi() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        env = toolchain_fixture(home, {})
+        pixi = home / ".pixi/bin"
+        (pixi / "chezmoi").symlink_to(pixi / "pixi")
+        (home / ".local/bin").mkdir()
+        (home / ".local/bin/chezmoi").symlink_to(pixi / "chezmoi")
+        other = home / "other/chezmoi"
+        other.parent.mkdir()
+        other.write_text("#!/bin/sh\n")
+        args = ["--domain", "toolchain", "--json"]
+        res = run_rec(args, env, check=False)
+        assert res.returncode == 1 and "refusing pixi global sync" in res.stdout, res
+        assert not (home / "calls").exists()
+
+        # A mise shim pointing into pixi's mise env cannot stand in if [envs.mise] is also dropped.
+        mise_real = home / ".pixi/envs/mise/bin/mise"
+        mise_real.parent.mkdir(parents=True)
+        mise_real.write_text("#!/bin/sh\nexit 0\n")
+        mise_real.chmod(0o755)
+        shim = home / ".local/share/mise/shims/chezmoi"
+        shim.symlink_to(mise_real)
+        manifest = home / ".pixi/manifests/pixi-global.toml"
+        manifest.write_text("[envs.git]\n")
+        res_nomise = run_rec(args, env, check=False)
+        assert res_nomise.returncode == 1 and "refusing pixi global sync" in res_nomise.stdout, res_nomise
+        assert not (home / "calls").exists()
+
+        manifest.write_text("[envs.mise]\n")
+        shim.unlink()
+        other.chmod(0o755)
+        run_rec(args, env)
+        assert (home / "calls").read_text() == "pixi global sync\n"
+
+
 def test_fail_closed_config_and_system_source() -> None:
     with tempfile.TemporaryDirectory(prefix="dotfiles-rec-failclosed-") as tmp:
         home = Path(tmp)
@@ -558,6 +690,10 @@ def test_system_tree_digest_in_reconcile_json() -> None:
             text=True,
         )
         parsed = json.loads(raw)
+        catalog = parsed["upgrade_catalog"]
+        layers = {"mise", "pixi", "fetch", "sheldon"}
+        assert layers <= catalog["groups"].keys()
+        assert {t["layer"] for t in catalog["targets"]} <= layers
         sys_digest = parsed["digests"]["system_tree"]
         if expect_nonempty:
             assert len(sys_digest) == 64, (machine, sys_digest)
@@ -665,7 +801,16 @@ def test_single_pass_chezmoi_apply_and_verify_without_exclude_scripts() -> None:
         return
     with tempfile.TemporaryDirectory(prefix="dotfiles-rec-verify-") as tmp:
         home = Path(tmp)
+        mason = home / ".local/share/nvim/mason"
+        (mason / "bin").mkdir(parents=True)
+        (mason / "bin/clangd").touch()
+        lazy = home / ".local/share/nvim/lazy"
+        (lazy / "mason.nvim").mkdir(parents=True)
+        lock = home / ".config/nvim/lazy-lock.json"
+        lock.parent.mkdir(parents=True)
+        lock.write_text("{}")
         base, env = apply_container(home)
+        assert not mason.exists() and not lazy.exists() and not lock.exists()
         # Key architectural proof: `chezmoi verify` succeeds WITHOUT `--exclude scripts`!
         ver = subprocess.run(
             base + ["verify", "--exclude", "externals"],
@@ -681,7 +826,8 @@ def test_single_pass_chezmoi_apply_and_verify_without_exclude_scripts() -> None:
 
 
 def test_retired_rtk_cleanup_on_dev_apply() -> None:
-    if not shutil.which("chezmoi"):
+    chezmoi = shutil.which("chezmoi")
+    if not chezmoi:
         return
     with tempfile.TemporaryDirectory(prefix="dotfiles-retire-rtk-") as tmp:
         home = Path(tmp)
@@ -739,10 +885,10 @@ def test_retired_rtk_cleanup_on_dev_apply() -> None:
             "XDG_STATE_HOME": str(home / ".local/state"),
             "XDG_DATA_HOME": str(home / ".local/share"),
             "XDG_CACHE_HOME": str(home / ".cache"),
-            "PATH": f"{Path(sys.executable).parent}:{Path(shutil.which('chezmoi')).parent}:/usr/bin:/bin",
+            "PATH": f"{Path(sys.executable).parent}:{Path(chezmoi).parent}:/usr/bin:/bin",
         }
         base = [
-            shutil.which("chezmoi"),
+            chezmoi,
             "--source",
             str(ROOT),
             "--destination",
@@ -801,10 +947,57 @@ def test_retired_rtk_cleanup_on_dev_apply() -> None:
         assert ver.returncode == 0, f"chezmoi verify failed after RTK retirement: {ver.stdout}\n{ver.stderr}"
 
 
+def test_integrations_age_textconv_uses_live_chezmoi() -> None:
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return
+    with tempfile.TemporaryDirectory(prefix="dotfiles-rec-textconv-") as tmp:
+        home = Path(tmp)
+        repo = home / "repo"
+        subprocess.run([git_bin, "init", "-q", str(repo)], check=True)
+        subprocess.run(
+            [git_bin, "-C", str(repo), "config", "diff.age.textconv", "/deleted/.pixi/envs/chezmoi/bin/chezmoi decrypt"],
+            check=True,
+        )
+        key = home / ".config/chezmoi/key.txt"
+        key.parent.mkdir(parents=True)
+        key.write_text("AGE-SECRET-KEY-1TEST\n", encoding="utf-8")
+        shim = home / ".local/share/mise/shims/chezmoi"
+        shim.parent.mkdir(parents=True)
+        shim.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        shim.chmod(0o755)
+        cfg = home / ".config/dotfiles/reconcile.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "machine": "workstation",
+                "bundles": ["core"],
+                "working_tree": str(repo),
+                "chezmoi_executable": "/deleted/.pixi/envs/chezmoi/bin/chezmoi",
+                "secrets": {"ageIdentity": ".config/chezmoi/key.txt"},
+            }),
+            encoding="utf-8",
+        )
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "PATH": f"{Path(git_bin).parent}:/usr/bin:/bin",
+        }
+        run_rec(["--domain", "integrations", "--config", str(cfg)], env=env)
+        got = subprocess.check_output([git_bin, "-C", str(repo), "config", "--get", "diff.age.textconv"], text=True).strip()
+        assert got == f"{shim} decrypt", got
+
+
 def main() -> int:
     test_trigger_scoping_and_reentrancy()
     test_skills_zotero_cli_sync_and_cli_subcommand()
     test_pnpm_store_shadow_cleanup_and_legacy_markers()
+    test_pixi_mise_order_and_chezmoi_handoff()
+    test_failed_mise_defers_pixi_migrations()
+    test_pixi_requires_independent_chezmoi()
     test_fail_closed_config_and_system_source()
     test_user_services_narrow_hook_digests_and_daemonless_wg()
     test_secrets_temp_key_cleanup_on_validation_failure()
@@ -812,6 +1005,7 @@ def main() -> int:
     test_apt_handoff()
     test_single_pass_chezmoi_apply_and_verify_without_exclude_scripts()
     test_retired_rtk_cleanup_on_dev_apply()
+    test_integrations_age_textconv_uses_live_chezmoi()
     print("ok       dotfiles-reconcile: trigger scoping, fail-closed guards, skills -I, pnpm, shadow cleanup, WG/secrets, and single-pass verify pass")
     return 0
 

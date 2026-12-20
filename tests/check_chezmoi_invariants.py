@@ -28,7 +28,9 @@ RECONCILE = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"
 
 FORBIDDEN_MANAGED_PREFIXES = (
     ".terminfo",
-    ".config/nvim/lazy-lock.json",
+    # lazy-lock.json is a removal target, not a deployed lockfile.
+    ".config/nvim/nvim-pack-lock.json",
+    ".local/state/nvim/nvim-pack-lock.json",
     ".config/mise/mise.lock",
     ".pixi/envs",
     ".local/opt/dotfiles",
@@ -193,9 +195,9 @@ def main() -> int:
         )
         assert res_missing.returncode == 0, f"secrets domain failed without rbw: {res_missing.stderr}"
 
-        pixi_bin = home / ".pixi/bin"
-        pixi_bin.mkdir(parents=True)
-        fake_rbw = pixi_bin / "rbw"
+        mise_shims = home / ".local/share/mise/shims"
+        mise_shims.mkdir(parents=True)
+        fake_rbw = mise_shims / "rbw"
         fake_rbw.write_text('#!/bin/sh\nif [ "$1" = unlocked ]; then exit 1; fi\nexit 1\n', encoding="utf-8")
         fake_rbw.chmod(0o755)
 
@@ -203,7 +205,7 @@ def main() -> int:
             [sys.executable, "-B", str(RECONCILE), "--domain", "secrets", "--config", str(ws_cfg)],
             env={
                 "HOME": str(home),
-                "PATH": f"{pixi_bin}:/usr/bin:/bin",
+                "PATH": f"{mise_shims}:/usr/bin:/bin",
                 "XDG_STATE_HOME": str(home / ".local/state"),
             },
             text=True,
@@ -224,7 +226,7 @@ def main() -> int:
             [sys.executable, "-B", str(RECONCILE), "--domain", "secrets", "--config", str(ws_cfg)],
             env={
                 "HOME": str(home),
-                "PATH": f"{pixi_bin}:/usr/bin:/bin",
+                "PATH": f"{mise_shims}:/usr/bin:/bin",
                 "XDG_STATE_HOME": str(home / ".local/state"),
             },
             text=True,

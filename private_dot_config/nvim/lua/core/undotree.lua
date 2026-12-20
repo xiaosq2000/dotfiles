@@ -1,11 +1,4 @@
--- Neovim 0.12 ships an undo-tree viewer as an opt package (:h package-undotree),
--- so it has to be packadd'ed before `require("undotree")` can resolve.
---
--- That has to happen at first use rather than at startup: lazy.nvim rewrites
--- 'runtimepath' wholesale during setup, which drops the entry :packadd added and
--- leaves the module unfindable. Claiming the package's own load guard keeps its
--- plugin/undotree.lua from re-running and replacing the :Undotree defined below
--- with its own, non-toggling version.
+-- Keep the package's own command from replacing our toggle.
 local function packadd()
 	vim.g.loaded_undotree_plugin = true
 	vim.cmd.packadd("nvim.undotree")
@@ -59,8 +52,7 @@ vim.api.nvim_create_user_command("Undotree", toggle, {
 -- The package folds linear runs longer than three nodes, and the global
 -- 'foldtext' would show only the first node of each run, with nothing to say
 -- that more are hidden. A fold here says how much history it stands for.
---- Global because 'foldtext' can only reference a Vimscript-visible function.
-function _G.undotree_foldtext()
+local function undotree_foldtext()
 	local first = vim.fn.getline(vim.v.foldstart)
 	local last = vim.fn.getline(vim.v.foldend)
 
@@ -112,7 +104,7 @@ vim.api.nvim_create_autocmd("FileType", {
 		-- Both are window-local, so the code-oriented global fold rendering is
 		-- left alone. Without the 'fillchars' override a folded node trails a
 		-- row of dots to the edge of the panel.
-		vim.opt_local.foldtext = "v:lua.undotree_foldtext()"
+		vim.wo.foldtext = undotree_foldtext
 		vim.opt_local.fillchars:append({ fold = " " })
 
 		-- Assigning 'filetype' makes Neovim's syntax loader run `syntax clear`

@@ -181,7 +181,7 @@ pub fn changelog(item: &Item, dirs: &sheldon::Dirs) -> Changelog {
         if !url.is_empty() {
             body.push_str(&format!("\nCompare:    {url}"));
         }
-        if let Ok(log) = sheldon::git(dir, &["log", "--oneline", "-n", "12", "HEAD"], 5) {
+        if let Ok(log) = sheldon::recent_log(dir) {
             body.push_str("\n\nRecent local commits:");
             for line in log.lines().take(10) {
                 body.push_str(&format!("\n  {line}"));
@@ -222,7 +222,7 @@ pub fn changelog(item: &Item, dirs: &sheldon::Dirs) -> Changelog {
             raw.into()
         };
         if url.is_empty() {
-            url = format!("https://github.com/{repo}/releases/tag/{tag}");
+            url = format!("https://github.com/{repo}/releases/tag/{candidate}");
         }
         return Changelog {
             key,
