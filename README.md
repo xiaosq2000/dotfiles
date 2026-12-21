@@ -87,8 +87,10 @@ Run `dotfiles` or preview the checkout with `mise run app:run`. Use `h`/`l` to s
 
 ## App direction
 
-- **One binary.** `app/` builds `dotfiles` as one Rust package. Share logic across the CLI, inline picker, and full-screen TUI. Keep I/O out of rendering; feed background results into the event loop.
+- **One engine.** `app/` builds `dotfiles` as the single user-facing CLI and TUI (one Rust package today; matching runtime and optional add-ons may share a workspace later). Share logic across the CLI, inline picker, and full-screen TUI. Keep I/O out of rendering; feed background results into the event loop.
+- **One build, many profiles.** The same build must serve both a clean source tree and an existing personal setup without forking the app. Keep shared code and templates free of personal host names or private files. Plug optional and personal capabilities in through declared data, namespaced overlays, or small versioned external contracts that pass stable action IDs rather than raw commands.
+- **Safety and ownership.** Security checks fail closed (never drop sandboxing, privacy masking, upgrade locks, or prune allowlists). Missing optional prerequisites (`sudo`, desktop, credentials, or add-ons) fail open with clear status and retry steps. Every managed file, service, or state file has one owner; verify a replacement before taking over ownership or cleaning up the old one.
 - **Upgrade.** Use only `reconcile.json`’s `upgrade_catalog`. Apply only approved plan items after rechecking the catalog under lock. Retry pending reconciliation with `dotfiles upgrade --recover`. Keep Fetch and Reconcile independent.
 - **Releases.** Test by commit SHA without changing the installed version. Batch features into minor releases; reserve patches for fixes. Derive the mise pin, `v0.x.y` tag, and `dotfiles v0.x.y` title from `app/Cargo.toml`. From a reviewed version commit, `mise run app:release -- --publish` verifies both published Linux archives and their checksums before fast-forwarding an unchanged `origin/main` to the tagged commit.
 
-Open personal maintenance items: [docs/todo.md](docs/todo.md).
+Open personal maintenance items: [docs/todo.md](docs/todo.md). Active refactor plan: [docs/refactor-roadmap.md](docs/refactor-roadmap.md).
