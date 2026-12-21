@@ -50,8 +50,21 @@ jobs:
           workspaces: app
       - name: Clippy and unit tests
         run: |
+          set -eu
           cargo clippy --locked --manifest-path app/Cargo.toml --all-targets -- -D warnings
           cargo test --locked --manifest-path app/Cargo.toml
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          tmp_home=$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-tui-test-XXXXXX")
+          trap 'rm -rf "$tmp_home"' EXIT
+          HOME="$tmp_home" \
+            XDG_CONFIG_HOME="$tmp_home/.config" \
+            XDG_STATE_HOME="$tmp_home/.local/state" \
+            XDG_DATA_HOME="$tmp_home/.local/share" \
+            XDG_CACHE_HOME="$tmp_home/.cache" \
+            CARGO_HOME="$cargo_home" \
+            RUSTUP_HOME="$rustup_home" \
+            cargo test --locked --manifest-path app/Cargo.toml tui::
       - name: Verify generated zsh completion syntax
         run: |
           set -eu

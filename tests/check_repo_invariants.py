@@ -286,6 +286,128 @@ STATE_FILE_WRITERS: dict[str, tuple[str, ...]] = {
 }
 
 
+RUST_TEST_ONLY_FILES = {
+    "app/src/tui/render_tests.rs",
+}
+
+PERSONAL_NAME_RE = re.compile(
+    r"\b(workstation|laptop|imrl|sicc|vps|university of macau|um-vpn|shuqixiao|huikong|capios)\b",
+    re.IGNORECASE,
+)
+
+# Known legacy files under app/src/ and dot_local/libexec/dotfiles/ that still contain
+# personal host, organization, or bundle names. Do not add new entries; remove entries
+# as files are cleaned up or moved out during M1-M4.
+LEGACY_PERSONAL_FILES = {
+    "app/src/cli/hardware.rs",
+    "app/src/host.rs",
+    "app/src/network.rs",
+    "app/src/tui/adapters.rs",
+    "app/src/vpn.rs",
+    "dot_local/libexec/dotfiles/executable_agent-jail",
+    "dot_local/libexec/dotfiles/executable_agent-reconcile.py",
+    "dot_local/libexec/dotfiles/executable_alma-server-sandbox",
+    "dot_local/libexec/dotfiles/reconcile/common.py",
+    "dot_local/libexec/dotfiles/reconcile/secrets.py",
+    "dot_local/libexec/dotfiles/reconcile/system.py",
+    "dot_local/libexec/dotfiles/reconcile/user_services.py",
+}
+
+
+def _scan_rust_item_end(text: str, start: int) -> int:
+    """Return index just past the Rust `{ ... }` block or `;` item starting at/after `start`."""
+    n = len(text)
+    i = start
+    depth = 0
+    started = False
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            cdepth = 1
+            i += 2
+            while i < n and cdepth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    cdepth += 1
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    cdepth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        if ch in ("r", "b") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            j = i + (2 if ch == "b" and i + 1 < n and text[i + 1] == "r" else 1 if ch == "r" else 0)
+            if j > i:
+                hashes = 0
+                while j < n and text[j] == "#":
+                    hashes += 1
+                    j += 1
+                if j < n and text[j] == '"':
+                    end_delim = '"' + "#" * hashes
+                    end = text.find(end_delim, j + 1)
+                    i = n if end == -1 else end + len(end_delim)
+                    continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            continue
+        if ch == "'" and i + 1 < n:
+            if text[i + 1] == "\\":
+                end = text.find("'", i + 2)
+                if end != -1 and end - i <= 10:
+                    i = end + 1
+                    continue
+            elif i + 2 < n and text[i + 2] == "'":
+                i += 3
+                continue
+        if ch == "{":
+            depth += 1
+            started = True
+        elif ch == "}":
+            depth -= 1
+            if started and depth == 0:
+                return i + 1
+        elif ch == ";" and not started:
+            return i + 1
+        i += 1
+    return n
+
+
+def _strip_rust_test_blocks(text: str) -> str:
+    """Blank every `#[cfg(test)]` item while preserving 1-based line numbers."""
+    out: list[str] = []
+    i = 0
+    for m in re.finditer(r"#\[cfg\(test\)\]", text):
+        if m.start() < i:
+            continue
+        out.append(text[i : m.start()])
+        end = _scan_rust_item_end(text, m.end())
+        out.append("\n" * text[m.start() : end].count("\n"))
+        i = end
+    out.append(text[i:])
+    return "".join(out)
+
+
+def _extract_rust_fn_body(text: str, fn_name: str) -> str | None:
+    """Return the `{ ... }` body of Rust function `fn_name` without depending on neighboring items."""
+    m = re.search(rf"\bfn\s+{re.escape(fn_name)}\b", text)
+    if not m:
+        return None
+    end = _scan_rust_item_end(text, m.end())
+    return text[m.start() : end]
+
+
 def check_single_writer_state_files(tracked: list[tuple[str, str]]) -> None:
     """Invariant 3: Each runtime state file has a single authoritative writer module."""
     write_re = re.compile(
@@ -295,21 +417,26 @@ def check_single_writer_state_files(tracked: list[tuple[str, str]]) -> None:
     comment_re = re.compile(r"^\s*(?:#|//|--)")
 
     for _mode, rel in tracked:
-        if rel.startswith(("tests/", "docs/")) or rel.endswith((".md", ".age", ".toml", ".json")):
+        if (
+            rel.startswith(("tests/", "docs/"))
+            or rel.endswith((".md", ".age", ".toml", ".json"))
+            or rel in RUST_TEST_ONLY_FILES
+        ):
             continue
         full = ROOT / rel
         if not full.is_file():
             continue
         try:
-            lines = full.read_text(encoding="utf-8").splitlines()
+            text = full.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
+        if rel.endswith(".rs"):
+            text = _strip_rust_test_blocks(text)
+        lines = text.splitlines()
         for fname, allowed_prefixes in STATE_FILE_WRITERS.items():
             if any(rel == pref or rel.startswith(pref) for pref in allowed_prefixes):
                 continue
             for idx, line in enumerate(lines):
-                if rel.endswith(".rs") and line.strip() == "#[cfg(test)]":
-                    break
                 if comment_re.match(line) or fname not in line:
                     continue
                 window = "\n".join(lines[max(0, idx - 2) : min(len(lines), idx + 4)])
@@ -835,21 +962,6 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
             if not expected.is_file():
                 fail(f"machines.{m_name}.docs={docs_path!r} missing encrypted source {expected.relative_to(ROOT)}")
 
-    vps = machines.get("vps", {})
-    if "secrets" in vps.get("bundles", []):
-        fail("machines.vps must never select the 'secrets' bundle")
-    if "vault" in vps.get("bundles", []):
-        fail("machines.vps must never select the 'vault' bundle")
-    for shared_host in ("imrl", "sicc"):
-        if "vault" in machines.get(shared_host, {}).get("bundles", []):
-            fail(f"machines.{shared_host} is a shared host and must never select the personal 'vault' bundle")
-    if vps.get("manageSystem", False):
-        fail("machines.vps must not enable manageSystem")
-    if vps.get("wg", False):
-        fail("machines.vps must not enable wg")
-    if vps.get("alma", False):
-        fail("machines.vps must not enable alma")
-
     # Downloads catalog & bundle references.
     dl_catalog = downloads.get("downloads", {})
     for b_name, b_spec in bundles.items():
@@ -1040,14 +1152,110 @@ def check_markdown_links(tracked: list[tuple[str, str]]) -> None:
                     fail(f"{rel}:{lineno}: broken relative markdown link {raw_target!r}")
 
 
-def check_tui_fleet_independence() -> None:
-    personal = re.compile(r"\b(workstation|laptop|imrl|sicc|vps)\b", re.IGNORECASE)
-    for name in ("ui.rs", "topology.rs"):
-        path = ROOT / "app/src/tui" / name
-        production = path.read_text().split("#[cfg(test)]\nmod tests", 1)[0]
-        match = personal.search(production)
-        if match:
-            raise AssertionError(f"{path}: hardcoded fleet name: {match.group()}")
+def check_personal_fleet_chezmoidata(machines: dict) -> None:
+    """Personal fleet trust boundaries for vps, imrl, and sicc."""
+    vps = machines.get("vps", {})
+    if "secrets" in vps.get("bundles", []):
+        fail("machines.vps must never select the 'secrets' bundle")
+    if "vault" in vps.get("bundles", []):
+        fail("machines.vps must never select the 'vault' bundle")
+    for shared_host in ("imrl", "sicc"):
+        if "vault" in machines.get(shared_host, {}).get("bundles", []):
+            fail(f"machines.{shared_host} is a shared host and must never select the personal 'vault' bundle")
+    if vps.get("manageSystem", False):
+        fail("machines.vps must not enable manageSystem")
+    if vps.get("wg", False):
+        fail("machines.vps must not enable wg")
+    if vps.get("alma", False):
+        fail("machines.vps must not enable alma")
+
+
+def check_shared_code_independence() -> None:
+    """Block new personal host, org, or account names in production Rust and runtime scripts."""
+    sample_rust = (
+        "fn prod() { let _ = '}'; }\n"
+        "#[cfg(test)]\n"
+        "fn helper() { let _ = \"workstation\"; }\n"
+        "fn prod2() { let _ = r#\"ok\"#; }\n"
+        "#[cfg(test)]\n"
+        "mod tests { fn t() { let _ = \"sicc\"; } }\n"
+    )
+    stripped = _strip_rust_test_blocks(sample_rust)
+    assert "workstation" not in stripped and "sicc" not in stripped
+    assert "fn prod()" in stripped and "fn prod2()" in stripped
+    assert len(stripped.splitlines()) == len(sample_rust.splitlines())
+    extracted = _extract_rust_fn_body(sample_rust, "prod2")
+    assert extracted is not None and "r#\"ok\"#" in extracted and "mod tests" not in extracted
+
+    matched_files: set[str] = set()
+    candidates: list[Path] = []
+    for path in sorted(APP_SRC.rglob("*.rs")):
+        rel = path.relative_to(ROOT).as_posix()
+        if rel not in RUST_TEST_ONLY_FILES:
+            candidates.append(path)
+    libexec = ROOT / "dot_local/libexec/dotfiles"
+    if libexec.is_dir():
+        for path in sorted(libexec.rglob("*")):
+            if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
+                continue
+            candidates.append(path)
+
+    for path in candidates:
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if rel.endswith(".rs"):
+            text = _strip_rust_test_blocks(text)
+        match = PERSONAL_NAME_RE.search(text)
+        if not match:
+            continue
+        matched_files.add(rel)
+        if rel not in LEGACY_PERSONAL_FILES:
+            lineno = text[: match.start()].count("\n") + 1
+            fail(
+                f"{rel}:{lineno}: personal host/org name {match.group()!r} in shared code "
+                "(keep shared code free of personal names)"
+            )
+
+    for stale in sorted(LEGACY_PERSONAL_FILES - matched_files):
+        fail(f"{stale}: no longer contains personal names; remove it from LEGACY_PERSONAL_FILES")
+
+
+def check_rust_architecture_invariants() -> None:
+    """Check module boundaries and lock ordering in Rust code without relying on neighbor order."""
+    wg_path = APP_SRC / "wg.rs"
+    wg_prod = _strip_rust_test_blocks(wg_path.read_text(encoding="utf-8"))
+    if "crate::vpn" in wg_prod or 'Some("um")' in wg_prod:
+        fail("app/src/wg.rs must not reference crate::vpn or hardcoded \"um\" profile")
+
+    ensure_body = _extract_rust_fn_body(wg_prod, "cmd_ensure")
+    if ensure_body is None:
+        fail("app/src/wg.rs: could not locate fn cmd_ensure")
+    else:
+        for needle in ("underlay::ready", "underlay::ensure", "FileLock::acquire_blocking"):
+            if needle not in ensure_body:
+                fail(f"app/src/wg.rs: cmd_ensure missing expected step {needle!r}")
+        if all(n in ensure_body for n in ("underlay::ready", "underlay::ensure", "FileLock::acquire_blocking")):
+            if not (
+                ensure_body.index("underlay::ready")
+                < ensure_body.index("underlay::ensure")
+                < ensure_body.index("FileLock::acquire_blocking")
+            ):
+                fail("app/src/wg.rs: cmd_ensure must run underlay::ready and underlay::ensure before FileLock::acquire_blocking")
+
+    net_cli_prod = _strip_rust_test_blocks((APP_SRC / "cli/network.rs").read_text(encoding="utf-8"))
+    mux_body = _extract_rust_fn_body(net_cli_prod, "cmd_mux")
+    if mux_body is None:
+        fail("app/src/cli/network.rs: could not locate fn cmd_mux")
+    elif "current_report" in mux_body or "collect_mux()" not in mux_body:
+        fail("app/src/cli/network.rs: cmd_mux must call collect_mux() and never current_report")
+
+    for path in [
+        *(APP_SRC / "upgrade").rglob("*.rs"),
+        *(APP_SRC / f"{name}.rs" for name in ("vpn", "wg", "alma", "herdr", "network", "host", "keymap", "infra")),
+    ]:
+        rel = path.relative_to(ROOT).as_posix()
+        if "crate::doctor" in _strip_rust_test_blocks(path.read_text(encoding="utf-8")):
+            fail(f"{rel}: domain module must not import crate::doctor")
 
 
 def check_rust_passive_ssh_calls() -> None:
@@ -1099,7 +1307,11 @@ def check_herdr_bin_path_validation(tracked: list[tuple[str, str]]) -> None:
     )
     comment_re = re.compile(r"^\s*(?:#|--|//)")
     for _mode, rel in tracked:
-        if rel.startswith(("tests/", "docs/")) or rel.endswith((".md", ".age")):
+        if (
+            rel.startswith(("tests/", "docs/"))
+            or rel.endswith((".md", ".age"))
+            or rel in RUST_TEST_ONLY_FILES
+        ):
             continue
         path = ROOT / rel
         try:
@@ -1108,10 +1320,10 @@ def check_herdr_bin_path_validation(tracked: list[tuple[str, str]]) -> None:
             continue
         if "HERDR_BIN_PATH" not in text:
             continue
+        if rel.endswith(".rs"):
+            text = _strip_rust_test_blocks(text)
         lines = text.splitlines()
         for idx, line in enumerate(lines):
-            if rel.endswith(".rs") and line.strip() == "#[cfg(test)]":
-                break
             if comment_re.match(line) or not read_re.search(line):
                 continue
             if blind_re.search(line):
@@ -1190,27 +1402,16 @@ def check_herdr_passive_reads(tracked: list[tuple[str, str]]) -> None:
                 )
 
 
-def main() -> int:
-    tracked = tracked_files_with_modes()
-    wg = (ROOT / "app/src/wg.rs").read_text()
-    assert "crate::vpn" not in wg and 'Some("um")' not in wg
-    ensure = wg.split("fn cmd_ensure()", 1)[1].split("pub fn set_wg_inline", 1)[0]
-    lock = ensure.index("FileLock::acquire_blocking")
-    assert ensure.index("underlay::ready") < ensure.index("underlay::ensure") < lock
-    mux = (ROOT / "app/src/cli/network.rs").read_text().split("fn cmd_mux(", 1)[1].split("pub fn cmd_network", 1)[0]
-    assert "current_report" not in mux and "collect_mux()" in mux
-    policy = effective_policy(ROOT)
-    src = ROOT / "app/src"
-    for path in [*(src / "upgrade").rglob("*.rs"), *(
-        src / f"{name}.rs" for name in ("vpn", "wg", "alma", "herdr", "network", "host", "keymap", "infra")
-    )]:
-        assert "crate::doctor" not in path.read_text(), path
-    machines = tomllib.loads((ROOT / ".chezmoidata/machines.toml").read_text(encoding="utf-8"))["machines"]
-    tools = tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text(encoding="utf-8"))
-    downloads = tomllib.loads((ROOT / ".chezmoidata/downloads.toml").read_text(encoding="utf-8"))
-    mise_catalog = tomllib.loads((ROOT / ".chezmoidata/mise.toml").read_text(encoding="utf-8")).get("mise", {})
-    vpns = tomllib.loads((ROOT / ".chezmoidata/vpns.toml").read_text(encoding="utf-8")).get("vpns", {})
-
+def run_generic_invariants(
+    tracked: list[tuple[str, str]],
+    policy: dict,
+    machines: dict,
+    tools: dict,
+    downloads: dict,
+    mise_catalog: dict,
+    vpns: dict,
+) -> None:
+    """Checks that apply to any valid dotfiles source tree and the shared engine."""
     check_no_nested_chezmoidata()
     check_chezmoi_naming_and_scripts(tracked)
     check_chezmoiscripts_surface()
@@ -1220,10 +1421,9 @@ def main() -> int:
     check_encrypted_files_and_policy(tracked, policy)
     check_config_jail_classification(tracked, policy)
     check_system_invariants(tracked, machines, tools["bundles"])
-    check_systemd_unit_compatibility(tracked, machines)
-    check_laptop_sshd_loopback_policy()
+    check_rust_architecture_invariants()
     check_rust_remote_shell_snippets()
-    check_tui_fleet_independence()
+    check_shared_code_independence()
     check_rust_passive_ssh_calls()
     check_herdr_bin_path_validation(tracked)
     check_herdr_passive_reads(tracked)
@@ -1231,6 +1431,26 @@ def main() -> int:
     check_chezmoidata_invariants(machines, tools, downloads, vpns)
     check_skills_and_agent_links()
     check_markdown_links(tracked)
+
+
+def run_personal_fleet_invariants(tracked: list[tuple[str, str]], machines: dict) -> None:
+    """Regression checks specific to the maintainer's personal fleet."""
+    check_systemd_unit_compatibility(tracked, machines)
+    check_laptop_sshd_loopback_policy()
+    check_personal_fleet_chezmoidata(machines)
+
+
+def main() -> int:
+    tracked = tracked_files_with_modes()
+    policy = effective_policy(ROOT)
+    machines = tomllib.loads((ROOT / ".chezmoidata/machines.toml").read_text(encoding="utf-8"))["machines"]
+    tools = tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text(encoding="utf-8"))
+    downloads = tomllib.loads((ROOT / ".chezmoidata/downloads.toml").read_text(encoding="utf-8"))
+    mise_catalog = tomllib.loads((ROOT / ".chezmoidata/mise.toml").read_text(encoding="utf-8")).get("mise", {})
+    vpns = tomllib.loads((ROOT / ".chezmoidata/vpns.toml").read_text(encoding="utf-8")).get("vpns", {})
+
+    run_generic_invariants(tracked, policy, machines, tools, downloads, mise_catalog, vpns)
+    run_personal_fleet_invariants(tracked, machines)
 
     if ERRORS:
         for err in ERRORS:

@@ -27,12 +27,24 @@ dir = "app"
 run = "cargo test --locked"
 
 [tasks."app:check"]
-description = "Run Clippy and dotfiles unit tests"
+description = "Run Clippy, dotfiles unit tests, and empty-HOME TUI tests"
 dir = "app"
 run = """
 set -eu
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+tmp_home=$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-tui-test-XXXXXX")
+trap 'rm -rf "$tmp_home"' EXIT
+HOME="$tmp_home" \
+    XDG_CONFIG_HOME="$tmp_home/.config" \
+    XDG_STATE_HOME="$tmp_home/.local/state" \
+    XDG_DATA_HOME="$tmp_home/.local/share" \
+    XDG_CACHE_HOME="$tmp_home/.cache" \
+    CARGO_HOME="$cargo_home" \
+    RUSTUP_HOME="$rustup_home" \
+    cargo test --locked tui::
 """
 
 [tasks."app:build"]
@@ -54,9 +66,9 @@ description = "Run all pre-commit hooks and the full offline repository test sui
 run = """
 set -eu
 pre-commit run --all-files
-if [ -z "${DOTFILES_APP_BIN:-}" ]; then
+if [ "${DOTFILES_USE_EXTERNAL_APP_BIN:-0}" != "1" ] || [ -z "${DOTFILES_APP_BIN:-}" ]; then
     cargo build --locked --manifest-path app/Cargo.toml
-    export DOTFILES_APP_BIN="${CARGO_TARGET_DIR:-app/target}/debug/dotfiles"
+    export DOTFILES_APP_BIN="${CARGO_TARGET_DIR:-$PWD/app/target}/debug/dotfiles"
 fi
 python3 -m unittest discover -s tests -v
 """

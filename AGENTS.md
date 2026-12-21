@@ -7,4 +7,4 @@
 - Keep shared code, runtime scripts, and templates free of new personal host names, organization names, private paths, or assumptions that `app/` or encrypted files exist in every source tree.
 - Keep security fail-closed (never bypass sandboxing, privacy masking, upgrade locks, or prune allowlists) and optional features fail-open (missing `sudo`, desktop, credentials, or add-ons must not block basic setup).
 - Do not bump versions, tag, or publish a release unless explicitly asked.
-- Verify changes with `mise run app:check` and `unset DOTFILES_APP_BIN && mise run check`.
+- Verify changes with `mise run app:check` and `mise run check`.

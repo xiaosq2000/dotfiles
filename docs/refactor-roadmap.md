@@ -213,31 +213,27 @@ user scenario.
 
 ## Test harness updates
 
-Keep checks automatic rather than relying on manual commands or prose reminders:
+Already in place:
 
-1. **Always test the local build (`mise run check`)**: build and use the current
-   checkout binary by default instead of picking up an ambient `DOTFILES_APP_BIN`
-   unless an explicit override flag is set.
-2. **Isolate `HOME` and XDG in `mise run app:check` and CI**: run `tui::` tests
-   with an empty temporary `HOME` and isolated `XDG_*` paths (keeping Cargo and
-   Rustup caches) automatically.
-3. **Broaden personal-name checks with a shrinking exception list**: extend the
-   fleet-name check in [check_repo_invariants.py](../tests/check_repo_invariants.py)
-   across `app/src/` and `dot_local/libexec/dotfiles/reconcile/`, listing only
-   known legacy files (`vpn.rs`, `host.rs`, `keymap.rs`, `adapters.rs`,
-   `secrets.py`). Block personal host or organization names in all other files,
-   and remove entries from the list as they are cleaned up or moved out.
-4. **Separate generic checks from personal fleet checks**: keep existing
-   assertions for personal hosts as regression coverage, and add a dual-profile
-   check (clean sample source + representative existing profile, including a
-   rootless server case) in M1.
-5. **Keep passive SSH and release checks aligned**: extend the passive SSH check
-   in [check_repo_invariants.py](../tests/check_repo_invariants.py) to require
-   `DOTFILES_PASSIVE_PROBE=1` alongside `DOTFILES_VPN_AUTO=0`, and test the
-   unpacked release archive outside the checkout in M4.
+- `mise run check` always builds and tests the local checkout binary unless
+  `DOTFILES_USE_EXTERNAL_APP_BIN=1` and `DOTFILES_APP_BIN` are both set.
+- `mise run app:check` and CI run `tui::` tests with an empty temporary `HOME`
+  and isolated `XDG_*` paths automatically.
+- [check_repo_invariants.py](../tests/check_repo_invariants.py) checks all
+  production code under `app/src/` and `dot_local/libexec/dotfiles/` against
+  personal host or organization names with an explicit list of legacy files
+  that shrinks as items are cleaned up or moved out, and groups generic checks
+  separately from personal fleet checks.
 
-Land items 1–3 right before or at the start of M1; land items 4 and 5 with M1
-and M4.
+Remaining harness work for M1 and M4:
+
+1. **Dual-profile check (M1)**: add a test entry that runs the same binary
+   against the assembled clean sample source (including a rootless server case)
+   and a representative existing profile.
+2. **Passive SSH and unpacked release checks (M4)**: extend the passive SSH
+   check in [check_repo_invariants.py](../tests/check_repo_invariants.py) to
+   require `DOTFILES_PASSIVE_PROBE=1` alongside `DOTFILES_VPN_AUTO=0`, and test
+   the unpacked release archive outside this checkout.
 
 ## After the four demonstrations
 
@@ -260,12 +256,8 @@ profile, checks and any skipped live tests. Keep personal outputs out of PRs.
 
 ```sh
 mise run app:check
-unset DOTFILES_APP_BIN
 mise run check
 ```
 
-Until `mise run app:check` isolates `HOME` automatically, also run TUI tests
-with an empty temporary home and isolated XDG directories while keeping Cargo
-and Rust toolchain caches available. Run the milestone-specific fixtures above
-as they land. Repository checks alone do not prove that a clean install or a
-live migration works.
+Run the milestone-specific fixtures above as they land. Repository checks alone
+do not prove that a clean install or a live migration works.

@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from policy_data import effective_policy
+from shell_extract import extract_shell_function, extract_shell_if_block
 
 ROOT = Path(__file__).resolve().parents[1]
 JAIL = ROOT / "dot_local/libexec/dotfiles/executable_agent-jail"
@@ -545,14 +546,17 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     bashrc_text = (ROOT / "dot_bashrc").read_text(encoding="utf-8")
     assert "codex()" in zshrc_text and "codex()" in bashrc_text
 
-    # Extract the agent-jail wrapper blocks and run them in real bash and zsh.
-    zsh_block_start = zshrc_text.index("unjail()")
-    zsh_block_end = zshrc_text.index("\nsetup_texlive()", zsh_block_start)
-    zsh_block = zshrc_text[zsh_block_start:zsh_block_end]
-
-    bash_block_start = bashrc_text.index("unjail()")
-    bash_block_end = bashrc_text.index("\n# Proxy client", bash_block_start)
-    bash_block = bashrc_text[bash_block_start:bash_block_end]
+    # Extract `unjail` and the agent-jail wrapper block by shell structure rather than neighbor comments.
+    zsh_block = (
+        extract_shell_function(zshrc_text, "unjail")
+        + "\n"
+        + extract_shell_if_block(zshrc_text, 'if [[ -x "${HOME}/.local/libexec/dotfiles/agent-jail" ]]; then')
+    )
+    bash_block = (
+        extract_shell_function(bashrc_text, "unjail")
+        + "\n"
+        + extract_shell_if_block(bashrc_text, 'if [ -x "$HOME/.local/libexec/dotfiles/agent-jail" ]; then')
+    )
 
     shell_env = {**env, "PATH": f"{shell_stub_bin}:{env.get('PATH', '')}"}
     for shell_bin, has_def, block in (
