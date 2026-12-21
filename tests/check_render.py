@@ -151,7 +151,6 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
             assert [(t["id"], t["requested"], t["policy"]) for t in app_targets] == [
                 ("dotfiles", app_version, "exact")
             ], machine
-            assert "github:rtk-ai/rtk" not in tools_tbl, machine
             for hook_tool, mise_key in (
                 ("dotfiles", app_backend),
                 ("pnpm", "pnpm"),

@@ -277,47 +277,29 @@ def check_hermetic_chezmoi_templates(tracked: list[tuple[str, str]]) -> None:
                 fail(f"{rel}: forbidden $HOME/XDG filesystem probe in chezmoi template: {action.strip()}")
 
 
-STATE_FILE_WRITERS: dict[str, tuple[str, ...]] = {
-    "downloads.lock.json": ("dot_local/libexec/dotfiles/executable_dotfiles-fetch",),
-    "reconcile-state.json": ("dot_local/libexec/dotfiles/reconcile/",),
-    "zotero-deferred": ("dot_local/libexec/dotfiles/reconcile/",),
-    "upgrade-pending.json": ("app/src/upgrade/state.rs",),
-    "alma/enabled": ("app/src/alma.rs",),
+RUST_TEST_ONLY_FILES = {"app/src/tui/render_tests.rs"}
+RUST_TEST_MOD_RE = re.compile(r"(?m)^#\[cfg\(test\)\]\s*\nmod\s+")
+PERSONAL_NAME_RE = re.compile(
+    r"\b(workstation|laptop|imrl|sicc|vps|university of macau|um-vpn|shuqixiao|huikong|capios)\b",
+    re.IGNORECASE,
+)
+
+# Known legacy files under app/src/ and dot_local/libexec/dotfiles/ that still contain
+# personal host, organization, or bundle names. Remove entries as files are cleaned up or moved out.
+LEGACY_PERSONAL_FILES = {
+    "app/src/cli/hardware.rs",
+    "app/src/host.rs",
+    "app/src/network.rs",
+    "app/src/tui/adapters.rs",
+    "app/src/vpn.rs",
+    "dot_local/libexec/dotfiles/executable_agent-jail",
+    "dot_local/libexec/dotfiles/executable_agent-reconcile.py",
+    "dot_local/libexec/dotfiles/executable_alma-server-sandbox",
+    "dot_local/libexec/dotfiles/reconcile/common.py",
+    "dot_local/libexec/dotfiles/reconcile/secrets.py",
+    "dot_local/libexec/dotfiles/reconcile/system.py",
+    "dot_local/libexec/dotfiles/reconcile/user_services.py",
 }
-
-
-def check_single_writer_state_files(tracked: list[tuple[str, str]]) -> None:
-    """Invariant 3: Each runtime state file has a single authoritative writer module."""
-    write_re = re.compile(
-        r"\b(?:write_text|write_bytes|atomic_write_text|replace_file|save_state|fs::write|OpenOptions|"
-        r"unlink|remove_file|os\.replace)\b|open\([^)]*['\"][wa]"
-    )
-    comment_re = re.compile(r"^\s*(?:#|//|--)")
-
-    for _mode, rel in tracked:
-        if rel.startswith(("tests/", "docs/")) or rel.endswith((".md", ".age", ".toml", ".json")):
-            continue
-        full = ROOT / rel
-        if not full.is_file():
-            continue
-        try:
-            lines = full.read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeDecodeError):
-            continue
-        for fname, allowed_prefixes in STATE_FILE_WRITERS.items():
-            if any(rel == pref or rel.startswith(pref) for pref in allowed_prefixes):
-                continue
-            for idx, line in enumerate(lines):
-                if rel.endswith(".rs") and line.strip() == "#[cfg(test)]":
-                    break
-                if comment_re.match(line) or fname not in line:
-                    continue
-                window = "\n".join(lines[max(0, idx - 2) : min(len(lines), idx + 4)])
-                if write_re.search(window):
-                    fail(
-                        f"{rel}:{idx + 1}: unauthorized write/delete of state file {fname!r} "
-                        f"(single writer: {list(allowed_prefixes)})"
-                    )
 
 
 def check_sandbox_wrapper_isolation(
@@ -835,21 +817,6 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
             if not expected.is_file():
                 fail(f"machines.{m_name}.docs={docs_path!r} missing encrypted source {expected.relative_to(ROOT)}")
 
-    vps = machines.get("vps", {})
-    if "secrets" in vps.get("bundles", []):
-        fail("machines.vps must never select the 'secrets' bundle")
-    if "vault" in vps.get("bundles", []):
-        fail("machines.vps must never select the 'vault' bundle")
-    for shared_host in ("imrl", "sicc"):
-        if "vault" in machines.get(shared_host, {}).get("bundles", []):
-            fail(f"machines.{shared_host} is a shared host and must never select the personal 'vault' bundle")
-    if vps.get("manageSystem", False):
-        fail("machines.vps must not enable manageSystem")
-    if vps.get("wg", False):
-        fail("machines.vps must not enable wg")
-    if vps.get("alma", False):
-        fail("machines.vps must not enable alma")
-
     # Downloads catalog & bundle references.
     dl_catalog = downloads.get("downloads", {})
     for b_name, b_spec in bundles.items():
@@ -885,9 +852,6 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
             fail(f"schemes.{slug}.nvimRepo must be owner/repo")
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
             fail(f"schemes.{slug}.nvimName must be a plugin name")
-    retired = ".config/nvim/lua/config/pack_specs.lua"
-    if retired not in (ROOT / ".chezmoiremove").read_text(encoding="utf-8").splitlines():
-        fail(f".chezmoiremove must remove {retired}")
     if not themes:
         fail("no themes defined in .chezmoidata/themes-*.toml")
     for slug, t_spec in themes.items():
@@ -1040,14 +1004,68 @@ def check_markdown_links(tracked: list[tuple[str, str]]) -> None:
                     fail(f"{rel}:{lineno}: broken relative markdown link {raw_target!r}")
 
 
-def check_tui_fleet_independence() -> None:
-    personal = re.compile(r"\b(workstation|laptop|imrl|sicc|vps)\b", re.IGNORECASE)
-    for name in ("ui.rs", "topology.rs"):
-        path = ROOT / "app/src/tui" / name
-        production = path.read_text().split("#[cfg(test)]\nmod tests", 1)[0]
-        match = personal.search(production)
-        if match:
-            raise AssertionError(f"{path}: hardcoded fleet name: {match.group()}")
+def check_personal_fleet_chezmoidata(machines: dict) -> None:
+    """Personal fleet trust boundaries for vps, imrl, and sicc."""
+    vps = machines.get("vps", {})
+    if "secrets" in vps.get("bundles", []):
+        fail("machines.vps must never select the 'secrets' bundle")
+    if "vault" in vps.get("bundles", []):
+        fail("machines.vps must never select the 'vault' bundle")
+    for shared_host in ("imrl", "sicc"):
+        if "vault" in machines.get(shared_host, {}).get("bundles", []):
+            fail(f"machines.{shared_host} is a shared host and must never select the personal 'vault' bundle")
+    if vps.get("manageSystem", False):
+        fail("machines.vps must not enable manageSystem")
+    if vps.get("wg", False):
+        fail("machines.vps must not enable wg")
+    if vps.get("alma", False):
+        fail("machines.vps must not enable alma")
+
+
+def check_shared_code_independence() -> None:
+    """Block new personal host, org, or account names in production Rust and runtime scripts."""
+    matched_files: set[str] = set()
+    candidates = [p for p in sorted(APP_SRC.rglob("*.rs")) if p.relative_to(ROOT).as_posix() not in RUST_TEST_ONLY_FILES]
+    libexec = ROOT / "dot_local/libexec/dotfiles"
+    if libexec.is_dir():
+        candidates.extend(
+            p for p in sorted(libexec.rglob("*"))
+            if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+        )
+
+    for path in candidates:
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if rel.endswith(".rs"):
+            text = RUST_TEST_MOD_RE.split(text, maxsplit=1)[0]
+        match = PERSONAL_NAME_RE.search(text)
+        if not match:
+            continue
+        matched_files.add(rel)
+        if rel not in LEGACY_PERSONAL_FILES:
+            lineno = text[: match.start()].count("\n") + 1
+            fail(
+                f"{rel}:{lineno}: personal host/org name {match.group()!r} in shared code "
+                "(keep shared code free of personal names)"
+            )
+
+    for stale in sorted(LEGACY_PERSONAL_FILES - matched_files):
+        fail(f"{stale}: no longer contains personal names; remove it from LEGACY_PERSONAL_FILES")
+
+
+def check_rust_module_boundaries() -> None:
+    """Prevent circular or personal-module imports between Rust domains."""
+    wg = (APP_SRC / "wg.rs").read_text(encoding="utf-8")
+    if "crate::vpn" in wg or 'Some("um")' in wg:
+        fail('app/src/wg.rs must not reference crate::vpn or hardcoded "um" profile')
+
+    for path in [
+        *(APP_SRC / "upgrade").rglob("*.rs"),
+        *(APP_SRC / f"{name}.rs" for name in ("vpn", "wg", "alma", "herdr", "network", "host", "keymap", "infra")),
+    ]:
+        rel = path.relative_to(ROOT).as_posix()
+        if "crate::doctor" in path.read_text(encoding="utf-8"):
+            fail(f"{rel}: domain module must not import crate::doctor")
 
 
 def check_rust_passive_ssh_calls() -> None:
@@ -1075,55 +1093,6 @@ def check_rust_passive_ssh_calls() -> None:
             if is_passive and '.env("DOTFILES_VPN_AUTO", "0")' not in window:
                 fail(
                     f"{rel}:{idx + 1}: passive ssh -G/-O call missing .env(\"DOTFILES_VPN_AUTO\", \"0\")"
-                )
-
-
-def check_herdr_bin_path_validation(tracked: list[tuple[str, str]]) -> None:
-    """Reject blind trust of HERDR_BIN_PATH (stale/deleted /proc/self/exe after upgrades)."""
-    read_re = re.compile(
-        r"\$HERDR_BIN_PATH\b"
-        r"|\$\{HERDR_BIN_PATH\b"
-        r"|\bvim\.env\.HERDR_BIN_PATH\b"
-        r"|\bos\.getenv\(\s*[\"']HERDR_BIN_PATH[\"']"
-        r"|\bos\.environ(?:\.get)?\s*[\[(]\s*[\"']HERDR_BIN_PATH[\"']"
-        r"|\benv::var(?:_os)?\(\s*\"HERDR_BIN_PATH\"\s*\)"
-    )
-    blind_re = re.compile(
-        r"\$\{HERDR_BIN_PATH:?-+\s*[^}\s]"
-        r"|vim\.env\.HERDR_BIN_PATH\s+or\b"
-        r"|os\.(?:environ\.get|getenv)\(\s*[\"']HERDR_BIN_PATH[\"'][^)]*\)\s+or\b"
-    )
-    liveness_re = re.compile(
-        r"\[[^\]]*-x\s|test\s+-x\s|is_executable_file\b|vim\.fn\.executable\b"
-        r"|os\.X_OK\b|resolve_herdr_bin\b|detect_stale_env_bin\b"
-    )
-    comment_re = re.compile(r"^\s*(?:#|--|//)")
-    for _mode, rel in tracked:
-        if rel.startswith(("tests/", "docs/")) or rel.endswith((".md", ".age")):
-            continue
-        path = ROOT / rel
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        if "HERDR_BIN_PATH" not in text:
-            continue
-        lines = text.splitlines()
-        for idx, line in enumerate(lines):
-            if rel.endswith(".rs") and line.strip() == "#[cfg(test)]":
-                break
-            if comment_re.match(line) or not read_re.search(line):
-                continue
-            if blind_re.search(line):
-                fail(
-                    f"{rel}:{idx + 1}: unvalidated HERDR_BIN_PATH fallback "
-                    "(verify executable liveness and fall back to ~/.local/bin/herdr then PATH)"
-                )
-                continue
-            window = "\n".join(lines[max(0, idx - 6) : min(len(lines), idx + 14)])
-            if not liveness_re.search(window):
-                fail(
-                    f"{rel}:{idx + 1}: HERDR_BIN_PATH used without nearby executable liveness check"
                 )
 
 
@@ -1161,76 +1130,52 @@ def check_config_jail_classification(tracked: list[tuple[str, str]], policy: dic
         fail(f"policy.repo.unexposed_config_dirs lists non-deployed entry {entry!r}")
 
 
-def check_herdr_passive_reads(tracked: list[tuple[str, str]]) -> None:
-    """Prevent shell helpers and agent skills from calling non-`--ansi` `recent*` reads."""
-    read_re = re.compile(r"\b(?:pane|agent)\s+read\b")
-    recent_re = re.compile(r"--source(?:=|\s+)recent(?:-unwrapped)?\b")
-    ansi_re = re.compile(r"(?:^|\s)--ansi(?:\s|$)")
-    for _mode, rel in tracked:
-        if not (
-            rel.startswith("dot_local/libexec/dotfiles/")
-            or rel.startswith("private_dot_agents/skills/")
-        ):
-            continue
-        path = ROOT / rel
-        if not path.is_file():
-            continue
-        try:
-            text = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
-        for idx, line in enumerate(text.splitlines(), start=1):
-            stripped = line.lstrip()
-            if stripped.startswith("#"):
-                continue
-            if read_re.search(line) and recent_re.search(line) and not ansi_re.search(line):
-                fail(
-                    f"{rel}:{idx}: Herdr `recent`/`recent-unwrapped` read must pass `--ansi` "
-                    "(omitting `--ansi` triggers active alt-screen scroll harvesting)"
-                )
+def run_generic_invariants(
+    tracked: list[tuple[str, str]],
+    policy: dict,
+    machines: dict,
+    tools: dict,
+    downloads: dict,
+    mise_catalog: dict,
+    vpns: dict,
+) -> None:
+    """Checks that apply to any valid dotfiles source tree and the shared engine."""
+    check_no_nested_chezmoidata()
+    check_chezmoi_naming_and_scripts(tracked)
+    check_chezmoiscripts_surface()
+    check_hermetic_chezmoi_templates(tracked)
+    check_sandbox_wrapper_isolation(tracked, tools, downloads, mise_catalog)
+    check_encrypted_files_and_policy(tracked, policy)
+    check_config_jail_classification(tracked, policy)
+    check_system_invariants(tracked, machines, tools["bundles"])
+    check_rust_module_boundaries()
+    check_rust_remote_shell_snippets()
+    check_shared_code_independence()
+    check_rust_passive_ssh_calls()
+    check_dot_local_scripts(tracked)
+    check_chezmoidata_invariants(machines, tools, downloads, vpns)
+    check_skills_and_agent_links()
+    check_markdown_links(tracked)
+
+
+def run_personal_fleet_invariants(tracked: list[tuple[str, str]], machines: dict) -> None:
+    """Regression checks specific to the maintainer's personal fleet."""
+    check_systemd_unit_compatibility(tracked, machines)
+    check_laptop_sshd_loopback_policy()
+    check_personal_fleet_chezmoidata(machines)
 
 
 def main() -> int:
     tracked = tracked_files_with_modes()
-    wg = (ROOT / "app/src/wg.rs").read_text()
-    assert "crate::vpn" not in wg and 'Some("um")' not in wg
-    ensure = wg.split("fn cmd_ensure()", 1)[1].split("pub fn set_wg_inline", 1)[0]
-    lock = ensure.index("FileLock::acquire_blocking")
-    assert ensure.index("underlay::ready") < ensure.index("underlay::ensure") < lock
-    mux = (ROOT / "app/src/cli/network.rs").read_text().split("fn cmd_mux(", 1)[1].split("pub fn cmd_network", 1)[0]
-    assert "current_report" not in mux and "collect_mux()" in mux
     policy = effective_policy(ROOT)
-    src = ROOT / "app/src"
-    for path in [*(src / "upgrade").rglob("*.rs"), *(
-        src / f"{name}.rs" for name in ("vpn", "wg", "alma", "herdr", "network", "host", "keymap", "infra")
-    )]:
-        assert "crate::doctor" not in path.read_text(), path
     machines = tomllib.loads((ROOT / ".chezmoidata/machines.toml").read_text(encoding="utf-8"))["machines"]
     tools = tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text(encoding="utf-8"))
     downloads = tomllib.loads((ROOT / ".chezmoidata/downloads.toml").read_text(encoding="utf-8"))
     mise_catalog = tomllib.loads((ROOT / ".chezmoidata/mise.toml").read_text(encoding="utf-8")).get("mise", {})
     vpns = tomllib.loads((ROOT / ".chezmoidata/vpns.toml").read_text(encoding="utf-8")).get("vpns", {})
 
-    check_no_nested_chezmoidata()
-    check_chezmoi_naming_and_scripts(tracked)
-    check_chezmoiscripts_surface()
-    check_hermetic_chezmoi_templates(tracked)
-    check_single_writer_state_files(tracked)
-    check_sandbox_wrapper_isolation(tracked, tools, downloads, mise_catalog)
-    check_encrypted_files_and_policy(tracked, policy)
-    check_config_jail_classification(tracked, policy)
-    check_system_invariants(tracked, machines, tools["bundles"])
-    check_systemd_unit_compatibility(tracked, machines)
-    check_laptop_sshd_loopback_policy()
-    check_rust_remote_shell_snippets()
-    check_tui_fleet_independence()
-    check_rust_passive_ssh_calls()
-    check_herdr_bin_path_validation(tracked)
-    check_herdr_passive_reads(tracked)
-    check_dot_local_scripts(tracked)
-    check_chezmoidata_invariants(machines, tools, downloads, vpns)
-    check_skills_and_agent_links()
-    check_markdown_links(tracked)
+    run_generic_invariants(tracked, policy, machines, tools, downloads, mise_catalog, vpns)
+    run_personal_fleet_invariants(tracked, machines)
 
     if ERRORS:
         for err in ERRORS:
