@@ -15,12 +15,17 @@ import shutil
 import subprocess
 import tempfile
 
-from shell_extract import extract_shell_function, extract_shell_if_block, selftest as selftest_shell_extract
-
 ROOT = Path(__file__).resolve().parents[1]
 ENV_SH = ROOT / "private_dot_config/dotfiles/env.sh"
 ZSHENV = ROOT / "dot_zshenv"
 ZSHRC = ROOT / "dot_zshrc"
+
+
+def _top_block(text: str, start_line: str, end_line: str) -> str:
+    """Slice a column-0 shell block from `start_line` through `end_line`."""
+    start = text.index(f"\n{start_line}\n") + 1
+    end = text.index(f"\n{end_line}\n", start) + len(end_line) + 2
+    return text[start:end]
 
 
 def check_env_sh() -> None:
@@ -151,7 +156,7 @@ def check_zshrc_invariants() -> None:
     #    - Falls back to `command ssh` when stdin or stdout is not a terminal.
     assert not re.search(r"^\s*alias\s+ssh=", text, re.MULTILINE), "ssh must be a function, never an alias"
 
-    kitty_block = extract_shell_if_block(text, 'if [ "$TERM" = "xterm-kitty" ] && has kitten; then')
+    kitty_block = _top_block(text, 'if [ "$TERM" = "xterm-kitty" ] && has kitten; then', "fi")
 
     with tempfile.TemporaryDirectory(prefix="dotfiles-kittyssh-") as tmp:
         stub_bin = Path(tmp) / "bin"
@@ -221,7 +226,7 @@ def check_zshrc_invariants() -> None:
 
         # Case D: Inside Herdr (HERDR_ENV=1), fzf Ctrl-Y must emit OSC 52 even when
         # DISPLAY / WAYLAND_DISPLAY / KITTY_WINDOW_ID are present on a desktop host.
-        fzf_block = extract_shell_function(text, "setup_fzf")
+        fzf_block = _top_block(text, "setup_fzf() {", "}")
         fzf_stub = stub_bin / "fzf"
         fzf_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         fzf_stub.chmod(0o755)
@@ -242,7 +247,7 @@ def check_zshrc_invariants() -> None:
     #      directory (e.g. from herdr/tmux/nvim shims), `dotfiles sync --update && dotfiles ...`
     #      must immediately invoke the updated `global` binary in the same `&&` chain.
     #    - Explicit PATH overrides outside `mise/installs/...` must still win.
-    dotfiles_fn = extract_shell_function(text, "dotfiles")
+    dotfiles_fn = _top_block(text, "dotfiles() {", "}")
 
     with tempfile.TemporaryDirectory(prefix="dotfiles-selfupgrade-") as tmp:
         root = Path(tmp)
@@ -377,7 +382,7 @@ def check_mosh_wrapper_invariants() -> None:
         )
         stub_mosh.chmod(0o755)
         zshrc_text = (ROOT / "dot_zshrc").read_text(encoding="utf-8")
-        snippet = extract_shell_if_block(zshrc_text, "if has mosh; then")
+        snippet = _top_block(zshrc_text, "if has mosh; then", "fi")
 
         config = Path(td) / "config"
         (config / "dotfiles").mkdir(parents=True)
@@ -435,7 +440,6 @@ def check_mosh_wrapper_invariants() -> None:
 
 
 def main() -> int:
-    selftest_shell_extract()
     check_env_sh()
     check_zshenv_non_interactive_silent()
     check_zshrc_invariants()

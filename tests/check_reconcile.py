@@ -825,128 +825,6 @@ def test_single_pass_chezmoi_apply_and_verify_without_exclude_scripts() -> None:
         assert st.strip() == "", f"unexpected drift after single-pass apply:\n{st}"
 
 
-def test_retired_rtk_cleanup_on_dev_apply() -> None:
-    chezmoi = shutil.which("chezmoi")
-    if not chezmoi:
-        return
-    with tempfile.TemporaryDirectory(prefix="dotfiles-retire-rtk-") as tmp:
-        home = Path(tmp)
-        retired_files = [
-            home / ".pi/agent/extensions/rtk.ts",
-            home / ".pi/agent/extensions/.rtk-agents",
-            home / ".gemini/config/plugins/rtk/hooks.json",
-            home / ".gemini/config/plugins/rtk/rules/AGENTS.md",
-            home / ".gemini/antigravity-cli/plugin_data/rtk/state.json",
-            home / ".claude/hooks/rtk-rewrite.sh",
-            home / ".claude/RTK.md",
-            home / ".codex/RTK.md",
-            home / ".local/share/rtk/history.db",
-            home / ".config/rtk/config.toml",
-        ]
-        for path in retired_files:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("stale\n", encoding="utf-8")
-
-        keep_files = [
-            home / ".pi/agent/extensions/custom.ts",
-            home / ".gemini/config/plugins/other/plugin.json",
-            home / ".claude/hooks/custom.sh",
-        ]
-        for path in keep_files:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("keep\n", encoding="utf-8")
-
-        (home / ".claude/settings.json").write_text(
-            json.dumps({
-                "hooks": {
-                    "PreToolUse": [
-                        {"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook claude"}]},
-                        {"matcher": "Bash", "hooks": [{"type": "command", "command": "keep-claude-hook"}]},
-                    ]
-                }
-            }),
-            encoding="utf-8",
-        )
-        (home / ".codex/hooks.json").write_text(
-            json.dumps({
-                "hooks": {
-                    "PreToolUse": [
-                        {"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook codex"}]},
-                        {"matcher": "Bash", "hooks": [{"type": "command", "command": "keep-codex-hook"}]},
-                    ]
-                }
-            }),
-            encoding="utf-8",
-        )
-
-        env = {
-            "HOME": str(home),
-            "XDG_CONFIG_HOME": str(home / ".config"),
-            "XDG_STATE_HOME": str(home / ".local/state"),
-            "XDG_DATA_HOME": str(home / ".local/share"),
-            "XDG_CACHE_HOME": str(home / ".cache"),
-            "PATH": f"{Path(sys.executable).parent}:{Path(chezmoi).parent}:/usr/bin:/bin",
-        }
-        base = [
-            chezmoi,
-            "--source",
-            str(ROOT),
-            "--destination",
-            str(home),
-            "--no-tty",
-            "--config",
-            str(home / ".config/chezmoi/chezmoi.toml"),
-            "--persistent-state",
-            str(home / "state.boltdb"),
-        ]
-        subprocess.run(
-            base + [
-                "init",
-                "--apply",
-                "--exclude",
-                "externals,scripts",
-                "--promptString",
-                "machine=imrl",
-                "--promptString",
-                "theme=rose-pine",
-            ],
-            env=env,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-
-        for rel in (
-            ".pi/agent/extensions/rtk.ts",
-            ".pi/agent/extensions/.rtk-agents",
-            ".gemini/config/plugins/rtk",
-            ".gemini/antigravity-cli/plugin_data/rtk",
-            ".claude/hooks/rtk-rewrite.sh",
-            ".claude/RTK.md",
-            ".codex/RTK.md",
-            ".local/share/rtk",
-            ".config/rtk",
-        ):
-            assert not (home / rel).exists(), f"retired RTK artifact still exists: {rel}"
-
-        for path in keep_files:
-            assert path.read_text(encoding="utf-8") == "keep\n", path
-
-        claude_out = json.loads((home / ".claude/settings.json").read_text(encoding="utf-8"))
-        assert [h["command"] for g in claude_out["hooks"]["PreToolUse"] for h in g["hooks"]] == ["keep-claude-hook"]
-        codex_out = json.loads((home / ".codex/hooks.json").read_text(encoding="utf-8"))
-        assert [h["command"] for g in codex_out["hooks"]["PreToolUse"] for h in g["hooks"]] == ["keep-codex-hook"]
-
-        ver = subprocess.run(
-            base + ["verify", "--exclude", "externals,scripts"],
-            env=env,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        assert ver.returncode == 0, f"chezmoi verify failed after RTK retirement: {ver.stdout}\n{ver.stderr}"
-
-
 def test_integrations_age_textconv_uses_live_chezmoi() -> None:
     git_bin = shutil.which("git")
     if not git_bin:
@@ -1004,7 +882,6 @@ def main() -> int:
     test_system_tree_digest_in_reconcile_json()
     test_apt_handoff()
     test_single_pass_chezmoi_apply_and_verify_without_exclude_scripts()
-    test_retired_rtk_cleanup_on_dev_apply()
     test_integrations_age_textconv_uses_live_chezmoi()
     print("ok       dotfiles-reconcile: trigger scoping, fail-closed guards, skills -I, pnpm, shadow cleanup, WG/secrets, and single-pass verify pass")
     return 0

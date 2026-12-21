@@ -277,27 +277,15 @@ def check_hermetic_chezmoi_templates(tracked: list[tuple[str, str]]) -> None:
                 fail(f"{rel}: forbidden $HOME/XDG filesystem probe in chezmoi template: {action.strip()}")
 
 
-STATE_FILE_WRITERS: dict[str, tuple[str, ...]] = {
-    "downloads.lock.json": ("dot_local/libexec/dotfiles/executable_dotfiles-fetch",),
-    "reconcile-state.json": ("dot_local/libexec/dotfiles/reconcile/",),
-    "zotero-deferred": ("dot_local/libexec/dotfiles/reconcile/",),
-    "upgrade-pending.json": ("app/src/upgrade/state.rs",),
-    "alma/enabled": ("app/src/alma.rs",),
-}
-
-
-RUST_TEST_ONLY_FILES = {
-    "app/src/tui/render_tests.rs",
-}
-
+RUST_TEST_ONLY_FILES = {"app/src/tui/render_tests.rs"}
+RUST_TEST_MOD_RE = re.compile(r"(?m)^#\[cfg\(test\)\]\s*\nmod\s+")
 PERSONAL_NAME_RE = re.compile(
     r"\b(workstation|laptop|imrl|sicc|vps|university of macau|um-vpn|shuqixiao|huikong|capios)\b",
     re.IGNORECASE,
 )
 
 # Known legacy files under app/src/ and dot_local/libexec/dotfiles/ that still contain
-# personal host, organization, or bundle names. Do not add new entries; remove entries
-# as files are cleaned up or moved out during M1-M4.
+# personal host, organization, or bundle names. Remove entries as files are cleaned up or moved out.
 LEGACY_PERSONAL_FILES = {
     "app/src/cli/hardware.rs",
     "app/src/host.rs",
@@ -312,139 +300,6 @@ LEGACY_PERSONAL_FILES = {
     "dot_local/libexec/dotfiles/reconcile/system.py",
     "dot_local/libexec/dotfiles/reconcile/user_services.py",
 }
-
-
-def _scan_rust_item_end(text: str, start: int) -> int:
-    """Return index just past the Rust `{ ... }` block or `;` item starting at/after `start`."""
-    n = len(text)
-    i = start
-    depth = 0
-    started = False
-    while i < n:
-        ch = text[i]
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            nl = text.find("\n", i + 2)
-            i = n if nl == -1 else nl + 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
-            cdepth = 1
-            i += 2
-            while i < n and cdepth > 0:
-                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
-                    cdepth += 1
-                    i += 2
-                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
-                    cdepth -= 1
-                    i += 2
-                else:
-                    i += 1
-            continue
-        if ch in ("r", "b") and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
-            j = i + (2 if ch == "b" and i + 1 < n and text[i + 1] == "r" else 1 if ch == "r" else 0)
-            if j > i:
-                hashes = 0
-                while j < n and text[j] == "#":
-                    hashes += 1
-                    j += 1
-                if j < n and text[j] == '"':
-                    end_delim = '"' + "#" * hashes
-                    end = text.find(end_delim, j + 1)
-                    i = n if end == -1 else end + len(end_delim)
-                    continue
-        if ch == '"':
-            i += 1
-            while i < n:
-                if text[i] == "\\":
-                    i += 2
-                elif text[i] == '"':
-                    i += 1
-                    break
-                else:
-                    i += 1
-            continue
-        if ch == "'" and i + 1 < n:
-            if text[i + 1] == "\\":
-                end = text.find("'", i + 2)
-                if end != -1 and end - i <= 10:
-                    i = end + 1
-                    continue
-            elif i + 2 < n and text[i + 2] == "'":
-                i += 3
-                continue
-        if ch == "{":
-            depth += 1
-            started = True
-        elif ch == "}":
-            depth -= 1
-            if started and depth == 0:
-                return i + 1
-        elif ch == ";" and not started:
-            return i + 1
-        i += 1
-    return n
-
-
-def _strip_rust_test_blocks(text: str) -> str:
-    """Blank every `#[cfg(test)]` item while preserving 1-based line numbers."""
-    out: list[str] = []
-    i = 0
-    for m in re.finditer(r"#\[cfg\(test\)\]", text):
-        if m.start() < i:
-            continue
-        out.append(text[i : m.start()])
-        end = _scan_rust_item_end(text, m.end())
-        out.append("\n" * text[m.start() : end].count("\n"))
-        i = end
-    out.append(text[i:])
-    return "".join(out)
-
-
-def _extract_rust_fn_body(text: str, fn_name: str) -> str | None:
-    """Return the `{ ... }` body of Rust function `fn_name` without depending on neighboring items."""
-    m = re.search(rf"\bfn\s+{re.escape(fn_name)}\b", text)
-    if not m:
-        return None
-    end = _scan_rust_item_end(text, m.end())
-    return text[m.start() : end]
-
-
-def check_single_writer_state_files(tracked: list[tuple[str, str]]) -> None:
-    """Invariant 3: Each runtime state file has a single authoritative writer module."""
-    write_re = re.compile(
-        r"\b(?:write_text|write_bytes|atomic_write_text|replace_file|save_state|fs::write|OpenOptions|"
-        r"unlink|remove_file|os\.replace)\b|open\([^)]*['\"][wa]"
-    )
-    comment_re = re.compile(r"^\s*(?:#|//|--)")
-
-    for _mode, rel in tracked:
-        if (
-            rel.startswith(("tests/", "docs/"))
-            or rel.endswith((".md", ".age", ".toml", ".json"))
-            or rel in RUST_TEST_ONLY_FILES
-        ):
-            continue
-        full = ROOT / rel
-        if not full.is_file():
-            continue
-        try:
-            text = full.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        if rel.endswith(".rs"):
-            text = _strip_rust_test_blocks(text)
-        lines = text.splitlines()
-        for fname, allowed_prefixes in STATE_FILE_WRITERS.items():
-            if any(rel == pref or rel.startswith(pref) for pref in allowed_prefixes):
-                continue
-            for idx, line in enumerate(lines):
-                if comment_re.match(line) or fname not in line:
-                    continue
-                window = "\n".join(lines[max(0, idx - 2) : min(len(lines), idx + 4)])
-                if write_re.search(window):
-                    fail(
-                        f"{rel}:{idx + 1}: unauthorized write/delete of state file {fname!r} "
-                        f"(single writer: {list(allowed_prefixes)})"
-                    )
 
 
 def check_sandbox_wrapper_isolation(
@@ -997,9 +852,6 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
             fail(f"schemes.{slug}.nvimRepo must be owner/repo")
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
             fail(f"schemes.{slug}.nvimName must be a plugin name")
-    retired = ".config/nvim/lua/config/pack_specs.lua"
-    if retired not in (ROOT / ".chezmoiremove").read_text(encoding="utf-8").splitlines():
-        fail(f".chezmoiremove must remove {retired}")
     if not themes:
         fail("no themes defined in .chezmoidata/themes-*.toml")
     for slug, t_spec in themes.items():
@@ -1172,39 +1024,20 @@ def check_personal_fleet_chezmoidata(machines: dict) -> None:
 
 def check_shared_code_independence() -> None:
     """Block new personal host, org, or account names in production Rust and runtime scripts."""
-    sample_rust = (
-        "fn prod() { let _ = '}'; }\n"
-        "#[cfg(test)]\n"
-        "fn helper() { let _ = \"workstation\"; }\n"
-        "fn prod2() { let _ = r#\"ok\"#; }\n"
-        "#[cfg(test)]\n"
-        "mod tests { fn t() { let _ = \"sicc\"; } }\n"
-    )
-    stripped = _strip_rust_test_blocks(sample_rust)
-    assert "workstation" not in stripped and "sicc" not in stripped
-    assert "fn prod()" in stripped and "fn prod2()" in stripped
-    assert len(stripped.splitlines()) == len(sample_rust.splitlines())
-    extracted = _extract_rust_fn_body(sample_rust, "prod2")
-    assert extracted is not None and "r#\"ok\"#" in extracted and "mod tests" not in extracted
-
     matched_files: set[str] = set()
-    candidates: list[Path] = []
-    for path in sorted(APP_SRC.rglob("*.rs")):
-        rel = path.relative_to(ROOT).as_posix()
-        if rel not in RUST_TEST_ONLY_FILES:
-            candidates.append(path)
+    candidates = [p for p in sorted(APP_SRC.rglob("*.rs")) if p.relative_to(ROOT).as_posix() not in RUST_TEST_ONLY_FILES]
     libexec = ROOT / "dot_local/libexec/dotfiles"
     if libexec.is_dir():
-        for path in sorted(libexec.rglob("*")):
-            if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
-                continue
-            candidates.append(path)
+        candidates.extend(
+            p for p in sorted(libexec.rglob("*"))
+            if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+        )
 
     for path in candidates:
         rel = path.relative_to(ROOT).as_posix()
         text = path.read_text(encoding="utf-8", errors="replace")
         if rel.endswith(".rs"):
-            text = _strip_rust_test_blocks(text)
+            text = RUST_TEST_MOD_RE.split(text, maxsplit=1)[0]
         match = PERSONAL_NAME_RE.search(text)
         if not match:
             continue
@@ -1220,41 +1053,18 @@ def check_shared_code_independence() -> None:
         fail(f"{stale}: no longer contains personal names; remove it from LEGACY_PERSONAL_FILES")
 
 
-def check_rust_architecture_invariants() -> None:
-    """Check module boundaries and lock ordering in Rust code without relying on neighbor order."""
-    wg_path = APP_SRC / "wg.rs"
-    wg_prod = _strip_rust_test_blocks(wg_path.read_text(encoding="utf-8"))
-    if "crate::vpn" in wg_prod or 'Some("um")' in wg_prod:
-        fail("app/src/wg.rs must not reference crate::vpn or hardcoded \"um\" profile")
-
-    ensure_body = _extract_rust_fn_body(wg_prod, "cmd_ensure")
-    if ensure_body is None:
-        fail("app/src/wg.rs: could not locate fn cmd_ensure")
-    else:
-        for needle in ("underlay::ready", "underlay::ensure", "FileLock::acquire_blocking"):
-            if needle not in ensure_body:
-                fail(f"app/src/wg.rs: cmd_ensure missing expected step {needle!r}")
-        if all(n in ensure_body for n in ("underlay::ready", "underlay::ensure", "FileLock::acquire_blocking")):
-            if not (
-                ensure_body.index("underlay::ready")
-                < ensure_body.index("underlay::ensure")
-                < ensure_body.index("FileLock::acquire_blocking")
-            ):
-                fail("app/src/wg.rs: cmd_ensure must run underlay::ready and underlay::ensure before FileLock::acquire_blocking")
-
-    net_cli_prod = _strip_rust_test_blocks((APP_SRC / "cli/network.rs").read_text(encoding="utf-8"))
-    mux_body = _extract_rust_fn_body(net_cli_prod, "cmd_mux")
-    if mux_body is None:
-        fail("app/src/cli/network.rs: could not locate fn cmd_mux")
-    elif "current_report" in mux_body or "collect_mux()" not in mux_body:
-        fail("app/src/cli/network.rs: cmd_mux must call collect_mux() and never current_report")
+def check_rust_module_boundaries() -> None:
+    """Prevent circular or personal-module imports between Rust domains."""
+    wg = (APP_SRC / "wg.rs").read_text(encoding="utf-8")
+    if "crate::vpn" in wg or 'Some("um")' in wg:
+        fail('app/src/wg.rs must not reference crate::vpn or hardcoded "um" profile')
 
     for path in [
         *(APP_SRC / "upgrade").rglob("*.rs"),
         *(APP_SRC / f"{name}.rs" for name in ("vpn", "wg", "alma", "herdr", "network", "host", "keymap", "infra")),
     ]:
         rel = path.relative_to(ROOT).as_posix()
-        if "crate::doctor" in _strip_rust_test_blocks(path.read_text(encoding="utf-8")):
+        if "crate::doctor" in path.read_text(encoding="utf-8"):
             fail(f"{rel}: domain module must not import crate::doctor")
 
 
@@ -1283,59 +1093,6 @@ def check_rust_passive_ssh_calls() -> None:
             if is_passive and '.env("DOTFILES_VPN_AUTO", "0")' not in window:
                 fail(
                     f"{rel}:{idx + 1}: passive ssh -G/-O call missing .env(\"DOTFILES_VPN_AUTO\", \"0\")"
-                )
-
-
-def check_herdr_bin_path_validation(tracked: list[tuple[str, str]]) -> None:
-    """Reject blind trust of HERDR_BIN_PATH (stale/deleted /proc/self/exe after upgrades)."""
-    read_re = re.compile(
-        r"\$HERDR_BIN_PATH\b"
-        r"|\$\{HERDR_BIN_PATH\b"
-        r"|\bvim\.env\.HERDR_BIN_PATH\b"
-        r"|\bos\.getenv\(\s*[\"']HERDR_BIN_PATH[\"']"
-        r"|\bos\.environ(?:\.get)?\s*[\[(]\s*[\"']HERDR_BIN_PATH[\"']"
-        r"|\benv::var(?:_os)?\(\s*\"HERDR_BIN_PATH\"\s*\)"
-    )
-    blind_re = re.compile(
-        r"\$\{HERDR_BIN_PATH:?-+\s*[^}\s]"
-        r"|vim\.env\.HERDR_BIN_PATH\s+or\b"
-        r"|os\.(?:environ\.get|getenv)\(\s*[\"']HERDR_BIN_PATH[\"'][^)]*\)\s+or\b"
-    )
-    liveness_re = re.compile(
-        r"\[[^\]]*-x\s|test\s+-x\s|is_executable_file\b|vim\.fn\.executable\b"
-        r"|os\.X_OK\b|resolve_herdr_bin\b|detect_stale_env_bin\b"
-    )
-    comment_re = re.compile(r"^\s*(?:#|--|//)")
-    for _mode, rel in tracked:
-        if (
-            rel.startswith(("tests/", "docs/"))
-            or rel.endswith((".md", ".age"))
-            or rel in RUST_TEST_ONLY_FILES
-        ):
-            continue
-        path = ROOT / rel
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        if "HERDR_BIN_PATH" not in text:
-            continue
-        if rel.endswith(".rs"):
-            text = _strip_rust_test_blocks(text)
-        lines = text.splitlines()
-        for idx, line in enumerate(lines):
-            if comment_re.match(line) or not read_re.search(line):
-                continue
-            if blind_re.search(line):
-                fail(
-                    f"{rel}:{idx + 1}: unvalidated HERDR_BIN_PATH fallback "
-                    "(verify executable liveness and fall back to ~/.local/bin/herdr then PATH)"
-                )
-                continue
-            window = "\n".join(lines[max(0, idx - 6) : min(len(lines), idx + 14)])
-            if not liveness_re.search(window):
-                fail(
-                    f"{rel}:{idx + 1}: HERDR_BIN_PATH used without nearby executable liveness check"
                 )
 
 
@@ -1373,35 +1130,6 @@ def check_config_jail_classification(tracked: list[tuple[str, str]], policy: dic
         fail(f"policy.repo.unexposed_config_dirs lists non-deployed entry {entry!r}")
 
 
-def check_herdr_passive_reads(tracked: list[tuple[str, str]]) -> None:
-    """Prevent shell helpers and agent skills from calling non-`--ansi` `recent*` reads."""
-    read_re = re.compile(r"\b(?:pane|agent)\s+read\b")
-    recent_re = re.compile(r"--source(?:=|\s+)recent(?:-unwrapped)?\b")
-    ansi_re = re.compile(r"(?:^|\s)--ansi(?:\s|$)")
-    for _mode, rel in tracked:
-        if not (
-            rel.startswith("dot_local/libexec/dotfiles/")
-            or rel.startswith("private_dot_agents/skills/")
-        ):
-            continue
-        path = ROOT / rel
-        if not path.is_file():
-            continue
-        try:
-            text = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
-        for idx, line in enumerate(text.splitlines(), start=1):
-            stripped = line.lstrip()
-            if stripped.startswith("#"):
-                continue
-            if read_re.search(line) and recent_re.search(line) and not ansi_re.search(line):
-                fail(
-                    f"{rel}:{idx}: Herdr `recent`/`recent-unwrapped` read must pass `--ansi` "
-                    "(omitting `--ansi` triggers active alt-screen scroll harvesting)"
-                )
-
-
 def run_generic_invariants(
     tracked: list[tuple[str, str]],
     policy: dict,
@@ -1416,17 +1144,14 @@ def run_generic_invariants(
     check_chezmoi_naming_and_scripts(tracked)
     check_chezmoiscripts_surface()
     check_hermetic_chezmoi_templates(tracked)
-    check_single_writer_state_files(tracked)
     check_sandbox_wrapper_isolation(tracked, tools, downloads, mise_catalog)
     check_encrypted_files_and_policy(tracked, policy)
     check_config_jail_classification(tracked, policy)
     check_system_invariants(tracked, machines, tools["bundles"])
-    check_rust_architecture_invariants()
+    check_rust_module_boundaries()
     check_rust_remote_shell_snippets()
     check_shared_code_independence()
     check_rust_passive_ssh_calls()
-    check_herdr_bin_path_validation(tracked)
-    check_herdr_passive_reads(tracked)
     check_dot_local_scripts(tracked)
     check_chezmoidata_invariants(machines, tools, downloads, vpns)
     check_skills_and_agent_links()

@@ -12,7 +12,6 @@ import tempfile
 import threading
 import time
 from policy_data import effective_policy
-from shell_extract import extract_shell_function, extract_shell_if_block
 
 ROOT = Path(__file__).resolve().parents[1]
 JAIL = ROOT / "dot_local/libexec/dotfiles/executable_agent-jail"
@@ -546,16 +545,21 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     bashrc_text = (ROOT / "dot_bashrc").read_text(encoding="utf-8")
     assert "codex()" in zshrc_text and "codex()" in bashrc_text
 
-    # Extract `unjail` and the agent-jail wrapper block by shell structure rather than neighbor comments.
+    # Slice column-0 `unjail` + agent-jail wrapper blocks without relying on neighbor comments.
+    def _top_block(text: str, start_line: str, end_line: str) -> str:
+        start = text.index(f"\n{start_line}\n") + 1
+        end = text.index(f"\n{end_line}\n", start) + len(end_line) + 2
+        return text[start:end]
+
     zsh_block = (
-        extract_shell_function(zshrc_text, "unjail")
+        _top_block(zshrc_text, "unjail() {", "}")
         + "\n"
-        + extract_shell_if_block(zshrc_text, 'if [[ -x "${HOME}/.local/libexec/dotfiles/agent-jail" ]]; then')
+        + _top_block(zshrc_text, 'if [[ -x "${HOME}/.local/libexec/dotfiles/agent-jail" ]]; then', "fi")
     )
     bash_block = (
-        extract_shell_function(bashrc_text, "unjail")
+        _top_block(bashrc_text, "unjail() {", "}")
         + "\n"
-        + extract_shell_if_block(bashrc_text, 'if [ -x "$HOME/.local/libexec/dotfiles/agent-jail" ]; then')
+        + _top_block(bashrc_text, 'if [ -x "$HOME/.local/libexec/dotfiles/agent-jail" ]; then', "fi")
     )
 
     shell_env = {**env, "PATH": f"{shell_stub_bin}:{env.get('PATH', '')}"}
