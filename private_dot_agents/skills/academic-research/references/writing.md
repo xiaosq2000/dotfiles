@@ -1,47 +1,54 @@
 # Scientific Writing, Theory, and Prose Cadence
 
-Checked on 2026-12-02.
+Checked on 2026-12-21.
 
-## 1. Two-stage clarity and abstraction
+Synthesizes Paul Graham (*Write Simply*, 2021), Princeton ZLab (*Writing Guide*), and empirical Stage-1 lessons.
 
-| Stage | Goal |
-| --- | --- |
-| **First AI draft** | Target ~70% first-read comprehension for a junior PhD student in the field. Build around one unified scientific principle and minimal formalization faithful to the code and proofs; reject decorative buzzwords. |
-| **Human-in-the-loop deepening** | Refine paragraph by paragraph and sentence by sentence with the user; discuss structural cuts and figure trade-offs before editing. Adopt higher-level mathematical abstraction deliberately whenever it states the core idea more concisely and powerfully, accepting the trade-off in introductory readability. |
+## 1. Reader-first simplicity and drafting workflow
 
-## 2. Narrative architecture and claim calibration
+- **Write for the reader, not yourself (ZLab G.1; Paul Graham)**: Use ordinary words and clear sentences so ideas reach the reader with minimal friction. Difficult ideas never justify difficult prose, especially for non-native English readers. Writing simply also exposes weak reasoning immediately.
+- **Ontology-first gate (freeze before prose)**: Before drafting, lock a 1-page ontology specifying **at most 1–3 core new terms** (ZLab G.1), plain standard terms for everything else, and a **zero-collision symbol budget**. Never coin compound noun phrases mid-paragraph.
+- **Draft unconstrained, squeeze last (ZLab LA.2)**: Do not squeeze prose to fit a page limit during drafting. Keep early and middle drafts uncrowded and readable; tune layout and page limits only in the final 24–48 hours.
+- **Human-led voice and cutting passes (ZLab LLM.1; Paul Graham)**: Write core drafts fast, then spend editing time cutting (~20% of words without losing meaning, ZLab L.1). Do not let coding agents silently rewrite full human-crafted sections from scratch; prefer outline locks, paragraph-by-paragraph co-editing, and minimal diff suggestions that preserve human cadence.
 
-- **Mainstream anchor before niche routes**: Frame the `Abstract` around the central paradigm tension every reviewer in the field recognizes. Introduce specialized prior-work sub-branches in `Introduction` and `Preliminaries`, not in the opening setup of the `Abstract`.
-- **Essence before means**: State the physical phenomenon, structural bottleneck, or unified invariance principle before the statistical estimator or neural architecture. Keep `Abstract` and `Introduction` free of low-level implementation plumbing.
-- **Causal chaining**: State causes before effects, and connect each sentence's opening to the previous sentence's ending.
-- **Detail placement**:
-  - `Abstract` & `Introduction`: motivation, core mechanism, falsifiable hypotheses, compact contributions.
-  - `Problem` & `Method`: complete algorithms, exact objectives, load-bearing definitions and theorems.
-  - `Experiments`: claim-first findings, structured baseline taxonomy, single-variable ablations, honest failure boundaries and limitations.
-- **Claim–evidence calibration**: Match claim scope to the exact conditions proved by theorems or measured across benchmarks. Distinguish continuous exact models from finite-step discretized algorithms, and physical feasibility sets from controller-induced equalities or safety inequalities. Place limitations in `Experiments` or `Limitations`, not as defensive disclaimers in `Abstract` or `Introduction`.
-- **Claim-first experimental prose**: Open every experimental subsection and paragraph with the empirical takeaway or boundary finding, never `"Table X compares/shows/reports..."`.
-- **Final deliverable only**: Write timelessly from first principles; never narrate past draft iterations or defend against discarded prototypes.
+## 2. Narrative architecture and paragraph discipline
+
+- **Story with a conflict (ZLab G.3)**: Open `Abstract` and `Introduction` around a real tension every reviewer recognizes (two goals that seem incompatible, or a concrete failure of mainstream paradigms), then introduce the work as the resolution. Keep `Abstract` concise ($\le 18$ single-column lines; shorter is often better, ZLab S.3).
+- **Explicit contributions (ZLab G.2)**: State the core contributions cleanly in 2–3 sentences across `Abstract` and `Introduction` and echo them in `Experiments`—do not leave readers guessing or parsing method descriptions disguised as contributions.
+- **No method plumbing in `Introduction` (ZLab S.4)**: Keep `Abstract` and `Introduction` free of implementation details, hyperparameters, or specialized tools. If understanding a phrase in `Introduction` requires context not yet introduced, move it later.
+- **One point per paragraph (ZLab S.1–S.2)**: Every paragraph must be summarizable in one short sentence; split multi-point paragraphs. Aim for 5–8 lines single-column (at most ~14 lines double-column, excluding citations), and merge stubs under 3 lines.
+- **Causal chaining & claim-first experiments**: State causes before effects without mechanically repeating words across adjacent sentences. Open every experimental subsection and paragraph with the empirical takeaway or boundary finding, never `"Table X compares/shows/reports..."`.
+- **No defensive audit-patch parentheticals**: Match claim scope rigorously to proved theorems and measured evidence without overclaiming (ZLab G.5). When an audit flags a caveat, fix the theorem hypothesis or place the boundary cleanly in `Limitations` or `Appendix`—never stuff defensive disclaimers into parentheticals inside `Abstract` or `Introduction`.
+- **Related Work, Conclusion, and Appendix (ZLab S.8–S.12, AP.1–AP.6)**:
+  - Place concise Related Work (2–3 `\paragraph{}` blocks, max 4) right before `Conclusion` by default to keep motivation $\to$ method flow unbroken, or right after `Introduction` only when readers genuinely need that background first.
+  - Title the ending `Conclusion and Discussion` and go *beyond* the abstract (implications, limitations, failure cases, outlook).
+  - Avoid lone subsections and subsubsections; apply identical prose, paragraph, and layout hygiene to the appendix, verifying all cross-references and updated numbers stay in sync.
+- **Final deliverable only**: Write timelessly from first principles; never narrate discarded prototypes or past draft iterations.
 
 ## 3. Theory discipline and counterexample gate
 
+- **Intuition $\to$ formalism $\to$ consequence**: Introduce each major formal object with one plain sentence of physical or conceptual intuition, state the cleanest possible math, and follow with one sentence connecting it back to why existing approaches break or what experiments test.
 - **Estimator-agnostic `Definition`s**: Specify the invariance principle or abstract operator contract in a `Definition` without hard-coding one numerical filter or neural trick; instantiate the concrete estimator afterward.
-- **Load-bearing `Theorem`s only**: Promote a claim to a `Theorem` only when it proves a non-trivial quantitative or structural guarantee. Never wrap textbook definitions, one-line identities, or heuristic local gating checks as standalone theorems.
-- **Minimal mathematical layer**: Introduce in the main text only the mathematical objects the algorithm operates on. Defer higher-layer textbook scaffolding (e.g., extra connection or curvature machinery needed only inside a proof) to the appendix.
-- **Adversarial counterexample check**: Stress-test every theorem, proposition, and prose assertion against minimal analytic counterexamples before freezing text (e.g., compact wrap-around such as $S^1$ breaking global pushforward KL equality under local injectivity, rank-switching discontinuities, finite-step discretization drift, boundary clipping).
+- **Load-bearing `Theorem`s only**: Promote a claim to a `Theorem` only when it proves a non-trivial quantitative or structural guarantee. Credit borrowed results honestly as cited `Lemma`s rather than dressing them as new main theorems.
+- **Minimal mathematical layer & zero-collision notation**: Introduce in the main text only the mathematical objects the algorithm or core insight operates on; defer proof-only scaffolding to the appendix. Enforce one canonical symbol per concept, use a consistent hat convention for estimated vs. exact quantities, and never overload universal letters (such as RL discount $\gamma$ or reward $r$).
+- **Adversarial counterexample check**: Stress-test every theorem, proposition, and prose assertion against minimal analytic counterexamples before freezing text (e.g., non-closed support, conformal metric dependence, vanishing Lie brackets, compact wrap-around on $S^1$, rank-switching discontinuities, finite-step drift, boundary clipping).
 
-## 4. Terminology, naming, and citation verification
+## 4. Language, formatting, and citation verification
 
-- **Term introduction and consistency**: Bridge from familiar anchors into new terms with simple active clauses. Define every symbol, Greek letter, and abbreviation before first use across prose, captions, tables, and axes. Keep one canonical name and symbol per concept.
-- **Semantic separation**: Distinguish nominal operating targets or priors from hard constraints or safety bounds. Never overload one word across algorithmic operations and physical feedback.
-- **Clean published identifiers**: Strip raw code identifiers, debug qualifiers (`fixed ...`), JSON keys, `git_sha`, `ep_seed`, and internal run IDs (`Exp 1A`, `Arm`) from prose, tables, and captions. Manage method names via single LaTeX macros (`\ours`, `\oursfull`).
-- **Baseline naming and titles**: Name baselines by recognizable literature lineage with parallel syntax exposing controlled factors (`Method (Ablation)` or `Method w/o X`). Prefer short, general titles over defensively qualified subtitles, and verify every section, theorem, and caption title matches its technical content.
-- **Citation claim verification**: Cite only keys present in the project's `.bib` file (use `[TODO: cite ...]` if missing). Before attributing a specific mathematical assumption, algorithmic mechanism, or limitation to prior work, verify the exact passage or equation via `zotero-cli` (`search --mode citekey`, `read`, or reading notes) rather than relying on model memory.
+- **Cut words ruthlessly (ZLab L.1)**: Prefer `"X does..."` over `"X is a method that does..."`, and `"to"` over `"in order to"`.
+- **Mix short and medium sentences freely (Paul Graham; ZLab L.4)**: Never force artificially long sentences. Avoid chaining `which`, `that`, `and`, or trailing `, -ing` participial clauses—start a new sentence instead.
+- **Plain, specific academic English (ZLab L.2, L.5–L.10)**:
+  - Avoid promotional self-praise (`novel`, `critical`, `great`) and AI clichés (`delve`, `underscore`, `groundbreaking`, `tapestry`, `myriad`).
+  - Never assert `"commonly assumed"` or `"widely believed"` without an explicit citation.
+  - Use consistent simple present tense per section, spell out contractions (`do not`, `is not`), define every abbreviation on first use, and distinguish `e.g.,` (for example) from `i.e.,` (that is).
+- **Formatting restraint (ZLab F.1–F.7, LA.1)**: Keep formatting, hyphenation, and number precision (`81.2%` rather than `81.23%`) consistent; use bolding and capitalization sparingly; eliminate widow lines (1–3 words) and widow paragraphs via phrasing during final layout polish.
+- **Clean published identifiers & verified citations (ZLab C.1–C.10)**: Strip raw code identifiers, JSON keys, and internal run IDs from prose, tables, and captions; manage method names via LaTeX macros. Cite only keys in the project `.bib`, use `\citet` vs. `\citep` accurately, and verify attributed claims/equations via `zotero-cli` rather than memory.
 
-## 5. Prose hygiene and cadence gates
+## 5. Automated lint gates
 
 Aligned with [scripts/lint-manuscript.py](../scripts/lint-manuscript.py):
 
 | Tier | Checks |
 | --- | --- |
-| **Default `ERROR`** | Em-dashes (`---`, `—`) and spaced prose en-dashes (` -- `); paragraph-opening `"Table X compares/shows/reports..."` in experiments; emotional punctuation (`!`); unsubstantiated promotional adjectives; project-configured banned terms. |
-| **Default `WARN`** (`--strict-style` upgrades to `ERROR`) | Inline `$` math in `Abstract`/`Introduction` (allow explicitly when rates or complexity bounds are the headline result); mean sentence length outside `[20.0, 26.5]` words; consecutive short pivot sentences (`<= 12` words; keep isolated short pivot sentences at conceptual turns); trailing participial clauses (`..., making/enabling ...`) `>= 15%`; logical connector density `> 1.55` per 100 words. |
+| **Default `ERROR`** | LaTeX/BibTeX errors, undefined refs/citations, `Overfull \hbox`; standalone appendix external-label parity; optional `pdfinfo` page budget (enable only during final submission fit); template tampering (`\vspace`, `\linespread`, margin overrides); prose em-dashes (`---`, `—`) and spaced en-dashes (` -- `); non-claim-first `"Table X compares/shows..."` in experiments; project-configured banned terms. |
+| **Default `WARN`** (`--strict-style` upgrades to `ERROR`) | Inline `$` math in `Abstract`/`Introduction` (allow explicitly when rates/bounds are the headline result); bloated sentences (mean `> 26.0` words or individual prose sentence `> 38` words—short sentences are never penalized); contractions (`don't`, `isn't`) in prose; AI clichés (`delve`, `underscore`, `groundbreaking`, `tapestry`, `myriad`); trailing participial clauses (`..., making/enabling ...`) `>= 15%`; logical connector density `> 1.55` per 100 words. |

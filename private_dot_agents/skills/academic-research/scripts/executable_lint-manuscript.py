@@ -12,8 +12,10 @@ Default ERROR tier (exit 1):
 
 Default WARN tier (exit 0 unless --strict-style):
   - Inline math ($) in Abstract / Introduction
-  - Opening prose cadence: mean sentence length, consecutive short pivot
-    sentences, trailing participial clauses, and logical connector density
+  - Opening prose simplicity (Paul Graham / ZLab): bloated sentence length
+    (mean > 26.0 words or individual sentence > 38 words; short sentences are
+    never penalized), trailing participial clauses, logical connector density,
+    prose contractions, and AI-cliche buzzwords
 """
 
 from __future__ import annotations
@@ -81,6 +83,17 @@ CONNECTOR_RE = re.compile(
     re.IGNORECASE,
 )
 PARTICIPIAL_TAIL_RE = re.compile(r",\s+[a-z]+ing\b[^.;:]*[.?!]$")
+CONTRACTION_RE = re.compile(
+    r"\b(?:don't|doesn't|didn't|isn't|aren't|wasn't|weren't|can't|couldn't"
+    r"|won't|wouldn't|shouldn't|haven't|hasn't|hadn't|it's|that's|there's"
+    r"|we're|they're|you're|let's)\b",
+    re.IGNORECASE,
+)
+AI_CLICHE_RE = re.compile(
+    r"\b(?:delve|delves|delving|underscore|underscores|underscoring"
+    r"|groundbreaking|game-changing|revolutionary|tapestry|myriad)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -432,24 +445,46 @@ def _check_opening_style(
         if not words:
             continue
         mean_w = len(words) / len(sents)
-        if not (20.0 <= mean_w <= 26.5):
+        if mean_w > 26.0:
             findings.append(
                 Finding(
                     "WARN",
-                    "sentence_length_mean",
+                    "long_sentence_bloat",
                     rel,
-                    f"Mean sentence length {mean_w:.1f} words outside "
-                    "[20.0, 26.5]",
+                    f"Mean sentence length {mean_w:.1f} words > 26.0 "
+                    "(split complex sentences)",
                 )
             )
-        short_flags = [len(s.split()) <= 12 for s in sents]
-        if any(a and b for a, b in zip(short_flags, short_flags[1:])):
+        long_sents = [len(s.split()) for s in sents if len(s.split()) > 38]
+        if long_sents:
             findings.append(
                 Finding(
                     "WARN",
-                    "consecutive_short_pivots",
+                    "long_sentence_bloat",
                     rel,
-                    "Consecutive short sentences (<=12 words) detected",
+                    f"Found {len(long_sents)} sentence(s) > 38 words "
+                    f"(max {max(long_sents)})",
+                )
+            )
+        plain_prose = _strip_non_prose(body)
+        if CONTRACTION_RE.search(plain_prose):
+            m = CONTRACTION_RE.search(plain_prose)
+            findings.append(
+                Finding(
+                    "WARN",
+                    "contraction_in_prose",
+                    rel,
+                    f"Contraction '{m.group(0)}' in academic prose (ZLab L.8)",
+                )
+            )
+        if AI_CLICHE_RE.search(plain_prose):
+            m = AI_CLICHE_RE.search(plain_prose)
+            findings.append(
+                Finding(
+                    "WARN",
+                    "ai_cliche_word",
+                    rel,
+                    f"AI-cliche or hype word '{m.group(0)}' (ZLab L.2/L.6)",
                 )
             )
         part_ratio = sum(
@@ -566,18 +601,13 @@ def _run_selftest() -> int:
             encoding="utf-8",
         )
         (clean / "sections" / "abstract.tex").write_text(
-            "Autonomous robots must reliably adapt pretrained control policies "
-            "to faster execution speeds and unseen obstacles without violating "
-            "physical contact constraints during closed-loop deployment.\n"
-            "Existing imitation priors entangle invariant physical feasibility "
-            "with demonstrator task preferences because they confine online "
-            "policy updates to narrow behavioral density regions.\n"
-            "We separate invariant local action geometry from task preferences "
-            "so online exploration remains unconstrained along feasible "
-            "directions across novel targets and higher speed scales.\n"
-            "Across four simulated manipulation and locomotion domains, this "
-            "clean geometric separation doubles task completion rates while "
-            "sharply reducing safety and contact violations.\n",
+            "Robots must adapt pretrained policies to faster speeds and new "
+            "obstacles.\n"
+            "Every new action must still obey physical contact limits.\n"
+            "Existing imitation priors entangle physics with demonstrator "
+            "preferences.\n"
+            "We separate local action geometry from preferences so online "
+            "updates stay feasible across four control domains.\n",
             encoding="utf-8",
         )
         (clean / "sections" / "experiments.tex").write_text(
@@ -684,8 +714,13 @@ def _run_selftest() -> int:
             encoding="utf-8",
         )
         (warn_dir / "sections" / "abstract.tex").write_text(
-            "Short sentence one with $O(n)$.\n"
-            "Short sentence two.\n"
+            "We delve into $O(n)$ bounds because we don't want drift.\n"
+            "This intentionally sprawling sentence keeps stacking extra "
+            "subordinate clauses, defensive caveats, redundant qualifiers, and "
+            "unnecessary jargon well past forty words so that the simplicity "
+            "gate reliably flags bloated academic prose that forces every "
+            "reader to work far harder than necessary to understand one simple "
+            "scientific idea.\n"
             "However, this adds a clause, making it trail.\n"
             "Moreover, this adds another, enabling extra drift.\n",
             encoding="utf-8",
@@ -701,8 +736,9 @@ def _run_selftest() -> int:
         warn_rules = {f["rule"] for f in payload["findings"] if f["severity"] == "WARN"}
         assert {
             "inline_math_opening",
-            "sentence_length_mean",
-            "consecutive_short_pivots",
+            "long_sentence_bloat",
+            "contraction_in_prose",
+            "ai_cliche_word",
             "participial_tail_ratio",
             "connector_density",
         }.issubset(warn_rules), f"Missing WARN rules: {warn_rules}"

@@ -1,14 +1,15 @@
 # Experimental Rigor and Fair Baselines
 
-Checked on 2026-12-02.
+Checked on 2026-12-21.
 
-## 1. Baseline faithfulness gate
+## 1. Baseline faithfulness and visual preview gate
 
-Never treat a baseline as verified merely because it runs without crashing.
-Before launching multi-seed sweeps, pass all five checks:
+Never treat a baseline or environment as verified merely because it runs without crashing.
+Before launching multi-seed sweeps, pass all six checks:
 
 | Check | Requirement |
 | --- | --- |
+| **Visual & data preview** | Export a compact preview (**4–8 trajectories or camera frames**, never the full dataset) of demonstrations, RGB observations, and closed-loop rollouts and inspect visually before burning GPU compute to catch floating objects, staged/unnatural trajectories, camera occlusion, or clipping artifacts early. |
 | **Upstream parity** | Diff loss reduction (mean vs. sum), target/teacher update schedule, train vs. eval stochasticity, and feature scaling against official author code. Name adapted variants explicitly when exact parity is impossible. |
 | **Input sensitivity** | In deterministic eval mode, perturb task-critical observations, goals, or constraints and verify nonzero output sensitivity. |
 | **Scale & checkpoint sanity** | Confirm output magnitude and distribution match the prior without collapse. Inspect whether step-0 checkpoint winners mask downstream training collapse or reward gaming (e.g., freezing beating task completion when timeout penalty is miscalibrated). |
