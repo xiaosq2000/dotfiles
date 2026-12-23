@@ -6,7 +6,6 @@ mod infra;
 mod platform;
 mod herdr;
 mod host;
-mod keymap;
 mod model;
 mod network;
 mod process;

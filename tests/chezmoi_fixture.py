@@ -21,7 +21,7 @@ def apply_container(home: Path) -> tuple[list[str], dict[str, str]]:
         XDG_CACHE_HOME=str(home / ".cache"),
         GIT_CONFIG_NOSYSTEM="1",
     )
-    for key in ("DOTFILES_SYNC_MANAGED", "HERDR_ENV", "HERDR_BIN_PATH"):
+    for key in ("DOTFILES_SYNC_MANAGED", "DOTFILES_MACHINE", "HERDR_ENV", "HERDR_BIN_PATH"):
         env.pop(key, None)
 
     source = home / ".local/share/chezmoi"

@@ -481,7 +481,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     )
     assert str(home / ".config/gh-agent/hosts.yml") in jail_plan["masked_files"], jail_plan
 
-    # `dotfiles hardware status --json` (+ aliases `hw` & hidden `host`) and keymap succeed cleanly.
+    # `dotfiles hardware status --json` (+ aliases `hw` & hidden `host`) emits {"cards": [], "system": {...}} on container.
     for hw_cmd in ("hardware", "hw", "host"):
         host_res = subprocess.run(
             [*CMD, hw_cmd, "status", "--json"],
@@ -491,7 +491,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
             check=True,
         )
         host_report = json.loads(host_res.stdout)
-        assert "keymap" in host_report and "system" in host_report, host_report
+        assert set(host_report) == {"cards", "system"}, host_report
+        assert host_report["cards"] == [], host_report
         assert "vpn" not in host_report and "wg" not in host_report and "tunnel" not in host_report, host_report
 
     # `dotfiles network status --json` and `dotfiles network mux` succeed cleanly.
@@ -551,15 +552,16 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     assert "-G demo-peer" in calls and "-O check demo-peer" in calls, calls
     (home / ".ssh/config").unlink()
 
+    # On container (`hardware_providers` empty), dedicated hardware subcommands fail closed (no built-in fallback).
     km_res = subprocess.run(
         [*CMD, "hardware", "keymap", "status", "--json"],
         env=test_env,
         text=True,
         capture_output=True,
-        check=True,
+        check=False,
     )
-    km_report = json.loads(km_res.stdout)
-    assert "installed" in km_report and "keyboards" in km_report, km_report
+    assert km_res.returncode != 0, km_res
+    assert "not enabled" in km_res.stderr.lower(), km_res
 
     comp_res = subprocess.run([*CMD, "completion", "zsh"], env=test_env, text=True, capture_output=True, check=True)
     assert comp_res.stdout.startswith("#compdef dotfiles")

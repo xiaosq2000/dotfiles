@@ -1,20 +1,12 @@
 use crate::hardware_providers::{
     self, ActionOutcome, NONINTERACTIVE_ENV_VAR, ProviderRecord, WireCardRow, WireState,
 };
-use crate::host::{
-    BATTERY_CHARGE_TYPES_PATH, BATTERY_FULL_MARKER, DGPU_HELPER_PATH, LOGID_UNIT, REFRESH_USER_UNIT,
-    collect_battery, collect_logid, collect_report_with_data, deployed_host_context, find_logid_bin,
-    set_refresh_inline,
-};
+use crate::host::{collect_report_with_data, deployed_host_data};
 use crate::infra::home_dir;
-use crate::keymap::{self, KeymapAction};
-use crate::platform::unit_is_active;
 use crate::ui::Ui;
 use anyhow::Result;
 use clap::Subcommand;
 use std::env;
-use std::path::Path;
-use std::process::Command;
 
 #[derive(Subcommand, Debug)]
 pub enum HostAction {
@@ -64,6 +56,24 @@ pub enum HostAction {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum KeymapAction {
+    /// Show keyd service state, config status, and connected keyboards (default)
+    Status {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable the HHKB keymap (start keyd.service)
+    On,
+    /// Disable the HHKB keymap and restore standard keys (stop keyd.service)
+    Off,
+    /// Toggle between HHKB keymap and standard keys
+    Toggle,
+    /// Reload /etc/keyd/default.conf into a running keyd service
+    Reload,
+}
+
+#[derive(Subcommand, Debug)]
 pub enum DgpuAction {
     /// Show dGPU display setting, GNOME state, and D3cold power telemetry (default)
     Status,
@@ -77,9 +87,9 @@ pub enum DgpuAction {
 pub enum BatteryAction {
     /// Show persistent cap setting and live battery charge limit state (default)
     Status,
-    /// Cap charging near 80% (Long_Life; survives suspend and reboot)
+    /// Cap charging near 80% (BAT0 Long_Life persists across suspend and reboot)
     Limit,
-    /// Allow charging to 100% (Standard; persists until `battery limit`)
+    /// Allow charging to 100% (Standard; persists on BAT0 until `battery limit`)
     Full,
 }
 
@@ -103,6 +113,12 @@ pub enum LogidAction {
     Restart,
 }
 
+#[derive(Clone, Copy)]
+enum StatusMode {
+    Standard { json: bool },
+    DgpuExitSemantics,
+}
+
 pub fn cmd_host(action: Option<HostAction>) -> Result<i32> {
     match action.unwrap_or(HostAction::Status { json: false }) {
         HostAction::Status { json } => cmd_status(json),
@@ -111,74 +127,99 @@ pub fn cmd_host(action: Option<HostAction>) -> Result<i32> {
             provider,
             action,
             json,
-        } => cmd_run(&provider, action.as_deref().unwrap_or("status"), json),
-        HostAction::Keymap { action } => {
-            let (_, data) = deployed_host_context(&home_dir());
-            let trusted = hardware_providers::trusted_providers(data.as_ref());
-            if trusted.iter().any(|p| p == "keymap") {
-                match action.unwrap_or(KeymapAction::Status { json: false }) {
-                    KeymapAction::Status { json } => cmd_provider_status("keymap", json, &trusted),
-                    KeymapAction::On => cmd_provider_run_action("keymap", "on", &trusted),
-                    KeymapAction::Off => cmd_provider_run_action("keymap", "off", &trusted),
-                    KeymapAction::Toggle => cmd_provider_run_action("keymap", "toggle", &trusted),
-                    KeymapAction::Reload => cmd_provider_run_action("keymap", "reload", &trusted),
-                }
-            } else {
-                keymap::cmd_keymap(action)
+        } => dispatch_provider(
+            &provider,
+            action.as_deref().unwrap_or("status"),
+            StatusMode::Standard { json },
+        ),
+        HostAction::Keymap { action } => match action.unwrap_or(KeymapAction::Status { json: false })
+        {
+            KeymapAction::Status { json } => {
+                dispatch_provider("keymap", "status", StatusMode::Standard { json })
             }
-        }
-        HostAction::Dgpu { action } => {
-            let (_, data) = deployed_host_context(&home_dir());
-            let trusted = hardware_providers::trusted_providers(data.as_ref());
-            if trusted.iter().any(|p| p == "dgpu") {
-                match action.unwrap_or(DgpuAction::Status) {
-                    DgpuAction::Status => cmd_dgpu_provider_status(&trusted),
-                    DgpuAction::On => cmd_provider_run_action("dgpu", "on", &trusted),
-                    DgpuAction::Off => cmd_provider_run_action("dgpu", "off", &trusted),
-                }
-            } else {
-                cmd_dgpu(action.unwrap_or(DgpuAction::Status))
+            KeymapAction::On => {
+                dispatch_provider("keymap", "on", StatusMode::Standard { json: false })
             }
-        }
-        HostAction::Battery { action } => {
-            let (_, data) = deployed_host_context(&home_dir());
-            let trusted = hardware_providers::trusted_providers(data.as_ref());
-            if trusted.iter().any(|p| p == "battery") {
-                match action.unwrap_or(BatteryAction::Status) {
-                    BatteryAction::Status => cmd_provider_status("battery", false, &trusted),
-                    BatteryAction::Limit => cmd_provider_run_action("battery", "limit", &trusted),
-                    BatteryAction::Full => cmd_provider_run_action("battery", "full", &trusted),
-                }
-            } else {
-                cmd_battery(action.unwrap_or(BatteryAction::Status))
+            KeymapAction::Off => {
+                dispatch_provider("keymap", "off", StatusMode::Standard { json: false })
             }
-        }
-        HostAction::Refresh { action } => {
-            let (_, data) = deployed_host_context(&home_dir());
-            let trusted = hardware_providers::trusted_providers(data.as_ref());
-            if trusted.iter().any(|p| p == "refresh") {
-                match action.unwrap_or(RefreshAction::Status) {
-                    RefreshAction::Status => cmd_provider_status("refresh", false, &trusted),
-                    RefreshAction::On => cmd_provider_run_action("refresh", "on", &trusted),
-                    RefreshAction::Off => cmd_provider_run_action("refresh", "off", &trusted),
-                    RefreshAction::Toggle => cmd_provider_run_action("refresh", "toggle", &trusted),
-                }
-            } else {
-                cmd_refresh(action.unwrap_or(RefreshAction::Status))
+            KeymapAction::Toggle => {
+                dispatch_provider("keymap", "toggle", StatusMode::Standard { json: false })
             }
-        }
-        HostAction::Logid { action } => {
-            let (_, data) = deployed_host_context(&home_dir());
-            let trusted = hardware_providers::trusted_providers(data.as_ref());
-            if trusted.iter().any(|p| p == "logid") {
-                match action.unwrap_or(LogidAction::Status) {
-                    LogidAction::Status => cmd_provider_status("logid", false, &trusted),
-                    LogidAction::Restart => cmd_provider_run_action("logid", "restart", &trusted),
-                }
-            } else {
-                cmd_logid(action.unwrap_or(LogidAction::Status))
+            KeymapAction::Reload => {
+                dispatch_provider("keymap", "reload", StatusMode::Standard { json: false })
             }
-        }
+        },
+        HostAction::Dgpu { action } => match action.unwrap_or(DgpuAction::Status) {
+            DgpuAction::Status => {
+                dispatch_provider("dgpu", "status", StatusMode::DgpuExitSemantics)
+            }
+            DgpuAction::On => dispatch_provider("dgpu", "on", StatusMode::Standard { json: false }),
+            DgpuAction::Off => {
+                dispatch_provider("dgpu", "off", StatusMode::Standard { json: false })
+            }
+        },
+        HostAction::Battery { action } => match action.unwrap_or(BatteryAction::Status) {
+            BatteryAction::Status => {
+                dispatch_provider("battery", "status", StatusMode::Standard { json: false })
+            }
+            BatteryAction::Limit => {
+                dispatch_provider("battery", "limit", StatusMode::Standard { json: false })
+            }
+            BatteryAction::Full => {
+                dispatch_provider("battery", "full", StatusMode::Standard { json: false })
+            }
+        },
+        HostAction::Refresh { action } => match action.unwrap_or(RefreshAction::Status) {
+            RefreshAction::Status => {
+                dispatch_provider("refresh", "status", StatusMode::Standard { json: false })
+            }
+            RefreshAction::On => {
+                dispatch_provider("refresh", "on", StatusMode::Standard { json: false })
+            }
+            RefreshAction::Off => {
+                dispatch_provider("refresh", "off", StatusMode::Standard { json: false })
+            }
+            RefreshAction::Toggle => {
+                dispatch_provider("refresh", "toggle", StatusMode::Standard { json: false })
+            }
+        },
+        HostAction::Logid { action } => match action.unwrap_or(LogidAction::Status) {
+            LogidAction::Status => {
+                dispatch_provider("logid", "status", StatusMode::Standard { json: false })
+            }
+            LogidAction::Restart => {
+                dispatch_provider("logid", "restart", StatusMode::Standard { json: false })
+            }
+        },
+    }
+}
+
+fn load_trusted_for_provider(provider: &str) -> Option<Vec<String>> {
+    if !hardware_providers::valid_id(provider) {
+        Ui::stderr().print_err_stderr("invalid hardware provider id", Some(provider));
+        return None;
+    }
+    let data = deployed_host_data(&home_dir());
+    let trusted = hardware_providers::trusted_providers(data.as_ref());
+    if !trusted.iter().any(|p| p == provider) {
+        Ui::stderr().print_err_stderr(
+            &format!("hardware provider '{provider}' is not enabled"),
+            Some("declare it in hardware_providers and run `dotfiles sync`"),
+        );
+        return None;
+    }
+    Some(trusted)
+}
+
+fn dispatch_provider(provider: &str, action: &str, status_mode: StatusMode) -> Result<i32> {
+    let Some(trusted) = load_trusted_for_provider(provider) else {
+        return Ok(1);
+    };
+    if action == "status" {
+        cmd_provider_status(provider, status_mode, &trusted)
+    } else {
+        cmd_provider_run_action(provider, action, &trusted)
     }
 }
 
@@ -214,27 +255,6 @@ fn format_provider_summary(u: &Ui, rec: &ProviderRecord) -> String {
         (true, false) => rec.subtitle.clone(),
         (false, true) => badge,
         (false, false) => format!("{badge}{sep}{}", u.dim(&rec.subtitle)),
-    }
-}
-
-fn cmd_run(provider: &str, action: &str, json_out: bool) -> Result<i32> {
-    let (_, data) = deployed_host_context(&home_dir());
-    let trusted = hardware_providers::trusted_providers(data.as_ref());
-    if !hardware_providers::valid_id(provider) {
-        Ui::stderr().print_err_stderr("invalid hardware provider id", Some(provider));
-        return Ok(1);
-    }
-    if !trusted.iter().any(|p| p == provider) {
-        Ui::stderr().print_err_stderr(
-            &format!("hardware provider '{provider}' is not enabled"),
-            Some("declare it in hardware_providers or run without DOTFILES_HARDWARE_BUILTIN=1"),
-        );
-        return Ok(1);
-    }
-    if action == "status" {
-        cmd_provider_status(provider, json_out, &trusted)
-    } else {
-        cmd_provider_run_action(provider, action, &trusted)
     }
 }
 
@@ -313,7 +333,11 @@ fn render_provider_status(rec: &ProviderRecord, json_out: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_provider_status(provider: &str, json_out: bool, trusted: &[String]) -> Result<i32> {
+fn cmd_provider_status(
+    provider: &str,
+    status_mode: StatusMode,
+    trusted: &[String],
+) -> Result<i32> {
     let rec = hardware_providers::probe_single_provider(&home_dir(), provider, trusted);
     if !rec.ok {
         Ui::stderr().print_err_stderr(
@@ -322,18 +346,10 @@ fn cmd_provider_status(provider: &str, json_out: bool, trusted: &[String]) -> Re
         );
         return Ok(1);
     }
+    let json_out = matches!(status_mode, StatusMode::Standard { json: true });
     render_provider_status(&rec, json_out)?;
-    Ok(0)
-}
-
-fn cmd_dgpu_provider_status(trusted: &[String]) -> Result<i32> {
-    let rec = hardware_providers::probe_single_provider(&home_dir(), "dgpu", trusted);
-    if !rec.ok {
-        Ui::stderr().print_err_stderr("hardware provider 'dgpu' failed", rec.error.as_deref());
-        return Ok(1);
-    }
-    render_provider_status(&rec, false)?;
-    Ok(if dgpu_status_failed(&rec) { 1 } else { 0 })
+    let failed = matches!(status_mode, StatusMode::DgpuExitSemantics) && dgpu_status_failed(&rec);
+    Ok(if failed { 1 } else { 0 })
 }
 
 fn cmd_provider_run_action(provider: &str, action: &str, trusted: &[String]) -> Result<i32> {
@@ -379,15 +395,14 @@ fn cmd_provider_run_action(provider: &str, action: &str, trusted: &[String]) -> 
 }
 
 fn cmd_status(json_out: bool) -> Result<i32> {
-    let (bundles, data) = deployed_host_context(&home_dir());
-    let report = collect_report_with_data(&bundles, data.as_ref());
+    let data = deployed_host_data(&home_dir());
+    let report = collect_report_with_data(data.as_ref());
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(0);
     }
 
     let u = Ui::stdout();
-    let sep = u.sep();
     u.print_header("hardware", Some(&report.system.os_pretty), None);
     u.print_submeta(&format!(
         "kernel {} · up {}",
@@ -395,288 +410,18 @@ fn cmd_status(json_out: bool) -> Result<i32> {
     ));
     println!();
 
-    let mut any = false;
-    for rec in &report.providers {
-        any = true;
-        u.print_status_row(
-            wire_state_status(rec.state),
-            &rec.id,
-            &format_provider_summary(&u, rec),
-        );
-    }
-    if !report.is_external_provider("keymap")
-        && let Some(km) = &report.keymap
-        && (report.desktop_selected || km.installed || km.config_present)
-    {
-        any = true;
-        let (st, summary) = if !km.installed {
-            ("warn", u.yellow("not installed"))
-        } else if km.active {
-            ("on", format!("{}{sep}{}", u.green("on"), u.dim("HHKB remap")))
-        } else {
-            ("off", format!("{}{sep}{}", u.dim("off"), u.dim("standard keyboard")))
-        };
-        u.print_status_row(st, "keymap", &summary);
-    }
-    if let Some(dgpu) = &report.dgpu {
-        any = true;
-        let st = match dgpu.setting.as_str() {
-            "on" => "on",
-            "off" => "off",
-            _ => "warn",
-        };
-        let summary = format!(
-            "{} {}{sep}{} {}{sep}{}",
-            u.dim("setting"),
-            dgpu.setting,
-            u.dim("GNOME"),
-            dgpu.gnome,
-            u.dim(&dgpu.power)
-        );
-        u.print_status_row(st, "dgpu", &summary);
-    }
-    if let Some(bat) = &report.battery {
-        any = true;
-        let live = bat.live_mode.as_deref().unwrap_or("unavailable");
-        let st = if !bat.available {
-            "off"
-        } else if bat.persistent_mode == "full" {
-            "warn"
-        } else {
-            "ok"
-        };
-        let summary = format!(
-            "{} {}{sep}{} {live}",
-            u.dim("mode"),
-            bat.persistent_mode,
-            u.dim("live")
-        );
-        u.print_status_row(st, "battery", &summary);
-    }
-    if let Some(rf) = &report.refresh {
-        any = true;
-        let st = if rf.active { "on" } else { "off" };
-        let summary = format!(
-            "{} {}",
-            if rf.active { u.green("on") } else { u.dim("off") },
-            u.dim(&format!("({})", rf.service_state))
-        );
-        u.print_status_row(st, "refresh", &summary);
-    }
-    if let Some(lg) = &report.logid {
-        any = true;
-        let st = if lg.binary.is_none() {
-            "warn"
-        } else if lg.active {
-            "on"
-        } else {
-            "off"
-        };
-        let bin = lg.binary.as_deref().unwrap_or("not installed");
-        let state_str = if lg.active {
-            u.green(&lg.service_state)
-        } else {
-            u.dim(&lg.service_state)
-        };
-        u.print_status_row(st, "logid", &format!("{state_str} {}", u.dim(&format!("({bin})"))));
-    }
-    if !any {
+    if report.providers.is_empty() {
         u.print_submeta("no managed host hardware controls active on this profile");
+    } else {
+        for rec in &report.providers {
+            u.print_status_row(
+                wire_state_status(rec.state),
+                &rec.id,
+                &format_provider_summary(&u, rec),
+            );
+        }
     }
     Ok(0)
-}
-
-fn cmd_dgpu(action: DgpuAction) -> Result<i32> {
-    if !Path::new(DGPU_HELPER_PATH).is_file() {
-        Ui::stderr().print_err_stderr(
-            "dgpu helper missing",
-            Some(&format!("{DGPU_HELPER_PATH} — run `dotfiles sync` on laptop")),
-        );
-        return Ok(1);
-    }
-    let arg = match action {
-        DgpuAction::Status => "status",
-        DgpuAction::On => "on",
-        DgpuAction::Off => "off",
-    };
-    let status = Command::new(DGPU_HELPER_PATH).arg(arg).status()?;
-    Ok(status.code().unwrap_or(1))
-}
-
-fn cmd_battery(action: BatteryAction) -> Result<i32> {
-    let u = Ui::stdout();
-    let sep = u.sep();
-    match action {
-        BatteryAction::Status => {
-            let Some(bat) = collect_battery(true) else {
-                Ui::stderr().print_err_stderr("battery control unavailable", None);
-                return Ok(1);
-            };
-            let st = if !bat.available {
-                "off"
-            } else if bat.persistent_mode == "full" {
-                "warn"
-            } else {
-                "ok"
-            };
-            let mut parts = vec![
-                format!("{} {}", u.dim("persistent"), bat.persistent_mode),
-                format!(
-                    "{} {}",
-                    u.dim("live"),
-                    bat.live_mode.as_deref().unwrap_or("unavailable")
-                ),
-            ];
-            if !bat.available_modes.is_empty() {
-                parts.push(format!(
-                    "{} {}",
-                    u.dim("modes"),
-                    bat.available_modes.join(", ")
-                ));
-            }
-            u.print_status_row(st, "battery", &parts.join(&sep));
-            Ok(0)
-        }
-        BatteryAction::Limit => set_battery_mode(false),
-        BatteryAction::Full => set_battery_mode(true),
-    }
-}
-
-fn set_battery_mode(full: bool) -> Result<i32> {
-    if !Path::new(BATTERY_CHARGE_TYPES_PATH).exists() {
-        Ui::stderr().print_err_stderr(
-            "battery sysfs missing",
-            Some(&format!("{BATTERY_CHARGE_TYPES_PATH} not found on this host")),
-        );
-        return Ok(1);
-    }
-    let script = if full {
-        format!(
-            "mkdir -p /var/lib/dotfiles && touch {BATTERY_FULL_MARKER} && echo Standard > {BATTERY_CHARGE_TYPES_PATH}"
-        )
-    } else {
-        format!(
-            "rm -f {BATTERY_FULL_MARKER} && echo Long_Life > {BATTERY_CHARGE_TYPES_PATH}"
-        )
-    };
-    let status = Command::new("sudo").args(["sh", "-c", &script]).status()?;
-    if status.success() {
-        let u = Ui::stdout();
-        if full {
-            u.print_ok(
-                "battery full",
-                Some("Standard ~100% — persists until `dotfiles hardware battery limit`"),
-            );
-        } else {
-            u.print_ok(
-                "battery limit",
-                Some("Long_Life ~80% — enforced across suspend and reboot"),
-            );
-        }
-    }
-    Ok(status.code().unwrap_or(1))
-}
-
-fn cmd_refresh(action: RefreshAction) -> Result<i32> {
-    let u = Ui::stdout();
-    let uerr = Ui::stderr();
-    match action {
-        RefreshAction::Status => {
-            let (active, state) = unit_is_active(REFRESH_USER_UNIT, true);
-            u.print_status_row(
-                if active { "on" } else { "off" },
-                "refresh",
-                &format!(
-                    "{} {}",
-                    if active { u.green("on") } else { u.dim("off") },
-                    u.dim(&format!("{REFRESH_USER_UNIT} ({state})"))
-                ),
-            );
-            Ok(0)
-        }
-        RefreshAction::On => {
-            if set_refresh_inline(true)? {
-                u.print_ok("refresh on", Some(REFRESH_USER_UNIT));
-                Ok(0)
-            } else {
-                uerr.print_err_stderr("failed to start refresh unit", Some(REFRESH_USER_UNIT));
-                Ok(1)
-            }
-        }
-        RefreshAction::Off => {
-            if set_refresh_inline(false)? {
-                u.print_ok("refresh off", Some(REFRESH_USER_UNIT));
-                Ok(0)
-            } else {
-                uerr.print_err_stderr("failed to stop refresh unit", Some(REFRESH_USER_UNIT));
-                Ok(1)
-            }
-        }
-        RefreshAction::Toggle => {
-            let (active, _) = unit_is_active(REFRESH_USER_UNIT, true);
-            let target = !active;
-            if set_refresh_inline(target)? {
-                u.print_ok(
-                    if target { "refresh on" } else { "refresh off" },
-                    Some(REFRESH_USER_UNIT),
-                );
-                Ok(0)
-            } else {
-                uerr.print_err_stderr("failed to toggle refresh unit", Some(REFRESH_USER_UNIT));
-                Ok(1)
-            }
-        }
-    }
-}
-
-fn cmd_logid(action: LogidAction) -> Result<i32> {
-    let u = Ui::stdout();
-    let sep = u.sep();
-    match action {
-        LogidAction::Status => {
-            let st = collect_logid(true).expect("desktop flag forces Some");
-            let icon_st = if st.binary.is_none() {
-                "warn"
-            } else if st.active {
-                "on"
-            } else {
-                "off"
-            };
-            u.print_status_row(
-                icon_st,
-                "logid",
-                &format!(
-                    "{}{sep}{} {}{sep}{} {}",
-                    if st.active {
-                        u.green(&st.service_state)
-                    } else {
-                        u.dim(&st.service_state)
-                    },
-                    u.dim("bin"),
-                    st.binary.as_deref().unwrap_or("not installed"),
-                    u.dim("config"),
-                    if st.config_present { "present" } else { "missing" }
-                ),
-            );
-            Ok(0)
-        }
-        LogidAction::Restart => {
-            if find_logid_bin().is_none() {
-                Ui::stderr().print_err_stderr(
-                    "logid is not installed",
-                    Some("run `dotfiles sync`"),
-                );
-                return Ok(1);
-            }
-            let status = Command::new("sudo")
-                .args(["systemctl", "restart", LOGID_UNIT])
-                .status()?;
-            if status.success() {
-                u.print_ok("logid restarted", Some(LOGID_UNIT));
-            }
-            Ok(status.code().unwrap_or(1))
-        }
-    }
 }
 
 #[cfg(test)]
@@ -690,7 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn dgpu_status_failed_matches_builtin_failure_conditions() {
+    fn dgpu_status_failed_checks_helper_and_setting_error() {
         assert!(dgpu_status_failed(&dgpu_record(Some(serde_json::json!({
             "helper_present": false,
             "setting": "not-installed"

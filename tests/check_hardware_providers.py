@@ -10,9 +10,10 @@ Exercises the real compiled `dotfiles` binary in isolated temporary `HOME` and
      or action IDs, group/world-writable permissions, symlink escape outside
      `hardware.d/`, oversized stdout >256 KiB, 2 s timeout isolation, and
      secret environment variable isolation).
-  c) Built-in vs external parity and strict mutual exclusion using deployed
-     `executable_keymap` and `executable_battery` with stubbed system tools and
-     `DOTFILES_HARDWARE_BUILTIN=1`.
+  c) Converged external-only providers (`keymap`, `battery`, `refresh`, `logid`,
+     `dgpu`) with stubbed system tools, dedicated CLI subcommand dispatch,
+     missing-provider isolation, and fail-closed rejection of disabled/untrusted
+     providers (zero built-in fallback).
 """
 
 from __future__ import annotations
@@ -76,6 +77,16 @@ LOGID_REQUIRED_KEYS = {
     "active",
     "service_state",
     "config_present",
+}
+
+DGPU_REQUIRED_KEYS = {
+    "helper_present",
+    "pci",
+    "setting",
+    "gnome",
+    "power",
+    "open_by",
+    "advice",
 }
 
 
@@ -310,10 +321,11 @@ def test_happy_path_and_precedence(app_bin: str) -> None:
             assert help_res.returncode == 0, help_res.stdout + help_res.stderr
         assert not inv_log.exists(), f"--help executed demo-fan: {inv_log.read_text()}"
 
-        # `hardware status --json` returns card + data.
+        # `hardware status --json` returns exact {"cards", "system"} report + data.
         st_res = _run([app_bin, "hardware", "status", "--json"], env=env, cwd=home)
         assert st_res.returncode == 0, st_res.stdout + st_res.stderr
         st_report = json.loads(st_res.stdout)
+        assert set(st_report) == {"cards", "system"}, st_report
         cards = _cards_by_id(st_report)
         assert list(cards) == ["demo-fan"], cards
         fan_card = cards["demo-fan"]
@@ -718,27 +730,21 @@ def test_secret_env_isolation(app_bin: str) -> None:
     print("ok       secret env isolation verified for both status and run")
 
 
-def _probe_host_battery_support() -> tuple[bool, bool]:
-    """Return (external_provider_available, builtin_bat0_charge_types_exists).
+def _probe_host_battery_support() -> bool:
+    """Return whether any /sys/class/power_supply/BAT* exposes supported charge control.
 
     Resilient to missing or unreadable `/sys/class/power_supply`.
     """
     ps_dir = Path("/sys/class/power_supply")
-    builtin_exists = False
-    try:
-        builtin_exists = (ps_dir / "BAT0/charge_types").exists()
-    except OSError:
-        builtin_exists = False
-
     try:
         if not ps_dir.is_dir():
-            return False, builtin_exists
+            return False
         bat_dirs = sorted(
             (p for p in ps_dir.iterdir() if p.name.startswith("BAT") and p.is_dir()),
             key=lambda p: p.name,
         )
     except OSError:
-        return False, builtin_exists
+        return False
 
     has_threshold = False
     for bat in bat_dirs:
@@ -747,7 +753,7 @@ def _probe_host_battery_support() -> tuple[bool, bool]:
             if ct_path.is_file():
                 tokens = [tok.strip("[]") for tok in ct_path.read_text(encoding="utf-8").split()]
                 if "Long_Life" in tokens and "Standard" in tokens:
-                    return True, builtin_exists
+                    return True
         except OSError:
             pass
         if not has_threshold:
@@ -759,41 +765,111 @@ def _probe_host_battery_support() -> tuple[bool, bool]:
             except OSError:
                 pass
 
-    return has_threshold, builtin_exists
+    return has_threshold
 
 
-def _host_input_devices_readable() -> bool:
-    try:
-        Path("/proc/bus/input/devices").read_text(encoding="utf-8", errors="replace")
-        return True
-    except OSError:
-        return False
+def test_dgpu_cli_exit_code_matrix(app_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="dotfiles-hw-dgpu-matrix-") as tmp:
+        root = Path(tmp)
+        env, home, _source, _stub_bin, hw_dir = _setup_isolated(root, providers=["dgpu"])
+
+        # 1) Healthy provider (`setting: "off"` and `"on"`): all three CLI entry points exit 0.
+        for setting, state in (("off", "off"), ("on", "on")):
+            data = {"helper_present": True, "setting": setting}
+            _write_exec(
+                hw_dir / "dgpu",
+                _static_provider_script(_card_payload("dgpu", state=state, data=data)),
+            )
+
+            dgpu_res = _run([app_bin, "hardware", "dgpu", "status"], env=env, cwd=home)
+            assert dgpu_res.returncode == 0, (setting, dgpu_res)
+
+            run_res = _run([app_bin, "hardware", "run", "dgpu", "status", "--json"], env=env, cwd=home)
+            assert run_res.returncode == 0, (setting, run_res)
+            assert json.loads(run_res.stdout) == data, (setting, run_res.stdout)
+
+            agg_res = _run([app_bin, "hardware", "status", "--json"], env=env, cwd=home)
+            assert agg_res.returncode == 0, (setting, agg_res)
+            agg_report = json.loads(agg_res.stdout)
+            assert set(agg_report) == {"cards", "system"}, agg_report
+            cards = _cards_by_id(agg_report)
+            assert _card_state(cards["dgpu"]) == state, (setting, cards["dgpu"])
+            assert cards["dgpu"].get("data") == data, (setting, cards["dgpu"])
+
+        # 2 & 3) Valid provider response with `state: "warn"` when helper is absent or reports `error`:
+        #        dedicated `dgpu status` exits 1; `run dgpu status --json` and aggregate status exit 0.
+        for warn_data in (
+            {"helper_present": False, "setting": "not-installed"},
+            {"helper_present": True, "setting": "error"},
+        ):
+            _write_exec(
+                hw_dir / "dgpu",
+                _static_provider_script(_card_payload("dgpu", state="warn", data=warn_data)),
+            )
+
+            dgpu_res = _run([app_bin, "hardware", "dgpu", "status"], env=env, cwd=home)
+            assert dgpu_res.returncode == 1, (warn_data, dgpu_res)
+
+            run_res = _run([app_bin, "hardware", "run", "dgpu", "status", "--json"], env=env, cwd=home)
+            assert run_res.returncode == 0, (warn_data, run_res)
+            assert json.loads(run_res.stdout) == warn_data, (warn_data, run_res.stdout)
+
+            agg_res = _run([app_bin, "hardware", "status", "--json"], env=env, cwd=home)
+            assert agg_res.returncode == 0, (warn_data, agg_res)
+            agg_report = json.loads(agg_res.stdout)
+            assert set(agg_report) == {"cards", "system"}, agg_report
+            cards = _cards_by_id(agg_report)
+            assert _card_state(cards["dgpu"]) == "warn", (warn_data, cards["dgpu"])
+            assert cards["dgpu"].get("data") == warn_data, (warn_data, cards["dgpu"])
+
+        # 4) Malformed JSON and missing `hardware.d/dgpu`: dedicated `dgpu status` and
+        #    `run dgpu status --json` both exit 1; aggregate status exits 0 with card state `"error"`.
+        _write_exec(hw_dir / "dgpu", f"#!{PY}\nprint('not valid json {{{{')\n")
+        for failure_mode in ("malformed-json", "missing-provider"):
+            if failure_mode == "missing-provider":
+                (hw_dir / "dgpu").unlink()
+
+            dgpu_res = _run([app_bin, "hardware", "dgpu", "status"], env=env, cwd=home)
+            assert dgpu_res.returncode == 1, (failure_mode, dgpu_res)
+
+            run_res = _run([app_bin, "hardware", "run", "dgpu", "status", "--json"], env=env, cwd=home)
+            assert run_res.returncode == 1, (failure_mode, run_res)
+
+            agg_res = _run([app_bin, "hardware", "status", "--json"], env=env, cwd=home)
+            assert agg_res.returncode == 0, (failure_mode, agg_res)
+            agg_report = json.loads(agg_res.stdout)
+            assert set(agg_report) == {"cards", "system"}, agg_report
+            cards = _cards_by_id(agg_report)
+            assert _card_state(cards["dgpu"]) == "error", (failure_mode, cards["dgpu"])
+
+    print("ok       synthetic dGPU CLI exit-code matrix verified")
 
 
-def test_builtin_external_parity_and_mutual_exclusion(app_bin: str) -> None:
+def test_real_providers_and_fail_closed_cli(app_bin: str) -> None:
     provider_sources = {
         "keymap": ROOT / "dot_local/libexec/dotfiles/hardware.d/executable_keymap",
         "battery": ROOT / "dot_local/libexec/dotfiles/hardware.d/executable_battery",
         "refresh": ROOT / "dot_local/libexec/dotfiles/hardware.d/executable_refresh",
         "logid": ROOT / "dot_local/libexec/dotfiles/hardware.d/executable_logid",
+        "dgpu": ROOT / "dot_local/libexec/dotfiles/hardware.d/executable_dgpu",
     }
     for cid, src in provider_sources.items():
         assert src.is_file(), f"missing provider script for {cid}: {src}"
 
-    with tempfile.TemporaryDirectory(prefix="dotfiles-hw-parity-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="dotfiles-hw-real-") as tmp:
         root = Path(tmp)
-        env, home, _source, stub_bin, hw_dir = _setup_isolated(
+        env, home, source, stub_bin, hw_dir = _setup_isolated(
             root,
-            providers=["keymap", "battery", "refresh", "logid"],
+            providers=["keymap", "battery", "refresh", "logid", "dgpu"],
             bundles=["core"],
         )
 
-        # Deploy real provider scripts into isolated $HOME/.local/libexec/dotfiles/hardware.d/.
+        # Deploy all 5 real provider scripts into isolated $HOME/.local/libexec/dotfiles/hardware.d/.
         for cid, src in provider_sources.items():
             shutil.copyfile(src, hw_dir / cid)
             os.chmod(hw_dir / cid, 0o755)
 
-        # Deploy temporary refresh user unit in isolated $HOME so built-in refresh activates too.
+        # Deploy temporary refresh user unit in isolated $HOME.
         refresh_unit = home / ".config/systemd/user/refresh-rate-on-power.service"
         _mkdir_safe(refresh_unit.parent, 0o755)
         refresh_unit.write_text("[Unit]\nDescription=test refresh unit\n", encoding="utf-8")
@@ -803,7 +879,7 @@ def test_builtin_external_parity_and_mutual_exclusion(app_bin: str) -> None:
             stub_bin / "sudo",
             "#!/bin/sh\n"
             f"printf '%s\\n' \"$*\" >> {shlex.quote(str(sudo_log))}\n"
-            "echo 'unexpected sudo in parity test' >&2\n"
+            "echo 'unexpected sudo in hardware provider test' >&2\n"
             "exit 99\n",
         )
         _write_exec(stub_bin / "keyd", "#!/bin/sh\nexit 0\n")
@@ -839,128 +915,113 @@ def test_builtin_external_parity_and_mutual_exclusion(app_bin: str) -> None:
             "raise SystemExit(0)\n",
         )
 
-        builtin_env = {**env, "DOTFILES_HARDWARE_BUILTIN": "1"}
-
-        # 1) External `hardware status --json` shows external cards in declared order without error.
+        # 1) Aggregate `hardware status --json` has exact {"cards", "system"} keys and declared order.
         hw_res = _run([app_bin, "hardware", "status", "--json"], env=env, cwd=home)
         assert hw_res.returncode == 0, hw_res.stdout + hw_res.stderr
         hw_report = json.loads(hw_res.stdout)
+        assert set(hw_report) == {"cards", "system"}, hw_report
         cards = _cards_by_id(hw_report)
-        assert list(cards) == ["keymap", "battery", "refresh", "logid"], cards
-        for cid, card in cards.items():
-            assert _card_state(card) != "error", f"real provider {cid} errored: {card}"
+        assert list(cards) == ["keymap", "battery", "refresh", "logid", "dgpu"], cards
 
-        # Mutual exclusion in human output: no duplicate built-in rows alongside external cards.
+        for cid in ("keymap", "battery", "refresh", "logid"):
+            assert _card_state(cards[cid]) != "error", f"real provider {cid} errored: {cards[cid]}"
+
+        # Host-aware dgpu assertions: `/usr/local/libexec/dgpu-display` may or may not exist on the host.
+        dgpu_helper_present = Path("/usr/local/libexec/dgpu-display").is_file()
+        dgpu_card = cards["dgpu"]
+        dgpu_data = dgpu_card.get("data")
+        assert isinstance(dgpu_data, dict) and DGPU_REQUIRED_KEYS <= set(dgpu_data), dgpu_card
+        if not dgpu_helper_present:
+            assert _card_state(dgpu_card) == "warn", dgpu_card
+            assert dgpu_data["helper_present"] is False, dgpu_data
+        else:
+            assert _card_state(dgpu_card) != "error", dgpu_card
+            assert dgpu_data["helper_present"] is True, dgpu_data
+
+        # Human `hardware status` renders exactly one row per declared provider.
         human_res = _run([app_bin, "hardware", "status"], env=env, cwd=home)
         assert human_res.returncode == 0, human_res.stdout + human_res.stderr
         labels = _status_row_labels(human_res.stdout)
-        for cid in ("keymap", "battery", "refresh", "logid"):
+        for cid in ("keymap", "battery", "refresh", "logid", "dgpu"):
             assert sum(1 for lbl in labels if lbl.startswith(cid)) == 1, (cid, labels, human_res.stdout)
 
-        # 2) `hardware keymap status --json` parity against `DOTFILES_HARDWARE_BUILTIN=1`.
-        ext_km_res = _run([app_bin, "hardware", "keymap", "status", "--json"], env=env, cwd=home)
-        bi_km_res = _run([app_bin, "hardware", "keymap", "status", "--json"], env=builtin_env, cwd=home)
-        assert ext_km_res.returncode == 0, ext_km_res.stdout + ext_km_res.stderr
-        assert bi_km_res.returncode == 0, bi_km_res.stdout + bi_km_res.stderr
-        ext_km = json.loads(ext_km_res.stdout)
-        bi_km = json.loads(bi_km_res.stdout)
+        # Dedicated `hardware dgpu status` exits 1 when helper is absent or setting == "error".
+        dgpu_run_res = _run([app_bin, "hardware", "run", "dgpu", "status", "--json"], env=env, cwd=home)
+        assert dgpu_run_res.returncode == 0, dgpu_run_res.stdout + dgpu_run_res.stderr
+        dgpu_run_data = json.loads(dgpu_run_res.stdout)
+        assert DGPU_REQUIRED_KEYS <= set(dgpu_run_data), dgpu_run_data
+        assert dgpu_run_data["helper_present"] is dgpu_helper_present, dgpu_run_data
 
-        assert KEYMAP_REQUIRED_KEYS <= set(ext_km), ext_km
-        assert KEYMAP_REQUIRED_KEYS <= set(bi_km), bi_km
-        for field in (
-            "installed",
-            "active",
-            "enabled",
-            "service_state",
-            "config_path",
-            "config_present",
-            "polkit_rule_path",
-            "polkit_rule_present",
-        ):
-            assert ext_km[field] == bi_km[field], f"keymap.{field} mismatch: ext={ext_km[field]!r} bi={bi_km[field]!r}"
-        assert ext_km["installed"] is True and ext_km["service_state"] == "active", ext_km
-        assert sorted(ext_km["excluded_ids"]) == sorted(bi_km["excluded_ids"]), (ext_km, bi_km)
-
-        def _norm_kbs(items: list[dict[str, object]]) -> list[tuple[object, ...]]:
-            return [(k["id"], k["name"], k["internal"], k["excluded"], k["state"]) for k in items]
-
-        if _host_input_devices_readable():
-            assert _norm_kbs(ext_km["keyboards"]) == _norm_kbs(bi_km["keyboards"]), (
-                ext_km["keyboards"],
-                bi_km["keyboards"],
-            )
+        dgpu_status_res = _run([app_bin, "hardware", "dgpu", "status"], env=env, cwd=home)
+        if not dgpu_helper_present or dgpu_run_data.get("setting") == "error":
+            assert dgpu_status_res.returncode == 1, dgpu_status_res
         else:
-            assert ext_km["keyboards"] == [] and bi_km["keyboards"] == [], (
-                ext_km["keyboards"],
-                bi_km["keyboards"],
-            )
+            assert dgpu_status_res.returncode == 0, dgpu_status_res
+
+        # 2) `hardware keymap status --json` matches `hardware run keymap status --json`.
+        km_res = _run([app_bin, "hardware", "keymap", "status", "--json"], env=env, cwd=home)
+        assert km_res.returncode == 0, km_res.stdout + km_res.stderr
+        km_data = json.loads(km_res.stdout)
+        assert KEYMAP_REQUIRED_KEYS <= set(km_data), km_data
+        assert km_data["installed"] is True and km_data["active"] is True and km_data["service_state"] == "active", km_data
+        assert km_data["enabled"] is True, km_data
+        assert isinstance(km_data["keyboards"], list), km_data
 
         run_km_res = _run([app_bin, "hardware", "run", "keymap", "status", "--json"], env=env, cwd=home)
         assert run_km_res.returncode == 0, run_km_res.stdout + run_km_res.stderr
-        assert json.loads(run_km_res.stdout) == ext_km
+        assert json.loads(run_km_res.stdout) == km_data
 
-        # 3) `hardware battery status` parity and clean failure when no BAT control exists.
-        ext_bat = _run([app_bin, "hardware", "battery", "status"], env=env, cwd=home)
-        bi_bat = _run([app_bin, "hardware", "battery", "status"], env=builtin_env, cwd=home)
-        assert ext_bat.returncode == bi_bat.returncode, (ext_bat, bi_bat)
-        assert "battery" in (ext_bat.stdout + ext_bat.stderr).lower(), ext_bat.stdout + ext_bat.stderr
+        # 3) `battery` dedicated subcommand and `hardware run battery status --json`.
+        bat_human = _run([app_bin, "hardware", "battery", "status"], env=env, cwd=home)
+        assert bat_human.returncode == 0, bat_human.stdout + bat_human.stderr
+        assert "battery" in bat_human.stdout.lower(), bat_human.stdout
 
         bat_json_res = _run([app_bin, "hardware", "run", "battery", "status", "--json"], env=env, cwd=home)
         assert bat_json_res.returncode == 0, bat_json_res.stdout + bat_json_res.stderr
         bat_data = json.loads(bat_json_res.stdout)
         assert BATTERY_REQUIRED_KEYS <= set(bat_data), bat_data
+        assert bat_data["service_enabled"] is True, bat_data
 
-        has_bat_ctrl, builtin_bat0_exists = _probe_host_battery_support()
+        has_bat_ctrl = _probe_host_battery_support()
         assert bat_data["available"] is has_bat_ctrl, (bat_data, has_bat_ctrl)
         if not has_bat_ctrl:
-            ext_limit = _run([app_bin, "hardware", "battery", "limit"], env=env, cwd=home)
-            assert ext_limit.returncode != 0, ext_limit
-            if not builtin_bat0_exists:
-                bi_limit = _run([app_bin, "hardware", "battery", "limit"], env=builtin_env, cwd=home)
-                assert bi_limit.returncode != 0, bi_limit
+            bat_limit = _run([app_bin, "hardware", "battery", "limit"], env=env, cwd=home)
+            assert bat_limit.returncode != 0, bat_limit
 
-        # 4) `DOTFILES_HARDWARE_BUILTIN=1` bypasses external providers (`cards` absent/empty),
-        #    and provides built-in `refresh` and `logid` parity targets.
-        bi_hw_res = _run([app_bin, "hardware", "status", "--json"], env=builtin_env, cwd=home)
-        assert bi_hw_res.returncode == 0, bi_hw_res.stdout + bi_hw_res.stderr
-        bi_hw = json.loads(bi_hw_res.stdout)
-        assert not bi_hw.get("cards"), f"DOTFILES_HARDWARE_BUILTIN=1 must bypass external cards: {bi_hw}"
-        assert "keymap" in bi_hw and "system" in bi_hw, bi_hw
-
-        # 4b) `refresh` built-in vs external parity (status JSON & human output).
-        ext_ref_json = _run([app_bin, "hardware", "run", "refresh", "status", "--json"], env=env, cwd=home)
-        assert ext_ref_json.returncode == 0, ext_ref_json.stdout + ext_ref_json.stderr
-        ext_ref = json.loads(ext_ref_json.stdout)
-        assert REFRESH_REQUIRED_KEYS <= set(ext_ref), ext_ref
-        assert bi_hw.get("refresh") == ext_ref, (ext_ref, bi_hw.get("refresh"))
-        assert ext_ref == {
+        # 4) `refresh` dedicated subcommand and `hardware run refresh status --json`.
+        ref_json_res = _run([app_bin, "hardware", "run", "refresh", "status", "--json"], env=env, cwd=home)
+        assert ref_json_res.returncode == 0, ref_json_res.stdout + ref_json_res.stderr
+        ref_data = json.loads(ref_json_res.stdout)
+        assert REFRESH_REQUIRED_KEYS <= set(ref_data), ref_data
+        assert ref_data == {
             "unit_present": True,
             "active": True,
             "service_state": "active",
-        }, ext_ref
-        ext_ref_human = _run([app_bin, "hardware", "refresh", "status"], env=env, cwd=home)
-        bi_ref_human = _run([app_bin, "hardware", "refresh", "status"], env=builtin_env, cwd=home)
-        assert ext_ref_human.returncode == 0 and bi_ref_human.returncode == 0, (ext_ref_human, bi_ref_human)
-        assert "active" in ext_ref_human.stdout.lower() and "active" in bi_ref_human.stdout.lower()
+        }, ref_data
 
-        # 4c) `logid` built-in vs external parity (status JSON & human output).
-        ext_log_json = _run([app_bin, "hardware", "run", "logid", "status", "--json"], env=env, cwd=home)
-        assert ext_log_json.returncode == 0, ext_log_json.stdout + ext_log_json.stderr
-        ext_log = json.loads(ext_log_json.stdout)
-        assert LOGID_REQUIRED_KEYS <= set(ext_log), ext_log
-        assert bi_hw.get("logid") == ext_log, (ext_log, bi_hw.get("logid"))
-        assert ext_log["binary"] is not None and ext_log["active"] is False and ext_log["service_state"] == "inactive", ext_log
-        ext_log_human = _run([app_bin, "hardware", "logid", "status"], env=env, cwd=home)
-        bi_log_human = _run([app_bin, "hardware", "logid", "status"], env=builtin_env, cwd=home)
-        assert ext_log_human.returncode == 0 and bi_log_human.returncode == 0, (ext_log_human, bi_log_human)
-        assert "inactive" in ext_log_human.stdout.lower() and "inactive" in bi_log_human.stdout.lower()
+        ref_human = _run([app_bin, "hardware", "refresh", "status"], env=env, cwd=home)
+        assert ref_human.returncode == 0, ref_human.stdout + ref_human.stderr
+        assert "active" in ref_human.stdout.lower(), ref_human.stdout
 
-        # 5) Strict mutual exclusion when an owned provider is missing: no built-in fallback
-        #    unless `DOTFILES_HARDWARE_BUILTIN=1` is explicitly set.
+        # 5) `logid` dedicated subcommand and `hardware run logid status --json`.
+        log_json_res = _run([app_bin, "hardware", "run", "logid", "status", "--json"], env=env, cwd=home)
+        assert log_json_res.returncode == 0, log_json_res.stdout + log_json_res.stderr
+        log_data = json.loads(log_json_res.stdout)
+        assert LOGID_REQUIRED_KEYS <= set(log_data), log_data
+        assert log_data["binary"] is not None and log_data["active"] is False and log_data["service_state"] == "inactive", log_data
+
+        log_human = _run([app_bin, "hardware", "logid", "status"], env=env, cwd=home)
+        assert log_human.returncode == 0, log_human.stdout + log_human.stderr
+        assert "inactive" in log_human.stdout.lower(), log_human.stdout
+
+        # 6) Missing trusted provider: aggregate status emits an error card and exits 0;
+        #    dedicated CLI fails closed with no built-in fallback.
         (hw_dir / "keymap").unlink()
         miss_hw = _run([app_bin, "hardware", "status", "--json"], env=env, cwd=home)
         assert miss_hw.returncode == 0, miss_hw.stdout + miss_hw.stderr
-        miss_cards = _cards_by_id(json.loads(miss_hw.stdout))
+        miss_report = json.loads(miss_hw.stdout)
+        assert set(miss_report) == {"cards", "system"}, miss_report
+        miss_cards = _cards_by_id(miss_report)
         assert _card_state(miss_cards["keymap"]) == "error", miss_cards["keymap"]
 
         miss_human = _run([app_bin, "hardware", "status"], env=env, cwd=home)
@@ -969,13 +1030,49 @@ def test_builtin_external_parity_and_mutual_exclusion(app_bin: str) -> None:
         assert sum(1 for lbl in miss_labels if lbl.startswith("keymap")) == 1, (miss_labels, miss_human.stdout)
 
         miss_km = _run([app_bin, "hardware", "keymap", "status", "--json"], env=env, cwd=home)
-        assert miss_km.returncode != 0, "missing owned keymap provider must not fall back to built-in"
-        recover_km = _run([app_bin, "hardware", "keymap", "status", "--json"], env=builtin_env, cwd=home)
-        assert recover_km.returncode == 0, recover_km.stdout + recover_km.stderr
+        assert miss_km.returncode != 0, "missing trusted keymap provider must fail closed without built-in fallback"
 
+        # 7) Disabled / untrusted providers (`hardware_providers = []`): on-disk executables with
+        #    side-effect markers must never execute via status, dedicated status/write CLI, or `hardware run`.
+        disabled_markers: dict[str, Path] = {}
+        for cid in ("keymap", "battery", "dgpu", "refresh", "logid"):
+            marker = root / f"disabled-{cid}.ran"
+            disabled_markers[cid] = marker
+            _write_exec(
+                hw_dir / cid,
+                _static_provider_script(_card_payload(cid), marker=marker),
+            )
+        _write_context(home, source, providers=[], bundles=["core"])
+
+        empty_hw = _run([app_bin, "hardware", "status", "--json"], env=env, cwd=home)
+        assert empty_hw.returncode == 0, empty_hw.stdout + empty_hw.stderr
+        empty_report = json.loads(empty_hw.stdout)
+        assert set(empty_report) == {"cards", "system"}, empty_report
+        assert empty_report["cards"] == [], empty_report
+
+        for disabled_argv in (
+            [app_bin, "hardware", "keymap", "status", "--json"],
+            [app_bin, "hardware", "dgpu", "status"],
+            [app_bin, "hardware", "battery", "status"],
+            [app_bin, "hardware", "refresh", "status"],
+            [app_bin, "hardware", "logid", "status"],
+            [app_bin, "hardware", "run", "keymap", "status"],
+            [app_bin, "hardware", "keymap", "toggle"],
+            [app_bin, "hardware", "battery", "full"],
+            [app_bin, "hardware", "dgpu", "off"],
+            [app_bin, "hardware", "refresh", "toggle"],
+            [app_bin, "hardware", "logid", "restart"],
+            [app_bin, "hardware", "run", "keymap", "toggle"],
+        ):
+            dis_res = _run(disabled_argv, env=env, cwd=home)
+            assert dis_res.returncode != 0, (disabled_argv, dis_res)
+            assert "not enabled" in dis_res.stderr.lower(), (disabled_argv, dis_res)
+
+        for cid, marker in disabled_markers.items():
+            assert not marker.exists(), f"disabled hardware.d/{cid} must never execute"
         assert not sudo_log.exists(), f"unexpected sudo invocation(s): {sudo_log.read_text()}"
 
-    print("ok       built-in vs external parity and mutual exclusion verified")
+    print("ok       real providers, exact HostReport schema, and fail-closed CLI verified")
 
 
 def main() -> int:
@@ -986,7 +1083,8 @@ def main() -> int:
     test_filesystem_security_boundaries(app_bin)
     test_timeout_isolation(app_bin)
     test_secret_env_isolation(app_bin)
-    test_builtin_external_parity_and_mutual_exclusion(app_bin)
+    test_dgpu_cli_exit_code_matrix(app_bin)
+    test_real_providers_and_fail_closed_cli(app_bin)
     print("Hardware providers integration check passed.")
     return 0
 

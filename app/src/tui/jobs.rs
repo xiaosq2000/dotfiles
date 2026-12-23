@@ -45,10 +45,17 @@ impl Dashboard {
 
 pub(super) enum Update {
     Snapshot(Box<Dashboard>, Option<String>),
-    Hardware(Box<HostReport>, String),
+    Hardware {
+        report: Box<HostReport>,
+        message: String,
+        masked_message: Option<String>,
+    },
     Mux(Vec<(String, MuxState)>, String),
     Foreground(PendingAction),
-    Message(String),
+    Message {
+        raw: String,
+        masked: Option<String>,
+    },
 }
 
 #[derive(Default)]
@@ -138,13 +145,27 @@ impl Jobs {
                 }
                 app.status_msg = Some(message);
             }
-            Update::Hardware(report, message) => {
+            Update::Hardware {
+                report,
+                message,
+                masked_message,
+            } => {
                 app.snapshot.host = *report;
                 app.refresh_hardware();
-                app.status_msg = Some(message);
+                app.status_msg = Some(if app.mask_ips {
+                    masked_message.unwrap_or(message)
+                } else {
+                    message
+                });
             }
             Update::Foreground(action) => app.pending_action = Some(action),
-            Update::Message(message) => app.status_msg = Some(message),
+            Update::Message { raw, masked } => {
+                app.status_msg = Some(if app.mask_ips {
+                    masked.unwrap_or(raw)
+                } else {
+                    raw
+                });
+            }
         }
     }
 
@@ -366,7 +387,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         jobs.run(&mut app, move || {
             rx.recv().unwrap();
-            Update::Message("done".into())
+            Update::Message {
+                raw: "done".into(),
+                masked: None,
+            }
         });
         jobs.poll(&mut app);
         assert!(app.refreshing);

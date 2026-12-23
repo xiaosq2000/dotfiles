@@ -16,11 +16,6 @@ use std::time::Instant;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Control {
-    Keymap,
-    Dgpu,
-    Battery,
-    Refresh,
-    Logid,
     Vpn,
     Wg,
     Tunnel,
@@ -39,13 +34,6 @@ impl Control {
                 (Pair, "pair"),
                 (Clean, "clean ssh"),
             ],
-            Self::Keymap | Self::Logid => &[
-                (Toggle, "toggle"),
-                (Restart, "reload"),
-                (Edit, "edit"),
-                (Sync, "sync"),
-            ],
-            _ => &[(Toggle, "toggle"), (Restart, "reload"), (Sync, "sync")],
         };
         ControlCard {
             id: format!("{self:?}").to_ascii_lowercase(),
@@ -104,297 +92,10 @@ pub fn private(value: &str, mask: bool) -> String {
 }
 
 pub fn hardware(h: &host::HostReport) -> Vec<ControlCard> {
-    let mut cards: Vec<ControlCard> = h
-        .providers
+    h.providers
         .iter()
         .map(crate::hardware_providers::ProviderRecord::to_control_card)
-        .collect();
-
-    let mut controls = Vec::new();
-    if !h.is_external_provider("keymap")
-        && let Some(km) = &h.keymap
-        && (h.desktop_selected || km.installed || km.config_present)
-    {
-        controls.push(Control::Keymap);
-    }
-    if !h.is_external_provider("dgpu") && h.dgpu.is_some() {
-        controls.push(Control::Dgpu);
-    }
-    if !h.is_external_provider("battery") && h.battery.is_some() {
-        controls.push(Control::Battery);
-    }
-    if !h.is_external_provider("refresh") && h.refresh.is_some() {
-        controls.push(Control::Refresh);
-    }
-    if !h.is_external_provider("logid") && h.logid.is_some() {
-        controls.push(Control::Logid);
-    }
-    cards.extend(controls.into_iter().map(|kind| {
-            let (state, label, title, subtitle) = match kind {
-                Control::Keymap => {
-                    let km = h.keymap.as_ref().expect("keymap present");
-                    if !km.installed {
-                        (
-                            State::Warn,
-                            "missing",
-                            "Keymap (keyd)",
-                            "press 'a' to sync".to_string(),
-                        )
-                    } else if km.active {
-                        (
-                            State::On,
-                            "on",
-                            "Keymap (keyd)",
-                            format!("HHKB · {} keyboard(s)", km.keyboards.len()),
-                        )
-                    } else {
-                        (
-                            State::Off,
-                            "off",
-                            "Keymap (keyd)",
-                            "standard passthrough".to_string(),
-                        )
-                    }
-                }
-                Control::Dgpu => {
-                    let d = h.dgpu.as_ref().expect("dgpu present");
-                    let (state, lbl) = match d.setting.as_str() {
-                        "on" => (State::On, "on"),
-                        "off" => (State::Off, "off"),
-                        _ => (State::Warn, "warn"),
-                    };
-                    (state, lbl, "dGPU Display", format!("GNOME: {}", d.gnome))
-                }
-                Control::Battery => {
-                    let b = h.battery.as_ref().expect("battery present");
-                    let (state, lbl) = if !b.available {
-                        (State::Muted, "n/a")
-                    } else if b.persistent_mode == "full" {
-                        (State::Warn, "full")
-                    } else {
-                        (State::On, "80%")
-                    };
-                    let live = b.live_mode.as_deref().unwrap_or("unavailable");
-                    (
-                        state,
-                        lbl,
-                        "Battery Cap",
-                        format!("live {live} · mode {}", b.persistent_mode),
-                    )
-                }
-                Control::Refresh => {
-                    let r = h.refresh.as_ref().expect("refresh present");
-                    let (state, lbl) = if r.active {
-                        (State::On, "on")
-                    } else {
-                        (State::Off, "off")
-                    };
-                    (
-                        state,
-                        lbl,
-                        "Refresh Rate",
-                        format!("60 Hz on battery ({})", r.service_state),
-                    )
-                }
-                Control::Logid => {
-                    let l = h.logid.as_ref().expect("logid present");
-                    let (state, lbl) = if l.binary.is_none() {
-                        (State::Warn, "missing")
-                    } else if l.active {
-                        (State::On, "on")
-                    } else {
-                        (State::Off, "off")
-                    };
-                    (
-                        state,
-                        lbl,
-                        "LogiOps (logid)",
-                        format!("MX mice ({})", l.service_state),
-                    )
-                }
-                _ => unreachable!(),
-            };
-            let mut card = kind.card(state, label, title, subtitle);
-            let lines = &mut card.content.rows;
-            card.heading = match kind {
-                Control::Keymap => {
-                    let km = h.keymap.as_ref().expect("keymap present");
-                    let boot_str = match km.enabled {
-                        Some(true) => "enabled (starts at boot)",
-                        Some(false) => "disabled",
-                        None => "-",
-                    };
-                    lines.push(CardRow::kv(
-                        "Service",
-                        &format!("keyd.service ({})", km.service_state),
-                    ));
-                    lines.push(CardRow::kv("Boot", boot_str));
-                    lines.push(CardRow::kv(
-                        "Config",
-                        if km.config_present {
-                            "/etc/keyd/default.conf (present)"
-                        } else {
-                            "/etc/keyd/default.conf (missing)"
-                        },
-                    ));
-                    lines.push(CardRow::kv(
-                        "Polkit Rule",
-                        if km.polkit_rule_present {
-                            "passwordless toggle ready"
-                        } else {
-                            "missing (press 'a' to sync)"
-                        },
-                    ));
-                    lines.push(CardRow::Text(String::new()));
-                    lines.push(CardRow::section("HHKB Mapping ([main] + [hhkb_fn])"));
-                    lines.push(CardRow::kv(
-                        "Base Layer",
-                        "CapsLock → Left Ctrl · Right Ctrl → Fn (hold)",
-                    ));
-                    lines.push(CardRow::kv(
-                        "Diamond Arrows",
-                        "[ = Up · ; = Left · ' = Right · / = Down",
-                    ));
-                    lines.push(CardRow::kv(
-                        "Navigation",
-                        "k = Home · , = End · l = PgUp · . = PgDn",
-                    ));
-                    lines.push(CardRow::kv("Audio", "a = Vol- · s = Vol+ · d = Mute"));
-                    lines.push(CardRow::kv(
-                        "Edit / Lock",
-                        "Bksp = Del · Tab = CapsLock · \\ = Ins · i = PrtSc",
-                    ));
-                    lines.push(CardRow::kv("Function Row", "1..0, -, =  →  F1..F12"));
-                    lines.push(CardRow::Text(String::new()));
-                    lines.push(CardRow::section("Connected Keyboards"));
-                    lines.push(CardRow::kv(
-                        "Excluded [ids]",
-                        &if km.excluded_ids.is_empty() {
-                            "(none)".to_string()
-                        } else {
-                            km.excluded_ids.join(" · ")
-                        },
-                    ));
-                    for kb in &km.keyboards {
-                        let tag = if kb.internal { " (internal)" } else { "" };
-                        let hint = if !kb.internal && !kb.excluded {
-                            format!("  (exclude: -{})", kb.id)
-                        } else {
-                            String::new()
-                        };
-                        let state = match kb.state.as_str() {
-                            "remapped" => State::On,
-                            "excluded" => State::Info,
-                            _ => State::Off,
-                        };
-                        lines.push(CardRow::Device {
-                            id: kb.id.clone(),
-                            name: format!("{}{tag}", kb.name),
-                            status: kb.state.clone(),
-                            state,
-                            hint,
-                        });
-                    }
-                    "Keymap · keyd"
-                }
-                Control::Dgpu => {
-                    if let Some(dgpu) = &h.dgpu {
-                        lines.push(CardRow::kv("Device", dgpu.pci.as_deref().unwrap_or("-")));
-                        lines.push(CardRow::kv("Setting", &dgpu.setting));
-                        lines.push(CardRow::kv("GNOME", &dgpu.gnome));
-                        lines.push(CardRow::kv("Power", &dgpu.power));
-                        lines.push(CardRow::kv("Open By", &dgpu.open_by));
-                        lines.push(CardRow::kv("Backend", "/usr/local/libexec/dgpu-display"));
-                        if !dgpu.advice.is_empty() {
-                            lines.push(CardRow::Text(String::new()));
-                            lines.push(CardRow::section("Advice"));
-                            for line in &dgpu.advice {
-                                lines.push(CardRow::Warn(line.clone()));
-                            }
-                        }
-                    }
-                    "NVIDIA dGPU"
-                }
-                Control::Battery => {
-                    if let Some(bat) = &h.battery {
-                        lines.push(CardRow::kv(
-                            "Persistent Mode",
-                            if bat.persistent_mode == "full" {
-                                "full (~100% Standard; marker present)"
-                            } else {
-                                "limit (~80% Long_Life; enforced at boot/resume)"
-                            },
-                        ));
-                        lines.push(CardRow::kv(
-                            "Live Sysfs",
-                            bat.live_mode.as_deref().unwrap_or("unavailable"),
-                        ));
-                        lines.push(CardRow::kv("Modes", &bat.available_modes.join(" · ")));
-                        lines.push(CardRow::kv(
-                            "Boot Unit",
-                            match bat.service_enabled {
-                                Some(true) => "battery-charge-limit.service (enabled)",
-                                Some(false) => "battery-charge-limit.service (disabled)",
-                                None => "unknown",
-                            },
-                        ));
-                        lines.push(CardRow::kv("Marker", "/var/lib/dotfiles/battery-full"));
-                    }
-                    "Battery Cap"
-                }
-                Control::Refresh => {
-                    if let Some(rf) = &h.refresh {
-                        lines.push(CardRow::kv(
-                            "User Unit",
-                            &format!("refresh-rate-on-power.service ({})", rf.service_state),
-                        ));
-                        lines.push(CardRow::kv(
-                            "Unit File",
-                            if rf.unit_present {
-                                "deployed"
-                            } else {
-                                "missing"
-                            },
-                        ));
-                        lines.push(CardRow::kv(
-                            "Helper",
-                            "~/.local/libexec/dotfiles/refresh-rate-on-power",
-                        ));
-                        lines.push(CardRow::kv(
-                            "Behavior",
-                            "60 Hz on battery, full refresh rate on AC",
-                        ));
-                    }
-                    "Refresh Rate"
-                }
-                Control::Logid => {
-                    if let Some(lg) = &h.logid {
-                        lines.push(CardRow::kv(
-                            "Service",
-                            &format!("logid.service ({})", lg.service_state),
-                        ));
-                        lines.push(CardRow::kv(
-                            "Binary",
-                            lg.binary.as_deref().unwrap_or("not installed"),
-                        ));
-                        lines.push(CardRow::kv(
-                            "Config",
-                            if lg.config_present {
-                                "/etc/logid.cfg (present)"
-                            } else {
-                                "/etc/logid.cfg (missing)"
-                            },
-                        ));
-                        lines.push(CardRow::kv("Source", "system/desktop/etc/logid.cfg"));
-                    }
-                    "LogiOps · logid"
-                }
-                _ => unreachable!(),
-            }
-            .into();
-            card
-        }));
-    cards
+        .collect()
 }
 
 fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
@@ -417,7 +118,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
             let title_name = first
                 .map(|e| e.name.as_str())
                 .filter(|s| !s.is_empty())
-                .unwrap_or("University of Macau")
+                .unwrap_or("Campus SSL VPN")
                 .to_string();
             let st = first.map(|e| e.state.as_str()).unwrap_or("off");
             let tr = first.and_then(|e| e.transport.as_deref());
@@ -532,12 +233,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                 .enumerate()
                 .find(|(_, c)| c.connected)
                 .map(|(i, c)| mask_client_device_name(&c.name, i, mask));
-            // Keep familiar short fleet badges; arbitrary provider names pass through.
-            let badge = |pr: &crate::alma::AlmaProviderSummary| match pr.machine.as_str() {
-                "workstation" => "ws".to_owned(),
-                "laptop" => "lap".to_owned(),
-                other => other.to_owned(),
-            };
+            let badge = |pr: &crate::alma::AlmaProviderSummary| pr.machine.clone();
             let active = a
                 .providers
                 .iter()
@@ -653,7 +349,6 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
             };
             (state, lbl, crate::alma::ALMA_DISPLAY_NAME.to_string(), sub)
         }
-        _ => unreachable!(),
     };
     let mut card = kind.card(state, &label, &title, subtitle);
     let lines = &mut card.content.rows;
@@ -969,7 +664,6 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
             }
             "Alma Mobile Relay".to_string()
         }
-        _ => unreachable!(),
     };
     card
 }

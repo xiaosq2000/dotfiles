@@ -102,6 +102,10 @@ fn read_context(path: &Path) -> Option<Context> {
     .then_some(ctx)
 }
 
+pub fn read_context_data(path: &Path) -> Option<ChezmoiData> {
+    read_context(path).map(|ctx| ctx.data)
+}
+
 // Only readers of the deployed configuration use the cache. Doctor, sync and
 // source editing commands must see undeployed changes via chezmoi data.
 pub fn deployed_context(home: &Path) -> (Option<String>, ChezmoiData) {

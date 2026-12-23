@@ -64,7 +64,7 @@ enum Commands {
         action: AgentAction,
     },
 
-    /// Manage personal hardware & system controls (keymap, dgpu, battery, refresh, logid)
+    /// Manage configured hardware & system controls (hardware.d providers)
     #[command(visible_alias = "hw", alias = "host")]
     Hardware {
         #[command(subcommand)]

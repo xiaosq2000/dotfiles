@@ -34,7 +34,6 @@ pub const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_STDOUT_BYTES: usize = 262_144;
 const MAX_STDERR_BYTES: usize = 32 * 1024;
 pub const AUTH_REQUIRED_EXIT_CODE: i32 = 77;
-pub const BUILTIN_ENV_VAR: &str = "DOTFILES_HARDWARE_BUILTIN";
 pub const NONINTERACTIVE_ENV_VAR: &str = "DOTFILES_NONINTERACTIVE";
 
 /// Exact environment allowlist forwarded to hardware provider subprocesses.
@@ -521,28 +520,17 @@ pub fn hardware_dir_for_home(home: &Path) -> PathBuf {
     path
 }
 
-pub fn builtin_override_enabled() -> bool {
-    env::var(BUILTIN_ENV_VAR).as_deref() == Ok("1")
-}
-
 /// Resolve the active machine's ordered list of trusted hardware provider IDs.
 pub fn trusted_providers(data: Option<&ChezmoiData>) -> Vec<String> {
-    if builtin_override_enabled() {
-        return Vec::new();
-    }
     let machine_override = env::var("DOTFILES_MACHINE").ok();
-    trusted_providers_with_overrides(data, None, machine_override.as_deref())
+    trusted_providers_with_overrides(data, machine_override.as_deref())
 }
 
 /// Pure helper for resolving trusted hardware providers without mutating process env.
 pub fn trusted_providers_with_overrides(
     data: Option<&ChezmoiData>,
-    builtin_env: Option<&str>,
     machine_override: Option<&str>,
 ) -> Vec<String> {
-    if builtin_env == Some("1") {
-        return Vec::new();
-    }
     let Some(data) = data else {
         return Vec::new();
     };
@@ -1068,7 +1056,6 @@ pub fn build_foreground_command(
         provider_id: id.to_string(),
         action_id: action_id.to_string(),
         pause,
-        trusted: trusted.to_vec(),
     })
 }
 
@@ -1454,7 +1441,7 @@ exit 1
     }
 
     #[test]
-    fn trusted_providers_precedence_and_builtin_override() {
+    fn trusted_providers_precedence_and_machine_override() {
         let mut bundles = BTreeMap::new();
         bundles.insert(
             "desktop".to_string(),
@@ -1511,23 +1498,18 @@ exit 1
 
         // Bundle union preserves order and deduplicates.
         assert_eq!(
-            trusted_providers_with_overrides(Some(&data), None, None),
+            trusted_providers_with_overrides(Some(&data), None),
             vec!["keymap", "logid", "dgpu", "battery"]
         );
         // Machine override wins over bundles.
         assert_eq!(
-            trusted_providers_with_overrides(Some(&data), None, Some("box-b")),
+            trusted_providers_with_overrides(Some(&data), Some("box-b")),
             vec!["battery", "custom"]
         );
         // Explicit empty machine override (`hardware_providers = []`) disables bundle providers.
-        assert!(
-            trusted_providers_with_overrides(Some(&data), None, Some("box-disabled")).is_empty()
-        );
+        assert!(trusted_providers_with_overrides(Some(&data), Some("box-disabled")).is_empty());
         // Clean server has empty allowlist.
-        assert!(trusted_providers_with_overrides(Some(&data), None, Some("server")).is_empty());
-        // DOTFILES_HARDWARE_BUILTIN=1 bypasses all external providers.
-        assert!(trusted_providers_with_overrides(Some(&data), Some("1"), None).is_empty());
-        assert!(trusted_providers_with_overrides(Some(&data), Some("1"), Some("box-b")).is_empty());
+        assert!(trusted_providers_with_overrides(Some(&data), Some("server")).is_empty());
 
         // Deserialization distinguishes omitted (`None`) from explicit empty (`Some([])`).
         let omitted: MachineSpec = serde_json::from_str(r#"{"bundles":["desktop"]}"#).unwrap();

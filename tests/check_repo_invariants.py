@@ -287,9 +287,6 @@ PERSONAL_NAME_RE = re.compile(
 # Known legacy files under app/src/ and dot_local/libexec/dotfiles/ that still contain
 # personal host, organization, or bundle names. Remove entries as files are cleaned up or moved out.
 LEGACY_PERSONAL_FILES = {
-    "app/src/cli/hardware.rs",
-    "app/src/host.rs",
-    "app/src/tui/adapters.rs",
     "app/src/vpn.rs",
     "dot_local/libexec/dotfiles/executable_agent-jail",
     "dot_local/libexec/dotfiles/executable_alma-server-sandbox",
@@ -1057,7 +1054,7 @@ def check_rust_module_boundaries() -> None:
 
     for path in [
         *(APP_SRC / "upgrade").rglob("*.rs"),
-        *(APP_SRC / f"{name}.rs" for name in ("vpn", "wg", "alma", "herdr", "network", "host", "keymap", "infra")),
+        *(APP_SRC / f"{name}.rs" for name in ("vpn", "wg", "alma", "herdr", "network", "host", "hardware_providers", "infra")),
     ]:
         rel = path.relative_to(ROOT).as_posix()
         if "crate::doctor" in path.read_text(encoding="utf-8"):
