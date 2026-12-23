@@ -221,6 +221,7 @@ impl Inventory {
             let plugins = crate::upgrade::sheldon_dirs(cat);
             for target in &cat.targets {
                 let found = match target.layer {
+                    Layer::Pixi if target.kind == "self" => continue,
                     Layer::Pixi => envs.join(&target.id).join("conda-meta").is_dir(),
                     Layer::Sheldon => plugins.contains_key(&target.id),
                     _ => continue,
@@ -268,6 +269,15 @@ impl Inventory {
             .iter_mut()
             .filter(|r| matches!(r.layer, "pixi" | "sheldon"))
         {
+            if row.layer == "pixi" && row.category == "manager" {
+                let pixi = snapshot.report.checks.toolchain.pixi.as_deref();
+                row.ok = pixi.is_some();
+                row.status = if row.ok { "installed" } else { "missing" }.into();
+                if let Some(ver) = pixi {
+                    row.detail = ver.into();
+                }
+                continue;
+            }
             row.ok = self.present.contains(&format!("{}:{}", row.layer, row.id));
             row.status = if row.ok { "present" } else { "not found" }.into();
         }
@@ -319,6 +329,9 @@ impl Inventory {
                     "mise" => data.mise.get(&row.id).map(|s| &s.tags),
                     "fetch" => data.downloads.get(&row.id).map(|s| &s.tags),
                     "system" => data.system_packages.get(&row.id).map(|s| &s.tags),
+                    "pixi" if row.category == "manager" => {
+                        data.software_defaults.get("bootstrap").map(|s| &s.tags)
+                    }
                     "pixi" => data.packages.get(&row.id).map(|s| &s.tags),
                     layer => data.software_defaults.get(layer).map(|s| &s.tags),
                 }

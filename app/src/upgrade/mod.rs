@@ -71,6 +71,7 @@ impl Item {
     fn new(t: &Target, old: &str, new: Option<&str>, status: &str) -> Self {
         let kind = match t.layer {
             Layer::Mise => "cli",
+            Layer::Pixi if !t.kind.is_empty() => &t.kind,
             Layer::Pixi => "env",
             Layer::Sheldon => "zsh",
             Layer::Fetch => &t.kind,
@@ -156,7 +157,11 @@ impl Probe {
 
     fn finish(&mut self, layer: Layer, start: Instant) {
         self.elapsed = elapsed(start);
-        self.items.sort_by(|a, b| a.id.cmp(&b.id));
+        self.items.sort_by(|a, b| {
+            (a.kind.as_deref() != Some("self"))
+                .cmp(&(b.kind.as_deref() != Some("self")))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         if self.failed > 0 && self.status != "error" {
             self.status = "warn".into();
             let action = if layer == Layer::Sheldon {

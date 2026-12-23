@@ -155,16 +155,16 @@ fn proxy_warning_for_route(raw: &str, vars: &[&str]) -> Option<String> {
             .any(|s| route.eq_ignore_ascii_case(s))
     {
         return Some(format!(
-            "metered proxy route detected (`sbc route`: {}); switch to `ai-only`/`gfw-proxy` or unset proxy vars before large downloads",
+            "metered proxy route (`sbc route`: {}); switch to ai-only/gfw-proxy or unset proxy vars",
             route
         ));
     }
     let hint = if route.is_empty() {
-        "verify route is unmetered before large downloads"
+        "verify unmetered before large downloads"
     } else {
-        "unset proxy vars before large downloads if routed through a metered proxy"
+        "unset before large downloads if metered"
     };
-    (!vars.is_empty()).then(|| format!("shell proxy env active ({}); {hint}", vars.join(", ")))
+    (!vars.is_empty()).then(|| format!("proxy env active ({}) — {hint}", vars.join(", ")))
 }
 
 #[test]

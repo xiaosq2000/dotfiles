@@ -148,6 +148,23 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
 {{- end -}}
 {{- $packagesCatalog := get . "packages" | default dict -}}
 {{- $pixiKeys := list -}}
+{{- if and $selection.packages (not (has "pixi" $selection.packages)) -}}
+{{-   $pixiSelfKey := "pixi:pixi" -}}
+{{-   $_ := set $activeKeys $pixiSelfKey true -}}
+{{-   $pixiKeys = append $pixiKeys $pixiSelfKey -}}
+{{-   $upgTargets = append $upgTargets (dict
+        "layer" "pixi"
+        "id" "pixi"
+        "backend_id" "pixi"
+        "kind" "self"
+        "policy" "latest"
+        "requested" "latest"
+        "channels" (list)
+        "git" false
+        "aliases" (list)
+        "description" "Pixi package manager"
+      ) -}}
+{{- end -}}
 {{- range $pkg := $selection.packages -}}
 {{-   $rawSpec := get $packagesCatalog $pkg | default dict -}}
 {{-   $pspec := get $rawSpec "exposed" | default (list $pkg) -}}
@@ -239,7 +256,7 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
 {{- end -}}
 {{- $upgGroups := dict
       "mise" (dict "description" "All mise items (CLIs, runtimes, LSPs, and agents)" "members" ($miseKeys | sortAlpha))
-      "pixi" (dict "description" "All pixi items (Global environments)" "members" ($pixiKeys | sortAlpha))
+      "pixi" (dict "description" "All pixi items (Manager binary and global environments)" "members" ($pixiKeys | sortAlpha))
       "fetch" (dict "description" "All fetch items (managed apps and fonts)" "members" ($fetchKeys | sortAlpha))
       "sheldon" (dict "description" "All sheldon items (Zsh plugins)" "members" ($sheldonKeys | sortAlpha))
       "apps" (dict "description" "Managed app downloads (kitty, alma-server)" "members" ($appKeys | sortAlpha))

@@ -199,10 +199,20 @@ impl Catalog {
             bail!("ambiguous {kind} '{token}'; specify one of: {options}");
         }
         if let Some(key) = exact.first() {
-            if Layer::parse(token).is_some() && !key.starts_with(&format!("{token}:")) {
-                notices.push(format!(
-                    "note: '{token}' matched {key} (use @{token} for the whole {token} layer)"
-                ));
+            if let Some(layer) = Layer::parse(token) {
+                let extra_in_layer = self
+                    .groups
+                    .get(token)
+                    .is_some_and(|g| g.members.iter().any(|m| m != key));
+                if !key.starts_with(&format!("{token}:")) {
+                    notices.push(format!(
+                        "note: '{token}' matched {key} (use @{token} for the whole {token} layer)"
+                    ));
+                } else if layer == Layer::Pixi && extra_in_layer {
+                    notices.push(format!(
+                        "note: '{token}' matched {key} (use @{token} for all {token} environments)"
+                    ));
+                }
             }
             return Ok(exact);
         }
@@ -282,6 +292,35 @@ mod tests {
         assert!(plan.notices[0].contains("@mise"));
         let plan = cat.select(&["sheldon".into()], &[], &[]).unwrap();
         assert_eq!(plan.notices, ["note: 'sheldon' matched layer @sheldon"]);
+    }
+
+    #[test]
+    fn bare_pixi_matches_self_target_and_notes_layer_group() {
+        let cat = Catalog::parse(
+            r#"{"upgrade_catalog":{"schema_version":1,
+            "targets":[
+                {"layer":"pixi","id":"pixi","backend_id":"pixi","kind":"self","policy":"latest"},
+                {"layer":"pixi","id":"git","backend_id":"git","kind":"env","policy":"latest"}
+            ],"groups":{
+                "pixi":{"members":["pixi:git","pixi:pixi"]}
+            }}}"#,
+        )
+        .unwrap();
+        let self_only = cat.select(&["pixi".into()], &[], &[]).unwrap();
+        assert_eq!(self_only.keys, BTreeSet::from(["pixi:pixi".into()]));
+        assert!(
+            self_only
+                .notices
+                .iter()
+                .any(|n| n.contains("pixi:pixi") && n.contains("@pixi")),
+            "{:?}",
+            self_only.notices
+        );
+        let all = cat.select(&["@pixi".into()], &[], &[]).unwrap();
+        assert_eq!(
+            all.keys,
+            BTreeSet::from(["pixi:git".into(), "pixi:pixi".into()])
+        );
     }
 
     #[test]

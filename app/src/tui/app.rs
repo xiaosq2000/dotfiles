@@ -408,6 +408,7 @@ impl App {
         if let Some(cat) = compiled_cat {
             for t in &cat.targets {
                 let (category, fallback) = match t.layer {
+                    Layer::Pixi if t.kind == "self" => ("manager", "Pixi package manager"),
                     Layer::Pixi => ("pixi", "pixi global environment"),
                     Layer::Sheldon => ("zsh", "sheldon zsh plugin"),
                     _ => continue,
