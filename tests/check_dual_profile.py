@@ -117,6 +117,8 @@ def _assemble_clean_source(dest: Path) -> None:
     for item in sorted(libexec_src.rglob("*")):
         if "__pycache__" in item.parts or item.suffix == ".pyc":
             continue
+        if "hardware.d" in item.relative_to(libexec_src).parts:
+            continue
         if item.is_file() or item.is_symlink():
             rel = item.relative_to(ROOT)
             target = dest / rel
@@ -149,6 +151,7 @@ def _assemble_clean_source(dest: Path) -> None:
         "private_dot_agents",
         "private_dot_config/systemd",
         "private_dot_config/dotfiles/private_wireguard",
+        "dot_local/libexec/dotfiles/hardware.d",
         ".chezmoidata/secrets.toml",
         ".chezmoidata/vpns.toml",
         ".chezmoidata/system.toml",
@@ -666,6 +669,28 @@ def _run_clean_sample(rust_app: str, real_chezmoi: str) -> None:
         assert rec_state2["domains"]["toolchain"]["summary"] == "up to date", rec_state2["domains"]["toolchain"]
         assert rec_state2["domains"]["integrations"]["summary"] == "up to date", rec_state2["domains"]["integrations"]
         assert not sudo_log.exists(), "sudo must never be called on rootless clean sample"
+
+        # 9. Verify `dotfiles hardware` stays empty on clean server and never executes untrusted providers.
+        hw_report = json.loads(_run([rust_app, "hardware", "status", "--json"], env=env, cwd=home).stdout)
+        assert not hw_report.get("cards"), hw_report
+
+        hw_dir = home / ".local/libexec/dotfiles/hardware.d"
+        hw_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(hw_dir, 0o755)
+        rogue_marker = root / "rogue-hardware-executed"
+        rogue = hw_dir / "rogue"
+        rogue.write_text(
+            "#!/bin/sh\n"
+            f": > {shlex.quote(str(rogue_marker))}\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(rogue, 0o755)
+
+        hw_report_after = json.loads(_run([rust_app, "hardware", "status", "--json"], env=env, cwd=home).stdout)
+        assert not hw_report_after.get("cards"), hw_report_after
+        _run([rust_app, "hardware", "--help"], env=env, cwd=home)
+        assert not rogue_marker.exists(), "untrusted hardware.d/rogue must never be executed"
 
     print("ok       clean-sample dual-profile check passed (lab-server, rootless)")
 

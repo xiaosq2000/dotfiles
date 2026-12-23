@@ -1312,7 +1312,10 @@ fn load_fast_chezmoi_bootstrap(home: &Path) -> (ChezmoiCheck, Option<ChezmoiData
     let sudo = m_info.map(|m| m.sudo).unwrap_or(false);
     let manage_system = m_info.map(|m| m.manage_system).unwrap_or(false);
 
-    let has_any = !machine.is_empty() || !theme.is_empty() || !data.machines.is_empty();
+    let has_any = !machine.is_empty()
+        || !theme.is_empty()
+        || !data.machines.is_empty()
+        || !data.bundles.is_empty();
     let check = ChezmoiCheck {
         status: "pending".to_string(),
         detail: None,
@@ -1336,8 +1339,9 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
     let home = home_dir();
     let (chezmoi, data) = load_fast_chezmoi_bootstrap(&home);
     let bundles = chezmoi.bundles.clone();
+    let host_bundles = crate::host::host_bundles_for_data(data.as_ref());
     let (secrets, policy) = check_secrets(&home, data.as_ref());
-    let host = crate::host::collect_bootstrap_report(&bundles);
+    let host = crate::host::collect_bootstrap_report_with_data(&host_bundles, data.as_ref());
     let network = crate::network::collect_bootstrap_report(data.as_ref());
     let herdr = crate::herdr::collect_bootstrap_report(data.as_ref());
 
@@ -1610,6 +1614,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
             let h_wg = scope.spawn(move || {
                 crate::wg::check_wg_doctor(machine_ref, wg_enabled, vpns_ref, true)
             });
+            let (host_bundles, host_data) = crate::host::deployed_host_context(home_ref);
             let (sec_pol, tc, fetch) = h_sec_tc.join().expect("secrets/toolchain thread");
             let rec = h_reconcile.join().expect("reconcile thread");
             let ag = h_agents.join().expect("agents thread");
@@ -1623,13 +1628,16 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
                 rec,
                 ag,
                 sys,
-                crate::host::collect_bootstrap_report(bundles_ref),
+                crate::host::collect_bootstrap_report_with_data(&host_bundles, host_data.as_ref()),
                 crate::network::NetworkReport::default(),
                 wg_check,
                 herdr_rep,
             )
         } else {
-            let h_host = scope.spawn(move || crate::host::collect_report(bundles_ref));
+            let h_host = scope.spawn(move || {
+                let (host_bundles, host_data) = crate::host::deployed_host_context(home_ref);
+                crate::host::collect_report_with_data(&host_bundles, host_data.as_ref())
+            });
             let h_net = scope.spawn(move || {
                 crate::network::collect_report_from_data(data_ref, false)
             });

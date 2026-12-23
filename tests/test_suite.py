@@ -185,6 +185,12 @@ class UnitChecks(unittest.TestCase):
     def test_agent_jail_and_policy(self):
         _run_script([sys.executable, str(TESTS / "check_agent_jail.py")])
 
+    def test_hardware_providers_laptop(self):
+        _run_script([sys.executable, str(TESTS / "check_hw_laptop.py")])
+
+    def test_hardware_providers_desktop(self):
+        _run_script([sys.executable, str(TESTS / "check_hw_desktop.py")])
+
     @unittest.skipUnless(shutil.which("nvim"), "requires Neovim")
     def test_nvim_native(self):
         with tempfile.TemporaryDirectory(prefix="dotfiles-nvim-") as tmp:
@@ -741,6 +747,10 @@ class ChezmoiChecks(unittest.TestCase):
     @unittest.skipIf(os.environ.get("SKIP_RUST_APP") == "1", "Rust app binary tested in CI app job")
     def test_dual_profile(self):
         _run_script([sys.executable, str(TESTS / "check_dual_profile.py")])
+
+    @unittest.skipIf(os.environ.get("SKIP_RUST_APP") == "1", "Rust app binary tested in CI app job")
+    def test_hardware_providers(self):
+        _run_script([sys.executable, str(TESTS / "check_hardware_providers.py")])
 
 
 class SecretHookChecks(unittest.TestCase):

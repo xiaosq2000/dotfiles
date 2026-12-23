@@ -6,8 +6,13 @@ use crate::tui::{
     clean_mux_in_tui, current_dotfiles_exe, edit_config,
     jobs::{Jobs, Update},
 };
-use crate::{host, infra::home_dir, keymap, network};
-use std::path::PathBuf;
+use crate::{
+    hardware_providers::{self, ActionOutcome, ProviderActionMode},
+    host,
+    infra::home_dir,
+    keymap, network,
+};
+use std::path::{Path, PathBuf};
 
 pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
     use ActionKey::*;
@@ -338,13 +343,16 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
     }
 }
 fn toggle_keymap_in_tui(app: &mut App, jobs: &mut Jobs) {
-    if !app.snapshot.host.keymap.installed {
+    let Some(km) = &app.snapshot.host.keymap else {
+        return;
+    };
+    if !km.installed {
         app.status_msg =
             Some("keyd is not installed — press 'a' to run `dotfiles sync`.".to_string());
         return;
     }
-    let target_on = !app.snapshot.host.keymap.active;
-    if target_on && !app.snapshot.host.keymap.config_present {
+    let target_on = !km.active;
+    if target_on && !km.config_present {
         app.status_msg = Some(format!(
             "{} missing — press 'a' to run `dotfiles sync`.",
             keymap::KEYD_CONFIG_PATH
@@ -357,17 +365,39 @@ fn toggle_keymap_in_tui(app: &mut App, jobs: &mut Jobs) {
 }
 
 fn reload_keymap_in_tui(app: &mut App, jobs: &mut Jobs) {
-    if !app.snapshot.host.keymap.installed {
+    let Some(km) = &app.snapshot.host.keymap else {
+        return;
+    };
+    if !km.installed {
         app.status_msg =
             Some("keyd is not installed — press 'a' to run `dotfiles sync`.".to_string());
         return;
     }
-    if !app.snapshot.host.keymap.active {
+    if !km.active {
         app.status_msg =
             Some("keyd is currently off — press Space/t to enable it first.".to_string());
         return;
     }
     manage_keymap(app, jobs, "restart");
+}
+
+fn collect_refreshed_host_report(
+    custom_home: Option<&Path>,
+    bundles: &[String],
+    trusted: &[String],
+) -> host::HostReport {
+    match custom_home {
+        Some(home) => host::collect_report_with_trusted(bundles, home, trusted),
+        None => {
+            let (deployed_bundles, deployed_data) = host::deployed_host_context(&home_dir());
+            let effective_bundles = if deployed_data.is_some() {
+                deployed_bundles
+            } else {
+                bundles.to_vec()
+            };
+            host::collect_report_with_data(&effective_bundles, deployed_data.as_ref())
+        }
+    }
 }
 
 fn refresh_hardware(
@@ -376,10 +406,145 @@ fn refresh_hardware(
     work: impl FnOnce() -> String + Send + 'static,
 ) {
     let bundles = app.snapshot.report.checks.chezmoi.bundles.clone();
+    let custom_home = app.snapshot.host.provider_home.clone();
+    let trusted = app.snapshot.host.trusted_provider_ids.clone();
     jobs.run(app, move || {
         let message = work();
-        Update::Hardware(Box::new(host::collect_report(&bundles)), message)
+        let report = collect_refreshed_host_report(custom_home.as_deref(), &bundles, &trusted);
+        Update::Hardware(Box::new(report), message)
     });
+}
+
+pub fn dispatch_provider(
+    app: &mut App,
+    jobs: &mut Jobs,
+    provider_id: String,
+    action_id: String,
+    mode: ProviderActionMode,
+    pause: PauseMode,
+    edit_path: Option<String>,
+) {
+    match mode {
+        ProviderActionMode::Refresh => {
+            refresh_hardware(app, jobs, || "Refreshed hardware telemetry.".into());
+        }
+        ProviderActionMode::Sync => {
+            app.pending_action = Some(PendingAction::RunCommand {
+                label: "dotfiles sync".to_string(),
+                prog: current_dotfiles_exe(),
+                args: vec!["sync".to_string()],
+                pause: PauseMode::Always,
+            });
+        }
+        ProviderActionMode::Edit => {
+            let Some(rel) = edit_path.filter(|p| hardware_providers::valid_edit_path(p)) else {
+                app.status_msg = Some("Invalid or missing edit path for provider.".to_string());
+                return;
+            };
+            let source_root = app
+                .snapshot
+                .report
+                .checks
+                .chezmoi
+                .source_path
+                .as_deref()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home_dir().join(".local/share/chezmoi"));
+            match hardware_providers::resolve_edit_path(&source_root, &rel) {
+                Ok(resolved) => app.pending_action = Some(edit_config(resolved)),
+                Err(err) => {
+                    app.status_msg = Some(if app.mask_ips {
+                        "Edit path rejected.".to_string()
+                    } else {
+                        format!("Edit path rejected: {err}")
+                    });
+                }
+            }
+        }
+        ProviderActionMode::Foreground => {
+            let trusted = app.snapshot.host.trusted_provider_ids.clone();
+            let home = app.snapshot.host.provider_home_dir();
+            let label = format!("dotfiles hardware run {provider_id} {action_id}");
+            match hardware_providers::build_foreground_command(
+                &home,
+                &provider_id,
+                &action_id,
+                pause,
+                label,
+                &trusted,
+            ) {
+                Ok(pending) => app.pending_action = Some(pending),
+                Err(err) => {
+                    app.status_msg = Some(if app.mask_ips {
+                        "Hardware action failed.".to_string()
+                    } else {
+                        format!("{provider_id} {action_id} blocked: {err:#}")
+                    });
+                }
+            }
+        }
+        ProviderActionMode::Background => {
+            let trusted = app.snapshot.host.trusted_provider_ids.clone();
+            let custom_home = app.snapshot.host.provider_home.clone();
+            let home = app.snapshot.host.provider_home_dir();
+            let bundles = app.snapshot.report.checks.chezmoi.bundles.clone();
+            let mask = app.mask_ips;
+            let label = format!("dotfiles hardware run {provider_id} {action_id}");
+            app.status_msg = Some(format!("Running {provider_id} {action_id}..."));
+            jobs.run(app, move || {
+                match hardware_providers::run_provider_action(
+                    &home,
+                    &provider_id,
+                    &action_id,
+                    false,
+                    &trusted,
+                ) {
+                    Ok(ActionOutcome::NeedsForeground) => {
+                        Update::Foreground(PendingAction::RunProvider {
+                            label,
+                            provider_id,
+                            action_id,
+                            pause,
+                            trusted,
+                        })
+                    }
+                    Ok(outcome @ (ActionOutcome::Success { .. } | ActionOutcome::Failed { .. })) => {
+                        let report = collect_refreshed_host_report(
+                            custom_home.as_deref(),
+                            &bundles,
+                            &trusted,
+                        );
+                        let toast = match outcome {
+                            ActionOutcome::Success { message } => {
+                                if mask {
+                                    "Hardware action completed.".to_string()
+                                } else {
+                                    message
+                                }
+                            }
+                            ActionOutcome::Failed { message, .. } => {
+                                if mask {
+                                    "Hardware action failed.".to_string()
+                                } else {
+                                    format!("{provider_id} {action_id} failed: {message}")
+                                }
+                            }
+                            ActionOutcome::NeedsForeground => unreachable!(),
+                        };
+                        Update::Hardware(Box::new(report), toast)
+                    }
+                    Err(err) => {
+                        let toast = if mask {
+                            "Hardware action failed.".to_string()
+                        } else {
+                            format!("{provider_id} {action_id} blocked: {err:#}")
+                        };
+                        Update::Message(toast)
+                    }
+                }
+            });
+        }
+    }
 }
 
 fn manage_keymap(app: &mut App, jobs: &mut Jobs, verb: &'static str) {
@@ -394,7 +559,7 @@ fn manage_keymap(app: &mut App, jobs: &mut Jobs, verb: &'static str) {
                 pause: PauseMode::Never,
             });
         }
-        report.keymap = keymap::collect_report();
+        report.keymap = Some(keymap::collect_report());
         let message = if verb == "restart" {
             format!("Reloaded {}.", keymap::KEYD_CONFIG_PATH)
         } else {

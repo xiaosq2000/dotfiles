@@ -115,14 +115,27 @@ pub fn deployed_context(home: &Path) -> (Option<String>, ChezmoiData) {
     )
 }
 
+/// Return the active machine name from `data`, honoring a non-empty `DOTFILES_MACHINE` override.
+pub fn active_machine_name(data: &ChezmoiData) -> String {
+    active_machine_name_with_override(data, env::var("DOTFILES_MACHINE").ok().as_deref())
+}
+
+/// Pure helper for resolving the active machine name without mutating process env.
+pub fn active_machine_name_with_override(
+    data: &ChezmoiData,
+    machine_override: Option<&str>,
+) -> String {
+    machine_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(data.machine.as_str())
+        .to_string()
+}
+
 /// Honor the explicit host override used by service commands and provisioning.
 pub fn current_machine() -> (String, Option<crate::model::MachineSpec>) {
     let (_, mut data) = deployed_context(&home_dir());
-    let machine = env::var("DOTFILES_MACHINE")
-        .ok()
-        .map(|name| name.trim().to_string())
-        .filter(|name| !name.is_empty())
-        .unwrap_or(data.machine);
+    let machine = active_machine_name(&data);
     let spec = data.machines.remove(&machine);
     (machine, spec)
 }

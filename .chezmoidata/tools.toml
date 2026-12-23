@@ -8,6 +8,8 @@
 #                    private payloads from .chezmoidata/downloads.toml (dotfiles-fetch)
 #   system_packages  distro packages installed by `dotfiles sync` on hosts with
 #                    sudo = true and manageSystem = true
+#   hardware_providers
+#                    trusted external hardware.d/ provider ids for `dotfiles hardware`
 #   config           destination paths deployed only when the bundle is selected
 #
 # Six capability layers cover the entire fleet:
@@ -158,6 +160,7 @@ system_packages = [
     "libnotify",
     "logiops",
 ]
+hardware_providers = ["keymap", "logid"]
 config = [
     ".config/kitty",
     ".config/zathura",
@@ -170,18 +173,24 @@ config = [
     ".local/bin/zotero-pmlr",
     ".agents/skills/zotero-pmlr",
     ".config/dotfiles/zotero-user.js",
+    ".local/libexec/dotfiles/hardware.d/keymap",
+    ".local/libexec/dotfiles/hardware.d/logid",
 ]
 
 [bundles.laptop]
 description = "Laptop mobility: off-campus VPN plugin, loopback SSH ingress, and battery panel refresh-rate service."
 packages = []
 system_packages = ["openconnect-nm", "openssh-server"]
+hardware_providers = ["dgpu", "battery", "refresh"]
 # The refresh-rate service watches UPower over the system bus and changes mode
 # through mutter over the session bus using system python3 with gi bindings.
 config = [
     ".local/libexec/dotfiles/refresh-rate-on-power",
     ".config/systemd/user/refresh-rate-on-power.service",
     ".config/systemd/user/graphical-session.target.wants/refresh-rate-on-power.service",
+    ".local/libexec/dotfiles/hardware.d/dgpu",
+    ".local/libexec/dotfiles/hardware.d/battery",
+    ".local/libexec/dotfiles/hardware.d/refresh",
 ]
 
 ################################################################################

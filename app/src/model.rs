@@ -75,6 +75,8 @@ pub struct MachineSpec {
     #[serde(default)]
     pub bundles: Vec<String>,
     #[serde(default)]
+    pub hardware_providers: Option<Vec<String>>,
+    #[serde(default)]
     pub sudo: bool,
     #[serde(rename = "manageSystem", default)]
     pub manage_system: bool,
@@ -124,6 +126,8 @@ pub struct BundleSpec {
     pub downloads: Vec<String>,
     #[serde(default)]
     pub system_packages: Vec<String>,
+    #[serde(default)]
+    pub hardware_providers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

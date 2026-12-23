@@ -207,7 +207,9 @@ fn software_collections_overlap_without_duplicating_assets() {
     press(&mut app, Enter);
     assert_eq!(app.filtered_tool_items().len(), 1);
     press(&mut app, Char('U'));
-    let super::PendingAction::RunCommand { args, .. } = app.pending_action.take().unwrap();
+    let super::PendingAction::RunCommand { args, .. } = app.pending_action.take().unwrap() else {
+        panic!("expected RunCommand");
+    };
     assert_eq!(args, ["upgrade", "mise:ruff"]);
     press(&mut app, Esc);
     assert_eq!(app.library.visible(), open);
@@ -285,9 +287,15 @@ fn dynamic_tabs_match_numbers_cycles_and_mouse_cells() {
     for desktop in [true, false] {
         let mut next = app.snapshot.clone();
         let h = &mut next.host;
+        h.providers.clear();
+        h.trusted_provider_ids.clear();
         h.desktop_selected = desktop;
-        h.keymap.installed = false;
-        h.keymap.config_present = false;
+        h.keymap = desktop.then(|| {
+            let mut km = crate::keymap::collect_bootstrap_report();
+            km.installed = false;
+            km.config_present = false;
+            km
+        });
         h.dgpu = None;
         h.refresh = None;
         h.battery = None;
@@ -368,7 +376,9 @@ fn builtin_reports_keep_all_controls_and_foreground_modes() {
         let panel = screen(&mut app).join("\n");
         assert!(panel.contains(&app.hardware_cards[i].heading));
         press(&mut app, Char(key));
-        let PendingAction::RunCommand { pause, .. } = app.pending_action.take().unwrap();
+        let PendingAction::RunCommand { pause, .. } = app.pending_action.take().unwrap() else {
+            panic!("expected RunCommand");
+        };
         assert_eq!(pause, mode);
     }
     app.set_tab(Tab::Network);
@@ -401,7 +411,9 @@ fn builtin_reports_keep_all_controls_and_foreground_modes() {
         press(&mut app, Char('m'));
     }
     press(&mut app, Char('p'));
-    let PendingAction::RunCommand { args, pause, .. } = app.pending_action.take().unwrap();
+    let PendingAction::RunCommand { args, pause, .. } = app.pending_action.take().unwrap() else {
+        panic!("expected RunCommand");
+    };
     assert_eq!(args, ["network", "alma", "pair"]);
     assert_eq!(pause, PauseMode::Always);
 }
@@ -505,7 +517,10 @@ fn serialized_cards_drive_both_panels_shortcuts_and_mask() {
         ] {
             assert!(raw.last().unwrap().contains(&format!("do-{key}")));
             press(&mut app, code);
-            let PendingAction::RunCommand { label, pause, .. } = app.pending_action.take().unwrap();
+            let PendingAction::RunCommand { label, pause, .. } = app.pending_action.take().unwrap()
+            else {
+                panic!("expected RunCommand");
+            };
             assert_eq!(pause, PauseMode::OnError);
             assert_eq!(label, format!("do-{key}"));
         }
@@ -572,8 +587,14 @@ fn tui_chrome_is_minimalist_pua_free_and_aligned() {
     snap.report.checks.shell_git.sbc_route = Some(
         "\x1b[1m\x1b[38;2;196;167;231m\u{f0483}\x1b[0m Active route: china-direct".to_string(),
     );
-    snap.host.keymap.installed = true;
-    snap.host.keymap.active = true;
+    snap.host.providers.clear();
+    snap.host.trusted_provider_ids.clear();
+    let km = snap
+        .host
+        .keymap
+        .get_or_insert_with(crate::keymap::collect_bootstrap_report);
+    km.installed = true;
+    km.active = true;
 
     let mut app = App::new(snap);
     app.set_tab(Tab::Hardware);
@@ -1039,12 +1060,13 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
     clean_snap.policy = Some(clean_policy.policy);
     clean_snap.fetch_items.clear();
     clean_snap.host.desktop_selected = false;
-    clean_snap.host.keymap.installed = false;
-    clean_snap.host.keymap.config_present = false;
+    clean_snap.host.keymap = None;
     clean_snap.host.dgpu = None;
     clean_snap.host.battery = None;
     clean_snap.host.refresh = None;
     clean_snap.host.logid = None;
+    clean_snap.host.providers.clear();
+    clean_snap.host.trusted_provider_ids.clear();
     clean_snap.network = crate::network::NetworkReport {
         machine: "lab-server".into(),
         ..Default::default()
@@ -1151,6 +1173,8 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
 
     let mut existing_snap = super::tests::mesh_fixture();
     existing_snap.network.alma = super::tests::relay_fixture().network.alma;
+    existing_snap.host.providers.clear();
+    existing_snap.host.trusted_provider_ids.clear();
     existing_snap.host.desktop_selected = true;
     existing_snap.host.battery = Some(crate::host::BatteryStatus {
         available: true,
@@ -1216,4 +1240,283 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
     assert_eq!(existing_app.tab, Tab::Hardware);
     let hw_screen = screen(&mut existing_app).join("\n");
     assert!(hw_screen.contains("Hardware"), "{hw_screen}");
+}
+
+#[test]
+fn external_hardware_providers_tui_mask_escalation_mutual_exclusion_and_bootstrap() {
+    use super::{App, PauseMode, PendingAction, Tab, handle_key, jobs::Jobs};
+    use crate::hardware_providers::hardware_dir_for_home;
+    use crate::host;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let tmp_home = std::env::temp_dir().join(format!(
+        "dotfiles-tui-ext-hw-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_home);
+    let mut cur = tmp_home.clone();
+    fs::create_dir_all(&cur).unwrap();
+    fs::set_permissions(&cur, fs::Permissions::from_mode(0o755)).unwrap();
+    for comp in [".local", "libexec", "dotfiles", "hardware.d"] {
+        cur.push(comp);
+        fs::create_dir_all(&cur).unwrap();
+        fs::set_permissions(&cur, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let hw_dir = hardware_dir_for_home(&tmp_home);
+    let source_dir = tmp_home.join("source");
+    let outside_dir = tmp_home.join("outside");
+    fs::create_dir_all(source_dir.join("system/desktop/etc/keyd")).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(source_dir.join("system/desktop/etc/keyd/default.conf"), "[main]\n").unwrap();
+    fs::write(outside_dir.join("secret.conf"), "secret\n").unwrap();
+    std::os::unix::fs::symlink(
+        outside_dir.join("secret.conf"),
+        source_dir.join("system/escape.conf"),
+    )
+    .unwrap();
+
+    // Provider 1: keymap with masked view, edit_path, background actions, and exit-77 escalation.
+    let keymap_script = r#"#!/bin/sh
+if [ "$1" = "status" ]; then
+  cat <<'EOF'
+{
+  "schema_version": 1,
+  "id": "keymap",
+  "title": "External Keymap",
+  "state": "on",
+  "state_label": "on",
+  "heading": "External Keymap Inspector",
+  "subtitle": "secret-usb-keyboard-name",
+  "rows": [
+    { "type": "kv", "key": "Device", "value": "Secret Keyboard Serial 12345" },
+    { "type": "device", "id": "0001:0001", "name": "Secret Board", "status": "remapped", "state": "on", "hint": "" }
+  ],
+  "masked": {
+    "subtitle": "masked-keyboard-summary",
+    "rows": [
+      { "type": "kv", "key": "Device", "value": "redacted-device" }
+    ]
+  },
+  "edit_path": "system/desktop/etc/keyd/default.conf",
+  "actions": [
+    { "id": "toggle", "key": "toggle", "label": "toggle", "mode": "background", "pause": "on_error" },
+    { "id": "quiet_ok", "key": "restart", "label": "reload", "mode": "background", "pause": "never" },
+    { "id": "edit", "key": "edit", "label": "edit", "mode": "edit" },
+    { "id": "sync", "key": "sync", "label": "sync", "mode": "sync" }
+  ],
+  "data": { "installed": true, "active": true }
+}
+EOF
+  exit 0
+fi
+if [ "$1" = "run" ] && [ "$2" = "toggle" ]; then
+  if [ "${DOTFILES_NONINTERACTIVE:-0}" = "1" ]; then
+    exit 77
+  fi
+  echo "toggled interactively"
+  exit 0
+fi
+if [ "$1" = "run" ] && [ "$2" = "quiet_ok" ]; then
+  echo "secret-stdout-serial-777"
+  exit 0
+fi
+exit 1
+"#;
+    fs::write(hw_dir.join("keymap"), keymap_script).unwrap();
+    fs::set_permissions(hw_dir.join("keymap"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Provider 2: missing ("battery") — must still suppress built-in battery and show error card.
+    let trusted = vec!["keymap".to_string(), "battery".to_string()];
+
+    // 1. Bootstrap placeholder cards make Hardware tab visible on frame 1 without executing scripts.
+    let mut boot_snap = crate::doctor::build_bootstrap_snapshot();
+    boot_snap.host = host::collect_bootstrap_report_with_trusted(&[], &trusted);
+    boot_snap.host.dgpu = None;
+    boot_snap.host.battery = None;
+    boot_snap.host.refresh = None;
+    boot_snap.host.logid = None;
+    let boot_app = App::new(boot_snap);
+    assert!(boot_app.visible_tabs().contains(&Tab::Hardware));
+    assert_eq!(boot_app.hardware_cards.len(), 2);
+    assert_eq!(boot_app.hardware_cards[0].state_label, "checking");
+
+    // 2. Clean server with empty providers and no built-ins hides Hardware tab.
+    let mut clean_snap = crate::doctor::build_bootstrap_snapshot();
+    clean_snap.host = host::collect_bootstrap_report_with_trusted(&[], &[]);
+    clean_snap.host.keymap = None;
+    clean_snap.host.dgpu = None;
+    clean_snap.host.battery = None;
+    clean_snap.host.refresh = None;
+    clean_snap.host.logid = None;
+    let clean_app = App::new(clean_snap);
+    assert!(!clean_app.visible_tabs().contains(&Tab::Hardware));
+    assert!(clean_app.hardware_cards.is_empty());
+
+    // 3. Real probe with mutual exclusion: desktop + laptop bundles active, yet keymap & battery
+    //    appear ONCE each (owned by external providers — battery shows fail-visible error card).
+    let mut snap = crate::doctor::build_bootstrap_snapshot();
+    snap.report.checks.chezmoi.source_path = Some(source_dir.to_string_lossy().into_owned());
+    snap.host = host::collect_report_with_trusted(
+        &["desktop".into(), "laptop".into()],
+        &tmp_home,
+        &trusted,
+    );
+    assert!(snap.host.keymap.is_none());
+    assert!(snap.host.battery.is_none());
+    assert!(snap.host.dgpu.is_some());
+    let mut app = App::new(snap);
+    app.set_tab(Tab::Hardware);
+    let card_ids: Vec<&str> = app.hardware_cards.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        card_ids.iter().filter(|&&id| id == "keymap").count(),
+        1,
+        "keymap must not duplicate built-in: {card_ids:?}"
+    );
+    assert_eq!(
+        card_ids.iter().filter(|&&id| id == "battery").count(),
+        1,
+        "failed external battery must still suppress built-in: {card_ids:?}"
+    );
+    assert_eq!(app.hardware_cards[0].title, "External Keymap");
+    assert_eq!(app.hardware_cards[1].state_label, "error");
+
+    // 4. Privacy mask (`m`) toggles both subtitle and inspector rows of external card.
+    app.hardware_idx = 0;
+    let unmasked = screen(&mut app).join("\n");
+    assert!(unmasked.contains("secret-usb-keyboard-name"), "{unmasked}");
+    assert!(unmasked.contains("Secret Keyboard Serial 12345"), "{unmasked}");
+    press(&mut app, KeyCode::Char('m'));
+    let masked = screen(&mut app).join("\n");
+    assert!(!masked.contains("secret-usb-keyboard-name"), "{masked}");
+    assert!(!masked.contains("Secret Keyboard Serial 12345"), "{masked}");
+    assert!(masked.contains("masked-keyboard-summary"), "{masked}");
+    assert!(masked.contains("redacted-device"), "{masked}");
+    press(&mut app, KeyCode::Char('m'));
+
+    // 5. Edit key (`e`) opens validated relative edit_path inside canonical source tree,
+    //    and rejects symlink escapes outside source_root with an error toast.
+    press(&mut app, KeyCode::Char('e'));
+    let expected_edit = fs::canonicalize(source_dir.join("system/desktop/etc/keyd/default.conf"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    match app.pending_action.take() {
+        Some(PendingAction::RunCommand { args, .. }) => {
+            assert_eq!(args, vec![expected_edit]);
+        }
+        other => panic!("expected editor RunCommand, got {other:?}"),
+    }
+    let orig_edit_action = app.hardware_cards[0].actions[2].clone();
+    if let super::cards::Execution::Provider {
+        ref mut edit_path, ..
+    } = app.hardware_cards[0].actions[2].execution
+    {
+        *edit_path = Some("system/escape.conf".to_string());
+    }
+    press(&mut app, KeyCode::Char('e'));
+    assert!(app.pending_action.is_none());
+    assert!(
+        app.status_msg
+            .as_deref()
+            .unwrap_or("")
+            .contains("escapes source tree"),
+        "{:?}",
+        app.status_msg
+    );
+    app.hardware_cards[0].actions[2] = orig_edit_action;
+    app.status_msg = None;
+
+    // 6. While `app.refreshing` is true, card actions are blocked while navigation/mask/help/quit work.
+    app.refreshing = true;
+    let mut busy_jobs = Jobs::default();
+    for code in [
+        KeyCode::Char(' '),
+        KeyCode::Enter,
+        KeyCode::Char('t'),
+        KeyCode::Char('R'),
+        KeyCode::Char('e'),
+        KeyCode::Char('a'),
+    ] {
+        handle_key(&mut app, code, KeyModifiers::NONE, &mut busy_jobs);
+        assert!(app.pending_action.is_none(), "action leaked for {code:?}");
+        assert!(app.status_msg.is_none(), "status leaked for {code:?}");
+    }
+    handle_key(&mut app, KeyCode::Char('j'), KeyModifiers::NONE, &mut busy_jobs);
+    assert_eq!(app.hardware_idx, 1);
+    handle_key(&mut app, KeyCode::Char('k'), KeyModifiers::NONE, &mut busy_jobs);
+    assert_eq!(app.hardware_idx, 0);
+    handle_key(&mut app, KeyCode::Char('m'), KeyModifiers::NONE, &mut busy_jobs);
+    assert!(app.mask_ips);
+    handle_key(&mut app, KeyCode::Char('m'), KeyModifiers::NONE, &mut busy_jobs);
+    assert!(!app.mask_ips);
+    handle_key(&mut app, KeyCode::Char('?'), KeyModifiers::NONE, &mut busy_jobs);
+    assert!(app.show_help);
+    handle_key(&mut app, KeyCode::Esc, KeyModifiers::NONE, &mut busy_jobs);
+    assert!(!app.show_help);
+    app.refreshing = false;
+    app.status_msg = None;
+
+    // 7. Background provider action in privacy mode emits generic toast instead of raw stdout.
+    app.mask_ips = true;
+    let mut jobs = Jobs::default();
+    handle_key(&mut app, KeyCode::Char('R'), KeyModifiers::SHIFT, &mut jobs);
+    assert!(app.refreshing);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.refreshing && Instant::now() < deadline {
+        jobs.poll(&mut app);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!app.refreshing);
+    assert_eq!(app.status_msg.as_deref(), Some("Hardware action completed."));
+    app.mask_ips = false;
+
+    // 8. Background toggle hits exit 77 -> escalates via Jobs to PendingAction::RunProvider.
+    handle_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE, &mut jobs);
+    assert!(app.refreshing);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.refreshing && Instant::now() < deadline {
+        jobs.poll(&mut app);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!app.refreshing, "background action should finish quickly");
+    match app.pending_action.take() {
+        Some(PendingAction::RunProvider {
+            provider_id,
+            action_id,
+            pause,
+            ..
+        }) => {
+            assert_eq!(provider_id, "keymap");
+            assert_eq!(action_id, "toggle");
+            assert_eq!(pause, PauseMode::OnError);
+        }
+        other => panic!("expected exit-77 escalation to RunProvider, got {other:?}"),
+    }
+
+    // 9. Error card masks raw error details in privacy mode and supports `a` (sync) action cleanly.
+    app.hardware_idx = 1;
+    let err_view = screen(&mut app).join("\n");
+    assert!(err_view.contains("not found"), "{err_view}");
+    press(&mut app, KeyCode::Char('m'));
+    let masked_err_view = screen(&mut app).join("\n");
+    assert!(!masked_err_view.contains("not found"), "{masked_err_view}");
+    assert!(masked_err_view.contains("provider error"), "{masked_err_view}");
+    assert!(
+        masked_err_view.contains("Hardware provider error (hidden in privacy mode)."),
+        "{masked_err_view}"
+    );
+    press(&mut app, KeyCode::Char('m'));
+    press(&mut app, KeyCode::Char('a'));
+    match app.pending_action.take() {
+        Some(PendingAction::RunCommand { args, pause, .. }) => {
+            assert_eq!(args, vec!["sync"]);
+            assert_eq!(pause, PauseMode::Always);
+        }
+        other => panic!("expected sync action on error card, got {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&tmp_home);
 }

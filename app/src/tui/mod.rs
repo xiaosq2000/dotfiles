@@ -1,6 +1,6 @@
 mod adapters;
 pub mod app;
-mod cards;
+pub mod cards;
 pub mod docs;
 mod jobs;
 mod software;
@@ -298,10 +298,11 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
         return;
     }
 
-    if let Some(action) = app
-        .selected_card()
-        .and_then(|card| card.actions.iter().find(|a| a.key.matches(code)))
-        .cloned()
+    if !app.refreshing
+        && let Some(action) = app
+            .selected_card()
+            .and_then(|card| card.actions.iter().find(|a| a.key.matches(code)))
+            .cloned()
     {
         match action.execution {
             cards::Execution::Builtin(kind) => adapters::dispatch(app, jobs, kind, action.key),
@@ -323,6 +324,39 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
                         format!("Failed: {label}")
                     }
                 });
+            }
+            cards::Execution::Background(PendingAction::RunProvider {
+                provider_id,
+                action_id,
+                pause,
+                ..
+            }) => {
+                adapters::dispatch_provider(
+                    app,
+                    jobs,
+                    provider_id,
+                    action_id,
+                    crate::hardware_providers::ProviderActionMode::Background,
+                    pause,
+                    None,
+                );
+            }
+            cards::Execution::Provider {
+                provider_id,
+                action_id,
+                mode,
+                pause,
+                edit_path,
+            } => {
+                adapters::dispatch_provider(
+                    app,
+                    jobs,
+                    provider_id,
+                    action_id,
+                    mode,
+                    pause,
+                    edit_path,
+                );
             }
         }
         return;
@@ -786,6 +820,62 @@ fn execute_action(action: PendingAction) -> String {
                 Ok(st) if st.success() => format!("Completed: {label}"),
                 Ok(st) => format!("Failed (exit {}): {label}", st.code().unwrap_or(1)),
                 Err(err) => format!("Error running {label}: {err}"),
+            };
+            let should_pause = match pause {
+                PauseMode::Always => true,
+                PauseMode::OnError => !ok,
+                PauseMode::Never => false,
+            };
+            if should_pause {
+                print!(
+                    "\n  {}  {}",
+                    u.dim(&summary),
+                    u.cyan("Press Enter to return to TUI...")
+                );
+                let _ = io::stdout().flush();
+                let mut line = String::new();
+                let _ = io::stdin().lock().read_line(&mut line);
+            }
+            summary
+        }
+        PendingAction::RunProvider {
+            label,
+            provider_id,
+            action_id,
+            pause,
+            trusted,
+        } => {
+            let u = crate::ui::Ui::stdout();
+            u.print_step(&label, None);
+            println!();
+            let res = crate::hardware_providers::run_provider_action(
+                &home_dir(),
+                &provider_id,
+                &action_id,
+                true,
+                &trusted,
+            );
+            let (ok, summary) = match res {
+                Ok(crate::hardware_providers::ActionOutcome::Success { message }) => {
+                    let msg = if message.is_empty() {
+                        format!("Completed: {label}")
+                    } else {
+                        message
+                    };
+                    (true, msg)
+                }
+                Ok(crate::hardware_providers::ActionOutcome::NeedsForeground) => {
+                    (false, format!("Authentication required (exit 77): {label}"))
+                }
+                Ok(crate::hardware_providers::ActionOutcome::Failed { code, message }) => {
+                    let detail = if message.is_empty() {
+                        format!("Failed (exit {code}): {label}")
+                    } else {
+                        format!("Failed (exit {code}): {message}")
+                    };
+                    (false, detail)
+                }
+                Err(err) => (false, format!("Error running {label}: {err:#}")),
             };
             let should_pause = match pause {
                 PauseMode::Always => true,
