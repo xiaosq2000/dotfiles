@@ -7,42 +7,61 @@
    `pixi global sync`, `mise prune` and `dotfiles-fetch sync` all remove what a
    machine no longer selects, so a typo would uninstall something.
 */ -}}
+{{- $bundles := get . "bundles" | default dict -}}
+{{- $miseCatalog := get . "mise" | default dict -}}
+{{- $downloadsCatalog := get . "downloads" | default dict -}}
+{{- $systemPackagesCatalog := get . "system_packages" | default dict -}}
+{{- $m := index .machines .machine -}}
 {{- $packages := list -}}
 {{- $mise := list -}}
 {{- $downloads := list -}}
 {{- $systemPackages := list -}}
 {{- $config := list -}}
-{{- range $bundle := (index .machines .machine).bundles -}}
-{{-   if not (hasKey $.bundles $bundle) -}}
+{{- if not (hasKey $m "bundles") -}}
+{{-   fail (printf "machine %q in .chezmoidata/machines.toml must declare a bundles list (use [] for config-only)" $.machine) -}}
+{{- end -}}
+{{- range $bundle := $m.bundles -}}
+{{-   if not (hasKey $bundles $bundle) -}}
 {{-     fail (printf "machine %q selects bundle %q, which is not in .chezmoidata/tools.toml" $.machine $bundle) -}}
 {{-   end -}}
-{{-   $spec := index $.bundles $bundle -}}
+{{-   $spec := index $bundles $bundle -}}
 {{-   $packages = concat $packages (get $spec "packages" | default list) -}}
 {{-   $mise = concat $mise (get $spec "mise" | default list) -}}
 {{-   $downloads = concat $downloads (get $spec "downloads" | default list) -}}
 {{-   $systemPackages = concat $systemPackages (get $spec "system_packages" | default list) -}}
 {{-   $config = concat $config (get $spec "config" | default list) -}}
 {{- end -}}
-{{- if (get (index .machines .machine) "alma" | default false) -}}
+{{- if (get $m "alma" | default false) -}}
 {{-   $downloads = append $downloads "alma-server" -}}
 {{-   $config = append $config ".local/libexec/dotfiles/alma-server-sandbox" -}}
 {{- end -}}
-{{- $versions := dict "dotfiles" (include "app/Cargo.toml" | fromToml).package.version -}}
+{{- $versions := dict -}}
+{{- $hasCargo := stat (joinPath .chezmoi.sourceDir "app/Cargo.toml") -}}
+{{- if $hasCargo -}}
+{{-   $_ := set $versions "dotfiles" (include "app/Cargo.toml" | fromToml).package.version -}}
+{{- else if hasKey $miseCatalog "dotfiles" -}}
+{{-   $dfVer := get (index $miseCatalog "dotfiles") "version" | default "" -}}
+{{-   if $dfVer -}}
+{{-     $_ := set $versions "dotfiles" $dfVer -}}
+{{-   else if has "dotfiles" $mise -}}
+{{-     fail "mise.dotfiles requires an explicit version in .chezmoidata/mise.toml when app/Cargo.toml is absent" -}}
+{{-   end -}}
+{{- end -}}
 {{- range $id := $mise -}}
-{{-   if not (hasKey $.mise $id) -}}
+{{-   if not (hasKey $miseCatalog $id) -}}
 {{-     fail (printf "a bundle selects mise tool %q, which is not in .chezmoidata/mise.toml" $id) -}}
 {{-   end -}}
 {{-   if not (hasKey $versions $id) -}}
-{{-     $_ := set $versions $id (get (index $.mise $id) "version" | default "latest") -}}
+{{-     $_ := set $versions $id (get (index $miseCatalog $id) "version" | default "latest") -}}
 {{-   end -}}
 {{- end -}}
 {{- range $id := $downloads -}}
-{{-   if not (hasKey $.downloads $id) -}}
+{{-   if not (hasKey $downloadsCatalog $id) -}}
 {{-     fail (printf "a bundle selects download %q, which is not in .chezmoidata/downloads.toml" $id) -}}
 {{-   end -}}
 {{- end -}}
 {{- range $id := $systemPackages -}}
-{{-   if not (hasKey $.system_packages $id) -}}
+{{-   if not (hasKey $systemPackagesCatalog $id) -}}
 {{-     fail (printf "a bundle selects system package %q, which is not in .chezmoidata/tools.toml" $id) -}}
 {{-   end -}}
 {{- end -}}

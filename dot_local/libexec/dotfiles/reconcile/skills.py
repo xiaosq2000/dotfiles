@@ -116,11 +116,17 @@ def reconcile_skills(ctx: ReconcileContext) -> DomainOutcome:
     _sync_zotero_cli_skill(ctx, actions, warnings)
 
     skills_root_raw = ctx.env.get("AGENT_SKILLS_ROOT") or str(ctx.home / ".agents/skills")
+    raw_root = Path(skills_root_raw)
+    if not raw_root.exists() and not raw_root.is_symlink():
+        summary = "no skills directory"
+        if ctx.trigger == "skills-cli" or ctx.verbose:
+            ctx.log(f"agent skills  {summary} ({raw_root})")
+        return DomainOutcome("skills", status="ok", summary=summary, actions=actions, issues=warnings)
     skills_root = Path(os.path.realpath(skills_root_raw))
     if not skills_root.is_dir():
-        msg = f"canonical skills directory not found at {skills_root}"
+        msg = f"canonical skills path is not a directory: {raw_root}"
         ctx.warn(f"agent skills: {msg}")
-        return DomainOutcome("skills", status="error", summary=msg, issues=[msg])
+        return DomainOutcome("skills", status="error", summary=msg, actions=actions, issues=[*warnings, msg])
 
     skills: list[str] = []
     for candidate in sorted(skills_root.iterdir()):

@@ -472,7 +472,18 @@ impl App {
             .cloned()
             .map(MachineListEntry::Host)
             .collect();
-        entries.push(MachineListEntry::SharedNetwork);
+        let has_declared_docs = self.snapshot.data.as_ref().is_some_and(|data| {
+            data.machines
+                .values()
+                .any(|spec| !spec.docs.trim().is_empty())
+        });
+        let has_shared_docs = matches!(
+            &self.shared_network_docs,
+            MachineDocAvailability::Available(pages) if !pages.is_empty()
+        );
+        if has_declared_docs || has_shared_docs {
+            entries.push(MachineListEntry::SharedNetwork);
+        }
         self.machine_names = machines;
         self.machine_entries = entries;
         if self.machine_entries.is_empty() {

@@ -1,4 +1,6 @@
 {{- $m := index .machines .machine -}}
+{{- $bundles := get $m "bundles" | default list -}}
+{{- $packages := get . "packages" | default dict -}}
 {{- $pkgs := (includeTemplate "software-selection" . | fromJson).packages -}}
 # GENERATED FILE. Every edit here is lost on the next `chezmoi apply`, and so is
 # every `pixi global install`.
@@ -7,8 +9,8 @@
 # .chezmoidata/tools.toml, give the machine that bundle in
 # .chezmoidata/machines.toml, and run `chezmoi apply`.
 #
-# machine:  {{ .machine }} — {{ $m.description }}
-# bundles:  {{ if $m.bundles }}{{ join " " $m.bundles }}{{ else }}(none){{ end }}
+# machine:  {{ .machine }} — {{ get $m "description" | default "" }}
+# bundles:  {{ if $bundles }}{{ join " " $bundles }}{{ else }}(none){{ end }}
 # packages: {{ len $pkgs }}
 #
 # `pixi global sync` makes this machine match the file exactly, which means it
@@ -19,9 +21,9 @@ version = 1
 {{ range $pkg := $pkgs }}
 {{- $exposed := list $pkg -}}
 {{- $source := "\"*\"" -}}
-{{- if hasKey $.packages $pkg -}}
-{{-   $spec := index $.packages $pkg -}}
-{{-   $exposed = $spec.exposed -}}
+{{- if hasKey $packages $pkg -}}
+{{-   $spec := index $packages $pkg -}}
+{{-   $exposed = get $spec "exposed" | default (list $pkg) -}}
 {{- /* A package conda-forge lacks is built from its git repository. */ -}}
 {{-   if hasKey $spec "git" -}}
 {{-     if hasKey $spec "rev" -}}

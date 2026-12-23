@@ -166,6 +166,8 @@ def _reconcile_herdr(ctx: ReconcileContext, actions: list[str], issues: list[str
     plugin_dir = ctx.home / ".local/libexec/dotfiles/herdr-nav-plugin"
     manifest_file = plugin_dir / "herdr-plugin.toml"
     manifest = ctx.config.get("herdr_plugin_manifest") or {}
+    if "herdr_plugin_manifest" in ctx.config and not manifest:
+        return
     registry = ctx.xdg_config / "herdr/plugins.json"
     herdr_bin = str(real_herdr) if real_herdr else resolve_tool("herdr", ctx.env, ctx.home)
     if not herdr_bin or not manifest_file.is_file():
@@ -233,13 +235,16 @@ def _reconcile_source_repo(
 
     # Pre-commit hooks
     pre_commit = resolve_tool("pre-commit", ctx.env, ctx.home)
+    pre_commit_cfg = src / ".pre-commit-config.yaml"
     digests = ctx.config.get("digests") or {}
     want_pc_digest = str(digests.get("pre_commit_config") or "")
     hook_path_res = run_cmd([git_bin, "-C", str(src), "rev-parse", "--git-path", "hooks/pre-commit"], env=ctx.env, timeout=10)
     pc_hook = Path(hook_path_res.stdout.strip()) if hook_path_res.returncode == 0 else src / ".git/hooks/pre-commit"
     if not pc_hook.is_absolute():
         pc_hook = src / pc_hook
-    if pre_commit and (not pc_hook.is_file() or out_digests.get("pre_commit_config") != want_pc_digest):
+    if pre_commit and pre_commit_cfg.is_file() and (
+        not pc_hook.is_file() or out_digests.get("pre_commit_config") != want_pc_digest
+    ):
         if ctx.dry_run:
             actions.append("pre-commit install")
         else:

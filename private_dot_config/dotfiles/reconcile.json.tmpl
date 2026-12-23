@@ -4,9 +4,12 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
 */ -}}
 {{- $m := index .machines .machine -}}
 {{- $selection := includeTemplate "software-selection" . | fromJson -}}
-{{- $herdrManifest := include "dot_local/libexec/dotfiles/herdr-nav-plugin/herdr-plugin.toml" | fromToml -}}
+{{- $herdrManifest := dict -}}
+{{- if stat (joinPath .chezmoi.sourceDir "dot_local/libexec/dotfiles/herdr-nav-plugin/herdr-plugin.toml") -}}
+{{-   $herdrManifest = include "dot_local/libexec/dotfiles/herdr-nav-plugin/herdr-plugin.toml" | fromToml -}}
+{{- end -}}
 {{- $systemPackages := dict -}}
-{{- range $id, $spec := .system_packages -}}
+{{- range $id, $spec := (get . "system_packages" | default dict) -}}
 {{-   $_ := set $systemPackages $id (omit $spec "tags") -}}
 {{- end -}}
 {{- $sysParts := list -}}
@@ -35,27 +38,44 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
 {{- if $sysParts -}}
 {{-   $systemTreeDigest = (join "\n" $sysParts | sha256sum) -}}
 {{- end -}}
-{{- $digests := dict
-      "pixi_global" (includeTemplate "dot_pixi/manifests/pixi-global.toml.tmpl" . | sha256sum)
-      "mise_config" (includeTemplate "private_dot_config/mise/config.toml.tmpl" . | sha256sum)
-      "sheldon_plugins" (include "private_dot_config/sheldon/plugins.toml" | sha256sum)
-      "downloads" (includeTemplate "private_dot_config/dotfiles/downloads.json.tmpl" . | sha256sum)
-      "zotero_user_js" (includeTemplate "private_dot_config/dotfiles/zotero-user.js.tmpl" . | sha256sum)
-      "refresh_unit" (include "private_dot_config/systemd/user/refresh-rate-on-power.service" | sha256sum)
-      "refresh_helper" (include "dot_local/libexec/dotfiles/executable_refresh-rate-on-power" | sha256sum)
-      "tunnel_unit" (include "private_dot_config/systemd/user/ssh-tunnel@.service" | sha256sum)
-      "vpn_unit" (include "private_dot_config/systemd/user/vpn@.service" | sha256sum)
-      "vpns_config" (include ".chezmoidata/vpns.toml" | sha256sum)
-      "wg_unit" (include "private_dot_config/systemd/user/wg.service" | sha256sum)
-      "wg_topology" (include "private_dot_config/dotfiles/private_wireguard/encrypted_private_topology.toml.age" | sha256sum)
-      "ssh_config" (include "private_dot_ssh/encrypted_private_config.age" | sha256sum)
-      "alma_unit" (include "private_dot_config/systemd/user/alma-server.service" | sha256sum)
-      "alma_sandbox" (include "dot_local/libexec/dotfiles/executable_alma-server-sandbox" | sha256sum)
-      "alma_policy" (include ".chezmoidata/policy.toml" | sha256sum)
-      "pre_commit_config" (include ".pre-commit-config.yaml" | sha256sum)
-      "secret_hook" (include ".github/scripts/check-secrets.py" | sha256sum)
-      "system_tree" $systemTreeDigest
+{{- $tmplDigests := dict
+      "pixi_global" (dict "rel" "dot_pixi/manifests/pixi-global.toml.tmpl" "required" (gt (len $selection.packages) 0))
+      "mise_config" (dict "rel" "private_dot_config/mise/config.toml.tmpl" "required" (gt (len $selection.mise) 0))
+      "downloads" (dict "rel" "private_dot_config/dotfiles/downloads.json.tmpl" "required" (gt (len $selection.downloads) 0))
+      "zotero_user_js" (dict "rel" "private_dot_config/dotfiles/zotero-user.js.tmpl" "required" (has "zotero" $selection.system_packages))
 -}}
+{{- $staticDigests := dict
+      "sheldon_plugins" "private_dot_config/sheldon/plugins.toml"
+      "refresh_unit" "private_dot_config/systemd/user/refresh-rate-on-power.service"
+      "refresh_helper" "dot_local/libexec/dotfiles/executable_refresh-rate-on-power"
+      "tunnel_unit" "private_dot_config/systemd/user/ssh-tunnel@.service"
+      "vpn_unit" "private_dot_config/systemd/user/vpn@.service"
+      "vpns_config" ".chezmoidata/vpns.toml"
+      "wg_unit" "private_dot_config/systemd/user/wg.service"
+      "wg_topology" "private_dot_config/dotfiles/private_wireguard/encrypted_private_topology.toml.age"
+      "ssh_config" "private_dot_ssh/encrypted_private_config.age"
+      "alma_unit" "private_dot_config/systemd/user/alma-server.service"
+      "alma_sandbox" "dot_local/libexec/dotfiles/executable_alma-server-sandbox"
+      "alma_policy" ".chezmoidata/policy.toml"
+      "pre_commit_config" ".pre-commit-config.yaml"
+      "secret_hook" ".github/scripts/check-secrets.py"
+-}}
+{{- $digests := dict "system_tree" $systemTreeDigest -}}
+{{- range $k, $entry := $tmplDigests -}}
+{{-   if or $entry.required (stat (joinPath $.chezmoi.sourceDir $entry.rel)) -}}
+{{-     $_ := set $digests $k (includeTemplate $entry.rel $ | sha256sum) -}}
+{{-   else -}}
+{{-     $_ := set $digests $k "" -}}
+{{-   end -}}
+{{- end -}}
+{{- range $k, $rel := $staticDigests -}}
+{{-   $req := and (eq $k "sheldon_plugins") (has "sheldon" $selection.mise) -}}
+{{-   if or $req (stat (joinPath $.chezmoi.sourceDir $rel)) -}}
+{{-     $_ := set $digests $k (include $rel | sha256sum) -}}
+{{-   else -}}
+{{-     $_ := set $digests $k "" -}}
+{{-   end -}}
+{{- end -}}
 {{- $miseBins := dict -}}
 {{- range $id := $selection.mise -}}
 {{-   $spec := index $.mise $id -}}
@@ -66,7 +86,10 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
   software-selection + sheldon plugins.toml (zero $HOME probes).
   Used by `dotfiles` for upgrades, dashboard rows, and completion.
 */ -}}
-{{- $sheldonToml := include "private_dot_config/sheldon/plugins.toml" | fromToml -}}
+{{- $sheldonToml := dict -}}
+{{- if or (has "sheldon" $selection.mise) (stat (joinPath .chezmoi.sourceDir "private_dot_config/sheldon/plugins.toml")) -}}
+{{-   $sheldonToml = include "private_dot_config/sheldon/plugins.toml" | fromToml -}}
+{{- end -}}
 {{- $sheldonNames := list -}}
 {{- if has "sheldon" $selection.mise -}}
 {{-   range $pname, $_ := (get $sheldonToml "plugins" | default dict) -}}
@@ -123,10 +146,11 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
         "description" $desc
       ) -}}
 {{- end -}}
+{{- $packagesCatalog := get . "packages" | default dict -}}
 {{- $pixiKeys := list -}}
 {{- range $pkg := $selection.packages -}}
-{{-   $pspec := get (get $.packages $pkg | default dict) "exposed" | default (list $pkg) -}}
-{{-   $rawSpec := get $.packages $pkg | default dict -}}
+{{-   $rawSpec := get $packagesCatalog $pkg | default dict -}}
+{{-   $pspec := get $rawSpec "exposed" | default (list $pkg) -}}
 {{-   $isGit := hasKey $rawSpec "git" -}}
 {{-   $aliases := list -}}
 {{-   range $exp := $pspec -}}
@@ -269,6 +293,10 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
       "targets" $upgTargets
       "groups" $upgGroups
 -}}
+{{- $zoteroPlugins := dict -}}
+{{- if has "zotero" $selection.system_packages -}}
+{{-   $zoteroPlugins = get . "zotero_plugins" | default dict -}}
+{{- end -}}
 {{- dict
       "schema_version" 1
       "machine" .machine
@@ -283,13 +311,13 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
       "tunnels" (get $m "tunnels" | default list)
       "vpns" (get $m "vpns" | default list)
       "pixi" (get $m "pixi" | default dict)
-      "secrets" .secrets
+      "secrets" (get . "secrets" | default dict)
       "selection" $selection
       "mise_bins" $miseBins
-      "zotero_plugins" (ternary .zotero_plugins (dict) (has "zotero" $selection.system_packages))
+      "zotero_plugins" $zoteroPlugins
       "upgrade_catalog" $upgradeCatalog
       "herdr_plugin_manifest" $herdrManifest
-      "dotfiles_version" $selection.mise_versions.dotfiles
+      "dotfiles_version" (get $selection.mise_versions "dotfiles" | default "")
       "system_policy" (get . "system_policy" | default dict)
       "system_packages" $systemPackages
       "digests" $digests

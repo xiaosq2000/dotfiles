@@ -94,7 +94,10 @@ tests
 .config/mise/locks
 .config/mise/locks/**
 
-{{ if not (stat (joinPath .chezmoi.homeDir .secrets.ageIdentity)) -}}
+{{ $secrets := get . "secrets" | default dict -}}
+{{ $ageRecipient := get $secrets "ageRecipient" | default "" -}}
+{{ $ageId := get $secrets "ageIdentity" | default ".config/chezmoi/key.txt" -}}
+{{ if or (not $ageRecipient) (not (stat (joinPath .chezmoi.homeDir $ageId))) -}}
 # No age identity on this machine, so do not manage the encrypted files.
 #
 # Without this, chezmoi tries to decrypt them, fails, and stops the apply where
@@ -152,7 +155,7 @@ tests
 .config/mise
 .config/mise/**
 {{ end -}}
-{{ range $name, $bundle := .bundles -}}
+{{ range $name, $bundle := get . "bundles" | default dict -}}
 {{   range $path := get $bundle "config" | default list -}}
 {{     if not (has $path $selection.config) -}}
 {{ $path }}

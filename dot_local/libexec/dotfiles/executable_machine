@@ -28,30 +28,35 @@ usage() {
 # Formatting happens in a chezmoi template rather than by parsing `chezmoi data`
 # with jq, so this works on a machine whose bundle set does not include jq.
 describe='{{- $m := index .machines .machine }}
-  '"${CYAN}${ICON_BRAND:-◈}${RESET}"' '"${BOLD}"'{{ .machine }}'"${RESET}"'  '"${DIM}"'— {{ $m.description }}'"${RESET}"'
+{{- $bundles := get $m "bundles" | default list }}
+{{- $pixi := get $m "pixi" | default dict }}
+{{- $cacheDir := get $pixi "cacheDir" | default "" }}
+{{- $detached := get $pixi "detachedEnvironments" | default "" }}
+{{- $docs := get $m "docs" | default "" }}
+  '"${CYAN}${ICON_BRAND:-◈}${RESET}"' '"${BOLD}"'{{ .machine }}'"${RESET}"'  '"${DIM}"'— {{ get $m "description" | default "" }}'"${RESET}"'
 
   '"${DIM}"'theme     '"${RESET}"'  '"${MAGENTA}"'{{ .theme }}'"${RESET}"'
-  '"${DIM}"'bundles   '"${RESET}"'  {{ if $m.bundles }}{{ join " · " $m.bundles }}{{ else }}'"${DIM}"'(none; config files only)'"${RESET}"'{{ end }}
-  '"${DIM}"'sudo      '"${RESET}"'  {{ $m.sudo }}
+  '"${DIM}"'bundles   '"${RESET}"'  {{ if $bundles }}{{ join " · " $bundles }}{{ else }}'"${DIM}"'(none; config files only)'"${RESET}"'{{ end }}
+  '"${DIM}"'sudo      '"${RESET}"'  {{ get $m "sudo" | default false }}
 {{- if (get $m "tunnels") }}
   '"${DIM}"'tunnels   '"${RESET}"'  {{ join " · " (get $m "tunnels") }}
 {{- end }}
-{{- if or $m.pixi.cacheDir $m.pixi.detachedEnvironments }}
-  '"${DIM}"'pixi cache'"${RESET}"'  {{ if $m.pixi.cacheDir }}{{ $m.pixi.cacheDir }}{{ else }}'"${DIM}"'(default)'"${RESET}"'{{ end }}
-  '"${DIM}"'pixi envs '"${RESET}"'  {{ if $m.pixi.detachedEnvironments }}{{ $m.pixi.detachedEnvironments }}{{ else }}'"${DIM}"'(beside each workspace)'"${RESET}"'{{ end }}
+{{- if or $cacheDir $detached }}
+  '"${DIM}"'pixi cache'"${RESET}"'  {{ if $cacheDir }}{{ $cacheDir }}{{ else }}'"${DIM}"'(default)'"${RESET}"'{{ end }}
+  '"${DIM}"'pixi envs '"${RESET}"'  {{ if $detached }}{{ $detached }}{{ else }}'"${DIM}"'(beside each workspace)'"${RESET}"'{{ end }}
 {{- else }}
   '"${DIM}"'pixi      '"${RESET}"'  '"${DIM}"'defaults; home has room'"${RESET}"'
 {{- end }}
-{{- if $m.docs }}
-  '"${DIM}"'docs      '"${RESET}"'  ~/{{ $m.docs }}{{ if not (stat (joinPath .chezmoi.homeDir $m.docs)) }} '"${DIM}"'(absent; decrypted only where age key is present)'"${RESET}"'{{ end }}
+{{- if $docs }}
+  '"${DIM}"'docs      '"${RESET}"'  ~/{{ $docs }}{{ if not (stat (joinPath .chezmoi.homeDir $docs)) }} '"${DIM}"'(absent; decrypted only where age key is present)'"${RESET}"'{{ end }}
 {{ end }}'
 
 list='  '"${CYAN}${ICON_BRAND:-◈}${RESET}"' '"${BOLD}"'machines'"${RESET}"'
 
-{{ range $name, $m := .machines }}{{ if not (get $m "virtual") }}  {{ if eq $name $.machine }}'"${YELLOW}"'★'"${RESET}"' '"${BOLD}${CYAN}"'{{ printf "%-12s" $name }}'"${RESET}"'{{ else }}  '"${BOLD}"'{{ printf "%-12s" $name }}'"${RESET}"'{{ end }}  '"${DIM}"'{{ $m.description }}'"${RESET}"'
+{{ range $name, $m := .machines }}{{ if not (get $m "virtual") }}  {{ if eq $name $.machine }}'"${YELLOW}"'★'"${RESET}"' '"${BOLD}${CYAN}"'{{ printf "%-12s" $name }}'"${RESET}"'{{ else }}  '"${BOLD}"'{{ printf "%-12s" $name }}'"${RESET}"'{{ end }}  '"${DIM}"'{{ get $m "description" | default "" }}'"${RESET}"'
 {{ end }}{{ end }}
   '"${DIM}"'profiles'"${RESET}"'
-{{ range $name, $m := .machines }}{{ if (get $m "virtual") }}  {{ if eq $name $.machine }}'"${YELLOW}"'★'"${RESET}"' '"${BOLD}${CYAN}"'{{ printf "%-12s" $name }}'"${RESET}"'{{ else }}  {{ printf "%-12s" $name }}{{ end }}  '"${DIM}"'{{ $m.description }}'"${RESET}"'
+{{ range $name, $m := .machines }}{{ if (get $m "virtual") }}  {{ if eq $name $.machine }}'"${YELLOW}"'★'"${RESET}"' '"${BOLD}${CYAN}"'{{ printf "%-12s" $name }}'"${RESET}"'{{ else }}  {{ printf "%-12s" $name }}{{ end }}  '"${DIM}"'{{ get $m "description" | default "" }}'"${RESET}"'
 {{ end }}{{ end }}'
 
 case "${1:-}" in

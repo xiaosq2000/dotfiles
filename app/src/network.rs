@@ -1446,6 +1446,13 @@ fn collect_tunnel_bootstrap(configured_tunnels: &[String]) -> Option<TunnelStatu
     })
 }
 
+fn peer_is_campus(data: &ChezmoiData, name: &str) -> bool {
+    data.machines
+        .get(name)
+        .and_then(|m| m.network_tier.as_deref())
+        != Some("edge")
+}
+
 /// Zero-subprocess bootstrap network report for instant TUI first paint (<2 ms).
 /// Uses only `/proc`, `/sys`, local unit/topology files, and runtime JSON state.
 pub fn collect_bootstrap_report(data: Option<&ChezmoiData>) -> NetworkReport {
@@ -1478,7 +1485,7 @@ pub fn collect_bootstrap_report(data: Option<&ChezmoiData>) -> NetworkReport {
         if !ssh_present && wg_ip.is_none() {
             continue;
         }
-        let is_campus = name != "vps";
+        let is_campus = peer_is_campus(d, name);
         let (route_kind, route_detail) = if wg_ip.is_some() && name != hub_name {
             (
                 "wg0".to_string(),
@@ -1904,5 +1911,35 @@ controlpath /tmp/ssh-1000-deadbeef
         assert!(!sock_path.exists());
         assert_eq!(inspect_control_socket("demo", &sock_str), MuxState::None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bootstrap_peer_campus_follows_network_tier() {
+        use crate::model::MachineSpec;
+        let mut machines = BTreeMap::new();
+        machines.insert(
+            "gateway".to_string(),
+            MachineSpec {
+                network_tier: Some("edge".to_string()),
+                ..Default::default()
+            },
+        );
+        machines.insert(
+            "compute".to_string(),
+            MachineSpec {
+                network_tier: Some("cluster".to_string()),
+                ..Default::default()
+            },
+        );
+        machines.insert("plain".to_string(), MachineSpec::default());
+        let data = ChezmoiData {
+            machine: "compute".to_string(),
+            machines,
+            ..Default::default()
+        };
+        assert!(!peer_is_campus(&data, "gateway"));
+        assert!(peer_is_campus(&data, "compute"));
+        assert!(peer_is_campus(&data, "plain"));
+        assert!(peer_is_campus(&data, "unknown"));
     }
 }

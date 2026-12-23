@@ -11,7 +11,7 @@ Also strips legacy key-guard and retired RTK hook/sandbox entries left behind
 by earlier dotfiles versions (secret isolation is enforced uniformly at the OS
 level by agent-jail).
 
-Compatible with Python 3.10+ (Ubuntu 22.04 on imrl). Only `codex-config` needs
+Compatible with Python 3.10+ (e.g. Ubuntu 22.04). Only `codex-config` needs
 `tomllib` (Python 3.11+) or `tomli`.
 """
 

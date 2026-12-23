@@ -869,6 +869,88 @@ def test_integrations_age_textconv_uses_live_chezmoi() -> None:
         assert got == f"{shim} decrypt", got
 
 
+def test_missing_skills_dir_and_optional_pre_commit() -> None:
+    git_bin = shutil.which("git")
+    with tempfile.TemporaryDirectory(prefix="dotfiles-rec-clean-") as tmp:
+        home = Path(tmp)
+        repo = home / "clean-repo"
+        repo.mkdir()
+        if git_bin:
+            subprocess.run([git_bin, "init", "-q", str(repo)], check=True)
+        stub_bin = home / "stubs"
+        stub_bin.mkdir()
+        pc_log = home / "pre-commit.log"
+        (stub_bin / "pre-commit").write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{pc_log}"\nexit 1\n',
+            encoding="utf-8",
+        )
+        (stub_bin / "pre-commit").chmod(0o755)
+        cfg = home / ".config/dotfiles/reconcile.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "machine": "lab-server",
+                "bundles": ["core", "dev"],
+                "working_tree": str(repo),
+                "herdr_plugin_manifest": {},
+            }),
+            encoding="utf-8",
+        )
+        path_parts = [str(stub_bin)]
+        if git_bin:
+            path_parts.append(str(Path(git_bin).parent))
+        path_parts.extend(["/usr/bin", "/bin"])
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "PATH": ":".join(path_parts),
+        }
+
+        # Absent ~/.agents/skills on a dev host succeeds cleanly.
+        res_skills = run_rec(["--domain", "skills", "--config", str(cfg), "--json"], env=env)
+        sk = json.loads(res_skills.stdout)
+        assert sk["status"] == "ok" and sk["domains"]["skills"]["status"] == "ok", sk
+
+        # A dangling symlink or regular file at ~/.agents/skills still fails closed.
+        bad_skills = home / ".agents/skills"
+        bad_skills.parent.mkdir(parents=True)
+        bad_skills.symlink_to(home / "does-not-exist")
+        res_dangling = run_rec(["--domain", "skills", "--config", str(cfg), "--json"], env=env, check=False)
+        assert res_dangling.returncode == 1, res_dangling
+        bad_skills.unlink()
+        bad_skills.write_text("not a directory\n", encoding="utf-8")
+        res_bad = run_rec(["--domain", "skills", "--config", str(cfg), "--json"], env=env, check=False)
+        assert res_bad.returncode == 1, res_bad
+
+        # Stale deployed herdr-plugin.toml with empty manifest in reconcile.json does not invoke herdr plugin link.
+        herdr_log = home / "herdr.log"
+        (stub_bin / "herdr").write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{herdr_log}"\nexit 0\n', encoding="utf-8")
+        (stub_bin / "herdr").chmod(0o755)
+        stale_plug = home / ".local/libexec/dotfiles/herdr-nav-plugin/herdr-plugin.toml"
+        stale_plug.parent.mkdir(parents=True)
+        stale_plug.write_text('id = "stale"\n', encoding="utf-8")
+
+        # Source repo without .pre-commit-config.yaml does not invoke pre-commit install.
+        res_int = run_rec(["--domain", "integrations", "--config", str(cfg), "--json"], env=env)
+        assert json.loads(res_int.stdout)["status"] == "ok"
+        assert not pc_log.exists(), pc_log.read_text(encoding="utf-8")
+        assert not herdr_log.exists(), herdr_log.read_text(encoding="utf-8")
+
+        # Positive control: when .pre-commit-config.yaml is present, pre-commit install runs.
+        if git_bin:
+            (stub_bin / "pre-commit").write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{pc_log}"\nexit 0\n',
+                encoding="utf-8",
+            )
+            (repo / ".pre-commit-config.yaml").write_text("repos: []\n", encoding="utf-8")
+            res_int2 = run_rec(["--domain", "integrations", "--config", str(cfg), "--json"], env=env)
+            assert json.loads(res_int2.stdout)["status"] == "ok"
+            assert pc_log.read_text(encoding="utf-8").strip() == "install"
+
+
 def main() -> int:
     test_trigger_scoping_and_reentrancy()
     test_skills_zotero_cli_sync_and_cli_subcommand()
@@ -883,6 +965,7 @@ def main() -> int:
     test_apt_handoff()
     test_single_pass_chezmoi_apply_and_verify_without_exclude_scripts()
     test_integrations_age_textconv_uses_live_chezmoi()
+    test_missing_skills_dir_and_optional_pre_commit()
     print("ok       dotfiles-reconcile: trigger scoping, fail-closed guards, skills -I, pnpm, shadow cleanup, WG/secrets, and single-pass verify pass")
     return 0
 
