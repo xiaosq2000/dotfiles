@@ -285,7 +285,7 @@ def cleanup_legacy_markers(state_dir: Path) -> None:
 
 @contextlib.contextmanager
 def node_lock(env: dict[str, str], nonblocking: bool = False):
-    """Acquire a deterministic per-UID node-local mutex (safe on NFS $HOME such as sicc)."""
+    """Acquire a deterministic per-UID node-local mutex (safe on shared NFS $HOME)."""
     del env
     tmp_base = Path("/tmp")
     if not (tmp_base.is_dir() and os.access(tmp_base, os.W_OK)):

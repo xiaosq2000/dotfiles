@@ -34,7 +34,10 @@ so itself when the template no longer matches the generated config.
    into this file.
 */ -}}
 {{- $machines := (include ".chezmoidata/machines.toml" | fromToml).machines -}}
-{{- $secrets := (include ".chezmoidata/secrets.toml" | fromToml).secrets -}}
+{{- $secrets := dict -}}
+{{- if stat (joinPath .chezmoi.sourceDir ".chezmoidata/secrets.toml") -}}
+{{-   $secrets = get (include ".chezmoidata/secrets.toml" | fromToml) "secrets" | default dict -}}
+{{- end -}}
 {{- /*
    Guess the machine from the hostname. Ranging over a map in a Go template
    visits keys in sorted order, so the result does not depend on file order, and
@@ -42,9 +45,15 @@ so itself when the template no longer matches the generated config.
    `and` short-circuits before regexMatch sees an empty pattern, which would
    otherwise match every hostname.
 */ -}}
-{{- $guess := "generic" -}}
+{{- $guess := "" -}}
+{{- if hasKey $machines "generic" -}}
+{{-   $guess = "generic" -}}
+{{- else if eq (len $machines) 1 -}}
+{{-   $guess = index (keys $machines | sortAlpha) 0 -}}
+{{- end -}}
 {{- range $name, $m := $machines -}}
-{{-   if and $m.hostnamePattern (regexMatch $m.hostnamePattern $.chezmoi.hostname) -}}
+{{-   $pat := get $m "hostnamePattern" | default "" -}}
+{{-   if and $pat (regexMatch $pat $.chezmoi.hostname) -}}
 {{-     $guess = $name -}}
 {{-   end -}}
 {{- end -}}
@@ -74,7 +83,11 @@ so itself when the template no longer matches the generated config.
    promptStringOnce, not promptChoiceOnce: the choice form's error names no
    valid answers, while the fail below lists every variant it knows.
 */ -}}
-{{- $theme := promptStringOnce . "theme" "theme" "rose-pine" -}}
+{{- $defaultTheme := "rose-pine" -}}
+{{- if and (not (hasKey $themes $defaultTheme)) $themes -}}
+{{-   $defaultTheme = index (keys $themes | sortAlpha) 0 -}}
+{{- end -}}
+{{- $theme := promptStringOnce . "theme" "theme" $defaultTheme -}}
 {{- if not (hasKey $themes $theme) -}}
 {{-   fail (printf "unknown theme %q; known variants are: %s" $theme (keys $themes | sortAlpha | join ", ")) -}}
 {{- end -}}
@@ -96,7 +109,9 @@ so itself when the template no longer matches the generated config.
 # history.
 umask = 0o022
 
-{{ if $secrets.ageRecipient -}}
+{{- $ageRecipient := get $secrets "ageRecipient" | default "" -}}
+{{- $ageIdentity := get $secrets "ageIdentity" | default ".config/chezmoi/key.txt" -}}
+{{ if $ageRecipient -}}
 # Decrypt the encrypted_ files in this repository with age.
 #
 # These keys have to sit above [data]. A bare key after a table header belongs to
@@ -119,8 +134,8 @@ encryption = "age"
 useBuiltinAge = true
 
 [age]
-    identity = {{ (joinPath .chezmoi.homeDir $secrets.ageIdentity) | quote }}
-    recipient = {{ $secrets.ageRecipient | quote }}
+    identity = {{ (joinPath .chezmoi.homeDir $ageIdentity) | quote }}
+    recipient = {{ $ageRecipient | quote }}
 {{- else -}}
 # No encryption configured, because .chezmoidata/secrets.toml has no recipient
 # yet. That is the off state and it is deliberate: until the key exists there
@@ -134,7 +149,7 @@ useBuiltinAge = true
     # per-host decision is a lookup in that entry, so this is the only line
     # here that carries any information about the machine.
     #
-    # Currently: {{ $m.description }}
+    # Currently: {{ get $m "description" | default "" }}
     machine = {{ $machine | quote }}
 
     # A variant slug from one of the .chezmoidata/themes-*.toml files. Switch

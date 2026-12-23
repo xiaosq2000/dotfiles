@@ -1,4 +1,6 @@
-{{- $pixi := (index .machines .machine).pixi -}}
+{{- $pixi := get (index .machines .machine) "pixi" | default dict -}}
+{{- $detached := get $pixi "detachedEnvironments" | default "" -}}
+{{- $repodata := get $pixi "repodataDir" | default "" -}}
 # pixi's global configuration, rendered from the `{{ .machine }}` entry of
 # .chezmoidata/machines.toml. Edit the machine entry, not this file.
 #
@@ -16,7 +18,7 @@
 # run_onchange_after_02-pixi-cache.sh, so that it holds for every process
 # regardless of how it was started.
 
-{{ if $pixi.detachedEnvironments -}}
+{{ if $detached -}}
 # Keep workspace environments off this machine's home directory. Without this a
 # `.pixi/envs` directory is created beside every workspace, which on this
 # machine means inside the constrained filesystem.
@@ -36,10 +38,10 @@
 # table in TOML, so this line below it would silently become
 # cache.detached-environments and pixi would put environments back beside every
 # workspace while appearing to be configured.
-detached-environments = {{ $pixi.detachedEnvironments | quote }}
+detached-environments = {{ $detached | quote }}
 
 {{ end -}}
-{{ if $pixi.repodataDir -}}
+{{ if $repodata -}}
 # Where to keep the channel index.
 #
 # pixi refuses to keep the index on a network filesystem. It detects one, moves
@@ -51,9 +53,9 @@ detached-environments = {{ $pixi.detachedEnvironments | quote }}
 # `dir` is not a key this section accepts, any more than the top-level
 # `cache-dir` is. `repodata` and `netfs-redirect` are the only two.
 [cache]
-repodata = {{ printf "%s-%s" $pixi.repodataDir .chezmoi.username | quote }}
+repodata = {{ printf "%s-%s" $repodata .chezmoi.username | quote }}
 {{ end -}}
-{{ if and (not $pixi.detachedEnvironments) (not $pixi.repodataDir) -}}
+{{ if and (not $detached) (not $repodata) -}}
 # No overrides for this machine: the cache, the channel index and each
 # workspace's environments all stay where pixi puts them, which is the right
 # answer when home is on a roomy local disk.

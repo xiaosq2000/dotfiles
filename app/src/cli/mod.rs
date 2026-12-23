@@ -193,7 +193,10 @@ fn generate_zsh_completion_with_dynamic() -> String {
     let dynamic_helpers = r#"
 _dotfiles_dynamic_themes() {
     local -a opts items
-    opts=('--dry-run:Show what would change without applying')
+    opts=(
+        '--dry-run:Show what would change without applying'
+        '--no-externals:Skip external theme downloads'
+    )
     if [[ "${words[CURRENT]:-}" == -* ]]; then
         _describe -t options 'theme option' opts
         return
@@ -643,6 +646,7 @@ mod tests {
         assert!(script.contains("'update:"));
         assert!(script.contains("(update)"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_themes'"));
+        assert!(script.contains("--no-externals:Skip external theme downloads"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_machines'"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_fetch'"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_jail'"));

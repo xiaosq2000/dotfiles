@@ -27,7 +27,7 @@ def reconcile_secrets(ctx: ReconcileContext) -> DomainOutcome:
 
     if not ctx.has_bundle("vault"):
         copy_hint = (
-            f'Copy ~/{identity_rel} once from a personal vault host (workstation/laptop): '
+            f'Copy ~/{identity_rel} once from a personal vault host: '
             f'key="$(rbw get "{item}")" && printf "%s\\n" "$key" | grep -q "^AGE-SECRET-KEY-" && '
             f'printf "%s\\n" "$key" | ssh <this-host> '
             f"'umask 077 && mkdir -p ~/.config/chezmoi && tmp=$(mktemp ~/.config/chezmoi/key.txt.XXXXXX) "

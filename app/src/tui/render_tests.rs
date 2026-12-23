@@ -939,3 +939,54 @@ fn tui_lists_span_full_height_gutter_and_separate_columns() {
         "leave space before status: {pkg_row}"
     );
 }
+
+#[test]
+fn shared_network_docs_hides_without_docs_and_shows_when_declared_or_present() {
+    use crate::model::{ChezmoiData, MachineSpec};
+    use crate::tui::app::{App, MachineListEntry};
+    use crate::tui::docs::{MachineDocAvailability, MachineDocPage};
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    let mut machines = BTreeMap::new();
+    machines.insert(
+        "lab-server".to_string(),
+        MachineSpec {
+            description: "Rootless compute host".to_string(),
+            bundles: vec!["core".to_string()],
+            ..Default::default()
+        },
+    );
+    let mut snap = crate::doctor::build_bootstrap_snapshot();
+    snap.data = Some(ChezmoiData {
+        machine: "lab-server".to_string(),
+        theme: "rose-pine".to_string(),
+        machines,
+        ..Default::default()
+    });
+    let mut app = App::new(snap.clone());
+    assert!(!app.machine_entries.contains(&MachineListEntry::SharedNetwork));
+
+    // Declaring `docs` on any machine keeps Shared Docs visible (even when locked).
+    let mut with_declared = snap.clone();
+    with_declared
+        .data
+        .as_mut()
+        .unwrap()
+        .machines
+        .get_mut("lab-server")
+        .unwrap()
+        .docs = ".agents/skills/machines/references/lab-server.md".to_string();
+    app.update_snapshot(with_declared, None);
+    assert!(app.machine_entries.contains(&MachineListEntry::SharedNetwork));
+
+    // Local shared docs also make it visible even without per-machine `docs`.
+    app.shared_network_docs = MachineDocAvailability::Available(vec![MachineDocPage {
+        slug: "network".to_string(),
+        label: "Routes & Mesh".to_string(),
+        rel_path: ".agents/skills/machines/references/network.md".to_string(),
+        abs_path: PathBuf::from("/dev/null"),
+    }]);
+    app.update_snapshot(snap, None);
+    assert!(app.machine_entries.contains(&MachineListEntry::SharedNetwork));
+}

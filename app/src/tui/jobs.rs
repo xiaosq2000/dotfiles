@@ -391,15 +391,17 @@ mod tests {
 
     #[test]
     fn masked_documents_are_not_scheduled_for_reading() {
-        let mut app = App::new(build_bootstrap_snapshot());
+        let snap = build_bootstrap_snapshot();
+        let mut app = App::new(snap.clone());
         app.set_tab(Tab::Machines);
-        app.machine_idx = app.machine_entries.len() - 1;
         app.shared_network_docs = MachineDocAvailability::Available(vec![MachineDocPage {
             slug: "test".into(),
             label: "Test".into(),
             rel_path: "test".into(),
             abs_path: PathBuf::from("/dev/null"),
         }]);
+        app.update_snapshot(snap, None);
+        app.machine_idx = app.machine_entries.len() - 1;
         let mut jobs = Jobs::default();
         app.mask_ips = true;
         jobs.schedule(&mut app);

@@ -1,6 +1,6 @@
 {{- $selection := includeTemplate "software-selection" . | fromJson -}}
 # GENERATED FILE from .chezmoidata/mise.toml and .chezmoidata/tools.toml.
-# Machine: {{ .machine }} — {{ (index .machines .machine).description }}
+# Machine: {{ .machine }} — {{ get (index .machines .machine) "description" | default "" }}
 # Edits in ~ are overwritten by the next `chezmoi apply`.
 
 [settings]

@@ -380,6 +380,151 @@ def main() -> int:
         assert not any("restart --no-block wg.service" in line for line in sc_ws_d), sc_ws_d
         assert "network wg on" in df_ws_d, df_ws_d
 
+        # 6. Minimal source tree without app/, secrets.toml, vpns.toml, encrypted files, or pixi subtables
+        #    renders core templates cleanly, enforces fail-closed guards, and supports `theme --no-externals`.
+        min_root = Path(tmp) / "minimal-src"
+        min_home = Path(tmp) / "minimal-home"
+        min_home.mkdir()
+        for rel in (
+            ".chezmoi.toml.tmpl",
+            ".chezmoiignore",
+            ".chezmoitemplates/software-selection",
+            ".chezmoidata/themes-rose-pine.toml",
+            "dot_pixi/manifests/pixi-global.toml.tmpl",
+            "private_dot_config/dotfiles/context.json.tmpl",
+            "private_dot_config/dotfiles/downloads.json.tmpl",
+            "private_dot_config/dotfiles/reconcile.json.tmpl",
+            "private_dot_config/mise/config.toml.tmpl",
+            "private_dot_config/pixi/config.toml.tmpl",
+            "private_dot_config/starship.toml.tmpl",
+            "dot_local/libexec/dotfiles/executable_machine",
+            "dot_local/libexec/dotfiles/executable_theme",
+        ):
+            dst = min_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, dst)
+        # Unreachable external proves --no-externals genuinely excludes externals offline.
+        (min_root / ".chezmoiexternal.toml").write_text(
+            '[".config/unreachable-theme"]\ntype = "file"\nurl = "http://127.0.0.1:1/unreachable"\n',
+            encoding="utf-8",
+        )
+        (min_root / ".chezmoidata/machines.toml").write_text(
+            '[machines.lab-server]\ndescription = "Rootless lab server"\nbundles = ["core"]\nsudo = false\n',
+            encoding="utf-8",
+        )
+        (min_root / ".chezmoidata/tools.toml").write_text(
+            '[bundles.core]\ndescription = "Core shell"\npackages = ["git"]\nmise = ["dotfiles", "ripgrep"]\n'
+            '[packages.git]\nexposed = ["git"]\n',
+            encoding="utf-8",
+        )
+        (min_root / ".chezmoidata/mise.toml").write_text(
+            '[mise.dotfiles]\ntool = "github:xiaosq2000/dotfiles"\nversion = "0.18.0"\nversion_prefix = "v"\n'
+            '[mise.ripgrep]\ntool = "aqua:BurntSushi/ripgrep"\nbin = "rg"\n',
+            encoding="utf-8",
+        )
+        min_cfg = min_home / ".config/chezmoi/chezmoi.toml"
+        real_cz = shutil.which("chezmoi")
+        assert real_cz
+        min_shims = min_home / "shims"
+        min_shims.mkdir()
+        (min_shims / "chezmoi").write_text(
+            f'#!/bin/sh\nexec "{real_cz}" --source "{min_root}" --destination "{min_home}" '
+            f'--persistent-state "{min_home / "state.boltdb"}" "$@"\n',
+            encoding="utf-8",
+        )
+        (min_shims / "chezmoi").chmod(0o755)
+        # Strict isolated environment so helpers never contact caller's live herdr/tmux/kitty services.
+        min_env = {
+            "HOME": str(min_home),
+            "XDG_CONFIG_HOME": str(min_home / ".config"),
+            "XDG_STATE_HOME": str(min_home / ".local/state"),
+            "XDG_DATA_HOME": str(min_home / ".local/share"),
+            "XDG_CACHE_HOME": str(min_home / ".cache"),
+            "PATH": f"{min_shims}:/usr/bin:/bin",
+        }
+        min_cmd = [
+            real_cz, "--source", str(min_root), "--destination", str(min_home),
+            "--config", str(min_cfg), "--persistent-state", str(min_home / "state.boltdb"), "--no-tty",
+        ]
+        subprocess.run(
+            min_cmd + ["init", "--apply", "--exclude", "externals", "--promptDefaults"],
+            env=min_env, stdin=subprocess.DEVNULL, check=True,
+        )
+        min_cfg_data = tomllib.loads(min_cfg.read_text(encoding="utf-8"))
+        assert "encryption" not in min_cfg_data and min_cfg_data["data"]["machine"] == "lab-server", min_cfg_data
+        min_rec = json.loads((min_home / ".config/dotfiles/reconcile.json").read_text(encoding="utf-8"))
+        assert min_rec["dotfiles_version"] == "0.18.0" and min_rec["digests"]["vpns_config"] == "", min_rec
+        assert min_rec["digests"]["pre_commit_config"] == "" and min_rec["zotero_plugins"] == {}, min_rec
+        df_target = next(t for t in min_rec["upgrade_catalog"]["targets"] if t["id"] == "dotfiles")
+        assert (df_target["policy"], df_target["requested"]) == ("exact", "0.18.0"), df_target
+        mise_rendered = tomllib.loads((min_home / ".config/mise/config.toml").read_text(encoding="utf-8"))
+        assert mise_rendered["tools"]["github:xiaosq2000/dotfiles"]["version"] == "0.18.0", mise_rendered
+
+        # Keyed ignore rendering on personal repo keeps .config/mise/locks/** separated from service ignores.
+        key_home = Path(tmp) / "keyed-home"
+        key_file_k = key_home / secrets["ageIdentity"]
+        key_file_k.parent.mkdir(parents=True)
+        key_file_k.write_text("AGE-SECRET-KEY-1DUMMY\n", encoding="utf-8")
+        key_file_k.chmod(0o600)
+        keyed_ignore = subprocess.check_output(
+            [
+                real_cz, "--source", str(ROOT), "--destination", str(key_home),
+                "--config", str(config), "--no-tty",
+                "--override-data", json.dumps({"machine": "laptop"}),
+                "execute-template", "--file", str(ROOT / ".chezmoiignore"),
+            ],
+            env={**env, "HOME": str(key_home)}, text=True,
+        ).splitlines()
+        assert ".config/mise/locks/**" in keyed_ignore, keyed_ignore
+        assert ".config/systemd/user/ssh-tunnel@.service" in keyed_ignore, keyed_ignore
+        assert ".ssh/config" not in keyed_ignore, keyed_ignore
+
+        # Without secrets.toml / ageRecipient, a leftover identity file still keeps protected targets ignored.
+        leftover_key = min_home / ".config/chezmoi/key.txt"
+        leftover_key.write_text("AGE-SECRET-KEY-1LEFTOVER\n", encoding="utf-8")
+        min_ignore = subprocess.check_output(
+            min_cmd + ["execute-template", "--file", str(min_root / ".chezmoiignore")],
+            env=min_env, text=True,
+        ).splitlines()
+        assert ".ssh/config" in min_ignore and ".config/mise/locks/**" in min_ignore, min_ignore
+        leftover_key.unlink()
+
+        # Fail-closed checks: missing `bundles` key or missing `mise.dotfiles.version` without Cargo must fail.
+        for bad_name, bad_file, bad_body in (
+            ("missing-bundles", ".chezmoidata/machines.toml", '[machines.lab-server]\nsudo = false\n'),
+            (
+                "missing-dotfiles-ver",
+                ".chezmoidata/mise.toml",
+                '[mise.dotfiles]\ntool = "github:xiaosq2000/dotfiles"\n'
+                '[mise.ripgrep]\ntool = "aqua:BurntSushi/ripgrep"\nbin = "rg"\n',
+            ),
+        ):
+            orig = (min_root / bad_file).read_text(encoding="utf-8")
+            (min_root / bad_file).write_text(bad_body, encoding="utf-8")
+            bad_res = subprocess.run(
+                min_cmd + ["execute-template", "--file", str(min_root / "private_dot_config/dotfiles/reconcile.json.tmpl")],
+                env=min_env, text=True, capture_output=True, check=False,
+            )
+            (min_root / bad_file).write_text(orig, encoding="utf-8")
+            assert bad_res.returncode != 0, f"{bad_name} should fail closed"
+
+        mach_out = subprocess.check_output(
+            [str(min_home / ".local/libexec/dotfiles/machine")], env=min_env, text=True
+        )
+        assert "lab-server" in mach_out, mach_out
+        dry_theme = subprocess.check_output(
+            [str(min_home / ".local/libexec/dotfiles/theme"), "--dry-run", "--no-externals", "rose-pine-moon"],
+            env=min_env, text=True,
+        )
+        assert '+palette = "rose-pine-moon"' in dry_theme, dry_theme
+        assert 'theme = "rose-pine"' in min_cfg.read_text(encoding="utf-8")
+        subprocess.run(
+            [str(min_home / ".local/libexec/dotfiles/theme"), "--no-externals", "rose-pine-moon"],
+            env=min_env, check=True, stdout=subprocess.DEVNULL,
+        )
+        assert 'theme = "rose-pine-moon"' in min_cfg.read_text(encoding="utf-8")
+        assert 'palette = "rose-pine-moon"' in (min_home / ".config/starship.toml").read_text(encoding="utf-8")
+
     print("Chezmoi behavioral invariants (config encryption, keyless managed, hermetic masked-dirs, secrets & user-services reconcile) passed.")
     return 0
 

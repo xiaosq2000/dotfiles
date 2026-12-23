@@ -241,7 +241,7 @@ def check_hermetic_chezmoi_templates(tracked: list[tuple[str, str]]) -> None:
     tmpl_comment_re = re.compile(r"\{\{-?\s*/\*.*?\*/\s*-?\}\}", re.DOTALL)
     tmpl_action_re = re.compile(r"\{\{.*?\}\}", re.DOTALL)
     age_ignore_allow = re.compile(
-        r"^\{\{-?\s*if\s+not\s+\(stat\s+\(joinPath\s+\.chezmoi\.homeDir\s+\.secrets\.ageIdentity\)\)\s*-?\}\}$"
+        r"^\{\{\s*if\s+or\s+\(not\s+\$ageRecipient\)\s+\(not\s+\(stat\s+\(joinPath\s+\.chezmoi\.homeDir\s+\$ageId\)\)\)\s*-?\}\}$"
     )
 
     candidates: set[str] = set()
@@ -289,14 +289,10 @@ PERSONAL_NAME_RE = re.compile(
 LEGACY_PERSONAL_FILES = {
     "app/src/cli/hardware.rs",
     "app/src/host.rs",
-    "app/src/network.rs",
     "app/src/tui/adapters.rs",
     "app/src/vpn.rs",
     "dot_local/libexec/dotfiles/executable_agent-jail",
-    "dot_local/libexec/dotfiles/executable_agent-reconcile.py",
     "dot_local/libexec/dotfiles/executable_alma-server-sandbox",
-    "dot_local/libexec/dotfiles/reconcile/common.py",
-    "dot_local/libexec/dotfiles/reconcile/secrets.py",
     "dot_local/libexec/dotfiles/reconcile/system.py",
     "dot_local/libexec/dotfiles/reconcile/user_services.py",
 }
