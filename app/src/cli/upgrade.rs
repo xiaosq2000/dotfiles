@@ -11,7 +11,7 @@ use crate::tui::{
     theme::TuiTheme,
     ui::{key_hints, pad_to_width, truncate_to_width},
 };
-use crate::ui::Ui;
+use crate::ui::{TaskBoard, Ui, format_elapsed_secs, split_version_diff};
 use crate::upgrade::{self, Catalog, Item, Layer, Options, Plan, Probe, Report};
 use anyhow::Result;
 use clap::Args;
@@ -261,28 +261,9 @@ impl PickerState {
 }
 
 // --------------------------------------------------------------------------
-// Helpers for formatting, OSC-8 links, and Ratatui Viewport::Inline rendering
+// Helpers for formatting, semantic version diffs, and Ratatui Viewport::Inline rendering
 
 use crate::upgrade::format_bytes;
-
-fn format_dur(secs: f64) -> String {
-    if secs < 1.0 {
-        format!("{}ms", (secs * 1000.0) as u64)
-    } else if secs < 60.0 {
-        format!("{secs:.1}s")
-    } else {
-        let total = secs as u64;
-        format!("{}m{:02}s", total / 60, total % 60)
-    }
-}
-
-fn osc8(url: &str, label: &str, enabled: bool) -> String {
-    if !enabled || url.is_empty() {
-        label.to_string()
-    } else {
-        format!("\x1b]8;;{url}\x1b\\{label}\x1b]8;;\x1b\\")
-    }
-}
 
 struct PlanView<'a> {
     layers: &'a [String],
@@ -291,9 +272,17 @@ struct PlanView<'a> {
     notices: &'a [String],
     proxy_warning: Option<&'a str>,
     cache_age: Option<f64>,
+    elapsed: f64,
     probes: &'a BTreeMap<String, Probe>,
     items: &'a [Item],
     dry_run: bool,
+}
+
+fn is_suppressed_plan_note(note: &str, layer_has_fallback_note: bool) -> bool {
+    let trimmed = note.trim();
+    trimmed.is_empty()
+        || trimmed == "conda-forge estimate"
+        || (layer_has_fallback_note && trimmed.starts_with("pixi probe unavailable"))
 }
 
 fn print_plan_to_scrollback(u: &Ui, plan: &PlanView<'_>) {
@@ -318,26 +307,21 @@ fn print_plan_to_scrollback(u: &Ui, plan: &PlanView<'_>) {
     }
     let mode_tag = if dry_run { " (dry-run)" } else { "" };
     let cache_tag = cache_age
-        .map(|a| {
-            format!(
-                "  {}",
-                u.dim(&format!("(cached {}s ago; --refresh to rescan)", a as u64))
-            )
-        })
+        .map(|a| format!("  {}", u.dim(&format!("(cached {}s)", a as u64))))
         .unwrap_or_default();
 
     println!(
-        "\n  {} {}  {}{}",
-        u.cyan(u.glyphs.brand),
+        "\n  {} {} {}{}",
         u.bold(&format!("dotfiles upgrade{mode_tag}")),
+        u.dim("·"),
         u.dim(&scope_parts.join(" · ")),
         cache_tag
     );
     for n in notices {
-        println!("  {}", u.dim(n));
+        println!("  {} {}", u.dim("·"), u.dim(n));
     }
     if let Some(warn) = proxy_warning {
-        println!("  {}", u.yellow(&format!("{} {warn}", u.glyphs.warn)));
+        println!("  {} {}", u.yellow("▲"), u.dim(warn));
     }
 
     let selected: Vec<&Item> = items
@@ -352,8 +336,30 @@ fn print_plan_to_scrollback(u: &Ui, plan: &PlanView<'_>) {
     let failed: Vec<&Item> = items.iter().filter(|it| it.status == "failed").collect();
     let total_up_to_date: usize = probes.values().map(|p| p.up_to_date).sum();
 
+    // Unified column widths across all visible rows so `→` forms one crisp vertical axis.
+    let name_w = selected
+        .iter()
+        .map(|it| it.id.chars().count())
+        .chain(optional.iter().map(|it| it.key.chars().count()))
+        .chain(held.iter().map(|it| it.key.chars().count()))
+        .max()
+        .unwrap_or(0);
+    let old_w = selected
+        .iter()
+        .chain(optional.iter())
+        .chain(held.iter())
+        .map(|it| it.old.as_deref().unwrap_or("-").chars().count())
+        .max()
+        .unwrap_or(1);
+    let new_w = selected
+        .iter()
+        .chain(optional.iter())
+        .chain(held.iter())
+        .map(|it| it.new.as_deref().unwrap_or("-").chars().count())
+        .max()
+        .unwrap_or(1);
+
     if !selected.is_empty() {
-        println!();
         for layer in layers {
             let layer_items: Vec<&Item> = selected
                 .iter()
@@ -363,157 +369,206 @@ fn print_plan_to_scrollback(u: &Ui, plan: &PlanView<'_>) {
             if layer_items.is_empty() {
                 continue;
             }
-            let elapsed = probes.get(layer).map(|p| p.elapsed).unwrap_or(0.0);
+            let probe = probes.get(layer);
+            let layer_notes: Vec<&str> = probe
+                .filter(|p| p.status == "warn")
+                .map(|p| {
+                    p.notes
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|n| !n.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let has_fallback_note = layer_notes.iter().any(|n| n.contains("pixi --json"));
+
             println!(
-                "  {}  {}",
-                u.cyan(&u.bold(layer)),
-                u.dim(&format!(
-                    "{} upgrade(s)  ({})",
-                    layer_items.len(),
-                    format_dur(elapsed)
-                ))
+                "\n  {} {}",
+                u.bold(layer),
+                u.dim(&format!("({})", layer_items.len()))
             );
-            let name_w = layer_items.iter().map(|it| it.id.len()).max().unwrap_or(0);
-            let old_w = layer_items
-                .iter()
-                .map(|it| it.old.as_deref().unwrap_or("-").len())
-                .max()
-                .unwrap_or(1);
+            for note in &layer_notes {
+                println!("    {} {}", u.yellow("▲"), u.dim(note));
+            }
             for it in layer_items {
                 let old_v = it.old.as_deref().unwrap_or("-");
                 let new_v = it.new.as_deref().unwrap_or("-");
-                let linked_new = match it.release_url.as_deref() {
-                    Some(url) => osc8(url, new_v, links_ok),
-                    None => new_v.to_string(),
-                };
-                let badge = match it.bump.as_deref().unwrap_or("") {
-                    "major" => u.red("[major]"),
-                    "minor" => u.yellow("[minor]"),
-                    "patch" => u.green("[patch]"),
-                    "git" => u.cyan("[git]"),
-                    "new" | "pre" => u.cyan(&format!("[{}]", it.bump.as_deref().unwrap_or(""))),
-                    "" => String::new(),
-                    other => u.dim(&format!("[{other}]")),
-                };
-                let mut extras = Vec::new();
+                let diff = u.format_version_diff(
+                    old_v,
+                    new_v,
+                    it.bump.as_deref(),
+                    old_w,
+                    new_w,
+                    it.release_url.as_deref(),
+                    links_ok,
+                );
+                let mut extras: Vec<String> = Vec::new();
+                if it.kind.as_deref() == Some("self") {
+                    extras.push(u.cyan("self"));
+                }
+                if it.bump.as_deref() == Some("major") {
+                    extras.push(u.bold_red("major"));
+                }
                 if let Some(sz) = it.size_bytes
                     && sz > 0
                 {
-                    extras.push(format_bytes(sz));
-                }
-                if let Some(pub_at) = it.published_at.as_deref()
-                    && pub_at.len() >= 10
-                {
-                    extras.push(pub_at[..10].to_string());
+                    extras.push(u.dim(&format_bytes(sz)));
                 }
                 if let Some(note) = it.note.as_deref()
-                    && !note.is_empty()
+                    && !is_suppressed_plan_note(note, has_fallback_note)
                 {
-                    extras.push(note.to_string());
+                    extras.push(u.dim(note));
                 }
                 let extra_s = if extras.is_empty() {
                     String::new()
                 } else {
-                    format!("  {}", u.dim(&extras.join(" · ")))
+                    format!("   {}", extras.join(&u.dim(" · ")))
                 };
                 println!(
-                    "    {}  {} {} {}  {}{}",
-                    u.bold(&format!("{:<width$}", it.id, width = name_w)),
-                    u.dim(&format!("{old_v:<old_w$}")),
-                    u.dim(u.glyphs.step),
-                    u.cyan(&linked_new),
-                    badge,
-                    extra_s
+                    "    {:<width$}  {}{}",
+                    it.id,
+                    diff,
+                    extra_s,
+                    width = name_w
                 );
             }
         }
     } else {
-        let checked_note = if total_up_to_date > 0 {
-            format!("  {}", u.dim(&format!("({total_up_to_date} checked)")))
-        } else {
-            String::new()
-        };
+        let mut meta = Vec::new();
+        if total_up_to_date > 0 {
+            meta.push(format!("{total_up_to_date} checked"));
+        }
+        meta.push(format_elapsed_secs(plan.elapsed));
         println!(
-            "\n  {} {}{}",
-            u.green(u.glyphs.ok),
-            u.green(&u.bold("Everything is up to date")),
-            checked_note
+            "\n  {} {}  {}",
+            u.green("✓"),
+            u.bold_green("Everything is up to date"),
+            u.dim(&format!("({})", meta.join(" · ")))
         );
     }
 
     if !optional.is_empty() {
         println!(
-            "\n  {}",
-            u.dim("Rolling / optional (not auto-selected; press 's' or pass --check-rolling):")
+            "\n  {} {}  {}",
+            u.bold("rolling"),
+            u.dim(&format!("({})", optional.len())),
+            u.dim("press s or pass --check-rolling")
         );
-        for it in optional {
-            let note = it.note.as_deref().unwrap_or("");
+        for it in &optional {
+            let old_v = it.old.as_deref().unwrap_or("-");
+            let new_v = it.new.as_deref().unwrap_or("-");
+            let diff = u.format_version_diff(
+                old_v,
+                new_v,
+                it.bump.as_deref(),
+                old_w,
+                new_w,
+                it.release_url.as_deref(),
+                links_ok,
+            );
+            let note = it
+                .note
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .map(|n| format!("   {}", u.dim(n)))
+                .unwrap_or_default();
             println!(
-                "    {}  {}  {}",
-                u.dim(&it.key),
-                u.dim(it.old.as_deref().unwrap_or("-")),
-                u.dim(note)
+                "    {}  {}{}",
+                u.dim(&format!("{:<width$}", it.key, width = name_w)),
+                diff,
+                note
             );
         }
     }
 
     if !held.is_empty() {
-        println!("\n  {}", u.yellow("Held back (cooldown / pinned):"));
+        println!(
+            "\n  {} {}",
+            u.yellow("held"),
+            u.dim(&format!("({})", held.len()))
+        );
         for it in &held {
-            let note = it.note.as_deref().unwrap_or("");
+            let old_v = it.old.as_deref().unwrap_or("-");
+            let new_v = it.new.as_deref().unwrap_or("-");
+            let diff = u.format_version_diff(
+                old_v,
+                new_v,
+                it.bump.as_deref(),
+                old_w,
+                new_w,
+                it.release_url.as_deref(),
+                links_ok,
+            );
+            let note = it
+                .note
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .map(|n| format!("   {}", u.dim(n)))
+                .unwrap_or_default();
             println!(
-                "    {}  {} {} {}  {}",
-                u.yellow(&it.key),
-                u.dim(it.old.as_deref().unwrap_or("-")),
-                u.dim(u.glyphs.step),
-                u.cyan(it.new.as_deref().unwrap_or("-")),
-                u.dim(note)
+                "    {}  {}{}",
+                u.yellow(&format!("{:<width$}", it.key, width = name_w)),
+                diff,
+                note
             );
         }
     }
 
     let has_layer_err = probes.values().any(|p| p.status == "error");
     if has_layer_err || !failed.is_empty() {
-        println!("\n  {}", u.red("Probe warnings / failures:"));
+        println!("\n  {}", u.red("probe warnings"));
         for (layer, p) in probes {
             if p.status == "error" {
                 println!(
-                    "    {} {}",
-                    u.red(&format!("{} {layer}:", u.glyphs.err)),
+                    "    {} {}: {}",
+                    u.red("✗"),
+                    u.bold_red(layer),
                     p.summary.as_deref().unwrap_or("probe failed")
                 );
                 if let Some(first) = p.error_output.lines().next()
                     && !first.is_empty()
                 {
-                    println!("      {}", u.dim(first));
+                    println!("      {} {}", u.red("│"), u.dim(first));
                 }
             }
         }
         for it in failed {
             println!(
-                "    {} {}",
-                u.yellow(&format!("{} {}:", u.glyphs.warn, it.key)),
+                "    {} {}: {}",
+                u.yellow("▲"),
+                u.yellow(&it.key),
                 it.note.as_deref().unwrap_or("probe failed")
             );
         }
     }
 
-    let known_bytes: u64 = selected.iter().filter_map(|it| it.size_bytes).sum();
-    let mut bits = Vec::new();
-    if !selected.is_empty() {
-        bits.push(format!("{} to upgrade", selected.len()));
-    }
-    if known_bytes > 0 {
-        bits.push(format!("~{} known download", format_bytes(known_bytes)));
-    }
-    if !held.is_empty() {
-        bits.push(format!("{} held back", held.len()));
-    }
-    if total_up_to_date > 0 {
-        bits.push(format!("{total_up_to_date} up to date"));
-    }
-    if !bits.is_empty() {
-        println!("\n  {}", u.dim(&format!("Summary: {}", bits.join(" · "))));
+    if !selected.is_empty() || !held.is_empty() || !optional.is_empty() {
+        let known_bytes: u64 = selected.iter().filter_map(|it| it.size_bytes).sum();
+        let mut bits = Vec::new();
+        if !selected.is_empty() {
+            let noun = if selected.len() == 1 {
+                "update"
+            } else {
+                "updates"
+            };
+            bits.push(format!("{} {noun}", selected.len()));
+        }
+        if known_bytes > 0 {
+            bits.push(format!("~{}", format_bytes(known_bytes)));
+        }
+        if !held.is_empty() {
+            bits.push(format!("{} held", held.len()));
+        }
+        if total_up_to_date > 0 {
+            bits.push(format!("{total_up_to_date} current"));
+        }
+        if !bits.is_empty() {
+            println!(
+                "\n  {}  {}",
+                u.dim(&bits.join(" · ")),
+                u.dim(&format!("({})", format_elapsed_secs(plan.elapsed)))
+            );
+        }
     }
 }
 
@@ -555,11 +610,63 @@ fn active_picker_palette() -> TuiTheme {
         .unwrap_or_default()
 }
 
+fn picker_version_spans(
+    old: &str,
+    new: &str,
+    bump: Option<&str>,
+    old_w: usize,
+    budget: usize,
+    p: TuiTheme,
+) -> Vec<Span<'static>> {
+    let old_padded = format!("{old:>old_w$}");
+    let plain = format!("{old_padded} → {new}");
+    if Span::raw(&plain).width() > budget {
+        let clamped = truncate_to_width(&plain, budget);
+        return vec![Span::styled(clamped, p.fg)];
+    }
+    let (prefix, tail) = if matches!(bump, Some("git" | "new")) {
+        ("", new)
+    } else {
+        split_version_diff(old, new)
+    };
+    let tail_style = match bump.unwrap_or("") {
+        "major" => Style::default().fg(p.error).add_modifier(Modifier::BOLD),
+        "minor" => Style::default().fg(p.warn),
+        "patch" => Style::default().fg(p.ok),
+        _ => Style::default().fg(p.vcs),
+    };
+    let mut spans = vec![
+        Span::styled(old_padded, p.fg_muted),
+        Span::styled(" → ", p.fg_muted),
+    ];
+    if !prefix.is_empty() {
+        spans.push(Span::styled(prefix.to_string(), p.fg_muted));
+    }
+    spans.push(Span::styled(tail.to_string(), tail_style));
+    spans
+}
+
+fn picker_tag(it: &Item, p: TuiTheme) -> Span<'static> {
+    match it.status.as_str() {
+        "cooldown" => Span::styled("  cooldown", p.warn),
+        "pinned" => Span::styled("  pinned", p.warn),
+        "rolling" => Span::styled("  rolling", p.info),
+        "failed" => Span::styled("  failed", p.error),
+        _ if it.kind.as_deref() == Some("self") => Span::styled("  self", p.info),
+        _ if it.bump.as_deref() == Some("major") => {
+            Span::styled("  major", Style::default().fg(p.error).add_modifier(Modifier::BOLD))
+        }
+        _ => Span::raw(""),
+    }
+}
+
 fn picker_row(
     it: &Item,
     cursor: bool,
     selected: bool,
     width: u16,
+    id_w: usize,
+    old_w: usize,
     p: TuiTheme,
 ) -> ListItem<'static> {
     let (mark, mark_col) = if !it.is_selectable() {
@@ -575,14 +682,7 @@ fn picker_row(
         "fetch" => p.vcs,
         _ => p.ok,
     };
-    let tag = match it.status.as_str() {
-        "cooldown" => Span::styled(" [cooldown]", p.warn),
-        "pinned" => Span::styled(" [pinned]", p.warn),
-        "rolling" => Span::styled(" [rolling]", p.info),
-        "estimated" => Span::styled(" [est]", p.fg_muted),
-        "failed" => Span::styled(" [failed]", p.error),
-        _ => Span::raw(""),
-    };
+    let tag = picker_tag(it, p);
     let id_style = Style::default().fg(if it.is_selectable() {
         p.fg_bright
     } else {
@@ -590,21 +690,17 @@ fn picker_row(
     });
     let old = it.old.as_deref().unwrap_or("-");
     let new = it.new.as_deref().unwrap_or("-");
-    let versions = format!("{old} → {new}");
+    let versions_plain = format!("{old:>old_w$} → {new}");
     // Reserve the gutter, marker, layer and a two-cell gap before the versions.
     let available = (width as usize).saturating_sub(4 + 8 + 2);
-    let version_w = Span::raw(&versions).width();
-    let tag = if version_w + tag.width() + 8 <= available {
+    let version_w = Span::raw(&versions_plain).width();
+    let tag = if id_w + version_w + tag.width() <= available {
         tag
     } else {
         Span::raw("")
     };
-    let id_w = available
-        .saturating_sub(version_w + tag.width())
-        .clamp(8, 22)
-        .min(available);
-    let versions = truncate_to_width(&versions, available - id_w - tag.width());
-    ListItem::new(Line::from(vec![
+    let version_budget = available.saturating_sub(id_w + tag.width());
+    let mut spans = vec![
         if cursor {
             Span::styled("▎", p.primary)
         } else {
@@ -621,9 +717,17 @@ fn picker_row(
             },
         ),
         Span::raw("  "),
-        Span::styled(versions, p.fg),
-        tag,
-    ]))
+    ];
+    spans.extend(picker_version_spans(
+        old,
+        new,
+        it.bump.as_deref(),
+        old_w,
+        version_budget,
+        p,
+    ));
+    spans.push(tag);
+    ListItem::new(Line::from(spans))
 }
 
 fn render_picker(
@@ -702,6 +806,54 @@ fn render_picker(
     };
 
     let visible = state.visible_indices();
+    let old_w = visible
+        .iter()
+        .map(|&idx| {
+            state.items[idx]
+                .old
+                .as_deref()
+                .unwrap_or("-")
+                .chars()
+                .count()
+        })
+        .max()
+        .unwrap_or(1)
+        .min(12);
+    let available = (list_area.width as usize).saturating_sub(4 + 8 + 2);
+    let max_ver_w = visible
+        .iter()
+        .map(|&idx| {
+            old_w
+                + 3
+                + state.items[idx]
+                    .new
+                    .as_deref()
+                    .unwrap_or("-")
+                    .chars()
+                    .count()
+        })
+        .max()
+        .unwrap_or(8);
+    let max_tag_w = visible
+        .iter()
+        .map(|&idx| picker_tag(&state.items[idx], p).width())
+        .max()
+        .unwrap_or(0);
+    let max_id_w = visible
+        .iter()
+        .map(|&idx| state.items[idx].id.chars().count())
+        .max()
+        .unwrap_or(8);
+    let reserved = if max_ver_w + max_tag_w + 8 <= available {
+        max_ver_w + max_tag_w
+    } else {
+        max_ver_w
+    };
+    let id_w = available
+        .saturating_sub(reserved)
+        .min(max_id_w)
+        .clamp(8, 22)
+        .min(available);
     list_state.select((!visible.is_empty()).then_some(state.cursor));
     let rows: Vec<_> = if visible.is_empty() {
         vec![ListItem::new(Span::styled(
@@ -719,6 +871,8 @@ fn render_picker(
                     row == state.cursor,
                     state.selected.contains(&item.key),
                     list_area.width,
+                    id_w,
+                    old_w,
                     p,
                 )
             })
@@ -879,16 +1033,21 @@ fn run_inline_picker(items: Vec<Item>, plan: &Plan) -> Result<PickerOutcome> {
 }
 
 fn prompt_apt_confirm(u: &Ui, selectable_count: usize, has_held_selectable: bool) -> &'static str {
-    let hint = if selectable_count > 0 {
-        "[Y/n/s/q]"
+    let (question, hint) = if selectable_count > 0 {
+        let noun = if selectable_count == 1 {
+            "update"
+        } else {
+            "updates"
+        };
+        (format!("Apply {selectable_count} {noun}?"), "[Y/n/s]")
     } else if has_held_selectable {
-        "[s/q]"
+        ("Select from held/rolling?".to_string(), "[s/n]")
     } else {
-        "[n/q]"
+        ("Cancel?".to_string(), "[n]")
     };
     let mut line = String::new();
     loop {
-        print!("\n  {} {} ", u.bold("Proceed with upgrade?"), u.dim(hint));
+        print!("\n  {} {} ", u.bold(&question), u.dim(hint));
         let _ = io::stdout().flush();
         line.clear();
         match io::stdin().read_line(&mut line) {
@@ -902,63 +1061,147 @@ fn prompt_apt_confirm(u: &Ui, selectable_count: usize, has_held_selectable: bool
                     "y" | "yes" => return if selectable_count > 0 { "yes" } else { "no" },
                     "s" | "select" => return "select",
                     "n" | "no" | "q" | "quit" => return "no",
-                    _ => println!("  Please enter y (apply), s (select items), or n/q (cancel)."),
+                    _ => println!("  Enter y (apply), s (select), or n (cancel)."),
                 }
             }
         }
     }
 }
 
+fn outcome_summary(result: &upgrade::Outcome) -> String {
+    let self_change = result
+        .changes
+        .iter()
+        .find(|c| c.note.as_deref() == Some("self"));
+    let other_changes = result
+        .changes
+        .iter()
+        .filter(|c| c.note.as_deref() != Some("self"))
+        .count();
+    let changed_desc = if let Some(sc) = self_change {
+        if other_changes == 0 {
+            format!(
+                "{} {} → {}",
+                sc.name,
+                sc.old.as_deref().unwrap_or("-"),
+                sc.new.as_deref().unwrap_or("-")
+            )
+        } else {
+            let env_noun = if other_changes == 1 { "env" } else { "envs" };
+            format!("1 self · {other_changes} {env_noun} upgraded")
+        }
+    } else if !result.changes.is_empty() {
+        format!("{} upgraded", result.changes.len())
+    } else if !result.diff_available {
+        "updated (diff unavailable)".into()
+    } else {
+        "no changes".into()
+    };
+    if result.status == "error" {
+        let fail_n = result.failed_keys.len();
+        if !result.changes.is_empty() && fail_n > 0 {
+            format!("{changed_desc} · {fail_n} failed")
+        } else if fail_n > 0 {
+            format!("{fail_n} failed")
+        } else {
+            "failed".into()
+        }
+    } else {
+        changed_desc
+    }
+}
+
 fn print_report(report: &Report, json: bool) -> Result<i32> {
     if json {
         println!("{}", serde_json::to_string_pretty(report)?);
-    } else if report.mode != "dry_run" {
-        if report.mode == "recover" && report.reconcile.is_none() {
-            println!("No pending upgrade reconciliation.");
+        return Ok(report.exit_code);
+    }
+    if report.mode == "dry_run" {
+        return Ok(report.exit_code);
+    }
+    let u = Ui::stdout();
+    if report.mode == "recover" && report.reconcile.is_none() {
+        println!("\n  {} {}", u.dim("·"), u.dim("No pending upgrade reconciliation."));
+        return Ok(report.exit_code);
+    }
+
+    // Build lookup of planned versions so we only expand changes that differed from plan
+    // (or resolved an estimate/live-check to a concrete different version).
+    let planned: BTreeMap<(&str, &str), Option<&str>> = report
+        .probes
+        .values()
+        .flat_map(|p| p.items.iter())
+        .map(|it| ((it.layer.as_str(), it.id.as_str()), it.new.as_deref()))
+        .collect();
+
+    let label_w = report
+        .results
+        .iter()
+        .map(|r| r.layer.chars().count())
+        .chain(report.reconcile.is_some().then_some(9))
+        .chain(report.doctor.is_some().then_some(6))
+        .max()
+        .unwrap_or(9)
+        .max(9);
+
+    println!();
+    for result in &report.results {
+        let summary = outcome_summary(result);
+        let dur = format_elapsed_secs(result.elapsed);
+        u.print_result_row(&result.status, &result.layer, label_w, &summary, Some(&dur));
+
+        // Expand changes that differed from planned target version (e.g. conda estimate resolved differently).
+        let notable: Vec<&upgrade::Change> = result
+            .changes
+            .iter()
+            .filter(|c| match planned.get(&(result.layer.as_str(), c.name.as_str())) {
+                Some(Some(exp)) => c.new.as_deref() != Some(*exp),
+                _ => false,
+            })
+            .collect();
+        for change in notable {
+            let old = change.old.as_deref().unwrap_or("-");
+            let new = change.new.as_deref().unwrap_or("-");
+            u.print_detail("dim", &format!("{}  {old} → {new}", change.name));
         }
-        for result in &report.results {
-            println!(
-                "  {}: {} ({})",
-                result.layer,
-                result.status,
-                format_dur(result.elapsed)
-            );
-            for change in &result.changes {
-                println!(
-                    "    {}: {} -> {}",
-                    change.name,
-                    change.old.as_deref().unwrap_or("-"),
-                    change.new.as_deref().unwrap_or("-")
-                );
-            }
-            for note in &result.notes {
-                println!("    {note}");
-            }
-            if !result.error_output.is_empty() {
-                eprintln!("{}", result.error_output);
+        for note in &result.notes {
+            let sev = if result.status == "error" { "warn" } else { "dim" };
+            u.print_detail(sev, note);
+        }
+        if !result.error_output.is_empty() {
+            for line in result.error_output.lines().take(12) {
+                u.print_detail("error", line);
             }
         }
-        for (name, post) in [("reconcile", &report.reconcile), ("doctor", &report.doctor)] {
-            if let Some(p) = post {
-                println!(
-                    "  {name}: {} · {}",
-                    p.status,
-                    p.summary.as_deref().unwrap_or_default()
-                );
+    }
+    for (name, post) in [("reconcile", &report.reconcile), ("doctor", &report.doctor)] {
+        if let Some(p) = post {
+            let summary = p.summary.as_deref().unwrap_or(&p.status);
+            let dur = format_elapsed_secs(p.elapsed);
+            u.print_result_row(&p.status, name, label_w, summary, Some(&dur));
+            if p.status != "ok" {
                 for note in &p.notes {
-                    println!("    {note}");
+                    let sev = if p.status == "error" { "error" } else { "warn" };
+                    u.print_detail(sev, note);
                 }
-                for issue in &p.issues {
-                    println!("    {}: {}", issue.severity, issue.message);
-                }
-                if !p.error_output.is_empty() {
-                    eprintln!("{}", p.error_output);
+            }
+            for issue in &p.issues {
+                let sev = if issue.severity == "error" {
+                    "error"
+                } else {
+                    "warn"
+                };
+                u.print_detail(sev, &issue.message);
+            }
+            if !p.error_output.is_empty() {
+                for line in p.error_output.lines().take(12) {
+                    u.print_detail("error", line);
                 }
             }
         }
-        if let Some(cmd) = &report.retry_command {
-            println!("  Retry: {cmd}");
-        }
+    }
+    if let Some(cmd) = &report.retry_command {
+        println!("\n  {}  {}", u.bold_yellow("Retry"), cmd);
     }
     Ok(report.exit_code)
 }
@@ -1042,10 +1285,14 @@ pub fn cmd_upgrade(args: UpgradeArgs) -> Result<i32> {
         now: args.now,
         check_rolling: args.check_rolling || args.changelog.is_some(),
     };
-    if !args.json && io::stderr().is_terminal() {
-        eprintln!("  Checking for upgrades…");
-    }
-    let plan = Plan::check(catalog, filter, options)?;
+    let probe_rows: Vec<(&str, &str, &str)> = filter
+        .layers
+        .iter()
+        .map(|l| (l.name(), l.name(), "queued"))
+        .collect();
+    let probe_board = TaskBoard::start(&probe_rows, !args.json);
+    let plan = Plan::check_with_progress(catalog, filter, options, &probe_board.handle())?;
+    probe_board.finish();
     if let Some(id) = &args.changelog {
         if let Some(probe) = plan
             .report()
@@ -1107,6 +1354,7 @@ pub fn cmd_upgrade(args: UpgradeArgs) -> Result<i32> {
                 notices: &filter.notices,
                 proxy_warning: report.proxy_warning.as_deref(),
                 cache_age: plan.cache_age,
+                elapsed: report.elapsed,
                 probes: &report.probes,
                 items: &items,
                 dry_run: args.dry_run,
@@ -1149,10 +1397,31 @@ pub fn cmd_upgrade(args: UpgradeArgs) -> Result<i32> {
             }
         }
     }
-    if !args.json && !keys.is_empty() {
-        println!("  Applying {} upgrade(s)…", keys.len());
+    let mut apply_rows: Vec<(&str, &str, &str)> = Vec::new();
+    let mut may_reconcile = false;
+    for layer in Layer::ALL {
+        let prefix = format!("{}:", layer.name());
+        if keys.iter().any(|k| k.starts_with(&prefix)) {
+            apply_rows.push((layer.name(), layer.name(), "queued"));
+            if matches!(layer, Layer::Mise | Layer::Fetch) {
+                may_reconcile = true;
+            }
+        }
     }
-    print_report(&plan.apply(&keys, args.verbose, !args.no_doctor), args.json)
+    if may_reconcile {
+        apply_rows.push(("reconcile", "reconcile", "waiting"));
+    }
+    if !args.no_doctor && !keys.is_empty() {
+        apply_rows.push(("doctor", "doctor", "waiting"));
+    }
+    if !args.json && args.verbose && !keys.is_empty() {
+        let noun = if keys.len() == 1 { "update" } else { "updates" };
+        println!("\n  {} Applying {} {noun}…", u.cyan("▸"), keys.len());
+    }
+    let apply_board = TaskBoard::start(&apply_rows, !args.json && !args.verbose && !keys.is_empty());
+    let report = plan.apply_with_progress(&keys, args.verbose, !args.no_doctor, &apply_board.handle());
+    apply_board.finish();
+    print_report(&report, args.json)
 }
 // --------------------------------------------------------------------------
 // Unit tests
@@ -1247,7 +1516,15 @@ mod tests {
         assert_eq!(buf[(2, 2)].bg, p.surface);
         assert_eq!(buf[(2, 3)].symbol(), "○");
         assert_eq!(buf[(2, 4)].symbol(), "–");
-        assert!(row(2).contains("…  2.0 → 2.1"), "{}", row(2));
+        assert!(row(2).contains("…     2.0 → 2.1"), "{}", row(2));
+        // Arrow aligns to the exact same visual column across rows with different old-version lengths.
+        let arrow_col = |y: u16| row(y).chars().take_while(|&c| c != '→').count();
+        assert_eq!(arrow_col(2), arrow_col(3));
+        assert_eq!(arrow_col(2), arrow_col(4));
+        // Semantic diff highlights changed tail (`1`) with `p.warn` for minor bump while keeping `2.` muted.
+        let arrow_x = arrow_col(2) as u16;
+        assert_eq!(buf[(arrow_x + 2, 2)].fg, p.fg_muted);
+        assert_eq!(buf[(arrow_x + 4, 2)].fg, p.warn);
         assert!(row(2).contains("│ mise:gh"));
         assert_eq!(row(10), "─".repeat(120));
         assert!(row(11).trim_end().ends_with("Enter apply   q cancel"));
@@ -1259,7 +1536,32 @@ mod tests {
         let first_row: String = (0..76)
             .map(|x| narrow.backend().buffer()[(x, 2)].symbol())
             .collect();
-        assert!(first_row.contains("…  2.0 → 2.1│"), "{first_row}");
+        assert!(first_row.contains("…     2.0 → 2.1") && first_row.contains("│"), "{first_row}");
+    }
+
+    #[test]
+    fn outcome_summary_distinguishes_pixi_self_and_envs() {
+        let mut self_only = upgrade::Outcome::default();
+        self_only.layer = "pixi".into();
+        self_only.status = "ok".into();
+        self_only.diff_available = true;
+        self_only.changes.push(upgrade::Change {
+            name: "pixi".into(),
+            old: Some("0.87.0".into()),
+            new: Some("0.88.0".into()),
+            kind: "updated",
+            note: Some("self".into()),
+        });
+        assert_eq!(outcome_summary(&self_only), "pixi 0.87.0 → 0.88.0");
+
+        self_only.changes.push(upgrade::Change {
+            name: "git".into(),
+            old: Some("2.47.0".into()),
+            new: Some("2.48.0".into()),
+            kind: "updated",
+            note: None,
+        });
+        assert_eq!(outcome_summary(&self_only), "1 self · 1 env upgraded");
     }
 
     #[test]

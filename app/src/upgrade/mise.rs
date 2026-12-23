@@ -1,9 +1,11 @@
 use super::{
     Catalog, Item, Layer, Outcome, Policy, Probe, Target, Versions, github, runner, version,
 };
+use crate::ui::TaskHandle;
 use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::thread;
 
 fn mise(sub: &str, args: &[&str], bypass: bool, batch: bool, verbose: bool) -> Result<String> {
     let mut cmd = runner::command("mise", batch);
@@ -68,24 +70,37 @@ fn snapshot(catalog: &Catalog) -> Option<Versions> {
     Some(versions)
 }
 
-pub fn probe(catalog: &Catalog, targets: &[&Target], now: bool) -> Result<Probe> {
+pub fn probe(
+    catalog: &Catalog,
+    targets: &[&Target],
+    now: bool,
+    progress: &TaskHandle,
+) -> Result<Probe> {
     let mut probe = Probe::new(targets.len());
-    let normal = outdated(targets, false, now)?;
-    let unrestricted = if now {
-        BTreeMap::new()
-    } else {
-        outdated(targets, false, true).unwrap_or_default()
-    };
+    progress.set_detail("mise", format!("checking {} tool(s)…", targets.len()));
     let pinned = targets
         .iter()
         .copied()
         .filter(|t| matches!(t.policy, Policy::Exact | Policy::Track))
         .collect::<Vec<_>>();
-    let bumped = if pinned.is_empty() {
-        BTreeMap::new()
-    } else {
-        outdated(&pinned, true, now).unwrap_or_default()
-    };
+    let (normal, unrestricted, bumped) = thread::scope(|s| {
+        let normal_job = s.spawn(|| outdated(targets, false, now));
+        let unrestricted_job = (!now).then(|| s.spawn(|| outdated(targets, false, true)));
+        let bumped_job = (!pinned.is_empty()).then(|| s.spawn(|| outdated(&pinned, true, now)));
+        let normal = normal_job
+            .join()
+            .expect("mise outdated worker");
+        let unrestricted = unrestricted_job
+            .and_then(|h| h.join().ok())
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let bumped = bumped_job
+            .and_then(|h| h.join().ok())
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        (normal, unrestricted, bumped)
+    });
+    let normal = normal?;
     for target in targets {
         for (status, map) in [
             ("available", &normal),
@@ -126,7 +141,7 @@ pub fn probe(catalog: &Catalog, targets: &[&Target], now: bool) -> Result<Probe>
             break;
         }
     }
-    github::enrich(&mut probe.items);
+    github::attach_fallback_urls(&mut probe.items);
     Ok(probe)
 }
 

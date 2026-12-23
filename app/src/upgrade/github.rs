@@ -1,5 +1,6 @@
 //! Best-effort release metadata. A custom API must never receive GitHub credentials.
 use super::{Changelog, Item, runner, sheldon};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{io::Write, process::Stdio, time::SystemTime};
@@ -50,6 +51,55 @@ impl Api {
         })
     }
 
+    fn fetch_json(&self, url: &str, timeout: &str) -> Result<Value> {
+        let mut cmd = runner::command("curl", false);
+        // Ignore curlrc, disable URL expansion and never follow redirects. Send credentials
+        // only through stdin, not argv, inherited token variables or temporary files.
+        cmd.env_remove("GITHUB_TOKEN")
+            .env_remove("GH_TOKEN")
+            .args([
+                "-q",
+                "--globoff",
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--proto",
+                "=http,https",
+                "--max-time",
+                timeout,
+                "--max-filesize",
+                "2097152",
+                "--user-agent",
+                "dotfiles-upgrade",
+                "--header",
+                "Accept: application/vnd.github+json",
+                "--header",
+                "@-",
+                "--url",
+                url,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().context("failed to spawn curl")?;
+        if let Some(mut stdin) = child.stdin.take()
+            && let Some(value) = &self.token
+            && official(&self.base)
+        {
+            let _ = writeln!(stdin, "Authorization: Bearer {value}");
+        }
+        let output = child.wait_with_output().context("curl failed")?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            let msg = err.lines().next().unwrap_or("GitHub API request failed").trim();
+            anyhow::bail!("{msg}");
+        }
+        let data: Value = serde_json::from_slice(&output.stdout)
+            .context("invalid JSON from GitHub API")?;
+        ensure!(data.is_object(), "unexpected GitHub API payload");
+        Ok(data)
+    }
+
     fn release(&self, repo: &str, tag: &str, metadata: bool) -> Option<(String, Value)> {
         if metadata && self.auto && official(&self.base) && self.token.is_none() {
             return None;
@@ -64,50 +114,39 @@ impl Api {
                 self.base,
                 encode(&candidate)
             );
-            let mut cmd = runner::command("curl", false);
-            // Ignore curlrc, disable URL expansion and never follow redirects. Send credentials
-            // only through stdin, not argv, inherited token variables or temporary files.
-            cmd.env_remove("GITHUB_TOKEN")
-                .env_remove("GH_TOKEN")
-                .args([
-                    "-q",
-                    "--globoff",
-                    "--fail",
-                    "--silent",
-                    "--proto",
-                    "=http,https",
-                    "--max-time",
-                    if metadata { "4" } else { "5" },
-                    "--max-filesize",
-                    "2097152",
-                    "--user-agent",
-                    "dotfiles-upgrade",
-                    "--header",
-                    "Accept: application/vnd.github+json",
-                    "--header",
-                    "@-",
-                    "--url",
-                    &url,
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            let mut child = cmd.spawn().ok()?;
-            if let Some(mut stdin) = child.stdin.take()
-                && let Some(value) = &self.token
-                && official(&self.base)
-            {
-                let _ = writeln!(stdin, "Authorization: Bearer {value}");
-            }
-            let output = child.wait_with_output().ok()?;
-            if output.status.success()
-                && let Ok(data @ Value::Object(_)) = serde_json::from_slice(&output.stdout)
-            {
+            if let Ok(data) = self.fetch_json(&url, if metadata { "4" } else { "5" }) {
                 return Some((candidate, data));
             }
         }
         None
     }
+}
+
+pub struct LatestRelease {
+    pub tag: String,
+    pub published_at: Option<String>,
+    pub html_url: Option<String>,
+}
+
+/// Query `/repos/{repo}/releases/latest` using origin-bound GitHub credentials.
+/// Returns `Ok(None)` only when `DOTFILES_UPGRADE_GITHUB_API` is explicitly disabled.
+pub fn latest_release(repo: &str) -> Result<Option<LatestRelease>> {
+    let Some(api) = Api::new() else {
+        return Ok(None);
+    };
+    let url = format!("{}/repos/{repo}/releases/latest", api.base);
+    let data = api.fetch_json(&url, "8")?;
+    let tag = data["tag_name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .context("GitHub release missing tag_name")?
+        .trim()
+        .to_string();
+    Ok(Some(LatestRelease {
+        tag,
+        published_at: data["published_at"].as_str().map(str::to_string),
+        html_url: data["html_url"].as_str().map(str::to_string),
+    }))
 }
 
 fn encode(s: &str) -> String {
@@ -123,6 +162,9 @@ fn encode(s: &str) -> String {
 }
 
 fn repo(item: &Item) -> Option<String> {
+    if item.layer == "pixi" && (item.kind.as_deref() == Some("self") || item.id == "pixi") {
+        return Some("prefix-dev/pixi".into());
+    }
     let (prefix, rest) = item.backend_id.split_once(':')?;
     if !matches!(prefix, "github" | "ubi" | "aqua") {
         return None;
@@ -131,25 +173,13 @@ fn repo(item: &Item) -> Option<String> {
     Some(format!("{}/{}", parts.next()?, parts.next()?))
 }
 
-pub fn enrich(items: &mut [Item]) {
-    let selected = items
-        .iter()
-        .enumerate()
-        .filter_map(|(i, item)| Some((i, repo(item)?, item.new.clone()?)))
-        .collect::<Vec<_>>();
-    if selected.is_empty() {
-        return;
-    }
-    let Some(api) = Api::new() else {
-        return;
-    };
-    let replies = runner::parallel(&selected, 6, |(_, name, v)| api.release(name, v, true));
-    for ((i, name, _), entry) in selected.into_iter().zip(replies) {
-        if let Some((_, data)) = entry {
-            items[i].published_at = data["published_at"].as_str().map(str::to_string);
-            items[i].release_url = data["html_url"].as_str().map(str::to_string);
-        } else {
-            items[i].release_url = Some(format!("https://github.com/{name}/releases"));
+/// Populate zero-network GitHub release page links for OSC-8 hyperlinks during probes.
+pub fn attach_fallback_urls(items: &mut [Item]) {
+    for item in items {
+        if item.release_url.is_none()
+            && let Some(name) = repo(item)
+        {
+            item.release_url = Some(format!("https://github.com/{name}/releases"));
         }
     }
 }

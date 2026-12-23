@@ -808,7 +808,7 @@ print(json.dumps({{"name": "test", "body": "notes", "published_at": "2026-01-01"
             result = _run(["--refresh", "--changelog", "gh", "--json"], settings)
             assert json.loads(result.stdout)["body"] == "notes", result
             requests = [json.loads(line) for line in log.read_text().splitlines()]
-            assert len(requests) == 2
+            assert len(requests) == 1
             for url, header in requests:
                 assert url.startswith(base + "/repos/cli/cli/releases/tags/")
                 assert header == ("Authorization: Bearer fixture" if trusted else ""), (
@@ -1475,12 +1475,169 @@ def test_partial_failure_and_retry() -> None:
         assert any(e["argv"] == ["update", "kitty"] for e in _read_log(log))
 
 
+def test_pixi_modern_array_json_and_self_update() -> None:
+    """Verify modern `pixi global list --json` array schema and `pixi:pixi` self-update ordering."""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        env, log_file, paths = _make_sandbox(tmp)
+        rec = json.loads(paths["reconcile_json"].read_text())
+        rec["upgrade_catalog"]["targets"].insert(
+            0,
+            {
+                "layer": "pixi",
+                "id": "pixi",
+                "backend_id": "pixi",
+                "kind": "self",
+                "policy": "latest",
+                "requested": "latest",
+                "channels": [],
+                "git": False,
+                "aliases": [],
+                "description": "Pixi package manager",
+            },
+        )
+        rec["upgrade_catalog"]["groups"]["pixi"]["members"].insert(0, "pixi:pixi")
+        paths["reconcile_json"].write_text(json.dumps(rec))
+
+        pixi_state = tmp / "pixi_modern_state.json"
+        pixi_state.write_text(
+            json.dumps(
+                {
+                    "self": "0.87.0",
+                    "envs": {"mise": "2026.1.0", "ffmpeg": "7.0.0", "git-tool": "0.1.0"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        _write_exec(
+            Path(env["HOME"]) / ".local/bin/pixi",
+            f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+LOG = Path({str(log_file)!r})
+STATE = Path({str(pixi_state)!r})
+args = sys.argv[1:]
+with LOG.open("a") as fh:
+    fh.write(json.dumps({{"tool": "pixi", "argv": args}}) + "\\n")
+st = json.loads(STATE.read_text())
+
+if args == ["--version"]:
+    print(f"pixi {{st['self']}}")
+    sys.exit(0)
+if args == ["info", "--json"]:
+    print(json.dumps({{"platform": "linux-64", "version": st["self"]}}))
+    sys.exit(0)
+if args == ["global", "list", "--json"]:
+    # Modern pixi >=0.87 top-level JSON array schema
+    print(json.dumps([
+        {{"name": k, "dependencies": [{{"name": k, "version": v}}]}}
+        for k, v in st["envs"].items()
+    ]))
+    sys.exit(0)
+if args and args[0] == "search":
+    pkg = args[1]
+    nxt = "2026.2.0" if pkg == "mise" else "7.1.0"
+    print(f"Package   {{pkg}}\\nVersion   {{nxt}}\\nSize      8.0 MiB\\n")
+    sys.exit(0)
+if args[:1] == ["self-update"]:
+    assert "--no-release-note" in args and "--version" in args, args
+    ver = args[args.index("--version") + 1]
+    st["self"] = ver
+    STATE.write_text(json.dumps(st))
+    sys.exit(0)
+if args[:2] == ["global", "update"]:
+    for t in args[2:]:
+        if t == "mise":
+            st["envs"][t] = "2026.2.0"
+        elif t == "ffmpeg":
+            st["envs"][t] = "7.1.0"
+    STATE.write_text(json.dumps(st))
+    sys.exit(0)
+sys.exit(0)
+""",
+        )
+        _write_exec(
+            Path(env["HOME"]) / ".local/bin/curl",
+            """#!/usr/bin/env python3
+import json, sys
+url = sys.argv[-1]
+if url.endswith("/repos/prefix-dev/pixi/releases/latest"):
+    print(json.dumps({
+        "tag_name": "v0.88.0",
+        "published_at": "2026-12-22T00:00:00Z",
+        "html_url": "https://github.com/prefix-dev/pixi/releases/tag/v0.88.0",
+    }))
+elif "/repos/prefix-dev/pixi/releases/tags/" in url:
+    print(json.dumps({
+        "name": "pixi v0.88.0",
+        "tag_name": "v0.88.0",
+        "body": "Faster global env updates.",
+    }))
+else:
+    sys.exit(22)
+""",
+        )
+
+        gh_env = env | {
+            "DOTFILES_GITHUB_API": "https://api.github.com",
+            "DOTFILES_UPGRADE_GITHUB_API": "on",
+            "GH_TOKEN": "fixture-token",
+        }
+        # 1. Bare `pixi` selects only `pixi:pixi` with a notice pointing to `@pixi`.
+        dry = _run(["pixi", "-n", "--json"], gh_env)
+        assert dry.returncode == 0, dry.stderr
+        dry_data = json.loads(dry.stdout)
+        assert dry_data["probes"]["pixi"]["status"] == "ok"
+        assert [i["key"] for i in dry_data["probes"]["pixi"]["items"]] == ["pixi:pixi"]
+        assert dry_data["probes"]["pixi"]["items"][0]["kind"] == "self"
+        assert any("@pixi" in n for n in dry_data["filter"]["notices"])
+
+        # 2. `--changelog pixi` fetches prefix-dev/pixi release notes.
+        ch = _run(["--changelog", "pixi", "--json"], gh_env)
+        assert ch.returncode == 0 and "Faster global env updates." in json.loads(ch.stdout)["body"], ch
+
+        # 3. Human dry-run plan uses clean semantic diff layout without bracket badges.
+        human = _run(["@pixi", "-n", "--refresh"], gh_env)
+        assert human.returncode == 0, human.stderr
+        assert "0.87.0 → 0.88.0" in human.stdout and "self" in human.stdout, human.stdout
+        assert "7.0.0 → 7.1.0" in human.stdout and "2026.1.0 → 2026.2.0" in human.stdout, human.stdout
+        assert "[patch]" not in human.stdout and "[minor]" not in human.stdout, human.stdout
+        assert "pixi probe unavailable" not in human.stdout, human.stdout
+
+        # 4. `@pixi --yes` runs `pixi self-update --version 0.88.0` BEFORE `pixi global update`.
+        log_file.unlink(missing_ok=True)
+        applied = _run(["@pixi", "--yes", "--refresh", "--no-doctor", "--json"], gh_env)
+        assert applied.returncode == 0, applied.stderr
+        app_data = json.loads(applied.stdout)
+        assert app_data["status"] == "ok"
+        pixi_calls = [
+            e["argv"]
+            for e in _read_log(log_file)
+            if e["tool"] == "pixi" and e["argv"][:1] in (["self-update"], ["global"])
+        ]
+        self_idx = next(i for i, a in enumerate(pixi_calls) if a[:1] == ["self-update"])
+        upd_idx = next(i for i, a in enumerate(pixi_calls) if a[:2] == ["global", "update"])
+        assert self_idx < upd_idx, pixi_calls
+        assert pixi_calls[self_idx] == ["self-update", "--version", "0.88.0", "--no-release-note"]
+        assert pixi_calls[upd_idx] == ["global", "update", "ffmpeg", "git-tool", "mise"]
+
+        # 5. Verify human apply report formatting when only `pixi` self upgrades.
+        st = json.loads(pixi_state.read_text())
+        st["self"] = "0.87.0"
+        pixi_state.write_text(json.dumps(st))
+        human_apply = _run(["pixi", "--yes", "--refresh", "--no-doctor"], gh_env)
+        assert human_apply.returncode == 0, human_apply.stderr
+        assert "✓  pixi" in human_apply.stdout and "pixi 0.87.0 → 0.88.0" in human_apply.stdout, human_apply.stdout
+
+
 def main() -> int:
     test_release_credentials_stay_on_official_api()
     test_catalog_and_authoritative_bounds()
     test_cli_validation_and_option_terminator()
     test_picker_approval_and_production_reconcile_contract()
     test_pixi_fallback_preserves_exclusions_and_rolling_opt_in()
+    test_pixi_modern_array_json_and_self_update()
     test_sheldon_never_widens_and_pins_planned_commit()
     test_noop_deferred_reconcile_fail_closed_marker_and_lock()
     test_explicit_recovery_without_new_upgrades()
