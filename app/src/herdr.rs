@@ -532,12 +532,26 @@ pub fn resolve_saved_machine<'a>(
     }
 }
 
+fn machine_selects_herdr(spec: &crate::model::MachineSpec, data: &ChezmoiData) -> bool {
+    if !spec.herdr_machines.is_empty() {
+        return true;
+    }
+    if data.bundles.is_empty() {
+        return spec.bundles.iter().any(|b| b == "dev");
+    }
+    spec.bundles.iter().any(|b| {
+        data.bundles
+            .get(b)
+            .is_some_and(|bs| bs.mise.iter().any(|t| t == "herdr"))
+    })
+}
+
 fn current_machine_herdr_meta(data: Option<&ChezmoiData>) -> (String, bool, Vec<String>) {
     let Some(d) = data else {
         return (String::new(), false, Vec::new());
     };
     let spec = d.machines.get(&d.machine);
-    let dev_selected = spec.is_some_and(|m| m.bundles.iter().any(|b| b == "dev"));
+    let dev_selected = spec.is_some_and(|m| machine_selects_herdr(m, d));
     let declared = spec.map(|m| m.herdr_machines.clone()).unwrap_or_default();
     (d.machine.clone(), dev_selected, declared)
 }
@@ -709,7 +723,7 @@ pub fn completion_candidates(data: Option<&ChezmoiData>) -> Vec<(String, String)
         for (name, spec) in &d.machines {
             if name != &d.machine
                 && !spec.is_virtual
-                && spec.bundles.iter().any(|b| b == "dev")
+                && machine_selects_herdr(spec, d)
                 && seen.insert(name.clone())
             {
                 items.push((name.clone(), spec.description.clone()));
@@ -1263,5 +1277,34 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn machine_selects_herdr_checks_bundle_contents_and_declared_peers() {
+        let mut data = ChezmoiData::default();
+        data.bundles.insert(
+            "dev".to_string(),
+            crate::model::BundleSpec {
+                mise: vec!["uv".to_string(), "ruff".to_string()],
+                ..Default::default()
+            },
+        );
+        let clean_spec = crate::model::MachineSpec {
+            bundles: vec!["core".to_string(), "dev".to_string()],
+            ..Default::default()
+        };
+        assert!(!super::machine_selects_herdr(&clean_spec, &data));
+
+        data.bundles.get_mut("dev").unwrap().mise.push("herdr".to_string());
+        assert!(super::machine_selects_herdr(&clean_spec, &data));
+
+        // Explicit herdrMachines also opts in even without herdr in bundles.
+        data.bundles.get_mut("dev").unwrap().mise.clear();
+        let peer_spec = crate::model::MachineSpec {
+            bundles: vec!["core".to_string()],
+            herdr_machines: vec!["peer-a".to_string()],
+            ..Default::default()
+        };
+        assert!(super::machine_selects_herdr(&peer_spec, &data));
     }
 }

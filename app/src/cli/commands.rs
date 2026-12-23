@@ -496,9 +496,9 @@ pub fn cmd_agent_status(json_out: bool) -> Result<i32> {
     let u = Ui::stdout();
     let sep = u.sep();
     let bundle_label = if agents.agent_tools_selected {
-        "dev bundle"
+        "agents selected"
     } else {
-        "dev disabled"
+        "agents not selected"
     };
     u.print_header("agent status", Some(bundle_label), None);
 

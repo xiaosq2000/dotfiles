@@ -61,6 +61,29 @@ run = "DOTFILES_SOFTWARE_PREVIEW=../.chezmoidata cargo run --locked --"
 description = "Publish a reviewed release commit and fast-forward origin/main"
 run = "python3 app/release.py"
 
+[tasks."dual-profile"]
+description = "Run the M1 dual-profile check (clean sample, isolated existing profile, and dual-snapshot TUI tests)"
+run = """
+set -eu
+if [ "${DOTFILES_USE_EXTERNAL_APP_BIN:-0}" != "1" ] || [ -z "${DOTFILES_APP_BIN:-}" ]; then
+    cargo build --locked --manifest-path app/Cargo.toml
+    export DOTFILES_APP_BIN="${CARGO_TARGET_DIR:-$PWD/app/target}/debug/dotfiles"
+fi
+python3 tests/check_dual_profile.py
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+tmp_home=$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-dual-tui-XXXXXX")
+trap 'rm -rf "$tmp_home"' EXIT
+HOME="$tmp_home" \
+    XDG_CONFIG_HOME="$tmp_home/.config" \
+    XDG_STATE_HOME="$tmp_home/.local/state" \
+    XDG_DATA_HOME="$tmp_home/.local/share" \
+    XDG_CACHE_HOME="$tmp_home/.cache" \
+    CARGO_HOME="$cargo_home" \
+    RUSTUP_HOME="$rustup_home" \
+    cargo test --locked --manifest-path app/Cargo.toml dual_profile_tui
+"""
+
 [tasks.check]
 description = "Run all pre-commit hooks and the full offline repository test suite"
 run = """

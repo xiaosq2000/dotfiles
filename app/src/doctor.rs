@@ -497,8 +497,25 @@ fn check_pi_shadow_bins(home: &Path) -> Vec<String> {
     shadowed
 }
 
-fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
-    let has_bundle = bundles.iter().any(|b| b == "dev");
+fn has_selected_coding_agents(bundles: &[String], data: Option<&ChezmoiData>) -> bool {
+    const AGENT_IDS: &[&str] = &["agy", "codex", "claude-code", "claude", "pi"];
+    if let Some(d) = data
+        && !d.bundles.is_empty()
+    {
+        return bundles.iter().any(|b| {
+            d.bundles.get(b).is_some_and(|spec| {
+                spec.mise
+                    .iter()
+                    .chain(spec.downloads.iter())
+                    .any(|id| AGENT_IDS.contains(&id.as_str()))
+            })
+        });
+    }
+    bundles.iter().any(|b| b == "dev")
+}
+
+fn check_agents(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> AgentsCheck {
+    let has_bundle = has_selected_coding_agents(bundles, data);
     let agent_notify = is_executable(&home.join(".agents/hooks/agent-notify.py"));
     let gh_audit = audit_gh_agent(&home.join(".config/gh-agent/hosts.yml"));
     let gh_agent_configured = gh_audit.configured;
@@ -593,6 +610,10 @@ fn check_agents(home: &Path, bundles: &[String]) -> AgentsCheck {
                 pi_shadowed.join(", ")
             ));
         }
+    }
+    // Always report security warnings on existing gh-agent credentials, even when
+    // coding agents are not selected; only require missing credentials when selected.
+    if has_bundle || gh_audit.configured {
         issues.extend(gh_audit.issues);
     }
 
@@ -1351,7 +1372,7 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
     };
     let agents = AgentsCheck {
         status: "pending".to_string(),
-        agent_tools_selected: bundles.iter().any(|b| b == "dev"),
+        agent_tools_selected: has_selected_coding_agents(&bundles, data.as_ref()),
         agent_notify: false,
         gh_agent_configured: false,
         agent_jail_backends: Vec::new(),
@@ -1581,7 +1602,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
             (sec_pol, tc, fetch)
         });
         let h_reconcile = scope.spawn(move || check_reconcile(home_ref, bundles_ref, data_ref));
-        let h_agents = scope.spawn(move || check_agents(home_ref, bundles_ref));
+        let h_agents = scope.spawn(move || check_agents(home_ref, bundles_ref, data_ref));
         let h_system = scope.spawn(move || check_system(chezmoi_ref, data_ref));
         let h_herdr = scope.spawn(move || crate::herdr::collect_report_from_data(data_ref, false));
 
@@ -2525,6 +2546,58 @@ mod tests {
         std::os::unix::fs::symlink(&mise_shim, &managed).unwrap();
         assert!(super::check_pi_shadow_bins(&base).is_empty());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn has_selected_coding_agents_checks_bundle_contents() {
+        let mut clean = ChezmoiData::default();
+        clean.bundles.insert(
+            "dev".to_string(),
+            crate::model::BundleSpec {
+                mise: vec!["uv".to_string(), "ruff".to_string()],
+                ..Default::default()
+            },
+        );
+        let dev = vec!["core".to_string(), "dev".to_string()];
+        assert!(!super::has_selected_coding_agents(&dev, Some(&clean)));
+
+        clean.bundles.get_mut("dev").unwrap().mise.push("codex".to_string());
+        assert!(super::has_selected_coding_agents(&dev, Some(&clean)));
+
+        // Without bundle metadata, preserve legacy fallback to `"dev"`.
+        assert!(super::has_selected_coding_agents(&dev, None));
+        assert!(!super::has_selected_coding_agents(&["core".to_string()], None));
+
+        // Unsafe existing ~/.config/gh-agent/hosts.yml must still warn when agents are unselected.
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("dotfiles-gh-unselected-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let clean_only = {
+            let mut d = ChezmoiData::default();
+            d.bundles.insert(
+                "dev".to_string(),
+                crate::model::BundleSpec {
+                    mise: vec!["uv".to_string()],
+                    ..Default::default()
+                },
+            );
+            d
+        };
+        let ok_res = super::check_agents(&base, &dev, Some(&clean_only));
+        assert!(!ok_res.agent_tools_selected && ok_res.status == "ok", "{ok_res:?}");
+
+        let hosts = base.join(".config/gh-agent/hosts.yml");
+        fs::create_dir_all(hosts.parent().unwrap()).unwrap();
+        fs::write(&hosts, "github.com:\n  oauth_token: gho_broadtoken\n").unwrap();
+        fs::set_permissions(&hosts, fs::Permissions::from_mode(0o644)).unwrap();
+        let warn_res = super::check_agents(&base, &dev, Some(&clean_only));
+        assert!(!warn_res.agent_tools_selected && warn_res.status == "warn", "{warn_res:?}");
+        assert!(
+            warn_res.issues.iter().any(|i| i.contains("gho_") || i.contains("0o644")),
+            "{:?}",
+            warn_res.issues
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

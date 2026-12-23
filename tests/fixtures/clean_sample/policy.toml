@@ -1,0 +1,48 @@
+# Minimal generic sandbox and secret protection policy for the clean sample.
+
+[policy.repo]
+protected_source_dirs = []
+home_path_exceptions = []
+unexposed_config_dirs = []
+
+[policy.secrets]
+age_identity = ".config/chezmoi/key.txt"
+safe_chezmoi_files = ["chezmoi.toml", "chezmoistate.boltdb"]
+ssh_public_names = ["config", "known_hosts", "authorized_keys"]
+ssh_public_dirs = ["config.d"]
+masked_dirs = [
+    ".secrets",
+    ".local/share/uv/credentials",
+]
+masked_files = [
+    ".config/chezmoi/key.txt",
+    ".aws/credentials",
+    ".netrc",
+    ".git-credentials",
+]
+
+[policy.jail]
+hide_system_dirs = ["/etc/ssh/ssh_config.d"]
+hide_home_dirs = [".cache/zsh"]
+blocked_tcp_ports = []
+gh_agent_dir = ".config/gh-agent"
+home_ro_dirs = [
+    ".pixi",
+    ".local/share/mise",
+    ".local/bin",
+    ".local/libexec/dotfiles",
+    ".config/dotfiles",
+    ".config/fzf",
+    ".config/git",
+    ".config/mise",
+    ".config/pixi",
+]
+home_ro_files = [
+    ".bashrc",
+    ".profile",
+    ".zshenv",
+    ".config/starship.toml",
+]
+common_rw_dirs = [
+    ".cache",
+]

@@ -1,0 +1,34 @@
+# Minimal mise catalog for the M1 clean-sample fixture.
+
+[mise.dotfiles]
+tool = "github:xiaosq2000/dotfiles"
+version = "0.18.0"
+version_prefix = "v"
+description = "Dotfiles CLI and TUI"
+tags = { roles = ["configuration"] }
+
+[mise.starship]
+tool = "aqua:starship/starship"
+description = "Cross-shell prompt"
+tags = { roles = ["prompt"] }
+
+[mise.fzf]
+tool = "aqua:junegunn/fzf"
+description = "Command-line fuzzy finder"
+tags = { roles = ["navigation"] }
+
+[mise.ripgrep]
+tool = "aqua:BurntSushi/ripgrep"
+bin = "rg"
+description = "Fast recursive text search"
+tags = { roles = ["search"] }
+
+[mise.uv]
+tool = "aqua:astral-sh/uv"
+description = "Fast Python package and project manager"
+tags = { roles = ["package-manager"], ecosystems = ["python"] }
+
+[mise.ruff]
+tool = "aqua:astral-sh/ruff"
+description = "Fast Python linter and formatter"
+tags = { roles = ["linter", "formatter"], ecosystems = ["python"] }

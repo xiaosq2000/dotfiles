@@ -259,7 +259,7 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
       "pixi" (dict "description" "All pixi items (Manager binary and global environments)" "members" ($pixiKeys | sortAlpha))
       "fetch" (dict "description" "All fetch items (managed apps and fonts)" "members" ($fetchKeys | sortAlpha))
       "sheldon" (dict "description" "All sheldon items (Zsh plugins)" "members" ($sheldonKeys | sortAlpha))
-      "apps" (dict "description" "Managed app downloads (kitty, alma-server)" "members" ($appKeys | sortAlpha))
+      "apps" (dict "description" "Managed app downloads" "members" ($appKeys | sortAlpha))
       "fonts" (dict "description" "Managed font families (fetch)" "members" ($fontKeys | sortAlpha))
 -}}
 {{- range $gname, $gspec := (get . "upgrade_groups" | default dict) -}}
