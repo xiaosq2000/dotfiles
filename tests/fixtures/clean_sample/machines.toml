@@ -1,0 +1,22 @@
+# Fictional machine profiles for the M1 clean-sample dual-profile check.
+# Copied into a temporary source tree's .chezmoidata/ during tests.
+
+[machines.lab-server]
+description = "Rootless Linux research server"
+bundles = ["core", "dev"]
+sudo = false
+manageSystem = false
+desktop = false
+wg = false
+alma = false
+tunnels = []
+
+[machines.sandbox-host]
+description = "Minimal container host"
+bundles = ["core"]
+sudo = false
+manageSystem = false
+desktop = false
+wg = false
+alma = false
+tunnels = []

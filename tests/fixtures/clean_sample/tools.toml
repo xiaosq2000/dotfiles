@@ -1,0 +1,31 @@
+# Starter bundles and package declarations for the M1 clean-sample fixture.
+
+[bundles.core]
+description = "Core shell, prompt, search, and dotfiles CLI."
+packages = ["git", "mise"]
+mise = [
+    "dotfiles",
+    "starship",
+    "fzf",
+    "ripgrep",
+]
+
+[bundles.dev]
+description = "Python research tooling without personal agents or lab add-ons."
+packages = []
+mise = [
+    "uv",
+    "ruff",
+]
+
+[packages.git]
+exposed = ["git"]
+tags = { roles = ["version-control"], ecosystems = ["git"] }
+
+[packages.mise]
+exposed = ["mise"]
+tags = { roles = ["runtime-manager"] }
+
+[upgrade_groups.python]
+description = "Python package manager and linter"
+mise = ["uv", "ruff"]

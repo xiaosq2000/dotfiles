@@ -738,6 +738,10 @@ class ChezmoiChecks(unittest.TestCase):
     def test_upgrade(self):
         _run_script([sys.executable, str(TESTS / "check_upgrade.py")])
 
+    @unittest.skipIf(os.environ.get("SKIP_RUST_APP") == "1", "Rust app binary tested in CI app job")
+    def test_dual_profile(self):
+        _run_script([sys.executable, str(TESTS / "check_dual_profile.py")])
+
 
 class SecretHookChecks(unittest.TestCase):
     def test_secret_hooks_regression(self):

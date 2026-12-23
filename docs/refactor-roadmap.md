@@ -19,6 +19,7 @@ first demo.
 | Core boundaries | `#41` | `infra.rs`, `platform/linux.rs`, rendered `context.json`, `[policy.overlays.*]`, `underlay.rs`, declarative host roles. |
 | TUI cards & topology | `#42`, `#43` | `ControlCard`, dynamic `Hardware` tab (hidden when empty), 3-tier `topology.rs`, fleet-name check on `ui.rs` and `topology.rs`. |
 | Software & plugins | `#45`, `#46`, `#47` | Consolidated `mise` catalog, native Neovim `vim.pack`, Software collections and a separate `Agents` tab. |
+| Dual-profile baseline | `#49`, M1 | Templates and runtime decoupled from personal/repo-dev files; `tests/fixtures/clean_sample/` and `mise run dual-profile` verify the same binary on a rootless clean sample and an isolated existing profile. |
 
 ## What users must be able to do
 
@@ -51,7 +52,7 @@ future Starter, start with `core` and `dev`; candidate bundles for later are
 
 ## Delivery order and acceptance tests
 
-### M1 — Show a clean environment alongside the current one (next PR)
+### M1 — Show a clean environment alongside the current one (completed)
 
 1. Build a **small, clean sample source** by assembling an explicit allowlist of
    files into a temporary directory during tests. Store sample TOML data under
@@ -86,12 +87,23 @@ future Starter, start with `core` and `dev`; candidate bundles for later are
    masking, agent restrictions and topology with the baseline. Use synthetic
    data for public tests; check real devices privately before removing old paths.
 
-**Exit:** one reproducible command, both profiles passing, and a short list of
-remaining assumptions about the original user. Treat a hidden dependency as a
-finding to fix, not a reason to copy private files into the sample. No new
-installer UI, preview protocol or general plugin framework is needed for M1.
+**Exit:** `mise run dual-profile` runs the same binary against both
+`tests/fixtures/clean_sample/` (rootless server) and an isolated copy of the
+existing profile, backed by Rust dual-snapshot TUI tests.
 
-### M2 — Move one hardware control without changing its use
+Remaining assumptions about the original user (tracked in
+`LEGACY_PERSONAL_FILES` inside
+[check_repo_invariants.py](../tests/check_repo_invariants.py), shrunk from 12
+to 8 files, and targeted by M2–M4):
+
+| Area | Files still carrying personal assumptions | Target milestone |
+| --- | --- | --- |
+| Hardware controls | `app/src/host.rs`, `app/src/cli/hardware.rs`, `app/src/tui/adapters.rs` | M2 (external `hardware.d/` pilot starting with battery) |
+| Campus VPN & lab networking | `app/src/vpn.rs`, `dot_local/libexec/dotfiles/reconcile/user_services.py` | M4 (`ext-labnet` / `ops` separation) |
+| Personal system & sandbox helpers | `dot_local/libexec/dotfiles/reconcile/system.py`, `dot_local/libexec/dotfiles/executable_agent-jail`, `dot_local/libexec/dotfiles/executable_alma-server-sandbox` | M3–M4 (ownership & packaged runtime boundary) |
+| Runtime script location | Clean sample still copies `dot_local/libexec/dotfiles/` from the source tree | M4 (package runtime archive alongside the binary) |
+
+### M2 — Move one hardware control without changing its use (next PR)
 
 Pilot the battery charge limit. A supported laptop still shows the same
 control and shortcut. A server with no hardware cards hides Hardware.
@@ -217,20 +229,21 @@ Already in place:
 
 - `mise run check` always builds and tests the local checkout binary unless
   `DOTFILES_USE_EXTERNAL_APP_BIN=1` and `DOTFILES_APP_BIN` are both set.
-- `mise run app:check` and CI run `tui::` tests with an empty temporary `HOME`
-  and isolated `XDG_*` paths automatically.
+- `mise run dual-profile` (also wired into `mise run check` and CI `app`) runs
+  the same binary against the assembled clean sample (rootless server) and an
+  isolated copy of a representative existing profile.
+- `mise run app:check` and CI run `tui::` tests (including dual-profile TUI
+  snapshots) with an empty temporary `HOME` and isolated `XDG_*` paths
+  automatically.
 - [check_repo_invariants.py](../tests/check_repo_invariants.py) checks all
   production code under `app/src/` and `dot_local/libexec/dotfiles/` against
   personal host or organization names with an explicit list of legacy files
   that shrinks as items are cleaned up or moved out, and groups generic checks
   separately from personal fleet checks.
 
-Remaining harness work for M1 and M4:
+Remaining harness work for M4:
 
-1. **Dual-profile check (M1)**: add a test entry that runs the same binary
-   against the assembled clean sample source (including a rootless server case)
-   and a representative existing profile.
-2. **Passive SSH and unpacked release checks (M4)**: extend the passive SSH
+1. **Passive SSH and unpacked release checks (M4)**: extend the passive SSH
    check in [check_repo_invariants.py](../tests/check_repo_invariants.py) to
    require `DOTFILES_PASSIVE_PROBE=1` alongside `DOTFILES_VPN_AUTO=0`, and test
    the unpacked release archive outside this checkout.

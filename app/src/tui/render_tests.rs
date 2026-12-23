@@ -990,3 +990,230 @@ fn shared_network_docs_hides_without_docs_and_shows_when_declared_or_present() {
     app.update_snapshot(snap, None);
     assert!(app.machine_entries.contains(&MachineListEntry::SharedNetwork));
 }
+
+#[test]
+fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
+    use crate::model::ChezmoiData;
+    use crate::tui::app::{App, MachineListEntry, Tab, TopologyView};
+    use crate::tui::ui;
+    use crossterm::event::KeyCode;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::path::Path;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let clean_dir = repo_root.join("tests/fixtures/clean_sample");
+    let shared_dir = repo_root.join(".chezmoidata");
+
+    let merge_toml = |paths: &[std::path::PathBuf]| -> ChezmoiData {
+        let mut buf = String::new();
+        for p in paths {
+            buf.push_str(&std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())));
+            buf.push('\n');
+        }
+        basic_toml::from_str(&buf).expect("parse merged fixture toml")
+    };
+
+    // 1) Clean-sample profile loaded from tests/fixtures/clean_sample + shared starter metadata.
+    let mut clean_data = merge_toml(&[
+        clean_dir.join("machines.toml"),
+        clean_dir.join("tools.toml"),
+        clean_dir.join("mise.toml"),
+        shared_dir.join("themes-rose-pine.toml"),
+        shared_dir.join("vocabulary.toml"),
+        shared_dir.join("collections.toml"),
+    ]);
+    clean_data.machine = "lab-server".into();
+    clean_data.theme = "rose-pine".into();
+
+    #[derive(serde::Deserialize)]
+    struct PolicyWrap {
+        policy: crate::model::PolicyFile,
+    }
+    let clean_policy: PolicyWrap = basic_toml::from_str(
+        &std::fs::read_to_string(clean_dir.join("policy.toml")).expect("clean policy.toml"),
+    )
+    .expect("parse clean policy.toml");
+
+    let mut clean_snap = crate::doctor::build_bootstrap_snapshot();
+    clean_snap.policy = Some(clean_policy.policy);
+    clean_snap.fetch_items.clear();
+    clean_snap.host.desktop_selected = false;
+    clean_snap.host.keymap.installed = false;
+    clean_snap.host.keymap.config_present = false;
+    clean_snap.host.dgpu = None;
+    clean_snap.host.battery = None;
+    clean_snap.host.refresh = None;
+    clean_snap.host.logid = None;
+    clean_snap.network = crate::network::NetworkReport {
+        machine: "lab-server".into(),
+        ..Default::default()
+    };
+    clean_snap.herdr = Default::default();
+    clean_snap.report.checks.chezmoi.machine = Some("lab-server".into());
+    clean_snap.report.checks.chezmoi.theme = Some("rose-pine".into());
+    clean_snap.report.checks.chezmoi.bundles = vec!["core".into(), "dev".into()];
+    clean_snap.report.checks.chezmoi.source_path = Some("/srv/clean-sample".into());
+    clean_snap.report.checks.agents.agent_tools_selected = false;
+    clean_snap.report.checks.agents.agents.clear();
+    clean_snap.report.checks.secrets.age_identity_present = false;
+    clean_snap.report.checks.secrets.policy_json_valid = true;
+    clean_snap.report.checks.shell_git.sbc_route = None;
+    clean_snap.report.checks.toolchain.status = "ok".into();
+    clean_snap.report.checks.toolchain.selected_mise_tools =
+        ["dotfiles", "starship", "fzf", "ripgrep", "uv", "ruff"]
+            .map(String::from)
+            .into();
+    clean_snap.data = Some(clean_data);
+
+    let mut clean_app = App::new(clean_snap);
+    clean_app.preview_user = "researcher".into();
+    assert_eq!(
+        clean_app.visible_tabs(),
+        vec![
+            Tab::Network,
+            Tab::Software,
+            Tab::Machines,
+            Tab::Agents,
+            Tab::Safety,
+            Tab::Themes,
+        ],
+        "Hardware tab must be hidden on clean rootless profile"
+    );
+    assert_eq!(
+        clean_app.machine_entries,
+        vec![
+            MachineListEntry::Host("lab-server".into()),
+            MachineListEntry::Host("sandbox-host".into()),
+        ],
+        "clean sample must show only fictional hosts and hide SharedNetwork"
+    );
+    assert!(clean_app.hardware_cards.is_empty());
+    assert!(clean_app.connection_cards.is_empty());
+
+    // Cycling tabs via Tab never lands on hidden Hardware tab; number keys map to visible tabs.
+    press(&mut clean_app, KeyCode::Tab);
+    assert_eq!(clean_app.tab, Tab::Software);
+    press(&mut clean_app, KeyCode::Char('6'));
+    assert_eq!(clean_app.tab, Tab::Themes);
+    assert!(clean_app.themes.iter().any(|t| t.slug == "rose-pine-moon"));
+    press(&mut clean_app, KeyCode::Char('1'));
+    assert_eq!(clean_app.tab, Tab::Network);
+    press(&mut clean_app, KeyCode::Char('v'));
+    assert_eq!(clean_app.topology_view, TopologyView::Local);
+    press(&mut clean_app, KeyCode::Char('v'));
+    assert_eq!(clean_app.topology_view, TopologyView::Layered);
+
+    // Every visible tab renders cleanly at wide and narrow widths with zero personal hostnames.
+    for tab in clean_app.visible_tabs() {
+        clean_app.set_tab(tab);
+        for (w, h) in [(120u16, 34u16), (80, 24)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| ui::render(f, &mut clean_app)).unwrap();
+            let rendered = (0..h)
+                .map(|y| buffer_row(term.backend().buffer(), y, w))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .to_lowercase();
+            for forbidden in ["imrl", "sicc", "workstation", "shuqixiao", "um-vpn"] {
+                assert!(
+                    !rendered.contains(forbidden),
+                    "clean-sample tab {tab:?} leaked personal token {forbidden:?}"
+                );
+            }
+        }
+    }
+    clean_app.set_tab(Tab::Software);
+    let clean_sw_ids: Vec<&str> = clean_app
+        .toolchain_rows
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect();
+    for expected in ["dotfiles", "starship", "ripgrep", "uv", "ruff", "git", "mise"] {
+        assert!(clean_sw_ids.contains(&expected), "{clean_sw_ids:?}");
+    }
+    for personal in ["herdr", "zotero", "claude-code"] {
+        assert!(!clean_sw_ids.contains(&personal), "{clean_sw_ids:?}");
+    }
+
+    // 2) Representative existing profile (consistent laptop mesh + VPN/WG/Alma + hardware + docs).
+    let mut existing_data = merge_toml(&[
+        shared_dir.join("machines.toml"),
+        shared_dir.join("tools.toml"),
+        shared_dir.join("mise.toml"),
+        shared_dir.join("downloads.toml"),
+        shared_dir.join("themes-rose-pine.toml"),
+        shared_dir.join("vocabulary.toml"),
+        shared_dir.join("collections.toml"),
+    ]);
+    existing_data.machine = "laptop".into();
+    existing_data.theme = "rose-pine".into();
+
+    let mut existing_snap = super::tests::mesh_fixture();
+    existing_snap.network.alma = super::tests::relay_fixture().network.alma;
+    existing_snap.host.desktop_selected = true;
+    existing_snap.host.battery = Some(crate::host::BatteryStatus {
+        available: true,
+        persistent_mode: "limit".into(),
+        live_mode: Some("Long_Life".into()),
+        available_modes: vec!["Standard".into(), "Long_Life".into()],
+        service_enabled: Some(true),
+    });
+    existing_snap.host.dgpu = Some(crate::host::DgpuStatus {
+        helper_present: true,
+        pci: Some("0000:01:00.0".into()),
+        setting: "off".into(),
+        gnome: "off".into(),
+        power: "suspended".into(),
+        open_by: "-".into(),
+        advice: vec![],
+    });
+    existing_snap.report.checks.chezmoi.machine = Some("laptop".into());
+    existing_snap.report.checks.chezmoi.theme = Some("rose-pine".into());
+    existing_snap.report.checks.chezmoi.bundles = existing_data.machines["laptop"].bundles.clone();
+    existing_snap.report.checks.toolchain.status = "ok".into();
+    existing_snap.report.checks.toolchain.selected_mise_tools =
+        ["dotfiles", "herdr", "claude-code", "neovim"]
+            .map(String::from)
+            .into();
+    existing_snap.data = Some(existing_data);
+
+    let mut existing_app = App::new(existing_snap);
+    assert_eq!(
+        existing_app.visible_tabs(),
+        Tab::ALL.to_vec(),
+        "existing laptop profile keeps Hardware and all 7 tabs visible"
+    );
+    assert!(!existing_app.hardware_cards.is_empty());
+    assert!(existing_app.connection_cards.len() >= 3);
+    assert!(
+        existing_app
+            .machine_entries
+            .contains(&MachineListEntry::SharedNetwork),
+        "existing profile with declared docs keeps SharedNetwork entry"
+    );
+
+    // Privacy masking (`m`) hides sensitive VPN/WG IPs and Alma relay details without breaking controls.
+    existing_app.set_tab(Tab::Network);
+    let alma_idx = existing_app
+        .connection_cards
+        .iter()
+        .position(|c| c.id == "alma")
+        .expect("alma card");
+    existing_app.network_idx = alma_idx;
+    let unmasked = screen(&mut existing_app).join("\n");
+    assert!(unmasked.contains("relay.secret.example.com"), "{unmasked}");
+    assert!(unmasked.contains("workstation") && unmasked.contains("imrl"), "{unmasked}");
+    press(&mut existing_app, KeyCode::Char('m'));
+    assert!(existing_app.mask_ips);
+    let masked = screen(&mut existing_app).join("\n");
+    assert!(!masked.contains("relay.secret.example.com"), "{masked}");
+    assert!(!masked.contains("Demo's iPhone"), "{masked}");
+    assert!(!masked.contains("161.64.28.123"), "{masked}");
+
+    // Hardware shortcut `2` lands on Hardware tab with cards intact.
+    press(&mut existing_app, KeyCode::Char('2'));
+    assert_eq!(existing_app.tab, Tab::Hardware);
+    let hw_screen = screen(&mut existing_app).join("\n");
+    assert!(hw_screen.contains("Hardware"), "{hw_screen}");
+}
