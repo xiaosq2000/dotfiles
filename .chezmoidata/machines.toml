@@ -16,6 +16,8 @@
 #   hostnamePattern        regex; supplies the default answer at init only
 #   bundles                names from .chezmoidata/tools.toml (`core`, `secrets`,
 #                          `vault`, `dev`, `desktop`, `laptop`)
+#   hardware_providers     optional ordered list of trusted `hardware.d/` provider
+#                          ids for `dotfiles hardware`; overrides bundle defaults
 #   sudo                   whether root is available, for hints rather than for
 #                          anything this repository runs
 #   manageSystem           whether this repository manages root-owned files under
@@ -92,6 +94,7 @@ networkTier = "personal"
 description = "Lenovo Legion Y9000P IAH7H, one RTX 3070 Ti, works off campus"
 hostnamePattern = "^shuqixiao-Legion-Y9000P-IAH7H$"
 bundles = ["core", "secrets", "vault", "dev", "desktop", "laptop"]
+hardware_providers = ["keymap", "dgpu", "battery", "refresh", "logid"]
 sudo = true
 manageSystem = true
 vpns = ["um"]

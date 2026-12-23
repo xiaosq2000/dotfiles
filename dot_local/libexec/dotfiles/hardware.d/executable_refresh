@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Hardware provider: display refresh rate user service control (v1 contract).
+
+Controls the `refresh-rate-on-power.service` systemd user unit.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+PROVIDER_ID = "refresh"
+USER_UNIT = "refresh-rate-on-power.service"
+PROBE_TIMEOUT_S = 1.2
+
+
+def _unit_file_path() -> Path:
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg_config:
+        base = Path(xdg_config)
+    else:
+        home = os.environ.get("HOME", "").strip()
+        base = (Path(home) if home else Path.home()) / ".config"
+    return base / "systemd/user" / USER_UNIT
+
+
+def _unit_is_active(unit: str) -> tuple[bool, str]:
+    if shutil.which("systemctl") is None:
+        return False, "unavailable"
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "is-active", unit],
+            text=True,
+            capture_output=True,
+            timeout=PROBE_TIMEOUT_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "timeout"
+    except OSError:
+        return False, "unavailable"
+    state = res.stdout.strip() or "unknown"
+    return state == "active", state
+
+
+def _cmd_status() -> int:
+    unit_present = _unit_file_path().is_file()
+    active, service_state = _unit_is_active(USER_UNIT)
+
+    state = "on" if active else "off"
+    rows = [
+        {"type": "kv", "key": "Service", "value": f"{USER_UNIT} ({service_state})"},
+        {
+            "type": "kv",
+            "key": "Unit File",
+            "value": "deployed" if unit_present else "missing",
+        },
+        {
+            "type": "kv",
+            "key": "Helper",
+            "value": "~/.local/libexec/dotfiles/refresh-rate-on-power",
+        },
+        {
+            "type": "kv",
+            "key": "Behavior",
+            "value": "60 Hz on battery, full refresh rate on AC",
+        },
+    ]
+
+    payload = {
+        "schema_version": 1,
+        "id": PROVIDER_ID,
+        "title": "Refresh Rate",
+        "state": state,
+        "state_label": state,
+        "heading": "Display Refresh Rate",
+        "subtitle": f"60 Hz on battery ({service_state})",
+        "cli_summary": f"{state} ({service_state})",
+        "rows": rows,
+        "actions": [
+            {
+                "id": "toggle",
+                "key": "toggle",
+                "label": "toggle",
+                "mode": "background",
+            },
+            {
+                "id": "restart",
+                "key": "restart",
+                "label": "reload",
+                "mode": "background",
+            },
+            {
+                "id": "sync",
+                "key": "sync",
+                "label": "sync",
+                "mode": "sync",
+            },
+        ],
+        "data": {
+            "unit_present": unit_present,
+            "active": active,
+            "service_state": service_state,
+        },
+    }
+    print(json.dumps(payload))
+    return 0
+
+
+def _cmd_run(action: str) -> int:
+    if action not in {"on", "off", "toggle", "restart"}:
+        print(
+            f"refresh: unsupported action {action!r} (expected on, off, toggle, or restart)",
+            file=sys.stderr,
+        )
+        return 2
+
+    if shutil.which("systemctl") is None:
+        print("refresh: systemctl not found on PATH", file=sys.stderr)
+        return 1
+
+    if action == "on":
+        verb = "start"
+    elif action == "off":
+        verb = "stop"
+    elif action == "restart":
+        verb = "restart"
+    else:
+        active, _ = _unit_is_active(USER_UNIT)
+        verb = "stop" if active else "start"
+
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", verb, USER_UNIT],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+    except OSError as exc:
+        print(f"refresh: failed to invoke systemctl: {exc}", file=sys.stderr)
+        return 1
+
+    if res.returncode != 0:
+        err = res.stderr.strip()
+        msg = err.splitlines()[0] if err else f"failed to {verb} {USER_UNIT}"
+        print(f"refresh: {msg}", file=sys.stderr)
+        return res.returncode
+
+    if verb == "start":
+        print("Refresh service: ON (60 Hz on battery)")
+    elif verb == "stop":
+        print("Refresh service: OFF")
+    else:
+        print(f"Restarted {USER_UNIT}.")
+    return 0
+
+
+def _usage() -> str:
+    return "usage: refresh status | refresh run <on|off|toggle|restart>"
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in {"-h", "--help"}:
+        print(_usage())
+        return 0
+    if argv == ["status"]:
+        return _cmd_status()
+    if len(argv) == 2 and argv[0] == "run":
+        return _cmd_run(argv[1])
+    print(_usage(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

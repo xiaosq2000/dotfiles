@@ -61,6 +61,14 @@ pub enum PendingAction {
         args: Vec<String>,
         pause: PauseMode,
     },
+    RunProvider {
+        label: String,
+        provider_id: String,
+        action_id: String,
+        pause: PauseMode,
+        #[serde(default)]
+        trusted: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -533,10 +541,20 @@ impl App {
         }
     }
     pub fn refresh_hardware(&mut self) {
+        let prev_id = self
+            .hardware_cards
+            .get(self.hardware_idx)
+            .map(|c| c.id.clone());
         self.hardware_cards = adapters::hardware(&self.snapshot.host);
-        self.hardware_idx = self
-            .hardware_idx
-            .min(self.hardware_cards.len().saturating_sub(1));
+        if let Some(prev) = prev_id
+            && let Some(pos) = self.hardware_cards.iter().position(|c| c.id == prev)
+        {
+            self.hardware_idx = pos;
+        } else {
+            self.hardware_idx = self
+                .hardware_idx
+                .min(self.hardware_cards.len().saturating_sub(1));
+        }
         if self.hardware_cards.is_empty() && self.tab == Tab::Hardware {
             self.set_tab(Tab::Network);
         }

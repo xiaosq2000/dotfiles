@@ -9,7 +9,7 @@ use crate::{
         tunnel_state_label, warn_rtt_threshold_ms,
     },
 };
-pub use actions::dispatch;
+pub use actions::{dispatch, dispatch_provider};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
@@ -104,28 +104,35 @@ pub fn private(value: &str, mask: bool) -> String {
 }
 
 pub fn hardware(h: &host::HostReport) -> Vec<ControlCard> {
+    let mut cards: Vec<ControlCard> = h
+        .providers
+        .iter()
+        .map(crate::hardware_providers::ProviderRecord::to_control_card)
+        .collect();
+
     let mut controls = Vec::new();
-    if h.desktop_selected || h.keymap.installed || h.keymap.config_present {
+    if !h.is_external_provider("keymap")
+        && let Some(km) = &h.keymap
+        && (h.desktop_selected || km.installed || km.config_present)
+    {
         controls.push(Control::Keymap);
     }
-    if h.dgpu.is_some() {
+    if !h.is_external_provider("dgpu") && h.dgpu.is_some() {
         controls.push(Control::Dgpu);
     }
-    if h.battery.is_some() {
+    if !h.is_external_provider("battery") && h.battery.is_some() {
         controls.push(Control::Battery);
     }
-    if h.refresh.is_some() {
+    if !h.is_external_provider("refresh") && h.refresh.is_some() {
         controls.push(Control::Refresh);
     }
-    if h.logid.is_some() {
+    if !h.is_external_provider("logid") && h.logid.is_some() {
         controls.push(Control::Logid);
     }
-    controls
-        .into_iter()
-        .map(|kind| {
+    cards.extend(controls.into_iter().map(|kind| {
             let (state, label, title, subtitle) = match kind {
                 Control::Keymap => {
-                    let km = &h.keymap;
+                    let km = h.keymap.as_ref().expect("keymap present");
                     if !km.installed {
                         (
                             State::Warn,
@@ -211,7 +218,7 @@ pub fn hardware(h: &host::HostReport) -> Vec<ControlCard> {
             let lines = &mut card.content.rows;
             card.heading = match kind {
                 Control::Keymap => {
-                    let km = &h.keymap;
+                    let km = h.keymap.as_ref().expect("keymap present");
                     let boot_str = match km.enabled {
                         Some(true) => "enabled (starts at boot)",
                         Some(false) => "disabled",
@@ -386,8 +393,8 @@ pub fn hardware(h: &host::HostReport) -> Vec<ControlCard> {
             }
             .into();
             card
-        })
-        .collect()
+        }));
+    cards
 }
 
 fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {

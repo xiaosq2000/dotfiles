@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""Hardware provider: battery charge limit control (v1 contract).
+
+Discovers Linux power_supply BAT* charge-limit interfaces dynamically:
+  1. Prefers `charge_types` supporting both Long_Life and Standard.
+  2. Falls back to `charge_control_end_threshold` (80% / 100%).
+
+Persists opt-in full-charge mode via a marker file compatible with
+`battery-charge-limit.service` (which targets BAT0/charge_types).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+
+PROVIDER_ID = "battery"
+DEFAULT_SYSFS_DIR = "/sys/class/power_supply"
+DEFAULT_MARKER_PATH = "/var/lib/dotfiles/battery-full"
+DEFAULT_LIMIT_PCT = 80
+BOOT_UNIT = "battery-charge-limit.service"
+AUTH_REQUIRED = 77
+PROBE_TIMEOUT_S = 1.2
+
+
+def _sysfs_dir() -> Path:
+    return Path(os.environ.get("DOTFILES_BATTERY_SYSFS_DIR") or DEFAULT_SYSFS_DIR)
+
+
+def _marker_path() -> Path:
+    return Path(os.environ.get("DOTFILES_BATTERY_MARKER") or DEFAULT_MARKER_PATH)
+
+
+def _limit_pct() -> int:
+    raw = os.environ.get("DOTFILES_BATTERY_LIMIT_PCT", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            return DEFAULT_LIMIT_PCT
+        if 1 <= val <= 99:
+            return val
+    return DEFAULT_LIMIT_PCT
+
+
+def parse_charge_types(content: str) -> tuple[str | None, list[str]]:
+    """Parse Linux power_supply BAT*/charge_types, e.g. 'Fast Standard [Long_Life]'."""
+    active: str | None = None
+    modes: list[str] = []
+    for tok in content.split():
+        if tok.startswith("[") and tok.endswith("]") and len(tok) > 2:
+            inner = tok[1:-1]
+            active = inner
+            modes.append(inner)
+        else:
+            modes.append(tok)
+    return active, modes
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _discover_battery(
+    sysfs_dir: Path, limit_pct: int
+) -> tuple[str, str | None, Path | None, str | None, list[str]]:
+    """Return (backend, battery_name, control_path, live_mode, available_modes)."""
+    if not sysfs_dir.is_dir():
+        return "none", None, None, None, []
+
+    try:
+        batteries = sorted(
+            (p for p in sysfs_dir.iterdir() if p.name.startswith("BAT") and p.is_dir()),
+            key=lambda p: p.name,
+        )
+    except OSError:
+        return "none", None, None, None, []
+
+    threshold_candidate: tuple[str, Path, str | None] | None = None
+
+    for bat in batteries:
+        ct_path = bat / "charge_types"
+        if ct_path.is_file():
+            ct_text = _read_text(ct_path)
+            if ct_text is not None:
+                active, modes = parse_charge_types(ct_text)
+                if "Long_Life" in modes and "Standard" in modes:
+                    return "charge_types", bat.name, ct_path, active, modes
+
+        if threshold_candidate is None:
+            th_path = bat / "charge_control_end_threshold"
+            if th_path.is_file():
+                th_text = _read_text(th_path)
+                if th_text is not None:
+                    raw = th_text.strip()
+                    if raw:
+                        live = f"{raw}%" if raw.isdigit() else raw
+                    else:
+                        live = None
+                    threshold_candidate = (bat.name, th_path, live)
+
+    if threshold_candidate is not None:
+        bat_name, th_path, live = threshold_candidate
+        return (
+            "charge_control_end_threshold",
+            bat_name,
+            th_path,
+            live,
+            [f"{limit_pct}%", "100%"],
+        )
+
+    return "none", None, None, None, []
+
+
+def _unit_is_enabled(unit: str) -> bool | None:
+    if shutil.which("systemctl") is None:
+        return None
+    try:
+        res = subprocess.run(
+            ["systemctl", "is-enabled", unit],
+            text=True,
+            capture_output=True,
+            timeout=PROBE_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = res.stdout.strip()
+    if out in {"enabled", "enabled-runtime"}:
+        return True
+    if out in {"disabled", "masked", "static"}:
+        return False
+    if res.returncode == 0:
+        return True
+    return None
+
+
+def _cmd_status() -> int:
+    sysfs_dir = _sysfs_dir()
+    marker = _marker_path()
+    limit_pct = _limit_pct()
+
+    backend, battery_name, _control_path, live_mode, available_modes = _discover_battery(
+        sysfs_dir, limit_pct
+    )
+    available = backend != "none"
+    persistent_mode = "full" if marker.exists() else "limit"
+    service_enabled = _unit_is_enabled(BOOT_UNIT)
+
+    if not available:
+        state, state_label = "muted", "n/a"
+    elif persistent_mode == "full":
+        state, state_label = "warn", "full"
+    elif backend == "charge_control_end_threshold":
+        state, state_label = "on", f"{limit_pct}%"
+    else:
+        state, state_label = "on", "80%"
+
+    live_str = live_mode if live_mode is not None else "unavailable"
+    subtitle = f"live {live_str} · mode {persistent_mode}"
+    cli_summary = f"mode {persistent_mode} · live {live_str}"
+
+    boot_unit_applies = backend == "charge_types" and battery_name == "BAT0"
+
+    if backend == "charge_types":
+        if boot_unit_applies:
+            if persistent_mode == "full":
+                persistent_desc = "full (~100% Standard; marker present)"
+            elif service_enabled is True:
+                persistent_desc = "limit (~80% Long_Life; enforced at boot/resume)"
+            elif service_enabled is False:
+                persistent_desc = "limit (~80% Long_Life; boot unit disabled)"
+            else:
+                persistent_desc = "limit (~80% Long_Life; boot unit status unknown)"
+        else:
+            persistent_desc = (
+                "full (~100% Standard; applied immediately (boot unit targets BAT0/charge_types))"
+                if persistent_mode == "full"
+                else "limit (~80% Long_Life; applied immediately (boot unit targets BAT0/charge_types))"
+            )
+        backend_desc = f"{battery_name}/charge_types"
+        mode_row = {
+            "type": "kv",
+            "key": "Modes",
+            "value": " · ".join(available_modes) if available_modes else "-",
+        }
+    elif backend == "charge_control_end_threshold":
+        persistent_desc = (
+            "full (100% threshold; applied immediately (boot unit targets BAT0/charge_types))"
+            if persistent_mode == "full"
+            else f"limit ({limit_pct}% threshold; applied immediately (boot unit targets BAT0/charge_types))"
+        )
+        backend_desc = f"{battery_name}/charge_control_end_threshold"
+        mode_row = {
+            "type": "kv",
+            "key": "Threshold",
+            "value": f"{limit_pct}% (limit) · 100% (full)",
+        }
+    else:
+        persistent_desc = (
+            "full (marker present)"
+            if persistent_mode == "full"
+            else "limit (marker absent)"
+        )
+        backend_desc = "unavailable"
+        mode_row = {"type": "kv", "key": "Modes", "value": "-"}
+
+    if boot_unit_applies or backend == "none":
+        if service_enabled is True:
+            boot_desc = f"{BOOT_UNIT} (enabled)"
+        elif service_enabled is False:
+            boot_desc = f"{BOOT_UNIT} (disabled)"
+        else:
+            boot_desc = "unknown"
+    else:
+        if service_enabled is True:
+            boot_desc = f"{BOOT_UNIT} (enabled; targets BAT0/charge_types only)"
+        elif service_enabled is False:
+            boot_desc = f"{BOOT_UNIT} (disabled; targets BAT0/charge_types only)"
+        else:
+            boot_desc = f"{BOOT_UNIT} (targets BAT0/charge_types only)"
+
+    rows = [
+        {"type": "kv", "key": "Persistent Mode", "value": persistent_desc},
+        {"type": "kv", "key": "Live Sysfs", "value": live_str},
+        {"type": "kv", "key": "Backend", "value": backend_desc},
+        mode_row,
+        {"type": "kv", "key": "Boot Unit", "value": boot_desc},
+        {"type": "kv", "key": "Marker", "value": str(marker)},
+    ]
+
+    payload = {
+        "schema_version": 1,
+        "id": PROVIDER_ID,
+        "title": "Battery Cap",
+        "state": state,
+        "state_label": state_label,
+        "heading": "Battery Cap",
+        "subtitle": subtitle,
+        "cli_summary": cli_summary,
+        "rows": rows,
+        "actions": [
+            {
+                "id": "toggle",
+                "key": "toggle",
+                "label": "toggle",
+                "mode": "foreground",
+                "pause": "never",
+            },
+            {
+                "id": "refresh",
+                "key": "restart",
+                "label": "reload",
+                "mode": "refresh",
+            },
+            {
+                "id": "sync",
+                "key": "sync",
+                "label": "sync",
+                "mode": "sync",
+            },
+        ],
+        "data": {
+            "available": available,
+            "backend": backend,
+            "battery_name": battery_name,
+            "persistent_mode": persistent_mode,
+            "live_mode": live_mode,
+            "available_modes": available_modes,
+            "service_enabled": service_enabled,
+        },
+    }
+    print(json.dumps(payload))
+    return 0
+
+
+def _apply_mode(
+    control_path: Path, marker: Path, value: str, *, target_full: bool
+) -> int:
+    if os.geteuid() == 0:
+        try:
+            control_path.write_text(f"{value}\n", encoding="utf-8")
+            if target_full:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.touch()
+            else:
+                marker.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"battery: failed to apply charge limit: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
+    q_val = shlex.quote(value)
+    q_sysfs = shlex.quote(str(control_path))
+    q_marker = shlex.quote(str(marker))
+    if target_full:
+        q_dir = shlex.quote(str(marker.parent))
+        script = (
+            f"printf '%s\\n' {q_val} > {q_sysfs} && "
+            f"mkdir -p {q_dir} && touch {q_marker}"
+        )
+    else:
+        script = f"printf '%s\\n' {q_val} > {q_sysfs} && rm -f {q_marker}"
+
+    if shutil.which("sudo") is None:
+        print("battery: sudo not found on PATH", file=sys.stderr)
+        return 1
+
+    if os.environ.get("DOTFILES_NONINTERACTIVE") == "1":
+        try:
+            probe = subprocess.run(
+                ["sudo", "-n", "true"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        except OSError as exc:
+            print(f"battery: failed to execute sudo: {exc}", file=sys.stderr)
+            return 1
+        if probe.returncode != 0:
+            return AUTH_REQUIRED
+        try:
+            res = subprocess.run(
+                ["sudo", "-n", "sh", "-c", script],
+                stdin=subprocess.DEVNULL,
+                check=False,
+            )
+        except OSError as exc:
+            print(f"battery: failed to execute sudo: {exc}", file=sys.stderr)
+            return 1
+        return res.returncode
+
+    try:
+        res = subprocess.run(["sudo", "sh", "-c", script], check=False)
+    except FileNotFoundError:
+        print("battery: sudo not found on PATH", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"battery: failed to execute sudo: {exc}", file=sys.stderr)
+        return 1
+    return res.returncode
+
+
+def _cmd_run(action: str) -> int:
+    if action not in {"limit", "full", "toggle"}:
+        print(
+            f"battery: unsupported action {action!r} (expected limit, full, or toggle)",
+            file=sys.stderr,
+        )
+        return 2
+
+    sysfs_dir = _sysfs_dir()
+    marker = _marker_path()
+    limit_pct = _limit_pct()
+
+    backend, battery_name, control_path, _live_mode, _modes = _discover_battery(
+        sysfs_dir, limit_pct
+    )
+    if backend == "none" or control_path is None:
+        print(
+            f"battery: no supported power_supply BAT* interface found under {sysfs_dir}",
+            file=sys.stderr,
+        )
+        return 1
+
+    if action == "full":
+        target_full = True
+    elif action == "limit":
+        target_full = False
+    else:
+        target_full = not marker.exists()
+
+    if backend == "charge_types":
+        value = "Standard" if target_full else "Long_Life"
+    else:
+        value = "100" if target_full else str(limit_pct)
+
+    rc = _apply_mode(control_path, marker, value, target_full=target_full)
+    if rc != 0:
+        return rc
+
+    boot_unit_applies = backend == "charge_types" and battery_name == "BAT0"
+    if backend == "charge_types":
+        if target_full:
+            if boot_unit_applies:
+                print(
+                    f"battery full ({battery_name}: Standard ~100%) — persists until limit is re-enabled"
+                )
+            else:
+                print(
+                    f"battery full ({battery_name}: Standard ~100%) — applied immediately (boot unit targets BAT0/charge_types)"
+                )
+        else:
+            if boot_unit_applies:
+                print(
+                    f"battery limit ({battery_name}: Long_Life ~80%) — enforced at boot/resume"
+                )
+            else:
+                print(
+                    f"battery limit ({battery_name}: Long_Life ~80%) — applied immediately (boot unit targets BAT0/charge_types)"
+                )
+    else:
+        if target_full:
+            print(
+                f"battery full ({battery_name}: 100% threshold) — applied immediately (boot unit targets BAT0/charge_types)"
+            )
+        else:
+            print(
+                f"battery limit ({battery_name}: {limit_pct}% threshold) — applied immediately (boot unit targets BAT0/charge_types)"
+            )
+    return 0
+
+
+def _usage() -> str:
+    return "usage: battery status | battery run <limit|full|toggle>"
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in {"-h", "--help"}:
+        print(_usage())
+        return 0
+    if argv == ["status"]:
+        return _cmd_status()
+    if len(argv) == 2 and argv[0] == "run":
+        return _cmd_run(argv[1])
+    print(_usage(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

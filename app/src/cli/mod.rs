@@ -447,6 +447,20 @@ mod tests {
     #[test]
     fn cli_definition_valid() {
         Cli::command().debug_assert();
+        let mut cmd = Cli::command();
+        let hw_help = cmd
+            .find_subcommand_mut("hardware")
+            .expect("hardware subcommand")
+            .render_help()
+            .to_string()
+            .to_lowercase();
+        for personal in ["workstation", "laptop", "imrl", "sicc"] {
+            assert!(
+                !hw_help.contains(personal),
+                "hardware --help leaked personal name {personal:?}: {hw_help}"
+            );
+        }
+        assert!(hw_help.contains("run"), "hardware --help missing run: {hw_help}");
     }
 
     #[test]
@@ -476,6 +490,30 @@ mod tests {
                 Some(Commands::Hardware {
                     action: Some(HostAction::Tui)
                 })
+            ));
+            assert!(matches!(
+                Cli::try_parse_from(["dotfiles", bin_sub, "run", "battery"])
+                    .unwrap()
+                    .command,
+                Some(Commands::Hardware {
+                    action: Some(HostAction::Run {
+                        ref provider,
+                        action: None,
+                        json: false
+                    })
+                }) if provider == "battery"
+            ));
+            assert!(matches!(
+                Cli::try_parse_from(["dotfiles", bin_sub, "run", "keymap", "status", "--json"])
+                    .unwrap()
+                    .command,
+                Some(Commands::Hardware {
+                    action: Some(HostAction::Run {
+                        ref provider,
+                        action: Some(ref act),
+                        json: true
+                    })
+                }) if provider == "keymap" && act == "status"
             ));
         }
 

@@ -71,6 +71,13 @@ pub enum Execution {
     Builtin(super::adapters::Control),
     Foreground(PendingAction),
     Background(PendingAction),
+    Provider {
+        provider_id: String,
+        action_id: String,
+        mode: crate::hardware_providers::ProviderActionMode,
+        pause: super::app::PauseMode,
+        edit_path: Option<String>,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CardAction {

@@ -1,6 +1,7 @@
 mod alma;
 mod cli;
 mod doctor;
+mod hardware_providers;
 mod infra;
 mod platform;
 mod herdr;

@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""Standalone hardware provider for HHKB keymap control via keyd."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+PROVIDER_ID = "keymap"
+KEYD_UNIT = "keyd.service"
+DEFAULT_KEYD_CONFIG_PATH = "/etc/keyd/default.conf"
+DEFAULT_POLKIT_RULE_PATH = "/usr/share/polkit-1/rules.d/60-dotfiles-keyd.rules"
+DEFAULT_INPUT_DEVICES_PATH = "/proc/bus/input/devices"
+EDIT_PATH = "system/desktop/etc/keyd/default.conf"
+AUTH_REQUIRED = 77
+SYSTEMCTL_QUERY_TIMEOUT = 0.8
+AUTH_FAILURE_INDICATORS = (
+    "interactive authentication required",
+    "authentication is required",
+    "access denied",
+    "permission denied",
+    "not authorized",
+    "polkit",
+)
+
+# Bitmask for Q..=P (Linux keycodes 16..=25) and A..=L (30..=38) in the lowest
+# 64-bit word of /proc/bus/input/devices's B: KEY= bitmap.
+ALPHA_KEY_MASK = (0x3FF << 16) | (0x1FF << 30)
+HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with contextlib.suppress(OSError, ValueError):
+                reconfigure(encoding="utf-8", errors="replace")
+
+
+def keyd_config_path() -> str:
+    return os.environ.get("DOTFILES_KEYD_CONFIG") or DEFAULT_KEYD_CONFIG_PATH
+
+
+def polkit_rule_path() -> str:
+    return os.environ.get("DOTFILES_KEYD_POLKIT_RULE") or DEFAULT_POLKIT_RULE_PATH
+
+
+def input_devices_path() -> str:
+    return os.environ.get("DOTFILES_INPUT_DEVICES") or DEFAULT_INPUT_DEVICES_PATH
+
+
+def find_keyd_bin() -> str | None:
+    # Debian/Ubuntu packages keyd as keyd.rvaiya to avoid conflicting with onak;
+    # upstream and other distros ship keyd.
+    return shutil.which("keyd.rvaiya") or shutil.which("keyd")
+
+
+def keyd_installed() -> bool:
+    return find_keyd_bin() is not None
+
+
+def keyd_service_state() -> str:
+    if shutil.which("systemctl") is None:
+        return "unavailable"
+    try:
+        res = subprocess.run(
+            ["systemctl", "is-active", KEYD_UNIT],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=SYSTEMCTL_QUERY_TIMEOUT,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    except OSError:
+        return "unavailable"
+    out = res.stdout.strip()
+    return out if out else "unknown"
+
+
+def keyd_active() -> bool:
+    return keyd_service_state() == "active"
+
+
+def keyd_enabled() -> bool | None:
+    if shutil.which("systemctl") is None:
+        return None
+    try:
+        res = subprocess.run(
+            ["systemctl", "is-enabled", KEYD_UNIT],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=SYSTEMCTL_QUERY_TIMEOUT,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    out = res.stdout.strip()
+    if out in ("enabled", "enabled-runtime"):
+        return True
+    if out in ("disabled", "masked", "static"):
+        return False
+    if res.returncode == 0:
+        return True
+    return None
+
+
+def parse_keyd_exclusions(content: str) -> list[str]:
+    """Extract sorted unique vvvv:pppp IDs excluded in the [ids] section."""
+    in_ids = False
+    excluded: set[str] = set()
+    for raw in content.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_ids = line == "[ids]"
+            continue
+        if not in_ids:
+            continue
+        if not line.startswith("-"):
+            continue
+        rest = line[1:].strip()
+        if rest.startswith(("k:", "m:")):
+            trimmed = rest[2:].lower()
+        else:
+            trimmed = rest.lower()
+        parts = trimmed.split(":")
+        if len(parts) >= 2:
+            vid, pid = parts[0], parts[1]
+            if (
+                len(vid) == 4
+                and len(pid) == 4
+                and all(c in HEX_CHARS for c in vid)
+                and all(c in HEX_CHARS for c in pid)
+            ):
+                excluded.add(f"{vid}:{pid}")
+    return sorted(excluded)
+
+
+def parse_input_keyboards(
+    content: str,
+    excluded_ids: set[str],
+    active: bool,
+) -> list[dict[str, object]]:
+    """Parse /proc/bus/input/devices and list physical typing keyboards."""
+    devices: list[dict[str, object]] = []
+    seen: set[tuple[str, str]] = set()
+
+    normalized = content.replace("\r\n", "\n")
+    for block in normalized.split("\n\n"):
+        bus = ""
+        vendor = ""
+        product = ""
+        name = ""
+        handlers = ""
+        key_bitmap = ""
+
+        for line in block.splitlines():
+            if line.startswith("I: "):
+                for tok in line[3:].split():
+                    if tok.startswith("Bus="):
+                        bus = tok[4:].lower()
+                    elif tok.startswith("Vendor="):
+                        vendor = tok[7:].lower()
+                    elif tok.startswith("Product="):
+                        product = tok[8:].lower()
+            elif line.startswith("N: Name="):
+                name = line[8:].strip().strip('"')
+            elif line.startswith("H: Handlers="):
+                handlers = line[12:].strip()
+            elif line.startswith("B: KEY="):
+                key_bitmap = line[7:].strip()
+
+        if not vendor or not product or vendor == "0000":
+            continue
+
+        tokens = handlers.split()
+        if (
+            "kbd" not in tokens
+            or "rfkill" in tokens
+            or any(tok.startswith("mouse") for tok in tokens)
+        ):
+            continue
+
+        bitmap_words = key_bitmap.split()
+        if not bitmap_words:
+            continue
+        low_hex = bitmap_words[-1]
+        if not low_hex or not all(c in HEX_CHARS for c in low_hex):
+            continue
+        low_word = int(low_hex, 16)
+        if low_word > 0xFFFFFFFFFFFFFFFF:
+            continue
+        if (low_word & ALPHA_KEY_MASK) != ALPHA_KEY_MASK:
+            continue
+
+        dev_id = f"{vendor}:{product}"
+        dedup_key = (dev_id, name)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        internal = bus == "0011"
+        excluded = dev_id in excluded_ids
+        if excluded:
+            dev_state = "excluded"
+        elif active:
+            dev_state = "remapped"
+        else:
+            dev_state = "standard"
+
+        devices.append(
+            {
+                "id": dev_id,
+                "name": name,
+                "internal": internal,
+                "excluded": excluded,
+                "state": dev_state,
+            }
+        )
+
+    return devices
+
+
+def collect_report() -> dict[str, object]:
+    cfg_path = keyd_config_path()
+    rule_path = polkit_rule_path()
+    dev_path = input_devices_path()
+
+    installed = keyd_installed()
+    service_state = keyd_service_state() if installed else "not-installed"
+    active = installed and service_state == "active"
+    enabled = keyd_enabled() if installed else None
+    config_present = Path(cfg_path).is_file()
+    polkit_rule_present = Path(rule_path).is_file()
+
+    excluded_ids: list[str] = []
+    try:
+        excluded_ids = parse_keyd_exclusions(Path(cfg_path).read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        excluded_ids = []
+
+    keyboards: list[dict[str, object]] = []
+    try:
+        keyboards = parse_input_keyboards(
+            Path(dev_path).read_text(encoding="utf-8", errors="replace"),
+            set(excluded_ids),
+            active,
+        )
+    except OSError:
+        keyboards = []
+
+    return {
+        "installed": installed,
+        "active": active,
+        "enabled": enabled,
+        "service_state": service_state,
+        "config_path": cfg_path,
+        "config_present": config_present,
+        "polkit_rule_path": rule_path,
+        "polkit_rule_present": polkit_rule_present,
+        "excluded_ids": excluded_ids,
+        "keyboards": keyboards,
+    }
+
+
+def build_status() -> dict[str, object]:
+    report = collect_report()
+    installed = bool(report["installed"])
+    active = bool(report["active"])
+    enabled = report["enabled"]
+    service_state = str(report["service_state"])
+    cfg_path = str(report["config_path"])
+    config_present = bool(report["config_present"])
+    polkit_rule_present = bool(report["polkit_rule_present"])
+    excluded_ids = list(report["excluded_ids"])
+    keyboards = list(report["keyboards"])
+
+    if not installed:
+        state = "warn"
+        state_label = "missing"
+        subtitle = "press 'a' to sync"
+        cli_summary = "not installed"
+    elif active:
+        state = "on"
+        state_label = "on"
+        subtitle = f"HHKB · {len(keyboards)} keyboard(s)"
+        cli_summary = "on · HHKB remap"
+    else:
+        state = "off"
+        state_label = "off"
+        subtitle = "standard passthrough"
+        cli_summary = "off · standard keyboard"
+
+    if enabled is True:
+        boot_str = "enabled (starts at boot)"
+    elif enabled is False:
+        boot_str = "disabled"
+    else:
+        boot_str = "-"
+
+    rows: list[dict[str, object]] = [
+        {"type": "kv", "key": "Service", "value": f"{KEYD_UNIT} ({service_state})"},
+        {"type": "kv", "key": "Boot", "value": boot_str},
+        {
+            "type": "kv",
+            "key": "Config",
+            "value": f"{cfg_path} ({'present' if config_present else 'missing'})",
+        },
+        {
+            "type": "kv",
+            "key": "Polkit Rule",
+            "value": (
+                "passwordless toggle ready"
+                if polkit_rule_present
+                else "missing (press 'a' to sync)"
+            ),
+        },
+        {"type": "text", "text": ""},
+        {"type": "section", "title": "HHKB Mapping ([main] + [hhkb_fn])"},
+        {
+            "type": "kv",
+            "key": "Base Layer",
+            "value": "CapsLock → Left Ctrl · Right Ctrl → Fn (hold)",
+        },
+        {
+            "type": "kv",
+            "key": "Diamond Arrows",
+            "value": "[ = Up · ; = Left · ' = Right · / = Down",
+        },
+        {
+            "type": "kv",
+            "key": "Navigation",
+            "value": "k = Home · , = End · l = PgUp · . = PgDn",
+        },
+        {"type": "kv", "key": "Audio", "value": "a = Vol- · s = Vol+ · d = Mute"},
+        {
+            "type": "kv",
+            "key": "Edit / Lock",
+            "value": "Bksp = Del · Tab = CapsLock · \\ = Ins · i = PrtSc",
+        },
+        {"type": "kv", "key": "Function Row", "value": "1..0, -, =  →  F1..F12"},
+        {"type": "text", "text": ""},
+        {"type": "section", "title": "Connected Keyboards"},
+        {
+            "type": "kv",
+            "key": "Excluded [ids]",
+            "value": " · ".join(excluded_ids) if excluded_ids else "(none)",
+        },
+    ]
+
+    for kb in keyboards:
+        kb_id = str(kb["id"])
+        kb_name = str(kb["name"])
+        kb_internal = bool(kb["internal"])
+        kb_excluded = bool(kb["excluded"])
+        kb_state = str(kb["state"])
+
+        tag = " (internal)" if kb_internal else ""
+        hint = f"  (exclude: -{kb_id})" if (not kb_internal and not kb_excluded) else ""
+        if kb_state == "remapped":
+            row_state = "on"
+        elif kb_state == "excluded":
+            row_state = "info"
+        else:
+            row_state = "off"
+
+        rows.append(
+            {
+                "type": "device",
+                "id": kb_id,
+                "name": f"{kb_name}{tag}",
+                "status": kb_state,
+                "state": row_state,
+                "hint": hint,
+            }
+        )
+
+    toggle_action_id = "off" if active else "on"
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "id": PROVIDER_ID,
+        "title": "Keymap (keyd)",
+        "state": state,
+        "state_label": state_label,
+        "heading": "Keymap · keyd",
+        "subtitle": subtitle,
+        "cli_summary": cli_summary,
+        "rows": rows,
+        "edit_path": EDIT_PATH,
+        "actions": [
+            {"id": toggle_action_id, "key": "toggle", "label": "toggle", "mode": "background"},
+            {"id": "reload", "key": "restart", "label": "reload", "mode": "background"},
+            {"id": "edit", "key": "edit", "label": "edit", "mode": "edit"},
+            {"id": "sync", "key": "sync", "label": "sync", "mode": "sync"},
+        ],
+        "data": report,
+    }
+
+
+def maybe_notify(enabled: bool) -> None:
+    if not os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
+        return
+    if shutil.which("notify-send") is None:
+        return
+    if enabled:
+        summary = "Keymap: HHKB"
+        body = "CapsLock = Left Ctrl, Right Ctrl = Fn"
+    else:
+        summary = "Keymap: Standard"
+        body = "HHKB remap disabled"
+    try:
+        subprocess.run(
+            ["notify-send", "-a", "dotfiles", "-t", "2500", summary, body],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
+def manage_keyd_unit(verb: str) -> int:
+    if shutil.which("systemctl") is None:
+        print("systemctl not found on PATH", file=sys.stderr)
+        return 1
+
+    try:
+        direct = subprocess.run(
+            ["systemctl", "--no-ask-password", verb, KEYD_UNIT],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        print(f"failed to invoke systemctl: {exc}", file=sys.stderr)
+        return 1
+
+    if direct.returncode == 0:
+        return 0
+
+    combined_output = f"{direct.stderr}\n{direct.stdout}".lower()
+    is_auth_failure = any(ind in combined_output for ind in AUTH_FAILURE_INDICATORS)
+
+    if not is_auth_failure:
+        err = (direct.stderr or direct.stdout).strip()
+        if err:
+            print(err, file=sys.stderr)
+        else:
+            print(
+                f"systemctl {verb} {KEYD_UNIT} failed (exit {direct.returncode})",
+                file=sys.stderr,
+            )
+        return direct.returncode if direct.returncode != AUTH_REQUIRED else 1
+
+    if os.environ.get("DOTFILES_NONINTERACTIVE") == "1":
+        return AUTH_REQUIRED
+
+    if shutil.which("sudo") is not None:
+        try:
+            elevated = subprocess.run(
+                ["sudo", "systemctl", verb, KEYD_UNIT],
+                check=False,
+            )
+            return elevated.returncode
+        except OSError as exc:
+            print(f"failed to invoke sudo: {exc}", file=sys.stderr)
+            return 1
+
+    err = (direct.stderr or direct.stdout).strip()
+    if err:
+        print(err, file=sys.stderr)
+    return direct.returncode or 1
+
+
+def _require_installed() -> bool:
+    if not keyd_installed():
+        print(
+            "keyd is not installed — install and activate on desktop hosts with `dotfiles sync`.",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def _require_config(cfg_path: str) -> bool:
+    if not Path(cfg_path).is_file():
+        print(
+            f"{cfg_path} is missing — run `dotfiles sync` first.",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def cmd_set(enable: bool) -> int:
+    if not _require_installed():
+        return 1
+    cfg_path = keyd_config_path()
+    if enable and not _require_config(cfg_path):
+        return 1
+
+    currently_active = keyd_active()
+    if enable and currently_active:
+        print("Keymap: ON (HHKB remap already active)")
+        return 0
+    if not enable and not currently_active:
+        print("Keymap: OFF (standard keyboard already active)")
+        return 0
+
+    verb = "start" if enable else "stop"
+    rc = manage_keyd_unit(verb)
+    if rc != 0:
+        return rc
+
+    maybe_notify(enable)
+    if enable:
+        print("Keymap: ON (HHKB remap active)")
+    else:
+        print("Keymap: OFF (standard keyboard)")
+    return 0
+
+
+def cmd_toggle() -> int:
+    if not _require_installed():
+        return 1
+    target_on = not keyd_active()
+    cfg_path = keyd_config_path()
+    if target_on and not _require_config(cfg_path):
+        return 1
+
+    verb = "start" if target_on else "stop"
+    rc = manage_keyd_unit(verb)
+    if rc != 0:
+        return rc
+
+    maybe_notify(target_on)
+    if target_on:
+        print("Keymap: ON (HHKB remap active)")
+    else:
+        print("Keymap: OFF (standard keyboard)")
+    return 0
+
+
+def cmd_reload() -> int:
+    if not _require_installed():
+        return 1
+    cfg_path = keyd_config_path()
+    if not _require_config(cfg_path):
+        return 1
+
+    if not keyd_active():
+        print("keyd is off — run `dotfiles hardware keymap on`")
+        return 0
+
+    rc = manage_keyd_unit("restart")
+    if rc != 0:
+        return rc
+
+    print(f"Reloaded {cfg_path}.")
+    return 0
+
+
+def cmd_run(action_id: str) -> int:
+    if action_id == "on":
+        return cmd_set(True)
+    if action_id == "off":
+        return cmd_set(False)
+    if action_id == "toggle":
+        return cmd_toggle()
+    if action_id == "reload":
+        return cmd_reload()
+    print(f"unknown keymap action: {action_id}", file=sys.stderr)
+    return 1
+
+
+def main(argv: list[str]) -> int:
+    _configure_stdio()
+    if len(argv) == 1 and argv[0] == "status":
+        payload = build_status()
+        sys.stdout.buffer.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        return 0
+    if len(argv) == 2 and argv[0] == "run":
+        return cmd_run(argv[1])
+    print("usage: keymap status | keymap run <on|off|toggle|reload>", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

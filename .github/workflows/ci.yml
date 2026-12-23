@@ -91,6 +91,7 @@ jobs:
           DOTFILES_REQUIRE_BWRAP=1 python3 tests/check_app.py
           python3 tests/check_upgrade.py
           python3 tests/check_dual_profile.py
+          python3 tests/check_hardware_providers.py
 
   smoke:
     runs-on: ubuntu-latest

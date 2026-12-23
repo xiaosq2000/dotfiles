@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Standalone hardware provider for Logitech HID++ daemon (logid)."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+SCHEMA_VERSION = 1
+PROVIDER_ID = "logid"
+LOGID_UNIT = "logid.service"
+DEFAULT_LOGID_CONFIG_PATH = "/etc/logid.cfg"
+EDIT_PATH = "system/desktop/etc/logid.cfg"
+AUTH_REQUIRED = 77
+SYSTEMCTL_QUERY_TIMEOUT = 1.2
+
+
+def _configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with contextlib.suppress(OSError, ValueError):
+                reconfigure(encoding="utf-8", errors="replace")
+
+
+def logid_config_path() -> str:
+    return os.environ.get("DOTFILES_LOGID_CONFIG") or DEFAULT_LOGID_CONFIG_PATH
+
+
+def find_logid_bin() -> str | None:
+    if "DOTFILES_LOGID_BIN" in os.environ:
+        override = os.environ["DOTFILES_LOGID_BIN"].strip()
+        if not override:
+            return None
+        if "/" in override:
+            return override if Path(override).is_file() else None
+        return shutil.which(override)
+
+    for candidate in ("/usr/local/bin/logid", "/usr/bin/logid"):
+        if Path(candidate).is_file():
+            return candidate
+    return shutil.which("logid")
+
+
+def logid_service_status() -> tuple[bool, str]:
+    if shutil.which("systemctl") is None:
+        return False, "unavailable"
+    try:
+        res = subprocess.run(
+            ["systemctl", "is-active", LOGID_UNIT],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=SYSTEMCTL_QUERY_TIMEOUT,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "timeout"
+    except OSError:
+        return False, "unavailable"
+    out = res.stdout.strip()
+    state = out if out else "unknown"
+    return state == "active", state
+
+
+def collect_report() -> dict[str, object]:
+    binary = find_logid_bin()
+    cfg_path = logid_config_path()
+    config_present = Path(cfg_path).is_file()
+    if binary is not None:
+        active, service_state = logid_service_status()
+    else:
+        active, service_state = False, "not-installed"
+    return {
+        "binary": binary,
+        "active": active,
+        "service_state": service_state,
+        "config_present": config_present,
+    }
+
+
+def build_status() -> dict[str, object]:
+    report = collect_report()
+    binary = report["binary"]
+    active = bool(report["active"])
+    service_state = str(report["service_state"])
+    config_present = bool(report["config_present"])
+    cfg_path = logid_config_path()
+
+    if binary is None:
+        state = "warn"
+        state_label = "missing"
+    elif active:
+        state = "on"
+        state_label = "on"
+    else:
+        state = "off"
+        state_label = "off"
+
+    bin_display = str(binary) if binary is not None else "not installed"
+
+    rows: list[dict[str, object]] = [
+        {"type": "kv", "key": "Service", "value": f"{LOGID_UNIT} ({service_state})"},
+        {"type": "kv", "key": "Binary", "value": bin_display},
+        {
+            "type": "kv",
+            "key": "Config",
+            "value": f"{cfg_path} ({'present' if config_present else 'missing'})",
+        },
+        {"type": "kv", "key": "Source", "value": EDIT_PATH},
+    ]
+    if binary is None:
+        rows.append(
+            {
+                "type": "dim",
+                "text": "Run `dotfiles sync` (or press 'a') to install logid and its config.",
+            }
+        )
+    elif not config_present:
+        rows.append(
+            {
+                "type": "dim",
+                "text": f"Run `dotfiles sync` (or press 'a') to install {cfg_path}.",
+            }
+        )
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "id": PROVIDER_ID,
+        "title": "LogiOps (logid)",
+        "state": state,
+        "state_label": state_label,
+        "heading": "LogiOps · logid",
+        "subtitle": f"MX mice ({service_state})",
+        "cli_summary": f"{service_state} ({bin_display})",
+        "rows": rows,
+        "edit_path": EDIT_PATH,
+        "actions": [
+            {
+                "id": "restart",
+                "key": "toggle",
+                "label": "toggle",
+                "mode": "foreground",
+                "pause": "never",
+            },
+            {
+                "id": "restart",
+                "key": "restart",
+                "label": "reload",
+                "mode": "foreground",
+                "pause": "never",
+            },
+            {"id": "edit", "key": "edit", "label": "edit", "mode": "edit"},
+            {"id": "sync", "key": "sync", "label": "sync", "mode": "sync"},
+        ],
+        "data": report,
+    }
+
+
+def cmd_restart() -> int:
+    if find_logid_bin() is None:
+        print("logid is not installed — run `dotfiles sync`.", file=sys.stderr)
+        return 1
+
+    if os.geteuid() == 0:
+        if shutil.which("systemctl") is None:
+            print("systemctl not found on PATH", file=sys.stderr)
+            return 1
+        try:
+            res = subprocess.run(
+                ["systemctl", "restart", LOGID_UNIT],
+                check=False,
+            )
+        except OSError as exc:
+            print(f"failed to invoke systemctl: {exc}", file=sys.stderr)
+            return 1
+    else:
+        if shutil.which("sudo") is None:
+            print("sudo not found on PATH", file=sys.stderr)
+            return 1
+        if os.environ.get("DOTFILES_NONINTERACTIVE") == "1":
+            try:
+                probe = subprocess.run(
+                    ["sudo", "-n", "true"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            except OSError as exc:
+                print(f"failed to invoke sudo: {exc}", file=sys.stderr)
+                return 1
+            if probe.returncode != 0:
+                return AUTH_REQUIRED
+            try:
+                res = subprocess.run(
+                    ["sudo", "-n", "systemctl", "restart", LOGID_UNIT],
+                    stdin=subprocess.DEVNULL,
+                    check=False,
+                )
+            except OSError as exc:
+                print(f"failed to invoke sudo: {exc}", file=sys.stderr)
+                return 1
+        else:
+            try:
+                res = subprocess.run(
+                    ["sudo", "systemctl", "restart", LOGID_UNIT],
+                    check=False,
+                )
+            except OSError as exc:
+                print(f"failed to invoke sudo: {exc}", file=sys.stderr)
+                return 1
+
+    if res.returncode == 0:
+        print(f"Restarted {LOGID_UNIT}.")
+    return res.returncode
+
+
+def cmd_run(action_id: str) -> int:
+    if action_id in ("restart", "toggle"):
+        return cmd_restart()
+    print(f"unknown logid action: {action_id}", file=sys.stderr)
+    return 1
+
+
+def main(argv: list[str]) -> int:
+    _configure_stdio()
+    if len(argv) == 1 and argv[0] == "status":
+        payload = build_status()
+        sys.stdout.buffer.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        return 0
+    if len(argv) == 2 and argv[0] == "run":
+        return cmd_run(argv[1])
+    print("usage: logid status | logid run <restart|toggle>", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
