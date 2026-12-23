@@ -20,6 +20,8 @@ first demo.
 | TUI cards & topology | `#42`, `#43` | `ControlCard`, dynamic `Hardware` tab (hidden when empty), 3-tier `topology.rs`, fleet-name check on `ui.rs` and `topology.rs`. |
 | Software & plugins | `#45`, `#46`, `#47` | Consolidated `mise` catalog, native Neovim `vim.pack`, Software collections and a separate `Agents` tab. |
 | Dual-profile baseline | `#49`, M1 | Templates and runtime decoupled from personal/repo-dev files; `tests/fixtures/clean_sample/` and `mise run dual-profile` verify the same binary on a rootless clean sample and an isolated existing profile. |
+| Hardware providers | `#52` (M2 PR 1) | External `hardware.d/` v1 provider engine and five standalone providers (`battery`, `dgpu`, `refresh`, `keymap`, `logid`). |
+| Hardware cutover | M2 PR 2 | Built-in hardware fallbacks and `DOTFILES_HARDWARE_BUILTIN` retired, `hardware status --json` converged to `{ cards, system }`, and `LEGACY_PERSONAL_FILES` shrunk from 8 to 5. |
 
 ## What users must be able to do
 
@@ -94,38 +96,45 @@ existing profile, backed by Rust dual-snapshot TUI tests.
 Remaining assumptions about the original user (tracked in
 `LEGACY_PERSONAL_FILES` inside
 [check_repo_invariants.py](../tests/check_repo_invariants.py), shrunk from 12
-to 8 files, and targeted by M2–M4):
+to 5 files, and targeted by M3–M4):
 
 | Area | Files still carrying personal assumptions | Target milestone |
 | --- | --- | --- |
-| Hardware controls | `app/src/host.rs`, `app/src/cli/hardware.rs`, `app/src/tui/adapters.rs` | M2 (external `hardware.d/` pilot starting with battery) |
 | Campus VPN & lab networking | `app/src/vpn.rs`, `dot_local/libexec/dotfiles/reconcile/user_services.py` | M4 (`ext-labnet` / `ops` separation) |
 | Personal system & sandbox helpers | `dot_local/libexec/dotfiles/reconcile/system.py`, `dot_local/libexec/dotfiles/executable_agent-jail`, `dot_local/libexec/dotfiles/executable_alma-server-sandbox` | M3–M4 (ownership & packaged runtime boundary) |
 | Runtime script location | Clean sample still copies `dot_local/libexec/dotfiles/` from the source tree | M4 (package runtime archive alongside the binary) |
 
-### M2 — Move one hardware control without changing its use (next PR)
+### M2 — Move one hardware control without changing its use (completed)
 
-Pilot the battery charge limit. A supported laptop still shows the same
-control and shortcut. A server with no hardware cards hides Hardware.
-Changing the device implementation must not require an engine rebuild.
-Keep the built-in fallback until a side-by-side comparison passes; only one
-implementation may act on the device at a time.
+All five hardware controls (`battery`, `dgpu`, `refresh`, `keymap`, `logid`)
+now run through external `hardware.d/` v1 providers, and the built-in Rust
+hardware fallbacks have been removed. A supported laptop or desktop keeps the
+same controls and shortcuts; a server with no declared providers hides Hardware
+and fails closed on dedicated `dotfiles hardware <provider>` subcommands.
+Changing a device implementation does not require an engine rebuild.
 
-- Start with a read-only card and an explicit user action. Use the same provider
-  action from both `dotfiles hardware battery` and the Hardware tab so CLI and
-  TUI do not diverge or keep a separate `sudo sh -c` path in
+- CLI subcommands (`dotfiles hardware <provider>`, `dotfiles hardware run`) and
+  the Hardware tab share the same provider action dispatch, with no separate
+  built-in or `sudo sh -c` path in
   [actions.rs](../app/src/tui/adapters/actions.rs).
-- Keep the external data format small and versioned. Adapt it to
-  [ControlCard](../app/src/tui/cards.rs) internally. Expose stable action IDs,
-  not internal Rust enums or arbitrary commands supplied by a status response.
-- Use short-lived processes, no daemon. Share discovery, version checks,
-  output limits, error reporting and timeouts. Test invalid JSON, incompatible
-  versions, duplicate IDs, missing tools, masked output and a stuck provider.
-  Run probes in [background jobs](../app/src/tui/jobs.rs), never during rendering.
-- Keep passive probes separate from authorized writes. Discovering help must
-  not execute an arbitrary provider. Only explicitly trusted providers may
-  run automatically. Do not forward secrets by default. Interactive authentication
-  belongs to an explicit foreground action.
+- The external v1 JSON contract adapts to
+  [ControlCard](../app/src/tui/cards.rs) internally and exposes stable action
+  IDs rather than internal Rust enums or arbitrary commands.
+- Providers run as short-lived processes with shared discovery, schema checks,
+  output limits, error cards, and 2 s probe deadlines in
+  [background jobs](../app/src/tui/jobs.rs), never during rendering.
+- Passive probes stay separate from authorized writes. Help discovery does not
+  execute providers, only explicitly declared `hardware_providers` under a
+  non-group/world-writable `hardware.d/` tree execute, secrets are not
+  forwarded by default, and interactive authentication runs in an explicit
+  foreground action. Verified by
+  [check_hardware_providers.py](../tests/check_hardware_providers.py).
+- Migration and CLI contract: existing installations run `dotfiles sync` to
+  deploy `hardware_providers` into `context.json` and `hardware.d/`
+  executables; `DOTFILES_HARDWARE_BUILTIN` is retired,
+  `dotfiles hardware status --json` always emits `{ cards, system }`, and
+  `dotfiles hardware dgpu status` exits `1` when the helper is absent or
+  reports `error`.
 
 Candidate entry points, **not a frozen API**:
 
@@ -137,10 +146,10 @@ Candidate entry points, **not a frozen API**:
 | `doctor.d/` | CLI and Safety report the same finding; querying does not start a connection or request credentials. |
 | `reconcile.d/` | **M3 only:** a selected but not-yet-installed companion reports pending; no unrelated domain runs or deletes its resources. |
 
-Prove the hardware path first. Add the other entry points as real consumers
+The hardware path is now proven. Add the other entry points as real consumers
 need them, rather than implementing five separate execution systems.
 
-### M3 — Make sync safe to interrupt and easy to resume
+### M3 — Make sync safe to interrupt and easy to resume (next PR)
 
 | User sees | Meaning | Next step |
 | --- | --- | --- |

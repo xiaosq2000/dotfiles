@@ -124,7 +124,7 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
                         .iter().any(|prefix| label.starts_with(prefix))
             );
             guard.leave();
-            let msg = execute_action(action);
+            let msg = execute_action(action, app.mask_ips);
             guard = TerminalGuard::enter()?;
             if mutates_toolchain {
                 // Invalidate pre-mutation upgrade badges so stale "available" indicators never linger
@@ -803,7 +803,46 @@ fn edit_config(cfg_src: PathBuf) -> PendingAction {
     }
 }
 
-fn execute_action(action: PendingAction) -> String {
+fn provider_foreground_toast(
+    label: &str,
+    res: Result<crate::hardware_providers::ActionOutcome>,
+    mask_ips: bool,
+) -> (bool, String) {
+    let (ok, summary) = match res {
+        Ok(crate::hardware_providers::ActionOutcome::Success { message }) => {
+            let msg = if message.is_empty() {
+                format!("Completed: {label}")
+            } else {
+                message
+            };
+            (true, msg)
+        }
+        Ok(crate::hardware_providers::ActionOutcome::NeedsForeground) => {
+            (false, format!("Authentication required (exit 77): {label}"))
+        }
+        Ok(crate::hardware_providers::ActionOutcome::Failed { code, message }) => {
+            let detail = if message.is_empty() {
+                format!("Failed (exit {code}): {label}")
+            } else {
+                format!("Failed (exit {code}): {message}")
+            };
+            (false, detail)
+        }
+        Err(err) => (false, format!("Error running {label}: {err:#}")),
+    };
+    let toast = if mask_ips {
+        if ok {
+            "Hardware action completed.".to_string()
+        } else {
+            "Hardware action failed.".to_string()
+        }
+    } else {
+        summary
+    };
+    (ok, toast)
+}
+
+fn execute_action(action: PendingAction, mask_ips: bool) -> String {
     match action {
         PendingAction::RunCommand {
             label,
@@ -843,40 +882,20 @@ fn execute_action(action: PendingAction) -> String {
             provider_id,
             action_id,
             pause,
-            trusted,
         } => {
             let u = crate::ui::Ui::stdout();
             u.print_step(&label, None);
             println!();
+            let data = crate::host::deployed_host_data(&home_dir());
+            let live_trusted = crate::hardware_providers::trusted_providers(data.as_ref());
             let res = crate::hardware_providers::run_provider_action(
                 &home_dir(),
                 &provider_id,
                 &action_id,
                 true,
-                &trusted,
+                &live_trusted,
             );
-            let (ok, summary) = match res {
-                Ok(crate::hardware_providers::ActionOutcome::Success { message }) => {
-                    let msg = if message.is_empty() {
-                        format!("Completed: {label}")
-                    } else {
-                        message
-                    };
-                    (true, msg)
-                }
-                Ok(crate::hardware_providers::ActionOutcome::NeedsForeground) => {
-                    (false, format!("Authentication required (exit 77): {label}"))
-                }
-                Ok(crate::hardware_providers::ActionOutcome::Failed { code, message }) => {
-                    let detail = if message.is_empty() {
-                        format!("Failed (exit {code}): {label}")
-                    } else {
-                        format!("Failed (exit {code}): {message}")
-                    };
-                    (false, detail)
-                }
-                Err(err) => (false, format!("Error running {label}: {err:#}")),
-            };
+            let (ok, toast) = provider_foreground_toast(&label, res, mask_ips);
             let should_pause = match pause {
                 PauseMode::Always => true,
                 PauseMode::OnError => !ok,
@@ -885,14 +904,14 @@ fn execute_action(action: PendingAction) -> String {
             if should_pause {
                 print!(
                     "\n  {}  {}",
-                    u.dim(&summary),
+                    u.dim(&toast),
                     u.cyan("Press Enter to return to TUI...")
                 );
                 let _ = io::stdout().flush();
                 let mut line = String::new();
                 let _ = io::stdin().lock().read_line(&mut line);
             }
-            summary
+            toast
         }
     }
 }
@@ -1444,8 +1463,8 @@ mod tests {
         app.refresh_connections();
         let lap_screen = render_text(&mut app, 110, 42);
         assert!(lap_screen.contains("alma relay"), "{lap_screen}");
-        assert!(lap_screen.contains("lap:on"), "{lap_screen}");
-        assert!(lap_screen.contains("local off · lap"), "{lap_screen}");
+        assert!(lap_screen.contains("laptop:on"), "{lap_screen}");
+        assert!(lap_screen.contains("local off · laptop"), "{lap_screen}");
         assert!(lap_screen.contains("+1"), "{lap_screen}");
         assert!(lap_screen.contains("╰"), "{lap_screen}");
 
@@ -1466,8 +1485,8 @@ mod tests {
         standby_alma.providers[0].active = true;
         app.refresh_connections();
         let standby_screen = render_text(&mut app, 110, 42);
-        assert!(standby_screen.contains("lap:on"), "{standby_screen}");
-        assert!(standby_screen.contains("local idle · lap"), "{standby_screen}");
+        assert!(standby_screen.contains("laptop:on"), "{standby_screen}");
+        assert!(standby_screen.contains("local idle · laptop"), "{standby_screen}");
         assert!(!standby_screen.contains("paired (idle)"), "{standby_screen}");
     }
 
@@ -1975,5 +1994,52 @@ mod tests {
         app.software.query = "ripgrep".to_string();
         app.clamp_tools_idx();
         assert_eq!(app.filtered_tool_items(), vec![ToolItemKind::Toolchain(0)]);
+    }
+
+    #[test]
+    fn provider_foreground_toast_masks_raw_output_when_privacy_enabled() {
+        use crate::hardware_providers::ActionOutcome;
+
+        let (ok, masked_ok) = provider_foreground_toast(
+            "dotfiles hardware run keymap toggle",
+            Ok(ActionOutcome::Success {
+                message: "secret-serial-123".into(),
+            }),
+            true,
+        );
+        assert!(ok);
+        assert_eq!(masked_ok, "Hardware action completed.");
+        assert!(!masked_ok.contains("secret-serial-123"));
+
+        let (ok, masked_fail) = provider_foreground_toast(
+            "dotfiles hardware run keymap toggle",
+            Ok(ActionOutcome::Failed {
+                code: 2,
+                message: "secret-stderr-456".into(),
+            }),
+            true,
+        );
+        assert!(!ok);
+        assert_eq!(masked_fail, "Hardware action failed.");
+        assert!(!masked_fail.contains("secret-stderr-456"));
+
+        let (ok, masked_err) = provider_foreground_toast(
+            "dotfiles hardware run keymap toggle",
+            Err(anyhow::anyhow!("secret-path-789")),
+            true,
+        );
+        assert!(!ok);
+        assert_eq!(masked_err, "Hardware action failed.");
+        assert!(!masked_err.contains("secret-path-789"));
+
+        let (ok, raw_ok) = provider_foreground_toast(
+            "dotfiles hardware run keymap toggle",
+            Ok(ActionOutcome::Success {
+                message: "toggled cleanly".into(),
+            }),
+            false,
+        );
+        assert!(ok);
+        assert_eq!(raw_ok, "toggled cleanly");
     }
 }

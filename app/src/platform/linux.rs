@@ -72,18 +72,6 @@ pub(crate) fn unit_is_active(unit: &str, user: bool) -> (bool, String) {
     (state == "active", state)
 }
 
-pub(crate) fn unit_is_enabled(unit: &str) -> Option<bool> {
-    which("systemctl")?;
-    let (rc, out, _) =
-        run_capture_timeout("systemctl", &["is-enabled", unit], SYSTEMCTL_QUERY_TIMEOUT)?;
-    match out.as_str() {
-        "enabled" | "enabled-runtime" => Some(true),
-        "disabled" | "masked" | "static" => Some(false),
-        _ if rc == 0 => Some(true),
-        _ => None,
-    }
-}
-
 pub fn parse_proc_net_dev(content: &str) -> BTreeMap<String, NetDevBytes> {
     let mut map = BTreeMap::new();
     for line in content.lines().skip(2) {

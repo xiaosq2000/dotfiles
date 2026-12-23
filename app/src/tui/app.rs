@@ -66,8 +66,6 @@ pub enum PendingAction {
         provider_id: String,
         action_id: String,
         pause: PauseMode,
-        #[serde(default)]
-        trusted: Vec<String>,
     },
 }
 

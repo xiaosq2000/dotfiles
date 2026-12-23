@@ -26,7 +26,9 @@ fn tui_visible_tabs_render_and_hit_test() {
     use ratatui::backend::TestBackend;
 
     let mut snapshot = build_snapshot();
-    snapshot.host.desktop_selected = true;
+    if snapshot.host.providers.is_empty() {
+        snapshot.host = crate::host::collect_bootstrap_report_with_trusted(&["keymap".into()]);
+    }
     let mut app = App::new(snapshot);
     assert_eq!(app.tab, Tab::Network);
     for tab in Tab::ALL {
@@ -284,27 +286,18 @@ fn dynamic_tabs_match_numbers_cycles_and_mouse_cells() {
     use crossterm::event::KeyCode::*;
     let mut app = App::new(crate::doctor::build_bootstrap_snapshot());
 
-    for desktop in [true, false] {
+    for has_hw in [true, false] {
         let mut next = app.snapshot.clone();
-        let h = &mut next.host;
-        h.providers.clear();
-        h.trusted_provider_ids.clear();
-        h.desktop_selected = desktop;
-        h.keymap = desktop.then(|| {
-            let mut km = crate::keymap::collect_bootstrap_report();
-            km.installed = false;
-            km.config_present = false;
-            km
-        });
-        h.dgpu = None;
-        h.refresh = None;
-        h.battery = None;
-        h.logid = None;
+        next.host = if has_hw {
+            crate::host::collect_bootstrap_report_with_trusted(&["keymap".into()])
+        } else {
+            crate::host::collect_bootstrap_report_with_trusted(&[])
+        };
         app.update_snapshot(next, None);
         let tabs = app.visible_tabs();
         assert_eq!(app.tab, Tab::Network);
-        assert_eq!(tabs.len(), if desktop { 7 } else { 6 });
-        assert_eq!(tabs.contains(&Tab::Hardware), desktop);
+        assert_eq!(tabs.len(), if has_hw { 7 } else { 6 });
+        assert_eq!(tabs.contains(&Tab::Hardware), has_hw);
         let header = &screen(&mut app)[0];
         assert_eq!(app.visible_tab_bounds.len(), tabs.len());
         for (i, tab) in tabs.iter().enumerate() {
@@ -325,7 +318,7 @@ fn dynamic_tabs_match_numbers_cycles_and_mouse_cells() {
                 assert_eq!(app.tab, *tab);
             }
         }
-        if desktop {
+        if has_hw {
             app.set_tab(Tab::Hardware);
         } else {
             press(&mut app, Char('1'));
@@ -336,14 +329,142 @@ fn dynamic_tabs_match_numbers_cycles_and_mouse_cells() {
 }
 
 #[test]
-fn builtin_reports_keep_all_controls_and_foreground_modes() {
+fn control_cards_keep_all_controls_and_foreground_modes() {
     use super::{App, PauseMode, PendingAction, Tab};
-    use crate::{host, network};
+    use crate::hardware_providers::{
+        PROVIDER_SCHEMA_VERSION, ProviderActionMode, ProviderActionSpec, ProviderRecord,
+        WireActionKey, WirePauseMode, WireState, hardware_dir_for_home,
+    };
+    use crate::network;
     use crossterm::event::KeyCode::Char;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp_home = std::env::temp_dir().join(format!(
+        "dotfiles-tui-controls-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_home);
+    let mut cur = tmp_home.clone();
+    fs::create_dir_all(&cur).unwrap();
+    fs::set_permissions(&cur, fs::Permissions::from_mode(0o755)).unwrap();
+    for comp in [".local", "libexec", "dotfiles", "hardware.d"] {
+        cur.push(comp);
+        fs::create_dir_all(&cur).unwrap();
+        fs::set_permissions(&cur, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let hw_dir = hardware_dir_for_home(&tmp_home);
+    let source_dir = tmp_home.join("source");
+    fs::create_dir_all(source_dir.join("system/desktop/etc/keyd")).unwrap();
+    fs::write(
+        source_dir.join("system/desktop/etc/keyd/default.conf"),
+        "[main]\n",
+    )
+    .unwrap();
+
+    let trusted: Vec<String> = ["keymap", "dgpu", "battery", "refresh", "logid"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    for id in &trusted {
+        let script = hw_dir.join(id);
+        fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let make_provider = |id: &str,
+                         title: &str,
+                         heading: &str,
+                         edit_path: Option<&str>,
+                         actions: Vec<ProviderActionSpec>| ProviderRecord {
+        schema_version: PROVIDER_SCHEMA_VERSION,
+        id: id.into(),
+        ok: true,
+        error: None,
+        title: title.into(),
+        state: WireState::On,
+        state_label: "on".into(),
+        heading: heading.into(),
+        subtitle: format!("{title} subtitle"),
+        cli_summary: None,
+        rows: vec![],
+        masked: None,
+        edit_path: edit_path.map(String::from),
+        actions,
+        data: None,
+    };
+
     let mut snap = super::tests::mesh_fixture();
-    snap.host = host::collect_bootstrap_report(&["desktop".into(), "laptop".into()]);
-    snap.host.dgpu.as_mut().unwrap().helper_present = true;
-    snap.host.battery.as_mut().unwrap().available = true;
+    snap.report.checks.chezmoi.source_path = Some(source_dir.to_string_lossy().into_owned());
+    snap.host = crate::host::collect_bootstrap_report_with_trusted(&trusted);
+    snap.host.provider_home = Some(tmp_home.clone());
+    snap.host.providers = vec![
+        make_provider(
+            "keymap",
+            "Keymap (keyd)",
+            "Keymap · keyd",
+            Some("system/desktop/etc/keyd/default.conf"),
+            vec![ProviderActionSpec {
+                id: "edit".into(),
+                key: WireActionKey::Edit,
+                label: "edit".into(),
+                mode: ProviderActionMode::Edit,
+                pause: WirePauseMode::Never,
+            }],
+        ),
+        make_provider(
+            "dgpu",
+            "dGPU Display",
+            "NVIDIA dGPU",
+            None,
+            vec![ProviderActionSpec {
+                id: "toggle".into(),
+                key: WireActionKey::Toggle,
+                label: "toggle".into(),
+                mode: ProviderActionMode::Foreground,
+                pause: WirePauseMode::Always,
+            }],
+        ),
+        make_provider(
+            "battery",
+            "Battery Cap",
+            "Battery Cap",
+            None,
+            vec![ProviderActionSpec {
+                id: "toggle".into(),
+                key: WireActionKey::Toggle,
+                label: "toggle".into(),
+                mode: ProviderActionMode::Foreground,
+                pause: WirePauseMode::Never,
+            }],
+        ),
+        make_provider(
+            "refresh",
+            "Refresh Rate",
+            "Refresh Rate",
+            None,
+            vec![ProviderActionSpec {
+                id: "sync".into(),
+                key: WireActionKey::Sync,
+                label: "sync".into(),
+                mode: ProviderActionMode::Sync,
+                pause: WirePauseMode::Always,
+            }],
+        ),
+        make_provider(
+            "logid",
+            "LogiOps (logid)",
+            "LogiOps · logid",
+            None,
+            vec![ProviderActionSpec {
+                id: "restart".into(),
+                key: WireActionKey::Restart,
+                label: "reload".into(),
+                mode: ProviderActionMode::Foreground,
+                pause: WirePauseMode::Never,
+            }],
+        ),
+    ];
     snap.network.alma = super::tests::relay_fixture().network.alma;
     snap.network.tunnel = Some(network::TunnelStatus {
         template_present: true,
@@ -365,21 +486,38 @@ fn builtin_reports_keep_all_controls_and_foreground_modes() {
         ["keymap", "dgpu", "battery", "refresh", "logid"]
     );
     assert_eq!(ids(&app.connection_cards), ["vpn", "wg", "tunnel", "alma"]);
-    for (i, key, mode) in [
-        (0, 'e', PauseMode::Never),
-        (1, ' ', PauseMode::Always),
-        (2, 't', PauseMode::Never),
-        (3, 'a', PauseMode::Always),
-        (4, 'R', PauseMode::Never),
+    for (i, key, mode, expect_action) in [
+        (0, 'e', PauseMode::Never, None),
+        (1, ' ', PauseMode::Always, Some("toggle")),
+        (2, 't', PauseMode::Never, Some("toggle")),
+        (3, 'a', PauseMode::Always, None),
+        (4, 'R', PauseMode::Never, Some("restart")),
     ] {
         app.hardware_idx = i;
         let panel = screen(&mut app).join("\n");
         assert!(panel.contains(&app.hardware_cards[i].heading));
         press(&mut app, Char(key));
-        let PendingAction::RunCommand { pause, .. } = app.pending_action.take().unwrap() else {
-            panic!("expected RunCommand");
-        };
-        assert_eq!(pause, mode);
+        match app.pending_action.take().unwrap() {
+            PendingAction::RunProvider {
+                provider_id,
+                action_id,
+                pause,
+                ..
+            } => {
+                let expected = expect_action
+                    .unwrap_or_else(|| panic!("unexpected RunProvider for card {i}"));
+                assert_eq!(provider_id, app.hardware_cards[i].id);
+                assert_eq!(action_id, expected);
+                assert_eq!(pause, mode);
+            }
+            PendingAction::RunCommand { pause, .. } => {
+                assert!(
+                    expect_action.is_none(),
+                    "unexpected RunCommand for card {i} (expected provider action {expect_action:?})"
+                );
+                assert_eq!(pause, mode);
+            }
+        }
     }
     app.set_tab(Tab::Network);
     for i in 0..4 {
@@ -416,6 +554,7 @@ fn builtin_reports_keep_all_controls_and_foreground_modes() {
     };
     assert_eq!(args, ["network", "alma", "pair"]);
     assert_eq!(pause, PauseMode::Always);
+    let _ = fs::remove_dir_all(&tmp_home);
 }
 
 #[test]
@@ -425,7 +564,8 @@ fn control_card_subtitles_select_the_corresponding_item() {
     use ratatui::layout::Position;
 
     let mut snapshot = super::tests::mesh_fixture();
-    snapshot.host = crate::host::collect_bootstrap_report(&["desktop".into(), "laptop".into()]);
+    snapshot.host =
+        crate::host::collect_bootstrap_report_with_trusted(&["keymap".into(), "dgpu".into()]);
     let mut app = App::new(snapshot);
     for tab in [Tab::Hardware, Tab::Network] {
         app.set_tab(tab);
@@ -465,7 +605,7 @@ fn serialized_cards_drive_both_panels_shortcuts_and_mask() {
     use super::{App, PauseMode, PendingAction, Tab, cards::*};
     use crossterm::event::KeyCode::{Char, Enter};
     let mut snap = super::tests::relay_fixture();
-    snap.host.desktop_selected = true;
+    snap.host = crate::host::collect_bootstrap_report_with_trusted(&["keymap".into()]);
     let mut app = App::new(snap);
     let mut card = app.connection_cards[0].clone();
     card.actions = [
@@ -587,14 +727,7 @@ fn tui_chrome_is_minimalist_pua_free_and_aligned() {
     snap.report.checks.shell_git.sbc_route = Some(
         "\x1b[1m\x1b[38;2;196;167;231m\u{f0483}\x1b[0m Active route: china-direct".to_string(),
     );
-    snap.host.providers.clear();
-    snap.host.trusted_provider_ids.clear();
-    let km = snap
-        .host
-        .keymap
-        .get_or_insert_with(crate::keymap::collect_bootstrap_report);
-    km.installed = true;
-    km.active = true;
+    snap.host = crate::host::collect_bootstrap_report_with_trusted(&["keymap".into()]);
 
     let mut app = App::new(snap);
     app.set_tab(Tab::Hardware);
@@ -1059,14 +1192,10 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
     let mut clean_snap = crate::doctor::build_bootstrap_snapshot();
     clean_snap.policy = Some(clean_policy.policy);
     clean_snap.fetch_items.clear();
-    clean_snap.host.desktop_selected = false;
-    clean_snap.host.keymap = None;
-    clean_snap.host.dgpu = None;
-    clean_snap.host.battery = None;
-    clean_snap.host.refresh = None;
-    clean_snap.host.logid = None;
-    clean_snap.host.providers.clear();
-    clean_snap.host.trusted_provider_ids.clear();
+    let clean_trusted =
+        crate::hardware_providers::trusted_providers_with_overrides(Some(&clean_data), None);
+    assert!(clean_trusted.is_empty());
+    clean_snap.host = crate::host::collect_bootstrap_report_with_trusted(&clean_trusted);
     clean_snap.network = crate::network::NetworkReport {
         machine: "lab-server".into(),
         ..Default::default()
@@ -1173,25 +1302,10 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
 
     let mut existing_snap = super::tests::mesh_fixture();
     existing_snap.network.alma = super::tests::relay_fixture().network.alma;
-    existing_snap.host.providers.clear();
-    existing_snap.host.trusted_provider_ids.clear();
-    existing_snap.host.desktop_selected = true;
-    existing_snap.host.battery = Some(crate::host::BatteryStatus {
-        available: true,
-        persistent_mode: "limit".into(),
-        live_mode: Some("Long_Life".into()),
-        available_modes: vec!["Standard".into(), "Long_Life".into()],
-        service_enabled: Some(true),
-    });
-    existing_snap.host.dgpu = Some(crate::host::DgpuStatus {
-        helper_present: true,
-        pci: Some("0000:01:00.0".into()),
-        setting: "off".into(),
-        gnome: "off".into(),
-        power: "suspended".into(),
-        open_by: "-".into(),
-        advice: vec![],
-    });
+    let existing_trusted =
+        crate::hardware_providers::trusted_providers_with_overrides(Some(&existing_data), None);
+    assert!(!existing_trusted.is_empty());
+    existing_snap.host = crate::host::collect_bootstrap_report_with_trusted(&existing_trusted);
     existing_snap.report.checks.chezmoi.machine = Some("laptop".into());
     existing_snap.report.checks.chezmoi.theme = Some("rose-pine".into());
     existing_snap.report.checks.chezmoi.bundles = existing_data.machines["laptop"].bundles.clone();
@@ -1208,7 +1322,15 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
         Tab::ALL.to_vec(),
         "existing laptop profile keeps Hardware and all 7 tabs visible"
     );
-    assert!(!existing_app.hardware_cards.is_empty());
+    let existing_hw_ids: Vec<&str> = existing_app
+        .hardware_cards
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(
+        existing_hw_ids,
+        vec!["keymap", "dgpu", "battery", "refresh", "logid"]
+    );
     assert!(existing_app.connection_cards.len() >= 3);
     assert!(
         existing_app
@@ -1328,58 +1450,32 @@ exit 1
     fs::write(hw_dir.join("keymap"), keymap_script).unwrap();
     fs::set_permissions(hw_dir.join("keymap"), fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Provider 2: missing ("battery") — must still suppress built-in battery and show error card.
+    // Provider 2: missing ("battery") — shows fail-visible error card.
     let trusted = vec!["keymap".to_string(), "battery".to_string()];
 
     // 1. Bootstrap placeholder cards make Hardware tab visible on frame 1 without executing scripts.
     let mut boot_snap = crate::doctor::build_bootstrap_snapshot();
-    boot_snap.host = host::collect_bootstrap_report_with_trusted(&[], &trusted);
-    boot_snap.host.dgpu = None;
-    boot_snap.host.battery = None;
-    boot_snap.host.refresh = None;
-    boot_snap.host.logid = None;
+    boot_snap.host = host::collect_bootstrap_report_with_trusted(&trusted);
     let boot_app = App::new(boot_snap);
     assert!(boot_app.visible_tabs().contains(&Tab::Hardware));
     assert_eq!(boot_app.hardware_cards.len(), 2);
     assert_eq!(boot_app.hardware_cards[0].state_label, "checking");
 
-    // 2. Clean server with empty providers and no built-ins hides Hardware tab.
+    // 2. Clean server with empty providers hides Hardware tab.
     let mut clean_snap = crate::doctor::build_bootstrap_snapshot();
-    clean_snap.host = host::collect_bootstrap_report_with_trusted(&[], &[]);
-    clean_snap.host.keymap = None;
-    clean_snap.host.dgpu = None;
-    clean_snap.host.battery = None;
-    clean_snap.host.refresh = None;
-    clean_snap.host.logid = None;
+    clean_snap.host = host::collect_bootstrap_report_with_trusted(&[]);
     let clean_app = App::new(clean_snap);
     assert!(!clean_app.visible_tabs().contains(&Tab::Hardware));
     assert!(clean_app.hardware_cards.is_empty());
 
-    // 3. Real probe with mutual exclusion: desktop + laptop bundles active, yet keymap & battery
-    //    appear ONCE each (owned by external providers — battery shows fail-visible error card).
+    // 3. Real probe: working keymap provider + missing battery provider (fail-visible error card).
     let mut snap = crate::doctor::build_bootstrap_snapshot();
     snap.report.checks.chezmoi.source_path = Some(source_dir.to_string_lossy().into_owned());
-    snap.host = host::collect_report_with_trusted(
-        &["desktop".into(), "laptop".into()],
-        &tmp_home,
-        &trusted,
-    );
-    assert!(snap.host.keymap.is_none());
-    assert!(snap.host.battery.is_none());
-    assert!(snap.host.dgpu.is_some());
+    snap.host = host::collect_report_with_trusted(&tmp_home, &trusted);
     let mut app = App::new(snap);
     app.set_tab(Tab::Hardware);
     let card_ids: Vec<&str> = app.hardware_cards.iter().map(|c| c.id.as_str()).collect();
-    assert_eq!(
-        card_ids.iter().filter(|&&id| id == "keymap").count(),
-        1,
-        "keymap must not duplicate built-in: {card_ids:?}"
-    );
-    assert_eq!(
-        card_ids.iter().filter(|&&id| id == "battery").count(),
-        1,
-        "failed external battery must still suppress built-in: {card_ids:?}"
-    );
+    assert_eq!(card_ids, vec!["keymap", "battery"]);
     assert_eq!(app.hardware_cards[0].title, "External Keymap");
     assert_eq!(app.hardware_cards[1].state_label, "error");
 
@@ -1517,6 +1613,282 @@ exit 1
         }
         other => panic!("expected sync action on error card, got {other:?}"),
     }
+
+    let _ = fs::remove_dir_all(&tmp_home);
+}
+
+#[test]
+fn in_flight_privacy_toggle_masks_background_provider_toast() {
+    use super::{App, Tab, handle_key, jobs::Jobs};
+    use crate::hardware_providers::hardware_dir_for_home;
+    use crate::host;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let tmp_home = std::env::temp_dir().join(format!(
+        "dotfiles-tui-inflight-mask-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_home);
+    let mut cur = tmp_home.clone();
+    fs::create_dir_all(&cur).unwrap();
+    fs::set_permissions(&cur, fs::Permissions::from_mode(0o755)).unwrap();
+    for comp in [".local", "libexec", "dotfiles", "hardware.d"] {
+        cur.push(comp);
+        fs::create_dir_all(&cur).unwrap();
+        fs::set_permissions(&cur, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let hw_dir = hardware_dir_for_home(&tmp_home);
+    let started_ok = tmp_home.join("started-ok");
+    let release_ok = tmp_home.join("release-ok");
+    let started_fail = tmp_home.join("started-fail");
+    let release_fail = tmp_home.join("release-fail");
+
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "status" ]; then
+  cat <<'EOF'
+{{
+  "schema_version": 1,
+  "id": "keymap",
+  "title": "External Keymap",
+  "state": "on",
+  "state_label": "on",
+  "heading": "External Keymap Inspector",
+  "subtitle": "ready",
+  "rows": [],
+  "actions": [
+    {{ "id": "quiet_ok", "key": "restart", "label": "reload", "mode": "background", "pause": "never" }},
+    {{ "id": "quiet_fail", "key": "toggle", "label": "toggle", "mode": "background", "pause": "never" }}
+  ]
+}}
+EOF
+  exit 0
+fi
+if [ "$1" = "run" ] && [ "$2" = "quiet_ok" ]; then
+  : > "{started_ok}"
+  i=0
+  while [ ! -f "{release_ok}" ] && [ "$i" -lt 300 ]; do
+    sleep 0.01
+    i=$((i + 1))
+  done
+  echo "secret-stdout-serial-777"
+  exit 0
+fi
+if [ "$1" = "run" ] && [ "$2" = "quiet_fail" ]; then
+  : > "{started_fail}"
+  i=0
+  while [ ! -f "{release_fail}" ] && [ "$i" -lt 300 ]; do
+    sleep 0.01
+    i=$((i + 1))
+  done
+  echo "secret-stderr-token-999" >&2
+  exit 2
+fi
+exit 1
+"#,
+        started_ok = started_ok.display(),
+        release_ok = release_ok.display(),
+        started_fail = started_fail.display(),
+        release_fail = release_fail.display(),
+    );
+    fs::write(hw_dir.join("keymap"), script).unwrap();
+    fs::set_permissions(hw_dir.join("keymap"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let trusted = vec!["keymap".to_string()];
+    let mut snap = crate::doctor::build_bootstrap_snapshot();
+    snap.host = host::collect_report_with_trusted(&tmp_home, &trusted);
+    let mut app = App::new(snap);
+    app.set_tab(Tab::Hardware);
+    let mut jobs = Jobs::default();
+
+    // 1. Success path: start unmasked, toggle privacy ON while in-flight, verify masked toast.
+    app.mask_ips = false;
+    handle_key(&mut app, KeyCode::Char('R'), KeyModifiers::SHIFT, &mut jobs);
+    assert!(app.refreshing);
+    let wait_start = Instant::now() + Duration::from_secs(3);
+    while !started_ok.exists() && Instant::now() < wait_start {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started_ok.exists(), "background provider action did not start");
+    jobs.poll(&mut app);
+    assert!(app.refreshing, "action should still be in-flight before release");
+
+    handle_key(&mut app, KeyCode::Char('m'), KeyModifiers::NONE, &mut jobs);
+    assert!(app.mask_ips);
+    fs::write(&release_ok, "go").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.refreshing && Instant::now() < deadline {
+        jobs.poll(&mut app);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!app.refreshing);
+    assert_eq!(app.status_msg.as_deref(), Some("Hardware action completed."));
+    assert!(
+        !app.status_msg
+            .as_deref()
+            .unwrap_or("")
+            .contains("secret-stdout-serial-777")
+    );
+
+    // 2. Failure path: start unmasked, toggle privacy ON while in-flight, verify masked failure toast.
+    app.mask_ips = false;
+    handle_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE, &mut jobs);
+    assert!(app.refreshing);
+    let wait_start = Instant::now() + Duration::from_secs(3);
+    while !started_fail.exists() && Instant::now() < wait_start {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(started_fail.exists(), "background failure action did not start");
+    jobs.poll(&mut app);
+    assert!(app.refreshing);
+
+    handle_key(&mut app, KeyCode::Char('m'), KeyModifiers::NONE, &mut jobs);
+    assert!(app.mask_ips);
+    fs::write(&release_fail, "go").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.refreshing && Instant::now() < deadline {
+        jobs.poll(&mut app);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!app.refreshing);
+    assert_eq!(app.status_msg.as_deref(), Some("Hardware action failed."));
+    assert!(
+        !app.status_msg
+            .as_deref()
+            .unwrap_or("")
+            .contains("secret-stderr-token-999")
+    );
+
+    let _ = fs::remove_dir_all(&tmp_home);
+}
+
+#[test]
+fn mid_session_provider_revocation_blocks_execution_without_running_script() {
+    use super::{App, Tab, handle_key, jobs::Jobs};
+    use crate::hardware_providers::{hardware_dir_for_home, trusted_providers_with_overrides};
+    use crate::host;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let tmp_home = std::env::temp_dir().join(format!(
+        "dotfiles-tui-mid-revoke-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_home);
+    let mut cur = tmp_home.clone();
+    fs::create_dir_all(&cur).unwrap();
+    fs::set_permissions(&cur, fs::Permissions::from_mode(0o755)).unwrap();
+    for comp in [".local", "libexec", "dotfiles", "hardware.d"] {
+        cur.push(comp);
+        fs::create_dir_all(&cur).unwrap();
+        fs::set_permissions(&cur, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let cfg_dir = tmp_home.join(".config/dotfiles");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let ctx_path = cfg_dir.join("context.json");
+    let source_dir = tmp_home.join("source");
+    fs::create_dir_all(&source_dir).unwrap();
+
+    let write_context = |providers: &[&str]| {
+        let value = serde_json::json!({
+            "schema_version": 1,
+            "machine": "test-host",
+            "theme": "rose-pine",
+            "source_dir": source_dir.to_string_lossy(),
+            "working_tree": source_dir.to_string_lossy(),
+            "machines": {
+                "test-host": {
+                    "bundles": ["core"],
+                    "hardware_providers": providers
+                }
+            }
+        });
+        fs::write(&ctx_path, serde_json::to_vec(&value).unwrap()).unwrap();
+    };
+
+    let hw_dir = hardware_dir_for_home(&tmp_home);
+    let marker = tmp_home.join("provider-executed.marker");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "status" ]; then
+  cat <<'EOF'
+{{
+  "schema_version": 1,
+  "id": "keymap",
+  "title": "External Keymap",
+  "state": "on",
+  "state_label": "on",
+  "heading": "External Keymap Inspector",
+  "subtitle": "ready",
+  "rows": [],
+  "actions": [
+    {{ "id": "toggle", "key": "toggle", "label": "toggle", "mode": "background", "pause": "never" }},
+    {{ "id": "restart", "key": "restart", "label": "reload", "mode": "foreground", "pause": "never" }}
+  ]
+}}
+EOF
+  exit 0
+fi
+: > "{marker}"
+echo "should-never-run"
+exit 0
+"#,
+        marker = marker.display(),
+    );
+    fs::write(hw_dir.join("keymap"), script).unwrap();
+    fs::set_permissions(hw_dir.join("keymap"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Authorize `keymap` initially and probe the card into App.
+    write_context(&["keymap"]);
+    let initial_data = host::deployed_context_data_in_home(&tmp_home);
+    let initial_trusted = trusted_providers_with_overrides(initial_data.as_ref(), None);
+    assert_eq!(initial_trusted, vec!["keymap"]);
+
+    let mut snap = crate::doctor::build_bootstrap_snapshot();
+    snap.host = host::collect_report_with_trusted(&tmp_home, &initial_trusted);
+    let mut app = App::new(snap);
+    app.set_tab(Tab::Hardware);
+    assert_eq!(app.hardware_cards.len(), 1);
+    assert_eq!(app.hardware_cards[0].id, "keymap");
+    assert_eq!(app.snapshot.host.trusted_provider_ids, vec!["keymap"]);
+
+    // Mid-session revocation: overwrite context.json with empty hardware_providers.
+    write_context(&[]);
+
+    // Background action must be blocked by live re-resolution and NEVER run the script.
+    let mut jobs = Jobs::default();
+    handle_key(&mut app, KeyCode::Char(' '), KeyModifiers::NONE, &mut jobs);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.refreshing && Instant::now() < deadline {
+        jobs.poll(&mut app);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!app.refreshing);
+    assert!(app.pending_action.is_none());
+    assert!(!marker.exists(), "revoked background provider script must not execute");
+    let bg_msg = app.status_msg.as_deref().unwrap_or("");
+    assert!(
+        bg_msg.contains("blocked") && bg_msg.contains("allowlist"),
+        "expected revocation block message, got: {bg_msg:?}"
+    );
+
+    // Foreground action must also be blocked by live re-resolution without queuing PendingAction.
+    app.status_msg = None;
+    handle_key(&mut app, KeyCode::Char('R'), KeyModifiers::SHIFT, &mut jobs);
+    assert!(app.pending_action.is_none());
+    assert!(!marker.exists(), "revoked foreground provider script must not execute");
+    let fg_msg = app.status_msg.as_deref().unwrap_or("");
+    assert!(
+        fg_msg.contains("blocked") && fg_msg.contains("allowlist"),
+        "expected foreground revocation block message, got: {fg_msg:?}"
+    );
 
     let _ = fs::remove_dir_all(&tmp_home);
 }
