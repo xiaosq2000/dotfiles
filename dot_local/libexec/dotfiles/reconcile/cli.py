@@ -22,6 +22,7 @@ from .common import (
     save_state,
     xdg_dir,
 )
+from .handoff import reconcile_companions
 from .integrations import persisted_integrations_entry, reconcile_integrations
 from .secrets import reconcile_secrets
 from .skills import reconcile_skills
@@ -80,7 +81,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--domain",
         action="append",
-        choices=ALL_DOMAINS,
+        choices=(*ALL_DOMAINS, "companions"),
         help="Limit reconciliation to specific domain(s) (repeatable)",
     )
     parser.add_argument(
@@ -184,13 +185,13 @@ def _plan_domains(ctx: ReconcileContext, explicit_domains: list[str] | None) -> 
                 _merge_route_targets(allowed, targets)
     else:
         # sync, chezmoi, manual: full top-down convergence.
-        allowed = {d: None for d in ALL_DOMAINS}
+        allowed = {d: None for d in (*ALL_DOMAINS, "companions")}
 
     if explicit_domains:
         requested = set(explicit_domains)
         allowed = {d: sub for d, sub in allowed.items() if d in requested}
 
-    return [(d, allowed[d]) for d in ALL_DOMAINS if d in allowed]
+    return [(d, allowed[d]) for d in (*ALL_DOMAINS, "companions") if d in allowed]
 
 
 def _merge_domain_state_entry(
@@ -351,6 +352,34 @@ def main(argv: list[str] | None = None) -> int:
         domains_state: dict[str, Any] = state.setdefault("domains", {})
 
         for domain, sub_filter in plan:
+            if domain == "companions":
+                try:
+                    comp_outcomes = reconcile_companions(ctx)
+                except Exception as exc:  # pragma: no cover - defensive hook isolation
+                    comp_outcomes = [
+                        DomainOutcome(
+                            "companions",
+                            status="error",
+                            summary=str(exc),
+                            reason="unhandled_exception",
+                            retry_hint="Resolve the issue and run `dotfiles sync`",
+                            issues=[str(exc)],
+                        )
+                    ]
+                    ctx.warn(f"companions: {exc}")
+                outcomes.extend(comp_outcomes)
+                if not ctx.dry_run:
+                    active_comp_keys = {o.domain for o in comp_outcomes}
+                    for stale_key in [
+                        k
+                        for k in list(domains_state)
+                        if (k == "companions" or k.startswith("companion:")) and k not in active_comp_keys
+                    ]:
+                        domains_state.pop(stale_key, None)
+                    for comp_outcome in comp_outcomes:
+                        domains_state[comp_outcome.domain] = comp_outcome.to_state_entry()
+                continue
+
             prev_entry = domains_state.get(domain) if isinstance(domains_state.get(domain), dict) else None
             domain_crashed = False
             try:

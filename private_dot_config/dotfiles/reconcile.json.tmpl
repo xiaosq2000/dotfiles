@@ -328,6 +328,7 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
       "alma_always_on" (get $m "almaAlwaysOn" | default false)
       "tunnels" (get $m "tunnels" | default list)
       "vpns" (get $m "vpns" | default list)
+      "companions" (get $m "companions" | default list)
       "pixi" (get $m "pixi" | default dict)
       "secrets" (get . "secrets" | default dict)
       "selection" $selection

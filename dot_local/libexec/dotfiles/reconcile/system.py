@@ -9,11 +9,33 @@ import re
 import tempfile
 from typing import Any
 
-from .common import DomainOutcome, ReconcileContext, resolve_tool, run_cmd, sha256_bytes
+from .common import DomainOutcome, ReconcileContext, cmd_err, resolve_tool, run_cmd, sha256_bytes
 
 DEFAULT_MANIFEST_PATH = "/var/lib/dotfiles/managed-system-files"
+INITRAMFS_PREFIXES = (
+    "/etc/udev/rules.d/",
+    "/etc/modprobe.d/",
+    "/etc/dracut.conf.d/",
+    "/etc/initramfs-tools/",
+)
 UNIT_NAME_RE = re.compile(r"^/etc/systemd/system/[^/]+\.(service|socket|timer|path)$")
 DROPIN_FILE_RE = re.compile(r"^/etc/systemd/(?:system/[^/]+\.d|logind\.conf\.d)/[^/]+$")
+
+
+def _run_checked(
+    ctx: ReconcileContext,
+    cmd: list[str],
+    label: str,
+    issues: list[str],
+) -> bool:
+    r = run_cmd(cmd, env=ctx.env)
+    if r.returncode != 0:
+        detail = cmd_err(r)
+        msg = f"{label} failed: {detail}" if detail else f"{label} failed (exit {r.returncode})"
+        ctx.warn(f"system-files: {msg}")
+        issues.append(msg)
+        return False
+    return True
 
 
 def is_prune_path_allowed(path: str, allowed_prefixes: list[str]) -> bool:
@@ -68,11 +90,17 @@ def _collect_desired_system_files(
         if not root.is_dir():
             raise OSError(f"expected directory at {root}")
         for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error):
-            dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d != "__pycache__" and not (Path(dirpath) / d).is_symlink()
+            )
             for fname in sorted(filenames):
                 if fname.endswith((".pyc", ".pyo")):
                     continue
                 src = Path(dirpath) / fname
+                if src.is_symlink():
+                    continue
                 rel = src.relative_to(root).as_posix()
                 dst = f"/{rel}"
                 mode = 0o755 if (src.stat().st_mode & 0o100) else 0o644
@@ -80,22 +108,31 @@ def _collect_desired_system_files(
     return by_dst
 
 
-def _parse_manifest(text: str) -> tuple[list[str], str]:
+def _parse_manifest(text: str) -> tuple[list[str], str, str]:
     entries: list[str] = []
     logind_sha = ""
+    initramfs_sha = ""
     for raw in text.splitlines():
         line = raw.strip()
         if line.startswith("# logind-sha256:"):
             logind_sha = line.removeprefix("# logind-sha256:").strip()
+        elif line.startswith("# initramfs-sha256:"):
+            initramfs_sha = line.removeprefix("# initramfs-sha256:").strip()
         elif line and not line.startswith("#"):
             entries.append(line)
-    return entries, logind_sha
+    return entries, logind_sha, initramfs_sha
 
 
-def _build_manifest_text(desired_paths: list[str], logind_sha: str | None) -> str:
+def _build_manifest_text(
+    desired_paths: list[str],
+    logind_sha: str | None,
+    initramfs_sha: str | None = None,
+) -> str:
     lines = ["# Managed by dotfiles (chezmoi system/)"]
     if logind_sha:
         lines.append(f"# logind-sha256: {logind_sha}")
+    if initramfs_sha:
+        lines.append(f"# initramfs-sha256: {initramfs_sha}")
     lines.extend(desired_paths)
     return "\n".join(lines) + "\n"
 
@@ -159,19 +196,35 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
         if dst.startswith("/etc/systemd/logind.conf.d/")
     ]
     expected_logind_sha = sha256_bytes(",".join(logind_parts).encode("utf-8")) if logind_parts else ""
-    expected_manifest = _build_manifest_text(desired_paths, expected_logind_sha or None)
+    initramfs_parts = [
+        f"{dst}={sha256_bytes(by_dst[dst][0].read_bytes())}"
+        for dst in desired_paths
+        if dst.startswith(INITRAMFS_PREFIXES)
+    ]
+    expected_initramfs_sha = (
+        sha256_bytes(",".join(initramfs_parts).encode("utf-8")) if initramfs_parts else ""
+    )
+    expected_manifest = _build_manifest_text(
+        desired_paths,
+        expected_logind_sha or None,
+        expected_initramfs_sha or None,
+    )
 
     manifest_file = Path(manifest_path)
     manifest_needs_write = True
     manifest_entries: list[str] = []
     cur_logind_sha = ""
+    cur_initramfs_sha = ""
+    published_manifest_text: str | None = None
     if manifest_file.is_file():
         with contextlib.suppress(OSError):
             cur_text = manifest_file.read_text(encoding="utf-8")
             cur_mode = manifest_file.stat().st_mode & 0o777
-            if cur_text == expected_manifest and cur_mode == 0o644:
-                manifest_needs_write = False
-            manifest_entries, cur_logind_sha = _parse_manifest(cur_text)
+            if cur_mode == 0o644:
+                published_manifest_text = cur_text
+                if cur_text == expected_manifest:
+                    manifest_needs_write = False
+            manifest_entries, cur_logind_sha, cur_initramfs_sha = _parse_manifest(cur_text)
 
     if manifest_entries and not any((source_dir / "system").iterdir()):
         msg = f"system-files: {source_dir / 'system'} is empty while manifest has {len(manifest_entries)} entry(ies); refusing to prune"
@@ -188,7 +241,7 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
     logind_conf = cur_logind_sha != expected_logind_sha
     udev = False
     modprobe = False
-    initramfs = False
+    initramfs = cur_initramfs_sha != expected_initramfs_sha
     keyd = False
     logid = False
     nm_conf = False
@@ -232,11 +285,9 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
                 nm_conf = True
             if dst.startswith("/etc/udev/rules.d/"):
                 udev = True
-                initramfs = True
             if dst.startswith("/etc/modprobe.d/"):
                 modprobe = True
-                initramfs = True
-            if dst.startswith("/etc/dracut.conf.d/"):
+            if dst.startswith(INITRAMFS_PREFIXES):
                 initramfs = True
             if dst.startswith("/etc/keyd/"):
                 keyd = True
@@ -292,11 +343,9 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
             nm_conf = True
         if old.startswith("/etc/udev/rules.d/"):
             udev = True
-            initramfs = True
         if old.startswith("/etc/modprobe.d/"):
             modprobe = True
-            initramfs = True
-        if old.startswith("/etc/dracut.conf.d/"):
+        if old.startswith(INITRAMFS_PREFIXES):
             initramfs = True
         if old.startswith("/etc/keyd/"):
             keyd = True
@@ -311,7 +360,7 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
         if logical_old == "/usr/share/dotfiles/openconnect-keepalive.c":
             oc_keepalive_prune = True
 
-    if logind_conf:
+    if logind_conf or initramfs:
         manifest_needs_write = True
 
     selection = ctx.config.get("selection") or {}
@@ -338,7 +387,7 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
             if pkg_id == "openssh-server" and has_desired_sshd:
                 sshd_activate = True
 
-    if not (files_to_install or prune_files or missing_pkgs or manifest_needs_write or oc_keepalive_build or oc_keepalive_prune):
+    if not (files_to_install or prune_files or missing_pkgs or manifest_needs_write or oc_keepalive_build or oc_keepalive_prune or initramfs):
         return DomainOutcome("system", status="ok", summary="up to date")
 
     skip_env = ctx.no_sudo or ctx.env.get("DOTFILES_SKIP_SYSTEM") == "1"
@@ -357,6 +406,8 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
             pending_desc.append("build /usr/lib/dotfiles/libopenconnect-keepalive.so")
         if oc_keepalive_prune:
             pending_desc.append("remove /usr/lib/dotfiles/libopenconnect-keepalive.so")
+        if initramfs and not (ctx.no_initramfs or ctx.env.get("DOTFILES_SKIP_INITRAMFS") == "1"):
+            pending_desc.append("rebuild initramfs")
         if manifest_needs_write:
             pending_desc.append(f"manifest {manifest_path}")
         if ctx.dry_run:
@@ -385,18 +436,54 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
             ctx.warn(msg)
             return DomainOutcome("system", status="error", summary=msg, issues=[msg])
 
-    if logind_conf:
-        pending_paths = sorted(set(manifest_entries) | set(desired_paths))
-        pending_manifest = _build_manifest_text(pending_paths, "pending")
-        if not _publish_manifest(ctx, sudo, manifest_path, pending_manifest):
-            return DomainOutcome("system", status="error", summary="failed to write pending logind manifest", issues=["manifest publish failed"])
+    if initramfs:
+        if cur_initramfs_sha and cur_initramfs_sha != expected_initramfs_sha:
+            pre_initramfs_sha = cur_initramfs_sha
+        else:
+            pre_initramfs_sha = "pending"
+    else:
+        pre_initramfs_sha = expected_initramfs_sha
+
+    pre_mutate_initramfs = initramfs and cur_initramfs_sha == expected_initramfs_sha
+    if logind_conf or pre_mutate_initramfs:
+        # Never pre-claim brand-new un-installed paths before `install` succeeds.
+        pending_paths = sorted(set(manifest_entries))
+        pending_logind = "pending" if logind_conf else (cur_logind_sha or None)
+        pending_manifest = _build_manifest_text(
+            pending_paths,
+            pending_logind,
+            pre_initramfs_sha or None,
+        )
+        if published_manifest_text != pending_manifest:
+            if not _publish_manifest(ctx, sudo, manifest_path, pending_manifest):
+                return DomainOutcome(
+                    "system",
+                    status="error",
+                    summary="failed to write pre-mutation pending manifest",
+                    issues=["manifest publish failed"],
+                )
+            published_manifest_text = pending_manifest
+
+    installed_paths: set[str] = set()
+    pruned_paths: set[str] = set()
 
     for src, dst, mode in files_to_install:
         r = run_cmd([sudo, "-n", "install", "-D", "-o", "root", "-g", "root", "-m", f"{mode:o}", str(src), dst], env=ctx.env)
         if r.returncode != 0:
-            msg = f"system-files: failed to install {dst}: {r.stderr.strip()}"
+            msg = f"system-files: failed to install {dst}: {cmd_err(r)}"
             ctx.warn(msg)
+            if installed_paths:
+                partial_paths = sorted((set(manifest_entries) - pruned_paths) | installed_paths)
+                partial_logind = "pending" if logind_conf else (cur_logind_sha or None)
+                partial_manifest = _build_manifest_text(
+                    partial_paths,
+                    partial_logind,
+                    pre_initramfs_sha or None,
+                )
+                if published_manifest_text != partial_manifest:
+                    _publish_manifest(ctx, sudo, manifest_path, partial_manifest)
             return DomainOutcome("system", status="error", summary=msg, actions=actions, issues=[msg])
+        installed_paths.add(dst)
         actions.append(f"installed {dst}")
         ctx.log(f"system-files: installed {dst}")
 
@@ -405,16 +492,47 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
         if p_pol.exists() or p_pol.is_symlink():
             r = run_cmd([sudo, "-n", "rm", "-f", old], env=ctx.env)
             if r.returncode != 0:
-                return DomainOutcome("system", status="error", summary=f"failed to remove {old}", issues=[r.stderr.strip()])
+                partial_paths = sorted((set(manifest_entries) - pruned_paths) | installed_paths)
+                partial_logind = "pending" if logind_conf else (cur_logind_sha or None)
+                partial_manifest = _build_manifest_text(
+                    partial_paths,
+                    partial_logind,
+                    pre_initramfs_sha or None,
+                )
+                if published_manifest_text != partial_manifest:
+                    _publish_manifest(ctx, sudo, manifest_path, partial_manifest)
+                return DomainOutcome("system", status="error", summary=f"failed to remove {old}", actions=actions, issues=[cmd_err(r)])
+            pruned_paths.add(old)
             actions.append(f"removed {old}")
             ctx.log(f"system-files: removed {old}")
 
-    for unit in disable_units:
-        run_cmd([sudo, "-n", "systemctl", "disable", "--now", unit], env=ctx.env)
+    systemctl = resolve_tool("systemctl", ctx.env, ctx.home)
+    failed_disable_units: set[str] = set()
+    if disable_units:
+        if systemctl:
+            for unit in disable_units:
+                if not _run_checked(
+                    ctx,
+                    [sudo, "-n", "systemctl", "disable", "--now", unit],
+                    f"systemctl disable --now {unit}",
+                    issues,
+                ):
+                    failed_disable_units.add(unit)
+        else:
+            for unit in disable_units:
+                msg = f"systemctl not found; refusing to unlink {unit} without disabling it"
+                ctx.warn(f"system-files: {msg}")
+                issues.append(msg)
+                failed_disable_units.add(unit)
 
+    skipped_prune_paths: set[str] = set()
     for old in prune_other:
         p_old = _probe(old)
         if not (p_old.exists() or p_old.is_symlink()):
+            continue
+        if UNIT_NAME_RE.match(old) and Path(old).name in failed_disable_units:
+            ctx.warn(f"system-files: skipping unlink of {old} because systemctl disable --now failed")
+            skipped_prune_paths.add(old)
             continue
         if old == "/usr/bin/openconnect":
             dpkg = resolve_tool("dpkg-query", ctx.env, ctx.home)
@@ -429,13 +547,44 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
                 continue
         r = run_cmd([sudo, "-n", "rm", "-f", old], env=ctx.env)
         if r.returncode != 0:
-            return DomainOutcome("system", status="error", summary=f"failed to remove {old}", issues=[r.stderr.strip()])
+            partial_paths = sorted((set(manifest_entries) - pruned_paths) | installed_paths)
+            partial_logind = "pending" if logind_conf else (cur_logind_sha or None)
+            partial_manifest = _build_manifest_text(
+                partial_paths,
+                partial_logind,
+                pre_initramfs_sha or None,
+            )
+            if published_manifest_text != partial_manifest:
+                _publish_manifest(ctx, sudo, manifest_path, partial_manifest)
+            return DomainOutcome("system", status="error", summary=f"failed to remove {old}", actions=actions, issues=[cmd_err(r)])
+        pruned_paths.add(old)
         actions.append(f"removed {old}")
         ctx.log(f"system-files: removed {old}")
 
     for ddir in sorted(dropin_dirs):
         if _probe(ddir).is_dir():
             run_cmd([sudo, "-n", "rmdir", "--ignore-fail-on-non-empty", ddir], env=ctx.env)
+
+    manifest_paths = sorted(set(desired_paths) | skipped_prune_paths)
+    final_expected_manifest = _build_manifest_text(
+        manifest_paths,
+        expected_logind_sha or None,
+        expected_initramfs_sha or None,
+    )
+
+    # All file installs & prunes have succeeded: record the actually-installed manifest
+    # with pending logind/initramfs hashes before activations so any reload crash recovers cleanly.
+    if logind_conf or installed_paths or pruned_paths or skipped_prune_paths:
+        pre_act_logind = "pending" if logind_conf else (cur_logind_sha or None)
+        pre_act_manifest = _build_manifest_text(
+            manifest_paths,
+            pre_act_logind,
+            pre_initramfs_sha or None,
+        )
+        if published_manifest_text != pre_act_manifest:
+            if not _publish_manifest(ctx, sudo, manifest_path, pre_act_manifest):
+                return DomainOutcome("system", status="error", summary="failed to write pre-activation manifest", actions=actions, issues=["manifest publish failed"])
+            published_manifest_text = pre_act_manifest
 
     if oc_keepalive_build:
         cc = resolve_tool("cc", ctx.env, ctx.home)
@@ -466,7 +615,6 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
         run_cmd([sudo, "-n", "rmdir", "--ignore-fail-on-non-empty", "/usr/lib/dotfiles"], env=ctx.env)
         actions.append("removed /usr/lib/dotfiles/libopenconnect-keepalive.so")
 
-    systemctl = resolve_tool("systemctl", ctx.env, ctx.home)
     if systemd_reload and systemctl:
         r = run_cmd([sudo, "-n", "systemctl", "daemon-reload"], env=ctx.env)
         if r.returncode != 0:
@@ -482,30 +630,39 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
             actions.append("reloaded systemd-logind")
             ctx.log("system-files: reloaded systemd-logind configuration")
 
-    if manifest_needs_write:
-        if not _publish_manifest(ctx, sudo, manifest_path, expected_manifest):
-            return DomainOutcome("system", status="error", summary=f"failed to update {manifest_path}", issues=["manifest update failed"])
-        actions.append(f"updated {manifest_path}")
-        ctx.log(f"system-files: updated {manifest_path}")
+    # Publish logind-converged manifest while retaining pre_initramfs_sha until initramfs succeeds.
+    pre_initramfs_manifest = _build_manifest_text(
+        manifest_paths,
+        expected_logind_sha or None,
+        pre_initramfs_sha or None,
+    )
+    if published_manifest_text != pre_initramfs_manifest:
+        if not _publish_manifest(ctx, sudo, manifest_path, pre_initramfs_manifest):
+            return DomainOutcome("system", status="error", summary=f"failed to update {manifest_path}", actions=actions, issues=["manifest update failed"])
+        published_manifest_text = pre_initramfs_manifest
+        if not initramfs:
+            actions.append(f"updated {manifest_path}")
+            ctx.log(f"system-files: updated {manifest_path}")
 
     if systemctl:
         for unit in units:
-            run_cmd([sudo, "-n", "systemctl", "enable", unit], env=ctx.env)
+            _run_checked(ctx, [sudo, "-n", "systemctl", "enable", unit], f"systemctl enable {unit}", issues)
         for timer in timers:
-            run_cmd([sudo, "-n", "systemctl", "start", timer], env=ctx.env)
+            _run_checked(ctx, [sudo, "-n", "systemctl", "start", timer], f"systemctl start {timer}", issues)
 
     for sf in sysctl_files:
-        run_cmd([sudo, "-n", "sysctl", "-p", sf], env=ctx.env)
-        actions.append(f"applied sysctl {sf}")
+        if _run_checked(ctx, [sudo, "-n", "sysctl", "-p", sf], f"sysctl -p {sf}", issues):
+            actions.append(f"applied sysctl {sf}")
 
     if nm_conf and systemctl:
         nmcli = resolve_tool("nmcli", ctx.env, ctx.home)
         if nmcli and run_cmd([systemctl, "is-active", "--quiet", "NetworkManager.service"], env=ctx.env).returncode == 0:
-            run_cmd([sudo, "-n", "nmcli", "general", "reload", "conf"], env=ctx.env)
-            actions.append("reloaded NetworkManager")
+            if _run_checked(ctx, [sudo, "-n", "nmcli", "general", "reload", "conf"], "nmcli general reload conf", issues):
+                actions.append("reloaded NetworkManager")
 
     if udev:
-        run_cmd([sudo, "-n", "udevadm", "control", "--reload"], env=ctx.env)
+        if _run_checked(ctx, [sudo, "-n", "udevadm", "control", "--reload"], "udevadm control --reload", issues):
+            actions.append("reloaded udev rules")
     if modprobe:
         ctx.log("system-files: module options take effect when the module next loads")
 
@@ -545,11 +702,20 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
                     actions.append(f"installed package {pkg_id}")
                     ctx.log(f"system-files: installed system package '{pkg_id}'")
                     if unit_name and systemctl:
-                        run_cmd([sudo, "-n", "systemctl", "enable", "--now", unit_name], env=ctx.env)
-                        if unit_name == "keyd.service":
+                        if _run_checked(
+                            ctx,
+                            [sudo, "-n", "systemctl", "enable", "--now", unit_name],
+                            f"systemctl enable --now {unit_name}",
+                            issues,
+                        ) and unit_name == "keyd.service":
                             keyd_bin = resolve_tool("keyd.rvaiya", ctx.env, ctx.home) or resolve_tool("keyd", ctx.env, ctx.home)
                             if keyd_bin and run_cmd([systemctl, "is-active", "--quiet", "keyd.service"], env=ctx.env).returncode == 0:
-                                run_cmd([sudo, "-n", Path(keyd_bin).name, "reload"], env=ctx.env)
+                                _run_checked(
+                                    ctx,
+                                    [sudo, "-n", Path(keyd_bin).name, "reload"],
+                                    f"{Path(keyd_bin).name} reload",
+                                    issues,
+                                )
                 else:
                     msg = f"failed to install system package '{pkg_id}'"
                     ctx.warn(f"system-files: warning: {msg}")
@@ -559,69 +725,175 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
         keyd_bin = resolve_tool("keyd.rvaiya", ctx.env, ctx.home) or resolve_tool("keyd", ctx.env, ctx.home)
         if keyd_bin:
             if run_cmd([systemctl, "is-active", "--quiet", "keyd.service"], env=ctx.env).returncode == 0:
-                run_cmd([sudo, "-n", Path(keyd_bin).name, "reload"], env=ctx.env)
-                actions.append("reloaded keyd")
+                if _run_checked(
+                    ctx,
+                    [sudo, "-n", Path(keyd_bin).name, "reload"],
+                    f"{Path(keyd_bin).name} reload",
+                    issues,
+                ):
+                    actions.append("reloaded keyd")
             else:
                 ctx.log("system-files: keyd is installed but inactive; run 'dotfiles hardware keymap on' to activate")
 
     if logid and systemctl:
         if run_cmd([systemctl, "is-active", "--quiet", "logid.service"], env=ctx.env).returncode == 0:
-            run_cmd([sudo, "-n", "systemctl", "restart", "logid.service"], env=ctx.env)
-            actions.append("restarted logid")
+            if _run_checked(
+                ctx,
+                [sudo, "-n", "systemctl", "restart", "logid.service"],
+                "systemctl restart logid.service",
+                issues,
+            ):
+                actions.append("restarted logid")
 
     if sshd_retire and systemctl:
-        run_cmd([sudo, "-n", "systemctl", "daemon-reload"], env=ctx.env)
-        for u in ("ssh.socket", "sshd.socket", "ssh.service", "sshd.service"):
-            if (
-                run_cmd([systemctl, "is-active", "--quiet", u], env=ctx.env).returncode == 0
-                or run_cmd([systemctl, "is-enabled", "--quiet", u], env=ctx.env).returncode == 0
-            ):
-                run_cmd([sudo, "-n", "systemctl", "disable", "--now", u], env=ctx.env)
-        actions.append("disabled retired ssh listener")
+        if _run_checked(ctx, [sudo, "-n", "systemctl", "daemon-reload"], "systemctl daemon-reload", issues):
+            retire_ok = True
+            for u in ("ssh.socket", "sshd.socket", "ssh.service", "sshd.service"):
+                if (
+                    run_cmd([systemctl, "is-active", "--quiet", u], env=ctx.env).returncode == 0
+                    or run_cmd([systemctl, "is-enabled", "--quiet", u], env=ctx.env).returncode == 0
+                ):
+                    if not _run_checked(
+                        ctx,
+                        [sudo, "-n", "systemctl", "disable", "--now", u],
+                        f"systemctl disable --now {u}",
+                        issues,
+                    ):
+                        retire_ok = False
+            if retire_ok:
+                actions.append("disabled retired ssh listener")
 
     if sshd_activate and systemctl:
         sshd_bin = _resolve_trusted_sshd(ctx, test_root_prefix)
         if sshd_bin:
             r_test = run_cmd([sudo, "-n", sshd_bin, "-t"], env=ctx.env)
             if r_test.returncode != 0:
-                return DomainOutcome("system", status="error", summary="sshd -t validation failed", issues=[r_test.stderr.strip()])
-            run_cmd([sudo, "-n", "systemctl", "daemon-reload"], env=ctx.env)
-            for sock_u, svc_u in (("ssh.socket", "ssh.service"), ("sshd.socket", "sshd.service")):
-                lu = run_cmd([systemctl, "list-unit-files", sock_u], env=ctx.env)
-                if any(line.startswith(sock_u) for line in lu.stdout.splitlines()):
-                    if run_cmd([systemctl, "is-active", "--quiet", svc_u], env=ctx.env).returncode == 0:
-                        run_cmd([sudo, "-n", "systemctl", "stop", svc_u], env=ctx.env)
-                    run_cmd([sudo, "-n", "systemctl", "enable", "--now", sock_u], env=ctx.env)
-                    run_cmd([sudo, "-n", "systemctl", "restart", sock_u], env=ctx.env)
-                    actions.append(f"reloaded {sock_u}")
-                    break
-            else:
-                for svc_u in ("ssh.service", "sshd.service"):
-                    lu = run_cmd([systemctl, "list-unit-files", svc_u], env=ctx.env)
-                    if any(line.startswith(svc_u) for line in lu.stdout.splitlines()):
-                        run_cmd([sudo, "-n", "systemctl", "enable", "--now", svc_u], env=ctx.env)
-                        run_cmd([sudo, "-n", "systemctl", "reload-or-restart", svc_u], env=ctx.env)
-                        actions.append(f"reloaded {svc_u}")
+                return DomainOutcome("system", status="error", summary="sshd -t validation failed", actions=actions, issues=[*issues, cmd_err(r_test) or "sshd -t failed"])
+            if _run_checked(ctx, [sudo, "-n", "systemctl", "daemon-reload"], "systemctl daemon-reload", issues):
+                for sock_u, svc_u in (("ssh.socket", "ssh.service"), ("sshd.socket", "sshd.service")):
+                    lu = run_cmd([systemctl, "list-unit-files", sock_u], env=ctx.env)
+                    if any(line.startswith(sock_u) for line in lu.stdout.splitlines()):
+                        ok_sock = True
+                        if run_cmd([systemctl, "is-active", "--quiet", svc_u], env=ctx.env).returncode == 0:
+                            ok_sock = _run_checked(
+                                ctx,
+                                [sudo, "-n", "systemctl", "stop", svc_u],
+                                f"systemctl stop {svc_u}",
+                                issues,
+                            )
+                        if ok_sock:
+                            ok_sock = _run_checked(
+                                ctx,
+                                [sudo, "-n", "systemctl", "enable", "--now", sock_u],
+                                f"systemctl enable --now {sock_u}",
+                                issues,
+                            )
+                        if ok_sock:
+                            ok_sock = _run_checked(
+                                ctx,
+                                [sudo, "-n", "systemctl", "restart", sock_u],
+                                f"systemctl restart {sock_u}",
+                                issues,
+                            )
+                        if ok_sock:
+                            actions.append(f"reloaded {sock_u}")
                         break
+                else:
+                    for svc_u in ("ssh.service", "sshd.service"):
+                        lu = run_cmd([systemctl, "list-unit-files", svc_u], env=ctx.env)
+                        if any(line.startswith(svc_u) for line in lu.stdout.splitlines()):
+                            ok_svc = _run_checked(
+                                ctx,
+                                [sudo, "-n", "systemctl", "enable", "--now", svc_u],
+                                f"systemctl enable --now {svc_u}",
+                                issues,
+                            )
+                            if ok_svc:
+                                ok_svc = _run_checked(
+                                    ctx,
+                                    [sudo, "-n", "systemctl", "reload-or-restart", svc_u],
+                                    f"systemctl reload-or-restart {svc_u}",
+                                    issues,
+                                )
+                            if ok_svc:
+                                actions.append(f"reloaded {svc_u}")
+                            break
 
+    initramfs_deferred: tuple[str, str, str] | None = None
     if initramfs:
         if ctx.no_initramfs or ctx.env.get("DOTFILES_SKIP_INITRAMFS") == "1":
             ctx.warn("system-files: skipped initramfs rebuild (--no-initramfs); run 'sudo update-initramfs -u -k all' when ready")
+            initramfs_deferred = (
+                "initramfs_skipped",
+                "initramfs rebuild skipped (--no-initramfs)",
+                "Run `dotfiles sync` (without `--no-initramfs`) to rebuild initramfs",
+            )
         elif resolve_tool("update-initramfs", ctx.env, ctx.home):
             ctx.log("system-files: rebuilding initramfs via update-initramfs -u -k all")
             r = run_cmd([sudo, "-n", "update-initramfs", "-u", "-k", "all"], env=ctx.env)
             if r.returncode != 0:
-                return DomainOutcome("system", status="error", summary="initramfs rebuild failed", issues=[r.stderr.strip()])
+                return DomainOutcome(
+                    "system",
+                    status="error",
+                    summary="initramfs rebuild failed",
+                    actions=actions,
+                    issues=[*issues, cmd_err(r) or f"update-initramfs failed (exit {r.returncode})"],
+                )
             actions.append("rebuilt initramfs")
+            if published_manifest_text != final_expected_manifest:
+                if not _publish_manifest(ctx, sudo, manifest_path, final_expected_manifest):
+                    return DomainOutcome(
+                        "system",
+                        status="error",
+                        summary=f"failed to update {manifest_path}",
+                        actions=actions,
+                        issues=[*issues, "manifest update failed"],
+                    )
+                published_manifest_text = final_expected_manifest
+                actions.append(f"updated {manifest_path}")
+                ctx.log(f"system-files: updated {manifest_path}")
         elif resolve_tool("dracut", ctx.env, ctx.home):
             ctx.log("system-files: rebuilding initramfs via dracut --regenerate-all --force")
             r = run_cmd([sudo, "-n", "dracut", "--regenerate-all", "--force"], env=ctx.env)
             if r.returncode != 0:
-                return DomainOutcome("system", status="error", summary="dracut initramfs rebuild failed", issues=[r.stderr.strip()])
+                return DomainOutcome(
+                    "system",
+                    status="error",
+                    summary="dracut initramfs rebuild failed",
+                    actions=actions,
+                    issues=[*issues, cmd_err(r) or f"dracut failed (exit {r.returncode})"],
+                )
             actions.append("rebuilt initramfs")
+            if published_manifest_text != final_expected_manifest:
+                if not _publish_manifest(ctx, sudo, manifest_path, final_expected_manifest):
+                    return DomainOutcome(
+                        "system",
+                        status="error",
+                        summary=f"failed to update {manifest_path}",
+                        actions=actions,
+                        issues=[*issues, "manifest update failed"],
+                    )
+                published_manifest_text = final_expected_manifest
+                actions.append(f"updated {manifest_path}")
+                ctx.log(f"system-files: updated {manifest_path}")
         else:
             ctx.warn("system-files: warning: no initramfs tool (update-initramfs/dracut) found")
+            initramfs_deferred = (
+                "initramfs_tool_missing",
+                "no initramfs tool (update-initramfs/dracut) found",
+                "Rebuild initramfs manually or install update-initramfs/dracut and run `dotfiles sync`",
+            )
 
     if issues:
         return DomainOutcome("system", status="error", summary=f"{len(issues)} system error(s)", actions=actions, issues=issues)
+    if initramfs_deferred is not None:
+        reason, summary, hint = initramfs_deferred
+        return DomainOutcome(
+            "system",
+            status="deferred",
+            summary=summary,
+            reason=reason,
+            retry_hint=hint,
+            actions=actions,
+        )
     return DomainOutcome("system", status="ok", summary=", ".join(actions) if actions else "up to date", actions=actions)

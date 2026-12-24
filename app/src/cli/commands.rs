@@ -1825,4 +1825,52 @@ mod tests {
 
         let _ = fs::remove_dir_all(&home);
     }
+
+    #[test]
+    fn sync_summary_renders_pending_companion_cleanly_without_reconcile_jargon() {
+        let mut domains = BTreeMap::new();
+        domains.insert("toolchain".into(), dom("ok", "up to date", None, None));
+        domains.insert(
+            "companion:example-net".into(),
+            dom(
+                "deferred",
+                "companion 'example-net' not installed",
+                Some("companion_not_installed"),
+                Some("Install companion 'example-net' and run `dotfiles sync`"),
+            ),
+        );
+        domains.insert(
+            "companion:alpha-sync".into(),
+            dom(
+                "deferred",
+                "companion 'alpha-sync' not installed",
+                Some("companion_not_installed"),
+                Some("Install companion 'alpha-sync' and run `dotfiles sync`"),
+            ),
+        );
+
+        let res = build_sync_summary(
+            &ReconcileLedger::Loaded(domains),
+            false,
+            &SystemSyncOutcome::SkippedClean,
+            None,
+            "0.7s",
+        );
+        assert!(!res.converged);
+        assert!(res.is_warning && !res.is_error);
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.headline, "~ verified · 2 pending");
+        assert_eq!(res.lines.len(), 2, "{:?}", res.lines);
+        assert_eq!(
+            res.lines[0].text,
+            "Pending · Companion (alpha-sync): companion 'alpha-sync' not installed — Install companion 'alpha-sync' and run `dotfiles sync`"
+        );
+        assert_eq!(
+            res.lines[1].text,
+            "Pending · Companion (example-net): companion 'example-net' not installed — Install companion 'example-net' and run `dotfiles sync`"
+        );
+        for line in &res.lines {
+            assert!(!line.text.to_ascii_lowercase().contains("reconcil"));
+        }
+    }
 }

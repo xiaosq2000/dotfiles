@@ -920,7 +920,13 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                 && sys.missing_packages.is_empty()
                 && sys.prune_files.is_empty()
             {
-                format!("/ {} files ok", sys.managed_files)
+                if sys.needs_initramfs {
+                    "/ initramfs pending".to_string()
+                } else if sys.manifest_needs_update {
+                    "/ manifest pending".to_string()
+                } else {
+                    format!("/ {} files ok", sys.managed_files)
+                }
             } else {
                 let n =
                     sys.drifted_files.len() + sys.prune_files.len() + sys.missing_packages.len();
@@ -1199,12 +1205,12 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                 }
 
                 let mut rendered_domain_keys: Vec<&str> = Vec::new();
-                let mut not_selected_areas: Vec<&str> = Vec::new();
+                let mut not_selected_areas: Vec<String> = Vec::new();
                 for (name, dom) in crate::model::ordered_domain_entries(&rec.domains) {
                     let state = crate::model::project_domain_state(dom);
                     let area = crate::model::domain_display_name(name);
                     if state == crate::model::SetupState::NotSelected {
-                        not_selected_areas.push(area);
+                        not_selected_areas.push(area.into_owned());
                         continue;
                     }
                     let (icon, col) = match state {

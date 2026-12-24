@@ -2074,3 +2074,86 @@ fn safety_drift_renders_five_state_setup_and_upgrade_pending_without_reconcile_j
         "{ready_rendered}"
     );
 }
+
+#[test]
+fn safety_drift_renders_companion_domain_and_pending_initramfs_cleanly() {
+    use crate::model::ReconcileDomainSummary;
+    use crate::tui::app::{App, SafetySection, Tab};
+
+    let mut snap = crate::doctor::build_bootstrap_snapshot();
+    snap.report.status = "warn".into();
+    snap.report.checks.chezmoi.status = "ok".into();
+    snap.report.checks.system.status = "warn".into();
+    snap.report.checks.system.skipped = false;
+    snap.report.checks.system.managed_files = 3;
+    snap.report.checks.system.manifest_needs_update = true;
+    snap.report.checks.system.needs_initramfs = true;
+    snap.report.checks.system.issues = vec![
+        "initramfs rebuild pending (run `dotfiles sync`)".into(),
+    ];
+    snap.report.checks.reconcile.status = "warn".into();
+    snap.report.checks.reconcile.state_present = true;
+    snap.report.checks.reconcile.deferred_domains = vec!["companion:example-net".into()];
+    snap.report.checks.reconcile.issues = vec![
+        "companion:example-net: companion 'example-net' not installed (Install companion 'example-net' and run `dotfiles sync`)".into(),
+    ];
+    snap.report.checks.reconcile.domains.insert(
+        "toolchain".into(),
+        ReconcileDomainSummary {
+            status: "ok".into(),
+            summary: "up to date".into(),
+            reason: None,
+            retry_hint: None,
+            issues: vec![],
+        },
+    );
+    snap.report.checks.reconcile.domains.insert(
+        "companion:example-net".into(),
+        ReconcileDomainSummary {
+            status: "deferred".into(),
+            summary: "companion 'example-net' not installed".into(),
+            reason: Some("companion_not_installed".into()),
+            retry_hint: Some("Install companion 'example-net' and run `dotfiles sync`".into()),
+            issues: vec![],
+        },
+    );
+
+    let mut app = App::new(snap);
+    app.set_tab(Tab::Safety);
+    app.safety_idx = SafetySection::ALL
+        .iter()
+        .position(|s| *s == SafetySection::Drift)
+        .unwrap();
+    let rendered = screen(&mut app).join("\n");
+
+    assert!(rendered.contains("Setup & Sync"), "{rendered}");
+    assert!(rendered.contains("1 pending"), "{rendered}");
+    assert!(rendered.contains("/ initramfs pending"), "{rendered}");
+    assert!(
+        rendered.contains("Companion (example-net)")
+            && rendered.contains("Pending")
+            && rendered.contains("companion 'example-net' not installed")
+            && rendered.contains("Install companion 'example-net' and run `dotfiles sync`"),
+        "companion domain must render cleanly in Safety -> Drift:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("companion:example-net"),
+        "raw companion domain key should not leak into rendered TUI:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Initramfs") && rendered.contains("rebuild queued"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("initramfs rebuild pending (run `dotfiles sync`)"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("All selected setup tasks are ready."),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.to_ascii_lowercase().contains("reconcil"),
+        "companion & initramfs safety drift view leaked reconcile jargon:\n{rendered}"
+    );
+}
