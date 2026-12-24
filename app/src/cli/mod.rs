@@ -122,6 +122,17 @@ enum Commands {
         shell: CompletionShell,
     },
 
+    #[command(name = "__companion", hide = true)]
+    Companion {
+        id: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        no_sudo: bool,
+        #[arg(long)]
+        no_externals: bool,
+    },
+
     /// Internal helper used by dynamic shell completions
     #[command(name = "__complete", hide = true)]
     InternalComplete {
@@ -439,6 +450,11 @@ pub fn run() -> anyhow::Result<i32> {
             Ok(0)
         }
         Some(Commands::InternalComplete { kind }) => commands::cmd_complete(&kind),
+        Some(Commands::Companion { id, dry_run, no_sudo, no_externals }) => {
+            let outcome = crate::provider_exec::companion(&id, dry_run, no_sudo, no_externals);
+            println!("{outcome}");
+            Ok(0)
+        }
     }
 }
 

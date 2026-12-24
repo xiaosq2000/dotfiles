@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -208,13 +209,13 @@ def _run_skills_subcommand(argv: list[str]) -> int:
     args = _build_skills_parser().parse_args(argv)
     env = {**build_env(), "DOTFILES_RECONCILE_ACTIVE": "1"}
     home = Path(env.get("HOME") or Path.home())
-    try:
-        cfg = load_config(xdg_dir(env, "XDG_CONFIG_HOME", ".config", home), required=False)
-    except ConfigError as exc:
-        print(f"dotfiles-reconcile: {exc}", file=sys.stderr, flush=True)
-        return 1
-    ctx = _make_context(env, cfg, "skills-cli", dry_run=args.dry_run, verbose=args.verbose, prune=args.prune)
-    with node_lock(env, nonblocking=False):
+    with nullcontext() if args.dry_run else node_lock(env, nonblocking=False):
+        try:
+            cfg = load_config(xdg_dir(env, "XDG_CONFIG_HOME", ".config", home), required=False)
+        except ConfigError as exc:
+            print(f"dotfiles-reconcile: {exc}", file=sys.stderr, flush=True)
+            return 1
+        ctx = _make_context(env, cfg, "skills-cli", dry_run=args.dry_run, verbose=args.verbose, prune=args.prune)
         outcome = reconcile_skills(ctx)
     return 0 if outcome.status != "error" else 1
 
@@ -239,49 +240,48 @@ def main(argv: list[str] | None = None) -> int:
     env = {**build_env(), "DOTFILES_RECONCILE_ACTIVE": "1"}
     home = Path(env.get("HOME") or Path.home())
     fail_open = trigger in HOOK_TRIGGERS
-    try:
-        cfg = load_config(
-            xdg_dir(env, "XDG_CONFIG_HOME", ".config", home),
-            Path(args.config) if args.config else None,
-            required=True,
-        )
-    except ConfigError as exc:
-        if args.json:
-            print(json.dumps({"status": "error", "trigger": trigger, "domains": {}, "actions": [], "error": str(exc)}, indent=2))
-        elif not args.quiet:
-            print(f"dotfiles-reconcile: {exc}", file=sys.stderr, flush=True)
-        return 0 if fail_open else 1
-
-    tools = _parse_tools(args.tool)
-    ctx = _make_context(
-        env,
-        cfg,
-        trigger,
-        dry_run=args.dry_run,
-        quiet=args.quiet or args.json,
-        verbose=args.verbose,
-        no_sudo=args.no_sudo,
-        no_initramfs=args.no_initramfs,
-        no_externals=args.no_externals,
-        prune=args.prune,
-        tool=tools[0] if len(tools) == 1 else None,
-        tools=tools,
-        layers={p.strip().lower() for p in (args.layers or "").split(",") if p.strip()},
-    )
-
-    plan = _plan_domains(ctx, args.domain)
-    if not plan:
-        if args.json:
-            _emit_empty_json(trigger)
-        return 0
-
-    outcomes: list[DomainOutcome] = []
-
-    with node_lock(env, nonblocking=fail_open) as acquired:
+    lock = nullcontext(True) if args.dry_run else node_lock(env, nonblocking=fail_open)
+    with lock as acquired:
         if not acquired:
             if args.json:
                 _emit_empty_json(trigger)
             return 0
+        try:
+            cfg = load_config(
+                xdg_dir(env, "XDG_CONFIG_HOME", ".config", home),
+                Path(args.config) if args.config else None,
+                required=True,
+            )
+        except ConfigError as exc:
+            if args.json:
+                print(json.dumps({"status": "error", "trigger": trigger, "domains": {}, "actions": [], "error": str(exc)}, indent=2))
+            elif not args.quiet:
+                print(f"dotfiles-reconcile: {exc}", file=sys.stderr, flush=True)
+            return 0 if fail_open else 1
+
+        tools = _parse_tools(args.tool)
+        ctx = _make_context(
+            env,
+            cfg,
+            trigger,
+            dry_run=args.dry_run,
+            quiet=args.quiet or args.json,
+            verbose=args.verbose,
+            no_sudo=args.no_sudo,
+            no_initramfs=args.no_initramfs,
+            no_externals=args.no_externals,
+            prune=args.prune,
+            tool=tools[0] if len(tools) == 1 else None,
+            tools=tools,
+            layers={p.strip().lower() for p in (args.layers or "").split(",") if p.strip()},
+        )
+        plan = _plan_domains(ctx, args.domain)
+        if not plan:
+            if args.json:
+                _emit_empty_json(trigger)
+            return 0
+
+        outcomes: list[DomainOutcome] = []
         state = load_state(ctx.state_path)
         domains_state: dict[str, Any] = state.setdefault("domains", {})
 
@@ -304,8 +304,10 @@ def main(argv: list[str] | None = None) -> int:
                 outcomes.extend(comp_outcomes)
                 if not ctx.dry_run:
                     active_keys = {o.domain for o in comp_outcomes}
-                    for stale in [k for k in list(domains_state) if (k == "companions" or k.startswith("companion:")) and k not in active_keys]:
-                        domains_state.pop(stale, None)
+                    if "companions" not in active_keys:
+                        for stale in domains_state.keys() - active_keys:
+                            if stale == "companions" or stale.startswith("companion:"):
+                                del domains_state[stale]
                     for comp_outcome in comp_outcomes:
                         domains_state[comp_outcome.domain] = comp_outcome.to_state_entry()
                 continue

@@ -103,7 +103,12 @@ pub fn exec_helper(name: &str, args: &[String]) -> Result<i32> {
         return Ok(1);
     }
 
-    let err = Command::new(&binary).args(args).exec();
+    let mut cmd = if name == "dotfiles-reconcile" {
+        crate::provider_exec::reconcile_command(&binary)
+    } else {
+        Command::new(&binary)
+    };
+    let err = cmd.args(args).exec();
     Err(anyhow::anyhow!("failed to exec {}: {err}", binary.display()))
 }
 
@@ -196,7 +201,7 @@ fn run_pre_apply_secrets_reconcile(
     };
     if file.write_all(&bytes).is_ok() {
         drop(file);
-        let _ = Command::new(reconcile_bin)
+        let _ = crate::provider_exec::reconcile_command(reconcile_bin)
             .args(["--trigger", "sync", "--domain", "secrets", "--config"])
             .arg(&cfg_path)
             .env("DOTFILES_SYNC_KEYLESS", "1")
@@ -359,7 +364,7 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         }
         let reconcile_bin = home_dir().join(".local/libexec/dotfiles/dotfiles-reconcile");
         if reconcile_bin.is_file() {
-            let mut rec_cmd = Command::new(&reconcile_bin);
+            let mut rec_cmd = crate::provider_exec::reconcile_command(&reconcile_bin);
             rec_cmd.args(["--trigger", "sync", "--dry-run"]);
             if opts.no_sudo {
                 rec_cmd.arg("--no-sudo");
@@ -465,7 +470,7 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
     }
 
     let reconcile_exit_code = if reconcile_bin.is_file() {
-        let mut rec_cmd = Command::new(&reconcile_bin);
+        let mut rec_cmd = crate::provider_exec::reconcile_command(&reconcile_bin);
         rec_cmd.args(["--trigger", "sync"]);
         if !key_present_before_apply {
             rec_cmd.env("DOTFILES_SYNC_KEYLESS", "1");

@@ -134,6 +134,13 @@ class UnitChecks(unittest.TestCase):
                 for p in prefixes
             )
 
+        markers = policy["prune_markers"]
+        self.assertIsInstance(markers, dict)
+        self.assertIn("/usr/bin/openconnect", markers)
+        for path, marker in markers.items():
+            self.assertTrue(is_allowed(path) and ".." not in Path(path).parts, path)
+            self.assertTrue(isinstance(marker, str) and marker.strip(), path)
+
         sys_dir = ROOT / "system"
         for root_dir in sorted(p for p in sys_dir.iterdir() if p.is_dir()):
             for src in sorted(root_dir.rglob("*")):
@@ -628,6 +635,25 @@ class ChezmoiChecks(unittest.TestCase):
             self.assertEqual(deselect_finish.returncode, 0, deselect_finish.stdout + deselect_finish.stderr)
             self.assertEqual(json.loads(deselect_finish.stdout)["status"], "ok")
             self.assertNotIn("# initramfs-sha256:", crash_manifest.read_text(encoding="utf-8"))
+
+            wrapper = "/usr/bin/openconnect"
+            probe = crash_root / wrapper.lstrip("/")
+            probe.parent.mkdir(parents=True, exist_ok=True)
+            cfg = json.loads(cfg_deselect.read_text())
+            cfg["system_policy"].update(manifest_path=str(manifest), allowed_prune_prefixes=[wrapper])
+            for marker in (None, "# wrong", " ", 1, "# owned"):
+                with self.subTest(marker=marker):
+                    probe.write_text("# owned wrapper\n")
+                    manifest.write_text(f"# Managed by dotfiles (chezmoi system/)\n{wrapper}\n")
+                    cfg["system_policy"].pop("prune_markers", None)
+                    if marker is not None:
+                        cfg["system_policy"]["prune_markers"] = {wrapper: marker}
+                    cfg_prune.write_text(json.dumps(cfg))
+                    subprocess.run(
+                        [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_prune)],
+                        env=crash_env, capture_output=True, check=True,
+                    )
+                    self.assertEqual(probe.exists(), marker != "# owned")
 
             # 4) Mid-install failure MUST NOT pre-claim un-installed paths in the manifest.
             partial_src = root / "partial-src"
