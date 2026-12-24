@@ -36,6 +36,9 @@ allowed_prune_prefixes = [
     "/usr/share/dotfiles/",
 ]
 
+[system_policy.prune_markers]
+"/usr/bin/openconnect" = "# Managed by dotfiles (system/laptop/usr/bin/openconnect)"
+
 # Historical files removed from system/ before the managed-file manifest
 # existed. `replaced_by` scopes each entry so only hosts managing the
 # replacement prune it.

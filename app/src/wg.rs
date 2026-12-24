@@ -1673,7 +1673,7 @@ pub fn render_ssh_dropin(responder: SshPeerTarget<'_>, hub: SshPeerTarget<'_>) -
     let mut out = String::new();
     out.push_str("# Managed by `dotfiles network wg` (kernel L3 wg0). Removed automatically on `wg off`.\n");
     out.push_str(&format!(
-        "Match host {},{wg_alias},{bulk_alias},{hub_wg_alias} exec \"test x$DOTFILES_AGENT_JAIL != x1 && test x$DOTFILES_VPN_AUTO != x0 && PATH=$HOME/.local/share/mise/shims:$HOME/.local/opt/dotfiles/bin:$PATH dotfiles network wg ensure\"\n\n",
+        "Match host {},{wg_alias},{bulk_alias},{hub_wg_alias} exec \"test x$DOTFILES_AGENT_JAIL != x1 && test x$DOTFILES_PASSIVE_PROBE != x1 && test x$DOTFILES_VPN_AUTO != x0 && PATH=$HOME/.local/share/mise/shims:$HOME/.local/opt/dotfiles/bin:$PATH dotfiles network wg ensure\"\n\n",
         responder.alias
     ));
 
@@ -1734,7 +1734,7 @@ pub fn render_responder_ssh_dropin(
     let mut out = String::new();
     out.push_str("# Managed by `dotfiles network wg` (role: responder, kernel L3 wg0). Removed automatically on `wg off`.\n");
     out.push_str(&format!(
-        "Match host {},{wg_alias},{bulk_alias},{hub_wg_alias} exec \"test x$DOTFILES_AGENT_JAIL != x1 && test x$DOTFILES_VPN_AUTO != x0 && PATH=$HOME/.local/share/mise/shims:$HOME/.local/opt/dotfiles/bin:$PATH dotfiles network wg ensure\"\n\n",
+        "Match host {},{wg_alias},{bulk_alias},{hub_wg_alias} exec \"test x$DOTFILES_AGENT_JAIL != x1 && test x$DOTFILES_PASSIVE_PROBE != x1 && test x$DOTFILES_VPN_AUTO != x0 && PATH=$HOME/.local/share/mise/shims:$HOME/.local/opt/dotfiles/bin:$PATH dotfiles network wg ensure\"\n\n",
         initiator.alias
     ));
 
@@ -2495,6 +2495,9 @@ pub(crate) fn collect_wg_bootstrap(
     vpns: &[String],
     campus_vpn_active: bool,
 ) -> Option<WgStatusReport> {
+    if !wg_enabled_on_machine {
+        return None;
+    }
     let paths = WgPaths::from_env();
     let unit_present = paths.unit_file.is_file();
     let topo = load_topology(&paths).ok();
@@ -2504,10 +2507,6 @@ pub(crate) fn collect_wg_bootstrap(
     let role = self_peer.map(|p| p.role.clone());
     let address = self_peer.map(|p| p.address.clone());
     let mtu = topo.as_ref().map(|t| t.mtu);
-
-    if !wg_enabled_on_machine && !unit_present && !topology_present {
-        return None;
-    }
 
     let is_hub = role.as_deref() == Some("hub");
     let is_initiator = role.as_deref() == Some("initiator")
@@ -4138,6 +4137,48 @@ mod tests {
     }
 
     #[test]
+    fn underlay_skips_recovery_on_lan_or_passive_probe() {
+        const CHILD: &str = "DOTFILES_TEST_UNDERLAY";
+        if let Ok(mode) = env::var(CHILD) {
+            let profiles = ["campus".to_string()];
+            let direct = mode == "lan";
+            assert_eq!(underlay::ready(&profiles), !direct);
+            let mut probed = false;
+            underlay::ensure(&profiles, "hub", |ep| {
+                assert_eq!(ep, "192.0.2.1:22");
+                probed = true;
+                direct
+            });
+            assert!(probed);
+            assert!(!home_dir().join("recovery").exists());
+            return;
+        }
+
+        // Isolate environment changes and detect any attempt to load VPN configuration.
+        let root = env::temp_dir().join(format!("wg-underlay-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        for (name, script) in [
+            ("ssh", "test x$DOTFILES_PASSIVE_PROBE = x1 && test x$DOTFILES_VPN_AUTO = x0 && echo 'hostname 192.0.2.1'"),
+            ("chezmoi", ": > \"$HOME/recovery\"; exit 1"),
+        ] {
+            let path = root.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for mode in ["lan", "DOTFILES_PASSIVE_PROBE", "DOTFILES_VPN_AUTO"] {
+            let mut child = Command::new(env::current_exe().unwrap());
+            child.args(["--exact", std::thread::current().name().unwrap()])
+                .env_clear().env("HOME", &root).env("PATH", &root)
+                .env("DOTFILES_VPN_FORCE_TTY", "1").env(CHILD, mode);
+            if mode != "lan" {
+                child.env(mode, if mode == "DOTFILES_VPN_AUTO" { "0" } else { "1" });
+            }
+            assert!(child.status().unwrap().success());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn renders_l3_initiator_and_responder_ssh_dropins() {
         let lap = render_ssh_dropin(
             SshPeerTarget {
@@ -4179,6 +4220,9 @@ mod tests {
         assert!(ws.contains("Host laptop laptop-wg\n"));
         assert!(ws.contains("HostName 100.64.0.3\n    Port 2200\n"));
         assert!(ws.contains("ConnectTimeout 4\n"));
+        for dropin in [&lap, &ws] {
+            assert!(dropin.contains("test x$DOTFILES_PASSIVE_PROBE != x1 && "));
+        }
         assert!(ws.contains("Host laptop-bulk\n"));
         assert!(ws.contains("Host imrl-wg\n"));
     }

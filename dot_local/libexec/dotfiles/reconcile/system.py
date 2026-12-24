@@ -594,9 +594,14 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
             if _is_distro_openconnect(ctx):
                 ctx.warn("system-files: skipping prune of distro-owned /usr/bin/openconnect")
                 continue
+            prune_markers = policy.get("prune_markers") or {}
+            expected_marker = prune_markers.get(old) if isinstance(prune_markers, dict) else None
             marker_ok = False
             with contextlib.suppress(OSError):
-                marker_ok = "# Managed by dotfiles (system/laptop/usr/bin/openconnect)" in p_old.read_text(encoding="utf-8", errors="replace")
+                marker_ok = (
+                    isinstance(expected_marker, str) and bool(expected_marker.strip())
+                    and expected_marker in p_old.read_text(encoding="utf-8", errors="replace")
+                )
             if not marker_ok:
                 ctx.warn("system-files: skipping prune of unmanaged /usr/bin/openconnect")
                 continue

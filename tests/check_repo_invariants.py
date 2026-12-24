@@ -286,12 +286,7 @@ PERSONAL_NAME_RE = re.compile(
 
 # Known legacy files under app/src/ and dot_local/libexec/dotfiles/ that still contain
 # personal host, organization, or bundle names. Remove entries as files are cleaned up or moved out.
-LEGACY_PERSONAL_FILES = {
-    "app/src/vpn.rs",
-    "dot_local/libexec/dotfiles/executable_agent-jail",
-    "dot_local/libexec/dotfiles/executable_alma-server-sandbox",
-    "dot_local/libexec/dotfiles/reconcile/system.py",
-}
+LEGACY_PERSONAL_FILES = set()
 
 
 def check_sandbox_wrapper_isolation(
@@ -1075,17 +1070,17 @@ def check_rust_passive_ssh_calls() -> None:
                 )
             if not cmd_re.search(line):
                 continue
-            window = "\n".join(lines[idx : min(len(lines), idx + 14)])
+            window = "\n".join(lines[idx:]).split(";", 1)[0]
             header_ctx = "\n".join(lines[max(0, idx - 8) : idx + 1])
             is_passive = (
                 '"-G"' in window
                 or '"-O"' in window
                 or "fn run_ssh_passive" in header_ctx
             )
-            if is_passive and '.env("DOTFILES_VPN_AUTO", "0")' not in window:
-                fail(
-                    f"{rel}:{idx + 1}: passive ssh -G/-O call missing .env(\"DOTFILES_VPN_AUTO\", \"0\")"
-                )
+            if is_passive:
+                for guard in ('.env("DOTFILES_PASSIVE_PROBE", "1")', '.env("DOTFILES_VPN_AUTO", "0")'):
+                    if guard not in window:
+                        fail(f"{rel}:{idx + 1}: passive ssh -G/-O call missing {guard}")
 
 
 def check_config_jail_classification(tracked: list[tuple[str, str]], policy: dict) -> None:

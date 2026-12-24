@@ -120,7 +120,6 @@ DEFAULT_POLICY = {
         "masked_dirs": [
             ".secrets",
             ".local/share/dotfiles/vpn",
-            ".local/share/um-vpn",
             ".local/share/dotfiles/wg",
             ALMA_OWN_DATA_REL,
             ".config/dotfiles/alma",

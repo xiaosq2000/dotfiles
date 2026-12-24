@@ -9,6 +9,7 @@ mod host;
 mod model;
 mod network;
 mod process;
+mod provider_exec;
 mod tui;
 mod ui;
 mod upgrade;

@@ -69,7 +69,7 @@ pub fn reconcile(layers: &BTreeSet<Layer>, verbose: bool) -> Postflight {
         .collect::<Vec<_>>()
         .join(",");
     let output = runner::run(
-        Command::new(path)
+        crate::provider_exec::reconcile_command(&path)
             .env_remove("DOTFILES_UPGRADE_BATCH")
             .args(["--trigger", "upgrade", "--layers", &csv, "--json"]),
         180,

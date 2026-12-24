@@ -38,7 +38,57 @@ assert (
     "\n  herdr " not in help_res.stdout
     and "\n  host " not in help_res.stdout
     and "\n  reconcile " not in help_res.stdout
+    and "__companion" not in help_res.stdout
 ), help_res.stdout
+
+with tempfile.TemporaryDirectory() as companion_home:
+    env = {"HOME": companion_home, "PATH": "/usr/bin:/bin"}
+    for cid in ("../escape", "Bad", "a" * 65, "a" * 64):
+        result = subprocess.run([*CMD, "__companion", cid], env=env, text=True, capture_output=True, check=True)
+        expected = "companion_not_installed" if len(cid) == 64 else "unsafe_companion_path"
+        assert json.loads(result.stdout)["reason"] == expected
+    home = Path(companion_home)
+    assert not list(home.iterdir())
+    # Missing reconcile.d must not mask an unsafe ancestor.
+    (home / ".local").symlink_to(home / "missing")
+    result = subprocess.run([*CMD, "__companion", "demo"], env=env, text=True, capture_output=True, check=True)
+    assert json.loads(result.stdout)["reason"] == "unsafe_companion_path"
+    (home / ".local").unlink()
+    helper = home / ".local/libexec/dotfiles/dotfiles-reconcile"
+    demo = helper.parent / "reconcile.d/demo"
+    for directory in (home / ".local", home / ".local/libexec", helper.parent, demo.parent):
+        directory.mkdir(mode=0o700)
+    demo.write_text('#!/bin/sh\nsleep 10 &\necho "$$ $!" > "$HOME/pids"\nwait\n')
+    demo.chmod(0o755)
+    with subprocess.Popen([*CMD, "__companion", "demo"], env=env, stdout=subprocess.DEVNULL) as engine:
+        try:
+            deadline = time.monotonic() + 2
+            pid_file = home / "pids"
+            while not pid_file.exists() or not pid_file.stat().st_size:
+                assert engine.poll() is None and time.monotonic() < deadline, "companion failed to start"
+                time.sleep(0.01)
+            pids = pid_file.read_text().split()
+            assert len(pids) == 2
+            engine.terminate()
+            engine.wait(timeout=2)
+            deadline = time.monotonic() + 1
+            for pid in pids:
+                # An orphan may remain a zombie until the container's init reaps it.
+                while True:
+                    try:
+                        if Path(f"/proc/{pid}/stat").read_text().split()[2] == "Z":
+                            break
+                    except FileNotFoundError:
+                        break
+                    assert time.monotonic() < deadline, f"process {pid} survived cancellation"
+                    time.sleep(0.01)
+        finally:
+            if engine.poll() is None:
+                engine.kill()
+    helper.write_text('#!/bin/sh\necho "$DOTFILES_ENGINE_BIN"\n')
+    helper.chmod(0o755)
+    result = subprocess.run([*CMD, "reconcile"], env={**env, "DOTFILES_ENGINE_BIN": "stale"}, text=True, capture_output=True, check=True)
+    assert Path(result.stdout.strip()).samefile(RUST_APP)
 
 for herdr_cmd in (["network", "herdr"], ["net", "herdr"], ["herdr"]):
     herdr_help = subprocess.run([*CMD, *herdr_cmd, "--help"], text=True, capture_output=True, check=True)
@@ -763,9 +813,23 @@ exit 0
     (vpn_stub_dir / "systemctl").write_text("#!/bin/sh\necho inactive\nexit 3\n")
     (vpn_stub_dir / "systemctl").chmod(0o755)
     vpn_env = {**test_env, "PATH": f"{vpn_stub_dir}{os.pathsep}{test_env['PATH']}"}
-    vpn_json = subprocess.run([*CMD, "network", "vpn", "status", "--json"], env=vpn_env, text=True, capture_output=True, check=True)
-    vpn_rep = json.loads(vpn_json.stdout)
-    assert vpn_rep["entries"][0]["id"] == "um" and vpn_rep["entries"][0]["state"] == "off", vpn_rep
+    vpn_status = [*CMD, "network", "vpn", "status"]
+    vpn_rep = json.loads(subprocess.check_output([*vpn_status, "--json"], env=vpn_env))
+    assert vpn_rep["entries"] == [], vpn_rep
+    assert subprocess.check_output(vpn_status, env=vpn_env, text=True).strip() == "No VPN profiles configured."
+
+    campus_config = home / "campus-config"
+    (campus_config / "dotfiles").mkdir(parents=True)
+    campus_context = {
+        **json.loads(original_context),
+        "machine": "demo",
+        "machines": {"demo": {"vpns": ["campus"]}},
+        "vpns": {"campus": {"provider": "ivanti-nc", "portal": "https://vpn.example.edu"}},
+    }
+    (campus_config / "dotfiles/context.json").write_text(json.dumps(campus_context))
+    campus_env = {**vpn_env, "XDG_CONFIG_HOME": str(campus_config)}
+    vpn_rep = json.loads(subprocess.check_output([*vpn_status, "--json"], env=campus_env))
+    assert vpn_rep["entries"][0]["id"] == "campus" and vpn_rep["entries"][0]["state"] == "off", vpn_rep
 
     # `dotfiles sync --dry-run --no-externals` succeeds cleanly without prompting.
     sync_help = subprocess.run([*CMD, "sync", "--help"], env=test_env, text=True, capture_output=True, check=True)
@@ -868,6 +932,7 @@ exit 0
     fake_sync_rec.parent.mkdir(parents=True, exist_ok=True)
     fake_sync_rec_script = (
         f'#!/bin/sh\n'
+        f'[ "$DOTFILES_ENGINE_BIN" = {shlex.quote(str(Path(RUST_APP).resolve()))} ] || exit 42\n'
         f'if [ "$1" = "--trigger" ] && [ "$2" = "sync" ] && [ "$3" = "--domain" ] && [ "$4" = "secrets" ] && [ "$5" = "--config" ] && [ -f "$6" ]; then\n'
         f'  printf "reconcile:--trigger sync --domain secrets --config <tmp>:keyless=%s\\n" "${{DOTFILES_SYNC_KEYLESS:-}}" >> "{sync_log}"\n'
         f'  if [ "${{TEST_VAULT_UNLOCKED:-0}}" = "1" ]; then\n'

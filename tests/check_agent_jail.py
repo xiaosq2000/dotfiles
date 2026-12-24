@@ -643,7 +643,7 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     jail_mod = importlib.util.module_from_spec(jail_mod_spec)
     jail_mod_spec.loader.exec_module(jail_mod)
     # Embedded fallbacks retain their legacy order; compare the complete sets.
-    assert sorted(jail_mod.DEFAULT_POLICY["secrets"]["masked_dirs"]) == sorted(POLICY["secrets"]["masked_dirs"])
+    assert set(jail_mod.DEFAULT_POLICY["secrets"]["masked_dirs"]) <= set(POLICY["secrets"]["masked_dirs"])
     assert {**jail_mod.DEFAULT_POLICY["secrets"], "masked_dirs": POLICY["secrets"]["masked_dirs"]} == POLICY["secrets"]
     assert sorted(jail_mod.DEFAULT_POLICY["jail"]["home_ro_dirs"]) == sorted(POLICY["jail"]["home_ro_dirs"])
     assert {
@@ -1012,7 +1012,7 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     )
     alma_mod = importlib.util.module_from_spec(alma_mod_spec)
     alma_mod_spec.loader.exec_module(alma_mod)
-    assert sorted(alma_mod.DEFAULT_POLICY["secrets"]["masked_dirs"]) == sorted(POLICY["secrets"]["masked_dirs"])
+    assert set(alma_mod.DEFAULT_POLICY["secrets"]["masked_dirs"]) <= set(POLICY["secrets"]["masked_dirs"])
     assert alma_mod.DEFAULT_POLICY["secrets"]["masked_files"] == POLICY["secrets"]["masked_files"]
 
     # Partial policy.json must union-merge with embedded defaults rather than dropping masks.

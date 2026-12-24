@@ -5,22 +5,20 @@
 //! schema validation, and interactive foreground escalation on exit code 77.
 
 use crate::model::ChezmoiData;
+pub use crate::provider_exec::NONINTERACTIVE_ENV_VAR;
+use crate::provider_exec::{self, CaptureOutcome, ProviderPath, apply_sanitized_env};
 use crate::tui::app::{PauseMode, PendingAction};
 use crate::tui::cards::{ActionKey, CardAction, CardRow, ControlCard, Execution, Presentation, State};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::env;
-use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
+use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const HARDWARE_DIR_COMPONENTS: &[(&str, &str)] = &[
     (".local", ".local"),
@@ -34,28 +32,6 @@ pub const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_STDOUT_BYTES: usize = 262_144;
 const MAX_STDERR_BYTES: usize = 32 * 1024;
 pub const AUTH_REQUIRED_EXIT_CODE: i32 = 77;
-pub const NONINTERACTIVE_ENV_VAR: &str = "DOTFILES_NONINTERACTIVE";
-
-/// Exact environment allowlist forwarded to hardware provider subprocesses.
-pub const ALLOWED_ENV_VARS: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_RUNTIME_DIR",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "WAYLAND_DISPLAY",
-    "DISPLAY",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "NO_COLOR",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -405,16 +381,7 @@ pub enum ActionOutcome {
 
 /// Validate a hardware provider ID or action ID (`^[a-z0-9][a-z0-9_-]{0,63}$`).
 pub fn valid_id(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.len() > 64 {
-        return false;
-    }
-    if !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9') {
-        return false;
-    }
-    bytes[1..]
-        .iter()
-        .all(|&b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+    provider_exec::valid_id(s, 64)
 }
 
 /// Validate a safe relative source-tree path for `edit_path`.
@@ -572,154 +539,19 @@ pub fn collect_bootstrap_cards(trusted: &[String]) -> Vec<ProviderRecord> {
         .collect()
 }
 
-fn validate_trusted_dir(path: &Path, label: &str, euid: u32) -> std::result::Result<(), String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            format!("{label} directory missing ({})", path.display())
-        } else {
-            format!("cannot stat {label}: {e}")
-        }
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(format!("{label} must not be a symlink"));
-    }
-    if !meta.is_dir() {
-        return Err(format!("{label} is not a directory"));
-    }
-    let uid = meta.uid();
-    if uid != euid && uid != 0 {
-        return Err(format!("{label} has untrusted owner uid {uid}"));
-    }
-    let mode = meta.mode() & 0o7777;
-    if mode & 0o022 != 0 {
-        return Err(format!(
-            "{label} is group/world-writable (mode 0o{mode:04o})"
-        ));
-    }
-    Ok(())
-}
-
 /// Fail-closed filesystem verification for `home` down through `hardware.d/` and `<hardware.d>/<id>`.
 pub fn resolve_trusted_provider_path(
     home: &Path,
     id: &str,
 ) -> std::result::Result<PathBuf, String> {
-    if !valid_id(id) {
-        return Err(format!("invalid provider id: {id:?}"));
+    match provider_exec::resolve_trusted_path(home, id, HARDWARE_DIR_COMPONENTS, true, 64)? {
+        ProviderPath::Installed(path) => Ok(path),
+        ProviderPath::Missing(msg) => Err(msg),
     }
-
-    // SAFETY: `geteuid` is always safe to call and has no preconditions.
-    let euid = unsafe { libc::geteuid() };
-
-    let mut cur = home.to_path_buf();
-    validate_trusted_dir(&cur, "home", euid)?;
-    for &(component, label) in HARDWARE_DIR_COMPONENTS {
-        cur.push(component);
-        validate_trusted_dir(&cur, label, euid)?;
-    }
-    let hardware_dir = cur;
-
-    let canon_dir = fs::canonicalize(&hardware_dir)
-        .map_err(|e| format!("cannot canonicalize hardware.d: {e}"))?;
-    let candidate = hardware_dir.join(id);
-    let cand_lmeta = fs::symlink_metadata(&candidate).map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            format!("provider '{id}' not found in hardware.d")
-        } else {
-            format!("cannot stat provider '{id}': {e}")
-        }
-    })?;
-    if cand_lmeta.file_type().is_symlink() {
-        let link_uid = cand_lmeta.uid();
-        if link_uid != euid && link_uid != 0 {
-            return Err(format!(
-                "provider '{id}' symlink has untrusted owner uid {link_uid}"
-            ));
-        }
-    }
-
-    let canon_file = fs::canonicalize(&candidate)
-        .map_err(|e| format!("cannot resolve provider '{id}': {e}"))?;
-    if !canon_file.starts_with(&canon_dir) || canon_file == canon_dir {
-        return Err(format!("provider '{id}' escapes hardware.d"));
-    }
-
-    // Verify any intermediate subdirectories strictly inside `canon_dir`.
-    if let Some(mut parent) = canon_file.parent() {
-        while parent != canon_dir {
-            let pmeta = fs::metadata(parent)
-                .map_err(|e| format!("cannot stat parent dir for '{id}': {e}"))?;
-            let puid = pmeta.uid();
-            if puid != euid && puid != 0 {
-                return Err(format!(
-                    "provider '{id}' parent dir has untrusted owner uid {puid}"
-                ));
-            }
-            let pmode = pmeta.mode() & 0o7777;
-            if pmode & 0o022 != 0 {
-                return Err(format!(
-                    "provider '{id}' parent dir is group/world-writable (mode 0o{pmode:04o})"
-                ));
-            }
-            match parent.parent() {
-                Some(next) => parent = next,
-                None => break,
-            }
-        }
-    }
-
-    let file_meta = fs::metadata(&canon_file)
-        .map_err(|e| format!("cannot stat resolved provider '{id}': {e}"))?;
-    if !file_meta.is_file() {
-        return Err(format!("provider '{id}' is not a regular file"));
-    }
-    let file_uid = file_meta.uid();
-    if file_uid != euid && file_uid != 0 {
-        return Err(format!(
-            "provider '{id}' has untrusted owner uid {file_uid}"
-        ));
-    }
-    let file_mode = file_meta.mode() & 0o7777;
-    if file_mode & 0o022 != 0 {
-        return Err(format!(
-            "provider '{id}' is group/world-writable (mode 0o{file_mode:04o})"
-        ));
-    }
-    if file_mode & 0o111 == 0 {
-        return Err(format!(
-            "provider '{id}' is not executable (mode 0o{file_mode:04o})"
-        ));
-    }
-
-    Ok(canon_file)
 }
 
-/// Clear all inherited environment variables and apply only the explicit allowlist.
-pub fn apply_sanitized_env(cmd: &mut Command, interactive: bool) {
-    let vars: Vec<(&str, std::ffi::OsString)> = ALLOWED_ENV_VARS
-        .iter()
-        .filter_map(|&k| env::var_os(k).map(|v| (k, v)))
-        .collect();
-    apply_sanitized_env_from(
-        cmd,
-        interactive,
-        vars.iter().map(|(k, v)| (*k, v.as_os_str())),
-    );
-}
-
-fn apply_sanitized_env_from<'a, I>(cmd: &mut Command, interactive: bool, vars: I)
-where
-    I: IntoIterator<Item = (&'a str, &'a OsStr)>,
-{
-    cmd.env_clear();
-    for (key, val) in vars {
-        if ALLOWED_ENV_VARS.contains(&key) {
-            cmd.env(key, val);
-        }
-    }
-    if !interactive {
-        cmd.env(NONINTERACTIVE_ENV_VAR, "1");
-    }
+fn capture_provider_command(cmd: &mut Command, timeout: Duration, max_stdout: usize) -> CaptureOutcome {
+    provider_exec::capture(cmd, timeout, max_stdout, MAX_STDERR_BYTES)
 }
 
 /// Probe all trusted providers in parallel under `$HOME/.local/libexec/dotfiles/hardware.d`.
@@ -1059,251 +891,6 @@ pub fn build_foreground_command(
     })
 }
 
-#[derive(Debug)]
-enum CaptureOutcome {
-    Exited {
-        code: i32,
-        stdout: Vec<u8>,
-        stderr: Vec<u8>,
-    },
-    TimedOut,
-    StdoutOverflow,
-    SpawnError(String),
-}
-
-fn set_nonblocking(fd: std::os::fd::RawFd) -> bool {
-    // SAFETY: `fd` is a valid open pipe descriptor owned by this process.
-    unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
-        if flags < 0 {
-            return false;
-        }
-        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
-    }
-}
-
-fn kill_process_group(pgid: Option<libc::pid_t>) {
-    if let Some(pgid) = pgid
-        && pgid > 1
-    {
-        // SAFETY: `pre_exec` placed the child into its own process group (`pgid == pid > 1`).
-        unsafe {
-            let _ = libc::kill(-pgid, libc::SIGKILL);
-        }
-    }
-}
-
-struct ProcessGroupGuard(Option<libc::pid_t>);
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        kill_process_group(self.0);
-    }
-}
-
-fn kill_child_group(child: &mut std::process::Child, pgid: Option<libc::pid_t>) {
-    kill_process_group(pgid);
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-enum DrainResult {
-    Ok,
-    Overflow,
-}
-
-fn drain_stdout_strict<R: Read>(
-    slot: &mut Option<R>,
-    buf: &mut Vec<u8>,
-    max_bytes: usize,
-) -> DrainResult {
-    let mut chunk = [0u8; 4096];
-    let mut close = false;
-    let max_iters = (max_bytes / chunk.len()) + 2;
-    if let Some(reader) = slot.as_mut() {
-        for _ in 0..max_iters {
-            match reader.read(&mut chunk) {
-                Ok(0) => {
-                    close = true;
-                    break;
-                }
-                Ok(n) => {
-                    if buf.len().saturating_add(n) > max_bytes {
-                        *slot = None;
-                        return DrainResult::Overflow;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    close = true;
-                    break;
-                }
-            }
-        }
-    }
-    if close {
-        *slot = None;
-    }
-    DrainResult::Ok
-}
-
-fn drain_stderr_bounded<R: Read>(slot: &mut Option<R>, buf: &mut Vec<u8>) {
-    let mut chunk = [0u8; 4096];
-    let mut close = false;
-    if let Some(reader) = slot.as_mut() {
-        for _ in 0..8 {
-            match reader.read(&mut chunk) {
-                Ok(0) => {
-                    close = true;
-                    break;
-                }
-                Ok(n) => {
-                    let keep = n.min(MAX_STDERR_BYTES.saturating_sub(buf.len()));
-                    buf.extend_from_slice(&chunk[..keep]);
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => {
-                    close = true;
-                    break;
-                }
-            }
-        }
-    }
-    if close {
-        *slot = None;
-    }
-}
-
-fn capture_provider_command(
-    cmd: &mut Command,
-    timeout: Duration,
-    max_stdout: usize,
-) -> CaptureOutcome {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the non-interactive
-    // child into its own process group so timeout/overflow cleanup kills grandchildren too.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(err) => return CaptureOutcome::SpawnError(err.to_string()),
-    };
-    let pgid = libc::pid_t::try_from(child.id()).ok().filter(|&p| p > 1);
-    let _pg_guard = ProcessGroupGuard(pgid);
-
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_ok = stdout_pipe
-        .as_ref()
-        .is_some_and(|p| set_nonblocking(p.as_raw_fd()));
-    let stderr_ok = stderr_pipe
-        .as_ref()
-        .is_some_and(|p| set_nonblocking(p.as_raw_fd()));
-    if !stdout_ok || !stderr_ok {
-        drop(stdout_pipe);
-        drop(stderr_pipe);
-        kill_child_group(&mut child, pgid);
-        return CaptureOutcome::SpawnError("failed to configure non-blocking pipes".to_string());
-    }
-
-    let mut out_bytes = Vec::new();
-    let mut err_bytes = Vec::new();
-    let deadline = Instant::now() + timeout;
-
-    loop {
-        if matches!(
-            drain_stdout_strict(&mut stdout_pipe, &mut out_bytes, max_stdout),
-            DrainResult::Overflow
-        ) {
-            drop(stdout_pipe);
-            drop(stderr_pipe);
-            kill_child_group(&mut child, pgid);
-            return CaptureOutcome::StdoutOverflow;
-        }
-        drain_stderr_bounded(&mut stderr_pipe, &mut err_bytes);
-
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if matches!(
-                    drain_stdout_strict(&mut stdout_pipe, &mut out_bytes, max_stdout),
-                    DrainResult::Overflow
-                ) {
-                    drop(stdout_pipe);
-                    drop(stderr_pipe);
-                    kill_process_group(pgid);
-                    return CaptureOutcome::StdoutOverflow;
-                }
-                drain_stderr_bounded(&mut stderr_pipe, &mut err_bytes);
-                drop(stdout_pipe);
-                drop(stderr_pipe);
-                kill_process_group(pgid);
-                return CaptureOutcome::Exited {
-                    code: status.code().unwrap_or(1),
-                    stdout: out_bytes,
-                    stderr: err_bytes,
-                };
-            }
-            Ok(None) => {
-                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                    drop(stdout_pipe);
-                    drop(stderr_pipe);
-                    kill_child_group(&mut child, pgid);
-                    return CaptureOutcome::TimedOut;
-                };
-                if rem.is_zero() {
-                    drop(stdout_pipe);
-                    drop(stderr_pipe);
-                    kill_child_group(&mut child, pgid);
-                    return CaptureOutcome::TimedOut;
-                }
-
-                let mut fds = [libc::pollfd {
-                    fd: -1,
-                    events: libc::POLLIN,
-                    revents: 0,
-                }; 2];
-                let mut nfds: libc::nfds_t = 0;
-                if let Some(p) = stdout_pipe.as_ref() {
-                    fds[nfds as usize].fd = p.as_raw_fd();
-                    nfds += 1;
-                }
-                if let Some(p) = stderr_pipe.as_ref() {
-                    fds[nfds as usize].fd = p.as_raw_fd();
-                    nfds += 1;
-                }
-                if nfds > 0 {
-                    let wait_ms = rem.as_millis().clamp(1, 15) as libc::c_int;
-                    // SAFETY: `fds` holds `nfds` valid open pipe descriptors.
-                    unsafe {
-                        let _ = libc::poll(fds.as_mut_ptr(), nfds, wait_ms);
-                    }
-                } else {
-                    thread::sleep(rem.min(Duration::from_millis(15)));
-                }
-            }
-            Err(err) => {
-                drop(stdout_pipe);
-                drop(stderr_pipe);
-                kill_child_group(&mut child, pgid);
-                return CaptureOutcome::SpawnError(err.to_string());
-            }
-        }
-    }
-}
-
 fn first_non_empty_line(text: &str) -> Option<String> {
     text.lines()
         .map(str::trim)
@@ -1320,9 +907,12 @@ fn first_line_from_bytes(bytes: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::model::{BundleSpec, MachineSpec};
+    use crate::provider_exec::apply_sanitized_env_from;
     use std::collections::BTreeMap;
+    use std::ffi::OsStr;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
     static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 

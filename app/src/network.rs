@@ -505,7 +505,7 @@ pub fn mask_sensitive_addr(raw: &str, mask: bool) -> String {
     if !mask || raw.is_empty() {
         return raw.to_string();
     }
-    // Preserve URL scheme if present (e.g. `https://sslvpn.um.edu.mo`), masking non-empty paths/queries.
+    // Preserve URL scheme if present (e.g. `https://sslvpn.example.edu`), masking non-empty paths/queries.
     if let Some((scheme, rest)) = raw.split_once("://") {
         let (host, tail) = match rest.find(['/', '?', '#']) {
             Some(pos) => (&rest[..pos], &rest[pos..]),
@@ -1285,7 +1285,14 @@ fn collect_report_with_inputs(inputs: &NetworkInputs, live_probe: bool) -> Netwo
     let (tunnel, vpn, wg, wg_topology, mut alma, mosh_sessions) = thread::scope(|scope| {
         let h_tun = scope.spawn(|| collect_tunnel(tunnels));
         let h_vpn = scope.spawn(|| vpn::collect_vpn(vpns, vpn_catalog, live_probe));
-        let h_wg = scope.spawn(|| wg::collect_wg(machine, wg_enabled, vpns, live_probe));
+        let h_wg = scope.spawn(|| {
+            // Doctor still inspects residual WG files on deselected machines.
+            if wg_enabled {
+                wg::collect_wg(machine, true, vpns, live_probe)
+            } else {
+                None
+            }
+        });
         let h_topo = scope.spawn(load_wg_topology_summary);
         let h_alma = scope.spawn(|| alma::collect_alma(machine, alma_enabled, live_probe));
         let h_mosh = scope.spawn(scan_mosh_clients);

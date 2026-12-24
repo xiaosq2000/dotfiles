@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,10 @@ from chezmoi_fixture import apply_container
 ROOT = Path(__file__).resolve().parents[1]
 LIBEXEC = ROOT / "dot_local/libexec/dotfiles"
 RECONCILE = LIBEXEC / "executable_dotfiles-reconcile"
+ENGINE = Path(os.environ.get("DOTFILES_APP_BIN") or ROOT / "app/target/debug/dotfiles").resolve()
+HAS_ENGINE = ENGINE.is_file() and os.access(ENGINE, os.X_OK)
+if os.environ.get("DOTFILES_APP_BIN"):
+    assert HAS_ENGINE, f"DOTFILES_APP_BIN is not an executable file: {ENGINE}"
 
 if str(LIBEXEC) not in sys.path:
     sys.path.insert(0, str(LIBEXEC))
@@ -67,6 +72,8 @@ class ReconcileEnv:
             "XDG_DATA_HOME": str(self.home / ".local/share"),
             "PATH": os.pathsep.join(parts),
         }
+        if HAS_ENGINE:
+            base["DOTFILES_ENGINE_BIN"] = str(ENGINE)
         base.update(extra)
         return base
 
@@ -1651,15 +1658,124 @@ def test_system_initramfs_and_disable_fail_closed() -> None:
 # --- 9. Companions Domain & Service Transfer ----------------------------------------------------
 
 
+def test_companion_execution() -> None:
+    from reconcile.common import node_lock
+
+    with ReconcileEnv() as env:
+        directory = env.make_reconcile_d()
+        args = ["--domain", "companions"]
+        domain = "companion:demo"
+        env.write_cfg({"companions": [{"id": "demo"}]})
+        if not HAS_ENGINE:
+            env.stub_dotfiles(body='''[ "$*" = "__companion demo --dry-run --no-sudo --no-externals" ] || exit 1
+echo '{"domain":"companion:demo","status":"ok","summary":"preview","actions":[],"issues":[]}' ''')
+        env.stub_cmd("demo", '''set -eu
+[ "$*" = "reconcile --dry-run --no-sudo --no-externals" ]
+[ -z "${GH_TOKEN-}${GITHUB_TOKEN-}${AWS_SECRET_ACCESS_KEY-}" ]
+[ "$DOTFILES_RECONCILE_ACTIVE$DOTFILES_UPGRADE_BATCH$DOTFILES_NO_SUDO$DOTFILES_NO_EXTERNALS" = 1111 ]
+echo '{"schema_version":1,"status":"ok","summary":"preview"}' ''', directory=directory)
+        secrets = env.env(GH_TOKEN="test", GITHUB_TOKEN="test", AWS_SECRET_ACCESS_KEY="test")
+        with node_lock(env.env()):
+            dry = subprocess.run(
+                [sys.executable, "-B", str(RECONCILE), *args, "--dry-run", "--no-sudo", "--no-externals", "--json"],
+                env=secrets, text=True, capture_output=True, check=True, timeout=5,
+            )
+        assert json.loads(dry.stdout)["domains"][domain]["summary"] == "preview" and not env.state_path.exists()
+
+        for status in ("ok", "deferred", "skipped", "error"):
+            report = {"status": status, "summary": "result", "reason": "detail",
+                      "retry_hint": "retry", "actions": ["planned"], "issues": ["diagnostic"]}
+            if HAS_ENGINE:
+                provider = {"schema_version": 1, **report}
+                code = 3 if status == "error" else 0
+                env.stub_cmd("demo", f"echo '{json.dumps(provider)}'\nexit {code}", directory=directory)
+            else:
+                reply = {"domain": domain, **report}
+                env.stub_dotfiles(body=f'''[ "$*" = "__companion demo" ] || exit 1
+echo '{json.dumps(reply)}' ''')
+            res, data = env.run_json(args, check=False)
+            assert res.returncode == int(status == "error") and data["actions"] == ["planned"]
+            receipt = {k: v for k, v in report.items() if k != "actions"}
+            assert data["domains"][domain] == receipt == env.read_state()["domains"][domain]
+
+        env.run_json(["--domain", "skills"])
+        assert env.read_state()["domains"][domain] == receipt
+        ran = env.home / "ran"
+        if not HAS_ENGINE:
+            env.stub_dotfiles(body=f'touch "{ran}"')
+        for cid in ("demo", "other", "sibling"):
+            env.stub_cmd(cid, f'touch "{ran}"', directory=directory)
+        env.write_cfg({"companions": [{"id": "other"}, {"id": "a" * 65}]})
+        _, invalid = env.run_json(args, check=False)
+        assert list(invalid["domains"]) == ["companions"] and not ran.exists()
+        assert env.read_state()["domains"][domain] == receipt
+        template, instance = "service:vpn@.service", "service:vpn@demo.service"
+        for claims in ([[template], [instance]], [[instance], [template]], [[template, instance], []]):
+            env.write_cfg({"companions": [{"id": "demo", "owns": claims[0]}, {"id": "other", "owns": claims[1]}, {"id": "sibling"}]})
+            _, invalid = env.run_json(args, check=False)
+            assert invalid["domains"][domain]["reason"] == "invalid_companion_config" and not ran.exists()
+
+        env.write_cfg({"companions": [{"id": "demo"}]})
+        old = env.stub_dotfiles(body='[ "$1" = __companion ] && exit 2\nexit 1')
+        for engine in (old, env.home / "absent"):
+            _, data = env.run_json(args, env=env.env(DOTFILES_ENGINE_BIN=str(engine)))
+            assert data["domains"][domain]["reason"] == "companion_executor_unavailable" and not ran.exists()
+        for body in ("exit 1", "echo '{}'", "echo garbage"):
+            env.stub_dotfiles(body=body)
+            _, data = env.run_json(args, env=env.env(DOTFILES_ENGINE_BIN=""), check=False)
+            assert data["domains"][domain]["reason"] == "companion_exec_failed"
+
+        if not HAS_ENGINE:
+            return  # Provider output validation, size limits and timeouts belong to Rust.
+
+        valid = {"schema_version": 1, "status": "ok", "summary": "done"}
+        for patch in ({"schema_version": 2}, {"status": "unknown"}, {"actions": [1]}, {"issues": None}, {"summary": False}, {}):
+            env.stub_cmd("demo", f"echo '{json.dumps({**valid, **patch})}'\nexit {0 if patch else 1}", directory=directory)
+            assert env.run_json(args, check=False)[1]["domains"][domain]["reason"] == "companion_exec_failed"
+        for body in ("echo invalid", "head -c 65537 /dev/zero"):
+            env.stub_cmd("demo", body, directory=directory)
+            assert env.run_json(args, check=False)[1]["domains"][domain]["reason"] == "companion_exec_failed"
+
+        pid_file = env.home / "pid"
+        env.stub_cmd("demo", f'sleep 10 &\necho $! > "{pid_file}"\nwait', directory=directory)
+        start = time.monotonic()
+        res, data = env.run_json(args, env=env.env(DOTFILES_COMPANION_TIMEOUT_MS="100"), check=False)
+        assert time.monotonic() - start < 2 and res.returncode == 1
+        assert "timed out" in data["domains"][domain]["summary"]
+        assert env.read_state()["domains"][domain]["reason"] == "companion_exec_failed"
+        stat = Path(f"/proc/{int(pid_file.read_text())}/stat")
+        for _ in range(30):
+            try:
+                if stat.read_text().split()[2] == "Z":
+                    break
+            except FileNotFoundError:
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("grandchild survived companion timeout")
+
+
 def test_companions_boundary_and_transfer() -> None:
     from reconcile.handoff import parse_companion_ownership
 
     with ReconcileEnv("dotfiles-rec-comp-") as env:
         sc_log, df_log = env.home / "sc.log", env.home / "df.log"
         env.stub_systemctl(log=sc_log, list_units=("wg.service", "alma-server.service", "ssh-tunnel@foo.service", "vpn@corp.service"), active_units=("wg.service", "alma-server.service", "ssh-tunnel@foo.service", "vpn@corp.service"))
-        env.stub_dotfiles(log=df_log)
-
         reconcile_d = env.make_reconcile_d()
+        if HAS_ENGINE:
+            env.stub_dotfiles(log=df_log)
+        else:
+            env.stub_dotfiles(body=f'''if [ "$1" != __companion ]; then
+    echo "$*" >> "{df_log}"
+    exit 0
+fi
+[ "$2" = example-net ] || exit 1
+if [ -x "{reconcile_d}/example-net" ]; then
+    "{reconcile_d}/example-net" >/dev/null || exit 1
+    echo '{{"domain":"companion:example-net","status":"ok","summary":"ready","actions":[],"issues":[]}}'
+    exit 0
+fi
+echo '{{"domain":"companion:example-net","status":"deferred","summary":"missing","reason":"companion_not_installed","actions":[],"issues":[]}}' ''')
         rogue_ran = env.home / "rogue-ran"
         env.stub_cmd("rogue-companion", f'touch "{rogue_ran}"\nexit 0', directory=reconcile_d)
 
@@ -1717,13 +1833,15 @@ def test_companions_boundary_and_transfer() -> None:
         assert env.run_json(["--domain", "user-services"])[1]["status"] == "ok"
         assert not sc_log.exists() and not df_log.exists() and all(p.exists() or p.is_symlink() for p in seeded)
 
-        # 3. Installed executable companion reports ok/companion_present without executing it; Transfer preserves units even if wg=True.
+        # 3. Only declared companions execute; Transfer preserves units even if wg=True.
         env.write_state({"user-services": prev_usvc})
         comp_ran = env.home / "comp-ran"
-        comp_bin = env.stub_cmd("example-net", f'touch "{comp_ran}"\nexit 0', directory=reconcile_d)
+        body = f'touch "{comp_ran}"\n' + '''echo '{"schema_version":1,"status":"ok","summary":"ready"}' '''
+        comp_bin = env.stub_cmd("example-net", body, directory=reconcile_d)
         _, p_tr = env.run_json(["--trigger", "manual", "--no-sudo"])
-        assert p_tr["domains"]["companion:example-net"]["reason"] == "companion_present"
-        assert not comp_ran.exists() and not rogue_ran.exists() and "companion:rogue-companion" not in p_tr["domains"]
+        assert p_tr["domains"]["companion:example-net"]["summary"] == "ready"
+        assert comp_ran.exists() and not rogue_ran.exists() and "companion:rogue-companion" not in p_tr["domains"]
+        comp_ran.unlink()
         assert not sc_log.exists() and not df_log.exists() and all(p.exists() or p.is_symlink() for p in seeded)
 
         env.write_cfg({**comp_cfg, "wg": True})
@@ -1731,39 +1849,42 @@ def test_companions_boundary_and_transfer() -> None:
         env.write_cfg(comp_cfg)
 
         # 4. Unsafe reconcile.d (0775 / symlink) and unsafe leaf (symlink / 0644 / 0775) fail closed as unsafe_companion_path.
-        env.write_state({"user-services": prev_usvc})
-        reconcile_d.chmod(0o775)
-        r_gw, p_gw = env.run_json(["--domain", "companions", "--domain", "user-services"], check=False)
-        assert r_gw.returncode == 1 and p_gw["domains"]["companion:example-net"]["reason"] == "unsafe_companion_path" and not sc_log.exists()
-        reconcile_d.chmod(0o755)
+        if HAS_ENGINE:
+            env.write_state({"user-services": prev_usvc})
+            reconcile_d.chmod(0o775)
+            r_gw, p_gw = env.run_json(["--domain", "companions", "--domain", "user-services"], check=False)
+            assert r_gw.returncode == 1 and p_gw["domains"]["companion:example-net"]["reason"] == "unsafe_companion_path" and not sc_log.exists()
+            reconcile_d.chmod(0o755)
 
-        real_t = env.stub_cmd("real-comp", "exit 0", directory=env.home)
-        comp_bin.unlink()
-        comp_bin.symlink_to(real_t)
-        assert env.run_json(["--domain", "companions"], check=False)[1]["domains"]["companion:example-net"]["reason"] == "unsafe_companion_path"
-        comp_bin.unlink()
-        comp_bin.write_text("#!/bin/sh\nexit 0\n")
-        for bad_mode in (0o644, 0o775):
-            comp_bin.chmod(bad_mode)
+            real_t = env.stub_cmd("real-comp", body, directory=reconcile_d)
+            comp_bin.unlink()
+            comp_bin.symlink_to(real_t)
             assert env.run_json(["--domain", "companions"], check=False)[1]["domains"]["companion:example-net"]["reason"] == "unsafe_companion_path"
-        comp_bin.chmod(0o755)
+            comp_bin.unlink()
+            comp_bin.write_text(f"#!/bin/sh\n{body}\n")
+            for bad_mode in (0o644, 0o775):
+                comp_bin.chmod(bad_mode)
+                assert env.run_json(["--domain", "companions"], check=False)[1]["domains"]["companion:example-net"]["reason"] == "unsafe_companion_path"
+            comp_bin.chmod(0o755)
 
-        # Symlinked reconcile.d itself fails closed as unsafe_companion_path.
-        alt_d = env.home / "alt-reconcile-d"
-        shutil.move(str(reconcile_d), str(alt_d))
-        reconcile_d.symlink_to(alt_d)
-        assert env.run_json(["--domain", "companions"], check=False)[1]["domains"]["companion:example-net"]["reason"] == "unsafe_companion_path"
-        reconcile_d.unlink()
-        shutil.move(str(alt_d), str(reconcile_d))
+            # Symlinked reconcile.d itself fails closed as unsafe_companion_path.
+            alt_d = env.home / "alt-reconcile-d"
+            shutil.move(str(reconcile_d), str(alt_d))
+            reconcile_d.symlink_to(alt_d)
+            assert env.run_json(["--domain", "companions"], check=False)[1]["domains"]["companion:example-net"]["reason"] == "unsafe_companion_path"
+            reconcile_d.unlink()
+            shutil.move(str(alt_d), str(reconcile_d))
+            assert not comp_ran.exists()
 
         # 5. Invalid companion configs (duplicate resource, duplicate ID, bad ID, AND leading whitespace in owns)
         #    fail closed consistently in BOTH parse_companion_ownership AND reconcile_companions & user-services!
         _ow, ws_errs = parse_companion_ownership([{"id": "net", "owns": [" service:wg.service"]}])
         assert ws_errs, "parse_companion_ownership must reject leading whitespace"
 
-        env.write_cfg({"wg": False, "companions": [{"id": "net", "owns": [" service:wg.service"]}]})
+        env.write_cfg({"wg": False, "companions": [{"id": "net", "owns": [" service:wg.service"]}, {"id": "rogue-companion"}]})
         r_ws, p_ws = env.run_json(["--domain", "companions"], check=False)
         assert r_ws.returncode == 1 and p_ws["domains"]["companion:net"]["reason"] == "invalid_companion_config", p_ws
+        assert p_ws["domains"]["companion:rogue-companion"]["reason"] == "invalid_companion_config" and not rogue_ran.exists(), p_ws
 
         env.write_state({"user-services": prev_usvc})
         env.write_cfg({"wg": False, "companions": [{"id": "Bad-ID", "owns": ["service:wg.service"]}]})
@@ -2026,6 +2147,7 @@ def main() -> int:
     test_user_services_scoping_bus_and_errors()
     test_user_services_deployed_digests_and_legacy_migration()
     test_system_initramfs_and_disable_fail_closed()
+    test_companion_execution()
     test_companions_boundary_and_transfer()
     test_first_boot_matrix()
     test_node_lock_hardening()

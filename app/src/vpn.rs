@@ -1,5 +1,5 @@
 use crate::infra::{
-    home_dir, load_chezmoi_data, which, xdg_data_home, xdg_state_home,
+    active_machine_name, deployed_context, home_dir, which, xdg_data_home, xdg_state_home,
 };
 use crate::process::{run_capture, run_probe};
 use crate::model::VpnProfileSpec;
@@ -85,7 +85,7 @@ pub enum VpnAction {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
-        /// Optional VPN profile id (e.g. `um`)
+        /// Optional VPN profile id
         target: Option<String>,
     },
     /// Authenticate (headless first, `--app` window only if MFA prompts) and start supervisor
@@ -130,7 +130,7 @@ pub enum VpnAction {
     /// On-demand SSH helper: connect silently when interactive and campus probe is unreachable
     #[command(hide = true)]
     Ensure {
-        /// VPN profile id (e.g. `um`)
+        /// VPN profile id
         target: Option<String>,
         /// Direct `host:port` probe checked before bringing up the VPN
         #[arg(long)]
@@ -174,6 +174,8 @@ pub struct VpnStatusReport {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct VpnRuntimeFile {
+    #[serde(default)]
+    connection_name: Option<String>,
     #[serde(default)]
     pub phase: String,
     #[serde(default)]
@@ -367,7 +369,7 @@ pub fn host_in_domain(host: &str, domain: &str) -> bool {
     !d.is_empty() && (h == d || h.ends_with(&format!(".{d}")))
 }
 
-/// Parent domain allowed to receive autofill credentials (`sslvpn.um.edu.mo` -> `um.edu.mo`).
+/// Parent domain allowed to receive autofill credentials (`sslvpn.example.edu` -> `example.edu`).
 /// Returns `None` for raw IP addresses and single-label suffixes (which would match a whole TLD).
 pub fn login_domain(host: &str) -> Option<String> {
     if host.parse::<IpAddr>().is_ok() {
@@ -377,35 +379,13 @@ pub fn login_domain(host: &str) -> Option<String> {
     domain.contains('.').then(|| domain.to_ascii_lowercase())
 }
 
-// --- catalog, paths, and one-time legacy migration -------------------------
-
-fn builtin_catalog() -> BTreeMap<String, VpnProfileSpec> {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "um".to_string(),
-        VpnProfileSpec {
-            name: "University of Macau".to_string(),
-            provider: "ivanti-nc".to_string(),
-            portal: "https://sslvpn.um.edu.mo".to_string(),
-            campus_ssh_host: "imrl".to_string(),
-            description: "University of Macau SSL VPN".to_string(),
-        },
-    );
-    map
-}
+// --- catalog and paths ----------------------------------------------------
 
 pub fn load_catalog_and_configured() -> (BTreeMap<String, VpnProfileSpec>, Vec<String>) {
-    let mut catalog = builtin_catalog();
-    let mut configured = Vec::new();
-    if let Ok(data) = load_chezmoi_data() {
-        for (k, v) in data.vpns {
-            catalog.insert(k, v);
-        }
-        if let Some(m) = data.machines.get(&data.machine) {
-            configured = m.vpns.clone();
-        }
-    }
-    (catalog, configured)
+    let (_, mut data) = deployed_context(&home_dir());
+    let machine = active_machine_name(&data);
+    let configured = data.machines.remove(&machine).map(|m| m.vpns).unwrap_or_default();
+    (data.vpns, configured)
 }
 
 pub fn resolve_profile(
@@ -417,25 +397,13 @@ pub fn resolve_profile(
             "unknown VPN profile '{id}' (declare `[vpns.{id}]` in .chezmoidata/vpns.toml)"
         ))
     })?;
-    let catalog_portal = if spec.portal.is_empty() && id == "um" {
-        "https://sslvpn.um.edu.mo".to_string()
-    } else {
-        spec.portal
-    };
-    let mut portal = catalog_portal.clone();
-    if let Ok(override_url) = env::var("DOTFILES_VPN_PORTAL_URL")
-        && !override_url.is_empty()
-    {
-        portal = override_url;
-    } else if id == "um"
-        && let Ok(legacy_url) = env::var("UM_VPN_PORTAL_URL")
-        && !legacy_url.is_empty()
-    {
-        portal = legacy_url;
-    }
+    let portal = env::var("DOTFILES_VPN_PORTAL_URL")
+        .ok()
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| spec.portal.clone());
     let parsed_effective = parse_portal_url(&portal)?;
     let allow_stored_credentials = parsed_effective.scheme == "https"
-        && parse_portal_url(&catalog_portal).ok().is_some_and(|cat| {
+        && parse_portal_url(&spec.portal).ok().is_some_and(|cat| {
             let eff_dom = login_domain(&parsed_effective.host);
             eff_dom.is_some() && eff_dom == login_domain(&cat.host)
         });
@@ -486,10 +454,6 @@ impl VpnPaths {
         self.vpn_data_dir(id).join("chrome")
     }
 
-    fn legacy_um_profile_dir(&self) -> PathBuf {
-        self.data_home.join("um-vpn/chrome")
-    }
-
     fn runtime_state_path(&self, id: &str) -> PathBuf {
         self.state_home.join("dotfiles/vpn").join(format!("{id}.json"))
     }
@@ -516,6 +480,15 @@ fn read_runtime_state(paths: &VpnPaths, id: &str) -> VpnRuntimeFile {
         .ok()
         .and_then(|txt| serde_json::from_str::<VpnRuntimeFile>(&txt).ok())
         .unwrap_or_default()
+}
+
+impl ResolvedVpnProfile {
+    fn write_state(&self, paths: &VpnPaths, update: impl FnOnce(&mut VpnRuntimeFile)) {
+        write_runtime_state(paths, &self.id, |st| {
+            st.connection_name = Some(self.name.clone());
+            update(st);
+        });
+    }
 }
 
 fn write_runtime_state(paths: &VpnPaths, id: &str, update: impl FnOnce(&mut VpnRuntimeFile)) {
@@ -565,50 +538,10 @@ fn write_runtime_state(paths: &VpnPaths, id: &str, update: impl FnOnce(&mut VpnR
     }
 }
 
-/// Migrate `~/.local/share/um-vpn/chrome` into `~/.local/share/dotfiles/vpn/um/chrome`
-/// so Duo's remembered-device cookie carries over without costing a new Duo push.
-pub fn migrate_legacy_profile_if_needed(paths: &VpnPaths, id: &str) {
-    if id != "um" {
-        return;
-    }
-    let new_profile = paths.chrome_profile_dir(id);
-    let old_profile = paths.legacy_um_profile_dir();
-    if new_profile.exists() || !old_profile.exists() || profile_in_use(&old_profile, 0) {
-        return;
-    }
-    if let Some(parent) = new_profile.parent() {
-        if fs::create_dir_all(parent).is_err() {
-            return;
-        }
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-    }
-    if fs::rename(&old_profile, &new_profile).is_ok()
-        && let Some(old_root) = old_profile.parent()
-    {
-        let old_lock = old_root.join("keepalive.lock");
-        if old_lock.exists() {
-            // Only remove the legacy lock file if no predecessor keepalive still holds it.
-            let can_remove = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&old_lock)
-                .ok()
-                .is_some_and(|fh| {
-                    unsafe { libc::flock(fh.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
-                });
-            if can_remove {
-                let _ = fs::remove_file(&old_lock);
-            }
-        }
-        let _ = fs::remove_dir(old_root);
-    }
-}
-
 pub fn find_browser() -> Result<String, VpnError> {
     let explicit = env::var("DOTFILES_VPN_BROWSER")
         .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| env::var("UM_VPN_BROWSER").ok().filter(|s| !s.is_empty()));
+        .filter(|s| !s.is_empty());
 
     let candidates: Vec<String> = match &explicit {
         Some(b) => vec![b.clone()],
@@ -676,25 +609,10 @@ fn keyring_lookup_exact(attrs: &[&str]) -> Option<String> {
 }
 
 pub fn keyring_get_sign_in(id: &str) -> Option<(String, String)> {
-    let user = keyring_lookup_exact(&["service", "dotfiles-vpn", "profile", id, "field", "username"]);
-    if let Some(u) = user {
-        let pass = keyring_lookup_exact(&[
-            "service",
-            "dotfiles-vpn",
-            "profile",
-            id,
-            "field",
-            "password",
-        ])?;
-        return Some((u, pass));
-    }
-    // Transparent fallback for existing credentials saved by standalone um-vpn v2.0.
-    if id == "um" {
-        let u = keyring_lookup_exact(&["service", "um-vpn", "field", "username"])?;
-        let p = keyring_lookup_exact(&["service", "um-vpn", "field", "password"])?;
-        return Some((u, p));
-    }
-    None
+    let lookup = |field| {
+        keyring_lookup_exact(&["service", "dotfiles-vpn", "profile", id, "field", field])
+    };
+    Some((lookup("username")?, lookup("password")?))
 }
 
 pub fn keyring_store_sign_in(
@@ -736,32 +654,16 @@ pub fn keyring_store_sign_in(
             )));
         }
     }
-    // Retire the legacy um-vpn keyring slot only after both new items succeeded.
-    if id == "um" {
-        let _ = secret_tool_call(&["clear", "service", "um-vpn"], b"");
-    }
     write_runtime_state(paths, id, |st| {
+        st.connection_name = Some(display_name.to_string());
         st.credentials_stored = Some(true);
     });
     Ok(())
 }
 
-/// Clear both the new multi-profile slot and, for `um`, the legacy `service=um-vpn` slot
-/// so a rejected password can never survive in the fallback entry.
 pub fn keyring_clear_sign_in(paths: &VpnPaths, id: &str) -> bool {
-    let mut cleared = false;
-    if let Some((rc, _, _)) =
-        secret_tool_call(&["clear", "service", "dotfiles-vpn", "profile", id], b"")
-        && rc == 0
-    {
-        cleared = true;
-    }
-    if id == "um"
-        && let Some((rc, _, _)) = secret_tool_call(&["clear", "service", "um-vpn"], b"")
-        && rc == 0
-    {
-        cleared = true;
-    }
+    let cleared = secret_tool_call(&["clear", "service", "dotfiles-vpn", "profile", id], b"")
+        .is_some_and(|(rc, _, _)| rc == 0);
     write_runtime_state(paths, id, |st| {
         st.credentials_stored = Some(false);
     });
@@ -1833,7 +1735,7 @@ impl AdfsSignIn {
             }
             SignInProgress::WatchingSubmit { tab, page_origin } => {
                 let Some(host) = tabs.get(&tab) else {
-                    // Navigated off `*.um.edu.mo` (e.g. to Duo `duosecurity.com`): past ADFS password.
+                    // Navigated off `*.example.edu` (e.g. to Duo `duosecurity.com`): past ADFS password.
                     self.state = SignInProgress::PastPassword {
                         since: Instant::now(),
                     };
@@ -2142,7 +2044,7 @@ pub fn authenticate_portal(
 
     let sign_in = if profile.allow_stored_credentials {
         let creds = keyring_get_sign_in(&profile.id);
-        write_runtime_state(paths, &profile.id, |st| {
+        profile.write_state(paths, |st| {
             st.credentials_stored = Some(creds.is_some());
         });
         creds
@@ -2852,7 +2754,7 @@ pub fn has_active_campus_vpn(vpns: &[String]) -> bool {
     if vpns.is_empty() {
         return false;
     }
-    let catalog = builtin_catalog();
+    let (catalog, _) = load_catalog_and_configured();
     if let Some(report) = collect_vpn(vpns, &catalog, false) {
         return report
             .entries
@@ -3083,7 +2985,7 @@ fn connect_profile_unlocked(
         )
         && let Some(rtt) = probe_active_tunnel(profile, Duration::from_millis(800))
     {
-        write_runtime_state(paths, &profile.id, |st| {
+        profile.write_state(paths, |st| {
             st.phase = "on".to_string();
             st.rtt_ms = Some(rtt);
             st.last_verified_epoch = Some(now_epoch());
@@ -3092,7 +2994,6 @@ fn connect_profile_unlocked(
         return Ok(Some(rtt));
     }
 
-    migrate_legacy_profile_if_needed(paths, &profile.id);
     let browser = find_browser()?;
     ensure_nm_connection(profile, force_tcp)?;
     let profile_dir = paths.chrome_profile_dir(&profile.id);
@@ -3108,7 +3009,7 @@ fn connect_profile_unlocked(
     connect_nm(&profile.name, profile.provider, &dsid, &profile.portal)?;
     let rtt = probe_active_tunnel(profile, PROBE_TIMEOUT);
     let verified = rtt.map(|_| now_epoch());
-    write_runtime_state(paths, &profile.id, |st| {
+    profile.write_state(paths, |st| {
         st.phase = "on".to_string();
         st.rtt_ms = rtt;
         st.last_verified_epoch = verified;
@@ -3132,7 +3033,10 @@ fn connect_profile_once(
 fn cmd_supervise(target: &str) -> Result<i32> {
     install_signal_handlers();
     let paths = VpnPaths::from_env();
-    let (catalog, _) = load_catalog_and_configured();
+    let (catalog, configured) = load_catalog_and_configured();
+    if !configured.iter().any(|id| id == target) {
+        return Ok(0);
+    }
     let profile = match resolve_profile(target, &catalog) {
         Ok(p) => p,
         Err(e) => {
@@ -3179,7 +3083,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                     );
                     if let Ok(_connect_lock) = acquire_connect_lock(&paths, &profile.id) {
                         let _ = disconnect_nm(&profile.name);
-                        write_runtime_state(&paths, &profile.id, |st| {
+                        profile.write_state(&paths, |st| {
                             st.phase = "standby".to_string();
                             st.rtt_ms = None;
                             st.last_verified_epoch = None;
@@ -3217,7 +3121,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                             }
                             esp_degraded_since = None;
                             notified_esp_degraded = false;
-                            write_runtime_state(&paths, &profile.id, |st| {
+                            profile.write_state(&paths, |st| {
                                 st.phase = "on".to_string();
                                 st.rtt_ms = Some(rtt);
                                 st.last_verified_epoch = Some(now_epoch());
@@ -3229,7 +3133,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                             } else {
                                 "running over TLS (UDP ESP unavailable)"
                             };
-                            write_runtime_state(&paths, &profile.id, |st| {
+                            profile.write_state(&paths, |st| {
                                 st.phase = "on".to_string();
                                 st.rtt_ms = Some(rtt);
                                 st.last_verified_epoch = Some(now_epoch());
@@ -3253,7 +3157,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                                             esp_recovery_attempts += 1;
                                             saw_esp_this_session = false;
                                             let _ = disconnect_nm(&profile.name);
-                                            write_runtime_state(&paths, &profile.id, |st| {
+                                            profile.write_state(&paths, |st| {
                                                 st.rtt_ms = None;
                                                 st.last_verified_epoch = None;
                                             });
@@ -3274,7 +3178,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                         }
                     } else {
                         // Invalidate ensure fast-path immediately on first missed probe.
-                        write_runtime_state(&paths, &profile.id, |st| {
+                        profile.write_state(&paths, |st| {
                             st.last_verified_epoch = None;
                         });
                         if !has_non_vpn_default_route() {
@@ -3296,7 +3200,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                         }
 
                         if let Some(rtt) = recovered_rtt {
-                            write_runtime_state(&paths, &profile.id, |st| {
+                            profile.write_state(&paths, |st| {
                                 st.phase = "on".to_string();
                                 st.rtt_ms = Some(rtt);
                                 st.last_verified_epoch = Some(now_epoch());
@@ -3318,7 +3222,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                         if let Some(rtt) =
                             probe_active_tunnel(&profile, Duration::from_millis(1000))
                         {
-                            write_runtime_state(&paths, &profile.id, |st| {
+                            profile.write_state(&paths, |st| {
                                 st.phase = "on".to_string();
                                 st.rtt_ms = Some(rtt);
                                 st.last_verified_epoch = Some(now_epoch());
@@ -3328,7 +3232,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                         }
                         if campus_reachable_over_vpn(&profile) {
                             // Campus DNS hiccup while VPN data path is still passing TCP.
-                            write_runtime_state(&paths, &profile.id, |st| {
+                            profile.write_state(&paths, |st| {
                                 st.phase = "on".to_string();
                                 st.last_verified_epoch = Some(now_epoch());
                                 st.detail = None;
@@ -3345,7 +3249,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                             profile.id
                         );
                         let _ = disconnect_nm(&profile.name);
-                        write_runtime_state(&paths, &profile.id, |st| {
+                        profile.write_state(&paths, |st| {
                             st.rtt_ms = None;
                             st.last_verified_epoch = None;
                         });
@@ -3367,7 +3271,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                     campus_standby_synced = false;
                     saw_esp_this_session = false;
                     esp_recovery_attempts = 0;
-                    write_runtime_state(&paths, &profile.id, |st| {
+                    profile.write_state(&paths, |st| {
                         st.phase = "waiting-network".to_string();
                         st.rtt_ms = None;
                         st.last_verified_epoch = None;
@@ -3380,7 +3284,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                 if is_directly_on_campus(&profile, false) {
                     saw_esp_this_session = false;
                     esp_recovery_attempts = 0;
-                    write_runtime_state(&paths, &profile.id, |st| {
+                    profile.write_state(&paths, |st| {
                         st.phase = "standby".to_string();
                         st.rtt_ms = None;
                         st.last_verified_epoch = None;
@@ -3412,7 +3316,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                     }
                     Err(VpnError::NeedsAuth(reason)) => {
                         eprintln!("vpn-supervise({}): paused ({reason})", profile.id);
-                        write_runtime_state(&paths, &profile.id, |st| {
+                        profile.write_state(&paths, |st| {
                             st.phase = "needs-auth".to_string();
                             st.rtt_ms = None;
                             st.last_verified_epoch = None;
@@ -3431,7 +3335,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                             profile.id,
                             backoff.as_secs()
                         );
-                        write_runtime_state(&paths, &profile.id, |st| {
+                        profile.write_state(&paths, |st| {
                             st.phase = "retrying".to_string();
                             st.rtt_ms = None;
                             st.last_verified_epoch = None;
@@ -3461,13 +3365,8 @@ pub fn collect_vpn(
         .join(".config/systemd/user")
         .join(VPN_TEMPLATE_UNIT)
         .is_file();
-    if !template_present && configured_vpns.is_empty() {
+    if configured_vpns.is_empty() {
         return None;
-    }
-
-    let mut merged_catalog = builtin_catalog();
-    for (k, v) in catalog {
-        merged_catalog.insert(k.clone(), v.clone());
     }
 
     let openconnect_plugin = openconnect_plugin_present();
@@ -3477,7 +3376,7 @@ pub fn collect_vpn(
     let entries = configured_vpns
         .iter()
         .map(|id| {
-            let resolved = resolve_profile(id, &merged_catalog).unwrap_or(ResolvedVpnProfile {
+            let resolved = resolve_profile(id, catalog).unwrap_or(ResolvedVpnProfile {
                 id: id.clone(),
                 name: id.clone(),
                 provider: VpnProviderKind::IvantiPulse,
@@ -3536,7 +3435,7 @@ pub fn collect_vpn(
             };
 
             let credentials_hint = rt.credentials_stored.unwrap_or_else(|| {
-                paths.chrome_profile_dir(id).exists() || paths.legacy_um_profile_dir().exists()
+                paths.chrome_profile_dir(id).exists()
             });
 
             VpnEntry {
@@ -3605,13 +3504,8 @@ pub(crate) fn collect_vpn_bootstrap(
         .join(".config/systemd/user")
         .join(VPN_TEMPLATE_UNIT)
         .is_file();
-    if !template_present && configured_vpns.is_empty() {
+    if configured_vpns.is_empty() {
         return None;
-    }
-
-    let mut merged_catalog = builtin_catalog();
-    for (k, v) in catalog {
-        merged_catalog.insert(k.clone(), v.clone());
     }
 
     let openconnect_plugin = openconnect_plugin_present();
@@ -3621,7 +3515,7 @@ pub(crate) fn collect_vpn_bootstrap(
     let entries = configured_vpns
         .iter()
         .map(|id| {
-            let resolved = resolve_profile(id, &merged_catalog).unwrap_or(ResolvedVpnProfile {
+            let resolved = resolve_profile(id, catalog).unwrap_or(ResolvedVpnProfile {
                 id: id.clone(),
                 name: id.clone(),
                 provider: VpnProviderKind::IvantiPulse,
@@ -3653,7 +3547,7 @@ pub(crate) fn collect_vpn_bootstrap(
                 None
             };
             let credentials_hint = rt.credentials_stored.unwrap_or_else(|| {
-                paths.chrome_profile_dir(id).exists() || paths.legacy_um_profile_dir().exists()
+                paths.chrome_profile_dir(id).exists()
             });
             VpnEntry {
                 id: id.clone(),
@@ -3681,17 +3575,13 @@ pub(crate) fn collect_vpn_bootstrap(
     })
 }
 
-fn select_single_target(
-    explicit: Option<&str>,
-    configured: &[String],
-    catalog: &BTreeMap<String, VpnProfileSpec>,
-) -> Result<ResolvedVpnProfile, VpnError> {
+fn single_target_id<'a>(explicit: Option<&'a str>, configured: &'a [String]) -> Result<&'a str, VpnError> {
     if let Some(id) = explicit {
-        return resolve_profile(id, catalog);
+        return Ok(id);
     }
     match configured {
-        [only] => resolve_profile(only, catalog),
-        [] => resolve_profile("um", catalog),
+        [only] => Ok(only),
+        [] => Err(VpnError::Message("no VPN profiles configured".to_string())),
         many => Err(VpnError::Message(format!(
             "multiple VPN profiles configured ({}) — specify one explicitly",
             many.join(", ")
@@ -3699,46 +3589,71 @@ fn select_single_target(
     }
 }
 
-fn select_multi_targets(
+fn select_single_target(
     explicit: Option<&str>,
     configured: &[String],
     catalog: &BTreeMap<String, VpnProfileSpec>,
-) -> Result<Vec<ResolvedVpnProfile>, VpnError> {
-    if let Some(id) = explicit {
-        return Ok(vec![resolve_profile(id, catalog)?]);
+) -> Result<ResolvedVpnProfile, VpnError> {
+    let profile = resolve_profile(single_target_id(explicit, configured)?, catalog)?;
+    if !configured.iter().any(|c| c == &profile.id) {
+        return Err(VpnError::Message(format!(
+            "VPN profile '{}' is not selected on this machine", profile.id
+        )));
     }
-    if configured.is_empty() {
-        return Ok(vec![resolve_profile("um", catalog)?]);
+    Ok(profile)
+}
+
+struct TeardownTarget {
+    id: String,
+    name: String,
+}
+
+fn teardown_target(
+    paths: &VpnPaths,
+    id: &str,
+    catalog: &BTreeMap<String, VpnProfileSpec>,
+) -> Result<TeardownTarget, VpnError> {
+    if !crate::provider_exec::valid_id(id, 64) {
+        return Err(VpnError::Message(format!("invalid VPN profile id '{id}'")));
     }
-    configured
-        .iter()
-        .map(|id| resolve_profile(id, catalog))
-        .collect()
+    // Reconcile may retire the machine selection and catalog entry together.
+    let name = match catalog.get(id) {
+        Some(spec) if spec.name.is_empty() => id.to_string(),
+        Some(spec) => spec.name.clone(),
+        None => read_runtime_state(paths, id).connection_name.unwrap_or_else(|| id.to_string()),
+    };
+    Ok(TeardownTarget { id: id.to_string(), name })
+}
+
+fn disconnect_target(paths: &VpnPaths, target: &TeardownTarget) -> Result<bool, VpnError> {
+    let changed = nm_connection_exists(&target.name) && disconnect_nm(&target.name)?;
+    write_runtime_state(paths, &target.id, |st| {
+        st.connection_name = Some(target.name.clone());
+        st.phase = "off".to_string();
+        st.rtt_ms = None;
+        st.last_verified_epoch = None;
+        st.detail = None;
+    });
+    Ok(changed)
 }
 
 pub fn set_vpn_targets_off(targets: &[String], catalog: &BTreeMap<String, VpnProfileSpec>) -> bool {
     let paths = VpnPaths::from_env();
     let mut all_ok = true;
     for id in targets {
-        let _ = stop_supervisor_unit(id);
-        if let Ok(profile) = resolve_profile(id, catalog)
-            && disconnect_nm(&profile.name).is_err()
-        {
+        let Ok(target) = teardown_target(&paths, id, catalog) else {
             all_ok = false;
-        }
-        write_runtime_state(&paths, id, |st| {
-            st.phase = "off".to_string();
-            st.rtt_ms = None;
-            st.last_verified_epoch = None;
-            st.detail = None;
-        });
+            continue;
+        };
+        let _ = stop_supervisor_unit(id);
+        all_ok &= disconnect_target(&paths, &target).is_ok();
     }
     crate::wg::sync_wg_for_campus_change(false);
     all_ok
 }
 
 /// Zero-subprocess `<1ms` fast-path for SSH `Match ... exec "dotfiles network vpn ensure ..."`.
-/// Runs before `load_catalog_and_configured()` (which spawns `chezmoi data`) and `nmcli`.
+/// Runs before loading deployed data or invoking `nmcli`.
 fn try_ensure_fast_path(target: Option<&str>) -> bool {
     if env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1")
         || env::var("DOTFILES_VPN_AUTO").as_deref() == Ok("0")
@@ -3751,7 +3666,9 @@ fn try_ensure_fast_path(target: Option<&str>) -> bool {
     if !has_tty {
         return true;
     }
-    let id = target.unwrap_or("um");
+    let Some(id) = target else {
+        return false;
+    };
     let paths = VpnPaths::from_env();
     let rt = read_runtime_state(&paths, id);
     is_ensure_cache_fresh(&rt, now_epoch(), has_up_tunnel_netdev())
@@ -3790,11 +3707,13 @@ fn cmd_status(json_out: bool, explicit_target: Option<&str>) -> Result<i32> {
     let (catalog, mut configured) = load_catalog_and_configured();
     if let Some(t) = explicit_target {
         configured = vec![t.to_string()];
-    } else if configured.is_empty() {
-        configured = vec!["um".to_string()];
     }
 
-    let report = collect_vpn(&configured, &catalog, true).unwrap_or(VpnStatusReport {
+    if configured.is_empty() && !json_out {
+        println!("No VPN profiles configured.");
+        return Ok(0);
+    }
+    let report = collect_vpn(&configured, &catalog, true).unwrap_or_else(|| VpnStatusReport {
         template_present: false,
         openconnect_plugin: openconnect_plugin_present(),
         browser: find_browser().ok(),
@@ -3899,7 +3818,7 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
             }
 
             if is_directly_on_campus(&profile, nm_active) {
-                write_runtime_state(&paths, &profile.id, |st| {
+                profile.write_state(&paths, |st| {
                     st.phase = "standby".to_string();
                     st.rtt_ms = None;
                     st.last_verified_epoch = None;
@@ -3941,24 +3860,21 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
             Ok(0)
         }
         VpnAction::Off { target } => {
-            let profiles = select_multi_targets(target.as_deref(), &configured, &catalog)?;
-            let ids: Vec<String> = profiles.iter().map(|p| p.id.clone()).collect();
+            let ids = target.as_ref().map(std::slice::from_ref).unwrap_or(&configured);
+            if ids.is_empty() {
+                return Ok(0);
+            }
             let mut any_changed = false;
-            for p in &profiles {
+            for id in ids {
+                let p = teardown_target(&paths, id, &catalog)?;
                 let (was_svc, _) = unit_service_state(&p.id);
-                if which("systemctl").is_some() && was_svc && !stop_supervisor_unit(&p.id) {
+                if !stop_supervisor_unit(&p.id) && was_svc {
                     uerr.print_warn_stderr(
                         &format!("could not stop {}", vpn_unit_name(&p.id)),
                         None,
                     );
                 }
-                let was_nm = disconnect_nm(&p.name)?;
-                write_runtime_state(&paths, &p.id, |st| {
-                    st.phase = "off".to_string();
-                    st.rtt_ms = None;
-                    st.last_verified_epoch = None;
-                    st.detail = None;
-                });
+                let was_nm = disconnect_target(&paths, &p)?;
                 if was_svc || was_nm {
                     any_changed = true;
                 }
@@ -4023,12 +3939,10 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
             Ok(0)
         }
         VpnAction::Forget { target } => {
-            let profile = select_single_target(target.as_deref(), &configured, &catalog)?;
+            let id = single_target_id(target.as_deref(), &configured)?;
+            let profile = teardown_target(&paths, id, &catalog)?;
             let profile_dir = paths.chrome_profile_dir(&profile.id);
-            let legacy_dir = paths.legacy_um_profile_dir();
-            if profile_in_use(&profile_dir, 0)
-                || (profile.id == "um" && profile_in_use(&legacy_dir, 0))
-            {
+            if profile_in_use(&profile_dir, 0) {
                 return Err(VpnError::Message(
                     "a Chrome login window is still open; close it before running forget"
                         .to_string(),
@@ -4058,10 +3972,6 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 fs::remove_dir_all(&profile_dir)
                     .map_err(|e| VpnError::Message(format!("could not remove profile: {e}")))?;
                 removed.push("browser profile".to_string());
-            }
-            if profile.id == "um" && legacy_dir.exists() {
-                let _ = fs::remove_dir_all(&legacy_dir);
-                removed.push("legacy um-vpn browser profile".to_string());
             }
             if keyring_clear_sign_in(&paths, &profile.id) {
                 removed.push("stored keyring sign-in".to_string());
@@ -4097,8 +4007,10 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
             Ok(0)
         }
         VpnAction::Ensure { target, probe } => {
-            // Never trigger VPN side-effects inside agent-jail or when auto-connect is disabled.
-            if env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1")
+            // Residual SSH drop-ins must not reactivate deselected profiles.
+            if configured.is_empty()
+                || target.as_ref().is_some_and(|id| !configured.contains(id))
+                || env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1")
                 || env::var("DOTFILES_VPN_AUTO").as_deref() == Ok("0")
                 || env::var("DOTFILES_PASSIVE_PROBE").as_deref() == Ok("1")
             {
@@ -4128,7 +4040,7 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 return Ok(0);
             }
             if let Some(rtt) = probe_active_tunnel(&profile, Duration::from_millis(1200)) {
-                write_runtime_state(&paths, &profile.id, |st| {
+                profile.write_state(&paths, |st| {
                     st.phase = "on".to_string();
                     st.rtt_ms = Some(rtt);
                     st.last_verified_epoch = Some(now_epoch());
@@ -4140,7 +4052,7 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
             // If NM claims `activated` while probes failed, cycle the stalled connection.
             if nm_connection_state_checked(&profile.name)?.as_deref() == Some("activated") {
                 let _ = disconnect_nm(&profile.name);
-                write_runtime_state(&paths, &profile.id, |st| {
+                profile.write_state(&paths, |st| {
                     st.rtt_ms = None;
                     st.last_verified_epoch = None;
                 });
@@ -4177,45 +4089,45 @@ mod tests {
 
     #[test]
     fn url_and_domain_boundaries_enforce_https_and_suffix_rules() {
-        let um = parse_portal_url("https://sslvpn.um.edu.mo").expect("valid https url");
-        assert_eq!(um.scheme, "https");
-        assert_eq!(um.host, "sslvpn.um.edu.mo");
-        assert_eq!(um.port, None);
-        assert_eq!(login_domain(&um.host).as_deref(), Some("um.edu.mo"));
+        let portal = parse_portal_url("https://sslvpn.example.edu").expect("valid https url");
+        assert_eq!(portal.scheme, "https");
+        assert_eq!(portal.host, "sslvpn.example.edu");
+        assert_eq!(portal.port, None);
+        assert_eq!(login_domain(&portal.host).as_deref(), Some("example.edu"));
 
         // Plain http is rejected for non-loopback hosts, allowed on *.localhost for stand-in tests.
-        assert!(parse_portal_url("http://sslvpn.um.edu.mo").is_err());
-        let local = parse_portal_url("http://sslvpn.um.localhost:43210/").expect("loopback http");
+        assert!(parse_portal_url("http://sslvpn.example.edu").is_err());
+        let local = parse_portal_url("http://sslvpn.example.localhost:43210/").expect("loopback http");
         assert_eq!(local.scheme, "http");
-        assert_eq!(local.host, "sslvpn.um.localhost");
+        assert_eq!(local.host, "sslvpn.example.localhost");
         assert_eq!(local.port, Some(43210));
-        assert_eq!(login_domain(&local.host).as_deref(), Some("um.localhost"));
+        assert_eq!(login_domain(&local.host).as_deref(), Some("example.localhost"));
 
         // Raw IPs and single-label suffixes never get autofill domains.
         assert_eq!(login_domain("127.0.0.1"), None);
-        assert_eq!(login_domain("um.mo"), None);
+        assert_eq!(login_domain("example.edu"), None);
 
         // Control characters / newlines rejected so nmcli secrets cannot be injected.
-        assert!(parse_portal_url("https://sslvpn.um.edu.mo\nfoo:bar").is_err());
+        assert!(parse_portal_url("https://sslvpn.example.edu\nfoo:bar").is_err());
 
         // Cookie domain matching follows RFC 6265: host-only must match exact portal host;
         // leading-dot domain cookies match portal host or its parent domain only.
         let cookies = vec![
-            json!({"name": "DSID", "domain": "evil-sslvpn.um.edu.mo", "value": "bad1"}),
-            json!({"name": "DSID", "domain": "um.edu.mo", "value": "bad2"}),
-            json!({"name": "DSID", "domain": "child.sslvpn.um.edu.mo", "value": "bad3"}),
-            json!({"name": "DSLastAccess", "domain": "sslvpn.um.edu.mo", "value": "bad4"}),
-            json!({"name": "DSID", "domain": "sslvpn.um.edu.mo", "value": ""}),
-            json!({"name": "DSID", "domain": ".sslvpn.um.edu.mo", "value": "good-dsid"}),
+            json!({"name": "DSID", "domain": "evil-sslvpn.example.edu", "value": "bad1"}),
+            json!({"name": "DSID", "domain": "example.edu", "value": "bad2"}),
+            json!({"name": "DSID", "domain": "child.sslvpn.example.edu", "value": "bad3"}),
+            json!({"name": "DSLastAccess", "domain": "sslvpn.example.edu", "value": "bad4"}),
+            json!({"name": "DSID", "domain": "sslvpn.example.edu", "value": ""}),
+            json!({"name": "DSID", "domain": ".sslvpn.example.edu", "value": "good-dsid"}),
         ];
         assert_eq!(
-            find_dsid_in_cookies(&cookies, "sslvpn.um.edu.mo").as_deref(),
+            find_dsid_in_cookies(&cookies, "sslvpn.example.edu").as_deref(),
             Some("good-dsid")
         );
-        assert_eq!(find_dsid_in_cookies(&cookies[..5], "sslvpn.um.edu.mo"), None);
-        let parent_domain_cookie = vec![json!({"name": "DSID", "domain": ".um.edu.mo", "value": "parent-ok"})];
+        assert_eq!(find_dsid_in_cookies(&cookies[..5], "sslvpn.example.edu"), None);
+        let parent_domain_cookie = vec![json!({"name": "DSID", "domain": ".example.edu", "value": "parent-ok"})];
         assert_eq!(
-            find_dsid_in_cookies(&parent_domain_cookie, "sslvpn.um.edu.mo").as_deref(),
+            find_dsid_in_cookies(&parent_domain_cookie, "sslvpn.example.edu").as_deref(),
             Some("parent-ok")
         );
 
@@ -4234,7 +4146,7 @@ mod tests {
         assert_eq!(u, "s1234567");
         assert_eq!(p, "p a$s\"wörd");
 
-        let full_txt = "top-secret-pw\nUsername: s7654321\nURI: https://sslvpn.um.edu.mo\n";
+        let full_txt = "top-secret-pw\nUsername: s7654321\nURI: https://sslvpn.example.edu\n";
         let (u2, p2) = parse_rbw_credentials(full_txt).expect("parse --full");
         assert_eq!(u2, "s7654321");
         assert_eq!(p2, "top-secret-pw");
@@ -4257,7 +4169,7 @@ mod tests {
             server.send_to(&reply, client).expect("send reply");
         });
 
-        let rtt = probe_dns_server(&server_addr, "sslvpn.um.edu.mo", Duration::from_secs(2));
+        let rtt = probe_dns_server(&server_addr, "sslvpn.example.edu", Duration::from_secs(2));
         handle.join().expect("join dns");
         assert!(rtt.is_some(), "expected verified DNS RTT");
 
@@ -4274,34 +4186,47 @@ mod tests {
         });
 
         let bad_rtt =
-            probe_dns_server(&bad_addr, "sslvpn.um.edu.mo", Duration::from_millis(150));
+            probe_dns_server(&bad_addr, "sslvpn.example.edu", Duration::from_millis(150));
         bad_handle.join().expect("join bad dns");
         assert!(bad_rtt.is_none(), "mismatched TXID must be rejected");
     }
 
     #[test]
-    fn legacy_um_vpn_profile_migrates_atomically() {
-        let tmp = env::temp_dir().join(format!("dotfiles-vpn-mig-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let old_chrome = tmp.join(".local/share/um-vpn/chrome");
-        fs::create_dir_all(&old_chrome).expect("mkdir old");
-        fs::write(old_chrome.join("Cookies"), b"duo-device-cookie").expect("seed cookie");
-        fs::write(tmp.join(".local/share/um-vpn/keepalive.lock"), b"").expect("seed lock");
+    fn vpn_defaults_require_machine_selection() {
+        let catalog = BTreeMap::from([("campus".to_string(), VpnProfileSpec {
+            provider: "ivanti-nc".into(),
+            portal: "https://vpn.example.edu".into(),
+            ..Default::default()
+        })]);
+        assert!(select_single_target(None, &[], &catalog).is_err());
+        assert!(matches!(
+            select_single_target(Some("campus"), &[], &catalog),
+            Err(VpnError::Message(msg)) if msg == "VPN profile 'campus' is not selected on this machine"
+        ));
+        assert!(collect_vpn(&[], &catalog, false).is_none());
+        assert!(collect_vpn_bootstrap(&[], &catalog).is_none());
+        let profile = select_single_target(None, &["campus".into()], &catalog).unwrap();
+        assert_eq!(profile.id, "campus");
+    }
 
+    #[test]
+    fn retired_teardown_uses_saved_connection_or_safe_id() {
+        let tmp = env::temp_dir().join(format!("dotfiles-vpn-retired-{}", std::process::id()));
         let paths = VpnPaths::under_root(&tmp);
-        migrate_legacy_profile_if_needed(&paths, "um");
-
-        let new_chrome = tmp.join(".local/share/dotfiles/vpn/um/chrome");
-        assert!(new_chrome.join("Cookies").is_file());
-        assert!(!old_chrome.exists());
-        assert!(!tmp.join(".local/share/um-vpn").exists());
-        let mode = fs::metadata(new_chrome.parent().unwrap())
-            .expect("meta")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o700);
-        let _ = fs::remove_dir_all(&tmp);
+        let mut catalog = BTreeMap::from([("campus".to_string(), VpnProfileSpec {
+            name: "Campus VPN".into(),
+            provider: "ivanti-nc".into(),
+            portal: "https://vpn.example.edu".into(),
+            ..Default::default()
+        })]);
+        resolve_profile("campus", &catalog).unwrap().write_state(&paths, |st| {
+            st.phase = "standby".into();
+        });
+        catalog.clear();
+        assert_eq!(teardown_target(&paths, "campus", &catalog).unwrap().name, "Campus VPN");
+        assert_eq!(teardown_target(&paths, "old", &catalog).unwrap().name, "old");
+        assert!(teardown_target(&paths, "../bad", &catalog).is_err());
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
@@ -4333,7 +4258,7 @@ mod tests {
                 "University of Macau",
                 VpnProviderKind::IvantiPulse,
                 "bad\ninjection",
-                "https://sslvpn.um.edu.mo"
+                "https://sslvpn.example.edu"
             )
             .is_err()
         );
@@ -4343,7 +4268,7 @@ mod tests {
             "University of Macau",
             VpnProviderKind::IvantiPulse,
             canary,
-            "https://sslvpn.um.edu.mo",
+            "https://sslvpn.example.edu",
         )
         .expect("connect_nm_with_bin pulse");
 
@@ -4357,7 +4282,7 @@ mod tests {
         assert_eq!(
             secrets_txt,
             format!(
-                "vpn.secrets.cookie:{canary}\nvpn.secrets.gateway:https://sslvpn.um.edu.mo\nvpn.secrets.gwcert:\nvpn.secrets.resolve:\n"
+                "vpn.secrets.cookie:{canary}\nvpn.secrets.gateway:https://sslvpn.example.edu\nvpn.secrets.gwcert:\nvpn.secrets.resolve:\n"
             )
         );
 
@@ -4366,7 +4291,7 @@ mod tests {
             "University of Macau",
             VpnProviderKind::IvantiNc,
             canary,
-            "https://sslvpn.um.edu.mo",
+            "https://sslvpn.example.edu",
         )
         .expect("connect_nm_with_bin nc");
 
@@ -4374,14 +4299,14 @@ mod tests {
         assert_eq!(
             nc_secrets_txt,
             format!(
-                "vpn.secrets.cookie:DSID={canary}\nvpn.secrets.gateway:https://sslvpn.um.edu.mo\nvpn.secrets.gwcert:\nvpn.secrets.resolve:\n"
+                "vpn.secrets.cookie:DSID={canary}\nvpn.secrets.gateway:https://sslvpn.example.edu\nvpn.secrets.gwcert:\nvpn.secrets.resolve:\n"
             )
         );
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    // Minimal stand-in HTTP server emulating UM portal + ADFS + optional Duo prompt
-    // on `sslvpn.um.localhost`, `websso1.um.localhost`, and `duo.other.localhost`.
+    // Minimal stand-in HTTP server emulating a portal + ADFS + optional Duo prompt
+    // on `sslvpn.example.localhost`, `websso1.example.localhost`, and `duo.other.localhost`.
     const ADFS_HTML: &str = r#"<!doctype html>
 <meta charset="utf-8"><title>Sign In</title>
 <form method="post" id="loginForm" action="/adfs/ls/">
@@ -4394,7 +4319,7 @@ mod tests {
 var Login = {
   submitLoginRequest: function () {
     var name = document.getElementById("userNameInput");
-    if (name.value.indexOf("@") < 0) { name.value += "@um.edu.mo"; }
+    if (name.value.indexOf("@") < 0) { name.value += "@example.edu"; }
     document.forms["loginForm"].submit();
     return false;
   }
@@ -4478,17 +4403,17 @@ var Login = {
                             let body = String::from_utf8_lossy(&buf[he..read_total]);
 
                             let mut guard = st.lock().unwrap();
-                            let resp = if host == "sslvpn.um.localhost" {
+                            let resp = if host == "sslvpn.example.localhost" {
                                 if is_post && first.contains("/login.cgi") {
                                     guard.confirm_posts.push(body.into_owned());
                                     if guard.reject_confirm {
                                         format!(
-                                            "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.um.localhost:{port}/dana-na/auth/url_default/welcome.cgi?p=user%2Dconfirm\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                            "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.example.localhost:{port}/dana-na/auth/url_default/welcome.cgi?p=user%2Dconfirm\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                         )
                                     } else {
                                         guard.confirmed = true;
                                         format!(
-                                            "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.um.localhost:{port}/dana/user/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                            "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.example.localhost:{port}/dana/user/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                         )
                                     }
                                 } else if guard.signed_in {
@@ -4504,7 +4429,7 @@ var Login = {
                                             )
                                         } else {
                                             format!(
-                                                "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.um.localhost:{port}/dana-na/auth/url_default/welcome.cgi?p=user%2Dconfirm\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                                "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.example.localhost:{port}/dana-na/auth/url_default/welcome.cgi?p=user%2Dconfirm\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                             )
                                         }
                                     } else {
@@ -4518,7 +4443,7 @@ var Login = {
                                     }
                                 } else {
                                     format!(
-                                        "HTTP/1.1 302 Found\r\nLocation: http://websso1.um.localhost:{port}/adfs/ls/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        "HTTP/1.1 302 Found\r\nLocation: http://websso1.example.localhost:{port}/adfs/ls/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                     )
                                 }
                             } else if host == "duo.other.localhost" {
@@ -4532,7 +4457,7 @@ var Login = {
                                     if first.contains("/complete") {
                                         guard.signed_in = true;
                                         format!(
-                                            "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.um.localhost:{port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                            "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.example.localhost:{port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                         )
                                     } else {
                                         let html = "<!doctype html><title>Duo</title><p id='msg'>Checking your device...</p><script>setTimeout(function(){document.getElementById('msg').textContent='Success! Logging you in...';},700);setTimeout(function(){location.href='/complete';},1500);</script>";
@@ -4546,7 +4471,7 @@ var Login = {
                                     // First visit (headless) stalls on Duo prompt; second visit (`--app` escalation) approves!
                                     guard.signed_in = true;
                                     format!(
-                                        "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.um.localhost:{port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.example.localhost:{port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                     )
                                 } else {
                                     let html = "<!doctype html><title>Duo Prompt</title><p>Approve Push</p>";
@@ -4578,7 +4503,7 @@ var Login = {
                                     } else {
                                         guard.signed_in = true;
                                         format!(
-                                            "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.um.localhost:{port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                            "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.example.localhost:{port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                         )
                                     }
                                 } else {
@@ -4670,18 +4595,18 @@ var Login = {
         // 1. Happy path: silent headless sign-in fills UMPASS once and returns DSID.
         let secret_pw = "p a$s'\"\\wörd-canary";
         let state1 = Arc::new(Mutex::new(StandInState {
-            expected_user: "s1234567@um.edu.mo".to_string(),
+            expected_user: "s1234567@example.edu".to_string(),
             expected_pass: secret_pw.to_string(),
             dsid: "dsid-happy-123".to_string(),
             ..Default::default()
         }));
         let (port1, stop1) = spawn_stand_in_portal(Arc::clone(&state1));
-        let url1 = format!("http://sslvpn.um.localhost:{port1}/");
+        let url1 = format!("http://sslvpn.example.localhost:{port1}/");
         let parsed1 = parse_portal_url(&url1).unwrap();
         let res1 = run_browser_attempt(
             BrowserAttempt {
                 paths: &test_paths,
-                profile_id: "um",
+                profile_id: "campus",
                 browser: &browser_str,
                 profile_dir: &tmp.join("p1"),
                 portal_url: &url1,
@@ -4702,7 +4627,7 @@ var Login = {
         }
         assert_eq!(
             state1.lock().unwrap().posts,
-            vec![("s1234567@um.edu.mo".to_string(), secret_pw.to_string())]
+            vec![("s1234567@example.edu".to_string(), secret_pw.to_string())]
         );
         let argv_log = fs::read_to_string(tmp.join("chrome-argv.log")).unwrap_or_default();
         assert!(!argv_log.contains("canary"), "password leaked into Chrome argv!");
@@ -4711,18 +4636,18 @@ var Login = {
 
         // 2. Wrong password: submitted at most once and triggers PasswordRejected -> EscalateToGui(keep=false).
         let state2 = Arc::new(Mutex::new(StandInState {
-            expected_user: "s1234567@um.edu.mo".to_string(),
+            expected_user: "s1234567@example.edu".to_string(),
             expected_pass: "right-pw".to_string(),
             dsid: "dsid-never".to_string(),
             ..Default::default()
         }));
         let (port2, stop2) = spawn_stand_in_portal(Arc::clone(&state2));
-        let url2 = format!("http://sslvpn.um.localhost:{port2}/");
+        let url2 = format!("http://sslvpn.example.localhost:{port2}/");
         let parsed2 = parse_portal_url(&url2).unwrap();
         let res2 = run_browser_attempt(
             BrowserAttempt {
                 paths: &test_paths,
-                profile_id: "um",
+                profile_id: "campus",
                 browser: &browser_str,
                 profile_dir: &tmp.join("p2"),
                 portal_url: &url2,
@@ -4748,19 +4673,19 @@ var Login = {
         // 3. Static Duo interactive prompt in headless escalates cleanly with keep_credentials=true,
         //    and Phase 2 (`--app=`) completes Duo and retrieves DSID.
         let state3 = Arc::new(Mutex::new(StandInState {
-            expected_user: "s1234567@um.edu.mo".to_string(),
+            expected_user: "s1234567@example.edu".to_string(),
             expected_pass: "right-pw".to_string(),
             dsid: "dsid-after-duo".to_string(),
             require_duo_on_headless: true,
             ..Default::default()
         }));
         let (port3, stop3) = spawn_stand_in_portal(Arc::clone(&state3));
-        let url3 = format!("http://sslvpn.um.localhost:{port3}/");
+        let url3 = format!("http://sslvpn.example.localhost:{port3}/");
         let parsed3 = parse_portal_url(&url3).unwrap();
         let phase1 = run_browser_attempt(
             BrowserAttempt {
                 paths: &test_paths,
-                profile_id: "um",
+                profile_id: "campus",
                 browser: &browser_str,
                 profile_dir: &tmp.join("p3"),
                 portal_url: &url3,
@@ -4783,7 +4708,7 @@ var Login = {
         let phase2 = run_browser_attempt(
             BrowserAttempt {
                 paths: &test_paths,
-                profile_id: "um",
+                profile_id: "campus",
                 browser: &browser_str,
                 profile_dir: &tmp.join("p3"),
                 portal_url: &url3,
@@ -4808,7 +4733,7 @@ var Login = {
         // 4. Slow/unreachable Duo navigation must return a transient VpnError::Message
         //    (so supervisor retries with backoff) rather than EscalateToGui / NeedsAuth.
         let state4 = Arc::new(Mutex::new(StandInState {
-            expected_user: "s1234567@um.edu.mo".to_string(),
+            expected_user: "s1234567@example.edu".to_string(),
             expected_pass: "right-pw".to_string(),
             dsid: "dsid-never".to_string(),
             require_duo_on_headless: true,
@@ -4816,12 +4741,12 @@ var Login = {
             ..Default::default()
         }));
         let (port4, stop4) = spawn_stand_in_portal(Arc::clone(&state4));
-        let url4 = format!("http://sslvpn.um.localhost:{port4}/");
+        let url4 = format!("http://sslvpn.example.localhost:{port4}/");
         let parsed4 = parse_portal_url(&url4).unwrap();
         let res4 = run_browser_attempt(
             BrowserAttempt {
                 paths: &test_paths,
-                profile_id: "um",
+                profile_id: "campus",
                 browser: &browser_str,
                 profile_dir: &tmp.join("p4"),
                 portal_url: &url4,
@@ -4845,7 +4770,7 @@ var Login = {
         // 5. Transitioning Duo page (Remembered Device auto-pass) resets the stability timer
         //    even when total Duo residence exceeds `mfa_grace`, completing silently without NeedsAuth.
         let state5 = Arc::new(Mutex::new(StandInState {
-            expected_user: "s1234567@um.edu.mo".to_string(),
+            expected_user: "s1234567@example.edu".to_string(),
             expected_pass: "right-pw".to_string(),
             dsid: "dsid-remembered-device".to_string(),
             require_duo_on_headless: true,
@@ -4853,12 +4778,12 @@ var Login = {
             ..Default::default()
         }));
         let (port5, stop5) = spawn_stand_in_portal(Arc::clone(&state5));
-        let url5 = format!("http://sslvpn.um.localhost:{port5}/");
+        let url5 = format!("http://sslvpn.example.localhost:{port5}/");
         let parsed5 = parse_portal_url(&url5).unwrap();
         let res5 = run_browser_attempt(
             BrowserAttempt {
                 paths: &test_paths,
-                profile_id: "um",
+                profile_id: "campus",
                 browser: &browser_str,
                 profile_dir: &tmp.join("p5"),
                 portal_url: &url5,
@@ -4902,12 +4827,12 @@ var Login = {
          -> (Result<AttemptResult, VpnError>, StandInState) {
             let shared = Arc::new(Mutex::new(state));
             let (port, stop) = spawn_stand_in_portal(Arc::clone(&shared));
-            let url = format!("http://sslvpn.um.localhost:{port}/");
+            let url = format!("http://sslvpn.example.localhost:{port}/");
             let parsed = parse_portal_url(&url).unwrap();
             let res = run_browser_attempt(
                 BrowserAttempt {
                     paths: &test_paths,
-                    profile_id: "um",
+                    profile_id: "campus",
                     browser: &browser_str,
                     profile_dir: &tmp.join(subdir),
                     portal_url: &url,
@@ -4928,7 +4853,7 @@ var Login = {
         // 1. Ivanti New-UX "Confirmation Open Sessions" (`welcome.cgi?p=user%2Dconfirm`) with a
         //    single `postfixSID` checkbox unlocking disabled `<button name="btnContinue">`.
         let single_session_html = r#"<!doctype html>
-<meta charset="utf-8"><title>UM SSL VPN - Confirmation Open Sessions</title>
+<meta charset="utf-8"><title>Campus SSL VPN - Confirmation Open Sessions</title>
 <form name="frmConfirmation" method="post" action="/dana-na/auth/url_default/login.cgi">
   <input type="hidden" name="FormDataStr" value="tok-single">
   <input type="checkbox" id="postfixSID_1" name="postfixSID" value="sid-old-1" onclick="syncBtn()">
@@ -4943,7 +4868,7 @@ function syncBtn() {
         let (res1, st1) = run_case(
             "c1",
             StandInState {
-                expected_user: "s1234567@um.edu.mo".to_string(),
+                expected_user: "s1234567@example.edu".to_string(),
                 expected_pass: "right-pw".to_string(),
                 dsid: "dsid-single-session".to_string(),
                 require_duo_on_headless: true,
@@ -4999,7 +4924,7 @@ function syncBtn() {
         // 3. Multiple open sessions with disabled `btnContinue` are ambiguous and escalate
         //    without terminating any session.
         let multi_session_html = r#"<!doctype html>
-<meta charset="utf-8"><title>UM SSL VPN - Confirmation Open Sessions</title>
+<meta charset="utf-8"><title>Campus SSL VPN - Confirmation Open Sessions</title>
 <form name="frmConfirmation" method="post" action="/dana-na/auth/url_default/login.cgi">
   <input type="hidden" name="FormDataStr" value="tok-multi">
   <input type="checkbox" name="postfixSID" value="sid-old-1">
@@ -5102,31 +5027,31 @@ function syncBtn() {
 
     #[test]
     fn chrome_proxy_split_args_pair_proxy_server_and_bypass_without_loopback_removal() {
-        let um = parse_portal_url("https://sslvpn.um.edu.mo").unwrap();
+        let portal = parse_portal_url("https://sslvpn.example.edu").unwrap();
         assert_eq!(
-            chrome_proxy_args_for_candidate(&um, Some("socks5h://127.0.0.1:1080"), false),
+            chrome_proxy_args_for_candidate(&portal, Some("socks5h://127.0.0.1:1080"), false),
             vec![
                 "--proxy-server=socks5://127.0.0.1:1080".to_string(),
-                "--proxy-bypass-list=sslvpn.um.edu.mo;*.um.edu.mo".to_string(),
+                "--proxy-bypass-list=sslvpn.example.edu;*.example.edu".to_string(),
             ]
         );
         assert_eq!(
-            chrome_proxy_args_for_candidate(&um, Some("http://127.0.0.1:1080/"), false),
+            chrome_proxy_args_for_candidate(&portal, Some("http://127.0.0.1:1080/"), false),
             vec![
                 "--proxy-server=http://127.0.0.1:1080".to_string(),
-                "--proxy-bypass-list=sslvpn.um.edu.mo;*.um.edu.mo".to_string(),
+                "--proxy-bypass-list=sslvpn.example.edu;*.example.edu".to_string(),
             ]
         );
         // Reject embedded credentials, control chars, unsupported schemes, and loopback test URLs.
         assert_eq!(
-            chrome_proxy_args_for_candidate(&um, Some("http://user:pw@127.0.0.1:1080"), false),
+            chrome_proxy_args_for_candidate(&portal, Some("http://user:pw@127.0.0.1:1080"), false),
             vec!["--no-proxy-server".to_string()]
         );
         assert_eq!(
-            chrome_proxy_args_for_candidate(&um, Some("http://127.0.0.1:1080\nfoo"), false),
+            chrome_proxy_args_for_candidate(&portal, Some("http://127.0.0.1:1080\nfoo"), false),
             vec!["--no-proxy-server".to_string()]
         );
-        let local = parse_portal_url("http://sslvpn.um.localhost:12345/").unwrap();
+        let local = parse_portal_url("http://sslvpn.example.localhost:12345/").unwrap();
         assert_eq!(
             chrome_proxy_args_for_candidate(&local, Some("http://127.0.0.1:1080"), false),
             vec!["--no-proxy-server".to_string()]
@@ -5136,6 +5061,7 @@ function syncBtn() {
     #[test]
     fn ensure_fast_path_requires_fresh_verified_epoch_and_up_tunnel() {
         let mut rt = VpnRuntimeFile {
+            connection_name: None,
             phase: "on".to_string(),
             rtt_ms: Some(12),
             updated_epoch: 1000,
@@ -5194,7 +5120,7 @@ function syncBtn() {
         );
         assert_eq!(
             parse_nm_vpn_data_field(
-                "cookie-flags = 2, disable_udp = no, gateway = sslvpn.um.edu.mo, protocol = pulse",
+                "cookie-flags = 2, disable_udp = no, gateway = sslvpn.example.edu, protocol = pulse",
                 "protocol"
             )
             .as_deref(),
@@ -5264,7 +5190,7 @@ function syncBtn() {
     #[test]
     fn busy_ssh_cmdline_classifier_ignores_idle_mux_and_waypipe() {
         assert!(!is_busy_ssh_cmdline("ssh", b"ssh: /tmp/ssh-1000-abc [mux]\0"));
-        assert!(!is_busy_ssh_cmdline("ssh", b"ssh\0-G\0imrl\0"));
+        assert!(!is_busy_ssh_cmdline("ssh", b"ssh\0-G\0hub\0"));
         assert!(!is_busy_ssh_cmdline("ssh", b"ssh\0-O\0check\0workstation\0"));
         assert!(!is_busy_ssh_cmdline("ssh", b"ssh\0-N\0-R\0/tmp/waypipe.sock\0workstation\0"));
         assert!(is_busy_ssh_cmdline("ssh", b"ssh\0workstation\0"));
