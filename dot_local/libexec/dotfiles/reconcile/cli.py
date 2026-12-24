@@ -22,14 +22,41 @@ from .common import (
     save_state,
     xdg_dir,
 )
-from .integrations import reconcile_integrations
+from .integrations import persisted_integrations_entry, reconcile_integrations
 from .secrets import reconcile_secrets
 from .skills import reconcile_skills
 from .system import reconcile_system
 from .toolchain import reconcile_toolchain
-from .user_services import reconcile_user_services
+from .user_services import persisted_user_services_entry, reconcile_user_services
 
 HOOK_TRIGGERS = {"mise", "fetch"}
+
+MISE_ROUTES: dict[str, tuple[tuple[str, frozenset[str] | None], ...]] = {
+    "zotero-mcp-server": (("skills", None),),
+    "herdr": (("integrations", frozenset({"herdr"})),),
+    "pnpm": (("integrations", frozenset({"pnpm"})),),
+    "dotfiles": (("user-services", frozenset({"wg"})),),
+}
+FETCH_ROUTES: dict[str, tuple[tuple[str, frozenset[str] | None], ...]] = {
+    "alma-server": (("user-services", frozenset({"alma"})),),
+}
+
+_STATUS_SEVERITY = {"skipped": 0, "ok": 1, "deferred": 2, "error": 3}
+
+
+class _SingleTriggerAction(argparse.Action):
+    """Reject repeated --trigger flags rather than letting a later flag widen scope."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f"argument {option_string}: may only be specified once")
+        setattr(namespace, self.dest, values)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -37,13 +64,15 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="dotfiles reconcile",
         description="Idempotent runtime reconciler for toolchain, skills, integrations, user services, and / system files.",
     )
-    parser.add_argument(
+    trigger_group = parser.add_mutually_exclusive_group()
+    trigger_group.add_argument(
         "--trigger",
+        action=_SingleTriggerAction,
         choices=("sync", "chezmoi", "upgrade", "mise", "fetch", "manual"),
-        default="manual",
+        default=None,
         help="Invocation trigger (controls domain scoping and fail-open hook behavior)",
     )
-    parser.add_argument(
+    trigger_group.add_argument(
         "--from-chezmoi",
         action="store_true",
         help="Alias for --trigger chezmoi",
@@ -56,7 +85,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--tool",
-        help="Tool id for --trigger mise (zotero-mcp-server, herdr, pnpm, dotfiles)",
+        action="append",
+        help="Tool id(s) for --trigger mise/fetch (repeatable or comma-separated)",
     )
     parser.add_argument(
         "--layers",
@@ -86,50 +116,127 @@ def _build_skills_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _parse_tools(raw_tools: list[str] | None) -> tuple[str, ...]:
+    if raw_tools is None:
+        return ()
+    tools: list[str] = []
+    for raw in raw_tools:
+        for part in raw.split(","):
+            tok = part.strip()
+            if tok and tok not in tools:
+                tools.append(tok)
+    return tuple(tools) if tools else ("",)
+
+
+def _requested_tools(ctx: ReconcileContext) -> tuple[str, ...]:
+    if ctx.tools:
+        return ctx.tools
+    if ctx.tool is not None:
+        return (ctx.tool,)
+    return ()
+
+
+def _merge_route_targets(
+    allowed: dict[str, set[str] | None],
+    targets: tuple[tuple[str, frozenset[str] | None], ...],
+) -> None:
+    for domain, sub_filter in targets:
+        if domain not in allowed:
+            allowed[domain] = None if sub_filter is None else set(sub_filter)
+        elif allowed[domain] is None or sub_filter is None:
+            allowed[domain] = None
+        else:
+            allowed[domain].update(sub_filter)
+
+
 def _plan_domains(ctx: ReconcileContext, explicit_domains: list[str] | None) -> list[tuple[str, set[str] | None]]:
-    """Return ordered [(domain_name, sub_filter_or_None), ...] for this trigger."""
-    if explicit_domains:
-        chosen = set(explicit_domains)
-        return [(d, None) for d in ALL_DOMAINS if d in chosen]
+    """Return ordered [(domain_name, sub_filter_or_None), ...] for effective_scope = allowed ∩ requested."""
+    allowed: dict[str, set[str] | None] = {}
 
     if ctx.trigger == "mise":
-        # Strictly unidirectional: never enter toolchain or system from a mise hook.
-        if ctx.tool == "zotero-mcp-server":
-            return [("skills", None)]
-        if ctx.tool == "herdr":
-            return [("integrations", {"herdr"})]
-        if ctx.tool == "pnpm":
-            return [("integrations", {"pnpm"})]
-        if ctx.tool == "dotfiles":
-            return [("user-services", {"wg"})]
-        return [("skills", None), ("integrations", {"pnpm", "herdr"}), ("user-services", {"wg"})]
-
-    if ctx.trigger == "fetch":
-        return [("user-services", {"alma"})]
-
-    if ctx.trigger == "upgrade":
+        # Strictly unidirectional: never enter toolchain, system, or secrets from a mise hook.
+        req_tools = _requested_tools(ctx)
+        if req_tools:
+            for tool_id in req_tools:
+                targets = MISE_ROUTES.get(tool_id)
+                if targets:
+                    _merge_route_targets(allowed, targets)
+        else:
+            for targets in MISE_ROUTES.values():
+                _merge_route_targets(allowed, targets)
+    elif ctx.trigger == "fetch":
+        req_tools = _requested_tools(ctx)
+        if req_tools:
+            for tool_id in req_tools:
+                targets = FETCH_ROUTES.get(tool_id)
+                if targets:
+                    _merge_route_targets(allowed, targets)
+        else:
+            _merge_route_targets(allowed, FETCH_ROUTES["alma-server"])
+    elif ctx.trigger == "upgrade":
         # Reconcile downstream derived state after upgrade layers finish.
-        plan: list[tuple[str, set[str] | None]] = []
         layers = ctx.layers or {"mise", "pixi", "fetch", "sheldon"}
         if "mise" in layers:
-            plan.append(("skills", None))
-            plan.append(("integrations", {"pnpm", "herdr"}))
-        usvc: set[str] = set()
-        if "mise" in layers:
-            usvc.add("wg")
+            for targets in MISE_ROUTES.values():
+                _merge_route_targets(allowed, targets)
         if "fetch" in layers:
-            usvc.add("alma")
-        if usvc:
-            plan.append(("user-services", usvc))
-        return plan
+            for targets in FETCH_ROUTES.values():
+                _merge_route_targets(allowed, targets)
+    else:
+        # sync, chezmoi, manual: full top-down convergence.
+        allowed = {d: None for d in ALL_DOMAINS}
 
-    # sync, chezmoi, manual: full top-down convergence.
-    return [(d, None) for d in ALL_DOMAINS]
+    if explicit_domains:
+        requested = set(explicit_domains)
+        allowed = {d: sub for d, sub in allowed.items() if d in requested}
+
+    return [(d, allowed[d]) for d in ALL_DOMAINS if d in allowed]
+
+
+def _merge_domain_state_entry(
+    domain: str,
+    prev_entry: dict[str, Any] | None,
+    outcome: DomainOutcome,
+    sub_filter: set[str] | None,
+) -> dict[str, Any]:
+    """Persist domain state without letting a narrow scoped run clear an unrelated deferral or error."""
+    if domain == "integrations":
+        return persisted_integrations_entry(outcome)
+    if domain == "user-services":
+        return persisted_user_services_entry(outcome, prev_entry, sub_filter)
+    new_entry = outcome.to_state_entry()
+    if sub_filter is None or not isinstance(prev_entry, dict):
+        return new_entry
+    prev_status = str(prev_entry.get("status") or "")
+    if (
+        prev_status in {"deferred", "error"}
+        and _STATUS_SEVERITY.get(prev_status, 0) > _STATUS_SEVERITY.get(outcome.status, 0)
+    ):
+        merged = dict(prev_entry)
+        if outcome.state is not None:
+            merged["state"] = outcome.state
+        return merged
+    return new_entry
+
+
+def _emit_empty_json(trigger: str) -> None:
+    print(
+        json.dumps(
+            {
+                "status": "ok",
+                "trigger": trigger,
+                "domains": {},
+                "actions": [],
+            },
+            indent=2,
+        )
+    )
 
 
 def _run_skills_subcommand(argv: list[str]) -> int:
     args = _build_skills_parser().parse_args(argv)
     env = build_env()
+    env["DOTFILES_RECONCILE_ACTIVE"] = "1"
     home = Path(env.get("HOME") or Path.home())
     xdg_config = xdg_dir(env, "XDG_CONFIG_HOME", ".config", home)
     xdg_state = xdg_dir(env, "XDG_STATE_HOME", ".local/state", home)
@@ -164,16 +271,19 @@ def main(argv: list[str] | None = None) -> int:
         return _run_skills_subcommand(raw_argv[1:])
 
     args = _build_parser().parse_args(raw_argv)
-    trigger = "chezmoi" if args.from_chezmoi else args.trigger
+    trigger = "chezmoi" if args.from_chezmoi else (args.trigger or "manual")
 
     # Re-entrancy & batch short-circuit for narrow package-manager hooks (<1ms).
     if trigger in {"mise", "fetch"} and (
         os.environ.get("DOTFILES_RECONCILE_ACTIVE") == "1"
         or os.environ.get("DOTFILES_UPGRADE_BATCH") == "1"
     ):
+        if args.json:
+            _emit_empty_json(trigger)
         return 0
 
     env = build_env()
+    env["DOTFILES_RECONCILE_ACTIVE"] = "1"
     home = Path(env.get("HOME") or Path.home())
     xdg_config = xdg_dir(env, "XDG_CONFIG_HOME", ".config", home)
     xdg_state = xdg_dir(env, "XDG_STATE_HOME", ".local/state", home)
@@ -202,6 +312,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if fail_open else 1
 
     layers = {p.strip().lower() for p in (args.layers or "").split(",") if p.strip()}
+    tools = _parse_tools(args.tool)
     ctx = ReconcileContext(
         home=home,
         xdg_config=xdg_config,
@@ -218,24 +329,30 @@ def main(argv: list[str] | None = None) -> int:
         no_initramfs=args.no_initramfs,
         no_externals=args.no_externals,
         prune=args.prune,
-        tool=args.tool,
+        tool=tools[0] if len(tools) == 1 else None,
+        tools=tools,
         layers=layers,
     )
 
     plan = _plan_domains(ctx, args.domain)
     if not plan:
+        if args.json:
+            _emit_empty_json(trigger)
         return 0
 
     outcomes: list[DomainOutcome] = []
 
     with node_lock(env, nonblocking=fail_open) as acquired:
         if not acquired:
+            if args.json:
+                _emit_empty_json(trigger)
             return 0
         state = load_state(ctx.state_path)
         domains_state: dict[str, Any] = state.setdefault("domains", {})
 
         for domain, sub_filter in plan:
             prev_entry = domains_state.get(domain) if isinstance(domains_state.get(domain), dict) else None
+            domain_crashed = False
             try:
                 if domain == "secrets":
                     outcome = reconcile_secrets(ctx)
@@ -252,18 +369,37 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     continue
             except Exception as exc:  # pragma: no cover - defensive hook isolation
+                domain_crashed = True
+                prev_dom_state = (prev_entry or {}).get("state") if isinstance(prev_entry, dict) else None
+                crash_state = dict(prev_dom_state) if isinstance(prev_dom_state, dict) else None
+                if sub_filter and isinstance(crash_state, dict) and isinstance(crash_state.get("items"), dict):
+                    crash_items = dict(crash_state["items"])
+                    for item_key in sorted(sub_filter):
+                        crash_items[item_key] = {
+                            "status": "error",
+                            "summary": str(exc),
+                            "reason": "unhandled_exception",
+                            "retry_hint": "Resolve the issue and run `dotfiles sync`",
+                            "issues": [str(exc)],
+                        }
+                    crash_state["items"] = crash_items
                 outcome = DomainOutcome(
                     domain,
                     status="error",
                     summary=str(exc),
+                    reason="unhandled_exception",
+                    retry_hint="Resolve the issue and run `dotfiles sync`",
                     issues=[str(exc)],
-                    state=(prev_entry or {}).get("state") if isinstance(prev_entry, dict) else None,
+                    state=crash_state,
                 )
                 ctx.warn(f"{domain}: {exc}")
 
             outcomes.append(outcome)
             if not ctx.dry_run:
-                domains_state[domain] = outcome.to_state_entry()
+                if domain_crashed:
+                    domains_state[domain] = outcome.to_state_entry()
+                else:
+                    domains_state[domain] = _merge_domain_state_entry(domain, prev_entry, outcome, sub_filter)
 
         if not ctx.dry_run:
             save_state(ctx.state_path, state)

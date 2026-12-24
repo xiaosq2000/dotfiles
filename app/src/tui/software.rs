@@ -282,7 +282,7 @@ impl Inventory {
             row.status = if row.ok { "present" } else { "not found" }.into();
         }
         // A missing applied catalog should not hide a bundle's expected Pixi environments.
-        if snapshot.report.checks.toolchain.status != "pending"
+        if snapshot.report.checks.toolchain.status != "loading"
             && let Some(data) = &snapshot.data
         {
             for bundle in &snapshot.report.checks.chezmoi.bundles {

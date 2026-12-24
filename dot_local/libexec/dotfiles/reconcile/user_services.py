@@ -14,6 +14,7 @@ from typing import Any
 from .common import (
     DomainOutcome,
     ReconcileContext,
+    cmd_err,
     parse_legacy_user_units_state,
     resolve_tool,
     run_cmd,
@@ -179,10 +180,22 @@ def _ensure_private_dir(path: Path, dry_run: bool, actions: list[str]) -> None:
     os.chmod(path, 0o700)
 
 
-def _ensure_symlink(link: Path, target: str, dry_run: bool, actions: list[str]) -> bool:
+def _needs_symlink(link: Path, target: str) -> bool:
     if link.is_dir() and not link.is_symlink():
         raise OSError(f"user-services: refusing to overwrite directory {link}")
-    if link.is_symlink() and os.readlink(link) == target:
+    return not (link.is_symlink() and os.readlink(link) == target)
+
+
+def _path_present_for_removal(path: Path) -> bool:
+    if not path.exists() and not path.is_symlink():
+        return False
+    if path.is_dir() and not path.is_symlink():
+        raise OSError(f"user-services: refusing to remove directory {path}")
+    return True
+
+
+def _ensure_symlink(link: Path, target: str, dry_run: bool, actions: list[str]) -> bool:
+    if not _needs_symlink(link, target):
         return False
     if dry_run:
         actions.append(f"link {link} -> {target}")
@@ -196,16 +209,24 @@ def _ensure_symlink(link: Path, target: str, dry_run: bool, actions: list[str]) 
 
 
 def _remove_file_or_link(path: Path, dry_run: bool, actions: list[str]) -> bool:
-    if not path.exists() and not path.is_symlink():
+    if not _path_present_for_removal(path):
         return False
-    if path.is_dir() and not path.is_symlink():
-        raise OSError(f"user-services: refusing to remove directory {path}")
     if dry_run:
         actions.append(f"remove {path}")
         return True
     path.unlink()
     actions.append(f"removed {path.name}")
     return True
+
+
+def _key_in_only(key: str, only: set[str]) -> bool:
+    return (
+        ("refresh" in only and key.startswith("refresh-"))
+        or ("tunnels" in only and key in ("tunnel-unit", "ssh-config"))
+        or ("vpns" in only and key in ("vpn-unit", "vpns-config"))
+        or ("wg" in only and key.startswith("wg-"))
+        or ("alma" in only and key.startswith("alma-"))
+    )
 
 
 def _merge_digests(
@@ -215,17 +236,44 @@ def _merge_digests(
 ) -> dict[str, str]:
     if only is None:
         return dict(expected_digests)
-    merged = dict(prev_digests)
+    merged = {k: v for k, v in prev_digests.items() if not _key_in_only(k, only)}
     for k, v in expected_digests.items():
-        if (
-            ("refresh" in only and k.startswith("refresh-"))
-            or ("tunnels" in only and k in ("tunnel-unit", "ssh-config"))
-            or ("vpns" in only and k in ("vpn-unit", "vpns-config"))
-            or ("wg" in only and k.startswith("wg-"))
-            or ("alma" in only and k.startswith("alma-"))
-        ):
+        if _key_in_only(k, only):
             merged[k] = v
     return merged
+
+
+def _unit_is_active(
+    ctx: ReconcileContext,
+    systemctl: str,
+    unit: str,
+    issues: list[str],
+) -> bool | None:
+    """Return True if active (rc=0), False if inactive/not-found (rc=3/4), or None on probe error."""
+    res = run_cmd([systemctl, "--user", "is-active", "--quiet", unit], env=ctx.env, timeout=5)
+    if res.returncode == 0:
+        return True
+    if res.returncode in (3, 4):
+        return False
+    detail = cmd_err(res)
+    msg = (
+        f"systemctl --user is-active {unit} failed: {detail}"
+        if detail
+        else f"systemctl --user is-active {unit} failed (exit {res.returncode})"
+    )
+    ctx.warn(f"user-services: {msg}")
+    issues.append(msg)
+    return None
+
+
+def _error_item(sub_issues: list[str], reason: str = "service_failed", retry_hint: str = "Resolve the issue and run `dotfiles sync`") -> dict[str, Any]:
+    return {
+        "status": "error",
+        "summary": sub_issues[0] if len(sub_issues) == 1 else f"{len(sub_issues)} service error(s)",
+        "reason": reason,
+        "retry_hint": retry_hint,
+        "issues": list(sub_issues),
+    }
 
 
 def _build_final_state(
@@ -235,6 +283,7 @@ def _build_final_state(
     has_wg: bool,
     has_alma: bool,
     merged_digests: dict[str, str],
+    items: dict[str, dict[str, Any]],
     only: set[str] | None,
 ) -> dict[str, Any]:
     if only is None:
@@ -244,6 +293,7 @@ def _build_final_state(
             "wg": has_wg,
             "alma": has_alma,
             "digests": merged_digests,
+            "items": items,
         }
     return {
         "tunnels": tunnels if "tunnels" in only else list(prev_state.get("tunnels") or []),
@@ -251,7 +301,85 @@ def _build_final_state(
         "wg": has_wg if "wg" in only else bool(prev_state.get("wg")),
         "alma": has_alma if "alma" in only else bool(prev_state.get("alma")),
         "digests": merged_digests,
+        "items": items,
     }
+
+
+def persisted_user_services_entry(
+    outcome: DomainOutcome,
+    prev_entry: dict[str, Any] | None = None,
+    sub_filter: set[str] | None = None,
+) -> dict[str, Any]:
+    """Derive persisted reconcile-state.json entry from merged per-sub-service item states."""
+    state = outcome.state if isinstance(outcome.state, dict) else {}
+    items = state.get("items")
+    if not isinstance(items, dict):
+        return outcome.to_state_entry()
+
+    order = ("legacy", "refresh", "tunnels", "vpns", "wg", "alma")
+    ordered_items = [items[k] for k in order if isinstance(items.get(k), dict)] + [
+        v for k, v in items.items() if k not in order and isinstance(v, dict)
+    ]
+
+    error_items = [it for it in ordered_items if it.get("status") == "error"]
+    deferred_items = [it for it in ordered_items if it.get("status") == "deferred"]
+
+    if error_items:
+        all_issues: list[str] = []
+        for it in (*error_items, *deferred_items):
+            for iss in it.get("issues") or []:
+                if isinstance(iss, str) and iss not in all_issues:
+                    all_issues.append(iss)
+        first = error_items[0]
+        summary = (
+            str(first.get("summary") or "service error")
+            if len(error_items) == 1
+            else f"{len(error_items)} service error(s)"
+        )
+        return {
+            "status": "error",
+            "summary": summary,
+            "reason": str(first.get("reason") or "service_failed"),
+            "retry_hint": str(first.get("retry_hint") or "Resolve the issue and run `dotfiles sync`"),
+            "issues": all_issues,
+            "state": state,
+        }
+
+    if deferred_items:
+        all_issues = []
+        for it in deferred_items:
+            for iss in it.get("issues") or []:
+                if isinstance(iss, str) and iss not in all_issues:
+                    all_issues.append(iss)
+        first = deferred_items[0]
+        entry: dict[str, Any] = {
+            "status": "deferred",
+            "summary": str(first.get("summary") or "user services deferred"),
+            "issues": all_issues,
+            "state": state,
+        }
+        if first.get("reason"):
+            entry["reason"] = str(first["reason"])
+        if first.get("retry_hint"):
+            entry["retry_hint"] = str(first["retry_hint"])
+        return entry
+
+    if sub_filter is not None and not ordered_items and isinstance(prev_entry, dict):
+        prev_status = str(prev_entry.get("status") or "")
+        if prev_status in {"deferred", "error"} and not isinstance((prev_entry.get("state") or {}).get("items"), dict):
+            merged = dict(prev_entry)
+            merged["state"] = state
+            return merged
+
+    if ordered_items:
+        return {
+            "status": "ok",
+            "summary": outcome.summary or "up to date",
+            "issues": [],
+            "state": state,
+        }
+
+    return outcome.to_state_entry()
 
 
 def _refresh_wg_dropin(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> bool:
@@ -260,13 +388,13 @@ def _refresh_wg_dropin(ctx: ReconcileContext, actions: list[str], issues: list[s
         return True
     df_bin = resolve_tool("dotfiles", ctx.env, ctx.home)
     if df_bin:
-        res = run_cmd([df_bin, "network", "wg", "on"], env=ctx.env, timeout=15)
+        res = run_cmd([df_bin, "network", "wg", "refresh-ssh"], env=ctx.env, timeout=15)
         if res.returncode == 0:
             actions.append("refreshed 10-dotfiles-wg.conf")
             return True
-        msg = f"failed to refresh {dropin}; run 'dotfiles network wg on'"
+        msg = f"failed to refresh {dropin}; run 'dotfiles network wg refresh-ssh'"
     else:
-        msg = f"dotfiles not found; run 'dotfiles network wg on' to refresh {dropin}"
+        msg = f"dotfiles not found; run 'dotfiles network wg refresh-ssh' to refresh {dropin}"
     ctx.warn(f"user-services: {msg}")
     issues.append(msg)
     return False
@@ -278,71 +406,154 @@ def reconcile_user_services(
     only: set[str] | None = None,
 ) -> DomainOutcome:
     """Reconcile user systemd units, enablement links, WG drop-in, and Alma live version."""
-    has_laptop = ctx.has_bundle("laptop")
-    has_wg = bool(ctx.config.get("wg"))
-    has_alma = bool(ctx.config.get("alma"))
-    tunnels = [str(t) for t in (ctx.config.get("tunnels") or [])]
-    vpns = [str(v) for v in (ctx.config.get("vpns") or [])]
-    for t in tunnels:
-        if not VALID_NAME_RE.match(t):
-            return DomainOutcome("user-services", status="error", summary=f"invalid tunnel name {t!r}", issues=[f"invalid tunnel {t!r}"])
-    for v in vpns:
-        if not VALID_NAME_RE.match(v):
-            return DomainOutcome("user-services", status="error", summary=f"invalid vpn name {v!r}", issues=[f"invalid vpn {v!r}"])
+    run_all = only is None
+    do_legacy = run_all
+    do_refresh = run_all or "refresh" in only
+    do_tunnels = run_all or "tunnels" in only
+    do_vpns = run_all or "vpns" in only
+    do_wg = run_all or "wg" in only
+    do_alma = run_all or "alma" in only
 
     prev_state = (prev_entry or {}).get("state")
     if not isinstance(prev_state, dict):
         migrated = parse_legacy_user_units_state(ctx.state_dir / "user-units.state")
         prev_state = migrated if migrated is not None else {}
 
+    raw_prev_items = prev_state.get("items")
+    items: dict[str, dict[str, Any]] = (
+        {str(k): dict(v) for k, v in raw_prev_items.items() if isinstance(v, dict)}
+        if isinstance(raw_prev_items, dict)
+        else {}
+    )
+
+    # Defer reading/parsing config fields until after scope checks so malformed non-target
+    # config cannot break an unrelated scoped hook.
+    has_refresh = bool(ctx.config.get("refresh_service")) if do_refresh else False
+    has_wg = bool(ctx.config.get("wg")) if do_wg else False
+    has_alma = bool(ctx.config.get("alma")) if do_alma else False
+
+    tunnels: list[str] = []
+    if do_tunnels:
+        raw_tunnels = ctx.config.get("tunnels")
+        if raw_tunnels is not None and not isinstance(raw_tunnels, list):
+            err_msg = f"invalid tunnels config (expected list, got {type(raw_tunnels).__name__})"
+            items["tunnels"] = _error_item([err_msg], reason="invalid_config", retry_hint="Fix tunnels config and run `dotfiles sync`")
+            err_state = {**prev_state, "items": items}
+            return DomainOutcome(
+                "user-services",
+                status="error",
+                summary=err_msg,
+                reason="invalid_config",
+                retry_hint="Fix tunnels config and run `dotfiles sync`",
+                issues=[err_msg],
+                state=err_state,
+            )
+        tunnels = [str(t) for t in (raw_tunnels or [])]
+        for t in tunnels:
+            if not VALID_NAME_RE.match(t):
+                err_msg = f"invalid tunnel name {t!r}"
+                items["tunnels"] = _error_item([f"invalid tunnel {t!r}"], reason="invalid_config", retry_hint="Fix the invalid tunnel name and run `dotfiles sync`")
+                err_state = {**prev_state, "items": items}
+                return DomainOutcome(
+                    "user-services",
+                    status="error",
+                    summary=err_msg,
+                    reason="invalid_config",
+                    retry_hint="Fix the invalid tunnel name and run `dotfiles sync`",
+                    issues=[f"invalid tunnel {t!r}"],
+                    state=err_state,
+                )
+
+    vpns: list[str] = []
+    if do_vpns:
+        raw_vpns = ctx.config.get("vpns")
+        if raw_vpns is not None and not isinstance(raw_vpns, list):
+            err_msg = f"invalid vpns config (expected list, got {type(raw_vpns).__name__})"
+            items["vpns"] = _error_item([err_msg], reason="invalid_config", retry_hint="Fix vpns config and run `dotfiles sync`")
+            err_state = {**prev_state, "items": items}
+            return DomainOutcome(
+                "user-services",
+                status="error",
+                summary=err_msg,
+                reason="invalid_config",
+                retry_hint="Fix vpns config and run `dotfiles sync`",
+                issues=[err_msg],
+                state=err_state,
+            )
+        vpns = [str(v) for v in (raw_vpns or [])]
+        for v in vpns:
+            if not VALID_NAME_RE.match(v):
+                err_msg = f"invalid vpn name {v!r}"
+                items["vpns"] = _error_item([f"invalid vpn {v!r}"], reason="invalid_config", retry_hint="Fix the invalid vpn name and run `dotfiles sync`")
+                err_state = {**prev_state, "items": items}
+                return DomainOutcome(
+                    "user-services",
+                    status="error",
+                    summary=err_msg,
+                    reason="invalid_config",
+                    retry_hint="Fix the invalid vpn name and run `dotfiles sync`",
+                    issues=[f"invalid vpn {v!r}"],
+                    state=err_state,
+                )
+
     prev_digests = prev_state.get("digests")
     if not isinstance(prev_digests, dict):
         prev_digests = {}
-    prev_tunnels = [str(t) for t in (prev_state.get("tunnels") or []) if VALID_NAME_RE.match(str(t))]
-    prev_vpns = [str(v) for v in (prev_state.get("vpns") or []) if VALID_NAME_RE.match(str(v))]
+    raw_prev_tunnels = prev_state.get("tunnels")
+    prev_tunnels = (
+        [str(t) for t in raw_prev_tunnels if VALID_NAME_RE.match(str(t))]
+        if isinstance(raw_prev_tunnels, list)
+        else []
+    )
+    raw_prev_vpns = prev_state.get("vpns")
+    prev_vpns = (
+        [str(v) for v in raw_prev_vpns if VALID_NAME_RE.match(str(v))]
+        if isinstance(raw_prev_vpns, list)
+        else []
+    )
     prev_wg = bool(prev_state.get("wg"))
     prev_alma = bool(prev_state.get("alma"))
 
     digests = ctx.config.get("digests") or {}
-    alma_id = alma_artifact_id(ctx.home) if has_alma else "absent"
+    alma_id = alma_artifact_id(ctx.home) if (do_alma and has_alma) else "absent"
     alma_present = alma_id != "absent"
-    alma_enabled = _read_alma_desired_enabled(ctx) if has_alma else False
-    app_version = _installed_dotfiles_version(ctx) if has_wg else ""
+    alma_enabled = _read_alma_desired_enabled(ctx) if (do_alma and has_alma) else False
+    alma_binary_missing = do_alma and has_alma and alma_enabled and not alma_present
+    app_version = _installed_dotfiles_version(ctx) if (do_wg and has_wg) else ""
 
     expected_digests: dict[str, str] = {}
-    if has_laptop:
+    if do_refresh and has_refresh:
         expected_digests["refresh-unit"] = str(digests.get("refresh_unit") or "")
         expected_digests["refresh-helper"] = str(digests.get("refresh_helper") or "")
-    if tunnels:
+    if do_tunnels and tunnels:
         expected_digests["tunnel-unit"] = str(digests.get("tunnel_unit") or "")
         expected_digests["ssh-config"] = str(digests.get("ssh_config") or "")
-    if vpns:
+    if do_vpns and vpns:
         expected_digests["vpn-unit"] = str(digests.get("vpn_unit") or "")
         expected_digests["vpns-config"] = str(digests.get("vpns_config") or "")
-    if has_wg:
+    if do_wg and has_wg:
         expected_digests["wg-unit"] = str(digests.get("wg_unit") or "")
         expected_digests["wg-topology"] = str(digests.get("wg_topology") or "")
         expected_digests["wg-cli"] = app_version
         expected_digests["wg-ssh-config"] = str(digests.get("ssh_config") or "")
-    if has_alma:
+    if do_alma and has_alma:
         expected_digests["alma-unit"] = str(digests.get("alma_unit") or "")
         expected_digests["alma-sandbox"] = str(digests.get("alma_sandbox") or "")
         expected_digests["alma-policy"] = str(digests.get("alma_policy") or "")
         expected_digests["alma-bin"] = alma_id
         expected_digests["alma-enabled"] = "1" if alma_enabled else "0"
 
-    run_all = only is None
     refresh_changed = (
-        has_laptop
-        and (run_all or "refresh" in only)
+        do_refresh
+        and has_refresh
         and (
             prev_digests.get("refresh-unit") != expected_digests.get("refresh-unit")
             or prev_digests.get("refresh-helper") != expected_digests.get("refresh-helper")
         )
     )
     tunnel_changed = (
-        bool(tunnels)
-        and (run_all or "tunnels" in only)
+        do_tunnels
+        and bool(tunnels)
         and (
             prev_digests.get("tunnel-unit") != expected_digests.get("tunnel-unit")
             or prev_digests.get("ssh-config") != expected_digests.get("ssh-config")
@@ -350,8 +561,8 @@ def reconcile_user_services(
         )
     )
     vpn_changed = (
-        bool(vpns)
-        and (run_all or "vpns" in only)
+        do_vpns
+        and bool(vpns)
         and (
             prev_digests.get("vpn-unit") != expected_digests.get("vpn-unit")
             or prev_digests.get("vpns-config") != expected_digests.get("vpns-config")
@@ -359,8 +570,8 @@ def reconcile_user_services(
         )
     )
     wg_changed = (
-        has_wg
-        and (run_all or "wg" in only)
+        do_wg
+        and has_wg
         and (
             not prev_wg
             or prev_digests.get("wg-unit") != expected_digests.get("wg-unit")
@@ -368,8 +579,8 @@ def reconcile_user_services(
         )
     )
     wg_dropin_changed = (
-        has_wg
-        and (run_all or "wg" in only)
+        do_wg
+        and has_wg
         and (
             wg_changed
             or prev_digests.get("wg-cli") != expected_digests.get("wg-cli")
@@ -377,8 +588,8 @@ def reconcile_user_services(
         )
     )
     alma_changed = (
-        has_alma
-        and (run_all or "alma" in only)
+        do_alma
+        and has_alma
         and (
             not prev_alma
             or prev_digests.get("alma-unit") != expected_digests.get("alma-unit")
@@ -392,85 +603,193 @@ def reconcile_user_services(
     user_unit_dir = ctx.xdg_config / "systemd/user"
     wants_dir = user_unit_dir / "default.target.wants"
     actions: list[str] = []
-    issues: list[str] = []
+    legacy_issues: list[str] = []
+    refresh_issues: list[str] = []
+    tunnels_issues: list[str] = []
+    vpns_issues: list[str] = []
+    wg_issues: list[str] = []
+    alma_issues: list[str] = []
 
-    # 1. Reconcile on-disk links, directories, and legacy nat-traversal units.
-    legacy_present = False
+    # 1. Read-only planning of strictly scoped disk & unit changes (zero mutations before bus probe).
+    # Only ever remove/stop deselected units that dotfiles previously managed (never touch unmanaged user units).
+    legacy_wants_to_remove: list[Path] = []
+    legacy_units_to_remove: list[Path] = []
+    tunnel_wants_to_remove: dict[str, Path] = {}
+    vpn_wants_to_remove: dict[str, Path] = {}
     removed_tunnel_units: list[str] = []
     removed_vpn_units: list[str] = []
     missing_tunnel_links: list[str] = []
+    tunnel_unit_to_remove = False
+    vpn_unit_to_remove = False
+    wg_wants_to_remove = False
+    wg_unit_to_remove = False
     missing_alma_link = False
+    alma_wants_to_remove = False
+    alma_unit_to_remove = False
 
-    if run_all:
+    removed_wg = do_wg and prev_wg and not has_wg
+    removed_alma = do_alma and prev_alma and not has_alma
+    tunnels_managed = bool(tunnels) or bool(prev_tunnels)
+    vpns_managed = bool(vpns) or bool(prev_vpns)
+
+    if do_legacy:
         if wants_dir.is_dir():
             for link in sorted(wants_dir.glob("nat-traversal@*.service")):
-                if _remove_file_or_link(link, ctx.dry_run, actions):
-                    legacy_present = True
-            for link in sorted(wants_dir.glob("ssh-tunnel@*.service")):
-                target_name = link.name.removeprefix("ssh-tunnel@").removesuffix(".service")
-                if target_name not in tunnels:
-                    _remove_file_or_link(link, ctx.dry_run, actions)
-                    removed_tunnel_units.append(link.name)
-            for link in sorted(wants_dir.glob("vpn@*.service")):
-                target_name = link.name.removeprefix("vpn@").removesuffix(".service")
-                if target_name not in vpns:
-                    _remove_file_or_link(link, ctx.dry_run, actions)
-                    removed_vpn_units.append(link.name)
-
+                if _path_present_for_removal(link):
+                    legacy_wants_to_remove.append(link)
         for legacy_name in ("nat-traversal@.service", "nat-traversal-notify@.service"):
-            if _remove_file_or_link(user_unit_dir / legacy_name, ctx.dry_run, actions):
-                legacy_present = True
+            p = user_unit_dir / legacy_name
+            if _path_present_for_removal(p):
+                legacy_units_to_remove.append(p)
+    legacy_present = bool(legacy_wants_to_remove or legacy_units_to_remove)
 
+    if do_tunnels and tunnels_managed:
         for old_t in prev_tunnels:
             if old_t not in tunnels:
                 unit = f"ssh-tunnel@{old_t}.service"
                 if unit not in removed_tunnel_units:
                     removed_tunnel_units.append(unit)
+                link = wants_dir / unit
+                if _path_present_for_removal(link):
+                    tunnel_wants_to_remove[unit] = link
+        for t in tunnels:
+            if _needs_symlink(wants_dir / f"ssh-tunnel@{t}.service", "../ssh-tunnel@.service"):
+                missing_tunnel_links.append(t)
+        if not tunnels and removed_tunnel_units:
+            tunnel_unit_to_remove = _path_present_for_removal(user_unit_dir / "ssh-tunnel@.service")
+
+    if do_vpns and vpns_managed:
         for old_v in prev_vpns:
             if old_v not in vpns:
                 unit = f"vpn@{old_v}.service"
                 if unit not in removed_vpn_units:
                     removed_vpn_units.append(unit)
+                link = wants_dir / unit
+                if _path_present_for_removal(link):
+                    vpn_wants_to_remove[unit] = link
+        if not vpns and removed_vpn_units:
+            vpn_unit_to_remove = _path_present_for_removal(user_unit_dir / "vpn@.service")
 
-        for t in tunnels:
-            if _ensure_symlink(wants_dir / f"ssh-tunnel@{t}.service", "../ssh-tunnel@.service", ctx.dry_run, actions):
-                missing_tunnel_links.append(t)
+    if removed_wg:
+        wg_wants_to_remove = _path_present_for_removal(wants_dir / "wg.service")
+        wg_unit_to_remove = _path_present_for_removal(user_unit_dir / "wg.service")
 
-        if vpns:
-            _ensure_private_dir(ctx.xdg_data / "dotfiles/vpn", ctx.dry_run, actions)
-
-    if run_all or "wg" in only:
-        if has_wg:
-            _ensure_private_dir(ctx.xdg_data / "dotfiles/wg", ctx.dry_run, actions)
-        else:
-            _remove_file_or_link(wants_dir / "wg.service", ctx.dry_run, actions)
-
-    if run_all or "alma" in only:
+    if do_alma:
         if has_alma:
-            _ensure_private_dir(ctx.xdg_data / "dotfiles/alma", ctx.dry_run, actions)
-            _ensure_private_dir(ctx.xdg_config / "dotfiles/alma", ctx.dry_run, actions)
             if alma_enabled:
-                missing_alma_link = _ensure_symlink(
-                    wants_dir / "alma-server.service",
-                    "../alma-server.service",
-                    ctx.dry_run,
-                    actions,
-                )
+                missing_alma_link = _needs_symlink(wants_dir / "alma-server.service", "../alma-server.service")
             else:
-                _remove_file_or_link(wants_dir / "alma-server.service", ctx.dry_run, actions)
-        else:
-            _remove_file_or_link(wants_dir / "alma-server.service", ctx.dry_run, actions)
+                alma_wants_to_remove = _path_present_for_removal(wants_dir / "alma-server.service")
+        elif removed_alma:
+            alma_wants_to_remove = _path_present_for_removal(wants_dir / "alma-server.service")
+            alma_unit_to_remove = _path_present_for_removal(user_unit_dir / "alma-server.service")
 
-    # Check whether any systemd operations are needed at all.
-    has_any_unit = has_laptop or bool(tunnels) or bool(vpns) or has_wg or has_alma
-    removed_wg = prev_wg and not has_wg
-    removed_alma = prev_alma and not has_alma
+    private_dirs_needed: list[Path] = []
+    if do_vpns and vpns:
+        private_dirs_needed.append(ctx.xdg_data / "dotfiles/vpn")
+    if do_wg and has_wg:
+        private_dirs_needed.append(ctx.xdg_data / "dotfiles/wg")
+    if do_alma and has_alma:
+        private_dirs_needed.append(ctx.xdg_data / "dotfiles/alma")
+        private_dirs_needed.append(ctx.xdg_config / "dotfiles/alma")
+
+    def _update_in_scope_items(
+        *,
+        bus_deferred: bool = False,
+        global_err: str | None = None,
+    ) -> None:
+        bus_rec = {
+            "status": "deferred",
+            "summary": "user systemd bus unavailable",
+            "reason": "no_systemd_bus",
+            "retry_hint": "Run `dotfiles sync` from an active user session",
+            "issues": ["user systemd bus unavailable; live unit reload deferred"],
+        }
+        if do_legacy:
+            if legacy_issues:
+                items["legacy"] = _error_item(legacy_issues)
+            elif global_err and legacy_present:
+                items["legacy"] = _error_item([global_err])
+            elif bus_deferred and legacy_present:
+                items["legacy"] = dict(bus_rec)
+            else:
+                items.pop("legacy", None)
+        if do_refresh:
+            if refresh_issues:
+                items["refresh"] = _error_item(refresh_issues)
+            elif global_err and refresh_changed:
+                items["refresh"] = _error_item([global_err])
+            elif bus_deferred and refresh_changed:
+                items["refresh"] = dict(bus_rec)
+            elif has_refresh:
+                items["refresh"] = {"status": "ok"}
+            else:
+                items.pop("refresh", None)
+        if do_tunnels:
+            t_needed = bool(removed_tunnel_units or tunnel_changed or missing_tunnel_links)
+            if tunnels_issues:
+                items["tunnels"] = _error_item(tunnels_issues)
+            elif global_err and t_needed:
+                items["tunnels"] = _error_item([global_err])
+            elif bus_deferred and t_needed:
+                items["tunnels"] = dict(bus_rec)
+            elif tunnels:
+                items["tunnels"] = {"status": "ok"}
+            else:
+                items.pop("tunnels", None)
+        if do_vpns:
+            v_needed = bool(removed_vpn_units or vpn_changed)
+            if vpns_issues:
+                items["vpns"] = _error_item(vpns_issues)
+            elif global_err and v_needed:
+                items["vpns"] = _error_item([global_err])
+            elif bus_deferred and v_needed:
+                items["vpns"] = dict(bus_rec)
+            elif vpns:
+                items["vpns"] = {"status": "ok"}
+            else:
+                items.pop("vpns", None)
+        if do_wg:
+            w_needed = bool(removed_wg or wg_changed)
+            if wg_issues:
+                items["wg"] = _error_item(wg_issues)
+            elif global_err and w_needed:
+                items["wg"] = _error_item([global_err])
+            elif bus_deferred and w_needed:
+                items["wg"] = dict(bus_rec)
+            elif has_wg:
+                items["wg"] = {"status": "ok"}
+            else:
+                items.pop("wg", None)
+        if do_alma:
+            a_needed = bool(removed_alma or alma_changed or missing_alma_link or (has_alma and not alma_enabled and alma_wants_to_remove))
+            if alma_issues:
+                items["alma"] = _error_item(alma_issues)
+            elif global_err and a_needed:
+                items["alma"] = _error_item([global_err])
+            elif bus_deferred and a_needed:
+                items["alma"] = dict(bus_rec)
+            elif alma_binary_missing:
+                items["alma"] = {
+                    "status": "deferred",
+                    "summary": "alma-server binary not installed",
+                    "reason": "alma_binary_missing",
+                    "retry_hint": "Run `dotfiles sync` without `--no-externals`",
+                    "issues": [],
+                }
+            elif has_alma:
+                items["alma"] = {"status": "ok"}
+            else:
+                items.pop("alma", None)
+
+    # Check whether any scoped systemd operations are needed at all.
     needs_systemd = bool(
         legacy_present
         or removed_tunnel_units
         or removed_vpn_units
         or removed_wg
         or removed_alma
+        or (do_alma and has_alma and not alma_enabled and alma_wants_to_remove)
         or refresh_changed
         or tunnel_changed
         or missing_tunnel_links
@@ -480,46 +799,128 @@ def reconcile_user_services(
         or missing_alma_link
     )
 
+    has_scoped_unit = (
+        (do_refresh and has_refresh)
+        or (do_tunnels and bool(tunnels))
+        or (do_vpns and bool(vpns))
+        or (do_wg and has_wg)
+        or (do_alma and has_alma)
+    )
+    if not has_scoped_unit and not needs_systemd:
+        _update_in_scope_items()
+        if run_all:
+            return DomainOutcome(
+                "user-services",
+                status="ok",
+                summary="no user services declared",
+                reason="not_selected",
+                state={"items": {}},
+            )
+        return DomainOutcome(
+            "user-services",
+            status="ok",
+            summary="up to date",
+            reason="not_selected",
+            state={**prev_state, "items": items},
+        )
+
+    # Probe user systemd bus BEFORE mutating any wants/ symlinks or unit files.
     systemctl = resolve_tool("systemctl", ctx.env, ctx.home)
     bus_ok = bool(systemctl and run_cmd([systemctl, "--user", "show-environment"], env=ctx.env, timeout=5).returncode == 0)
 
     # Check live Alma process even when digests match!
     alma_stale_reason: str | None = None
-    if (run_all or "alma" in only) and has_alma and alma_enabled and alma_present and bus_ok and systemctl:
-        active_res = run_cmd([systemctl, "--user", "is-active", "--quiet", "alma-server.service"], env=ctx.env, timeout=5)
-        if active_res.returncode == 0:
+    if do_alma and has_alma and alma_enabled and alma_present and bus_ok and systemctl:
+        alma_active = _unit_is_active(ctx, systemctl, "alma-server.service", alma_issues)
+        if alma_active is True:
             alma_stale_reason = _alma_running_stale_release(ctx, systemctl)
             if alma_stale_reason:
                 alma_changed = True
                 needs_systemd = True
                 ctx.log(f"user-services: alma-server stale ({alma_stale_reason}); restarting")
-        else:
+        elif alma_active is False:
             alma_changed = True
             needs_systemd = True
-
-    # Refresh WG SSH drop-in even without user systemd bus (daemonless initiators such as laptop!).
-    wg_restarted = False
-    if not has_any_unit and not removed_wg and not removed_alma and not removed_tunnel_units and not removed_vpn_units and not legacy_present:
-        return DomainOutcome("user-services", status="ok", summary="no user services declared", state={})
+        else:
+            # Only update Alma's item here; do not overwrite other un-executed sub-service items.
+            items["alma"] = _error_item(alma_issues)
+            return DomainOutcome(
+                "user-services",
+                status="error",
+                summary=alma_issues[0],
+                reason="service_failed",
+                retry_hint="Resolve the issue and run `dotfiles sync`",
+                actions=actions,
+                issues=list(alma_issues),
+                state={**prev_state, "items": items},
+            )
 
     if not needs_systemd and not wg_dropin_changed:
+        for d in private_dirs_needed:
+            _ensure_private_dir(d, ctx.dry_run, actions)
+        _update_in_scope_items()
         merged_digests = _merge_digests(prev_digests, expected_digests, only)
-        final_state = _build_final_state(prev_state, tunnels, vpns, has_wg, has_alma, merged_digests, only)
+        final_state = _build_final_state(prev_state, tunnels, vpns, has_wg, has_alma, merged_digests, items, only)
+        if alma_binary_missing:
+            return DomainOutcome(
+                "user-services",
+                status="deferred",
+                summary="alma-server binary not installed",
+                reason="alma_binary_missing",
+                retry_hint="Run `dotfiles sync` without `--no-externals`",
+                actions=actions,
+                state=prev_state if ctx.dry_run else final_state,
+            )
         return DomainOutcome(
             "user-services",
             status="ok",
             summary=", ".join(actions) if actions else "up to date",
             actions=actions,
-            state=final_state,
+            state=prev_state if ctx.dry_run else final_state,
         )
 
     if ctx.dry_run:
+        for d in private_dirs_needed:
+            _ensure_private_dir(d, True, actions)
+        for p in (
+            *legacy_wants_to_remove,
+            *legacy_units_to_remove,
+            *tunnel_wants_to_remove.values(),
+            *vpn_wants_to_remove.values(),
+        ):
+            _remove_file_or_link(p, True, actions)
+        for t in missing_tunnel_links:
+            _ensure_symlink(wants_dir / f"ssh-tunnel@{t}.service", "../ssh-tunnel@.service", True, actions)
+        if wg_wants_to_remove:
+            _remove_file_or_link(wants_dir / "wg.service", True, actions)
+        if wg_unit_to_remove:
+            _remove_file_or_link(user_unit_dir / "wg.service", True, actions)
+        if missing_alma_link:
+            _ensure_symlink(wants_dir / "alma-server.service", "../alma-server.service", True, actions)
+        if alma_wants_to_remove:
+            _remove_file_or_link(wants_dir / "alma-server.service", True, actions)
+        if alma_unit_to_remove:
+            _remove_file_or_link(user_unit_dir / "alma-server.service", True, actions)
+        if tunnel_unit_to_remove:
+            _remove_file_or_link(user_unit_dir / "ssh-tunnel@.service", True, actions)
+        if vpn_unit_to_remove:
+            _remove_file_or_link(user_unit_dir / "vpn@.service", True, actions)
         if alma_stale_reason:
             actions.append(f"restart alma-server.service ({alma_stale_reason})")
         elif alma_changed and has_alma and alma_enabled and alma_present:
             actions.append("start/restart alma-server.service")
         if wg_dropin_changed:
             actions.append("refresh 10-dotfiles-wg.conf")
+        if alma_binary_missing:
+            return DomainOutcome(
+                "user-services",
+                status="deferred",
+                summary="alma-server binary not installed",
+                reason="alma_binary_missing",
+                retry_hint="Run `dotfiles sync` without `--no-externals`",
+                actions=actions,
+                state=prev_state,
+            )
         return DomainOutcome(
             "user-services",
             status="ok",
@@ -528,11 +929,13 @@ def reconcile_user_services(
             state=prev_state,
         )
 
-    # 2. Live systemd reconciliation
+    # 2. Live systemd reconciliation (deferred cleanly before disk mutations when bus is unavailable).
+    # Refresh WG SSH drop-in even without user systemd bus (daemonless initiators).
+    wg_restarted = False
     if needs_systemd and not bus_ok:
         deferred_state = dict(prev_state)
-        if has_wg and wg_dropin_changed:
-            if _refresh_wg_dropin(ctx, actions, issues):
+        if do_wg and has_wg and wg_dropin_changed:
+            if _refresh_wg_dropin(ctx, actions, wg_issues):
                 def_digests = dict(prev_digests)
                 for k in ("wg-cli", "wg-ssh-config"):
                     if k in expected_digests:
@@ -540,203 +943,376 @@ def reconcile_user_services(
                 deferred_state["digests"] = def_digests
         msg = "user systemd bus unavailable; live unit reload deferred"
         ctx.warn(f"user-services: {msg}")
-        issues.append(msg)
+        _update_in_scope_items(bus_deferred=True)
+        deferred_state["items"] = items
         return DomainOutcome(
             "user-services",
             status="deferred",
             summary="user systemd bus unavailable",
             reason="no_systemd_bus",
-            retry_hint="Run `dotfiles reconcile --domain user-services` from an active user session",
+            retry_hint="Run `dotfiles sync` from an active user session",
             actions=actions,
-            issues=issues,
+            issues=[*wg_issues, msg],
             state=deferred_state,
         )
 
+    for d in private_dirs_needed:
+        _ensure_private_dir(d, False, actions)
+
     if needs_systemd and systemctl:
-        lu = run_cmd(
-            [
-                systemctl,
-                "--user",
-                "list-units",
-                "--full",
-                "--all",
-                "--no-legend",
-                "ssh-tunnel@*.service",
-                "vpn@*.service",
-                "wg.service",
-                "alma-server.service",
-                "nat-traversal@*",
-                "nat-traversal-notify@*",
-            ],
-            env=ctx.env,
-            timeout=10,
-        )
-        loaded_units = {line.split()[0] for line in lu.stdout.splitlines() if line.strip()}
+        list_patterns: list[str] = []
+        if do_tunnels and tunnels_managed:
+            list_patterns.append("ssh-tunnel@*.service")
+        if do_vpns and vpns_managed:
+            list_patterns.append("vpn@*.service")
+        if do_wg and (has_wg or removed_wg):
+            list_patterns.append("wg.service")
+        if do_alma and (has_alma or removed_alma):
+            list_patterns.append("alma-server.service")
+        if do_legacy:
+            list_patterns.extend(["nat-traversal@*", "nat-traversal-notify@*"])
 
-        if legacy_present or any(u.startswith("nat-traversal") for u in loaded_units):
-            run_cmd([systemctl, "--user", "stop", "nat-traversal@*", "nat-traversal-notify@*"], env=ctx.env, timeout=15)
-            run_cmd([systemctl, "--user", "reset-failed", "nat-traversal@*", "nat-traversal-notify@*"], env=ctx.env, timeout=10)
+        loaded_units: set[str] = set()
+        if list_patterns:
+            lu = run_cmd(
+                [
+                    systemctl,
+                    "--user",
+                    "list-units",
+                    "--full",
+                    "--all",
+                    "--no-legend",
+                    *list_patterns,
+                ],
+                env=ctx.env,
+                timeout=10,
+            )
+            if lu.returncode != 0:
+                detail = cmd_err(lu)
+                msg = f"systemctl --user list-units failed: {detail}" if detail else f"systemctl --user list-units failed (exit {lu.returncode})"
+                ctx.warn(f"user-services: {msg}")
+                _update_in_scope_items(global_err=msg)
+                return DomainOutcome(
+                    "user-services",
+                    status="error",
+                    summary=msg,
+                    reason="service_failed",
+                    retry_hint="Resolve the issue and run `dotfiles sync`",
+                    actions=actions,
+                    issues=[msg],
+                    state={**prev_state, "items": items},
+                )
+            loaded_units = {line.split()[0] for line in (lu.stdout or "").splitlines() if line.strip()}
 
-        for active_u in sorted(loaded_units):
-            if active_u.startswith("ssh-tunnel@") and active_u.endswith(".service"):
-                t_name = active_u.removeprefix("ssh-tunnel@").removesuffix(".service")
-                if t_name not in tunnels and active_u not in removed_tunnel_units:
-                    removed_tunnel_units.append(active_u)
-            elif active_u.startswith("vpn@") and active_u.endswith(".service"):
-                v_name = active_u.removeprefix("vpn@").removesuffix(".service")
-                if v_name not in vpns and active_u not in removed_vpn_units:
-                    removed_vpn_units.append(active_u)
-
-        for old_u in removed_tunnel_units:
-            if old_u in loaded_units:
-                run_cmd([systemctl, "--user", "stop", old_u], env=ctx.env, timeout=15)
-                run_cmd([systemctl, "--user", "reset-failed", old_u], env=ctx.env, timeout=10)
-                actions.append(f"stopped {old_u}")
-
-        df_bin = resolve_tool("dotfiles", ctx.env, ctx.home)
-        for old_u in dict.fromkeys(removed_vpn_units):
-            if old_u in loaded_units:
-                run_cmd([systemctl, "--user", "stop", old_u], env=ctx.env, timeout=15)
-                run_cmd([systemctl, "--user", "reset-failed", old_u], env=ctx.env, timeout=10)
-                actions.append(f"stopped {old_u}")
-            old_vpn_id = old_u.removeprefix("vpn@").removesuffix(".service")
-            if df_bin and old_vpn_id:
-                run_cmd([df_bin, "network", "vpn", "off", old_vpn_id], env=ctx.env, timeout=15)
-
-        if not tunnels:
-            _remove_file_or_link(user_unit_dir / "ssh-tunnel@.service", False, actions)
-        if not vpns:
-            _remove_file_or_link(user_unit_dir / "vpn@.service", False, actions)
-
-        if not has_wg:
-            wg_needs_off = False
-            if "wg.service" in loaded_units:
-                run_cmd([systemctl, "--user", "stop", "wg.service"], env=ctx.env, timeout=15)
-                run_cmd([systemctl, "--user", "reset-failed", "wg.service"], env=ctx.env, timeout=10)
-                wg_needs_off = True
-                actions.append("stopped wg.service")
-            dropin = ctx.home / ".ssh/config.d/10-dotfiles-wg.conf"
-            if wg_needs_off or dropin.exists():
-                if df_bin:
-                    run_cmd([df_bin, "network", "wg", "off"], env=ctx.env, timeout=15)
+        # Stop/remove legacy units only if stop succeeds.
+        if do_legacy:
+            legacy_stop_failed = False
+            if legacy_present or any(u.startswith("nat-traversal") for u in loaded_units):
+                st = run_cmd([systemctl, "--user", "stop", "nat-traversal@*", "nat-traversal-notify@*"], env=ctx.env, timeout=15)
+                if st.returncode != 0:
+                    detail = cmd_err(st)
+                    msg = f"failed to stop legacy nat-traversal units: {detail}" if detail else f"failed to stop legacy nat-traversal units (exit {st.returncode})"
+                    ctx.warn(f"user-services: {msg}")
+                    legacy_issues.append(msg)
+                    legacy_stop_failed = True
                 else:
-                    dropin.unlink(missing_ok=True)
-            _remove_file_or_link(user_unit_dir / "wg.service", False, actions)
+                    run_cmd([systemctl, "--user", "reset-failed", "nat-traversal@*", "nat-traversal-notify@*"], env=ctx.env, timeout=10)
+            if not legacy_stop_failed:
+                for p in (*legacy_wants_to_remove, *legacy_units_to_remove):
+                    _remove_file_or_link(p, False, actions)
 
-        if not has_alma:
+        # Tunnels: only stop/remove units previously managed by dotfiles (prev_tunnels).
+        if do_tunnels and tunnels_managed:
+            failed_tunnel_stops: set[str] = set()
+            for old_u in removed_tunnel_units:
+                if old_u in loaded_units:
+                    st = run_cmd([systemctl, "--user", "stop", old_u], env=ctx.env, timeout=15)
+                    if st.returncode != 0:
+                        detail = cmd_err(st)
+                        msg = f"failed to stop {old_u}: {detail}" if detail else f"failed to stop {old_u} (exit {st.returncode})"
+                        ctx.warn(f"user-services: {msg}")
+                        tunnels_issues.append(msg)
+                        failed_tunnel_stops.add(old_u)
+                        continue
+                    run_cmd([systemctl, "--user", "reset-failed", old_u], env=ctx.env, timeout=10)
+                    actions.append(f"stopped {old_u}")
+                if old_u in tunnel_wants_to_remove:
+                    _remove_file_or_link(tunnel_wants_to_remove[old_u], False, actions)
+            for t in missing_tunnel_links:
+                _ensure_symlink(wants_dir / f"ssh-tunnel@{t}.service", "../ssh-tunnel@.service", False, actions)
+            if not tunnels and removed_tunnel_units and not failed_tunnel_stops:
+                other_tunnels = any(
+                    u.startswith("ssh-tunnel@") and u.endswith(".service") and u not in removed_tunnel_units
+                    for u in loaded_units
+                ) or (
+                    wants_dir.is_dir()
+                    and any(
+                        p.name.startswith("ssh-tunnel@") and p.name.endswith(".service") and p.name not in removed_tunnel_units
+                        for p in wants_dir.iterdir()
+                    )
+                )
+                if not other_tunnels:
+                    _remove_file_or_link(user_unit_dir / "ssh-tunnel@.service", False, actions)
+
+        # VPNs: only stop/remove units previously managed by dotfiles (prev_vpns).
+        df_bin = resolve_tool("dotfiles", ctx.env, ctx.home) if ((do_vpns and vpns_managed) or removed_wg) else None
+        if do_vpns and vpns_managed:
+            failed_vpn_stops: set[str] = set()
+            for old_u in dict.fromkeys(removed_vpn_units):
+                if old_u in loaded_units:
+                    st = run_cmd([systemctl, "--user", "stop", old_u], env=ctx.env, timeout=15)
+                    if st.returncode != 0:
+                        detail = cmd_err(st)
+                        msg = f"failed to stop {old_u}: {detail}" if detail else f"failed to stop {old_u} (exit {st.returncode})"
+                        ctx.warn(f"user-services: {msg}")
+                        vpns_issues.append(msg)
+                        failed_vpn_stops.add(old_u)
+                        continue
+                    run_cmd([systemctl, "--user", "reset-failed", old_u], env=ctx.env, timeout=10)
+                    actions.append(f"stopped {old_u}")
+                old_vpn_id = old_u.removeprefix("vpn@").removesuffix(".service")
+                if df_bin and old_vpn_id:
+                    vo = run_cmd([df_bin, "network", "vpn", "off", old_vpn_id], env=ctx.env, timeout=15)
+                    if vo.returncode != 0:
+                        detail = cmd_err(vo)
+                        msg = f"failed to tear down vpn {old_vpn_id}: {detail}" if detail else f"failed to tear down vpn {old_vpn_id} (exit {vo.returncode})"
+                        ctx.warn(f"user-services: {msg}")
+                        vpns_issues.append(msg)
+                        failed_vpn_stops.add(old_u)
+                        continue
+                if old_u in vpn_wants_to_remove:
+                    _remove_file_or_link(vpn_wants_to_remove[old_u], False, actions)
+            if not vpns and removed_vpn_units and not failed_vpn_stops:
+                other_vpns = any(
+                    u.startswith("vpn@") and u.endswith(".service") and u not in removed_vpn_units
+                    for u in loaded_units
+                ) or (
+                    wants_dir.is_dir()
+                    and any(
+                        p.name.startswith("vpn@") and p.name.endswith(".service") and p.name not in removed_vpn_units
+                        for p in wants_dir.iterdir()
+                    )
+                )
+                if not other_vpns:
+                    _remove_file_or_link(user_unit_dir / "vpn@.service", False, actions)
+
+        # WireGuard: only stop/remove if previously managed (removed_wg).
+        if removed_wg:
+            wg_needs_off = False
+            wg_stop_failed = False
+            if "wg.service" in loaded_units:
+                st = run_cmd([systemctl, "--user", "stop", "wg.service"], env=ctx.env, timeout=15)
+                if st.returncode != 0:
+                    detail = cmd_err(st)
+                    msg = f"failed to stop wg.service: {detail}" if detail else f"failed to stop wg.service (exit {st.returncode})"
+                    ctx.warn(f"user-services: {msg}")
+                    wg_issues.append(msg)
+                    wg_stop_failed = True
+                else:
+                    run_cmd([systemctl, "--user", "reset-failed", "wg.service"], env=ctx.env, timeout=10)
+                    wg_needs_off = True
+                    actions.append("stopped wg.service")
+            if not wg_stop_failed:
+                wg_off_failed = False
+                dropin = ctx.home / ".ssh/config.d/10-dotfiles-wg.conf"
+                if wg_needs_off or dropin.exists():
+                    if df_bin:
+                        wo = run_cmd([df_bin, "network", "wg", "off"], env=ctx.env, timeout=15)
+                        if wo.returncode != 0:
+                            detail = cmd_err(wo)
+                            msg = f"failed to run 'dotfiles network wg off': {detail}" if detail else f"failed to run 'dotfiles network wg off' (exit {wo.returncode})"
+                            ctx.warn(f"user-services: {msg}")
+                            wg_issues.append(msg)
+                            wg_off_failed = True
+                    else:
+                        dropin.unlink(missing_ok=True)
+                if not wg_off_failed:
+                    if wg_wants_to_remove:
+                        _remove_file_or_link(wants_dir / "wg.service", False, actions)
+                    _remove_file_or_link(user_unit_dir / "wg.service", False, actions)
+
+        # Alma removal: only stop/remove if previously managed (removed_alma).
+        if removed_alma:
+            alma_stop_failed = False
             if "alma-server.service" in loaded_units:
-                run_cmd([systemctl, "--user", "stop", "alma-server.service"], env=ctx.env, timeout=15)
-                run_cmd([systemctl, "--user", "reset-failed", "alma-server.service"], env=ctx.env, timeout=10)
-                actions.append("stopped alma-server.service")
-            _remove_file_or_link(user_unit_dir / "alma-server.service", False, actions)
+                st = run_cmd([systemctl, "--user", "stop", "alma-server.service"], env=ctx.env, timeout=15)
+                if st.returncode != 0:
+                    detail = cmd_err(st)
+                    msg = f"failed to stop alma-server.service: {detail}" if detail else f"failed to stop alma-server.service (exit {st.returncode})"
+                    ctx.warn(f"user-services: {msg}")
+                    alma_issues.append(msg)
+                    alma_stop_failed = True
+                else:
+                    run_cmd([systemctl, "--user", "reset-failed", "alma-server.service"], env=ctx.env, timeout=10)
+                    actions.append("stopped alma-server.service")
+            if not alma_stop_failed:
+                if alma_wants_to_remove:
+                    _remove_file_or_link(wants_dir / "alma-server.service", False, actions)
+                _remove_file_or_link(user_unit_dir / "alma-server.service", False, actions)
+
+        # Alma enabled wants symlink (when has_alma and enabled).
+        if do_alma and has_alma and missing_alma_link:
+            _ensure_symlink(wants_dir / "alma-server.service", "../alma-server.service", False, actions)
 
         dr = run_cmd([systemctl, "--user", "daemon-reload"], env=ctx.env, timeout=15)
         if dr.returncode != 0:
-            msg = f"systemctl --user daemon-reload failed: {dr.stderr.strip()}"
+            detail = cmd_err(dr)
+            msg = f"systemctl --user daemon-reload failed: {detail}" if detail else f"systemctl --user daemon-reload failed (exit {dr.returncode})"
             ctx.warn(msg)
-            return DomainOutcome("user-services", status="error", summary=msg, issues=[msg], state=prev_state)
+            _update_in_scope_items(global_err=msg)
+            all_errs = [*legacy_issues, *refresh_issues, *tunnels_issues, *vpns_issues, *wg_issues, *alma_issues, msg]
+            return DomainOutcome("user-services", status="error", summary=msg, reason="service_failed", retry_hint="Run `dotfiles sync` from an active user session", issues=all_errs, state={**prev_state, "items": items})
 
-        if refresh_changed:
-            if run_cmd([systemctl, "--user", "is-active", "--quiet", "refresh-rate-on-power.service"], env=ctx.env, timeout=5).returncode == 0:
+        if do_refresh and refresh_changed:
+            if _unit_is_active(ctx, systemctl, "refresh-rate-on-power.service", refresh_issues) is True:
                 rr = run_cmd([systemctl, "--user", "restart", "refresh-rate-on-power.service"], env=ctx.env, timeout=15)
                 if rr.returncode != 0:
-                    msg = f"failed to restart refresh-rate-on-power.service: {rr.stderr.strip()}"
+                    detail = cmd_err(rr)
+                    msg = f"failed to restart refresh-rate-on-power.service: {detail}" if detail else f"failed to restart refresh-rate-on-power.service (exit {rr.returncode})"
                     ctx.warn(msg)
-                    issues.append(msg)
+                    refresh_issues.append(msg)
                 else:
                     actions.append("restarted refresh-rate-on-power.service")
 
-        for t in tunnels:
-            unit = f"ssh-tunnel@{t}.service"
-            if tunnel_changed:
-                rr = run_cmd([systemctl, "--user", "restart", "--no-block", unit], env=ctx.env, timeout=15)
-                if rr.returncode != 0:
-                    msg = f"failed to restart {unit}: {rr.stderr.strip()}"
-                    ctx.warn(msg)
-                    issues.append(msg)
-                else:
-                    actions.append(f"restarted {unit}")
-            elif t in missing_tunnel_links:
-                sr = run_cmd([systemctl, "--user", "start", "--no-block", unit], env=ctx.env, timeout=15)
-                if sr.returncode != 0:
-                    msg = f"failed to start {unit}: {sr.stderr.strip()}"
-                    ctx.warn(msg)
-                    issues.append(msg)
-                else:
-                    actions.append(f"started {unit}")
+        if do_tunnels:
+            for t in tunnels:
+                unit = f"ssh-tunnel@{t}.service"
+                if tunnel_changed:
+                    rr = run_cmd([systemctl, "--user", "restart", "--no-block", unit], env=ctx.env, timeout=15)
+                    if rr.returncode != 0:
+                        detail = cmd_err(rr)
+                        msg = f"failed to restart {unit}: {detail}" if detail else f"failed to restart {unit} (exit {rr.returncode})"
+                        ctx.warn(msg)
+                        tunnels_issues.append(msg)
+                    else:
+                        actions.append(f"restarted {unit}")
+                elif t in missing_tunnel_links:
+                    sr = run_cmd([systemctl, "--user", "start", "--no-block", unit], env=ctx.env, timeout=15)
+                    if sr.returncode != 0:
+                        detail = cmd_err(sr)
+                        msg = f"failed to start {unit}: {detail}" if detail else f"failed to start {unit} (exit {sr.returncode})"
+                        ctx.warn(msg)
+                        tunnels_issues.append(msg)
+                    else:
+                        actions.append(f"started {unit}")
 
-        for v in vpns:
-            unit = f"vpn@{v}.service"
-            if vpn_changed and run_cmd([systemctl, "--user", "is-active", "--quiet", unit], env=ctx.env, timeout=5).returncode == 0:
-                rr = run_cmd([systemctl, "--user", "restart", "--no-block", unit], env=ctx.env, timeout=15)
-                if rr.returncode != 0:
-                    msg = f"failed to restart {unit}: {rr.stderr.strip()}"
-                    ctx.warn(msg)
-                    issues.append(msg)
-                else:
-                    actions.append(f"restarted {unit}")
+        if do_vpns:
+            for v in vpns:
+                unit = f"vpn@{v}.service"
+                if vpn_changed and _unit_is_active(ctx, systemctl, unit, vpns_issues) is True:
+                    rr = run_cmd([systemctl, "--user", "restart", "--no-block", unit], env=ctx.env, timeout=15)
+                    if rr.returncode != 0:
+                        detail = cmd_err(rr)
+                        msg = f"failed to restart {unit}: {detail}" if detail else f"failed to restart {unit} (exit {rr.returncode})"
+                        ctx.warn(msg)
+                        vpns_issues.append(msg)
+                    else:
+                        actions.append(f"restarted {unit}")
 
-        if has_wg and wg_changed:
-            if run_cmd([systemctl, "--user", "is-active", "--quiet", "wg.service"], env=ctx.env, timeout=5).returncode == 0:
+        if do_wg and has_wg and wg_changed:
+            if _unit_is_active(ctx, systemctl, "wg.service", wg_issues) is True:
                 rr = run_cmd([systemctl, "--user", "restart", "--no-block", "wg.service"], env=ctx.env, timeout=15)
                 if rr.returncode != 0:
-                    msg = f"failed to restart wg.service: {rr.stderr.strip()}"
+                    detail = cmd_err(rr)
+                    msg = f"failed to restart wg.service: {detail}" if detail else f"failed to restart wg.service (exit {rr.returncode})"
                     ctx.warn(msg)
-                    issues.append(msg)
+                    wg_issues.append(msg)
                 else:
                     wg_restarted = True
                     actions.append("restarted wg.service")
 
-        if has_alma and (run_all or "alma" in only):
+        if do_alma and has_alma:
             if alma_enabled and alma_present:
                 if alma_changed:
-                    if run_cmd([systemctl, "--user", "is-active", "--quiet", "alma-server.service"], env=ctx.env, timeout=5).returncode == 0:
+                    active_now = _unit_is_active(ctx, systemctl, "alma-server.service", alma_issues)
+                    if active_now is True:
                         rr = run_cmd([systemctl, "--user", "restart", "alma-server.service"], env=ctx.env, timeout=20)
                         if rr.returncode != 0:
-                            msg = f"failed to restart alma-server.service: {rr.stderr.strip()}"
+                            detail = cmd_err(rr)
+                            msg = f"failed to restart alma-server.service: {detail}" if detail else f"failed to restart alma-server.service (exit {rr.returncode})"
                             ctx.warn(msg)
-                            issues.append(msg)
+                            alma_issues.append(msg)
                         else:
                             actions.append("restarted alma-server.service")
-                    else:
+                    elif active_now is False:
                         sr = run_cmd([systemctl, "--user", "start", "alma-server.service"], env=ctx.env, timeout=20)
                         if sr.returncode != 0:
-                            msg = f"failed to start alma-server.service: {sr.stderr.strip()}"
+                            detail = cmd_err(sr)
+                            msg = f"failed to start alma-server.service: {detail}" if detail else f"failed to start alma-server.service (exit {sr.returncode})"
                             ctx.warn(msg)
-                            issues.append(msg)
+                            alma_issues.append(msg)
                         else:
                             actions.append("started alma-server.service")
                 elif missing_alma_link:
                     sr = run_cmd([systemctl, "--user", "start", "alma-server.service"], env=ctx.env, timeout=20)
                     if sr.returncode != 0:
-                        msg = f"failed to start alma-server.service: {sr.stderr.strip()}"
+                        detail = cmd_err(sr)
+                        msg = f"failed to start alma-server.service: {detail}" if detail else f"failed to start alma-server.service (exit {sr.returncode})"
                         ctx.warn(msg)
-                        issues.append(msg)
+                        alma_issues.append(msg)
                     else:
                         actions.append("started alma-server.service")
             elif not alma_enabled:
-                if run_cmd([systemctl, "--user", "is-active", "--quiet", "alma-server.service"], env=ctx.env, timeout=5).returncode == 0:
+                alma_disable_failed = False
+                active_now = _unit_is_active(ctx, systemctl, "alma-server.service", alma_issues)
+                if active_now is None:
+                    alma_disable_failed = True
+                elif active_now is True:
                     sr = run_cmd([systemctl, "--user", "stop", "alma-server.service"], env=ctx.env, timeout=15)
                     if sr.returncode != 0:
-                        msg = f"failed to stop alma-server.service: {sr.stderr.strip()}"
+                        detail = cmd_err(sr)
+                        msg = f"failed to stop alma-server.service: {detail}" if detail else f"failed to stop alma-server.service (exit {sr.returncode})"
                         ctx.warn(msg)
-                        issues.append(msg)
+                        alma_issues.append(msg)
+                        alma_disable_failed = True
                     else:
                         actions.append("stopped alma-server.service")
+                if not alma_disable_failed and alma_wants_to_remove:
+                    _remove_file_or_link(wants_dir / "alma-server.service", False, actions)
 
-    if has_wg and wg_dropin_changed and not wg_restarted:
-        _refresh_wg_dropin(ctx, actions, issues)
+    if do_wg and has_wg and wg_dropin_changed and not wg_restarted:
+        _refresh_wg_dropin(ctx, actions, wg_issues)
 
+    _update_in_scope_items()
+    issues = [*legacy_issues, *refresh_issues, *tunnels_issues, *vpns_issues, *wg_issues, *alma_issues]
     merged_digests = _merge_digests(prev_digests, expected_digests, only)
-    final_state = _build_final_state(prev_state, tunnels, vpns, has_wg, has_alma, merged_digests, only)
+    final_state = _build_final_state(prev_state, tunnels, vpns, has_wg, has_alma, merged_digests, items, only)
     if issues:
+        # Preserve ownership for sub-services that succeeded during this run, while
+        # retaining previous ownership for any sub-service that failed.
+        partial_tunnels = tunnels if (do_tunnels and not tunnels_issues) else prev_tunnels
+        partial_vpns = vpns if (do_vpns and not vpns_issues) else prev_vpns
+        partial_wg = has_wg if (do_wg and not wg_issues) else prev_wg
+        partial_alma = has_alma if (do_alma and not alma_issues) else prev_alma
+        partial_state = _build_final_state(
+            prev_state,
+            partial_tunnels,
+            partial_vpns,
+            partial_wg,
+            partial_alma,
+            prev_digests,
+            items,
+            only,
+        )
         return DomainOutcome(
             "user-services",
             status="error",
             summary=f"{len(issues)} service error(s)",
+            reason="service_failed",
+            retry_hint="Resolve the issue and run `dotfiles sync`",
             actions=actions,
             issues=issues,
-            state=prev_state,
+            state=partial_state,
+        )
+    if alma_binary_missing:
+        return DomainOutcome(
+            "user-services",
+            status="deferred",
+            summary="alma-server binary not installed",
+            reason="alma_binary_missing",
+            retry_hint="Run `dotfiles sync` without `--no-externals`",
+            actions=actions,
+            state=final_state,
         )
     return DomainOutcome(
         "user-services",

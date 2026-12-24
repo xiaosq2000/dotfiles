@@ -121,7 +121,8 @@ with tempfile.TemporaryDirectory(prefix="zotero-profile-") as directory:
         fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         assert "Close Zotero" in str(run(status="deferred"))
         assert not prefs.exists() and not record.exists() and not calls.exists()
-    run("--no-externals")
+    ext_skip = run("--no-externals", status="deferred")
+    assert ext_skip["domains"]["integrations"]["reason"] == "zotero_externals_skipped", ext_skip
     assert prefs.is_symlink() and prefs.resolve() == shared and not record.exists() and not calls.exists()
 
     # Mixed migration: opaque user file and disabled registry entry are already owned by Zotero.

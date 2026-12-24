@@ -322,6 +322,7 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
       "working_tree" .chezmoi.workingTree
       "sudo" (get $m "sudo" | default false)
       "manage_system" (get $m "manageSystem" | default false)
+      "refresh_service" (has ".config/systemd/user/refresh-rate-on-power.service" $selection.config)
       "wg" (get $m "wg" | default false)
       "alma" (get $m "alma" | default false)
       "alma_always_on" (get $m "almaAlwaysOn" | default false)

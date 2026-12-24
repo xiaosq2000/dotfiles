@@ -358,27 +358,27 @@ def main() -> int:
         wg_topo_line = f"wg-topology={sha256_rel(wg_topo_rel)}\n" if (ROOT / wg_topo_rel).is_file() else ""
         legacy_wg_state = f"# Managed by dotfiles (user systemd units)\nwg-unit={wg_unit_sha}\n{wg_topo_line}wg=1\n"
 
-        # 5a. Daemonless initiator (laptop) with existing drop-in refreshes via `dotfiles network wg on`.
+        # 5a. Daemonless initiator (laptop) with existing drop-in refreshes via `dotfiles network wg refresh-ssh`.
         sc_lap, df_lap, st_lap = run_user_units_case("lap-dropin", "laptop", False, True, legacy_wg_state)
         assert not any("restart --no-block wg.service" in line for line in sc_lap), sc_lap
-        assert "network wg on" in df_lap, df_lap
+        assert "network wg refresh-ssh" in df_lap, df_lap
         assert "wg-cli" in st_lap["digests"] and "wg-ssh-config" in st_lap["digests"], st_lap
 
         # 5b. Hub (imrl) with active wg.service and no drop-in does NOT restart wg.service on dropin-only drift.
         sc_hub, df_hub, _ = run_user_units_case("hub-cli", "imrl", True, False, legacy_wg_state)
         assert not any("restart --no-block wg.service" in line for line in sc_hub), sc_hub
-        assert "network wg on" not in df_hub, df_hub
+        assert "network wg refresh-ssh" not in df_hub, df_hub
 
-        # 5c. Responder (workstation) with changed wg-unit restarts wg.service without redundantly calling wg on.
+        # 5c. Responder (workstation) with changed wg-unit restarts wg.service without redundantly refreshing drop-in.
         stale_unit_state = "# Managed by dotfiles (user systemd units)\nwg-unit=stale\nwg=1\n"
         sc_ws_u, df_ws_u, _ = run_user_units_case("ws-unit", "workstation", True, True, stale_unit_state)
         assert any("restart --no-block wg.service" in line for line in sc_ws_u), sc_ws_u
-        assert "network wg on" not in df_ws_u, df_ws_u
+        assert "network wg refresh-ssh" not in df_ws_u, df_ws_u
 
         # 5d. Responder (workstation) with dropin-only drift refreshes drop-in without restarting wg.service.
         sc_ws_d, df_ws_d, _ = run_user_units_case("ws-dropin", "workstation", True, True, legacy_wg_state)
         assert not any("restart --no-block wg.service" in line for line in sc_ws_d), sc_ws_d
-        assert "network wg on" in df_ws_d, df_ws_d
+        assert "network wg refresh-ssh" in df_ws_d, df_ws_d
 
         # 6. Minimal source tree without app/, secrets.toml, vpns.toml, encrypted files, or pixi subtables
         #    renders core templates cleanly, enforces fail-closed guards, and supports `theme --no-externals`.

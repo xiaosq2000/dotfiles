@@ -19,7 +19,7 @@ def reconcile_secrets(ctx: ReconcileContext) -> DomainOutcome:
     field = str(secrets.get("bitwardenField") or "").strip()
 
     if not recipient or not ctx.has_bundle("secrets"):
-        return DomainOutcome("secrets", status="ok", summary="not required on this host")
+        return DomainOutcome("secrets", status="ok", summary="not required on this host", reason="not_selected")
 
     identity = ctx.home / identity_rel
     if identity.is_file() and identity.stat().st_size > 0:

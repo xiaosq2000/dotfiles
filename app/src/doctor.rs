@@ -1,8 +1,9 @@
 use crate::model::{
     AgentEntry, AgentsCheck, ChezmoiCheck, ChezmoiData, DEFAULT_SYSTEM_MANIFEST_PATH,
     DoctorChecks, DoctorReport, FetchItemStatus, FullSnapshot, LooseKey, PolicyFile,
-    ReconcileCheck, ReconcileDomainSummary, SecretsCheck, ShellGitCheck, SystemCheck,
-    SystemPolicy, ToolchainCheck,
+    ReconcileCheck, ReconcileDomainSummary, SecretsCheck, SetupState, ShellGitCheck, SystemCheck,
+    SystemPolicy, ToolchainCheck, domain_display_name, ordered_domain_entries,
+    project_domain_state, unique_domain_issues,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -253,7 +254,7 @@ fn check_toolchain(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) 
         issues.push(format!("missing mise shims: {}", missing_mise.join(", ")));
     }
     if !pending.is_empty() {
-        issues.push("pending upgrade reconciliation; run `dotfiles upgrade --recover`".to_string());
+        issues.push("Pending: upgrade recovery — run `dotfiles upgrade --recover`".to_string());
     }
     if shadow_dotfiles_bin.is_some() {
         issues.push(
@@ -891,7 +892,7 @@ fn check_alma_running_stale(home: &Path) -> Option<String> {
                 && (target.ends_with(" (deleted)") || !clean.starts_with(&want_prefix))
             {
                 return Some(format!(
-                    "alma-server.service pid {pid} running stale binary {target} (expected under {}; run `dotfiles reconcile --domain user-services`)",
+                    "alma-server.service pid {pid} running stale binary {target} (expected under {}; run `dotfiles sync`)",
                     cur_real.display()
                 ));
             }
@@ -907,7 +908,7 @@ fn check_alma_running_stale(home: &Path) -> Option<String> {
                     && !tok.starts_with(&cur_link_prefix)
                 {
                     return Some(format!(
-                        "alma-server.service pid {pid} running stale payload {tok} (expected under {}; run `dotfiles reconcile --domain user-services`)",
+                        "alma-server.service pid {pid} running stale payload {tok} (expected under {}; run `dotfiles sync`)",
                         cur_real.display()
                     ));
                 }
@@ -947,34 +948,50 @@ pub fn check_reconcile_with_xdg(
     let mut error_domains = Vec::new();
     let mut issues = Vec::new();
 
-    if let Ok(raw) = fs::read_to_string(&state_path)
-        && let Ok(parsed) = serde_json::from_str::<RawReconcileState>(&raw)
-    {
-        state_present = true;
-        domains = parsed.domains;
-        for (name, dom) in &domains {
-            let hint_suffix = dom
-                .retry_hint
-                .as_deref()
-                .filter(|h| !h.is_empty())
-                .map(|h| format!(" ({h})"))
-                .unwrap_or_default();
-            if dom.status == "deferred" {
-                deferred_domains.push(name.clone());
-                let detail = if dom.summary.is_empty() {
-                    "deferred"
-                } else {
-                    dom.summary.as_str()
-                };
-                issues.push(format!("{name}: {detail}{hint_suffix}"));
-            } else if dom.status == "error" {
-                error_domains.push(name.clone());
-                let detail = if dom.summary.is_empty() {
-                    "failed"
-                } else {
-                    dom.summary.as_str()
-                };
-                issues.push(format!("{name}: {detail}{hint_suffix}"));
+    match fs::symlink_metadata(&state_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            issues.push("setup state ledger unreadable (run `dotfiles sync`)".to_string());
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            issues.push("setup state ledger unreadable (run `dotfiles sync`)".to_string());
+        }
+        Ok(_) => {
+            let parsed_ok = fs::read_to_string(&state_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .filter(|val| val.get("domains").is_some_and(serde_json::Value::is_object))
+                .and_then(|val| serde_json::from_value::<RawReconcileState>(val).ok());
+            if let Some(parsed) = parsed_ok {
+                state_present = true;
+                domains = parsed.domains;
+                for (name, dom) in &domains {
+                    let hint_suffix = dom
+                        .retry_hint
+                        .as_deref()
+                        .filter(|h| !h.is_empty())
+                        .map(|h| format!(" ({h})"))
+                        .unwrap_or_default();
+                    if dom.status == "deferred" {
+                        deferred_domains.push(name.clone());
+                        let detail = if dom.summary.is_empty() {
+                            "pending"
+                        } else {
+                            dom.summary.as_str()
+                        };
+                        issues.push(format!("{name}: {detail}{hint_suffix}"));
+                    } else if dom.status == "error" {
+                        error_domains.push(name.clone());
+                        let detail = if dom.summary.is_empty() {
+                            "failed"
+                        } else {
+                            dom.summary.as_str()
+                        };
+                        issues.push(format!("{name}: {detail}{hint_suffix}"));
+                    }
+                }
+            } else {
+                issues.push("setup state ledger unreadable (run `dotfiles sync`)".to_string());
             }
         }
     }
@@ -996,7 +1013,7 @@ pub fn check_reconcile_with_xdg(
         if !same {
             zotero_skill_stale = true;
             issues.push(
-                "~/.agents/skills/zotero-cli/SKILL.md is out of sync with zotero-mcp-server (run `dotfiles reconcile --domain skills`)"
+                "~/.agents/skills/zotero-cli/SKILL.md is out of sync with zotero-mcp-server (run `dotfiles sync`)"
                     .to_string(),
             );
         }
@@ -1048,7 +1065,7 @@ pub fn check_reconcile_with_xdg(
     for bin in &shadowed_mise_bins {
         if bin != "dotfiles" {
             issues.push(format!(
-                "~/.local/opt/dotfiles/bin/{bin} shadows mise tool '{bin}' (run `dotfiles reconcile` or remove it)"
+                "~/.local/opt/dotfiles/bin/{bin} shadows mise tool '{bin}' (run `dotfiles sync` or remove it)"
             ));
         }
     }
@@ -1317,7 +1334,7 @@ fn load_fast_chezmoi_bootstrap(home: &Path) -> (ChezmoiCheck, Option<ChezmoiData
         || !data.machines.is_empty()
         || !data.bundles.is_empty();
     let check = ChezmoiCheck {
-        status: "pending".to_string(),
+        status: "loading".to_string(),
         detail: None,
         machine: (!machine.is_empty()).then_some(machine),
         description: (!description.is_empty()).then_some(description),
@@ -1354,7 +1371,7 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
     };
 
     let toolchain = ToolchainCheck {
-        status: "pending".to_string(),
+        status: "loading".to_string(),
         pixi: None,
         mise: None,
         selected_mise_tools: Vec::new(),
@@ -1364,7 +1381,7 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
         issues: Vec::new(),
     };
     let shell_git = ShellGitCheck {
-        status: "pending".to_string(),
+        status: "loading".to_string(),
         env_sh: false,
         git_xdg_config: false,
         git_diff_algorithm: None,
@@ -1374,7 +1391,7 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
         issues: Vec::new(),
     };
     let agents = AgentsCheck {
-        status: "pending".to_string(),
+        status: "loading".to_string(),
         agent_tools_selected: has_selected_coding_agents(&bundles, data.as_ref()),
         agent_notify: false,
         gh_agent_configured: false,
@@ -1384,7 +1401,7 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
         issues: Vec::new(),
     };
     let system = SystemCheck {
-        status: "pending".to_string(),
+        status: "loading".to_string(),
         skipped: !chezmoi.sudo || !chezmoi.manage_system,
         skip_reason: None,
         managed_files: 0,
@@ -1401,12 +1418,12 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
     };
 
     let reconcile = ReconcileCheck {
-        status: "pending".to_string(),
+        status: "loading".to_string(),
         ..Default::default()
     };
 
     let report = DoctorReport {
-        status: "pending".to_string(),
+        status: "loading".to_string(),
         checks: DoctorChecks {
             chezmoi,
             reconcile,
@@ -1715,19 +1732,41 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
     }
 }
 
-pub fn warning_footer_hint(checks: &DoctorChecks) -> &'static str {
-    let agents_sync_reconcilable = checks.agents.status == "warn"
+pub fn warning_footer_hint(checks: &DoctorChecks) -> String {
+    let has_upgrade_pending = checks
+        .toolchain
+        .pending_markers
+        .iter()
+        .any(|m| m == "upgrade-pending.json");
+    let toolchain_only_upgrade_pending = has_upgrade_pending
+        && checks.toolchain.missing_mise_shims.is_empty()
+        && checks.toolchain.shadow_dotfiles_bin.is_none();
+    let toolchain_sync_fixable = checks.toolchain.status == "warn"
+        && !toolchain_only_upgrade_pending
+        && (checks.toolchain.shadow_dotfiles_bin.is_none()
+            || !checks.toolchain.missing_mise_shims.is_empty());
+
+    let agents_sync_fixable = checks.agents.status == "warn"
         && checks.agents.issues.iter().any(|i| {
             !i.starts_with("gh-agent:") && !i.starts_with("pi: stale binary shadows mise")
         });
-    let sync_reconcilable = [
+    let physical_setup_drift = checks.reconcile.alma_running_stale
+        || checks.reconcile.zotero_skill_stale
+        || checks
+            .reconcile
+            .shadowed_mise_bins
+            .iter()
+            .any(|b| b != "dotfiles");
+
+    let sync_fixable = [
         checks.chezmoi.status.as_str(),
-        checks.toolchain.status.as_str(),
         checks.shell_git.status.as_str(),
         checks.system.status.as_str(),
     ]
     .contains(&"warn")
-        || agents_sync_reconcilable
+        || toolchain_sync_fixable
+        || agents_sync_fixable
+        || physical_setup_drift
         || checks
             .secrets
             .issues
@@ -1741,13 +1780,137 @@ pub fn warning_footer_hint(checks: &DoctorChecks) -> &'static str {
             .herdr
             .as_ref()
             .is_some_and(|h| h.issues.iter().any(|i| i.contains("dotfiles sync")));
-    if sync_reconcilable {
-        "run `dotfiles sync` to reconcile"
-    } else if checks.reconcile.status == "warn" {
-        "run `dotfiles reconcile` to reconcile"
-    } else {
-        "inspect findings above"
+
+    if sync_fixable {
+        return "run `dotfiles sync`".to_string();
     }
+    if has_upgrade_pending && checks.reconcile.status != "warn" {
+        return "run `dotfiles upgrade --recover`".to_string();
+    }
+    if checks.reconcile.status == "warn" {
+        if checks.reconcile.deferred_domains.len() == 1
+            && let Some(dom) = checks
+                .reconcile
+                .domains
+                .get(&checks.reconcile.deferred_domains[0])
+            && let Some(hint) = dom
+                .retry_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty() && !h.to_ascii_lowercase().contains("reconcil"))
+        {
+            return hint.to_string();
+        }
+        return "run `dotfiles sync`".to_string();
+    }
+    if has_upgrade_pending {
+        return "run `dotfiles upgrade --recover`".to_string();
+    }
+    "inspect findings above".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DoctorSetupDetail {
+    severity: &'static str,
+    text: String,
+}
+
+fn collect_setup_detail_lines(rec: &ReconcileCheck) -> Vec<DoctorSetupDetail> {
+    let mut out = Vec::new();
+    let mut rendered_domain_keys: Vec<&str> = Vec::new();
+    for (name, dom) in ordered_domain_entries(&rec.domains) {
+        let state = project_domain_state(dom);
+        let label = domain_display_name(name);
+        let hint = dom
+            .retry_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(|h| format!(" — {h}"))
+            .unwrap_or_default();
+        match state {
+            SetupState::Failed => {
+                rendered_domain_keys.push(name);
+                let detail = if dom.summary.is_empty() {
+                    "failed"
+                } else {
+                    dom.summary.as_str()
+                };
+                out.push(DoctorSetupDetail {
+                    severity: "error",
+                    text: format!("Failed · {label}: {detail}{hint}"),
+                });
+                let (dom_issues, more) = unique_domain_issues(dom, 5);
+                for iss in dom_issues {
+                    out.push(DoctorSetupDetail {
+                        severity: "error",
+                        text: format!("  {iss}"),
+                    });
+                }
+                if more > 0 {
+                    out.push(DoctorSetupDetail {
+                        severity: "dim",
+                        text: format!("  ... ({more} more)"),
+                    });
+                }
+            }
+            SetupState::Pending => {
+                rendered_domain_keys.push(name);
+                let detail = if dom.summary.is_empty() {
+                    "awaiting prerequisite"
+                } else {
+                    dom.summary.as_str()
+                };
+                out.push(DoctorSetupDetail {
+                    severity: "warn",
+                    text: format!("Pending · {label}: {detail}{hint}"),
+                });
+                let (dom_issues, more) = unique_domain_issues(dom, 5);
+                for iss in dom_issues {
+                    out.push(DoctorSetupDetail {
+                        severity: "warn",
+                        text: format!("  {iss}"),
+                    });
+                }
+                if more > 0 {
+                    out.push(DoctorSetupDetail {
+                        severity: "dim",
+                        text: format!("  ... ({more} more)"),
+                    });
+                }
+            }
+            SetupState::Unsupported => {
+                let detail = if dom.summary.is_empty() {
+                    dom.reason.as_deref().unwrap_or("not supported on this host")
+                } else {
+                    dom.summary.as_str()
+                };
+                out.push(DoctorSetupDetail {
+                    severity: "dim",
+                    text: format!("Unsupported · {label}: {detail}"),
+                });
+            }
+            SetupState::Ready | SetupState::NotSelected => {}
+        }
+    }
+    let fallback_sev = match rec.status.as_str() {
+        "error" => "error",
+        "warn" => "warn",
+        _ => "dim",
+    };
+    for issue in &rec.issues {
+        if rendered_domain_keys
+            .iter()
+            .any(|k| issue.starts_with(&format!("{k}: ")))
+        {
+            continue;
+        }
+        out.push(DoctorSetupDetail {
+            severity: fallback_sev,
+            text: issue.clone(),
+        });
+    }
+    out
 }
 
 pub fn print_doctor_pretty(report: &DoctorReport) {
@@ -1792,21 +1955,57 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
         u.print_detail("dim", &format!("... ({} more)", cz.drifted.len() - 5));
     }
 
-    // reconcile
+    // setup (runtime domain status & live audits)
     let rec = &report.checks.reconcile;
+    let mut ready_count = 0usize;
+    let mut pending_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut unsupported_count = 0usize;
+    for dom in rec.domains.values() {
+        match project_domain_state(dom) {
+            SetupState::Ready => ready_count += 1,
+            SetupState::Pending => pending_count += 1,
+            SetupState::Failed => failed_count += 1,
+            SetupState::Unsupported => unsupported_count += 1,
+            SetupState::NotSelected => {}
+        }
+    }
     let rec_summary = if rec.status == "ok" {
-        if rec.state_present && !rec.domains.is_empty() {
-            u.dim(&format!("clean{sep}{} domains ok", rec.domains.len()))
+        if !rec.state_present {
+            u.dim("not recorded yet")
+        } else if !rec.domains.is_empty() {
+            let mut parts = Vec::new();
+            if ready_count > 0 {
+                parts.push(format!("{ready_count} ready"));
+            }
+            if unsupported_count > 0 {
+                parts.push(format!("{unsupported_count} unsupported"));
+            }
+            if parts.is_empty() {
+                u.dim("clean")
+            } else {
+                u.dim(&parts.join(&sep))
+            }
         } else {
             u.dim("clean")
         }
     } else {
         let mut parts = Vec::new();
-        if !rec.error_domains.is_empty() {
-            parts.push(u.red(&format!("{} error", rec.error_domains.len())));
+        if failed_count > 0 {
+            parts.push(u.red(&format!("{failed_count} failed")));
+        } else if !rec.error_domains.is_empty() {
+            parts.push(u.red(&format!("{} failed", rec.error_domains.len())));
         }
-        if !rec.deferred_domains.is_empty() {
-            parts.push(u.yellow(&format!("{} deferred", rec.deferred_domains.len())));
+        if pending_count > 0 {
+            parts.push(u.yellow(&format!("{pending_count} pending")));
+        } else if !rec.deferred_domains.is_empty() {
+            parts.push(u.yellow(&format!("{} pending", rec.deferred_domains.len())));
+        }
+        if ready_count > 0 {
+            parts.push(u.dim(&format!("{ready_count} ready")));
+        }
+        if unsupported_count > 0 {
+            parts.push(u.dim(&format!("{unsupported_count} unsupported")));
         }
         if rec.alma_running_stale {
             parts.push(u.yellow("alma stale"));
@@ -1828,9 +2027,9 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
             parts.join(&sep)
         }
     };
-    u.print_status_row(&rec.status, "reconcile", &rec_summary);
-    for issue in &rec.issues {
-        u.print_detail(&rec.status, issue);
+    u.print_status_row(&rec.status, "setup", &rec_summary);
+    for detail in collect_setup_detail_lines(rec) {
+        u.print_detail(detail.severity, &detail.text);
     }
 
     // secrets
@@ -1870,7 +2069,7 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
         tc_parts.push(u.yellow(&format!("{} missing", tc.missing_mise_shims.len())));
     }
     if !tc.pending_markers.is_empty() {
-        tc_parts.push(u.yellow("pending reconciliation: dotfiles upgrade --recover"));
+        tc_parts.push(u.yellow("Pending · run dotfiles upgrade --recover"));
     }
     u.print_status_row(&tc.status, "toolchain", &tc_parts.join(&sep));
     for issue in &tc.issues {
@@ -2071,7 +2270,7 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
                 "  {} {}  {}",
                 u.yellow(u.glyphs.warn),
                 u.bold_yellow(&summary),
-                u.dim(warning_footer_hint(&report.checks))
+                u.dim(&warning_footer_hint(&report.checks))
             );
         }
     }
@@ -2197,14 +2396,14 @@ mod tests {
         });
         assert_eq!(
             warning_footer_hint(&wg_missing_unit),
-            "run `dotfiles sync` to reconcile"
+            "run `dotfiles sync`"
         );
 
         let mut chezmoi_drift = clean_checks();
         chezmoi_drift.chezmoi.status = "warn".to_string();
         assert_eq!(
             warning_footer_hint(&chezmoi_drift),
-            "run `dotfiles sync` to reconcile"
+            "run `dotfiles sync`"
         );
 
         let mut herdr_missing_peer = clean_checks();
@@ -2238,7 +2437,7 @@ mod tests {
         });
         assert_eq!(
             warning_footer_hint(&herdr_missing_symlink),
-            "run `dotfiles sync` to reconcile"
+            "run `dotfiles sync`"
         );
 
         let mut gh_agent_only = clean_checks();
@@ -2255,7 +2454,173 @@ mod tests {
             vec!["pi: notification hook/extension missing".to_string()];
         assert_eq!(
             warning_footer_hint(&agents_missing_hook),
-            "run `dotfiles sync` to reconcile"
+            "run `dotfiles sync`"
+        );
+
+        // Pending upgrade marker alone points straight to `dotfiles upgrade --recover`.
+        let mut upgrade_pending_only = clean_checks();
+        upgrade_pending_only.toolchain.status = "warn".to_string();
+        upgrade_pending_only.toolchain.pending_markers = vec!["upgrade-pending.json".to_string()];
+        assert_eq!(
+            warning_footer_hint(&upgrade_pending_only),
+            "run `dotfiles upgrade --recover`"
+        );
+
+        // Single deferred domain with concrete retry_hint surfaces that hint directly.
+        let mut single_deferred = clean_checks();
+        single_deferred.reconcile.status = "warn".to_string();
+        single_deferred.reconcile.deferred_domains = vec!["secrets".to_string()];
+        single_deferred.reconcile.domains.insert(
+            "secrets".to_string(),
+            crate::model::ReconcileDomainSummary {
+                status: "deferred".to_string(),
+                summary: "Bitwarden vault locked".to_string(),
+                reason: Some("vault_locked".to_string()),
+                retry_hint: Some("rbw unlock && dotfiles sync".to_string()),
+                issues: vec![],
+            },
+        );
+        let hint = warning_footer_hint(&single_deferred);
+        assert_eq!(hint, "rbw unlock && dotfiles sync");
+        assert!(!hint.to_ascii_lowercase().contains("reconcil"));
+
+        // Generic setup warning never emits internal `reconcile` jargon.
+        let mut generic_setup_warn = clean_checks();
+        generic_setup_warn.reconcile.status = "warn".to_string();
+        let generic_hint = warning_footer_hint(&generic_setup_warn);
+        assert_eq!(generic_hint, "run `dotfiles sync`");
+        assert!(!generic_hint.to_ascii_lowercase().contains("reconcil"));
+    }
+
+    #[test]
+    fn project_domain_state_covers_all_five_states_and_display_names() {
+        use crate::model::{
+            ReconcileDomainSummary, SetupState, domain_display_name, project_domain_state,
+        };
+
+        let mk = |status: &str, reason: Option<&str>| ReconcileDomainSummary {
+            status: status.to_string(),
+            summary: String::new(),
+            reason: reason.map(str::to_string),
+            retry_hint: None,
+            issues: vec![],
+        };
+
+        assert_eq!(project_domain_state(&mk("ok", None)), SetupState::Ready);
+        assert_eq!(project_domain_state(&mk("ok", Some("not_selected"))), SetupState::NotSelected);
+        assert_eq!(project_domain_state(&mk("deferred", Some("vault_locked"))), SetupState::Pending);
+        assert_eq!(project_domain_state(&mk("skipped", Some("not_selected"))), SetupState::NotSelected);
+        assert_eq!(project_domain_state(&mk("skipped", Some("rootless"))), SetupState::Unsupported);
+        assert_eq!(project_domain_state(&mk("skipped", None)), SetupState::Unsupported);
+        assert_eq!(project_domain_state(&mk("error", Some("failed"))), SetupState::Failed);
+        assert_eq!(project_domain_state(&mk("unknown", None)), SetupState::Pending);
+
+        assert_eq!(SetupState::Ready.label(), "Ready");
+        assert_eq!(SetupState::Pending.label(), "Pending");
+        assert_eq!(SetupState::NotSelected.label(), "Not selected");
+        assert_eq!(SetupState::Unsupported.label(), "Unsupported");
+        assert_eq!(SetupState::Failed.label(), "Failed");
+
+        assert_eq!(domain_display_name("secrets"), "Secrets");
+        assert_eq!(domain_display_name("system"), "System (/)");
+        assert_eq!(domain_display_name("toolchain"), "Tools");
+        assert_eq!(domain_display_name("skills"), "Agent skills");
+        assert_eq!(domain_display_name("integrations"), "App integrations");
+        assert_eq!(domain_display_name("user-services"), "User services");
+        assert_eq!(domain_display_name("companion:demo"), "companion:demo");
+    }
+
+    #[test]
+    fn build_bootstrap_snapshot_uses_loading_not_pending() {
+        let snap = super::build_bootstrap_snapshot();
+        assert_eq!(snap.report.status, "loading");
+        assert_eq!(snap.report.checks.chezmoi.status, "loading");
+        assert_eq!(snap.report.checks.reconcile.status, "loading");
+        assert_eq!(snap.report.checks.toolchain.status, "loading");
+        assert_eq!(snap.report.checks.shell_git.status, "loading");
+        assert_eq!(snap.report.checks.agents.status, "loading");
+        assert_eq!(snap.report.checks.system.status, "loading");
+        assert_ne!(snap.report.checks.reconcile.status, "pending");
+    }
+
+    #[test]
+    fn doctor_setup_details_surface_deduplicated_domain_issues_and_cap_overflow() {
+        use crate::model::{ReconcileCheck, ReconcileDomainSummary};
+
+        let mut rec = ReconcileCheck {
+            status: "error".to_string(),
+            state_present: true,
+            error_domains: vec!["toolchain".to_string()],
+            deferred_domains: vec!["integrations".to_string()],
+            issues: vec![
+                "toolchain: 1 toolchain error(s)".to_string(),
+                "~/.local/opt/dotfiles/bin/agy shadows mise tool 'agy' (run `dotfiles sync` or remove it)"
+                    .to_string(),
+            ],
+            ..Default::default()
+        };
+        rec.domains.insert(
+            "toolchain".to_string(),
+            ReconcileDomainSummary {
+                status: "error".to_string(),
+                summary: "1 toolchain error(s)".to_string(),
+                reason: Some("toolchain_sync_failed".to_string()),
+                retry_hint: Some("run `dotfiles sync`".to_string()),
+                issues: vec![
+                    "1 toolchain error(s)".to_string(),
+                    "mise reshim failed: permission denied".to_string(),
+                    "mise reshim failed: permission denied".to_string(),
+                ],
+            },
+        );
+        rec.domains.insert(
+            "integrations".to_string(),
+            ReconcileDomainSummary {
+                status: "deferred".to_string(),
+                summary: "zotero deferred".to_string(),
+                reason: Some("zotero_locked".to_string()),
+                retry_hint: Some("Close Zotero and run `dotfiles sync`".to_string()),
+                issues: (1..=7).map(|i| format!("detail item {i}")).collect(),
+            },
+        );
+
+        let lines = super::collect_setup_detail_lines(&rec);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.severity == "error" && l.text.contains("Failed · Tools: 1 toolchain error(s)")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.text.contains("mise reshim failed: permission denied"))
+                .count(),
+            1,
+            "failed domain issue must be shown once: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.text.contains("1 toolchain error(s)"))
+                .count(),
+            1,
+            "summary-identical issue must be deduplicated: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.severity == "warn" && l.text.contains("detail item 5"))
+                && lines
+                    .iter()
+                    .any(|l| l.severity == "dim" && l.text.contains("... (2 more)")),
+            "long domain issues should cap at 5 with overflow line: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.text.contains("shadows mise tool 'agy'")),
+            "physical audit issue must remain visible: {lines:?}"
         );
     }
 

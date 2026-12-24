@@ -1892,3 +1892,185 @@ exit 0
 
     let _ = fs::remove_dir_all(&tmp_home);
 }
+
+#[test]
+fn safety_drift_renders_five_state_setup_and_upgrade_pending_without_reconcile_jargon() {
+    use crate::model::ReconcileDomainSummary;
+    use crate::tui::app::{App, SafetySection, Tab};
+
+    // 1. Bootstrap loading snapshot renders calm "checking..." without confusing Loading with Pending.
+    let mut boot_app = App::new(crate::doctor::build_bootstrap_snapshot());
+    boot_app.set_tab(Tab::Safety);
+    boot_app.safety_idx = SafetySection::ALL
+        .iter()
+        .position(|s| *s == SafetySection::Drift)
+        .unwrap();
+    let boot_rendered = screen(&mut boot_app).join("\n");
+    assert!(boot_rendered.contains("Setup & Sync"), "{boot_rendered}");
+    assert!(boot_rendered.contains("checking..."), "{boot_rendered}");
+    assert!(boot_rendered.contains("Checking live state..."), "{boot_rendered}");
+    assert!(
+        !boot_rendered.to_ascii_lowercase().contains("reconcil"),
+        "bootstrap safety view leaked reconcile jargon:\n{boot_rendered}"
+    );
+
+    // 2. Populated 5-state domains (including Failed with dom.issues + compact Not selected) + upgrade-pending.json.
+    let mut snap = crate::doctor::build_bootstrap_snapshot();
+    snap.report.status = "error".into();
+    snap.report.checks.chezmoi.status = "ok".into();
+    snap.report.checks.system.status = "ok".into();
+    snap.report.checks.system.skipped = true;
+    snap.report.checks.system.skip_reason = Some("rootless host".into());
+    snap.report.checks.toolchain.status = "warn".into();
+    snap.report.checks.toolchain.pending_markers = vec!["upgrade-pending.json".into()];
+    snap.report.checks.reconcile.status = "error".into();
+    snap.report.checks.reconcile.state_present = true;
+    snap.report.checks.reconcile.error_domains = vec!["toolchain".into()];
+    snap.report.checks.reconcile.deferred_domains = vec!["secrets".into()];
+    snap.report.checks.reconcile.domains.insert(
+        "secrets".into(),
+        ReconcileDomainSummary {
+            status: "deferred".into(),
+            summary: "Bitwarden locked".into(),
+            reason: Some("vault_locked".into()),
+            retry_hint: Some("rbw unlock && dotfiles sync".into()),
+            issues: vec![],
+        },
+    );
+    snap.report.checks.reconcile.domains.insert(
+        "toolchain".into(),
+        ReconcileDomainSummary {
+            status: "error".into(),
+            summary: "1 toolchain error(s)".into(),
+            reason: Some("toolchain_sync_failed".into()),
+            retry_hint: Some("run `dotfiles sync`".into()),
+            issues: vec![
+                "1 toolchain error(s)".into(),
+                "mise reshim failed: exit 1".into(),
+            ],
+        },
+    );
+    snap.report.checks.reconcile.domains.insert(
+        "integrations".into(),
+        ReconcileDomainSummary {
+            status: "ok".into(),
+            summary: "up to date".into(),
+            reason: None,
+            retry_hint: None,
+            issues: vec![],
+        },
+    );
+    snap.report.checks.reconcile.domains.insert(
+        "system".into(),
+        ReconcileDomainSummary {
+            status: "skipped".into(),
+            summary: "rootless host".into(),
+            reason: Some("rootless".into()),
+            retry_hint: None,
+            issues: vec![],
+        },
+    );
+    snap.report.checks.reconcile.domains.insert(
+        "skills".into(),
+        ReconcileDomainSummary {
+            status: "skipped".into(),
+            summary: "not selected".into(),
+            reason: Some("not_selected".into()),
+            retry_hint: None,
+            issues: vec![],
+        },
+    );
+    snap.report.checks.reconcile.domains.insert(
+        "user-services".into(),
+        ReconcileDomainSummary {
+            status: "skipped".into(),
+            summary: "not selected".into(),
+            reason: Some("not_selected".into()),
+            retry_hint: None,
+            issues: vec![],
+        },
+    );
+
+    let mut app = App::new(snap.clone());
+    app.set_tab(Tab::Safety);
+    app.safety_idx = SafetySection::ALL
+        .iter()
+        .position(|s| *s == SafetySection::Drift)
+        .unwrap();
+    let rendered = screen(&mut app).join("\n");
+    assert!(rendered.contains("Setup & Sync"), "{rendered}");
+    assert!(rendered.contains("1 failed"), "{rendered}");
+    assert!(rendered.contains("Secrets") && rendered.contains("Pending"), "{rendered}");
+    assert!(rendered.contains("rbw unlock && dotfiles sync"), "{rendered}");
+    assert!(rendered.contains("Tools") && rendered.contains("Failed"), "{rendered}");
+    assert!(
+        rendered.contains("mise reshim failed: exit 1"),
+        "failed domain issues must be surfaced in TUI:\n{rendered}"
+    );
+    assert!(rendered.contains("App integrations") && rendered.contains("Ready"), "{rendered}");
+    assert!(rendered.contains("System (/)") && rendered.contains("Unsupported"), "{rendered}");
+    assert!(
+        rendered.contains("Not selected")
+            && rendered.contains("Agent skills, User services"),
+        "compact Not selected summary row must render cleanly:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Upgrade recovery") && rendered.contains("dotfiles upgrade --recover"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("All selected setup tasks are ready."),
+        "must not claim ready while failures/pending exist:\n{rendered}"
+    );
+    assert!(
+        !rendered.to_ascii_lowercase().contains("reconcil"),
+        "safety drift view leaked reconcile jargon:\n{rendered}"
+    );
+
+    // 3. Uninitialized ledger (`!state_present`) MUST NOT claim "All selected setup tasks are ready."
+    let mut uninit_snap = snap.clone();
+    uninit_snap.report.status = "ok".into();
+    uninit_snap.report.checks.toolchain.status = "ok".into();
+    uninit_snap.report.checks.toolchain.pending_markers.clear();
+    uninit_snap.report.checks.reconcile.status = "ok".into();
+    uninit_snap.report.checks.reconcile.state_present = false;
+    uninit_snap.report.checks.reconcile.error_domains.clear();
+    uninit_snap.report.checks.reconcile.deferred_domains.clear();
+    uninit_snap.report.checks.reconcile.domains.clear();
+    let mut uninit_app = App::new(uninit_snap);
+    uninit_app.set_tab(Tab::Safety);
+    uninit_app.safety_idx = app.safety_idx;
+    let uninit_rendered = screen(&mut uninit_app).join("\n");
+    assert!(
+        !uninit_rendered.contains("All selected setup tasks are ready."),
+        "uninitialized ledger must not claim ready:\n{uninit_rendered}"
+    );
+    assert!(
+        uninit_rendered.contains("Setup state not recorded yet"),
+        "uninitialized ledger should prompt dotfiles sync:\n{uninit_rendered}"
+    );
+
+    // 4. All ready state with `state_present = true` prints calm ready confirmation.
+    let mut ready_snap = snap;
+    ready_snap.report.status = "ok".into();
+    ready_snap.report.checks.toolchain.status = "ok".into();
+    ready_snap.report.checks.toolchain.pending_markers.clear();
+    ready_snap.report.checks.reconcile.status = "ok".into();
+    ready_snap.report.checks.reconcile.state_present = true;
+    ready_snap.report.checks.reconcile.error_domains.clear();
+    ready_snap.report.checks.reconcile.deferred_domains.clear();
+    ready_snap.report.checks.reconcile.domains.remove("secrets");
+    ready_snap.report.checks.reconcile.domains.remove("toolchain");
+    let mut ready_app = App::new(ready_snap);
+    ready_app.set_tab(Tab::Safety);
+    ready_app.safety_idx = app.safety_idx;
+    let ready_rendered = screen(&mut ready_app).join("\n");
+    assert!(
+        ready_rendered.contains("All selected setup tasks are ready."),
+        "{ready_rendered}"
+    );
+    assert!(
+        !ready_rendered.to_ascii_lowercase().contains("reconcil"),
+        "{ready_rendered}"
+    );
+}

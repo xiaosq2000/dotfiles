@@ -152,6 +152,9 @@ pub enum WgAction {
     /// Internal SSH Match exec helper: ensure campus VPN and kernel wg0 are up
     #[command(hide = true)]
     Ensure,
+    /// Pure non-activating refresh of existing ~/.ssh/config.d/10-dotfiles-wg.conf
+    #[command(hide = true)]
+    RefreshSsh,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2728,6 +2731,7 @@ pub fn cmd_wg(action: Option<WgAction>) -> Result<i32> {
         WgAction::Toggle => cmd_toggle(),
         WgAction::Restart => cmd_restart(),
         WgAction::Ensure => cmd_ensure(),
+        WgAction::RefreshSsh => cmd_refresh_ssh(),
     }
 }
 
@@ -3715,6 +3719,67 @@ fn cmd_ensure() -> Result<i32> {
     Ok(0)
 }
 
+/// Pure non-activating refresh of an existing `~/.ssh/config.d/10-dotfiles-wg.conf`.
+/// Never touches NetworkManager (`nmcli`), `wg0`, `systemctl`, or `enabled_file`.
+fn refresh_ssh_inner(paths: &WgPaths, machine: &str) -> Result<bool> {
+    if !paths.ssh_dropin.is_file() {
+        return Ok(false);
+    }
+    let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
+    if !paths.ssh_dropin.is_file() {
+        return Ok(false);
+    }
+    let topo = load_topology(paths)
+        .map_err(|err| op_err("WireGuard topology unavailable", Some(err.to_string())))?;
+    let role = topo
+        .peers
+        .get(machine)
+        .map(|p| p.role.as_str())
+        .unwrap_or("");
+    match role {
+        "initiator" => {
+            write_initiator_ssh_dropin(paths, &topo)?;
+            Ok(true)
+        }
+        "responder" => {
+            if let Some(init_name) = primary_initiator_name(&topo) {
+                write_responder_ssh_dropin(paths, &topo, &init_name)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        "hub" => Ok(false),
+        "" => Err(op_err(
+            format!("machine {machine:?} not found in topology.toml"),
+            None,
+        )),
+        other => Err(op_err(
+            format!("unsupported WireGuard peer role {other:?}"),
+            None,
+        )),
+    }
+}
+
+fn cmd_refresh_ssh() -> Result<i32> {
+    let paths = WgPaths::from_env();
+    if !paths.ssh_dropin.is_file() {
+        return Ok(0);
+    }
+    let (machine, _) = current_machine_and_vpns();
+    match refresh_ssh_inner(&paths, &machine) {
+        Ok(_) => Ok(0),
+        Err(err) => {
+            if let Some(op) = err.downcast_ref::<WgOpError>() {
+                Ui::stderr().print_err_stderr(&op.title, op.detail.as_deref());
+                Ok(1)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 /// Public inline helpers for TUI actions (silent; never write to stdout/stderr in raw mode).
 pub fn set_wg_inline(enable: bool) -> Result<String> {
     let paths = WgPaths::from_env();
@@ -4342,5 +4407,53 @@ mod tests {
             "workstation",
             Some(&topo)
         ));
+    }
+
+    #[test]
+    fn refresh_ssh_updates_existing_dropin_and_is_noop_when_absent() {
+        let base = env::temp_dir().join(format!("dotfiles-wg-refresh-ssh-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let paths = WgPaths::from_home(&base);
+        let topo = sample_topology();
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(&paths.topology, serialize_topology_toml(&topo)).unwrap();
+
+        // 1. Absent drop-in -> silent no-op; never creates drop-in or enabled_file.
+        assert!(!refresh_ssh_inner(&paths, "laptop").unwrap());
+        assert!(!paths.ssh_dropin.exists());
+        assert!(!paths.enabled_file.exists());
+
+        // 2. Existing stale initiator drop-in -> rewritten cleanly without touching enabled_file.
+        fs::create_dir_all(paths.ssh_dropin.parent().unwrap()).unwrap();
+        fs::write(
+            &paths.ssh_dropin,
+            "# stale\nMatch host workstation exec \"dotfiles host wg ensure\"\nHost workstation\n    HostName 100.64.0.99\n",
+        )
+        .unwrap();
+        assert!(refresh_ssh_inner(&paths, "laptop").unwrap());
+        let updated_init = fs::read_to_string(&paths.ssh_dropin).unwrap();
+        assert!(!is_ssh_dropin_stale(&updated_init, "laptop", Some(&topo)));
+        assert!(updated_init.contains("HostName 100.64.0.2"));
+        assert!(!paths.enabled_file.exists(), "refresh-ssh must never touch enabled_file");
+
+        // 3. Existing stale responder drop-in -> rewritten cleanly without touching enabled_file.
+        fs::write(&paths.ssh_dropin, "# stale responder\n").unwrap();
+        assert!(refresh_ssh_inner(&paths, "workstation").unwrap());
+        let updated_resp = fs::read_to_string(&paths.ssh_dropin).unwrap();
+        assert!(!is_ssh_dropin_stale(&updated_resp, "workstation", Some(&topo)));
+        assert!(updated_resp.contains("HostName 100.64.0.3"));
+        assert!(!paths.enabled_file.exists());
+
+        // 4. Hub role -> no-op even when file exists.
+        fs::write(&paths.ssh_dropin, "# keep-hub-noop\n").unwrap();
+        assert!(!refresh_ssh_inner(&paths, "imrl").unwrap());
+        assert_eq!(
+            fs::read_to_string(&paths.ssh_dropin).unwrap(),
+            "# keep-hub-noop\n"
+        );
+        assert!(!paths.enabled_file.exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

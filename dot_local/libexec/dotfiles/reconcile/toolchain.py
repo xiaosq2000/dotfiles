@@ -9,9 +9,15 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
-from .common import DomainOutcome, ReconcileContext, resolve_tool, run_cmd
+from .common import DomainOutcome, ReconcileContext, cmd_err, resolve_tool, run_cmd
 from .fonts import fonts_intact
+
+
+def _format_cmd_failure(prefix: str, res: subprocess.CompletedProcess[str]) -> str:
+    detail = cmd_err(res)
+    return f"{prefix}: {detail}" if detail else f"{prefix} (exit {res.returncode})"
 
 
 def _reconcile_pixi_cache(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> bool:
@@ -107,6 +113,22 @@ def _pixi_would_drop_uninstalled_mise_tools(ctx: ReconcileContext) -> list[str]:
     return sorted(blocked)
 
 
+def _pixi_missing_packages(ctx: ReconcileContext, pixi_home: Path, packages: list[str]) -> list[str]:
+    """Return selected Pixi packages missing from Pixi-owned paths under pixi_home."""
+    del ctx
+    missing: list[str] = []
+    for pkg in packages:
+        bin_path = pixi_home / "bin" / pkg
+        if pkg == "mise":
+            if not (bin_path.is_file() and os.access(bin_path, os.X_OK)):
+                missing.append("mise")
+            continue
+        if (bin_path.is_file() and os.access(bin_path, os.X_OK)) or (pixi_home / "envs" / pkg).is_dir():
+            continue
+        missing.append(pkg)
+    return missing
+
+
 def _reconcile_pixi(
     ctx: ReconcileContext,
     prev_digests: dict[str, str],
@@ -124,7 +146,8 @@ def _reconcile_pixi(
     manifest = pixi_home / "manifests/pixi-global.toml"
     pixi_bin = resolve_tool("pixi", ctx.env, ctx.home)
     digest_changed = prev_digests.get("pixi_global") != digests.get("pixi_global")
-    if pixi_bin and not digest_changed and prev_ok:
+    missing_pkgs = _pixi_missing_packages(ctx, pixi_home, packages)
+    if pixi_bin and not digest_changed and not missing_pkgs and prev_ok:
         return True, False
 
     if ctx.dry_run:
@@ -140,7 +163,7 @@ def _reconcile_pixi(
             capture=not ctx.verbose,
         )
         if res.returncode != 0:
-            msg = f"pixi bootstrap failed: {(res.stderr or res.stdout).strip()}"
+            msg = _format_cmd_failure("pixi bootstrap failed", res)
             ctx.warn(msg)
             issues.append(msg)
             return False, False
@@ -175,7 +198,7 @@ def _reconcile_pixi(
     ctx.log(f"pixi: syncing global tools from {manifest}")
     res = run_cmd([pixi_bin, "global", "sync"], env=ctx.env, capture=not ctx.verbose)
     if res.returncode != 0:
-        msg = f"pixi global sync failed: {(res.stderr or res.stdout).strip()}"
+        msg = _format_cmd_failure("pixi global sync failed", res)
         ctx.warn(msg)
         issues.append(msg)
         return False, False
@@ -235,28 +258,47 @@ def _reconcile_mise(
     ctx.log(f"mise: syncing tools from {ctx.xdg_config / 'mise/config.toml'}")
     res = run_cmd([mise_bin, "install"], env=mise_env, cwd=ctx.home, capture=not ctx.verbose)
     if res.returncode != 0:
-        msg = f"mise install failed: {(res.stderr or res.stdout).strip()}"
+        msg = _format_cmd_failure("mise install failed", res)
         ctx.warn(msg)
         issues.append(msg)
         return False, False
 
+    mise_ok = True
+
     prune = run_cmd([mise_bin, "prune", "--yes"], env=mise_env, cwd=ctx.home, capture=not ctx.verbose)
     if prune.returncode != 0:
-        ctx.warn("mise: warning: prune failed")
+        msg = _format_cmd_failure("mise prune failed", prune)
+        ctx.warn(msg)
+        issues.append(msg)
+        mise_ok = False
 
     missing_after = run_cmd(
         [mise_bin, "ls", "--global", "--missing", "--no-header"],
         env=mise_env,
         cwd=ctx.home,
     )
-    if missing_after.returncode == 0 and missing_after.stdout.strip():
+    if missing_after.returncode != 0:
+        msg = _format_cmd_failure("mise ls --missing failed", missing_after)
+        ctx.warn(msg)
+        issues.append(msg)
+        mise_ok = False
+    elif (missing_after.stdout or "").strip():
         retry = run_cmd([mise_bin, "install"], env=mise_env, cwd=ctx.home, capture=not ctx.verbose)
         if retry.returncode != 0:
-            ctx.warn("mise: warning: post-prune install failed")
+            msg = _format_cmd_failure("mise post-prune install failed", retry)
+            ctx.warn(msg)
+            issues.append(msg)
+            mise_ok = False
 
     reshim = run_cmd([mise_bin, "reshim"], env=mise_env, cwd=ctx.home, capture=not ctx.verbose)
     if reshim.returncode != 0:
-        ctx.warn("mise: warning: reshim failed")
+        msg = _format_cmd_failure("mise reshim failed", reshim)
+        ctx.warn(msg)
+        issues.append(msg)
+        mise_ok = False
+
+    if not mise_ok:
+        return False, True
 
     actions.append("mise install && reshim")
     return True, True
@@ -297,7 +339,7 @@ def _reconcile_sheldon(
         capture=not ctx.verbose,
     )
     if res.returncode != 0:
-        msg = f"sheldon lock failed: {(res.stderr or res.stdout).strip()}"
+        msg = _format_cmd_failure("sheldon lock failed", res)
         ctx.warn(msg)
         issues.append(msg)
         return False, False
@@ -378,42 +420,53 @@ def _reconcile_fetch(
     digests: dict[str, str],
     actions: list[str],
     issues: list[str],
-) -> tuple[bool, bool]:
-    if ctx.no_externals:
-        return True, False
+) -> tuple[bool, bool, bool]:
     selection = ctx.config.get("selection") or {}
     downloads = selection.get("downloads") or []
     lock_path = ctx.state_dir / "downloads.lock.json"
+    pending_state = _fetch_pending(ctx, downloads) if (downloads or lock_path.is_file()) else False
     if not downloads and not lock_path.is_file():
-        _cleanup_shadow_fetch_bins(ctx, actions)
-        return True, False
+        if not ctx.no_externals:
+            _cleanup_shadow_fetch_bins(ctx, actions)
+        return True, False, False
 
     digest_changed = prev_digests.get("downloads") != digests.get("downloads")
-    if not digest_changed and prev_ok and not _fetch_pending(ctx, downloads):
+    has_work = bool(downloads and (digest_changed or not prev_ok or pending_state)) or pending_state
+    if ctx.no_externals:
+        return True, False, has_work
+
+    if not digest_changed and prev_ok and not pending_state:
         _cleanup_shadow_fetch_bins(ctx, actions)
-        return True, False
+        return True, False, False
 
     if ctx.dry_run:
         actions.append("dotfiles-fetch sync")
-        return True, False
+        return True, False, False
 
     fetch_bin = ctx.home / ".local/libexec/dotfiles/dotfiles-fetch"
     if not fetch_bin.is_file():
         msg = f"dotfiles-fetch not found at {fetch_bin}"
         ctx.warn(f"downloads: {msg}")
         issues.append(msg)
-        return False, False
+        return False, False, False
 
     fetch_env = {**ctx.env, "DOTFILES_RECONCILE_ACTIVE": "1"}
     res = run_cmd([shutil.which("python3") or "python3", str(fetch_bin), "sync"], env=fetch_env, capture=not ctx.verbose)
-    _cleanup_shadow_fetch_bins(ctx, actions)
     if res.returncode != 0:
-        msg = f"dotfiles-fetch sync failed: {(res.stderr or res.stdout).strip()}"
+        msg = _format_cmd_failure("dotfiles-fetch sync failed", res)
         ctx.warn(msg)
         issues.append(msg)
-        return False, False
+        return False, False, False
+    _cleanup_shadow_fetch_bins(ctx, actions)
     actions.append("dotfiles-fetch sync")
-    return True, True
+    return True, True, False
+
+
+def _prev_item_ok(prev_items: dict[str, Any], name: str, fallback_ok: bool) -> bool:
+    entry = prev_items.get(name)
+    if isinstance(entry, dict) and "ok" in entry:
+        return bool(entry.get("ok"))
+    return fallback_ok
 
 
 def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict | None = None) -> DomainOutcome:
@@ -421,7 +474,9 @@ def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict | None = None) -
     prev_state = (prev_entry or {}).get("state") or {}
     stored = prev_state.get("digests")
     prev_digests = stored if isinstance(stored, dict) else {}
-    prev_ok = (prev_entry or {}).get("status") == "ok"
+    stored_items = prev_state.get("items")
+    prev_items = stored_items if isinstance(stored_items, dict) else {}
+    prev_domain_ok = (prev_entry or {}).get("status") == "ok"
     digests = ctx.config.get("digests") or {}
 
     actions: list[str] = []
@@ -429,10 +484,42 @@ def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict | None = None) -
     new_digests = dict(prev_digests)
     new_digests.pop("nvim_plugins", None)
 
+    selection = ctx.config.get("selection") or {}
+    packages = selection.get("packages") or []
+    selected_mise = selection.get("mise") or []
+    downloads = selection.get("downloads") or []
+    has_sheldon = "sheldon" in selected_mise
+    pixi_cfg = ctx.config.get("pixi") or {}
+    has_pixi_cache = bool(str(pixi_cfg.get("cacheDir") or "").strip())
+    lock_path = ctx.state_dir / "downloads.lock.json"
+    has_fetch_cleanup = lock_path.is_file() and _fetch_pending(ctx, downloads)
+
+    if not packages and not selected_mise and not downloads and not has_sheldon and not has_pixi_cache and not has_fetch_cleanup:
+        if not ctx.no_externals:
+            _cleanup_shadow_fetch_bins(ctx, actions)
+        state_out = {"digests": new_digests, "items": {}}
+        if actions:
+            return DomainOutcome("toolchain", status="ok", summary=", ".join(actions), actions=actions, state=state_out)
+        return DomainOutcome(
+            "toolchain",
+            status="ok",
+            summary="no toolchain items selected",
+            reason="not_selected",
+            state=state_out,
+        )
+
+    prev_pixi_ok = _prev_item_ok(prev_items, "pixi", prev_domain_ok)
+    prev_mise_ok = _prev_item_ok(prev_items, "mise", prev_domain_ok)
+    prev_sheldon_ok = _prev_item_ok(prev_items, "sheldon", prev_domain_ok)
+    prev_fetch_ok = _prev_item_ok(prev_items, "fetch", prev_domain_ok)
+
+    pixi_home = Path(ctx.env.get("PIXI_HOME") or (ctx.home / ".pixi"))
+    pixi_mise_missing = "mise" in packages and not (
+        (pixi_home / "bin/mise").is_file() and os.access(pixi_home / "bin/mise", os.X_OK)
+    )
     cache_ok = _reconcile_pixi_cache(ctx, actions, issues)
-    args = (ctx, prev_digests, prev_ok, digests, actions, issues)
-    if resolve_tool("mise", ctx.env, ctx.home):
-        mise_ok, _ = _reconcile_mise(*args)
+    if not pixi_mise_missing and resolve_tool("mise", ctx.env, ctx.home):
+        mise_ok, _ = _reconcile_mise(ctx, prev_digests, prev_mise_ok, digests, actions, issues)
         blocked = [] if ctx.dry_run else _pixi_would_drop_uninstalled_mise_tools(ctx)
         if blocked:
             msg = f"deferred pixi global sync until mise installs migrated tool(s): {', '.join(blocked)}"
@@ -440,41 +527,96 @@ def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict | None = None) -
             issues.append(msg)
             pixi_ok = False
         else:
-            pixi_ok, _ = _reconcile_pixi(*args)
+            pixi_ok, _ = _reconcile_pixi(ctx, prev_digests, prev_pixi_ok, digests, actions, issues)
     else:
-        # Pixi bootstraps mise on fresh hosts.
-        pixi_ok, _ = _reconcile_pixi(*args)
-        mise_ok, _ = _reconcile_mise(*args)
+        # Pixi bootstraps (or self-heals) mise before mise runs, but never runs
+        # `pixi global sync` if doing so would drop migrated tools not yet installed by mise.
+        blocked = [] if ctx.dry_run else _pixi_would_drop_uninstalled_mise_tools(ctx)
+        if blocked:
+            mise_ok, _ = _reconcile_mise(ctx, prev_digests, prev_mise_ok, digests, actions, issues)
+            blocked = _pixi_would_drop_uninstalled_mise_tools(ctx)
+            if blocked:
+                msg = f"deferred pixi global sync until mise installs migrated tool(s): {', '.join(blocked)}"
+                ctx.warn(msg)
+                issues.append(msg)
+                pixi_ok = False
+            else:
+                pixi_ok, _ = _reconcile_pixi(ctx, prev_digests, prev_pixi_ok, digests, actions, issues)
+        else:
+            pixi_ok, _ = _reconcile_pixi(ctx, prev_digests, prev_pixi_ok, digests, actions, issues)
+            mise_ok, _ = _reconcile_mise(ctx, prev_digests, prev_mise_ok, digests, actions, issues)
 
     if pixi_ok and digests.get("pixi_global"):
         new_digests["pixi_global"] = digests["pixi_global"]
     if mise_ok and digests.get("mise_config"):
         new_digests["mise_config"] = digests["mise_config"]
 
-    sheldon_ok, _ = _reconcile_sheldon(*args)
+    sheldon_ok, _ = _reconcile_sheldon(ctx, prev_digests, prev_sheldon_ok, digests, actions, issues)
     if sheldon_ok and digests.get("sheldon_plugins"):
         new_digests["sheldon_plugins"] = digests["sheldon_plugins"]
 
-    blocked_migrations = [] if mise_ok else _fetch_would_drop_uninstalled_mise_tools(ctx)
+    fetch_deferred = False
+    blocked_migrations = [] if (ctx.dry_run or ctx.no_externals) else _fetch_would_drop_uninstalled_mise_tools(ctx)
     if blocked_migrations:
         msg = f"downloads: deferred fetch sync until mise installs migrated tool(s): {', '.join(blocked_migrations)}"
         ctx.warn(msg)
         issues.append(msg)
         fetch_ok = False
     else:
-        fetch_ok, _ = _reconcile_fetch(*args)
-        if fetch_ok and not ctx.no_externals and digests.get("downloads"):
+        fetch_ok, _, fetch_deferred = _reconcile_fetch(ctx, prev_digests, prev_fetch_ok, digests, actions, issues)
+        if fetch_ok and not fetch_deferred and not ctx.no_externals and digests.get("downloads"):
             new_digests["downloads"] = digests["downloads"]
 
+    items_out: dict[str, dict[str, Any]] = {}
+    if packages:
+        items_out["pixi"] = {
+            "ok": pixi_ok,
+            "digest": str(new_digests.get("pixi_global") or ""),
+        }
+    if selected_mise:
+        items_out["mise"] = {
+            "ok": mise_ok,
+            "digest": str(new_digests.get("mise_config") or ""),
+        }
+    if has_sheldon:
+        items_out["sheldon"] = {
+            "ok": sheldon_ok,
+            "digest": str(new_digests.get("sheldon_plugins") or ""),
+        }
+    if downloads or has_fetch_cleanup:
+        fetch_item: dict[str, Any] = {
+            "ok": fetch_ok and not fetch_deferred,
+            "digest": str(new_digests.get("downloads") or ""),
+        }
+        if fetch_deferred:
+            fetch_item["status"] = "deferred"
+            fetch_item["reason"] = "externals_disabled"
+        elif not fetch_ok:
+            fetch_item["status"] = "error"
+        else:
+            fetch_item["status"] = "ok"
+        items_out["fetch"] = fetch_item
+
     all_ok = cache_ok and pixi_ok and mise_ok and sheldon_ok and fetch_ok
-    state_out = {"digests": new_digests}
+    state_out = prev_state if ctx.dry_run else {"digests": new_digests, "items": items_out}
     if not all_ok:
         return DomainOutcome(
             "toolchain",
             status="error",
             summary=f"{len(issues)} toolchain error(s)" if issues else "toolchain incomplete",
             reason="toolchain_sync_failed",
-            retry_hint="Run `dotfiles reconcile --domain toolchain` or `dotfiles sync`",
+            retry_hint="Run `dotfiles sync`",
+            actions=actions,
+            issues=issues,
+            state=state_out,
+        )
+    if fetch_deferred:
+        return DomainOutcome(
+            "toolchain",
+            status="deferred",
+            summary="downloads deferred (--no-externals)",
+            reason="externals_disabled",
+            retry_hint="Run `dotfiles sync` without `--no-externals`",
             actions=actions,
             issues=issues,
             state=state_out,

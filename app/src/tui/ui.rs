@@ -125,7 +125,7 @@ impl RenderCtx {
             "ok" | "on" => self.p.ok,
             "warn" => self.p.warn,
             "error" => self.p.error,
-            "pending" | "off" => self.p.fg_muted,
+            "loading" | "off" => self.p.fg_muted,
             _ => self.p.fg,
         }
     }
@@ -459,7 +459,7 @@ fn render_header(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let status_dot = match app.snapshot.report.status.as_str() {
         "ok" => app.glyphs.on,
         "warn" => app.glyphs.warn,
-        "pending" => app.glyphs.off,
+        "loading" => app.glyphs.off,
         _ => app.glyphs.err,
     };
     let status_col = ctx.status_color(&app.snapshot.report.status);
@@ -797,7 +797,7 @@ fn glyph_for_status<'a>(status: &str, app: &App) -> &'a str {
         "warn" => g.warn,
         "error" => g.err,
         "on" => g.on,
-        "off" | "pending" => g.off,
+        "off" | "loading" => g.off,
         _ => g.info,
     }
 }
@@ -807,14 +807,14 @@ fn combine_status(a: &str, b: &str) -> &'static str {
         match s {
             "error" => 3,
             "warn" => 2,
-            "pending" => 1,
+            "loading" => 1,
             _ => 0,
         }
     };
     match rank(a).max(rank(b)) {
         3 => "error",
         2 => "warn",
-        1 => "pending",
+        1 => "loading",
         _ => "ok",
     }
 }
@@ -834,7 +834,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let tc = &checks.toolchain;
     let sandbox = adapters::sandbox(app);
 
-    let sec_summary = if sec.status == "pending" {
+    let sec_summary = if sec.status == "loading" {
         "checking...".to_string()
     } else if !sec.loose_ssh_keys.is_empty() {
         format!(
@@ -869,7 +869,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     } else {
         ag.status.as_str()
     };
-    let sandbox_summary = if ag.status == "pending" {
+    let sandbox_summary = if ag.status == "loading" {
         "checking...".to_string()
     } else {
         let backends = if ag.agent_jail_backends.is_empty() {
@@ -884,12 +884,19 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         }
     };
 
-    let drift_status = combine_status(
+    let has_upgrade_pending = tc
+        .pending_markers
+        .iter()
+        .any(|m| m == "upgrade-pending.json");
+    let mut drift_status = combine_status(
         combine_status(cz.status.as_str(), rec.status.as_str()),
         sys.status.as_str(),
     );
+    if has_upgrade_pending {
+        drift_status = combine_status(drift_status, "warn");
+    }
     let drift_summary =
-        if cz.status == "pending" || rec.status == "pending" || sys.status == "pending" {
+        if cz.status == "loading" || rec.status == "loading" || sys.status == "loading" {
             "checking...".to_string()
         } else {
             let home_part = if cz.drifted_count == 0 {
@@ -897,14 +904,15 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             } else {
                 format!("~ {} drift", cz.drifted_count)
             };
-            let rec_part = if rec.status == "ok" {
-                None
-            } else if !rec.error_domains.is_empty() {
-                Some(format!("reconcile {} err", rec.error_domains.len()))
-            } else if !rec.deferred_domains.is_empty() {
-                Some(format!("reconcile {} deferred", rec.deferred_domains.len()))
+            let pending_n = rec.deferred_domains.len() + usize::from(has_upgrade_pending);
+            let setup_part = if !rec.error_domains.is_empty() {
+                Some(format!("{} failed", rec.error_domains.len()))
+            } else if pending_n > 0 {
+                Some(format!("{pending_n} pending"))
+            } else if rec.status != "ok" {
+                Some(format!("{} warn", rec.issues.len().max(1)))
             } else {
-                Some(format!("reconcile {} warn", rec.issues.len().max(1)))
+                None
             };
             let sys_part = if sys.skipped {
                 "/ unmanaged".to_string()
@@ -918,7 +926,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     sys.drifted_files.len() + sys.prune_files.len() + sys.missing_packages.len();
                 format!("/ {n} pending")
             };
-            match rec_part {
+            match setup_part {
                 Some(r) => format!("{home_part} · {r} · {sys_part}"),
                 None => format!("{home_part} · {sys_part}"),
             }
@@ -929,7 +937,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     } else {
         sg.status.as_str()
     };
-    let hygiene_summary = if sg.status == "pending" {
+    let hygiene_summary = if sg.status == "loading" {
         "checking...".to_string()
     } else if tc.shadow_dotfiles_bin.is_some() {
         "shadow dotfiles bin on PATH".to_string()
@@ -956,7 +964,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     ];
 
     let ok_count = sections.iter().filter(|(_, _, s, _)| *s == "ok").count();
-    let health_hint = if app.snapshot.report.status == "pending" {
+    let health_hint = if app.snapshot.report.status == "loading" {
         "checking...".to_string()
     } else {
         format!("{ok_count}/{} ok", sections.len())
@@ -971,7 +979,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         .map(|(i, (_, name, status, summary))| {
             let icon = glyph_for_status(status, app);
             let col = ctx.status_color(status);
-            let sub_col = if *status == "pending" {
+            let sub_col = if *status == "loading" {
                 p.fg_muted
             } else {
                 p.fg
@@ -1047,7 +1055,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             "Secrets & Policy"
         }
         SafetySection::Sandboxes => {
-            if ag.status == "pending" {
+            if ag.status == "loading" {
                 lines.push(Line::from(Span::styled(
                     "Checking live state...",
                     Style::default().fg(p.fg),
@@ -1142,7 +1150,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             lines.push(kv("Machine", cz.machine.as_deref().unwrap_or("-"), p));
             lines.push(kv("Source", cz.source_path.as_deref().unwrap_or("-"), p));
             lines.push(kv("Theme", cz.theme.as_deref().unwrap_or("-"), p));
-            if cz.status == "pending" {
+            if cz.status == "loading" {
                 lines.push(Line::from(Span::styled(
                     "Checking live state...",
                     Style::default().fg(p.fg),
@@ -1168,8 +1176,8 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             }
 
             lines.push(Line::raw(""));
-            lines.push(section_heading("Runtime Reconciler (dotfiles-reconcile)", p));
-            if rec.status == "pending" {
+            lines.push(section_heading("Setup & Sync", p));
+            if rec.status == "loading" {
                 lines.push(Line::from(Span::styled(
                     "Checking live state...",
                     Style::default().fg(p.fg),
@@ -1189,15 +1197,159 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                 if !rec.shadowed_mise_bins.is_empty() {
                     lines.push(kv("Shadowed Bins", &rec.shadowed_mise_bins.join(", "), p));
                 }
-                if rec.issues.is_empty() {
+
+                let mut rendered_domain_keys: Vec<&str> = Vec::new();
+                let mut not_selected_areas: Vec<&str> = Vec::new();
+                for (name, dom) in crate::model::ordered_domain_entries(&rec.domains) {
+                    let state = crate::model::project_domain_state(dom);
+                    let area = crate::model::domain_display_name(name);
+                    if state == crate::model::SetupState::NotSelected {
+                        not_selected_areas.push(area);
+                        continue;
+                    }
+                    let (icon, col) = match state {
+                        crate::model::SetupState::Ready => (app.glyphs.ok, p.ok),
+                        crate::model::SetupState::Pending => (app.glyphs.warn, p.warn),
+                        crate::model::SetupState::Unsupported => (app.glyphs.off, p.fg_muted),
+                        crate::model::SetupState::Failed => (app.glyphs.err, p.error),
+                        crate::model::SetupState::NotSelected => unreachable!(),
+                    };
+                    let detail = if dom.summary.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", dom.summary)
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("{icon} "), Style::default().fg(col)),
+                        Span::styled(
+                            format!("{area:<16} "),
+                            Style::default()
+                                .fg(p.fg_bright)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(state.label(), Style::default().fg(col)),
+                        Span::styled(detail, Style::default().fg(p.fg)),
+                    ]));
+                    if matches!(
+                        state,
+                        crate::model::SetupState::Pending | crate::model::SetupState::Failed
+                    ) {
+                        rendered_domain_keys.push(name);
+                        let (dom_issues, more_issues) = crate::model::unique_domain_issues(dom, 4);
+                        for iss in dom_issues {
+                            lines.push(Line::from(vec![
+                                Span::styled("  │ ", Style::default().fg(col)),
+                                Span::styled(iss.to_string(), Style::default().fg(col)),
+                            ]));
+                        }
+                        if more_issues > 0 {
+                            lines.push(Line::from(vec![
+                                Span::styled("  │ ", Style::default().fg(p.fg_muted)),
+                                Span::styled(
+                                    format!("... ({more_issues} more)"),
+                                    Style::default().fg(p.fg_muted),
+                                ),
+                            ]));
+                        }
+                        if let Some(hint) = dom
+                            .retry_hint
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|h| !h.is_empty())
+                        {
+                            lines.push(Line::from(vec![
+                                Span::styled("  │ ", Style::default().fg(col)),
+                                Span::styled(hint.to_string(), Style::default().fg(p.fg)),
+                            ]));
+                        }
+                    }
+                }
+
+                if !not_selected_areas.is_empty() {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("{} ", app.glyphs.off),
+                            Style::default().fg(p.fg_muted),
+                        ),
+                        Span::styled(
+                            format!("{:<16} ", "Not selected"),
+                            Style::default().fg(p.fg_muted),
+                        ),
+                        Span::styled(
+                            not_selected_areas.join(", "),
+                            Style::default().fg(p.fg_muted),
+                        ),
+                    ]));
+                }
+
+                if has_upgrade_pending {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("{} ", app.glyphs.warn),
+                            Style::default().fg(p.warn),
+                        ),
+                        Span::styled(
+                            format!("{:<16} ", "Upgrade recovery"),
+                            Style::default()
+                                .fg(p.fg_bright)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled("Pending", Style::default().fg(p.warn)),
+                        Span::styled(
+                            " · run `dotfiles upgrade --recover`",
+                            Style::default().fg(p.fg),
+                        ),
+                    ]));
+                }
+
+                let extra_issues: Vec<&String> = rec
+                    .issues
+                    .iter()
+                    .filter(|issue| {
+                        !rendered_domain_keys
+                            .iter()
+                            .any(|k| issue.starts_with(&format!("{k}: ")))
+                    })
+                    .collect();
+
+                let has_unresolved_domain = rec.domains.values().any(|d| {
+                    matches!(
+                        crate::model::project_domain_state(d),
+                        crate::model::SetupState::Failed | crate::model::SetupState::Pending
+                    )
+                });
+
+                if !rec.state_present {
                     lines.push(Line::from(Span::styled(
-                        format!("{}  Runtime reconciler state and live targets match.", app.glyphs.ok),
+                        format!(
+                            "{}  Setup state not recorded yet — run `dotfiles sync`.",
+                            app.glyphs.info
+                        ),
+                        Style::default().fg(p.fg_muted),
+                    )));
+                    if !extra_issues.is_empty() {
+                        let col = if rec.status == "error" { p.error } else { p.warn };
+                        let icon = if rec.status == "error" {
+                            app.glyphs.err
+                        } else {
+                            app.glyphs.warn
+                        };
+                        for issue in extra_issues {
+                            lines.push(Line::from(Span::styled(
+                                format!("{icon}  {issue}"),
+                                Style::default().fg(col),
+                            )));
+                        }
+                    }
+                } else if rec.issues.is_empty() && !has_upgrade_pending && !has_unresolved_domain {
+                    lines.push(Line::from(Span::styled(
+                        format!("{}  All selected setup tasks are ready.", app.glyphs.ok),
                         Style::default().fg(p.ok),
                     )));
-                } else {
+                } else if !extra_issues.is_empty() {
                     let col = if rec.status == "error" { p.error } else { p.warn };
                     let icon = if rec.status == "error" { app.glyphs.err } else { app.glyphs.warn };
-                    for issue in &rec.issues {
+                    for issue in extra_issues {
                         lines.push(Line::from(Span::styled(
                             format!("{icon}  {issue}"),
                             Style::default().fg(col),
@@ -1208,7 +1360,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
 
             lines.push(Line::raw(""));
             lines.push(section_heading("System (/ · root-owned)", p));
-            if sys.status == "pending" {
+            if sys.status == "loading" {
                 lines.push(Line::from(Span::styled(
                     "Checking live state...",
                     Style::default().fg(p.fg),
@@ -1252,7 +1404,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
             "Drift · ~ & /"
         }
         SafetySection::Hygiene => {
-            if sg.status == "pending" {
+            if sg.status == "loading" {
                 lines.push(Line::from(Span::styled(
                     "Checking live state...",
                     Style::default().fg(p.fg),

@@ -291,7 +291,6 @@ LEGACY_PERSONAL_FILES = {
     "dot_local/libexec/dotfiles/executable_agent-jail",
     "dot_local/libexec/dotfiles/executable_alma-server-sandbox",
     "dot_local/libexec/dotfiles/reconcile/system.py",
-    "dot_local/libexec/dotfiles/reconcile/user_services.py",
 }
 
 
@@ -1123,6 +1122,45 @@ def check_config_jail_classification(tracked: list[tuple[str, str]], policy: dic
         fail(f"policy.repo.unexposed_config_dirs lists non-deployed entry {entry!r}")
 
 
+def check_reconcile_route_invariants(mise_catalog: dict) -> None:
+    """Verify every reconcile_on_change mise tool is registered in MISE_ROUTES and stays unidirectional."""
+    libexec_dir = str(ROOT / "dot_local/libexec/dotfiles")
+    prev_dont_write = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    added_path = False
+    if libexec_dir not in sys.path:
+        sys.path.insert(0, libexec_dir)
+        added_path = True
+    try:
+        from reconcile.cli import FETCH_ROUTES, MISE_ROUTES
+        from reconcile.common import ALL_DOMAINS
+    finally:
+        sys.dont_write_bytecode = prev_dont_write
+        if added_path and libexec_dir in sys.path:
+            sys.path.remove(libexec_dir)
+
+    forbidden_hook_domains = {"system", "toolchain", "secrets"}
+
+    for tool_id, spec in sorted(mise_catalog.items()):
+        if not isinstance(spec, dict) or not spec.get("reconcile_on_change"):
+            continue
+        if tool_id not in MISE_ROUTES or not MISE_ROUTES[tool_id]:
+            fail(f"mise.{tool_id}: reconcile_on_change=true tool is missing from reconcile/cli.py MISE_ROUTES")
+
+    for table_name, table in (("MISE_ROUTES", MISE_ROUTES), ("FETCH_ROUTES", FETCH_ROUTES)):
+        for tool_id, targets in sorted(table.items()):
+            if not targets:
+                fail(f"reconcile/cli.py {table_name}[{tool_id!r}] has no route targets")
+            for domain, _sub_filter in targets:
+                if domain not in ALL_DOMAINS:
+                    fail(f"reconcile/cli.py {table_name}[{tool_id!r}] routes to unknown domain {domain!r}")
+                if domain in forbidden_hook_domains:
+                    fail(
+                        f"reconcile/cli.py {table_name}[{tool_id!r}] must not route hook to {domain!r} "
+                        f"(forbidden: {sorted(forbidden_hook_domains)})"
+                    )
+
+
 def run_generic_invariants(
     tracked: list[tuple[str, str]],
     policy: dict,
@@ -1138,6 +1176,7 @@ def run_generic_invariants(
     check_chezmoiscripts_surface()
     check_hermetic_chezmoi_templates(tracked)
     check_sandbox_wrapper_isolation(tracked, tools, downloads, mise_catalog)
+    check_reconcile_route_invariants(mise_catalog)
     check_encrypted_files_and_policy(tracked, policy)
     check_config_jail_classification(tracked, policy)
     check_system_invariants(tracked, machines, tools["bundles"])

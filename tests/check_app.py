@@ -28,13 +28,16 @@ assert (
     and "jail" in help_res.stdout
     and "sync" in help_res.stdout
     and "update" in help_res.stdout
-    and "reconcile" in help_res.stdout
     and "upgrade" in help_res.stdout
     and "hardware" in help_res.stdout
     and "network" in help_res.stdout
 ), help_res.stdout
-# Legacy top-level `herdr` and `host` remain hidden compatibility aliases.
-assert "\n  herdr " not in help_res.stdout and "\n  host " not in help_res.stdout, help_res.stdout
+# Legacy aliases (`herdr`, `host`) and internal plumbing (`reconcile`) stay hidden from root `--help`.
+assert (
+    "\n  herdr " not in help_res.stdout
+    and "\n  host " not in help_res.stdout
+    and "\n  reconcile " not in help_res.stdout
+), help_res.stdout
 
 for herdr_cmd in (["network", "herdr"], ["net", "herdr"], ["herdr"]):
     herdr_help = subprocess.run([*CMD, *herdr_cmd, "--help"], text=True, capture_output=True, check=True)
@@ -887,6 +890,71 @@ exit 0
         "chezmoi:verify --exclude externals:skip_sys=:skip_init=",
         "reconcile:--trigger sync --no-sudo --no-initramfs --no-externals",
     ], trace_lines
+
+    # Honest post-sync summary: never prints `converged` when reconcile-state.json has a
+    # deferred domain or upgrade-pending.json exists, and never clears upgrade-pending.json.
+    sync_state_dir = sync_env_home / ".local/state/dotfiles"
+    sync_state_dir.mkdir(parents=True, exist_ok=True)
+    sync_rec_state = sync_state_dir / "reconcile-state.json"
+    sync_rec_state.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "domains": {
+                    "secrets": {
+                        "status": "deferred",
+                        "summary": "Bitwarden vault locked",
+                        "reason": "vault_locked",
+                        "retry_hint": "Run `rbw unlock && dotfiles sync`",
+                        "issues": [],
+                    },
+                    "toolchain": {
+                        "status": "ok",
+                        "summary": "up to date",
+                        "issues": [],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    sync_pend_res = subprocess.run(
+        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
+        env=sync_age_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    combined_pend = sync_pend_res.stdout + sync_pend_res.stderr
+    assert "converged" not in combined_pend.lower(), combined_pend
+    assert "Secrets" in combined_pend and "rbw unlock" in combined_pend, combined_pend
+    assert "reconcil" not in combined_pend.lower(), combined_pend
+
+    sync_rec_state.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "domains": {
+                    "toolchain": {"status": "ok", "summary": "up to date", "issues": []},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    sync_upg_marker = sync_state_dir / "upgrade-pending.json"
+    sync_upg_marker.write_text(json.dumps({"schema_version": 1, "layers": ["mise"]}), encoding="utf-8")
+    sync_upg_res = subprocess.run(
+        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
+        env=sync_age_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    combined_upg = sync_upg_res.stdout + sync_upg_res.stderr
+    assert "converged" not in combined_upg.lower(), combined_upg
+    assert "upgrade --recover" in combined_upg, combined_upg
+    assert sync_upg_marker.is_file(), "dotfiles sync must never consume upgrade-pending.json"
+    sync_upg_marker.unlink()
 
     # WireGuard CLI tests: wg init (canonical path even under non-default XDG_DATA_HOME),
     # loose private.key detection in doctor, NM kernel wg0 on/off lifecycle for initiator & responder.
