@@ -56,7 +56,7 @@ jobs:
           "$smoke_dir/dotfiles" reconcile -- --help
           "$smoke_dir/dotfiles" fetch -- --help
           "$smoke_dir/dotfiles" jail -- --help
-          "$smoke_dir/dotfiles" alma-sandbox -- --help
+          "$smoke_dir/dotfiles" alma-sandbox --dry-run -- pair --help >/dev/null
       - uses: actions/upload-artifact@v4
         with:
           name: dotfiles-${{ matrix.platform }}
