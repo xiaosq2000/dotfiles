@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -323,20 +324,60 @@ def cleanup_legacy_markers(state_dir: Path) -> None:
 
 
 @contextlib.contextmanager
-def node_lock(env: dict[str, str], nonblocking: bool = False):
+def node_lock(env: dict[str, str], nonblocking: bool = False, *, _tmp_base: Path | None = None):
     """Acquire a deterministic per-UID node-local mutex (safe on shared NFS $HOME)."""
     del env
-    tmp_base = Path("/tmp")
-    if not (tmp_base.is_dir() and os.access(tmp_base, os.W_OK)):
-        tmp_base = Path(tempfile.gettempdir())
-    lock_root = tmp_base / f"dotfiles-{os.getuid()}"
+    if _tmp_base is not None:
+        tmp_base = _tmp_base
+    else:
+        tmp_base = Path("/tmp")
+        if not (tmp_base.is_dir() and os.access(tmp_base, os.W_OK)):
+            tmp_base = Path(tempfile.gettempdir())
+    uid = os.getuid()
+    lock_root = tmp_base / f"dotfiles-{uid}"
     if lock_root.is_symlink():
         raise OSError(f"refusing symlinked lock directory {lock_root}")
-    lock_root.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(lock_root, 0o700)
-    lock_path = lock_root / "reconcile.lock"
-    fh = lock_path.open("a+", encoding="utf-8")
+    try:
+        os.mkdir(lock_root, 0o700)
+    except FileExistsError:
+        pass
+    dir_st = os.lstat(lock_root)
+    if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != uid:
+        raise OSError(f"unsafe lock directory {lock_root}")
+    dir_flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        dir_flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        dir_flags |= os.O_NOFOLLOW
+    dir_fd = os.open(str(lock_root), dir_flags)
+    lock_fd = -1
+    try:
+        fd_st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(fd_st.st_mode) or fd_st.st_uid != uid:
+            raise OSError(f"unsafe lock directory {lock_root}")
+        os.fchmod(dir_fd, 0o700)
+        open_flags = os.O_CREAT | os.O_RDWR | os.O_NONBLOCK
+        if hasattr(os, "O_NOFOLLOW"):
+            open_flags |= os.O_NOFOLLOW
+        lock_fd = os.open("reconcile.lock", open_flags, 0o600, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+    try:
+        file_st = os.fstat(lock_fd)
+        if (
+            not stat.S_ISREG(file_st.st_mode)
+            or file_st.st_uid != uid
+            or file_st.st_nlink != 1
+        ):
+            raise OSError(f"unsafe lock file: {lock_root / 'reconcile.lock'}")
+        os.fchmod(lock_fd, 0o600)
+    except BaseException:
+        os.close(lock_fd)
+        raise
+
+    fh = os.fdopen(lock_fd, "r+", encoding="utf-8")
+    acquired = False
     try:
         flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
         try:
@@ -346,8 +387,9 @@ def node_lock(env: dict[str, str], nonblocking: bool = False):
             acquired = False
         yield acquired
     finally:
-        with contextlib.suppress(OSError):
-            fcntl.lockf(fh, fcntl.LOCK_UN)
+        if acquired:
+            with contextlib.suppress(OSError):
+                fcntl.lockf(fh, fcntl.LOCK_UN)
         fh.close()
 
 

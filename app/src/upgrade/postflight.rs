@@ -85,7 +85,7 @@ pub fn reconcile(layers: &BTreeSet<Layer>, verbose: bool) -> Postflight {
         status
     } else {
         result.issue(
-            "warn",
+            "error",
             if output.out.is_empty() {
                 "reconcile produced no JSON status; pending marker kept"
             } else if data.is_object() {
@@ -94,7 +94,8 @@ pub fn reconcile(layers: &BTreeSet<Layer>, verbose: bool) -> Postflight {
                 "reconcile emitted non-JSON output"
             },
         );
-        "warn".into()
+        result.error_output = output.tail();
+        "error".into()
     };
     for act in strings(&data["actions"]) {
         if !result.notes.iter().any(|n| n == act) {

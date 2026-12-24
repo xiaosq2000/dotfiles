@@ -94,11 +94,23 @@ tests
 .config/mise/locks
 .config/mise/locks/**
 
+{{ $m := index .machines .machine -}}
+{{ $bundles := get $m "bundles" | default list -}}
 {{ $secrets := get . "secrets" | default dict -}}
 {{ $ageRecipient := get $secrets "ageRecipient" | default "" -}}
 {{ $ageId := get $secrets "ageIdentity" | default ".config/chezmoi/key.txt" -}}
-{{ if or (not $ageRecipient) (not (stat (joinPath .chezmoi.homeDir $ageId))) -}}
-# No age identity on this machine, so do not manage the encrypted files.
+{{ $ageReady := false -}}
+{{ if and (has "secrets" $bundles) $ageRecipient -}}
+{{   $ageSt := lstat (joinPath .chezmoi.homeDir $ageId) -}}
+{{   if $ageSt -}}
+{{     if and (not $ageSt.isDir) (eq $ageSt.type "file") (gt $ageSt.size 0) -}}
+{{       $ageReady = true -}}
+{{     end -}}
+{{   end -}}
+{{ end -}}
+{{ if not $ageReady -}}
+# Encrypted targets stay ignored unless this host selects the `secrets` bundle,
+# declares a non-empty ageRecipient, and has a non-empty regular age key file.
 #
 # Without this, chezmoi tries to decrypt them, fails, and stops the apply where
 # it stood. That is worse than it sounds, because it aborts rather than skips:
@@ -107,8 +119,8 @@ tests
 # stop updating its shell config, with the error naming only ~/.ssh/config.
 #
 # Ignoring them instead means the machine applies everything it can have and
-# simply does not have these. The identity arrives via
-# `dotfiles reconcile --domain secrets` (or `rbw get "chezmoi age identity"`).
+# simply does not have these. The identity arrives via `rbw unlock && dotfiles sync`
+# (or `rbw get "chezmoi age identity"`).
 #
 # Add an entry here for every new encrypted_ file. CI checks the result rather
 # than the list: a keyless machine has to apply cleanly, which fails the moment
@@ -117,11 +129,14 @@ tests
 
 # The machines skill goes whole rather than just its encrypted pages. Its
 # SKILL.md is plaintext and could deploy, but it tells an agent to read pages
-# that would not be there.
+# that would not be there. Ignore descendants too so .chezmoiremove cannot
+# delete retired machine reference files while keyless.
 .agents/skills/machines
+.agents/skills/machines/**
 
 # Encrypted WireGuard mesh topology (peer /32 addresses, port, public keys).
 .config/dotfiles/wireguard
+.config/dotfiles/wireguard/**
 {{ end -}}
 
 {{ $tunnels := get (index .machines .machine) "tunnels" | default list -}}

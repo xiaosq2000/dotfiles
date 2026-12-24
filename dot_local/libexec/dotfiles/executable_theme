@@ -308,7 +308,11 @@ else
         "${DIM}" "$have" "${RESET}" "${MAGENTA}" "$want" "${RESET}"
 fi
 
-chezmoi apply ${chezmoi_exclude[@]+"${chezmoi_exclude[@]}"}
+if [ "$NO_EXTERNALS" = true ]; then
+    DOTFILES_NO_EXTERNALS=1 chezmoi apply "${chezmoi_exclude[@]}"
+else
+    chezmoi apply
+fi
 
 reload_kitty() {
     local theme_file="$HOME/.config/kitty/current-theme.conf"

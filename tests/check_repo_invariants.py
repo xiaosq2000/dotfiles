@@ -241,7 +241,7 @@ def check_hermetic_chezmoi_templates(tracked: list[tuple[str, str]]) -> None:
     tmpl_comment_re = re.compile(r"\{\{-?\s*/\*.*?\*/\s*-?\}\}", re.DOTALL)
     tmpl_action_re = re.compile(r"\{\{.*?\}\}", re.DOTALL)
     age_ignore_allow = re.compile(
-        r"^\{\{\s*if\s+or\s+\(not\s+\$ageRecipient\)\s+\(not\s+\(stat\s+\(joinPath\s+\.chezmoi\.homeDir\s+\$ageId\)\)\)\s*-?\}\}$"
+        r"^\{\{-?\s*\$ageSt\s*:=\s*lstat\s+\(joinPath\s+\.chezmoi\.homeDir\s+\$ageId\)\s*-?\}\}$"
     )
 
     candidates: set[str] = set()

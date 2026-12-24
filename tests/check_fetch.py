@@ -502,22 +502,71 @@ def fixtures(box, catalog):
         result = box.fetch("sync", manifest=dict(core, resources={"kitty": evil}), check=False)
         assert result.returncode == 1 and "unsafe version name" in result.stderr, bad_version
 
-    # Post-fetch reconcile hook fires on payload change and is suppressed
-    # by DOTFILES_RECONCILE_ACTIVE=1 and DOTFILES_UPGRADE_BATCH=1.
+    # Post-fetch reconcile hook fires AFTER releasing `.downloads.flock`, passes
+    # `--tool <changed_id>` for each changed resource, and is suppressed by
+    # DOTFILES_SYNC_MANAGED=1, DOTFILES_RECONCILE_ACTIVE=1, and DOTFILES_UPGRADE_BATCH=1.
     hook_log = home / "reconcile-hook.log"
     hook_bin = home / ".local/libexec/dotfiles/dotfiles-reconcile"
     hook_bin.parent.mkdir(parents=True, exist_ok=True)
-    hook_bin.write_text(f'#!/bin/sh\necho "$*" >> "{hook_log}"\n', encoding="utf-8")
+    hook_bin.write_text(
+        "#!/usr/bin/env python3\n"
+        "import fcntl, os, sys\n"
+        f"flock_file = {str(flock_path)!r}\n"
+        f"log_file = {str(hook_log)!r}\n"
+        "fd = os.open(flock_file, os.O_RDWR | os.O_CREAT, 0o600)\n"
+        "try:\n"
+        "    try:\n"
+        "        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "    except BlockingIOError:\n"
+        "        with open(log_file, 'a', encoding='utf-8') as fh:\n"
+        "            fh.write('LOCK_HELD\\n')\n"
+        "        sys.exit(1)\n"
+        "    fcntl.flock(fd, fcntl.LOCK_UN)\n"
+        "finally:\n"
+        "    os.close(fd)\n"
+        "with open(log_file, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n",
+        encoding="utf-8",
+    )
     hook_bin.chmod(0o755)
     hook_v1 = publish(box, "kitty", catalog["kitty"], "10")
     box.fetch("sync", manifest=dict(core, resources={"kitty": hook_v1}))
-    assert hook_log.read_text(encoding="utf-8").splitlines() == ["--trigger fetch --quiet"]
+    assert hook_log.read_text(encoding="utf-8").splitlines() == ["--trigger fetch --tool kitty --quiet"], (
+        hook_log.read_text(encoding="utf-8")
+    )
+    hook_log.write_text("", encoding="utf-8")
+    # Multi-change sync (remove kitty, install alma-server) passes --tool for each changed ID.
+    hook_alma = publish(box, "alma-server", catalog["alma-server"], "10")
+    box.fetch("sync", manifest=dict(core, resources={"alma-server": hook_alma}))
+    assert hook_log.read_text(encoding="utf-8").splitlines() == [
+        "--trigger fetch --tool kitty --tool alma-server --quiet"
+    ], hook_log.read_text(encoding="utf-8")
     hook_log.write_text("", encoding="utf-8")
     # No-op sync does not trigger hook.
     box.fetch("sync")
     assert hook_log.read_text(encoding="utf-8") == ""
-    # Suppressed when DOTFILES_RECONCILE_ACTIVE=1 or DOTFILES_UPGRADE_BATCH=1.
-    for guard_var in ("DOTFILES_RECONCILE_ACTIVE", "DOTFILES_UPGRADE_BATCH"):
+    # Malformed lock IDs (e.g., comma-injected "other,alma-server" or leading-dash "-evil")
+    # must NEVER widen hook scope or be passed to dotfiles-reconcile --tool.
+    raw_hook_lock = json.loads(lock_file.read_text(encoding="utf-8"))
+    raw_hook_lock["resources"]["other,alma-server"] = {"version": "v0", "bin": []}
+    lock_file.write_text(json.dumps(raw_hook_lock), encoding="utf-8")
+    box.fetch("sync")
+    assert "other,alma-server" not in box.lock()
+    assert hook_log.read_text(encoding="utf-8") == "", (
+        f"malformed comma lock ID must not invoke reconcile hook: {hook_log.read_text(encoding='utf-8')!r}"
+    )
+    raw_hook_lock = json.loads(lock_file.read_text(encoding="utf-8"))
+    raw_hook_lock["resources"]["-evil"] = {"version": "v0", "bin": []}
+    lock_file.write_text(json.dumps(raw_hook_lock), encoding="utf-8")
+    hook_v2 = publish(box, "kitty", catalog["kitty"], "11")
+    box.fetch("sync", manifest=dict(core, resources={"alma-server": hook_alma, "kitty": hook_v2}))
+    assert "-evil" not in box.lock()
+    assert hook_log.read_text(encoding="utf-8").splitlines() == ["--trigger fetch --tool kitty --quiet"], (
+        hook_log.read_text(encoding="utf-8")
+    )
+    hook_log.write_text("", encoding="utf-8")
+    # Suppressed when DOTFILES_SYNC_MANAGED=1, DOTFILES_RECONCILE_ACTIVE=1, or DOTFILES_UPGRADE_BATCH=1.
+    for guard_var in ("DOTFILES_SYNC_MANAGED", "DOTFILES_RECONCILE_ACTIVE", "DOTFILES_UPGRADE_BATCH"):
         saved = box.env.get(guard_var)
         box.env[guard_var] = "1"
         try:

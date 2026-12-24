@@ -1,7 +1,8 @@
 //! Subprocess capture for non-interactive commands and bounded status probes.
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::process::{Command, Stdio};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -99,6 +100,19 @@ pub fn capture(cmd: &mut Command, timeout: Duration) -> Option<(i32, String, Str
     capture_output(cmd, timeout, false)
 }
 
+fn kill_child_group(child: &mut Child) {
+    if let Ok(pgid) = libc::pid_t::try_from(child.id())
+        && pgid > 1
+    {
+        // SAFETY: `pre_exec` placed the child into its own process group (`pgid == pid > 1`).
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub fn capture_output(
     cmd: &mut Command,
     timeout: Duration,
@@ -107,6 +121,30 @@ pub fn capture_output(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // SAFETY: `getpid` is always safe and returns the current process PID.
+    #[cfg(target_os = "linux")]
+    let parent_pid = unsafe { libc::getpid() };
+    // SAFETY: `setpgid`, `prctl`, `getppid`, and `_exit` are async-signal-safe.
+    // Isolating the child in its own process group lets timeout/error cleanup kill
+    // grandchildren too, while `PR_SET_PDEATHSIG` ensures parent death (SIGINT/SIGTERM/SIGKILL)
+    // immediately terminates the direct backend child instead of leaving an orphan.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    libc::_exit(1);
+                }
+            }
+            Ok(())
+        });
+    }
     let mut child = cmd.spawn().ok()?;
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -119,8 +157,7 @@ pub fn capture_output(
     if !stdout_ok || !stderr_ok {
         drop(stdout_pipe);
         drop(stderr_pipe);
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_child_group(&mut child);
         return None;
     }
 
@@ -150,15 +187,13 @@ pub fn capture_output(
                 let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                     drop(stdout_pipe);
                     drop(stderr_pipe);
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_group(&mut child);
                     return None;
                 };
                 if rem.is_zero() {
                     drop(stdout_pipe);
                     drop(stderr_pipe);
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_group(&mut child);
                     return None;
                 }
                 let mut fds = [libc::pollfd {
@@ -188,8 +223,7 @@ pub fn capture_output(
             Err(_) => {
                 drop(stdout_pipe);
                 drop(stderr_pipe);
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_group(&mut child);
                 return None;
             }
         }
@@ -267,5 +301,63 @@ mod tests {
             pipes_after < pipes_before + ITERS,
             "pipe fds leaked across {ITERS} calls: before={pipes_before}, after={pipes_after}"
         );
+    }
+
+    #[test]
+    fn timeout_kills_child_process_group_including_grandchildren() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "dotfiles-pgid-grandchild-{}-{}.pid",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let pid_str = pid_file.to_string_lossy().into_owned();
+        let script = format!(
+            "sleep 30 & gpid=$!; printf '%s\\n' \"$gpid\" > '{pid_str}.tmp' && mv '{pid_str}.tmp' '{pid_str}'; wait"
+        );
+
+        let res = super::run_capture_timeout(
+            "sh",
+            &["-c", &script],
+            std::time::Duration::from_millis(300),
+        );
+        assert!(res.is_none(), "expected command to time out");
+
+        let raw_pid = fs::read_to_string(&pid_file)
+            .expect("shell should have recorded grandchild PID before timeout");
+        let _ = fs::remove_file(&pid_file);
+        let gpid: libc::pid_t = raw_pid.trim().parse().expect("valid grandchild PID");
+        assert!(gpid > 1);
+
+        fn pid_exited(pid: libc::pid_t) -> bool {
+            // SAFETY: signal 0 only probes process existence without delivering a signal.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            }
+            fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|s| s.rsplit_once(") ").map(|(_, rest)| rest.starts_with('Z')))
+                .unwrap_or(false)
+        }
+
+        // Poll briefly for PID 1 / subreaper to reap (or observe zombie state on) the killed grandchild.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut gone = false;
+        while std::time::Instant::now() < deadline {
+            if pid_exited(gpid) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !gone {
+            // Clean up any leaked grandchild before failing the test.
+            unsafe {
+                let _ = libc::kill(gpid, libc::SIGKILL);
+            }
+            panic!("grandchild PID {gpid} survived parent timeout");
+        }
     }
 }

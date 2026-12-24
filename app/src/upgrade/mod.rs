@@ -9,7 +9,7 @@ mod postflight;
 mod runner;
 mod selection;
 mod sheldon;
-mod state;
+pub(crate) mod state;
 mod version;
 
 pub use catalog::{Catalog, Layer};

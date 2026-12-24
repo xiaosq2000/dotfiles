@@ -44,6 +44,34 @@ def _read_regular_small(path: Path, max_bytes: int) -> bytes | None:
                 os.close(fd)
 
 
+def _deployed_file_digest(path: Path) -> str:
+    """Hash a deployed non-empty regular non-symlink plaintext file in $HOME, or return 'absent'."""
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return "absent"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            return "absent"
+        fh = os.fdopen(fd, "rb")
+        fd = -1
+        with fh:
+            h = hashlib.sha256()
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+            return h.hexdigest()
+    except OSError:
+        return "absent"
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
 def alma_artifact_id(home: Path) -> str:
     """Compute a FIFO-safe cryptographic identity for the installed alma-server payload."""
     cur_path = home / ".local/opt/dotfiles/alma-server/current"
@@ -520,6 +548,18 @@ def reconcile_user_services(
     alma_enabled = _read_alma_desired_enabled(ctx) if (do_alma and has_alma) else False
     alma_binary_missing = do_alma and has_alma and alma_enabled and not alma_present
     app_version = _installed_dotfiles_version(ctx) if (do_wg and has_wg) else ""
+    wg_topology_digest = (
+        _deployed_file_digest(ctx.home / ".config/dotfiles/wireguard/topology.toml")
+        if (do_wg and has_wg)
+        else "absent"
+    )
+    wg_topology_missing = do_wg and has_wg and wg_topology_digest == "absent"
+    ssh_config_digest = (
+        _deployed_file_digest(ctx.home / ".ssh/config")
+        if ((do_tunnels and tunnels) or (do_wg and has_wg))
+        else "absent"
+    )
+    ssh_config_missing = do_tunnels and bool(tunnels) and ssh_config_digest == "absent"
 
     expected_digests: dict[str, str] = {}
     if do_refresh and has_refresh:
@@ -527,21 +567,33 @@ def reconcile_user_services(
         expected_digests["refresh-helper"] = str(digests.get("refresh_helper") or "")
     if do_tunnels and tunnels:
         expected_digests["tunnel-unit"] = str(digests.get("tunnel_unit") or "")
-        expected_digests["ssh-config"] = str(digests.get("ssh_config") or "")
+        expected_digests["ssh-config"] = ssh_config_digest
     if do_vpns and vpns:
         expected_digests["vpn-unit"] = str(digests.get("vpn_unit") or "")
         expected_digests["vpns-config"] = str(digests.get("vpns_config") or "")
     if do_wg and has_wg:
         expected_digests["wg-unit"] = str(digests.get("wg_unit") or "")
-        expected_digests["wg-topology"] = str(digests.get("wg_topology") or "")
+        expected_digests["wg-topology"] = wg_topology_digest
         expected_digests["wg-cli"] = app_version
-        expected_digests["wg-ssh-config"] = str(digests.get("ssh_config") or "")
+        expected_digests["wg-ssh-config"] = ssh_config_digest
     if do_alma and has_alma:
         expected_digests["alma-unit"] = str(digests.get("alma_unit") or "")
         expected_digests["alma-sandbox"] = str(digests.get("alma_sandbox") or "")
         expected_digests["alma-policy"] = str(digests.get("alma_policy") or "")
         expected_digests["alma-bin"] = alma_id
         expected_digests["alma-enabled"] = "1" if alma_enabled else "0"
+
+    legacy_wg_topo_cipher = str(digests.get("wg_topology") or "")
+    legacy_ssh_cipher = str(digests.get("ssh_config") or "")
+    wg_topo_migrated = bool(
+        legacy_wg_topo_cipher and prev_digests.get("wg-topology") == legacy_wg_topo_cipher
+    )
+    ssh_cfg_migrated = bool(
+        legacy_ssh_cipher and prev_digests.get("ssh-config") == legacy_ssh_cipher
+    )
+    wg_ssh_migrated = bool(
+        legacy_ssh_cipher and prev_digests.get("wg-ssh-config") == legacy_ssh_cipher
+    )
 
     refresh_changed = (
         do_refresh
@@ -554,9 +606,13 @@ def reconcile_user_services(
     tunnel_changed = (
         do_tunnels
         and bool(tunnels)
+        and not ssh_config_missing
         and (
             prev_digests.get("tunnel-unit") != expected_digests.get("tunnel-unit")
-            or prev_digests.get("ssh-config") != expected_digests.get("ssh-config")
+            or (
+                prev_digests.get("ssh-config") != expected_digests.get("ssh-config")
+                and not ssh_cfg_migrated
+            )
             or prev_tunnels != tunnels
         )
     )
@@ -572,19 +628,27 @@ def reconcile_user_services(
     wg_changed = (
         do_wg
         and has_wg
+        and not wg_topology_missing
         and (
             not prev_wg
             or prev_digests.get("wg-unit") != expected_digests.get("wg-unit")
-            or prev_digests.get("wg-topology") != expected_digests.get("wg-topology")
+            or (
+                prev_digests.get("wg-topology") != expected_digests.get("wg-topology")
+                and not wg_topo_migrated
+            )
         )
     )
     wg_dropin_changed = (
         do_wg
         and has_wg
+        and not wg_topology_missing
         and (
             wg_changed
             or prev_digests.get("wg-cli") != expected_digests.get("wg-cli")
-            or prev_digests.get("wg-ssh-config") != expected_digests.get("wg-ssh-config")
+            or (
+                prev_digests.get("wg-ssh-config") != expected_digests.get("wg-ssh-config")
+                and not wg_ssh_migrated
+            )
         )
     )
     alma_changed = (
@@ -652,9 +716,10 @@ def reconcile_user_services(
                 link = wants_dir / unit
                 if _path_present_for_removal(link):
                     tunnel_wants_to_remove[unit] = link
-        for t in tunnels:
-            if _needs_symlink(wants_dir / f"ssh-tunnel@{t}.service", "../ssh-tunnel@.service"):
-                missing_tunnel_links.append(t)
+        if not ssh_config_missing:
+            for t in tunnels:
+                if _needs_symlink(wants_dir / f"ssh-tunnel@{t}.service", "../ssh-tunnel@.service"):
+                    missing_tunnel_links.append(t)
         if not tunnels and removed_tunnel_units:
             tunnel_unit_to_remove = _path_present_for_removal(user_unit_dir / "ssh-tunnel@.service")
 
@@ -733,6 +798,14 @@ def reconcile_user_services(
                 items["tunnels"] = _error_item([global_err])
             elif bus_deferred and t_needed:
                 items["tunnels"] = dict(bus_rec)
+            elif ssh_config_missing:
+                items["tunnels"] = {
+                    "status": "deferred",
+                    "summary": "SSH config not decrypted yet",
+                    "reason": "ssh_config_missing",
+                    "retry_hint": "Unlock secrets and run `dotfiles sync`",
+                    "issues": [],
+                }
             elif tunnels:
                 items["tunnels"] = {"status": "ok"}
             else:
@@ -757,6 +830,14 @@ def reconcile_user_services(
                 items["wg"] = _error_item([global_err])
             elif bus_deferred and w_needed:
                 items["wg"] = dict(bus_rec)
+            elif wg_topology_missing:
+                items["wg"] = {
+                    "status": "deferred",
+                    "summary": "WireGuard topology not decrypted yet",
+                    "reason": "wg_topology_missing",
+                    "retry_hint": "Unlock secrets and run `dotfiles sync`",
+                    "issues": [],
+                }
             elif has_wg:
                 items["wg"] = {"status": "ok"}
             else:
@@ -855,12 +936,27 @@ def reconcile_user_services(
                 state={**prev_state, "items": items},
             )
 
-    if not needs_systemd and not wg_dropin_changed:
-        for d in private_dirs_needed:
-            _ensure_private_dir(d, ctx.dry_run, actions)
-        _update_in_scope_items()
-        merged_digests = _merge_digests(prev_digests, expected_digests, only)
-        final_state = _build_final_state(prev_state, tunnels, vpns, has_wg, has_alma, merged_digests, items, only)
+    def _deferred_missing_outcome(state_out: dict[str, Any]) -> DomainOutcome | None:
+        if ssh_config_missing:
+            return DomainOutcome(
+                "user-services",
+                status="deferred",
+                summary="SSH config not decrypted yet",
+                reason="ssh_config_missing",
+                retry_hint="Unlock secrets and run `dotfiles sync`",
+                actions=actions,
+                state=state_out,
+            )
+        if wg_topology_missing:
+            return DomainOutcome(
+                "user-services",
+                status="deferred",
+                summary="WireGuard topology not decrypted yet",
+                reason="wg_topology_missing",
+                retry_hint="Unlock secrets and run `dotfiles sync`",
+                actions=actions,
+                state=state_out,
+            )
         if alma_binary_missing:
             return DomainOutcome(
                 "user-services",
@@ -869,8 +965,24 @@ def reconcile_user_services(
                 reason="alma_binary_missing",
                 retry_hint="Run `dotfiles sync` without `--no-externals`",
                 actions=actions,
-                state=prev_state if ctx.dry_run else final_state,
+                state=state_out,
             )
+        return None
+
+    persisted_tunnels = prev_tunnels if ssh_config_missing else tunnels
+    persisted_wg = prev_wg if wg_topology_missing else has_wg
+
+    if not needs_systemd and not wg_dropin_changed:
+        for d in private_dirs_needed:
+            _ensure_private_dir(d, ctx.dry_run, actions)
+        _update_in_scope_items()
+        merged_digests = _merge_digests(prev_digests, expected_digests, only)
+        final_state = _build_final_state(
+            prev_state, persisted_tunnels, vpns, persisted_wg, has_alma, merged_digests, items, only
+        )
+        deferred_missing = _deferred_missing_outcome(prev_state if ctx.dry_run else final_state)
+        if deferred_missing is not None:
+            return deferred_missing
         return DomainOutcome(
             "user-services",
             status="ok",
@@ -911,16 +1023,9 @@ def reconcile_user_services(
             actions.append("start/restart alma-server.service")
         if wg_dropin_changed:
             actions.append("refresh 10-dotfiles-wg.conf")
-        if alma_binary_missing:
-            return DomainOutcome(
-                "user-services",
-                status="deferred",
-                summary="alma-server binary not installed",
-                reason="alma_binary_missing",
-                retry_hint="Run `dotfiles sync` without `--no-externals`",
-                actions=actions,
-                state=prev_state,
-            )
+        deferred_missing = _deferred_missing_outcome(prev_state)
+        if deferred_missing is not None:
+            return deferred_missing
         return DomainOutcome(
             "user-services",
             status="ok",
@@ -1276,13 +1381,15 @@ def reconcile_user_services(
     _update_in_scope_items()
     issues = [*legacy_issues, *refresh_issues, *tunnels_issues, *vpns_issues, *wg_issues, *alma_issues]
     merged_digests = _merge_digests(prev_digests, expected_digests, only)
-    final_state = _build_final_state(prev_state, tunnels, vpns, has_wg, has_alma, merged_digests, items, only)
+    final_state = _build_final_state(
+        prev_state, persisted_tunnels, vpns, persisted_wg, has_alma, merged_digests, items, only
+    )
     if issues:
         # Preserve ownership for sub-services that succeeded during this run, while
-        # retaining previous ownership for any sub-service that failed.
-        partial_tunnels = tunnels if (do_tunnels and not tunnels_issues) else prev_tunnels
+        # retaining previous ownership for any sub-service that failed or was deferred.
+        partial_tunnels = persisted_tunnels if (do_tunnels and not tunnels_issues) else prev_tunnels
         partial_vpns = vpns if (do_vpns and not vpns_issues) else prev_vpns
-        partial_wg = has_wg if (do_wg and not wg_issues) else prev_wg
+        partial_wg = persisted_wg if (do_wg and not wg_issues) else prev_wg
         partial_alma = has_alma if (do_alma and not alma_issues) else prev_alma
         partial_state = _build_final_state(
             prev_state,
@@ -1304,16 +1411,9 @@ def reconcile_user_services(
             issues=issues,
             state=partial_state,
         )
-    if alma_binary_missing:
-        return DomainOutcome(
-            "user-services",
-            status="deferred",
-            summary="alma-server binary not installed",
-            reason="alma_binary_missing",
-            retry_hint="Run `dotfiles sync` without `--no-externals`",
-            actions=actions,
-            state=final_state,
-        )
+    deferred_missing = _deferred_missing_outcome(final_state)
+    if deferred_missing is not None:
+        return deferred_missing
     return DomainOutcome(
         "user-services",
         status="ok",
