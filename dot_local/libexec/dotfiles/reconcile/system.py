@@ -130,8 +130,9 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
     has_sudo_host = bool(ctx.config.get("sudo"))
     manage_system = bool(ctx.config.get("manage_system"))
     if not has_sudo_host or not manage_system:
-        reason = "rootless host" if not has_sudo_host else "manageSystem=false"
-        return DomainOutcome("system", status="skipped", summary=f"skipped ({reason})")
+        if not has_sudo_host:
+            return DomainOutcome("system", status="skipped", summary="skipped (rootless host)", reason="rootless_host")
+        return DomainOutcome("system", status="skipped", summary="skipped (manageSystem=false)", reason="not_selected")
 
     source_dir_raw = str(ctx.config.get("source_dir") or "").strip()
     if not source_dir_raw:

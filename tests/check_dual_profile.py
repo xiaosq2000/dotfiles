@@ -805,7 +805,12 @@ def _run_existing_profile(rust_app: str, real_chezmoi: str) -> None:
         ]
         assert mutating_calls == [], f"second unchanged existing-profile sync did redundant work: {mutating_calls}"
         rec_state2 = json.loads((home / ".local/state/dotfiles/reconcile-state.json").read_text(encoding="utf-8"))
-        assert rec_state2["domains"]["toolchain"]["summary"] == "up to date", rec_state2["domains"]["toolchain"]
+        tc2 = rec_state2["domains"]["toolchain"]
+        assert tc2["status"] == "deferred" and tc2["reason"] == "externals_disabled", tc2
+        assert tc2["state"]["items"]["pixi"]["ok"] is True, tc2
+        assert tc2["state"]["items"]["mise"]["ok"] is True, tc2
+        assert tc2["state"]["items"]["sheldon"]["ok"] is True, tc2
+        assert tc2["state"]["items"]["fetch"]["status"] == "deferred", tc2
         assert rec_state2["domains"]["integrations"]["state"]["source_repo_digests"].get("pre_commit_config")
         assert rec_state2["domains"]["integrations"]["status"] in ("ok", "deferred"), rec_state2["domains"]["integrations"]
         assert not sudo_log.exists(), "--no-sudo must never invoke sudo"

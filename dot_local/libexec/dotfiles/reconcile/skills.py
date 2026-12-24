@@ -107,7 +107,7 @@ def _link_target(agent_dir: Path, skill_path: Path) -> str:
 def reconcile_skills(ctx: ReconcileContext) -> DomainOutcome:
     """Sync packaged zotero-cli skill and symlink ~/.agents/skills/* across agents."""
     if ctx.config and not ctx.has_bundle("dev"):
-        return DomainOutcome("skills", status="ok", summary="dev bundle not selected")
+        return DomainOutcome("skills", status="ok", summary="dev bundle not selected", reason="not_selected")
 
     actions: list[str] = []
     warnings: list[str] = []
@@ -121,7 +121,7 @@ def reconcile_skills(ctx: ReconcileContext) -> DomainOutcome:
         summary = "no skills directory"
         if ctx.trigger == "skills-cli" or ctx.verbose:
             ctx.log(f"agent skills  {summary} ({raw_root})")
-        return DomainOutcome("skills", status="ok", summary=summary, actions=actions, issues=warnings)
+        return DomainOutcome("skills", status="ok", summary=summary, reason="not_selected", actions=actions, issues=warnings)
     skills_root = Path(os.path.realpath(skills_root_raw))
     if not skills_root.is_dir():
         msg = f"canonical skills path is not a directory: {raw_root}"
@@ -139,7 +139,7 @@ def reconcile_skills(ctx: ReconcileContext) -> DomainOutcome:
 
     if not skills:
         ctx.warn(f"agent skills: no skills found in {skills_root}")
-        return DomainOutcome("skills", status="ok", summary="no skills found", issues=warnings)
+        return DomainOutcome("skills", status="ok", summary="no skills found", reason="not_selected", issues=warnings)
 
     claude_dir = Path(ctx.env.get("CLAUDE_CONFIG_DIR") or (ctx.home / ".claude")) / "skills"
     codex_dir = Path(ctx.env.get("CODEX_HOME") or (ctx.home / ".codex")) / "skills"

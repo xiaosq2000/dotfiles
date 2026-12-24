@@ -20,6 +20,7 @@ from .common import (
     DomainOutcome,
     ReconcileContext,
     atomic_write_text,
+    cmd_err,
     resolve_tool,
     run_cmd,
     sha256_bytes,
@@ -27,12 +28,26 @@ from .common import (
 )
 
 
-def _reconcile_pnpm(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> None:
-    if not ctx.has_bundle("dev"):
-        return
+def _tool_selection_state(ctx: ReconcileContext, tool_id: str) -> tuple[bool, bool]:
+    """Return (should_run, strictly_selected) for a mise-managed integration tool."""
+    selection = ctx.config.get("selection")
+    if isinstance(selection, dict) and isinstance(selection.get("mise"), list):
+        selected = tool_id in selection["mise"]
+        return selected, selected
+    # Minimal synthetic configs without `selection` only run opportunistically on dev hosts.
+    return ctx.has_bundle("dev"), False
+
+
+def _reconcile_pnpm(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> bool:
+    should_run, strictly_selected = _tool_selection_state(ctx, "pnpm")
+    if not should_run:
+        return False
     pnpm = resolve_tool("pnpm", ctx.env, ctx.home)
     if not pnpm:
-        return
+        if strictly_selected:
+            issues.append("pnpm: selected in mise catalog but executable not found")
+            return True
+        return False
 
     pnpm_home = Path(ctx.env.get("PNPM_HOME") or (ctx.xdg_data / "pnpm"))
     bin_dir = pnpm_home / "bin"
@@ -46,7 +61,7 @@ def _reconcile_pnpm(ctx: ReconcileContext, actions: list[str], issues: list[str]
         bin_dir.mkdir(parents=True, exist_ok=True)
 
     cur_bin = run_cmd([pnpm, "config", "get", "global-bin-dir"], env=env, timeout=10)
-    if cur_bin.returncode != 0 or cur_bin.stdout.strip() != str(bin_dir):
+    if cur_bin.returncode != 0 or (cur_bin.stdout or "").strip() != str(bin_dir):
         if ctx.dry_run:
             actions.append(f"pnpm global-bin-dir -> {bin_dir}")
         else:
@@ -54,24 +69,37 @@ def _reconcile_pnpm(ctx: ReconcileContext, actions: list[str], issues: list[str]
             if res.returncode == 0:
                 actions.append(f"pnpm global-bin-dir -> {bin_dir}")
             else:
-                issues.append("pnpm: could not set global-bin-dir")
+                detail = cmd_err(res)
+                msg = f"pnpm: could not set global-bin-dir: {detail}" if detail else f"pnpm: could not set global-bin-dir (exit {res.returncode})"
+                issues.append(msg)
 
     root_res = run_cmd([pnpm, "root", "--global"], env=env, timeout=10)
-    global_root = root_res.stdout.strip() if root_res.returncode == 0 else ""
-    if global_root:
-        ws_path = Path(global_root) / "pnpm-workspace.yaml"
-        want_ws = "nodeLinker: hoisted\n"
-        cur_ws = ""
-        if ws_path.is_file():
-            with contextlib.suppress(OSError):
-                cur_ws = ws_path.read_text(encoding="utf-8")
-        if cur_ws != want_ws:
-            if ctx.dry_run:
-                actions.append(f"write {ws_path} (hoisted)")
-            else:
+    global_root = (root_res.stdout or "").strip() if root_res.returncode == 0 else ""
+    if root_res.returncode != 0 or not global_root:
+        detail = cmd_err(root_res)
+        msg = f"pnpm: `pnpm root --global` failed (exit {root_res.returncode})"
+        if detail:
+            msg = f"{msg}: {detail}"
+        issues.append(msg)
+        return True
+
+    ws_path = Path(global_root) / "pnpm-workspace.yaml"
+    want_ws = "nodeLinker: hoisted\n"
+    cur_ws = ""
+    if ws_path.is_file():
+        with contextlib.suppress(OSError):
+            cur_ws = ws_path.read_text(encoding="utf-8")
+    if cur_ws != want_ws:
+        if ctx.dry_run:
+            actions.append(f"write {ws_path} (hoisted)")
+        else:
+            try:
                 ws_path.parent.mkdir(parents=True, exist_ok=True)
                 ws_path.write_text(want_ws, encoding="utf-8")
                 actions.append(f"pnpm hoisted store at {global_root}")
+            except OSError as exc:
+                issues.append(f"pnpm: could not write {ws_path}: {exc}")
+    return True
 
 
 def _herdr_registry_matches(registry_path: Path, plugin_dir: Path, manifest: dict[str, Any]) -> bool:
@@ -131,20 +159,34 @@ def _herdr_registry_matches(registry_path: Path, plugin_dir: Path, manifest: dic
     return False
 
 
-def _reconcile_herdr(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> None:
-    if not ctx.has_bundle("dev"):
-        return
+def _reconcile_herdr(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> bool:
+    should_run, strictly_selected = _tool_selection_state(ctx, "herdr")
+    if not should_run:
+        return False
 
+    manifest = ctx.config.get("herdr_plugin_manifest") or {}
+    plugin_dir = ctx.home / ".local/libexec/dotfiles/herdr-nav-plugin"
+    manifest_file = plugin_dir / "herdr-plugin.toml"
+
+    applied = False
     # 1. Maintain ~/.local/bin/herdr pointing directly at the active mise herdr binary.
     mise_bin = resolve_tool("mise", ctx.env, ctx.home)
     real_herdr: Path | None = None
+    mise_which_err = ""
     if mise_bin:
         res = run_cmd([mise_bin, "which", "herdr"], env=ctx.env, cwd=ctx.home, timeout=10)
-        if res.returncode == 0 and res.stdout.strip():
-            cand = Path(os.path.realpath(res.stdout.strip()))
+        if res.returncode == 0 and (res.stdout or "").strip():
+            cand = Path(os.path.realpath((res.stdout or "").strip()))
             if cand.is_file() and os.access(cand, os.X_OK):
                 real_herdr = cand
+            elif strictly_selected:
+                mise_which_err = f"mise which herdr returned non-executable path {cand}"
+        elif strictly_selected:
+            detail = cmd_err(res)
+            mise_which_err = f"mise which herdr failed (exit {res.returncode})" + (f": {detail}" if detail else "")
+
     if real_herdr is not None:
+        applied = True
         local_link = ctx.home / ".local/bin/herdr"
         try:
             want_target = os.path.relpath(str(real_herdr), str(local_link.parent))
@@ -162,30 +204,45 @@ def _reconcile_herdr(ctx: ReconcileContext, actions: list[str], issues: list[str
                 local_link.symlink_to(want_target)
                 actions.append(f"linked ~/.local/bin/herdr -> {want_target}")
 
+    fallback_herdr = resolve_tool("herdr", ctx.env, ctx.home)
+    shims_dir = ctx.home / ".local/share/mise/shims"
+    broken_local_shim = bool(
+        strictly_selected
+        and mise_bin
+        and real_herdr is None
+        and fallback_herdr
+        and Path(fallback_herdr).parent == shims_dir
+    )
+    herdr_bin = str(real_herdr) if real_herdr else fallback_herdr
+    if not herdr_bin or broken_local_shim:
+        if strictly_selected:
+            msg = f"herdr: {mise_which_err}" if mise_which_err else "herdr: selected in mise catalog but executable not found"
+            issues.append(msg)
+            return True
+        return applied
+
     # 2. Ensure the local Herdr navigation plugin matches herdr-plugin.toml.
-    plugin_dir = ctx.home / ".local/libexec/dotfiles/herdr-nav-plugin"
-    manifest_file = plugin_dir / "herdr-plugin.toml"
-    manifest = ctx.config.get("herdr_plugin_manifest") or {}
     if "herdr_plugin_manifest" in ctx.config and not manifest:
-        return
+        return applied or strictly_selected
     registry = ctx.xdg_config / "herdr/plugins.json"
-    herdr_bin = str(real_herdr) if real_herdr else resolve_tool("herdr", ctx.env, ctx.home)
-    if not herdr_bin or not manifest_file.is_file():
-        return
+    if not manifest_file.is_file():
+        return applied or strictly_selected
+    applied = True
     if _herdr_registry_matches(registry, plugin_dir, manifest):
-        return
+        return applied
 
     if ctx.dry_run:
         actions.append(f"herdr plugin link {plugin_dir}")
-        return
+        return applied
 
     res = run_cmd([herdr_bin, "plugin", "link", str(plugin_dir)], env=ctx.env, timeout=15)
     if res.returncode != 0:
-        msg = f"herdr plugin link failed: {(res.stderr or res.stdout).strip()}"
-        ctx.warn(msg)
+        detail = cmd_err(res)
+        msg = f"herdr plugin link failed: {detail}" if detail else f"herdr plugin link failed (exit {res.returncode})"
         issues.append(msg)
     else:
         actions.append("linked herdr navigation plugin")
+    return applied
 
 
 def _reconcile_source_repo(
@@ -193,45 +250,73 @@ def _reconcile_source_repo(
     prev_state: dict[str, Any],
     actions: list[str],
     issues: list[str],
-) -> dict[str, str]:
+) -> tuple[dict[str, str], bool]:
     """Configure git diff.age.textconv, pre-commit hooks, and pre-push secret hook."""
     src_raw = str(ctx.config.get("working_tree") or ctx.config.get("source_dir") or "").strip()
     out_digests = dict(prev_state.get("source_repo_digests") or {})
     if not src_raw:
-        return out_digests
+        return out_digests, False
     src = Path(src_raw)
     git_bin = resolve_tool("git", ctx.env, ctx.home)
     if not git_bin or not src.is_dir():
-        return out_digests
+        return out_digests, False
 
     check_git = run_cmd([git_bin, "-C", str(src), "rev-parse", "--git-dir"], env=ctx.env, timeout=10)
     if check_git.returncode != 0:
-        return out_digests
+        return out_digests, False
 
+    applied = False
     secrets = ctx.config.get("secrets") or {}
     identity_rel = str(secrets.get("ageIdentity") or ".config/chezmoi/key.txt")
     identity = ctx.home / identity_rel
     chezmoi_exe = resolve_tool("chezmoi", ctx.env, ctx.home) or "chezmoi"
     want_textconv = f"{chezmoi_exe} decrypt"
 
-    cur_tc = run_cmd([git_bin, "-C", str(src), "config", "--get", "diff.age.textconv"], env=ctx.env, timeout=10)
-    if identity.is_file():
-        if cur_tc.stdout.strip() != want_textconv:
+    cur_tc = run_cmd([git_bin, "-C", str(src), "config", "--local", "--get", "diff.age.textconv"], env=ctx.env, timeout=10)
+    if cur_tc.returncode not in (0, 1):
+        applied = True
+        detail = cmd_err(cur_tc)
+        msg = f"source-repo: could not read local diff.age.textconv in {src}"
+        if detail:
+            msg = f"{msg}: {detail}"
+        issues.append(msg)
+    elif identity.is_file():
+        applied = True
+        if cur_tc.returncode != 0 or (cur_tc.stdout or "").strip() != want_textconv:
             if ctx.dry_run:
                 actions.append("git config diff.age.textconv")
             else:
                 res = run_cmd(
-                    [git_bin, "-C", str(src), "config", "diff.age.textconv", want_textconv],
+                    [git_bin, "-C", str(src), "config", "--local", "diff.age.textconv", want_textconv],
                     env=ctx.env,
                     timeout=10,
                 )
                 if res.returncode == 0:
                     actions.append("configured git diff.age.textconv")
                 else:
-                    ctx.warn(f"source-repo: could not set diff.age.textconv in {src}")
-    elif cur_tc.returncode == 0 and cur_tc.stdout.strip():
-        if not ctx.dry_run:
-            run_cmd([git_bin, "-C", str(src), "config", "--unset", "diff.age.textconv"], env=ctx.env, timeout=10)
+                    detail = cmd_err(res)
+                    msg = f"source-repo: could not set diff.age.textconv in {src}"
+                    if detail:
+                        msg = f"{msg}: {detail}"
+                    issues.append(msg)
+    elif cur_tc.returncode == 0 and (cur_tc.stdout or "").strip():
+        applied = True
+        if ctx.dry_run:
+            actions.append("git config --unset diff.age.textconv")
+        else:
+            res = run_cmd(
+                [git_bin, "-C", str(src), "config", "--local", "--unset", "diff.age.textconv"],
+                env=ctx.env,
+                timeout=10,
+            )
+            if res.returncode == 0:
+                actions.append("unset git diff.age.textconv")
+            else:
+                detail = cmd_err(res)
+                msg = f"source-repo: could not unset diff.age.textconv in {src}"
+                if detail:
+                    msg = f"{msg}: {detail}"
+                issues.append(msg)
 
     # Pre-commit hooks
     pre_commit = resolve_tool("pre-commit", ctx.env, ctx.home)
@@ -239,29 +324,34 @@ def _reconcile_source_repo(
     digests = ctx.config.get("digests") or {}
     want_pc_digest = str(digests.get("pre_commit_config") or "")
     hook_path_res = run_cmd([git_bin, "-C", str(src), "rev-parse", "--git-path", "hooks/pre-commit"], env=ctx.env, timeout=10)
-    pc_hook = Path(hook_path_res.stdout.strip()) if hook_path_res.returncode == 0 else src / ".git/hooks/pre-commit"
+    pc_hook = Path((hook_path_res.stdout or "").strip()) if hook_path_res.returncode == 0 else src / ".git/hooks/pre-commit"
     if not pc_hook.is_absolute():
         pc_hook = src / pc_hook
-    if pre_commit and pre_commit_cfg.is_file() and (
-        not pc_hook.is_file() or out_digests.get("pre_commit_config") != want_pc_digest
-    ):
-        if ctx.dry_run:
-            actions.append("pre-commit install")
-        else:
-            res = run_cmd([pre_commit, "install"], env=ctx.env, cwd=src, timeout=30)
-            if res.returncode == 0:
-                out_digests["pre_commit_config"] = want_pc_digest
-                actions.append("installed pre-commit hooks")
+    if pre_commit and pre_commit_cfg.is_file():
+        applied = True
+        if not pc_hook.is_file() or out_digests.get("pre_commit_config") != want_pc_digest:
+            if ctx.dry_run:
+                actions.append("pre-commit install")
             else:
-                ctx.warn(f"source-repo: pre-commit install failed in {src}")
+                res = run_cmd([pre_commit, "install"], env=ctx.env, cwd=src, timeout=30)
+                if res.returncode == 0:
+                    out_digests["pre_commit_config"] = want_pc_digest
+                    actions.append("installed pre-commit hooks")
+                else:
+                    detail = cmd_err(res)
+                    msg = f"source-repo: pre-commit install failed in {src}"
+                    if detail:
+                        msg = f"{msg}: {detail}"
+                    issues.append(msg)
 
     # Pre-push secret hook symlink
     pp_res = run_cmd([git_bin, "-C", str(src), "rev-parse", "--git-path", "hooks/pre-push"], env=ctx.env, timeout=10)
-    pp_hook = Path(pp_res.stdout.strip()) if pp_res.returncode == 0 else src / ".git/hooks/pre-push"
+    pp_hook = Path((pp_res.stdout or "").strip()) if pp_res.returncode == 0 else src / ".git/hooks/pre-push"
     if not pp_hook.is_absolute():
         pp_hook = src / pp_hook
     target = src / ".github/scripts/check-secrets.py"
     if target.is_file():
+        applied = True
         if pp_hook.is_symlink() and os.readlink(pp_hook) == str(target):
             pass
         elif pp_hook.exists() or pp_hook.is_symlink():
@@ -274,8 +364,8 @@ def _reconcile_source_repo(
                 pp_hook.symlink_to(target)
                 actions.append("installed pre-push secret hook")
             except OSError as exc:
-                ctx.warn(f"source-repo: could not install pre-push hook ({exc})")
-    return out_digests
+                issues.append(f"source-repo: could not install pre-push hook ({exc})")
+    return out_digests, applied
 
 
 # Only retire files rendered by the Fetch and APT launchers, never local edits.
@@ -404,7 +494,7 @@ def _installed_plugins(profile: Path, pending: set[str]) -> set[str]:
     return found
 
 
-def _bootstrap_plugins(ctx: ReconcileContext, profile: Path, actions: list[str], issues: list[str]) -> None:
+def _bootstrap_plugins(ctx: ReconcileContext, profile: Path, actions: list[str], issues: list[str]) -> bool:
     specs = ctx.config.get("zotero_plugins", {})
     receipt = profile / ".dotfiles-bootstrap.json"
     if receipt.is_symlink():
@@ -415,7 +505,7 @@ def _bootstrap_plugins(ctx: ReconcileContext, profile: Path, actions: list[str],
     done = set(records)
     pending = specs.keys() - done
     if not pending:
-        return  # No profile lock, plugin scans or network access after handoff.
+        return False  # No profile lock, plugin scans or network access after handoff.
     if any(not re.fullmatch(r"[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+", key) for key in pending):
         raise ValueError("invalid Zotero plugin ID")
 
@@ -427,19 +517,20 @@ def _bootstrap_plugins(ctx: ReconcileContext, profile: Path, actions: list[str],
         for key in sorted(pending - _installed_plugins(profile, pending)):
             if not ctx.no_externals:
                 actions.append(f"bootstrap Zotero plugin {specs[key]['name']}")
-        return
+        return False
 
     with _profile_lock(profile):
         existing = _installed_plugins(profile, pending)
         if existing:
             remember(existing)
             actions.append(f"recorded {len(existing)} existing Zotero plugin(s)")
+    remaining = pending - existing
     if ctx.no_externals:
-        return
+        return bool(remaining)
 
     # Don't block a concurrent Zotero launch on network I/O. Recheck under
     # the lock, and publish without replacing even a racing manual install.
-    for key in sorted(pending - existing):
+    for key in sorted(remaining):
         spec = specs[key]
         try:
             with tempfile.TemporaryDirectory(dir=profile, prefix=".dotfiles-xpi-") as tmp:
@@ -457,9 +548,11 @@ def _bootstrap_plugins(ctx: ReconcileContext, profile: Path, actions: list[str],
             raise
         except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError, AttributeError, BadZipFile, RuntimeError) as exc:
             issues.append(f"Zotero plugin {key}: {exc}")
+    return False
 
 
-def _reconcile_zotero(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> str | None:
+def _reconcile_zotero(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> tuple[str | None, str | None, str | None]:
+    before = len(issues)
     try:
         _retire_zotero_launcher(ctx, actions)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -469,10 +562,15 @@ def _reconcile_zotero(ctx: ReconcileContext, actions: list[str], issues: list[st
         profile = _zotero_profile(ctx.home)
     except (OSError, ConfigParserError, ValueError) as exc:
         issues.append(f"Zotero profile unavailable: {exc}")
-        return "Open Zotero once, close it, then run `dotfiles sync`"
+        return (
+            "zotero_profile_missing",
+            "Zotero profile unavailable",
+            "Open Zotero once, close it, then run `dotfiles sync`",
+        )
 
     shared = ctx.xdg_config / "dotfiles/zotero-user.js"
     user_js = profile / "user.js"
+    externals_skipped = False
     try:
         if not shared.is_file():
             raise ValueError("shared Zotero preferences missing")
@@ -483,12 +581,97 @@ def _reconcile_zotero(ctx: ReconcileContext, actions: list[str], issues: list[st
             actions.append(f"link {user_js} -> {shared}")
         elif not user_js.is_symlink() or user_js.resolve() != shared.resolve():
             ctx.warn(f"zotero setup: {user_js} already exists; left it unchanged")
-        _bootstrap_plugins(ctx, profile, actions, issues)
+        externals_skipped = _bootstrap_plugins(ctx, profile, actions, issues)
     except BlockingIOError:
-        return "Close Zotero and run `dotfiles sync`"
+        return ("zotero_locked", "Zotero is running", "Close Zotero and run `dotfiles sync`")
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         issues.append(f"Zotero setup: {exc}")
-    return None
+
+    if len(issues) != before:
+        return ("zotero_plugin_failed", issues[before], "Resolve the issue and run `dotfiles sync`")
+    if externals_skipped:
+        return (
+            "zotero_externals_skipped",
+            "Zotero plugins skipped (--no-externals)",
+            "Run `dotfiles sync` without `--no-externals`",
+        )
+    return (None, None, None)
+
+
+def persisted_integrations_entry(outcome: DomainOutcome) -> dict[str, Any]:
+    """Derive persisted reconcile-state.json entry from merged per-item integration states."""
+    state = outcome.state if isinstance(outcome.state, dict) else {}
+    items = state.get("items")
+    if not isinstance(items, dict):
+        return outcome.to_state_entry()
+
+    order = ("pnpm", "herdr", "source_repo", "zotero")
+    ordered_items = [items[k] for k in order if isinstance(items.get(k), dict)] + [
+        v for k, v in items.items() if k not in order and isinstance(v, dict)
+    ]
+
+    error_items = [it for it in ordered_items if it.get("status") == "error"]
+    deferred_items = [it for it in ordered_items if it.get("status") == "deferred"]
+
+    if error_items:
+        all_issues: list[str] = []
+        for it in (*error_items, *deferred_items):
+            for iss in it.get("issues") or []:
+                if isinstance(iss, str) and iss not in all_issues:
+                    all_issues.append(iss)
+        first = error_items[0]
+        summary = (
+            str(first.get("summary") or "integration failed")
+            if len(error_items) == 1
+            else f"{len(error_items)} integration error(s)"
+        )
+        return {
+            "status": "error",
+            "summary": summary,
+            "reason": str(first.get("reason") or "integration_failed"),
+            "retry_hint": str(first.get("retry_hint") or "Resolve the issue and run `dotfiles sync`"),
+            "issues": all_issues,
+            "state": state,
+        }
+
+    if deferred_items:
+        all_issues = []
+        for it in deferred_items:
+            for iss in it.get("issues") or []:
+                if isinstance(iss, str) and iss not in all_issues:
+                    all_issues.append(iss)
+        first = deferred_items[0]
+        entry: dict[str, Any] = {
+            "status": "deferred",
+            "summary": str(first.get("summary") or "Zotero setup deferred"),
+            "issues": all_issues,
+            "state": state,
+        }
+        if first.get("reason"):
+            entry["reason"] = str(first["reason"])
+        if first.get("retry_hint"):
+            entry["retry_hint"] = str(first["retry_hint"])
+        return entry
+
+    if ordered_items:
+        return {
+            "status": "ok",
+            "summary": outcome.summary or "up to date",
+            "issues": [],
+            "state": state,
+        }
+
+    return outcome.to_state_entry()
+
+
+def _error_item_record(item_issues: list[str]) -> dict[str, Any]:
+    return {
+        "status": "error",
+        "summary": item_issues[0] if len(item_issues) == 1 else f"{len(item_issues)} error(s)",
+        "reason": "integration_failed",
+        "retry_hint": "Resolve the issue and run `dotfiles sync`",
+        "issues": list(item_issues),
+    }
 
 
 def reconcile_integrations(
@@ -499,41 +682,142 @@ def reconcile_integrations(
     """Reconcile pnpm, herdr, source repo, and Zotero profile."""
     prev_state = (prev_entry or {}).get("state") or {}
     actions: list[str] = []
-    issues: list[str] = []
+    fatal_issues: list[str] = []
+    zotero_issues: list[str] = []
     new_state = dict(prev_state)
-    run_all = only is None
-    if run_all or "pnpm" in only:
-        _reconcile_pnpm(ctx, actions, issues)
-    if run_all or "herdr" in only:
-        _reconcile_herdr(ctx, actions, issues)
-    if run_all or "source_repo" in only:
-        new_state["source_repo_digests"] = _reconcile_source_repo(ctx, prev_state, actions, issues)
     new_state.pop("zotero_status", None)
     new_state.pop("zotero_reason", None)
-    if run_all and ctx.has_bundle("desktop"):
-        before = len(issues)
-        hint = _reconcile_zotero(ctx, actions, issues)
-        for issue in issues[before:]:
+    raw_prev_items = prev_state.get("items")
+    items: dict[str, dict[str, Any]] = (
+        {str(k): dict(v) for k, v in raw_prev_items.items() if isinstance(v, dict)}
+        if isinstance(raw_prev_items, dict)
+        else {}
+    )
+    run_all = only is None
+    if (
+        not run_all
+        and not items
+        and isinstance(prev_entry, dict)
+        and prev_entry.get("status") == "deferred"
+    ):
+        # Preserve legacy pre-items deferred state (e.g. Zotero) across scoped runs.
+        items["zotero"] = {
+            "status": "deferred",
+            "summary": str(prev_entry.get("summary") or "Zotero setup deferred"),
+            "reason": str(prev_entry.get("reason") or "zotero_deferred"),
+            "retry_hint": str(prev_entry.get("retry_hint") or "Run `dotfiles sync`"),
+            "issues": list(prev_entry.get("issues") or []),
+        }
+
+    applied = False
+
+    if run_all or "pnpm" in only:
+        pnpm_issues: list[str] = []
+        pnpm_applied = _reconcile_pnpm(ctx, actions, pnpm_issues)
+        if pnpm_issues:
+            applied = True
+            fatal_issues.extend(pnpm_issues)
+            items["pnpm"] = _error_item_record(pnpm_issues)
+        elif pnpm_applied:
+            applied = True
+            items["pnpm"] = {"status": "ok"}
+        else:
+            items.pop("pnpm", None)
+
+    if run_all or "herdr" in only:
+        herdr_issues: list[str] = []
+        herdr_applied = _reconcile_herdr(ctx, actions, herdr_issues)
+        if herdr_issues:
+            applied = True
+            fatal_issues.extend(herdr_issues)
+            items["herdr"] = _error_item_record(herdr_issues)
+        elif herdr_applied:
+            applied = True
+            items["herdr"] = {"status": "ok"}
+        else:
+            items.pop("herdr", None)
+
+    if run_all or "source_repo" in only:
+        sr_issues: list[str] = []
+        sr_digests, sr_applied = _reconcile_source_repo(ctx, prev_state, actions, sr_issues)
+        new_state["source_repo_digests"] = sr_digests
+        if sr_issues:
+            applied = True
+            fatal_issues.extend(sr_issues)
+            items["source_repo"] = _error_item_record(sr_issues)
+        elif sr_applied:
+            applied = True
+            items["source_repo"] = {"status": "ok"}
+        else:
+            items.pop("source_repo", None)
+
+    zotero_reason: str | None = None
+    zotero_summary: str | None = None
+    zotero_hint: str | None = None
+    if run_all:
+        if ctx.has_bundle("desktop"):
+            applied = True
+            zotero_reason, zotero_summary, zotero_hint = _reconcile_zotero(ctx, actions, zotero_issues)
+            for issue in zotero_issues:
+                ctx.warn(issue)
+            if zotero_reason is not None:
+                items["zotero"] = {
+                    "status": "deferred",
+                    "summary": zotero_summary or "Zotero setup deferred",
+                    "reason": zotero_reason,
+                    "retry_hint": zotero_hint or "Resolve the issue and run `dotfiles sync`",
+                    "issues": list(zotero_issues),
+                }
+            else:
+                items["zotero"] = {"status": "ok"}
+        else:
+            items.pop("zotero", None)
+
+    new_state["items"] = items
+
+    if fatal_issues:
+        for issue in fatal_issues:
             ctx.warn(issue)
-        if hint or len(issues) != before:
-            return DomainOutcome(
-                "integrations", status="deferred", summary=hint or issues[before],
-                retry_hint=hint or "Resolve the issue and run `dotfiles reconcile --domain integrations`",
-                actions=actions, issues=issues, state=new_state,
-            )
-    elif not run_all and prev_entry and prev_entry.get("status") == "deferred":
-        # A scoped mise hook cannot certify the rest of the integrations.
         return DomainOutcome(
-            "integrations", status="deferred", summary=prev_entry.get("summary", ""),
-            retry_hint=prev_entry.get("retry_hint"), actions=actions,
-            issues=issues + prev_entry.get("issues", []), state=new_state,
+            "integrations",
+            status="error",
+            summary=fatal_issues[0] if len(fatal_issues) == 1 else f"{len(fatal_issues)} integration error(s)",
+            reason="integration_failed",
+            retry_hint="Resolve the issue and run `dotfiles sync`",
+            actions=actions,
+            issues=[*fatal_issues, *zotero_issues],
+            state=new_state,
         )
+
+    if zotero_reason is not None:
+        return DomainOutcome(
+            "integrations",
+            status="deferred",
+            summary=zotero_summary or "Zotero setup deferred",
+            reason=zotero_reason,
+            retry_hint=zotero_hint or "Resolve the issue and run `dotfiles sync`",
+            actions=actions,
+            issues=zotero_issues,
+            state=new_state,
+        )
+
+    if not applied and not actions:
+        return DomainOutcome(
+            "integrations",
+            status="ok",
+            summary="up to date",
+            reason="not_selected",
+            actions=actions,
+            issues=[],
+            state=new_state,
+        )
+
     summary = ", ".join(actions) if actions else "up to date"
     return DomainOutcome(
         "integrations",
         status="ok",
         summary=summary,
         actions=actions,
-        issues=issues,
+        issues=[],
         state=new_state,
     )

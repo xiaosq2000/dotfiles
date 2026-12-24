@@ -85,7 +85,7 @@ enum Commands {
         action: Option<herdr::HerdrAction>,
     },
 
-    /// Apply or update dotfiles via chezmoi, reconciling / via internal sudo when needed
+    /// Apply or update dotfiles via chezmoi, syncing / via internal sudo when needed
     Sync {
         /// Pull latest git changes before applying
         #[arg(long)]
@@ -101,6 +101,7 @@ enum Commands {
     },
 
     /// Reconcile runtime toolchain, skills, integrations, user services, and /
+    #[command(hide = true)]
     Reconcile {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -136,7 +137,7 @@ struct SyncCommonArgs {
     /// Skip external downloads during apply
     #[arg(long)]
     no_externals: bool,
-    /// Skip / system-files reconciliation even if sudo is available
+    /// Skip / system-files sync even if sudo is available
     #[arg(long)]
     no_sudo: bool,
     /// Skip initramfs rebuild when udev/modprobe/dracut rules change
@@ -448,6 +449,48 @@ mod tests {
     fn cli_definition_valid() {
         Cli::command().debug_assert();
         let mut cmd = Cli::command();
+        let root_help = cmd.render_help().to_string();
+        assert!(
+            !root_help.to_lowercase().contains("reconcil"),
+            "root --help must hide internal reconcile plumbing: {root_help}"
+        );
+        // Hidden `reconcile` subcommand still parses and keeps its own `--help`.
+        assert!(matches!(
+            Cli::try_parse_from(["dotfiles", "reconcile", "--domain", "skills"])
+                .unwrap()
+                .command,
+            Some(Commands::Reconcile { ref args }) if args == &["--domain", "skills"]
+        ));
+        let rec_help = cmd
+            .find_subcommand_mut("reconcile")
+            .expect("reconcile subcommand")
+            .render_help()
+            .to_string();
+        assert!(rec_help.contains("Reconcile"), "{rec_help}");
+
+        // Hidden `network wg refresh-ssh` parses cleanly without appearing in `wg --help`.
+        assert!(matches!(
+            Cli::try_parse_from(["dotfiles", "network", "wg", "refresh-ssh"])
+                .unwrap()
+                .command,
+            Some(Commands::Network {
+                action: Some(super::network::NetworkAction::Wg {
+                    action: Some(crate::wg::WgAction::RefreshSsh)
+                })
+            })
+        ));
+        let wg_help = cmd
+            .find_subcommand_mut("network")
+            .expect("network subcommand")
+            .find_subcommand_mut("wg")
+            .expect("wg subcommand")
+            .render_help()
+            .to_string();
+        assert!(
+            !wg_help.contains("refresh-ssh"),
+            "wg --help must hide internal refresh-ssh: {wg_help}"
+        );
+
         let hw_help = cmd
             .find_subcommand_mut("hardware")
             .expect("hardware subcommand")

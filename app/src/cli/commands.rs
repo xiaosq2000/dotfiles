@@ -2,15 +2,20 @@ use crate::doctor::{
     build_doctor_snapshot, build_snapshot, inspect_system_plan,
     print_doctor_pretty,
 };
-use crate::infra::{home_dir, load_chezmoi_data, which};
+use crate::infra::{home_dir, load_chezmoi_data, which, xdg_state_home};
 use crate::process::run_capture;
-use crate::model::SystemCheck;
+use crate::model::{
+    ReconcileDomainSummary, SetupState, SystemCheck, domain_display_name, ordered_domain_entries,
+    project_domain_state, unique_domain_issues,
+};
 use crate::ui::{Spinner, Ui, format_duration};
 use anyhow::{Result, bail};
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
@@ -393,23 +398,20 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         }
         let rec_status = rec_cmd.status()?;
         if !rec_status.success() {
-            uerr.print_err_stderr(
-                "reconciliation failed",
-                Some("`dotfiles reconcile` reported errors; run `dotfiles doctor`"),
-            );
             return Ok(Some(rec_status.code().unwrap_or(1)));
         }
         Ok(None)
     };
 
-    if let Some(code) = run_reconcile()? {
-        return Ok(code);
-    }
+    let mut reconcile_exit_code = run_reconcile()?;
 
     // If reconciliation acquired a brand-new age identity (for instance on first
     // deployment of dotfiles-reconcile or after mise installed rbw), apply the
     // newly decryptable targets and converge dependent domains in the same command.
-    if !age_existed_before_apply && age_path.as_ref().is_some_and(|(p, _)| p.is_file()) {
+    if reconcile_exit_code.is_none()
+        && !age_existed_before_apply
+        && age_path.as_ref().is_some_and(|(p, _)| p.is_file())
+    {
         uerr.print_note_stderr(
             "age identity acquired; applying encrypted targets...",
             None,
@@ -417,44 +419,347 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         if let Some(code) = run_apply_and_verify()? {
             return Ok(code);
         }
-        if let Some(code) = run_reconcile()? {
-            return Ok(code);
-        }
+        reconcile_exit_code = run_reconcile()?;
     }
 
     let elapsed = format_duration(started.elapsed());
-    if system_will_skip && system_pending {
-        u.print_ok(
-            "~ verified",
-            Some(&format!(
-                "pending / changes skipped — run `dotfiles sync` interactively ({elapsed})"
-            )),
-        );
+    let state_dir = xdg_state_home(&home_dir()).join("dotfiles");
+    let ledger = load_reconcile_ledger(&state_dir);
+    let upgrade_pending = has_upgrade_pending_marker(&state_dir);
+    let system_outcome = if system_will_skip && system_pending {
+        SystemSyncOutcome::SkippedPending
     } else if matches!(&plan, Ok(p) if !p.skipped) {
         match inspect_system_plan() {
-            Ok((post, _, _)) if post.skipped => {
-                u.print_ok("converged", Some(&format!("~ verified ({elapsed})")));
-            }
-            Ok((post, _, _)) if post.has_pending_changes() => {
-                uerr.print_warn_stderr(
-                    "~ verified, / items still pending",
-                    Some(&format!("run `dotfiles doctor` ({elapsed})")),
-                );
-            }
-            Ok(_) => {
-                u.print_ok("converged", Some(&format!("~ and / verified ({elapsed})")));
-            }
-            Err(err) => {
-                uerr.print_warn_stderr(
-                    "~ verified, could not verify / state",
-                    Some(&format!("{err} ({elapsed})")),
-                );
-            }
+            Ok((post, _, _)) if post.skipped => SystemSyncOutcome::SkippedClean,
+            Ok((post, _, _)) if post.has_pending_changes() => SystemSyncOutcome::StillPending,
+            Ok(_) => SystemSyncOutcome::Verified,
+            Err(err) => SystemSyncOutcome::VerifyError(err),
         }
     } else {
-        u.print_ok("converged", Some(&format!("~ verified ({elapsed})")));
+        SystemSyncOutcome::SkippedClean
+    };
+
+    let summary = build_sync_summary(
+        &ledger,
+        upgrade_pending,
+        &system_outcome,
+        reconcile_exit_code,
+        &elapsed,
+    );
+    for line in &summary.lines {
+        u.print_detail(line.severity, &line.text);
     }
-    Ok(0)
+    if summary.is_error {
+        uerr.print_err_stderr(&summary.headline, Some(&summary.detail));
+    } else if summary.is_warning {
+        uerr.print_warn_stderr(&summary.headline, Some(&summary.detail));
+    } else {
+        u.print_ok(&summary.headline, Some(&summary.detail));
+    }
+    Ok(summary.exit_code)
+}
+
+#[derive(serde::Deserialize)]
+struct RawSyncDomainState {
+    #[serde(default)]
+    domains: BTreeMap<String, ReconcileDomainSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReconcileLedger {
+    Missing,
+    Loaded(BTreeMap<String, ReconcileDomainSummary>),
+    Corrupt(String),
+}
+
+fn load_reconcile_ledger(state_dir: &Path) -> ReconcileLedger {
+    let path = state_dir.join("reconcile-state.json");
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return ReconcileLedger::Missing,
+        Err(e) => return ReconcileLedger::Corrupt(format!("cannot stat {}: {e}", path.display())),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return ReconcileLedger::Corrupt(format!("refusing symlink at {}", path.display()));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return ReconcileLedger::Corrupt(format!("not a regular file: {}", path.display()));
+        }
+        Ok(_) => {}
+    }
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => return ReconcileLedger::Corrupt(format!("cannot read {}: {e}", path.display())),
+    };
+    let val: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return ReconcileLedger::Corrupt(format!("invalid JSON in {}: {e}", path.display()));
+        }
+    };
+    let Some(obj) = val.as_object() else {
+        return ReconcileLedger::Corrupt(format!("expected JSON object in {}", path.display()));
+    };
+    let Some(domains_val) = obj.get("domains") else {
+        return ReconcileLedger::Corrupt(format!("missing 'domains' object in {}", path.display()));
+    };
+    if !domains_val.is_object() {
+        return ReconcileLedger::Corrupt(format!(
+            "expected 'domains' object in {}",
+            path.display()
+        ));
+    }
+    match serde_json::from_value::<RawSyncDomainState>(val) {
+        Ok(parsed) => ReconcileLedger::Loaded(parsed.domains),
+        Err(e) => ReconcileLedger::Corrupt(format!("malformed state in {}: {e}", path.display())),
+    }
+}
+
+fn has_upgrade_pending_marker(state_dir: &Path) -> bool {
+    let marker = state_dir.join("upgrade-pending.json");
+    marker.exists() || fs::symlink_metadata(&marker).is_ok()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SystemSyncOutcome {
+    SkippedPending,
+    SkippedClean,
+    Verified,
+    StillPending,
+    VerifyError(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncAreaLine {
+    severity: &'static str,
+    text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncFinalSummary {
+    lines: Vec<SyncAreaLine>,
+    converged: bool,
+    headline: String,
+    detail: String,
+    is_warning: bool,
+    is_error: bool,
+    exit_code: i32,
+}
+
+fn build_sync_summary(
+    ledger: &ReconcileLedger,
+    upgrade_pending: bool,
+    system_outcome: &SystemSyncOutcome,
+    reconcile_exit_code: Option<i32>,
+    elapsed: &str,
+) -> SyncFinalSummary {
+    let mut lines = Vec::new();
+    let mut pending_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut system_already_pending = false;
+    let mut ledger_corrupt = false;
+
+    match ledger {
+        ReconcileLedger::Loaded(domains) => {
+            for (name, dom) in ordered_domain_entries(domains) {
+                let state = project_domain_state(dom);
+                let label = domain_display_name(name);
+                let hint = dom
+                    .retry_hint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                    .map(|h| format!(" — {h}"))
+                    .unwrap_or_default();
+                match state {
+                    SetupState::Failed => {
+                        failed_count += 1;
+                        let detail = if dom.summary.is_empty() {
+                            "failed"
+                        } else {
+                            dom.summary.as_str()
+                        };
+                        lines.push(SyncAreaLine {
+                            severity: "error",
+                            text: format!("Failed · {label}: {detail}{hint}"),
+                        });
+                        let (dom_issues, more) = unique_domain_issues(dom, 5);
+                        for iss in dom_issues {
+                            lines.push(SyncAreaLine {
+                                severity: "error",
+                                text: format!("  {iss}"),
+                            });
+                        }
+                        if more > 0 {
+                            lines.push(SyncAreaLine {
+                                severity: "dim",
+                                text: format!("  ... ({more} more)"),
+                            });
+                        }
+                    }
+                    SetupState::Pending => {
+                        pending_count += 1;
+                        if name == "system" {
+                            system_already_pending = true;
+                        }
+                        let detail = if dom.summary.is_empty() {
+                            "awaiting prerequisite"
+                        } else {
+                            dom.summary.as_str()
+                        };
+                        lines.push(SyncAreaLine {
+                            severity: "warn",
+                            text: format!("Pending · {label}: {detail}{hint}"),
+                        });
+                        let (dom_issues, more) = unique_domain_issues(dom, 5);
+                        for iss in dom_issues {
+                            lines.push(SyncAreaLine {
+                                severity: "warn",
+                                text: format!("  {iss}"),
+                            });
+                        }
+                        if more > 0 {
+                            lines.push(SyncAreaLine {
+                                severity: "dim",
+                                text: format!("  ... ({more} more)"),
+                            });
+                        }
+                    }
+                    SetupState::Unsupported => {
+                        let detail = if dom.summary.is_empty() {
+                            dom.reason.as_deref().unwrap_or("not supported on this host")
+                        } else {
+                            dom.summary.as_str()
+                        };
+                        lines.push(SyncAreaLine {
+                            severity: "dim",
+                            text: format!("Unsupported · {label}: {detail}"),
+                        });
+                    }
+                    SetupState::Ready | SetupState::NotSelected => {}
+                }
+            }
+        }
+        ReconcileLedger::Corrupt(err) => {
+            ledger_corrupt = true;
+            lines.push(SyncAreaLine {
+                severity: "warn",
+                text: format!(
+                    "Warning · setup state ledger unreadable ({err}) — run `dotfiles doctor`"
+                ),
+            });
+        }
+        ReconcileLedger::Missing => {}
+    }
+
+    if upgrade_pending {
+        pending_count += 1;
+        lines.push(SyncAreaLine {
+            severity: "warn",
+            text: "Pending · Upgrade recovery: run `dotfiles upgrade --recover`".to_string(),
+        });
+    }
+
+    match system_outcome {
+        SystemSyncOutcome::SkippedPending if !system_already_pending => {
+            pending_count += 1;
+            lines.push(SyncAreaLine {
+                severity: "warn",
+                text: "Pending · System (/): / changes skipped — run `dotfiles sync` interactively"
+                    .to_string(),
+            });
+        }
+        SystemSyncOutcome::StillPending if !system_already_pending => {
+            pending_count += 1;
+            lines.push(SyncAreaLine {
+                severity: "warn",
+                text: "Pending · System (/): / items still pending — run `dotfiles doctor`"
+                    .to_string(),
+            });
+        }
+        _ => {}
+    }
+
+    let nonzero_reconcile = reconcile_exit_code.filter(|&c| c != 0);
+    if failed_count > 0 || nonzero_reconcile.is_some() {
+        let exit_code = nonzero_reconcile.unwrap_or(1);
+        let headline = if failed_count > 0 {
+            if pending_count > 0 {
+                format!("~ verified · {failed_count} failed · {pending_count} pending")
+            } else {
+                format!("~ verified · {failed_count} failed")
+            }
+        } else if pending_count > 0 {
+            format!("setup tasks failed · {pending_count} pending")
+        } else {
+            "setup tasks failed".to_string()
+        };
+        SyncFinalSummary {
+            lines,
+            converged: false,
+            headline,
+            detail: format!("run `dotfiles doctor` for details ({elapsed})"),
+            is_warning: false,
+            is_error: true,
+            exit_code,
+        }
+    } else if ledger_corrupt {
+        let headline = if pending_count > 0 {
+            format!("~ verified · {pending_count} pending · setup state ledger unreadable")
+        } else {
+            "~ verified · setup state ledger unreadable".to_string()
+        };
+        SyncFinalSummary {
+            lines,
+            converged: false,
+            headline,
+            detail: format!("run `dotfiles doctor` ({elapsed})"),
+            is_warning: true,
+            is_error: false,
+            exit_code: 0,
+        }
+    } else if pending_count > 0 {
+        let detail = if matches!(system_outcome, SystemSyncOutcome::SkippedPending)
+            && pending_count == 1
+        {
+            format!("pending / changes skipped — run `dotfiles sync` interactively ({elapsed})")
+        } else if upgrade_pending && pending_count == 1 {
+            format!("run `dotfiles upgrade --recover` ({elapsed})")
+        } else {
+            format!("run `dotfiles doctor` ({elapsed})")
+        };
+        SyncFinalSummary {
+            lines,
+            converged: false,
+            headline: format!("~ verified · {pending_count} pending"),
+            detail,
+            is_warning: true,
+            is_error: false,
+            exit_code: 0,
+        }
+    } else if let SystemSyncOutcome::VerifyError(err) = system_outcome {
+        SyncFinalSummary {
+            lines,
+            converged: false,
+            headline: "~ verified, could not verify / state".to_string(),
+            detail: format!("{err} ({elapsed})"),
+            is_warning: true,
+            is_error: false,
+            exit_code: 0,
+        }
+    } else {
+        let detail = match system_outcome {
+            SystemSyncOutcome::Verified => format!("~ and / verified ({elapsed})"),
+            _ => format!("~ verified ({elapsed})"),
+        };
+        SyncFinalSummary {
+            lines,
+            converged: true,
+            headline: "converged".to_string(),
+            detail,
+            is_warning: false,
+            is_error: false,
+            exit_code: 0,
+        }
+    }
 }
 
 pub fn cmd_check() -> Result<i32> {
@@ -610,4 +915,276 @@ pub fn cmd_complete(kind: &str) -> Result<i32> {
         _ => {}
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dom(status: &str, summary: &str, reason: Option<&str>, hint: Option<&str>) -> ReconcileDomainSummary {
+        ReconcileDomainSummary {
+            status: status.to_string(),
+            summary: summary.to_string(),
+            reason: reason.map(str::to_string),
+            retry_hint: hint.map(str::to_string),
+            issues: vec![],
+        }
+    }
+
+    #[test]
+    fn sync_summary_converges_when_all_selected_domains_ready() {
+        let mut domains = BTreeMap::new();
+        domains.insert("toolchain".into(), dom("ok", "up to date", None, None));
+        domains.insert("secrets".into(), dom("skipped", "not selected", Some("not_selected"), None));
+        domains.insert("system".into(), dom("skipped", "skipped (rootless host)", Some("rootless"), None));
+
+        let res = build_sync_summary(
+            &ReconcileLedger::Loaded(domains),
+            false,
+            &SystemSyncOutcome::SkippedClean,
+            None,
+            "0.4s",
+        );
+        assert!(res.converged);
+        assert!(!res.is_warning && !res.is_error);
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.headline, "converged");
+        assert_eq!(res.detail, "~ verified (0.4s)");
+        assert_eq!(res.lines.len(), 1);
+        assert_eq!(res.lines[0].severity, "dim");
+        assert!(res.lines[0].text.contains("Unsupported · System (/):"));
+    }
+
+    #[test]
+    fn sync_summary_never_converges_when_domain_pending() {
+        let mut domains = BTreeMap::new();
+        domains.insert(
+            "secrets".into(),
+            dom(
+                "deferred",
+                "Bitwarden vault locked",
+                Some("vault_locked"),
+                Some("rbw unlock && dotfiles sync"),
+            ),
+        );
+        domains.insert("toolchain".into(), dom("ok", "up to date", None, None));
+
+        let res = build_sync_summary(
+            &ReconcileLedger::Loaded(domains),
+            false,
+            &SystemSyncOutcome::Verified,
+            None,
+            "1.2s",
+        );
+        assert!(!res.converged);
+        assert!(res.is_warning && !res.is_error);
+        assert_eq!(res.exit_code, 0);
+        assert!(!res.headline.contains("converged"));
+        assert_eq!(res.headline, "~ verified · 1 pending");
+        assert_eq!(res.lines.len(), 1);
+        assert_eq!(res.lines[0].severity, "warn");
+        assert!(res.lines[0].text.contains("Pending · Secrets: Bitwarden vault locked"));
+        assert!(res.lines[0].text.contains("rbw unlock && dotfiles sync"));
+        assert!(!res.lines[0].text.to_ascii_lowercase().contains("reconcil"));
+    }
+
+    #[test]
+    fn sync_summary_never_converges_when_upgrade_pending_marker_exists() {
+        let res = build_sync_summary(
+            &ReconcileLedger::Missing,
+            true,
+            &SystemSyncOutcome::Verified,
+            None,
+            "0.8s",
+        );
+        assert!(!res.converged);
+        assert!(res.is_warning);
+        assert_eq!(res.exit_code, 0);
+        assert!(!res.headline.contains("converged"));
+        assert_eq!(res.headline, "~ verified · 1 pending");
+        assert!(res.detail.contains("dotfiles upgrade --recover"));
+        assert!(
+            res.lines
+                .iter()
+                .any(|l| l.text.contains("Pending · Upgrade recovery")
+                    && l.text.contains("dotfiles upgrade --recover"))
+        );
+    }
+
+    #[test]
+    fn sync_summary_exits_nonzero_on_failed_domain_and_renders_issues_on_post_failure() {
+        // 1. Even when reconcile helper did not run (`None`), a Failed domain in state MUST exit 1.
+        let mut domains = BTreeMap::new();
+        let mut tc = dom(
+            "error",
+            "1 toolchain error(s)",
+            Some("toolchain_sync_failed"),
+            Some("run `dotfiles sync`"),
+        );
+        tc.issues = vec![
+            "1 toolchain error(s)".to_string(),
+            "mise reshim failed: exit 1".to_string(),
+        ];
+        domains.insert("toolchain".into(), tc);
+        domains.insert(
+            "secrets".into(),
+            dom(
+                "deferred",
+                "Bitwarden locked",
+                Some("vault_locked"),
+                Some("rbw unlock && dotfiles sync"),
+            ),
+        );
+
+        let stale_fail = build_sync_summary(
+            &ReconcileLedger::Loaded(domains.clone()),
+            false,
+            &SystemSyncOutcome::SkippedClean,
+            None,
+            "2.0s",
+        );
+        assert!(!stale_fail.converged);
+        assert!(stale_fail.is_error && !stale_fail.is_warning);
+        assert_eq!(stale_fail.exit_code, 1, "Failed domain must never exit 0");
+        assert!(!stale_fail.headline.contains("converged"));
+        assert_eq!(stale_fail.headline, "~ verified · 1 failed · 1 pending");
+        assert!(stale_fail.lines.iter().any(|l| l.text.contains("Failed · Tools: 1 toolchain error(s)")));
+        assert!(stale_fail.lines.iter().any(|l| l.text.contains("mise reshim failed: exit 1")));
+        assert_eq!(
+            stale_fail
+                .lines
+                .iter()
+                .filter(|l| l.text.contains("1 toolchain error(s)"))
+                .count(),
+            1,
+            "summary-identical issue must be deduplicated"
+        );
+
+        // 2. When reconcile exited non-zero (e.g. exit 2), post-failure summary still renders
+        //    Failed/Pending areas AND upgrade-pending notice and preserves exit code 2.
+        let post_fail = build_sync_summary(
+            &ReconcileLedger::Loaded(domains),
+            true,
+            &SystemSyncOutcome::SkippedClean,
+            Some(2),
+            "2.1s",
+        );
+        assert!(!post_fail.converged && post_fail.is_error);
+        assert_eq!(post_fail.exit_code, 2);
+        assert_eq!(post_fail.headline, "~ verified · 1 failed · 2 pending");
+        assert!(post_fail.lines.iter().any(|l| l.text.contains("Failed · Tools:")));
+        assert!(post_fail.lines.iter().any(|l| l.text.contains("Pending · Secrets:")));
+        assert!(
+            post_fail
+                .lines
+                .iter()
+                .any(|l| l.text.contains("Pending · Upgrade recovery"))
+        );
+
+        // 3. Non-zero reconcile exit with missing state file still emits error headline + exit code.
+        let early_fail = build_sync_summary(
+            &ReconcileLedger::Missing,
+            true,
+            &SystemSyncOutcome::SkippedClean,
+            Some(1),
+            "0.2s",
+        );
+        assert!(!early_fail.converged && early_fail.is_error);
+        assert_eq!(early_fail.exit_code, 1);
+        assert_eq!(early_fail.headline, "setup tasks failed · 1 pending");
+        assert!(
+            early_fail
+                .lines
+                .iter()
+                .any(|l| l.text.contains("Pending · Upgrade recovery"))
+        );
+    }
+
+    #[test]
+    fn sync_summary_detects_corrupt_state_ledger_and_never_converges() {
+        let base = env::temp_dir().join(format!("dotfiles-sync-ledger-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Missing file -> Missing
+        assert_eq!(load_reconcile_ledger(&base), ReconcileLedger::Missing);
+
+        // Corrupt JSON -> Corrupt
+        let state_file = base.join("reconcile-state.json");
+        fs::write(&state_file, "{truncated json").unwrap();
+        let corrupt = load_reconcile_ledger(&base);
+        assert!(matches!(corrupt, ReconcileLedger::Corrupt(_)), "{corrupt:?}");
+
+        let res = build_sync_summary(
+            &corrupt,
+            false,
+            &SystemSyncOutcome::Verified,
+            None,
+            "0.5s",
+        );
+        assert!(!res.converged);
+        assert!(res.is_warning && !res.is_error);
+        assert!(!res.headline.contains("converged"));
+        assert!(res.headline.contains("setup state ledger unreadable"));
+        assert!(
+            res.lines
+                .iter()
+                .any(|l| l.text.contains("setup state ledger unreadable"))
+        );
+
+        // Missing `domains` object -> Corrupt
+        fs::write(&state_file, "{}").unwrap();
+        assert!(matches!(
+            load_reconcile_ledger(&base),
+            ReconcileLedger::Corrupt(_)
+        ));
+
+        // Valid JSON -> Loaded
+        fs::write(&state_file, r#"{"schema_version":1,"domains":{}}"#).unwrap();
+        assert_eq!(
+            load_reconcile_ledger(&base),
+            ReconcileLedger::Loaded(BTreeMap::new())
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_summary_handles_skipped_system_without_double_counting() {
+        // When `system` is already recorded as deferred in reconcile-state.json, count once.
+        let mut domains = BTreeMap::new();
+        domains.insert(
+            "system".into(),
+            dom(
+                "deferred",
+                "2 / change(s) deferred (skipped)",
+                Some("skipped"),
+                Some("Run `dotfiles sync` interactively to authenticate with sudo"),
+            ),
+        );
+        let dedup = build_sync_summary(
+            &ReconcileLedger::Loaded(domains),
+            false,
+            &SystemSyncOutcome::SkippedPending,
+            None,
+            "0.5s",
+        );
+        assert!(!dedup.converged);
+        assert_eq!(dedup.exit_code, 0);
+        assert_eq!(dedup.headline, "~ verified · 1 pending");
+        assert_eq!(dedup.lines.len(), 1);
+
+        // Even without reconcile-state.json, SkippedPending still blocks `converged`.
+        let fallback = build_sync_summary(
+            &ReconcileLedger::Missing,
+            false,
+            &SystemSyncOutcome::SkippedPending,
+            None,
+            "0.5s",
+        );
+        assert!(!fallback.converged);
+        assert_eq!(fallback.exit_code, 0);
+        assert_eq!(fallback.headline, "~ verified · 1 pending");
+        assert!(fallback.lines[0].text.contains("Pending · System (/)"));
+    }
 }

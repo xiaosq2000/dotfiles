@@ -352,16 +352,129 @@ pub struct DoctorChecks {
     pub herdr: Option<HerdrDoctorCheck>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ReconcileDomainSummary {
     #[serde(default)]
     pub status: String,
     #[serde(default)]
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issues: Vec<String>,
+}
+
+/// User-facing 5-state projection for setup domains (separate from async UI `"loading"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupState {
+    Ready,
+    Pending,
+    NotSelected,
+    Unsupported,
+    Failed,
+}
+
+impl SetupState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "Ready",
+            Self::Pending => "Pending",
+            Self::NotSelected => "Not selected",
+            Self::Unsupported => "Unsupported",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+pub fn project_domain_state(dom: &ReconcileDomainSummary) -> SetupState {
+    match dom.status.as_str() {
+        "error" => SetupState::Failed,
+        "deferred" => SetupState::Pending,
+        "skipped" => {
+            if dom.reason.as_deref() == Some("not_selected") {
+                SetupState::NotSelected
+            } else {
+                SetupState::Unsupported
+            }
+        }
+        "ok" => {
+            if dom.reason.as_deref() == Some("not_selected") {
+                SetupState::NotSelected
+            } else {
+                SetupState::Ready
+            }
+        }
+        _ => SetupState::Pending,
+    }
+}
+
+pub fn domain_display_name(domain: &str) -> &str {
+    match domain {
+        "secrets" => "Secrets",
+        "system" => "System (/)",
+        "toolchain" => "Tools",
+        "skills" => "Agent skills",
+        "integrations" => "App integrations",
+        "user-services" => "User services",
+        other => other,
+    }
+}
+
+pub const DOMAIN_DISPLAY_ORDER: &[&str] = &[
+    "secrets",
+    "system",
+    "toolchain",
+    "skills",
+    "integrations",
+    "user-services",
+];
+
+pub fn ordered_domain_entries(
+    domains: &BTreeMap<String, ReconcileDomainSummary>,
+) -> Vec<(&str, &ReconcileDomainSummary)> {
+    let mut out = Vec::with_capacity(domains.len());
+    for &key in DOMAIN_DISPLAY_ORDER {
+        if let Some(dom) = domains.get(key) {
+            out.push((key, dom));
+        }
+    }
+    for (key, dom) in domains {
+        if !DOMAIN_DISPLAY_ORDER.contains(&key.as_str()) {
+            out.push((key.as_str(), dom));
+        }
+    }
+    out
+}
+
+/// Return distinct, non-empty domain issue lines that add detail beyond `dom.summary`,
+/// capped to `limit` items plus the remaining overflow count.
+pub fn unique_domain_issues(dom: &ReconcileDomainSummary, limit: usize) -> (Vec<&str>, usize) {
+    let summary_norm = dom.summary.trim().to_ascii_lowercase();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut overflow = 0usize;
+    for raw in &dom.issues {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = trimmed.to_ascii_lowercase();
+        if !summary_norm.is_empty() && (norm == summary_norm || summary_norm.contains(&norm)) {
+            continue;
+        }
+        if seen.contains(&norm) {
+            continue;
+        }
+        seen.push(norm);
+        if kept.len() < limit {
+            kept.push(trimmed);
+        } else {
+            overflow += 1;
+        }
+    }
+    (kept, overflow)
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

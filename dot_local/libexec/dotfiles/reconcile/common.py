@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass, field
 import datetime
+import errno
 import fcntl
 import hashlib
 import json
@@ -16,6 +17,7 @@ import sys
 import tempfile
 from typing import Any
 
+CONFIG_SCHEMA_VERSION = 1
 STATE_SCHEMA_VERSION = 1
 ALL_DOMAINS = (
     "secrets",
@@ -75,6 +77,7 @@ class ReconcileContext:
     no_externals: bool = False
     prune: bool = True
     tool: str | None = None
+    tools: tuple[str, ...] = ()
     layers: set[str] = field(default_factory=set)
 
     @property
@@ -153,8 +156,8 @@ class ConfigError(ValueError):
 def validate_config(data: Any, path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ConfigError(f"{path}: expected JSON object")
-    if data.get("schema_version") != STATE_SCHEMA_VERSION:
-        raise ConfigError(f"{path}: unsupported or missing schema_version (expected {STATE_SCHEMA_VERSION})")
+    if data.get("schema_version") != CONFIG_SCHEMA_VERSION:
+        raise ConfigError(f"{path}: unsupported or missing schema_version (expected {CONFIG_SCHEMA_VERSION})")
     machine = data.get("machine")
     if not isinstance(machine, str) or not machine.strip():
         raise ConfigError(f"{path}: missing non-empty 'machine' field")
@@ -193,6 +196,37 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+_DIR_FSYNC_IGNORED_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.EINVAL,
+        errno.EBADF,
+        errno.EROFS,
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+    )
+    if code is not None
+)
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Flush directory entry metadata after atomic rename when supported by the filesystem."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(str(directory), flags)
+    except OSError as exc:
+        if exc.errno in _DIR_FSYNC_IGNORED_ERRNOS:
+            return
+        raise
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in _DIR_FSYNC_IGNORED_ERRNOS:
+            raise
+    finally:
+        os.close(dir_fd)
+
+
 def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
     """Atomically write text to path, refusing symlinked parent dirs or directories."""
     if path.parent.is_symlink():
@@ -212,6 +246,7 @@ def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
         raise
+    _fsync_dir(path.parent)
 
 
 def load_state(state_path: Path) -> dict[str, Any]:
@@ -219,7 +254,11 @@ def load_state(state_path: Path) -> dict[str, Any]:
     if state_path.is_file() and not state_path.is_symlink():
         try:
             raw = json.loads(state_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and isinstance(raw.get("domains"), dict):
+            if (
+                isinstance(raw, dict)
+                and raw.get("schema_version") == STATE_SCHEMA_VERSION
+                and isinstance(raw.get("domains"), dict)
+            ):
                 return raw
         except (OSError, json.JSONDecodeError):
             pass
@@ -329,3 +368,8 @@ def run_cmd(
         timeout=timeout,
         check=False,
     )
+
+
+def cmd_err(res: subprocess.CompletedProcess[str]) -> str:
+    """Safely extract stripped stderr/stdout text even when capture=False (fields are None)."""
+    return ((res.stderr or "") or (res.stdout or "")).strip()
