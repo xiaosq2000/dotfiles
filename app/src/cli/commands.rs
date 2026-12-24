@@ -1,25 +1,20 @@
 use crate::doctor::{
-    build_doctor_snapshot, build_snapshot, inspect_system_plan,
-    print_doctor_pretty,
+    ReconcileLedger, SetupDetailLine, build_doctor_snapshot, build_snapshot,
+    format_setup_domain_lines, inspect_system_plan, load_reconcile_ledger, print_doctor_pretty,
 };
-use crate::infra::{home_dir, is_executable, load_chezmoi_data, which, xdg_state_home};
-use crate::model::{
-    ChezmoiData, ReconcileDomainSummary, SetupState, SystemCheck, domain_display_name,
-    ordered_domain_entries, project_domain_state, unique_domain_issues,
-};
-use crate::process::{run_capture, run_capture_timeout};
+use crate::infra::{home_dir, load_chezmoi_data, which, xdg_state_home};
+use crate::model::{ChezmoiData, SetupState, SystemCheck, project_domain_state};
+use crate::process::run_capture;
 use crate::ui::{Spinner, Ui, format_duration};
 use anyhow::{Result, bail};
-use std::collections::BTreeMap;
 use std::env;
-use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, IsTerminal, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SyncOptions {
@@ -126,38 +121,6 @@ pub fn cmd_doctor(json_out: bool) -> Result<i32> {
     Ok(if snap.report.status == "error" { 1 } else { 0 })
 }
 
-fn resolve_managed_tool_in(
-    home: &Path,
-    name: &str,
-    pixi_home: Option<&OsStr>,
-    path_env: Option<&OsStr>,
-) -> Option<PathBuf> {
-    let pixi_dir = pixi_home
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".pixi"));
-    let managed = [
-        home.join(".local/opt/dotfiles/bin"),
-        home.join(".local/share/mise/shims"),
-        pixi_dir.join("bin"),
-        home.join(".local/bin"),
-    ];
-    for dir in &managed {
-        let candidate = dir.join(name);
-        if is_executable(&candidate) {
-            return Some(candidate);
-        }
-    }
-    let path_var = path_env?;
-    for dir in env::split_paths(path_var) {
-        let candidate = dir.join(name);
-        if is_executable(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 fn resolve_age_key_path(data: &ChezmoiData, home: &Path) -> Option<PathBuf> {
     let age_rel = if data.secrets.age_identity.trim().is_empty() {
         ".config/chezmoi/key.txt"
@@ -182,315 +145,64 @@ fn is_nonempty_regular_key(path: &Path) -> bool {
     )
 }
 
-fn is_ignorable_dir_fsync_err(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::EINVAL | libc::EBADF | libc::EROFS | libc::ENOTSUP)
-    )
-}
-
-fn sync_parent_dir(parent: &Path, uerr: &Ui) {
-    let dir_file = match File::open(parent) {
-        Ok(f) => f,
-        Err(err) => {
-            if !is_ignorable_dir_fsync_err(&err) {
-                uerr.print_warn_stderr(
-                    "failed to open age identity directory for sync",
-                    Some(&err.to_string()),
-                );
-            }
-            return;
-        }
-    };
-    if let Err(err) = dir_file.sync_all()
-        && !is_ignorable_dir_fsync_err(&err)
-    {
-        uerr.print_warn_stderr(
-            "failed to fsync age identity directory",
-            Some(&err.to_string()),
-        );
-    }
-}
-
-/// Atomically link a staged 0600 temp file to `key_path` without clobbering a
-/// concurrently-provisioned valid key. Returns `Ok(true)` if newly installed,
-/// `Ok(false)` if another writer already installed a non-empty key.
-fn install_staged_key_no_clobber(tmp_path: &Path, key_path: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(key_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("refusing unsafe age identity target {}", key_path.display()),
-                ));
-            }
-            if meta.len() > 0 {
-                return Ok(false);
-            }
-            if let Err(err) = fs::remove_file(key_path)
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                return Err(err);
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
-    }
-    match fs::hard_link(tmp_path, key_path) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        Err(err) => Err(err),
-    }
-}
-
-fn try_fetch_age_identity_pre_apply(data: &ChezmoiData, home: &Path, uerr: &Ui) {
-    let pixi_home = env::var_os("PIXI_HOME");
-    let path_env = env::var_os("PATH");
-    try_fetch_age_identity_pre_apply_in(
-        data,
-        home,
-        uerr,
-        pixi_home.as_deref(),
-        path_env.as_deref(),
-    );
-}
-
-fn try_fetch_age_identity_pre_apply_in(
+fn run_pre_apply_secrets_reconcile(
     data: &ChezmoiData,
+    bundles: &[String],
     home: &Path,
-    uerr: &Ui,
-    pixi_home: Option<&OsStr>,
-    path_env: Option<&OsStr>,
+    reconcile_bin: &Path,
 ) {
-    let Some(machine) = data.machines.get(&data.machine) else {
-        return;
-    };
-    if !machine.bundles.iter().any(|b| b == "secrets")
-        || !machine.bundles.iter().any(|b| b == "vault")
+    let state_dir = xdg_state_home(home).join("dotfiles");
+    let base_dir = if !fs::symlink_metadata(&state_dir)
+        .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_dir())
+        && fs::create_dir_all(&state_dir).is_ok()
     {
-        return;
-    }
-    let recipient = data.secrets.age_recipient.trim();
-    if recipient.is_empty() {
-        return;
-    }
-
-    let Some(key_path) = resolve_age_key_path(data, home) else {
-        uerr.print_warn_stderr(
-            "refusing unsafe age identity path",
-            Some(data.secrets.age_identity.trim()),
-        );
-        return;
-    };
-    let Some(parent) = key_path.parent() else {
-        return;
-    };
-
-    // Fail closed if any existing ancestor below `home` (including `parent`) is a symlink or non-dir.
-    if let Ok(rel_parent) = parent.strip_prefix(home) {
-        let mut cur = home.to_path_buf();
-        for comp in rel_parent.components() {
-            cur.push(comp);
-            match fs::symlink_metadata(&cur) {
-                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                    uerr.print_warn_stderr(
-                        "refusing unsafe age identity parent directory",
-                        Some(&cur.display().to_string()),
-                    );
-                    return;
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                Err(e) => {
-                    uerr.print_warn_stderr(
-                        "cannot inspect age identity directory",
-                        Some(&e.to_string()),
-                    );
-                    return;
-                }
-            }
-        }
-    }
-
-    match fs::symlink_metadata(&key_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                uerr.print_warn_stderr(
-                    "refusing unsafe age identity target",
-                    Some(&key_path.display().to_string()),
-                );
-                return;
-            }
-            if meta.len() > 0 {
-                return;
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => {
-            uerr.print_warn_stderr(
-                "cannot inspect age identity path",
-                Some(&e.to_string()),
-            );
-            return;
-        }
-    }
-
-    let Some(rbw) = resolve_managed_tool_in(home, "rbw", pixi_home, path_env) else {
-        return;
-    };
-    let rbw_str = rbw.to_string_lossy();
-    if !matches!(
-        run_capture_timeout(&rbw_str, &["unlocked"], Duration::from_secs(15)),
-        Some((0, _, _))
-    ) {
-        return;
-    }
-
-    // Fail closed: never install an unverified key when `age-keygen` is unavailable.
-    let Some(age_keygen) = resolve_managed_tool_in(home, "age-keygen", pixi_home, path_env) else {
-        uerr.print_warn_stderr(
-            "age-keygen not found; refusing to install unverified age identity",
-            Some("retry after `dotfiles sync` installs toolchain"),
-        );
-        return;
-    };
-
-    let item = if data.secrets.bitwarden_item.trim().is_empty() {
-        "chezmoi age identity"
+        state_dir
     } else {
-        data.secrets.bitwarden_item.trim()
+        env::temp_dir()
     };
-    let field = data.secrets.bitwarden_field.trim();
-    let mut get_args = vec!["get"];
-    if !field.is_empty() {
-        get_args.push("--field");
-        get_args.push(field);
-    }
-    get_args.push(item);
-
-    let Some((0, raw_key, _)) = run_capture_timeout(&rbw_str, &get_args, Duration::from_secs(30))
-    else {
-        uerr.print_warn_stderr(&format!("could not read Bitwarden item '{item}'"), None);
-        return;
-    };
-    if raw_key.is_empty() || !raw_key.lines().any(|l| l.starts_with("AGE-SECRET-KEY-")) {
-        uerr.print_warn_stderr(
-            &format!("Bitwarden item '{item}' does not contain a valid AGE-SECRET-KEY"),
-            None,
-        );
-        return;
-    }
-
-    if let Err(err) = fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)
-        && err.kind() != io::ErrorKind::AlreadyExists
-    {
-        uerr.print_warn_stderr(
-            "failed to create age identity directory",
-            Some(&err.to_string()),
-        );
-        return;
-    }
-    let Ok(parent_meta) = fs::symlink_metadata(parent) else {
-        uerr.print_warn_stderr(
-            "cannot inspect age identity directory",
-            Some(&parent.display().to_string()),
-        );
-        return;
-    };
-    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-        uerr.print_warn_stderr(
-            "refusing unsafe age identity parent directory",
-            Some(&parent.display().to_string()),
-        );
-        return;
-    }
-    if parent != home
-        && let Err(err) = fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-    {
-        uerr.print_warn_stderr(
-            "failed to tighten age identity directory permissions",
-            Some(&err.to_string()),
-        );
-        return;
-    }
-
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let tmp_path = parent.join(format!(".key.txt.{}.{stamp}.tmp", std::process::id()));
-    let mut file = match OpenOptions::new()
+    let cfg_dir = base_dir.join(format!(".pre-apply-secrets.{}.{stamp}", std::process::id()));
+    if DirBuilder::new().mode(0o700).create(&cfg_dir).is_err() {
+        return;
+    }
+    let cfg_path = cfg_dir.join("reconcile.json");
+    let payload = serde_json::json!({
+        "schema_version": 1,
+        "machine": data.machine,
+        "bundles": bundles,
+        "secrets": {
+            "ageRecipient": data.secrets.age_recipient,
+            "ageIdentity": data.secrets.age_identity,
+            "bitwardenItem": data.secrets.bitwarden_item,
+            "bitwardenField": data.secrets.bitwarden_field,
+        },
+    });
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        let _ = fs::remove_dir_all(&cfg_dir);
+        return;
+    };
+    let Ok(mut file) = OpenOptions::new()
         .write(true)
         .create_new(true)
         .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
-        .open(&tmp_path)
-    {
-        Ok(f) => f,
-        Err(err) => {
-            uerr.print_warn_stderr(
-                "failed to stage temporary age identity file",
-                Some(&err.to_string()),
-            );
-            return;
-        }
-    };
-    let write_res = (|| -> io::Result<()> {
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        file.write_all(raw_key.as_bytes())?;
-        file.write_all(b"\n")?;
-        file.sync_all()
-    })();
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        uerr.print_warn_stderr(
-            "failed to write temporary age identity file",
-            Some(&err.to_string()),
-        );
+        .open(&cfg_path)
+    else {
+        let _ = fs::remove_dir_all(&cfg_dir);
         return;
-    }
-
-    let kg_str = age_keygen.to_string_lossy();
-    let tmp_str = tmp_path.to_string_lossy();
-    let got = match run_capture_timeout(&kg_str, &["-y", &tmp_str], Duration::from_secs(15)) {
-        Some((0, out, _)) if !out.trim().is_empty() => out.trim().to_string(),
-        _ => {
-            let _ = fs::remove_file(&tmp_path);
-            uerr.print_warn_stderr(
-                &format!(
-                    "age identity in Bitwarden item '{item}' could not be parsed by age-keygen"
-                ),
-                None,
-            );
-            return;
-        }
     };
-    if got != recipient {
-        let _ = fs::remove_file(&tmp_path);
-        uerr.print_warn_stderr(
-            &format!(
-                "age identity in Bitwarden item '{item}' is for {got}, expected {recipient}"
-            ),
-            None,
-        );
-        return;
+    if file.write_all(&bytes).is_ok() {
+        drop(file);
+        let _ = Command::new(reconcile_bin)
+            .args(["--trigger", "sync", "--domain", "secrets", "--config"])
+            .arg(&cfg_path)
+            .env("DOTFILES_SYNC_KEYLESS", "1")
+            .status();
     }
-
-    let install_res = install_staged_key_no_clobber(&tmp_path, &key_path);
-    let _ = fs::remove_file(&tmp_path);
-    match install_res {
-        Ok(true) => {
-            sync_parent_dir(parent, uerr);
-            uerr.print_note_stderr("age identity fetched from Bitwarden", None);
-        }
-        Ok(false) => {
-            // Another process concurrently provisioned a valid key; keep it intact.
-        }
-        Err(err) => {
-            uerr.print_warn_stderr("failed to install age identity", Some(&err.to_string()));
-        }
-    }
+    let _ = fs::remove_dir_all(&cfg_dir);
 }
 
 pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
@@ -698,12 +410,23 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
     }
 
     // Pre-apply secrets pass: if the host selects both `secrets` and `vault`,
-    // `ageRecipient` is configured, and `key.txt` is absent/empty, attempt an
-    // unlocked Bitwarden fetch before `chezmoi apply` so encrypted targets
-    // converge in a single pass.
+    // `ageRecipient` is configured, `key.txt` is absent/empty, and the deployed
+    // `dotfiles-reconcile` helper exists, delegate key fetch to its single-owner
+    // `secrets` domain using fresh ChezmoiData (so rotated recipients or newly
+    // enabled vault bundles never validate against a stale reconcile.json) and
+    // `DOTFILES_SYNC_KEYLESS=1` (so interrupted applies leave the ledger Pending
+    // rather than publishing a premature Ready state).
     let home = home_dir();
-    if let Some(ref data) = chezmoi_data {
-        try_fetch_age_identity_pre_apply(data, &home, &uerr);
+    let reconcile_bin = home.join(".local/libexec/dotfiles/dotfiles-reconcile");
+    if let Some(ref data) = chezmoi_data
+        && let Some(machine) = data.machines.get(&data.machine)
+        && machine.bundles.iter().any(|b| b == "secrets")
+        && machine.bundles.iter().any(|b| b == "vault")
+        && !data.secrets.age_recipient.trim().is_empty()
+        && resolve_age_key_path(data, &home).is_some_and(|p| !is_nonempty_regular_key(&p))
+        && reconcile_bin.is_file()
+    {
+        run_pre_apply_secrets_reconcile(data, &machine.bundles, &home, &reconcile_bin);
     }
     let key_present_before_apply = match chezmoi_data.as_ref() {
         Some(data) => resolve_age_key_path(data, &home).is_some_and(|p| is_nonempty_regular_key(&p)),
@@ -741,7 +464,6 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         return Ok(verify_status.code().unwrap_or(1));
     }
 
-    let reconcile_bin = home.join(".local/libexec/dotfiles/dotfiles-reconcile");
     let reconcile_exit_code = if reconcile_bin.is_file() {
         let mut rec_cmd = Command::new(&reconcile_bin);
         rec_cmd.args(["--trigger", "sync"]);
@@ -806,60 +528,6 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
     Ok(summary.exit_code)
 }
 
-#[derive(serde::Deserialize)]
-struct RawSyncDomainState {
-    #[serde(default)]
-    domains: BTreeMap<String, ReconcileDomainSummary>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ReconcileLedger {
-    Missing,
-    Loaded(BTreeMap<String, ReconcileDomainSummary>),
-    Corrupt(String),
-}
-
-fn load_reconcile_ledger(state_dir: &Path) -> ReconcileLedger {
-    let path = state_dir.join("reconcile-state.json");
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return ReconcileLedger::Missing,
-        Err(e) => return ReconcileLedger::Corrupt(format!("cannot stat {}: {e}", path.display())),
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return ReconcileLedger::Corrupt(format!("refusing symlink at {}", path.display()));
-        }
-        Ok(meta) if !meta.is_file() => {
-            return ReconcileLedger::Corrupt(format!("not a regular file: {}", path.display()));
-        }
-        Ok(_) => {}
-    }
-    let raw = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) => return ReconcileLedger::Corrupt(format!("cannot read {}: {e}", path.display())),
-    };
-    let val: serde_json::Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(e) => {
-            return ReconcileLedger::Corrupt(format!("invalid JSON in {}: {e}", path.display()));
-        }
-    };
-    let Some(obj) = val.as_object() else {
-        return ReconcileLedger::Corrupt(format!("expected JSON object in {}", path.display()));
-    };
-    let Some(domains_val) = obj.get("domains") else {
-        return ReconcileLedger::Corrupt(format!("missing 'domains' object in {}", path.display()));
-    };
-    if !domains_val.is_object() {
-        return ReconcileLedger::Corrupt(format!(
-            "expected 'domains' object in {}",
-            path.display()
-        ));
-    }
-    match serde_json::from_value::<RawSyncDomainState>(val) {
-        Ok(parsed) => ReconcileLedger::Loaded(parsed.domains),
-        Err(e) => ReconcileLedger::Corrupt(format!("malformed state in {}: {e}", path.display())),
-    }
-}
-
 fn has_upgrade_pending_marker(state_dir: &Path) -> bool {
     let marker = state_dir.join("upgrade-pending.json");
     marker.exists() || fs::symlink_metadata(&marker).is_ok()
@@ -875,14 +543,8 @@ enum SystemSyncOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SyncAreaLine {
-    severity: &'static str,
-    text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct SyncFinalSummary {
-    lines: Vec<SyncAreaLine>,
+    lines: Vec<SetupDetailLine>,
     converged: bool,
     headline: String,
     detail: String,
@@ -906,88 +568,17 @@ fn build_sync_summary(
 
     match ledger {
         ReconcileLedger::Loaded(domains) => {
-            for (name, dom) in ordered_domain_entries(domains) {
-                let state = project_domain_state(dom);
-                let label = domain_display_name(name);
-                let hint = dom
-                    .retry_hint
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|h| !h.is_empty())
-                    .map(|h| format!(" — {h}"))
-                    .unwrap_or_default();
-                match state {
-                    SetupState::Failed => {
-                        failed_count += 1;
-                        let detail = if dom.summary.is_empty() {
-                            "failed"
-                        } else {
-                            dom.summary.as_str()
-                        };
-                        lines.push(SyncAreaLine {
-                            severity: "error",
-                            text: format!("Failed · {label}: {detail}{hint}"),
-                        });
-                        let (dom_issues, more) = unique_domain_issues(dom, 5);
-                        for iss in dom_issues {
-                            lines.push(SyncAreaLine {
-                                severity: "error",
-                                text: format!("  {iss}"),
-                            });
-                        }
-                        if more > 0 {
-                            lines.push(SyncAreaLine {
-                                severity: "dim",
-                                text: format!("  ... ({more} more)"),
-                            });
-                        }
-                    }
-                    SetupState::Pending => {
-                        pending_count += 1;
-                        if name == "system" {
-                            system_already_pending = true;
-                        }
-                        let detail = if dom.summary.is_empty() {
-                            "awaiting prerequisite"
-                        } else {
-                            dom.summary.as_str()
-                        };
-                        lines.push(SyncAreaLine {
-                            severity: "warn",
-                            text: format!("Pending · {label}: {detail}{hint}"),
-                        });
-                        let (dom_issues, more) = unique_domain_issues(dom, 5);
-                        for iss in dom_issues {
-                            lines.push(SyncAreaLine {
-                                severity: "warn",
-                                text: format!("  {iss}"),
-                            });
-                        }
-                        if more > 0 {
-                            lines.push(SyncAreaLine {
-                                severity: "dim",
-                                text: format!("  ... ({more} more)"),
-                            });
-                        }
-                    }
-                    SetupState::Unsupported => {
-                        let detail = if dom.summary.is_empty() {
-                            dom.reason.as_deref().unwrap_or("not supported on this host")
-                        } else {
-                            dom.summary.as_str()
-                        };
-                        lines.push(SyncAreaLine {
-                            severity: "dim",
-                            text: format!("Unsupported · {label}: {detail}"),
-                        });
-                    }
-                    SetupState::Ready | SetupState::NotSelected => {}
-                }
-            }
+            let domain_summary = format_setup_domain_lines(domains);
+            lines.extend(domain_summary.lines);
+            failed_count = domain_summary.failed_count;
+            pending_count = domain_summary.pending_count;
+            system_already_pending = domains
+                .get("system")
+                .is_some_and(|d| project_domain_state(d) == SetupState::Pending);
         }
         ReconcileLedger::Corrupt(err) => {
             ledger_corrupt = true;
-            lines.push(SyncAreaLine {
+            lines.push(SetupDetailLine {
                 severity: "warn",
                 text: format!(
                     "Warning · setup state ledger unreadable ({err}) — run `dotfiles doctor`"
@@ -999,7 +590,7 @@ fn build_sync_summary(
 
     if upgrade_pending {
         pending_count += 1;
-        lines.push(SyncAreaLine {
+        lines.push(SetupDetailLine {
             severity: "warn",
             text: "Pending · Upgrade recovery: run `dotfiles upgrade --recover`".to_string(),
         });
@@ -1008,7 +599,7 @@ fn build_sync_summary(
     match system_outcome {
         SystemSyncOutcome::SkippedPending if !system_already_pending => {
             pending_count += 1;
-            lines.push(SyncAreaLine {
+            lines.push(SetupDetailLine {
                 severity: "warn",
                 text: "Pending · System (/): / changes skipped — run `dotfiles sync` interactively"
                     .to_string(),
@@ -1016,7 +607,7 @@ fn build_sync_summary(
         }
         SystemSyncOutcome::StillPending if !system_already_pending => {
             pending_count += 1;
-            lines.push(SyncAreaLine {
+            lines.push(SetupDetailLine {
                 severity: "warn",
                 text: "Pending · System (/): / items still pending — run `dotfiles doctor`"
                     .to_string(),
@@ -1267,6 +858,8 @@ pub fn cmd_complete(kind: &str) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ReconcileDomainSummary;
+    use std::collections::BTreeMap;
 
     fn dom(status: &str, summary: &str, reason: Option<&str>, hint: Option<&str>) -> ReconcileDomainSummary {
         ReconcileDomainSummary {
@@ -1533,297 +1126,6 @@ mod tests {
         assert_eq!(fallback.exit_code, 0);
         assert_eq!(fallback.headline, "~ verified · 1 pending");
         assert!(fallback.lines[0].text.contains("Pending · System (/)"));
-    }
-
-    fn write_stub_exe(path: &Path, body: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, body).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    fn test_vault_data(bundles: &[&str], recipient: &str) -> ChezmoiData {
-        use crate::model::{MachineSpec, SecretsConfig};
-        let mut machines = BTreeMap::new();
-        machines.insert(
-            "test-host".to_string(),
-            MachineSpec {
-                bundles: bundles.iter().map(|s| (*s).to_string()).collect(),
-                ..Default::default()
-            },
-        );
-        ChezmoiData {
-            machine: "test-host".to_string(),
-            machines,
-            secrets: SecretsConfig {
-                age_recipient: recipient.to_string(),
-                age_identity: ".config/chezmoi/key.txt".to_string(),
-                bitwarden_item: "chezmoi age identity".to_string(),
-                bitwarden_field: String::new(),
-            },
-            ..Default::default()
-        }
-    }
-
-    fn unique_test_home(tag: &str) -> PathBuf {
-        let dir = env::temp_dir().join(format!(
-            "dotfiles-preapply-{tag}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn pre_apply_age_fetch_installs_0600_verified_key_when_rbw_unlocked() {
-        let home = unique_test_home("unlocked");
-        let recipient = "age1testrecipient0000000000000000000000000000000000000000000";
-        let mut data = test_vault_data(&["core", "secrets", "vault"], recipient);
-        data.secrets.bitwarden_field = "private_key".to_string();
-
-        let rbw_args_log = home.join("rbw-args.log");
-        write_stub_exe(
-            &home.join(".local/bin/rbw"),
-            &format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"unlocked\" ]; then exit 0; fi\nif [ \"$1\" = \"get\" ]; then printf 'AGE-SECRET-KEY-1TESTUNLOCKEDKEY\\n'; exit 0; fi\nexit 1\n",
-                rbw_args_log.display()
-            ),
-        );
-        write_stub_exe(
-            &home.join(".local/bin/age-keygen"),
-            &format!(
-                "#!/bin/sh\nif [ \"$1\" = \"-y\" ] && grep -q '^AGE-SECRET-KEY-1TESTUNLOCKEDKEY$' \"$2\"; then\n  printf '{recipient}\\n'\n  exit 0\nfi\nexit 1\n"
-            ),
-        );
-
-        // Pre-create a 0-byte key.txt to also verify empty files are replaced atomically.
-        let key_path = home.join(".config/chezmoi/key.txt");
-        fs::create_dir_all(key_path.parent().unwrap()).unwrap();
-        fs::write(&key_path, "").unwrap();
-
-        let uerr = Ui::stderr();
-        try_fetch_age_identity_pre_apply_in(&data, &home, &uerr, None, Some(OsStr::new("")));
-
-        assert!(key_path.is_file());
-        assert_eq!(
-            fs::read_to_string(&key_path).unwrap(),
-            "AGE-SECRET-KEY-1TESTUNLOCKEDKEY\n"
-        );
-        assert_eq!(
-            fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::metadata(key_path.parent().unwrap())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-        let logged = fs::read_to_string(&rbw_args_log).unwrap();
-        assert!(logged.contains("unlocked\n"), "{logged}");
-        assert!(
-            logged.contains("get --field private_key chezmoi age identity\n"),
-            "{logged}"
-        );
-
-        let _ = fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn pre_apply_age_fetch_is_noop_when_rbw_locked() {
-        let home = unique_test_home("locked");
-        let data = test_vault_data(
-            &["secrets", "vault"],
-            "age1testrecipient0000000000000000000000000000000000000000000",
-        );
-        let get_called = home.join("rbw-get-called");
-        write_stub_exe(
-            &home.join(".local/bin/rbw"),
-            &format!(
-                "#!/bin/sh\nif [ \"$1\" = \"unlocked\" ]; then exit 1; fi\ntouch '{}'\nexit 0\n",
-                get_called.display()
-            ),
-        );
-
-        let uerr = Ui::stderr();
-        try_fetch_age_identity_pre_apply_in(&data, &home, &uerr, None, Some(OsStr::new("")));
-
-        assert!(!home.join(".config/chezmoi/key.txt").exists());
-        assert!(!get_called.exists());
-        let _ = fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn pre_apply_age_fetch_rejects_recipient_mismatch_and_cleans_temp_file() {
-        let home = unique_test_home("mismatch");
-        let data = test_vault_data(
-            &["secrets", "vault"],
-            "age1expectedrecipient000000000000000000000000000000000000000",
-        );
-        write_stub_exe(
-            &home.join(".local/bin/rbw"),
-            "#!/bin/sh\nif [ \"$1\" = \"unlocked\" ]; then exit 0; fi\nprintf 'AGE-SECRET-KEY-1WRONGKEY\\n'\n",
-        );
-        write_stub_exe(
-            &home.join(".local/bin/age-keygen"),
-            "#!/bin/sh\nprintf 'age1differentrecipient00000000000000000000000000000000000000\\n'\n",
-        );
-
-        let uerr = Ui::stderr();
-        try_fetch_age_identity_pre_apply_in(&data, &home, &uerr, None, Some(OsStr::new("")));
-
-        let parent = home.join(".config/chezmoi");
-        assert!(!parent.join("key.txt").exists());
-        let leftovers: Vec<_> = fs::read_dir(&parent)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "temp file leaked after recipient mismatch: {leftovers:?}"
-        );
-        let _ = fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn pre_apply_age_fetch_refuses_symlinked_target_and_skips_non_vault_hosts() {
-        use std::os::unix::fs::symlink;
-
-        // 1. Symlinked key.txt target must be refused without touching victim or invoking rbw.
-        let sym_home = unique_test_home("symlink");
-        let data = test_vault_data(
-            &["secrets", "vault"],
-            "age1expectedrecipient000000000000000000000000000000000000000",
-        );
-        let rbw_ran = sym_home.join("rbw-ran");
-        write_stub_exe(
-            &sym_home.join(".local/bin/rbw"),
-            &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", rbw_ran.display()),
-        );
-        let victim = sym_home.join("victim.txt");
-        fs::write(&victim, "SAFE\n").unwrap();
-        let key_path = sym_home.join(".config/chezmoi/key.txt");
-        fs::create_dir_all(key_path.parent().unwrap()).unwrap();
-        symlink(&victim, &key_path).unwrap();
-
-        let uerr = Ui::stderr();
-        try_fetch_age_identity_pre_apply_in(&data, &sym_home, &uerr, None, Some(OsStr::new("")));
-
-        assert!(!rbw_ran.exists(), "rbw must not be invoked for symlinked key.txt");
-        assert_eq!(fs::read_to_string(&victim).unwrap(), "SAFE\n");
-        let _ = fs::remove_dir_all(&sym_home);
-
-        // 2. Non-vault host (`secrets` without `vault`) must never invoke rbw.
-        let non_vault_home = unique_test_home("nonvault");
-        let non_vault_data = test_vault_data(
-            &["core", "secrets"],
-            "age1expectedrecipient000000000000000000000000000000000000000",
-        );
-        let non_vault_ran = non_vault_home.join("rbw-ran");
-        write_stub_exe(
-            &non_vault_home.join(".local/bin/rbw"),
-            &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", non_vault_ran.display()),
-        );
-
-        try_fetch_age_identity_pre_apply_in(
-            &non_vault_data,
-            &non_vault_home,
-            &uerr,
-            None,
-            Some(OsStr::new("")),
-        );
-
-        assert!(
-            !non_vault_ran.exists(),
-            "non-vault host must never invoke rbw"
-        );
-        assert!(!non_vault_home.join(".config/chezmoi/key.txt").exists());
-        let _ = fs::remove_dir_all(&non_vault_home);
-    }
-
-    #[test]
-    fn pre_apply_age_fetch_fails_closed_when_age_keygen_missing() {
-        let home = unique_test_home("no-keygen");
-        let data = test_vault_data(
-            &["secrets", "vault"],
-            "age1expectedrecipient000000000000000000000000000000000000000",
-        );
-        let get_called = home.join("rbw-get-called");
-        write_stub_exe(
-            &home.join(".local/bin/rbw"),
-            &format!(
-                "#!/bin/sh\nif [ \"$1\" = \"unlocked\" ]; then exit 0; fi\ntouch '{}'\nprintf 'AGE-SECRET-KEY-1UNVERIFIED\\n'\n",
-                get_called.display()
-            ),
-        );
-
-        let uerr = Ui::stderr();
-        try_fetch_age_identity_pre_apply_in(&data, &home, &uerr, None, Some(OsStr::new("")));
-
-        assert!(
-            !home.join(".config/chezmoi/key.txt").exists(),
-            "must refuse installing unverified key when age-keygen is absent"
-        );
-        assert!(
-            !get_called.exists(),
-            "should fail closed before even reading secret when age-keygen is absent"
-        );
-        let _ = fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn pre_apply_age_fetch_no_clobber_preserves_concurrent_key() {
-        let home = unique_test_home("noclobber");
-        let recipient = "age1testrecipient0000000000000000000000000000000000000000000";
-        let data = test_vault_data(&["secrets", "vault"], recipient);
-        let key_path = home.join(".config/chezmoi/key.txt");
-
-        write_stub_exe(
-            &home.join(".local/bin/rbw"),
-            "#!/bin/sh\nif [ \"$1\" = \"unlocked\" ]; then exit 0; fi\nprintf 'AGE-SECRET-KEY-1FROMRBW\\n'\n",
-        );
-        // Simulate a concurrent process installing key.txt while age-keygen is verifying the staged temp file.
-        write_stub_exe(
-            &home.join(".local/bin/age-keygen"),
-            &format!(
-                "#!/bin/sh\nprintf 'AGE-SECRET-KEY-1CONCURRENT\\n' > '{}'\nchmod 600 '{}'\nprintf '{recipient}\\n'\n",
-                key_path.display(),
-                key_path.display()
-            ),
-        );
-
-        let uerr = Ui::stderr();
-        try_fetch_age_identity_pre_apply_in(&data, &home, &uerr, None, Some(OsStr::new("")));
-
-        assert_eq!(
-            fs::read_to_string(&key_path).unwrap(),
-            "AGE-SECRET-KEY-1CONCURRENT\n",
-            "concurrently provisioned key must not be overwritten"
-        );
-        let parent_entries: Vec<_> = fs::read_dir(key_path.parent().unwrap())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name())
-            .collect();
-        assert_eq!(parent_entries, vec![OsStr::new("key.txt")]);
-
-        // Also directly exercise hard_link AlreadyExists path when key_path already exists.
-        let staged = key_path.parent().unwrap().join(".staged.tmp");
-        fs::write(&staged, "AGE-SECRET-KEY-1STAGED\n").unwrap();
-        let installed = install_staged_key_no_clobber(&staged, &key_path).unwrap();
-        let _ = fs::remove_file(&staged);
-        assert!(!installed);
-        assert_eq!(
-            fs::read_to_string(&key_path).unwrap(),
-            "AGE-SECRET-KEY-1CONCURRENT\n"
-        );
-
-        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

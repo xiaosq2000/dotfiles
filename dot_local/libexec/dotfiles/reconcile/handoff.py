@@ -11,15 +11,9 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from .common import DomainOutcome, ReconcileContext, resolve_tool
+from .common import DomainOutcome, ReconcileContext, resolve_tool, run_cmd
 
 COMPANION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
-COMPANION_DIR_COMPONENTS: tuple[tuple[str, str], ...] = (
-    (".local", ".local"),
-    ("libexec", ".local/libexec"),
-    ("dotfiles", ".local/libexec/dotfiles"),
-    ("reconcile.d", ".local/libexec/dotfiles/reconcile.d"),
-)
 
 
 class RemovalIntent(str, Enum):
@@ -41,13 +35,7 @@ class HandoffDecision:
 
 
 def _under_any(path: Path, roots: tuple[Path, ...]) -> bool:
-    for root in roots:
-        try:
-            if path.is_relative_to(root):
-                return True
-        except ValueError:
-            continue
-    return False
+    return any(path.is_relative_to(root) for root in roots)
 
 
 def verify_apt_replacement(
@@ -62,15 +50,11 @@ def verify_apt_replacement(
     """Verify live dpkg installation status and consumer-facing replacement files."""
     if not package:
         return False, "missing package name"
+    eff_env = os.environ if env is None else env
     if forbidden_roots is None:
-        raw_home = (env.get("HOME") if env is not None else os.environ.get("HOME")) or ""
-        home_dir = Path(raw_home) if raw_home else Path.home()
-        raw_xdg_data = (env.get("XDG_DATA_HOME") if env is not None else os.environ.get("XDG_DATA_HOME")) or ""
-        xdg_data = Path(raw_xdg_data) if raw_xdg_data else (home_dir / ".local/share")
-        effective_forbidden: tuple[Path, ...] = (
-            home_dir / ".local/opt/dotfiles",
-            xdg_data / "fonts/dotfiles",
-        )
+        home_dir = Path(eff_env.get("HOME") or "") if eff_env.get("HOME") else Path.home()
+        xdg_data = Path(eff_env["XDG_DATA_HOME"]) if eff_env.get("XDG_DATA_HOME") else (home_dir / ".local/share")
+        effective_forbidden: tuple[Path, ...] = (home_dir / ".local/opt/dotfiles", xdg_data / "fonts/dotfiles")
     else:
         effective_forbidden = forbidden_roots
     try:
@@ -78,34 +62,18 @@ def verify_apt_replacement(
     except OSError as exc:
         return False, f"cannot resolve forbidden root: {exc}"
 
-    access_mode = os.X_OK if executable else os.R_OK
-    if not probe_path.is_file() or not os.access(probe_path, access_mode):
-        return False, f"missing replacement path {probe_path}"
-    try:
-        if _under_any(probe_path.resolve(), resolved_forbidden):
-            return False, f"replacement path {probe_path} resolves inside forbidden root"
-    except OSError as exc:
-        return False, f"cannot resolve replacement path {probe_path}: {exc}"
-
-    for extra in extra_paths:
-        if not extra.is_file() or not os.access(extra, os.R_OK):
-            return False, f"missing replacement path {extra}"
+    checks = [(probe_path, os.X_OK if executable else os.R_OK), *((p, os.R_OK) for p in extra_paths)]
+    for target, access_mode in checks:
+        if not target.is_file() or not os.access(target, access_mode):
+            return False, f"missing replacement path {target}"
         try:
-            if _under_any(extra.resolve(), resolved_forbidden):
-                return False, f"replacement path {extra} resolves inside forbidden root"
+            if _under_any(target.resolve(), resolved_forbidden):
+                return False, f"replacement path {target} resolves inside forbidden root"
         except OSError as exc:
-            return False, f"cannot resolve replacement path {extra}: {exc}"
+            return False, f"cannot resolve replacement path {target}: {exc}"
 
     try:
-        status = subprocess.run(
-            ["dpkg-query", "-W", "-f=${db:Status-Status}", package],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
+        status = run_cmd(["dpkg-query", "-W", "-f=${db:Status-Status}", package], env=dict(eff_env), timeout=10)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, f"dpkg-query failed: {exc}"
     pkg_status = (status.stdout or "").strip()
@@ -126,15 +94,12 @@ def verify_independent_replacement(
             return False
         resolved_forbidden = tuple(r.resolve() for r in forbidden_roots)
         resolved_allowed = tuple(r.resolve() for r in allowed_roots)
-        parent_resolved = candidate.parent.resolve()
-        if _under_any(parent_resolved, resolved_forbidden) and not _under_any(
-            parent_resolved, resolved_allowed
-        ):
-            return False
-        target = candidate.resolve()
+        return not any(
+            _under_any(p, resolved_forbidden) and not _under_any(p, resolved_allowed)
+            for p in (candidate.parent.resolve(), candidate.resolve())
+        )
     except OSError:
         return False
-    return not (_under_any(target, resolved_forbidden) and not _under_any(target, resolved_allowed))
 
 
 def verify_mise_replacement(
@@ -153,16 +118,7 @@ def verify_mise_replacement(
     if not mise_bin:
         return False
     try:
-        res = subprocess.run(
-            [mise_bin, "which", bin_name],
-            env=env,
-            cwd=str(home),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
+        res = run_cmd([mise_bin, "which", bin_name], env=env, cwd=home, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return False
     resolved_raw = (res.stdout or "").strip()
@@ -171,11 +127,7 @@ def verify_mise_replacement(
     resolved_path = Path(resolved_raw)
     if not resolved_path.is_absolute():
         resolved_path = home / resolved_path
-    return verify_independent_replacement(
-        resolved_path,
-        forbidden_roots,
-        allowed_roots=allowed_roots,
-    )
+    return verify_independent_replacement(resolved_path, forbidden_roots, allowed_roots=allowed_roots)
 
 
 def evaluate_service_handoff(
@@ -188,289 +140,23 @@ def evaluate_service_handoff(
     """Determine whether built-in user-services may retire a systemd user unit."""
     del unit_name
     if companion_owner:
-        return HandoffDecision(
-            allowed=False,
-            intent=RemovalIntent.TRANSFER,
-            reason="companion_owned",
-            detail=companion_owner,
-        )
+        return HandoffDecision(False, RemovalIntent.TRANSFER, "companion_owned", companion_owner)
     if not selected and previously_managed:
-        return HandoffDecision(
-            allowed=True,
-            intent=RemovalIntent.DESELECT,
-            reason="deselected",
-        )
-    return HandoffDecision(
-        allowed=False,
-        intent=RemovalIntent.DESELECT,
-        reason="not_retirable",
-    )
+        return HandoffDecision(True, RemovalIntent.DESELECT, "deselected")
+    return HandoffDecision(False, RemovalIntent.DESELECT, "not_retirable")
 
 
-def parse_companion_ownership(raw: Any) -> tuple[dict[str, str], list[str]]:
-    """Validate declared companions and return ({unit_name: companion_id}, validation_errors)."""
+def _parse_companions(raw: Any) -> tuple[list[str], dict[str, list[str]], list[str], dict[str, str]]:
+    """Single strict parser for reconcile.json `companions` entries."""
     if raw is None:
-        return {}, []
+        return [], {}, [], {}
     if not isinstance(raw, list):
-        return {}, [f"invalid companions config (expected list, got {type(raw).__name__})"]
-
-    owned: dict[str, str] = {}
-    errors: list[str] = []
-    seen_ids: set[str] = set()
-    seen_resources: dict[str, str] = {}
-
-    for idx, entry in enumerate(raw):
-        if not isinstance(entry, dict):
-            errors.append(f"companions[{idx}] must be an object")
-            continue
-        cid = entry.get("id")
-        if not isinstance(cid, str) or not COMPANION_ID_RE.fullmatch(cid):
-            errors.append(f"companions[{idx}] has invalid id {cid!r}")
-            continue
-        if cid in seen_ids:
-            errors.append(f"duplicate companion id '{cid}'")
-        else:
-            seen_ids.add(cid)
-
-        if "required" in entry and not isinstance(entry["required"], bool):
-            errors.append(f"companion '{cid}' field 'required' must be a boolean")
-
-        owns = entry.get("owns", [])
-        if not isinstance(owns, list) or not all(
-            isinstance(r, str) and bool(r) and r == r.strip() for r in owns
-        ):
-            errors.append(
-                f"companion '{cid}' field 'owns' must be a list of non-empty trimmed strings"
-            )
-            continue
-
-        for res in owns:
-            prev_owner = seen_resources.get(res)
-            if prev_owner is not None:
-                if prev_owner == cid:
-                    errors.append(f"companion '{cid}' lists duplicate resource '{res}'")
-                else:
-                    errors.append(
-                        f"resource '{res}' is claimed by multiple companions ('{prev_owner}' and '{cid}')"
-                    )
-            else:
-                seen_resources[res] = cid
-            if res.startswith("service:"):
-                unit = res.removeprefix("service:").strip()
-                if unit:
-                    owned.setdefault(unit, cid)
-
-    return owned, errors
-
-
-def companion_owned_services(config: dict[str, Any]) -> dict[str, str]:
-    """Return {unit_name: companion_id} for all valid declared companion service claims."""
-    owned, _errors = parse_companion_ownership(config.get("companions"))
-    return owned
-
-
-def _validate_trusted_dir(
-    path: Path,
-    label: str,
-    euid: int,
-    domain: str,
-    companion_id: str,
-    *,
-    missing_is_error: bool = False,
-) -> DomainOutcome | None:
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        if missing_is_error:
-            msg = f"{label} directory does not exist"
-            return DomainOutcome(
-                domain,
-                status="error",
-                summary=msg,
-                reason="unsafe_companion_path",
-                retry_hint=f"Fix {label} and run `dotfiles sync`",
-                issues=[msg],
-            )
-        return DomainOutcome(
-            domain,
-            status="deferred",
-            summary=f"companion '{companion_id}' not installed",
-            reason="companion_not_installed",
-            retry_hint=f"Install companion '{companion_id}' and run `dotfiles sync`",
-        )
-    except OSError as exc:
-        msg = f"cannot stat {label}: {exc}"
-        return DomainOutcome(
-            domain,
-            status="error",
-            summary=msg,
-            reason="unsafe_companion_path",
-            retry_hint=f"Fix permissions/ownership on {label} and run `dotfiles sync`",
-            issues=[msg],
-        )
-    if stat.S_ISLNK(st.st_mode):
-        msg = f"{label} must not be a symlink"
-        return DomainOutcome(
-            domain,
-            status="error",
-            summary=msg,
-            reason="unsafe_companion_path",
-            retry_hint=f"Replace symlink at {label} with a directory and run `dotfiles sync`",
-            issues=[msg],
-        )
-    if not stat.S_ISDIR(st.st_mode):
-        msg = f"{label} is not a directory"
-        return DomainOutcome(
-            domain,
-            status="error",
-            summary=msg,
-            reason="unsafe_companion_path",
-            retry_hint=f"Fix {label} and run `dotfiles sync`",
-            issues=[msg],
-        )
-    if st.st_uid not in (euid, 0):
-        msg = f"{label} has untrusted owner uid {st.st_uid}"
-        return DomainOutcome(
-            domain,
-            status="error",
-            summary=msg,
-            reason="unsafe_companion_path",
-            retry_hint=f"Fix ownership on {label} and run `dotfiles sync`",
-            issues=[msg],
-        )
-    mode = st.st_mode & 0o7777
-    if mode & 0o022:
-        msg = f"{label} is group/world-writable (mode 0o{mode:04o})"
-        return DomainOutcome(
-            domain,
-            status="error",
-            summary=msg,
-            reason="unsafe_companion_path",
-            retry_hint=f"Run `chmod go-w {path}` and retry `dotfiles sync`",
-            issues=[msg],
-        )
-    return None
-
-
-def inspect_companion_path(home: Path, companion_id: str) -> DomainOutcome:
-    """Inspect $HOME down through ~/.local/libexec/dotfiles/reconcile.d/<id> without executing it."""
-    domain = f"companion:{companion_id}"
-    euid = os.geteuid()
-    cur = home
-    home_err = _validate_trusted_dir(cur, "home", euid, domain, companion_id, missing_is_error=True)
-    if home_err is not None:
-        return home_err
-    for comp, label in COMPANION_DIR_COMPONENTS:
-        cur = cur / comp
-        dir_err = _validate_trusted_dir(cur, label, euid, domain, companion_id)
-        if dir_err is not None:
-            return dir_err
-
-    candidate = cur / companion_id
-    cand_label = f".local/libexec/dotfiles/reconcile.d/{companion_id}"
-    try:
-        st = os.lstat(candidate)
-    except FileNotFoundError:
-        return DomainOutcome(
-            domain,
-            status="deferred",
-            summary=f"companion '{companion_id}' not installed",
-            reason="companion_not_installed",
-            retry_hint=f"Install companion '{companion_id}' and run `dotfiles sync`",
-        )
-    except OSError as exc:
-        msg = f"cannot stat {cand_label}: {exc}"
-        return DomainOutcome(
-            domain,
-            status="error",
-            summary=msg,
-            reason="unsafe_companion_path",
-            retry_hint=f"Fix permissions/ownership on {cand_label} and run `dotfiles sync`",
-            issues=[msg],
-        )
-    if stat.S_ISLNK(st.st_mode):
-        msg = f"{cand_label} must not be a symlink"
-        return DomainOutcome(
-            domain,
-            status="error",
-            summary=msg,
-            reason="unsafe_companion_path",
-            retry_hint=f"Install a regular executable file at {cand_label} and run `dotfiles sync`",
-            issues=[msg],
-        )
-    if not stat.S_ISREG(st.st_mode):
-        msg = f"{cand_label} is not a regular file"
-        return DomainOutcome(
-            domain,
-            status="error",
-            summary=msg,
-            reason="unsafe_companion_path",
-            retry_hint=f"Install a regular executable file at {cand_label} and run `dotfiles sync`",
-            issues=[msg],
-        )
-    if st.st_uid not in (euid, 0):
-        msg = f"{cand_label} has untrusted owner uid {st.st_uid}"
-        return DomainOutcome(
-            domain,
-            status="error",
-            summary=msg,
-            reason="unsafe_companion_path",
-            retry_hint=f"Fix ownership on {cand_label} and run `dotfiles sync`",
-            issues=[msg],
-        )
-    mode = st.st_mode & 0o7777
-    if mode & 0o022:
-        msg = f"{cand_label} is group/world-writable (mode 0o{mode:04o})"
-        return DomainOutcome(
-            domain,
-            status="error",
-            summary=msg,
-            reason="unsafe_companion_path",
-            retry_hint=f"Run `chmod go-w {candidate}` and retry `dotfiles sync`",
-            issues=[msg],
-        )
-    if not os.access(candidate, os.X_OK):
-        msg = f"{cand_label} is not executable"
-        return DomainOutcome(
-            domain,
-            status="error",
-            summary=msg,
-            reason="unsafe_companion_path",
-            retry_hint=f"Run `chmod u+x {candidate}` and retry `dotfiles sync`",
-            issues=[msg],
-        )
-    return DomainOutcome(
-        domain,
-        status="ok",
-        summary=f"companion '{companion_id}' installed",
-        reason="companion_present",
-    )
-
-
-def reconcile_companions(ctx: ReconcileContext) -> list[DomainOutcome]:
-    """Validate declared companions and inspect reconcile.d/<id> presence without executing."""
-    raw = ctx.config.get("companions")
-    if raw is None:
-        return []
-    if not isinstance(raw, list):
-        msg = f"invalid companions config (expected list, got {type(raw).__name__})"
-        ctx.warn(f"companions: {msg}")
-        return [
-            DomainOutcome(
-                "companions",
-                status="error",
-                summary=msg,
-                reason="invalid_companion_config",
-                retry_hint="Fix companions config in reconcile.json and run `dotfiles sync`",
-                issues=[msg],
-            )
-        ]
-    if not raw:
-        return []
+        return [], {}, [f"invalid companions config (expected list, got {type(raw).__name__})"], {}
 
     ordered_ids: list[str] = []
     id_errors: dict[str, list[str]] = {}
     global_errors: list[str] = []
+    owned: dict[str, str] = {}
     seen_resources: dict[str, str] = {}
 
     for idx, entry in enumerate(raw):
@@ -491,61 +177,105 @@ def reconcile_companions(ctx: ReconcileContext) -> list[DomainOutcome]:
             id_errors[cid].append(f"companion '{cid}' field 'required' must be a boolean")
 
         owns = entry.get("owns", [])
-        if not isinstance(owns, list) or not all(isinstance(r, str) and bool(r.strip()) for r in owns):
-            id_errors[cid].append(f"companion '{cid}' field 'owns' must be a list of non-empty strings")
+        if not isinstance(owns, list) or not all(isinstance(r, str) and bool(r) and r == r.strip() for r in owns):
+            id_errors[cid].append(f"companion '{cid}' field 'owns' must be a list of non-empty trimmed strings")
             continue
 
         for res in owns:
             prev_owner = seen_resources.get(res)
-            if prev_owner is not None:
-                if prev_owner == cid:
-                    id_errors[cid].append(f"companion '{cid}' lists duplicate resource '{res}'")
-                else:
-                    msg = f"resource '{res}' is claimed by multiple companions ('{prev_owner}' and '{cid}')"
-                    if msg not in id_errors[prev_owner]:
-                        id_errors[prev_owner].append(msg)
-                    id_errors[cid].append(msg)
+            if prev_owner == cid:
+                id_errors[cid].append(f"companion '{cid}' lists duplicate resource '{res}'")
+            elif prev_owner is not None:
+                msg = f"resource '{res}' is claimed by multiple companions ('{prev_owner}' and '{cid}')"
+                if msg not in id_errors[prev_owner]:
+                    id_errors[prev_owner].append(msg)
+                id_errors[cid].append(msg)
             else:
                 seen_resources[res] = cid
+            if res.startswith("service:") and (unit := res.removeprefix("service:").strip()):
+                owned.setdefault(unit, cid)
 
+    return ordered_ids, id_errors, global_errors, owned
+
+
+def parse_companion_ownership(raw: Any) -> tuple[dict[str, str], list[str]]:
+    """Validate declared companions and return ({unit_name: companion_id}, validation_errors)."""
+    ordered_ids, id_errors, global_errors, owned = _parse_companions(raw)
+    errors = list(dict.fromkeys([*global_errors, *(err for cid in ordered_ids for err in id_errors[cid])]))
+    return owned, errors
+
+
+def inspect_companion_path(home: Path, companion_id: str) -> DomainOutcome:
+    """Inspect reconcile.d and reconcile.d/<id> metadata without executing the companion."""
+    domain = f"companion:{companion_id}"
+    euid = os.geteuid()
+    reconcile_d = home / ".local/libexec/dotfiles/reconcile.d"
+    candidate = reconcile_d / companion_id
+    hint = f"Fix permissions/ownership on {candidate} and run `dotfiles sync`"
+
+    def _unsafe(msg: str) -> DomainOutcome:
+        return DomainOutcome(domain, status="error", summary=msg, reason="unsafe_companion_path", retry_hint=hint, issues=[msg])
+
+    for path, label, expect_dir in (
+        (reconcile_d, ".local/libexec/dotfiles/reconcile.d", True),
+        (candidate, f".local/libexec/dotfiles/reconcile.d/{companion_id}", False),
+    ):
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return DomainOutcome(
+                domain,
+                status="deferred",
+                summary=f"companion '{companion_id}' not installed",
+                reason="companion_not_installed",
+                retry_hint=f"Install companion '{companion_id}' and run `dotfiles sync`",
+            )
+        except OSError as exc:
+            return _unsafe(f"cannot stat {label}: {exc}")
+        if stat.S_ISLNK(st.st_mode):
+            return _unsafe(f"{label} must not be a symlink")
+        if expect_dir and not stat.S_ISDIR(st.st_mode):
+            return _unsafe(f"{label} is not a directory")
+        if not expect_dir and not stat.S_ISREG(st.st_mode):
+            return _unsafe(f"{label} is not a regular file")
+        if st.st_uid not in (euid, 0):
+            return _unsafe(f"{label} has untrusted owner uid {st.st_uid}")
+        if st.st_mode & 0o022:
+            return _unsafe(f"{label} is group/world-writable (mode 0o{st.st_mode & 0o7777:04o})")
+
+    if not os.access(candidate, os.X_OK):
+        return _unsafe(f".local/libexec/dotfiles/reconcile.d/{companion_id} is not executable")
+    return DomainOutcome(domain, status="ok", summary=f"companion '{companion_id}' installed", reason="companion_present")
+
+
+def _invalid_config_outcome(domain: str, errs: list[str], plural_label: str) -> DomainOutcome:
+    return DomainOutcome(
+        domain,
+        status="error",
+        summary=errs[0] if len(errs) == 1 else f"{len(errs)} {plural_label}",
+        reason="invalid_companion_config",
+        retry_hint="Fix companions config in reconcile.json and run `dotfiles sync`",
+        issues=errs,
+    )
+
+
+def reconcile_companions(ctx: ReconcileContext) -> list[DomainOutcome]:
+    """Validate declared companions and inspect reconcile.d/<id> presence without executing."""
+    ordered_ids, id_errors, global_errors, _owned = _parse_companions(ctx.config.get("companions"))
     outcomes: list[DomainOutcome] = []
     if global_errors:
         for err in global_errors:
             ctx.warn(f"companions: {err}")
-        outcomes.append(
-            DomainOutcome(
-                "companions",
-                status="error",
-                summary=(
-                    global_errors[0]
-                    if len(global_errors) == 1
-                    else f"{len(global_errors)} companion config error(s)"
-                ),
-                reason="invalid_companion_config",
-                retry_hint="Fix companions config in reconcile.json and run `dotfiles sync`",
-                issues=global_errors,
-            )
-        )
+        outcomes.append(_invalid_config_outcome("companions", global_errors, "companion config error(s)"))
 
     for cid in ordered_ids:
-        errs = id_errors[cid]
-        if errs:
+        if errs := id_errors[cid]:
             for err in errs:
                 ctx.warn(f"companion:{cid}: {err}")
-            outcomes.append(
-                DomainOutcome(
-                    f"companion:{cid}",
-                    status="error",
-                    summary=errs[0] if len(errs) == 1 else f"{len(errs)} config error(s)",
-                    reason="invalid_companion_config",
-                    retry_hint="Fix companions config in reconcile.json and run `dotfiles sync`",
-                    issues=errs,
-                )
-            )
+            outcomes.append(_invalid_config_outcome(f"companion:{cid}", errs, "config error(s)"))
             continue
         outcome = inspect_companion_path(ctx.home, cid)
         if outcome.status == "error":
             ctx.warn(f"{outcome.domain}: {outcome.summary}")
         outcomes.append(outcome)
-
     return outcomes
