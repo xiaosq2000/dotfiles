@@ -338,45 +338,6 @@ def merge_itemized_domain_entry(
     return outcome.to_state_entry()
 
 
-def parse_legacy_user_units_state(path: Path) -> dict[str, Any] | None:
-    """Migrate legacy ~/.local/state/dotfiles/user-units.state once."""
-    if not path.is_file() or path.is_symlink():
-        return None
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return None
-    tunnels: list[str] = []
-    vpns: list[str] = []
-    digests: dict[str, str] = {}
-    wg = alma = False
-    for raw in lines:
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        if k == "tunnel" and v:
-            tunnels.append(v)
-        elif k == "vpn" and v:
-            vpns.append(v)
-        elif k == "wg" and v == "1":
-            wg = True
-        elif k == "alma" and v == "1":
-            alma = True
-        else:
-            digests[k] = v
-    return {"tunnels": tunnels, "vpns": vpns, "wg": wg, "alma": alma, "digests": digests}
-
-
-def cleanup_legacy_markers(state_dir: Path) -> None:
-    """Remove superseded legacy state files once reconcile-state.json takes over."""
-    for name in ("user-units.state", "mise-pending", "zotero-pending", "zotero-deferred"):
-        p = state_dir / name
-        if (p.exists() or p.is_symlink()) and not (p.is_dir() and not p.is_symlink()):
-            with contextlib.suppress(OSError):
-                p.unlink()
-
-
 @contextlib.contextmanager
 def node_lock(env: dict[str, str], nonblocking: bool = False, *, _tmp_base: Path | None = None):
     """Acquire a deterministic per-UID node-local mutex (safe on shared NFS $HOME)."""

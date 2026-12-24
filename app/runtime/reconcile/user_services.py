@@ -19,7 +19,6 @@ from .common import (
     ReconcileContext,
     error_item_record,
     format_cmd_failure,
-    parse_legacy_user_units_state,
     resolve_tool,
     run_checked,
     run_cmd,
@@ -373,17 +372,6 @@ def _reconcile_templated_units(
 # --- Core built-in service handlers -------------------------------------------------------------
 
 
-def _reconcile_legacy(run: _ServiceRun, wants_to_remove: list[Path], units_to_remove: list[Path], issues: list[str]) -> None:
-    loaded_legacy = [u for u in run.loaded_units if u.startswith(("nat-traversal@", "nat-traversal-notify@"))]
-    if not (wants_to_remove or units_to_remove or loaded_legacy):
-        return
-    if not _systemctl_checked(run.ctx, run.systemctl, ["stop", "nat-traversal@*", "nat-traversal-notify@*"], "failed to stop legacy nat-traversal units", issues):
-        return
-    run_cmd([run.systemctl, "--user", "reset-failed", "nat-traversal@*", "nat-traversal-notify@*"], env=run.ctx.env, timeout=10)
-    for p in (*wants_to_remove, *units_to_remove):
-        _remove_file_or_link(p, False, run.actions)
-
-
 def _reconcile_refresh(run: _ServiceRun, changed: bool, issues: list[str]) -> None:
     if (
         changed
@@ -613,7 +601,6 @@ def reconcile_user_services(
 ) -> DomainOutcome:
     """Reconcile user systemd units, enablement links, WG drop-in, and Alma live version."""
     run_all = only is None
-    do_legacy = run_all
     do_refresh = run_all or "refresh" in only
     do_tunnels = run_all or "tunnels" in only
     do_vpns = run_all or "vpns" in only
@@ -622,11 +609,12 @@ def reconcile_user_services(
 
     prev_state = (prev_entry or {}).get("state")
     if not isinstance(prev_state, dict):
-        prev_state = parse_legacy_user_units_state(ctx.state_dir / "user-units.state") or {}
+        prev_state = {}
     raw_prev_items = prev_state.get("items")
     items: dict[str, dict[str, Any]] = (
         {str(k): dict(v) for k, v in raw_prev_items.items() if isinstance(v, dict)} if isinstance(raw_prev_items, dict) else {}
     )
+    items.pop("legacy", None)
     actions: list[str] = []
 
     def _err(
@@ -707,11 +695,6 @@ def reconcile_user_services(
             "alma-enabled": "1" if alma_enabled else "0",
         })
 
-    legacy_wg_cipher, legacy_ssh_cipher = str(digests.get("wg_topology") or ""), str(digests.get("ssh_config") or "")
-    wg_topo_migrated = bool(legacy_wg_cipher and prev_digests.get("wg-topology") == legacy_wg_cipher)
-    ssh_cfg_migrated = bool(legacy_ssh_cipher and prev_digests.get("ssh-config") == legacy_ssh_cipher)
-    wg_ssh_migrated = bool(legacy_ssh_cipher and prev_digests.get("wg-ssh-config") == legacy_ssh_cipher)
-
     user_unit_dir = ctx.xdg_config / "systemd/user"
     wants_dir = user_unit_dir / "default.target.wants"
 
@@ -732,7 +715,7 @@ def reconcile_user_services(
         do_tunnels and bool(tunnels) and not ssh_config_missing
         and (
             prev_digests.get("tunnel-unit") != expected_digests.get("tunnel-unit")
-            or (prev_digests.get("ssh-config") != expected_digests.get("ssh-config") and not ssh_cfg_migrated)
+            or prev_digests.get("ssh-config") != expected_digests.get("ssh-config")
             or tunnel_plan.prev_builtin != tunnels
         )
     )
@@ -752,7 +735,7 @@ def reconcile_user_services(
             and (
                 not prev_wg
                 or prev_digests.get("wg-unit") != expected_digests.get("wg-unit")
-                or (prev_digests.get("wg-topology") != expected_digests.get("wg-topology") and not wg_topo_migrated)
+                or prev_digests.get("wg-topology") != expected_digests.get("wg-topology")
             )
         ),
         removed=removed_wg,
@@ -764,7 +747,7 @@ def reconcile_user_services(
         and (
             wg_plan.changed
             or prev_digests.get("wg-cli") != expected_digests.get("wg-cli")
-            or (prev_digests.get("wg-ssh-config") != expected_digests.get("wg-ssh-config") and not wg_ssh_migrated)
+            or prev_digests.get("wg-ssh-config") != expected_digests.get("wg-ssh-config")
         )
     )
     removed_alma = do_alma and evaluate_service_handoff("alma-server.service", selected=has_alma, previously_managed=prev_alma, companion_owner=alma_owner).allowed
@@ -783,20 +766,15 @@ def reconcile_user_services(
         runtime_version=alma_runtime,
     )
 
-    legacy_wants: list[Path] = [p for p in sorted(wants_dir.glob("nat-traversal@*.service")) if _path_present_for_removal(p)] if (do_legacy and wants_dir.is_dir()) else []
-    legacy_units: list[Path] = [p for n in ("nat-traversal@.service", "nat-traversal-notify@.service") if _path_present_for_removal(p := user_unit_dir / n)] if do_legacy else []
-    legacy_present = bool(legacy_wants or legacy_units)
-
     private_dirs_needed = [
         *([ctx.xdg_data / "dotfiles/vpn"] if do_vpns and vpns else []),
         *([ctx.xdg_data / "dotfiles/wg"] if do_wg and has_wg else []),
         *([ctx.xdg_data / "dotfiles/alma", ctx.xdg_config / "dotfiles/alma"] if do_alma and has_alma else []),
     ]
-    sub_issues: dict[str, list[str]] = {k: [] for k in ("legacy", "refresh", "tunnels", "vpns", "wg", "alma")}
+    sub_issues: dict[str, list[str]] = {k: [] for k in ("refresh", "tunnels", "vpns", "wg", "alma")}
 
     def _update_in_scope_items(*, bus_deferred: bool = False, global_err: str | None = None) -> None:
         table = (
-            ("legacy", do_legacy, legacy_present, None, False),
             ("refresh", do_refresh, refresh_changed, None, has_refresh),
             ("tunnels", do_tunnels, bool(tunnel_plan.removed_units or tunnel_plan.changed or tunnel_plan.missing_links), _SSH_MISSING_REC if ssh_config_missing else None, bool(tunnels)),
             ("vpns", do_vpns, bool(vpn_plan.removed_units or vpn_plan.changed), None, bool(vpns)),
@@ -826,7 +804,7 @@ def reconcile_user_services(
         return None
 
     needs_systemd = bool(
-        legacy_present or refresh_changed or tunnel_plan.removed_units or tunnel_plan.changed or tunnel_plan.missing_links
+        refresh_changed or tunnel_plan.removed_units or tunnel_plan.changed or tunnel_plan.missing_links
         or vpn_plan.removed_units or vpn_plan.changed or wg_plan.removed or wg_plan.changed
         or alma_plan.removed or alma_plan.changed or alma_plan.missing_link or (do_alma and has_alma and not alma_enabled and alma_plan.wants_to_remove)
     )
@@ -869,7 +847,7 @@ def reconcile_user_services(
     if ctx.dry_run:
         for d in private_dirs_needed:
             _ensure_private_dir(d, True, actions)
-        for p in (*legacy_wants, *legacy_units, *tunnel_plan.wants_to_remove.values(), *vpn_plan.wants_to_remove.values()):
+        for p in (*tunnel_plan.wants_to_remove.values(), *vpn_plan.wants_to_remove.values()):
             _remove_file_or_link(p, True, actions)
         for t in tunnel_plan.missing_links:
             _ensure_symlink(wants_dir / f"ssh-tunnel@{t}.service", "../ssh-tunnel@.service", True, actions)
@@ -914,7 +892,6 @@ def reconcile_user_services(
             *(["vpn@*.service"] if do_vpns and (vpns or vpn_plan.removed_units) else []),
             *(["wg.service"] if do_wg and (has_wg or wg_plan.removed) else []),
             *(["alma-server.service"] if do_alma and (has_alma or alma_plan.removed) else []),
-            *(["nat-traversal@*", "nat-traversal-notify@*"] if do_legacy else []),
         ]
         loaded_units: set[str] = set()
         if list_patterns:
@@ -929,8 +906,6 @@ def reconcile_user_services(
         df_bin = resolve_tool("dotfiles", ctx.env, ctx.home) if ((do_vpns and vpn_plan.managed) or wg_plan.removed) else None
         run = _ServiceRun(ctx, systemctl, loaded_units, user_unit_dir, wants_dir, actions, df_bin)
 
-        if do_legacy:
-            _reconcile_legacy(run, legacy_wants, legacy_units, sub_issues["legacy"])
         if do_tunnels:
             _reconcile_tunnels(run, tunnel_plan, "pre", sub_issues["tunnels"])
         if do_vpns:

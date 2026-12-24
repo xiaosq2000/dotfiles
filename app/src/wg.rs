@@ -295,25 +295,27 @@ fn validate_connection_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_sing_box_version_output(output: &str) -> Result<((u32, u32, u32), bool, bool)> {
-    let mut version: Option<(u32, u32, u32)> = None;
+type SingBoxVersionRank = ((u32, u32, u32), bool);
+
+fn parse_sing_box_version_output(output: &str) -> Result<(SingBoxVersionRank, bool, bool)> {
+    let mut version = None;
     let mut has_wg = false;
     let mut has_gvisor = false;
     for line in output.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("sing-box version ") {
             let ver_token = rest.split_whitespace().next().unwrap_or("");
-            let core = ver_token
-                .trim_start_matches('v')
-                .split(['-', '+'])
-                .next()
-                .unwrap_or("");
+            let release = ver_token.trim_start_matches('v').split('+').next().unwrap_or("");
+            let mut parts = release.splitn(2, '-');
+            let core = parts.next().unwrap_or("");
+            let is_stable = parts.next().is_none();
             let nums: Vec<u32> = core
                 .split('.')
                 .filter_map(|p| p.parse::<u32>().ok())
                 .collect();
             if nums.len() >= 2 {
-                version = Some((nums[0], nums[1], nums.get(2).copied().unwrap_or(0)));
+                let ver = (nums[0], nums[1], nums.get(2).copied().unwrap_or(0));
+                version = Some((ver, is_stable));
             }
         } else if let Some(tags) = trimmed.strip_prefix("Tags:") {
             for tag in tags.split(',').map(str::trim) {
@@ -329,7 +331,7 @@ fn parse_sing_box_version_output(output: &str) -> Result<((u32, u32, u32), bool,
     Ok((ver, has_wg, has_gvisor))
 }
 
-fn verify_sing_box_binary(bin: &Path) -> Result<()> {
+fn verify_sing_box_binary(bin: &Path) -> Result<SingBoxVersionRank> {
     let (rc, stdout, stderr) = crate::process::capture(
         Command::new(bin).arg("version"),
         Duration::from_secs(10),
@@ -338,7 +340,7 @@ fn verify_sing_box_binary(bin: &Path) -> Result<()> {
         bail!("{} version exited non-zero", bin.display());
     }
     let text = format!("{stdout}\n{stderr}");
-    let (ver, has_wg, has_gvisor) = parse_sing_box_version_output(&text)?;
+    let ((ver, is_stable), has_wg, has_gvisor) = parse_sing_box_version_output(&text)?;
     if ver < MIN_SING_BOX_VERSION {
         bail!(
             "{} is sing-box {}.{}.{} (need >= {}.{}.{})",
@@ -357,44 +359,86 @@ fn verify_sing_box_binary(bin: &Path) -> Result<()> {
             bin.display()
         );
     }
-    Ok(())
+    Ok((ver, is_stable))
+}
+
+fn sbc_store_candidates(home: &Path) -> Vec<PathBuf> {
+    let store = home.join(".local/share/sbc/store");
+    if !fs::symlink_metadata(&store).is_ok_and(|m| m.is_dir()) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(store) else {
+        return Vec::new();
+    };
+    let mut candidates: Vec<_> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|ty| ty.is_dir()))
+        .map(|entry| entry.path().join("sing-box"))
+        .filter(|bin| fs::symlink_metadata(bin).is_ok_and(|m| m.is_file()))
+        .collect();
+    // Stable order for both equal versions and the first incompatibility diagnostic.
+    candidates.sort_unstable();
+    candidates
 }
 
 /// Locate a compatible `sing-box` 1.14+ (`with_wireguard`, `with_gvisor`) binary (used on `hub`).
 pub fn find_sing_box_checked(home: &Path) -> (Option<PathBuf>, Option<String>) {
-    let mut candidates = Vec::new();
-    if let Ok(override_bin) = env::var("DOTFILES_SING_BOX_BIN") {
-        let p = PathBuf::from(override_bin);
-        if is_executable_file(&p) {
-            candidates.push(p);
+    find_sing_box_with_paths(
+        home,
+        env::var_os("DOTFILES_SING_BOX_BIN").map(PathBuf::from),
+        which("sing-box"),
+    )
+}
+
+fn find_sing_box_with_paths(
+    home: &Path,
+    override_bin: Option<PathBuf>,
+    path_bin: Option<PathBuf>,
+) -> (Option<PathBuf>, Option<String>) {
+    let mut first_incompat = None;
+    let mut seen = BTreeSet::new();
+    let mut probe = |bin: &Path| {
+        if !is_executable_file(bin) || !seen.insert(bin.to_owned()) {
+            return None;
         }
-    }
-    for p in [
+        verify_sing_box_binary(bin)
+            .inspect_err(|err| {
+                first_incompat.get_or_insert_with(|| err.to_string());
+            })
+            .ok()
+    };
+
+    for bin in override_bin.into_iter().chain([
         home.join(".local/opt/dotfiles/bin/sing-box"),
         home.join(".local/share/sbc/bin/sing-box"),
+    ]) {
+        if probe(&bin).is_some() {
+            return (Some(bin), None);
+        }
+    }
+
+    let mut best = None;
+    for bin in sbc_store_candidates(home) {
+        if let Some(version) = probe(&bin)
+            && best.as_ref().is_none_or(|(current, _)| version > *current)
+        {
+            best = Some((version, bin));
+        }
+    }
+    if let Some((_, bin)) = best {
+        return (Some(bin), None);
+    }
+
+    for bin in [
         home.join(".local/share/mise/shims/sing-box"),
         home.join(".pixi/bin/sing-box"),
         home.join(".local/bin/sing-box"),
-    ] {
-        if is_executable_file(&p) && !candidates.contains(&p) {
-            candidates.push(p);
-        }
-    }
-    if let Some(p) = which("sing-box")
-        && !candidates.contains(&p)
+    ]
+    .into_iter()
+    .chain(path_bin)
     {
-        candidates.push(p);
-    }
-
-    let mut first_incompat: Option<String> = None;
-    for cand in candidates {
-        match verify_sing_box_binary(&cand) {
-            Ok(()) => return (Some(cand), None),
-            Err(err) => {
-                if first_incompat.is_none() {
-                    first_incompat = Some(err.to_string());
-                }
-            }
+        if probe(&bin).is_some() {
+            return (Some(bin), None);
         }
     }
     (None, first_incompat)
@@ -3915,12 +3959,68 @@ mod tests {
     fn parses_sing_box_version_and_required_tags() {
         let ok_out = "sing-box version 1.14.3\n\nTags: with_gvisor,with_wireguard,with_quic\n";
         let (ver, wg, gv) = parse_sing_box_version_output(ok_out).unwrap();
-        assert_eq!(ver, (1, 14, 3));
+        assert_eq!(ver, ((1, 14, 3), true));
         assert!(wg && gv);
 
         let old_out = "sing-box version 1.12.9\nTags: with_gvisor,with_wireguard\n";
-        let (ver_old, _, _) = parse_sing_box_version_output(old_out).unwrap();
+        let ((ver_old, _), _, _) = parse_sing_box_version_output(old_out).unwrap();
         assert!(ver_old < MIN_SING_BOX_VERSION);
+    }
+
+    const REQUIRED_TAGS: &str = "with_wireguard,with_gvisor";
+
+    fn store_test_home(name: &str) -> PathBuf {
+        let home = env::temp_dir().join(format!("wg-store-{name}-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        home
+    }
+
+    fn stub_store_binary(home: &Path, hash: &str, version: &str, tags: &str) -> PathBuf {
+        let dir = home.join(".local/share/sbc/store").join(hash);
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("sing-box");
+        fs::write(
+            &bin,
+            format!("#!/bin/sh\necho 'sing-box version {version}'\necho 'Tags: {tags}'\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        bin
+    }
+
+    #[test]
+    fn finds_sbc_store_binary_without_legacy_bin() {
+        let home = store_test_home("single");
+        let bin = stub_store_binary(&home, "abc123", "1.14.9", REQUIRED_TAGS);
+        assert_eq!(find_sing_box_with_paths(&home, None, None), (Some(bin), None));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn picks_highest_compatible_store_version_then_first_path() {
+        let home = store_test_home("multiple");
+        stub_store_binary(&home, "aaa", "1.14.3", REQUIRED_TAGS);
+        stub_store_binary(&home, "bbb", "1.13.9", REQUIRED_TAGS);
+        stub_store_binary(&home, "ccc", "1.15.0", "with_wireguard");
+        stub_store_binary(&home, "bbb-beta", "1.14.9-beta.1", REQUIRED_TAGS);
+        stub_store_binary(&home, "eee", "1.14.9", REQUIRED_TAGS);
+        let bin = stub_store_binary(&home, "ddd", "1.14.9", REQUIRED_TAGS);
+        assert_eq!(find_sing_box_with_paths(&home, None, None), (Some(bin), None));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn reports_first_incompatible_store_binary() {
+        let home = store_test_home("incompatible");
+        let bin = stub_store_binary(&home, "aaa", "1.13.9", REQUIRED_TAGS);
+        stub_store_binary(&home, "bbb", "1.14.9", "with_gvisor");
+        let (found, error) = find_sing_box_with_paths(&home, None, None);
+        assert!(found.is_none());
+        assert_eq!(
+            error.unwrap(),
+            format!("{} is sing-box 1.13.9 (need >= 1.14.0)", bin.display())
+        );
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

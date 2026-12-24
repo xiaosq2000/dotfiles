@@ -7,7 +7,7 @@ Enforces rules previously kept only in prose:
     never leaks non-dotfile repo infrastructure into `~`, and never tracks fetch/runtime-owned paths.
   - `run_onchange_before_00-masked-dirs.sh.tmpl` is 100% static/hermetic and pre-creates 0700 secret dirs.
   - `dotfiles-reconcile --domain secrets` respects `secrets` vs `vault` bundle gating and fail-open behavior.
-  - `dotfiles-reconcile --domain user-services` migrates legacy `user-units.state` and refreshes WG drop-ins
+  - `dotfiles-reconcile --domain user-services` refreshes WG drop-ins
     without disrupting active `wg.service` on hub/responder.
 """
 
@@ -32,7 +32,7 @@ RECONCILE = ROOT / "app/runtime/dotfiles-reconcile"
 
 FORBIDDEN_MANAGED_PREFIXES = (
     ".terminfo",
-    # lazy-lock.json is a removal target, not a deployed lockfile.
+    ".config/nvim/lazy-lock.json",
     ".config/nvim/nvim-pack-lock.json",
     ".local/state/nvim/nvim-pack-lock.json",
     ".config/mise/mise.lock",
@@ -137,6 +137,10 @@ def main() -> int:
             )
             prefix = ".local/libexec/dotfiles/"
             helpers = {target.removeprefix(prefix) for target in managed if target.startswith(prefix)}
+            if machine in {"imrl", "sicc", "vps", "container", "generic"}:
+                assert "hardware.d" not in helpers, machine
+            if machine in {"vps", "container", "generic"}:
+                assert prefix.rstrip("/") not in managed and not helpers, machine
             for name in ("dotfiles-reconcile", "dotfiles-fetch", "agent-jail", "alma-server-sandbox",
                          "theme", "machine", "agent-reconcile.py", "reconcile"):
                 assert name not in helpers and not any(p.startswith(name + "/") for p in helpers), (machine, name)
@@ -282,7 +286,7 @@ def main() -> int:
         )
         assert render_wg_after == render_wg, "run_onchange_before_00-masked-dirs must be 100% hermetic/static"
 
-        # 5. Verify `dotfiles-reconcile --domain user-services` migrates legacy user-units.state,
+        # 5. Verify `dotfiles-reconcile --domain user-services`
         #    refreshes existing 10-dotfiles-wg.conf on daemonless initiators (laptop) and on CLI/SSH-config
         #    updates without disrupting active wg.service on hub/responder.
         def run_user_units_case(
@@ -290,7 +294,7 @@ def main() -> int:
             machine: str,
             wg_service_active: bool,
             has_dropin: bool,
-            seed_state: str,
+            seed_digests: dict[str, str],
         ) -> tuple[list[str], list[str], dict]:
             case_home = Path(tmp) / f"uu-{case_name}"
             case_home.mkdir()
@@ -342,7 +346,9 @@ def main() -> int:
                 dropin_path.write_text("# legacy dropin\n", encoding="utf-8")
             state_dir = case_home / ".local/state/dotfiles"
             state_dir.mkdir(parents=True)
-            (state_dir / "user-units.state").write_text(seed_state, encoding="utf-8")
+            state = {"wg": True, "digests": seed_digests}
+            seed = {"schema_version": 1, "domains": {"user-services": {"status": "ok", "state": state}}}
+            (state_dir / "reconcile-state.json").write_text(json.dumps(seed), encoding="utf-8")
 
             rec_cfg = render_reconcile_cfg(machine, case_home / ".config/dotfiles/reconcile.json", case_home)
             case_env = {
@@ -380,21 +386,14 @@ def main() -> int:
             rec_state = json.loads((state_dir / "reconcile-state.json").read_text(encoding="utf-8"))
             return sc_lines, df_lines, rec_state["domains"]["user-services"]["state"]
 
-        def sha256_rel(rel: str) -> str:
-            return hashlib.sha256((ROOT / rel).read_bytes()).hexdigest()
-
-        wg_unit_sha = sha256_rel("private_dot_config/systemd/user/wg.service")
+        wg_unit_sha = hashlib.sha256((ROOT / "private_dot_config/systemd/user/wg.service").read_bytes()).hexdigest()
         deployed_topo_sha = hashlib.sha256(b'hub = "imrl"\n').hexdigest()
         deployed_ssh_sha = hashlib.sha256(b"Host demo\n  HostName 127.0.0.1\n").hexdigest()
-        legacy_wg_state = (
-            f"# Managed by dotfiles (user systemd units)\n"
-            f"wg-unit={wg_unit_sha}\n"
-            f"wg-topology={deployed_topo_sha}\n"
-            f"wg=1\n"
-        )
+
+        wg_digests = {"wg-unit": wg_unit_sha, "wg-topology": deployed_topo_sha}
 
         # 5a. Daemonless initiator (laptop) with existing drop-in refreshes via `dotfiles network wg refresh-ssh`.
-        sc_lap, df_lap, st_lap = run_user_units_case("lap-dropin", "laptop", False, True, legacy_wg_state)
+        sc_lap, df_lap, st_lap = run_user_units_case("lap-dropin", "laptop", False, True, wg_digests)
         assert not any("restart --no-block wg.service" in line for line in sc_lap), sc_lap
         assert "network wg refresh-ssh" in df_lap, df_lap
         assert st_lap["digests"].get("wg-topology") == deployed_topo_sha, st_lap
@@ -402,34 +401,20 @@ def main() -> int:
         assert "wg-cli" in st_lap["digests"], st_lap
 
         # 5b. Hub (imrl) with active wg.service and no drop-in does NOT restart wg.service on dropin-only drift.
-        sc_hub, df_hub, _ = run_user_units_case("hub-cli", "imrl", True, False, legacy_wg_state)
+        sc_hub, df_hub, _ = run_user_units_case("hub-cli", "imrl", True, False, wg_digests)
         assert not any("restart --no-block wg.service" in line for line in sc_hub), sc_hub
         assert "network wg refresh-ssh" not in df_hub, df_hub
 
         # 5c. Responder (workstation) with changed wg-unit restarts wg.service without redundantly refreshing drop-in.
-        stale_unit_state = "# Managed by dotfiles (user systemd units)\nwg-unit=stale\nwg=1\n"
+        stale_unit_state = {**wg_digests, "wg-unit": "stale"}
         sc_ws_u, df_ws_u, _ = run_user_units_case("ws-unit", "workstation", True, True, stale_unit_state)
         assert any("restart --no-block wg.service" in line for line in sc_ws_u), sc_ws_u
         assert "network wg refresh-ssh" not in df_ws_u, df_ws_u
 
         # 5d. Responder (workstation) with dropin-only drift refreshes drop-in without restarting wg.service.
-        sc_ws_d, df_ws_d, _ = run_user_units_case("ws-dropin", "workstation", True, True, legacy_wg_state)
+        sc_ws_d, df_ws_d, _ = run_user_units_case("ws-dropin", "workstation", True, True, wg_digests)
         assert not any("restart --no-block wg.service" in line for line in sc_ws_d), sc_ws_d
         assert "network wg refresh-ssh" in df_ws_d, df_ws_d
-
-        # 5e. Legacy pre-M3 ciphertext wg-topology digest in user-units.state migrates seamlessly to deployed plaintext digest without unnecessary restart.
-        wg_topo_rel = "private_dot_config/dotfiles/private_wireguard/encrypted_private_topology.toml.age"
-        if (ROOT / wg_topo_rel).is_file():
-            legacy_cipher_state = (
-                f"# Managed by dotfiles (user systemd units)\n"
-                f"wg-unit={wg_unit_sha}\n"
-                f"wg-topology={sha256_rel(wg_topo_rel)}\n"
-                f"wg=1\n"
-            )
-            sc_mig, _df_mig, st_mig = run_user_units_case("ws-cipher-mig", "workstation", True, True, legacy_cipher_state)
-            assert not any("restart --no-block wg.service" in line for line in sc_mig), sc_mig
-            assert st_mig["digests"].get("wg-topology") == deployed_topo_sha, st_mig
-            assert st_mig["digests"].get("wg-ssh-config") == deployed_ssh_sha, st_mig
 
         # 6. Minimal source tree without app/, secrets.toml, vpns.toml, encrypted files, or pixi subtables
         #    renders core templates cleanly, enforces fail-closed guards, and supports `theme --no-externals`.
@@ -708,19 +693,26 @@ def main() -> int:
 
         #    7c. Keyless apply with a pre-existing file matching `.chezmoiremove` under
         #        `.agents/skills/machines/references/` must NOT delete it while keyless.
+        (min_root / ".chezmoiexternal.toml").unlink()
+        (min_root / ".chezmoiremove").write_text(
+            ".agents/skills/machines/references/vps-sg.md\n.removal-control\n", encoding="utf-8"
+        )
         keyless_rm_home = Path(tmp) / "keyless-rm-home"
         retired_ref = keyless_rm_home / ".agents/skills/machines/references/vps-sg.md"
         retired_ref.parent.mkdir(parents=True)
         retired_ref.write_text("preserve-me-while-keyless\n", encoding="utf-8")
+        control = keyless_rm_home / ".removal-control"
+        control.touch()
         subprocess.run(
             [
-                real_cz, "--source", str(ROOT), "--destination", str(keyless_rm_home),
+                real_cz, "--source", str(min_root), "--destination", str(keyless_rm_home),
                 "--config", str(config), "--persistent-state", str(Path(tmp) / "keyless-rm.boltdb"),
-                "--no-tty", "--override-data", json.dumps({"machine": "workstation"}),
+                "--no-tty", "--override-data", json.dumps({"machine": "lab-server"}),
                 "apply", "--exclude", "externals", "--exclude", "scripts",
             ],
             env={**env, "HOME": str(keyless_rm_home)}, check=True,
         )
+        assert not control.exists(), "fixture did not process .chezmoiremove"
         assert retired_ref.is_file() and retired_ref.read_text(encoding="utf-8") == "preserve-me-while-keyless\n", (
             "keyless chezmoi apply deleted retired machine reference despite .agents/skills/machines/** ignore"
         )

@@ -7,7 +7,7 @@ Neither user maintains a second copy of the app.
 
 This is a working plan, not installation instructions. Update it as milestones
 land; archive or remove it once the public split finishes. Release baseline:
-app `v0.18.1` (`54b6d4f`). Follow [App direction](../README.md#app-direction)
+app `v0.19.0` (`dbae717`). Follow [App direction](../README.md#app-direction)
 and [repository rules](../AGENTS.md). Keep the current name and one CLI/TUI.
 Do not split repositories, publish a release or move live resources to run the
 first demo.
@@ -26,7 +26,7 @@ first demo.
 | Keyless sync & locks | `#55` (M3 PR 2) | Single-pass keyless/unlock sync with fail-closed pre-apply key fetch, unidirectional outer Writer Gate lock (`U → R → D`), hardened `node_lock` & `.chezmoiignore` (`lstat` + `secrets` gate + `machines/**`), deployed-target WG/SSH digests, hook guards, and `upgrade --recover` crash/lock/ack-isolation tests. |
 | Handoff & companions | `#56`, `#57` (M3, `v0.18.1`) | Proof-based handoffs, `initramfs` recovery, declarative companion ownership, and simplified reconcile and key-fetch paths. |
 | Shared provider execution | `#58` (M4 PR 1) | One Cargo package, `LEGACY_PERSONAL_FILES` at zero, passive SSH guards, and one Rust executor for hardware and companions. |
-| Matched release archive | M4 PR 2 | Binary and versioned runtime installed together; thin sources bootstrap the exact pin without deploying helpers into the home directory. |
+| Matched release archive | `#59` (M4 PR 2, `v0.19.0`) | Binary and versioned runtime installed together; thin sources bootstrap the exact pin without deploying helpers into the home directory. |
 
 ## What users must be able to do
 
@@ -184,7 +184,7 @@ machine-readable domain state into the five user-facing states below with no
   companions as `Pending` (`Companion (<id>)`) while blocking built-in
   `user-services` from stopping or pruning transferred units.
 
-### M4 — Deliver the engine and runtime together
+### M4 — Deliver the engine and runtime together (completed)
 
 **Execution boundary (#58).** Keep one Cargo package. Hardware and companions
 share [provider_exec.rs](../app/src/provider_exec.rs). The companion call is
@@ -194,7 +194,7 @@ path, restricts its environment and bounds execution. Passive SSH sets
 `DOTFILES_PASSIVE_PROBE=1` and `DOTFILES_VPN_AUTO=0`; [underlay setup](../app/src/underlay.rs)
 precedes the [WireGuard lifecycle lock](../app/src/wg.rs).
 
-**Distribution (PR 2).** [Cargo staging](../app/build.rs) and the
+**Distribution (#59).** [Cargo staging](../app/build.rs) and the
 [Linux archive](../app/package_release.py) use the same layout:
 `<prefix>/dotfiles` plus `<prefix>/libexec/dotfiles/` containing Reconcile,
 Fetch, jail, Alma sandbox, theme, machine and `RUNTIME_VERSION`. Only `dotfiles`
@@ -217,17 +217,6 @@ installed packaged version, set `previous` to its exact version and run
 then repeat with `doctor --json`. For a persistent rollback restore the matching
 source revision and pin before applying. Never mix helpers across versions.
 Pre-archive releases need their matching Chezmoi source and legacy scripts.
-
-Existing `~/.local/libexec/dotfiles/` runtime scripts remain inert. After the
-rollback window, optionally move only the old runtime aside; keep `hardware.d/`,
-`reconcile.d/` and other user providers in place:
-
-```sh
-(cd "$HOME/.local/libexec/dotfiles" && backup=$(mktemp -d ./legacy.XXXXXX) &&
-  for item in dotfiles-reconcile reconcile dotfiles-fetch agent-jail alma-server-sandbox theme machine agent-reconcile.py; do
-    [ ! -e "$item" ] || mv -- "$item" "$backup/"
-  done)
-```
 
 ## Review table for independence
 

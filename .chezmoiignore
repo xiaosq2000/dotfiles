@@ -80,8 +80,7 @@ tests
 .config/gh-agent
 .config/gh-agent/**
 
-# Neovim revisions are machine-local. Ignoring lazy-lock.json would
-# prevent .chezmoiremove from deleting the obsolete lock.
+# Neovim revisions are machine-local.
 .config/nvim/nvim-pack-lock.json
 .local/state/nvim/nvim-pack-lock.json
 
@@ -169,6 +168,19 @@ tests
 # machine that drops a bundle keeps its settings, the way an application keeps
 # its profile.
 {{ $selection := includeTemplate "software-selection" . | fromJson -}}
+{{ $hasLibexec := false -}}
+{{ $hasHardwareD := false -}}
+{{ range $path := $selection.config -}}
+{{   if or (eq $path ".local/libexec/dotfiles") (hasPrefix ".local/libexec/dotfiles/" $path) -}}{{ $hasLibexec = true }}{{- end -}}
+{{   if or (eq $path ".local/libexec/dotfiles/hardware.d") (hasPrefix ".local/libexec/dotfiles/hardware.d/" $path) -}}{{ $hasHardwareD = true }}{{- end -}}
+{{ end -}}
+{{ if not $hasLibexec -}}
+.local/libexec/dotfiles
+.local/libexec/dotfiles/**
+{{ else if not $hasHardwareD -}}
+.local/libexec/dotfiles/hardware.d
+.local/libexec/dotfiles/hardware.d/**
+{{ end -}}
 {{ if not $selection.mise -}}
 .config/mise
 .config/mise/**

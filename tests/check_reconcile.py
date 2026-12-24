@@ -535,7 +535,7 @@ def _setup_pixi_fixture(env: ReconcileEnv, mise_bins: dict[str, str], *, package
 
 
 def test_toolchain_pixi_mise_order_and_guards() -> None:
-    # 1. Fresh vs existing mise ordering, chezmoi handoff, retired nvim_plugins digest cleanup, idempotency.
+    # 1. Fresh vs existing mise ordering, chezmoi handoff, idempotency.
     for fresh in (False, True):
         with ReconcileEnv("dotfiles-tc-order-") as env:
             run_env = _setup_pixi_fixture(env, {"chezmoi": "chezmoi"})
@@ -564,8 +564,6 @@ def test_toolchain_pixi_mise_order_and_guards() -> None:
 
             state = env.read_state()
             expected = dict(state["domains"]["toolchain"]["state"]["digests"])
-            state["domains"]["toolchain"]["state"]["digests"]["nvim_plugins"] = "retired"
-            env.state_path.write_text(json.dumps(state), encoding="utf-8")
             env.run_json(["--domain", "toolchain"], env=run_env, with_cfg=False)
             assert env.read_state()["domains"]["toolchain"]["state"]["digests"] == expected
             assert (env.home / "calls").read_text().splitlines() == calls
@@ -738,7 +736,7 @@ def test_mise_self_upgrade_prune() -> None:
 
 
 def test_toolchain_fetch_handoff_shadow_and_no_externals() -> None:
-    # 1. Shadow fetch cleanup, fail-closed missing mise, traversal protection, legacy markers, & Fetch handoff guard.
+    # 1. Shadow fetch cleanup, fail-closed missing mise, traversal protection, and Fetch handoff guard.
     with ReconcileEnv("dotfiles-tc-shadow-") as env:
         fetch_bin = env.home / ".local/opt/dotfiles/bin"
         fetch_bin.mkdir(parents=True)
@@ -748,8 +746,6 @@ def test_toolchain_fetch_handoff_shadow_and_no_externals() -> None:
 
         state_dir = env.home / ".local/state/dotfiles"
         state_dir.mkdir(parents=True)
-        for legacy in ("mise-pending", "zotero-pending", "zotero-deferred", "user-units.state"):
-            (state_dir / legacy).write_text("legacy\n")
 
         env.write_cfg({"bundles": ["core", "dev"], "selection": {"packages": [], "mise": [], "downloads": []}, "mise_bins": {"agy": "agy", "dotfiles": "dotfiles"}, "pixi": {}})
         (env.home / ".agents/skills").mkdir(parents=True)
@@ -762,12 +758,11 @@ def test_toolchain_fetch_handoff_shadow_and_no_externals() -> None:
         env.run(["--trigger", "manual", "--no-sudo"])
         assert agy_shadow.is_symlink()
 
-        # Removed once live mise which resolves independent binary; legacy markers cleaned; manual file kept.
+        # Removed once live mise which resolves independent binary; manual file kept.
         real_agy = env.stub_cmd("agy", "exit 0", directory=env.home / ".local/share/mise/installs/agy/bin")
         env.stub_mise(which_map={"agy": real_agy})
         env.run(["--trigger", "manual", "--no-sudo"])
         assert not agy_shadow.is_symlink() and manual_df.is_file() and env.state_path.is_file()
-        assert not any((state_dir / n).exists() for n in ("mise-pending", "zotero-pending", "zotero-deferred", "user-units.state"))
 
         # Escaping / non-fetch shadow symlinks are NEVER removed even with live mise.
         for target_dir, rel in (
@@ -1331,6 +1326,7 @@ def test_user_services_scoping_bus_and_errors() -> None:
                 "status": "ok",
                 "summary": "up to date",
                 "state": {
+                    "items": {"legacy": {"status": "error", "issues": ["retired service"]}},
                     "tunnels": ["old"],
                     "vpns": [],
                     "wg": True,
@@ -1353,7 +1349,9 @@ def test_user_services_scoping_bus_and_errors() -> None:
 
         # Narrow WG hook preserves unrelated pending digests.
         env.run_json(["--trigger", "mise", "--tool", "dotfiles"])
-        saved = env.read_state()["domains"]["user-services"]["state"]["digests"]
+        services = env.read_state()["domains"]["user-services"]
+        assert services["status"] == "ok" and "legacy" not in services["state"]["items"], services
+        saved = services["state"]["digests"]
         assert saved["refresh-unit"] == "ref-v1" and saved["alma-policy"] == "ap-v1"
 
         # bus_ok=False preserves wants/ symlinks (including not creating Alma wants) while running `dotfiles network wg refresh-ssh`.
@@ -1525,7 +1523,7 @@ def test_user_services_scoping_bus_and_errors() -> None:
         assert r_c["status"] == "ok" and env.read_state()["domains"]["user-services"]["status"] == "error"
 
 
-def test_user_services_deployed_digests_and_legacy_migration() -> None:
+def test_user_services_deployed_digests() -> None:
     with ReconcileEnv("dotfiles-rec-digests-") as env:
         sc_log, df_log = env.home / "sc.log", env.home / "df.log"
         env.stub_systemctl(log=sc_log, list_units=("wg.service", "ssh-tunnel@demo.service"), active_units=("wg.service",))
@@ -1545,7 +1543,7 @@ def test_user_services_deployed_digests_and_legacy_migration() -> None:
                 "vpns": [],
                 "wg": True,
                 "alma": False,
-                "digests": {"tunnel_unit": "tu-1", "wg_unit": "wgu-1", "wg_topology": "legacy-topo-cipher", "ssh_config": "legacy-ssh-cipher"},
+                "digests": {"tunnel_unit": "tu-1", "wg_unit": "wgu-1"},
             },
             path=custom_xdg / "dotfiles/reconcile.json",
         )
@@ -1600,32 +1598,6 @@ def test_user_services_deployed_digests_and_legacy_migration() -> None:
         sc_log.write_text("")
         _, r_unlock_noop = env.run_json(["--domain", "user-services", "--config", str(cfg)], env=xdg_env)
         assert r_unlock_noop["status"] == "ok" and "restart" not in sc_log.read_text()
-
-        # 2b. Seamless legacy ciphertext migration: matching legacy cipher digest upgrades to deployed plaintext SHA-256 WITHOUT restart.
-        env.write_state({
-            "user-services": {
-                "status": "ok",
-                "state": {
-                    "tunnels": ["demo"],
-                    "vpns": [],
-                    "wg": True,
-                    "alma": False,
-                    "digests": {
-                        "tunnel-unit": "tu-1",
-                        "ssh-config": "legacy-ssh-cipher",
-                        "wg-unit": "wgu-1",
-                        "wg-topology": "legacy-topo-cipher",
-                        "wg-cli": "0.18.0",
-                        "wg-ssh-config": "legacy-ssh-cipher",
-                    },
-                },
-            }
-        })
-        sc_log.write_text("")
-        _, r_mig = env.run_json(["--domain", "user-services", "--config", str(cfg)], env=xdg_env)
-        assert r_mig["status"] == "ok" and "restart" not in sc_log.read_text()
-        st_mig = r_mig["domains"]["user-services"]["state"]["digests"]
-        assert st_mig["wg-topology"] == want_topo_sha and st_mig["ssh-config"] == want_ssh_sha
 
         # 3. Changing plaintext .ssh/config refreshes WG drop-in & restarts tunnel (NOT wg.service), then idempotent no-op.
         ssh_cfg.write_text("Host tunnel-demo\n  HostName 10.0.0.2\n")
@@ -2177,14 +2149,7 @@ def test_chezmoi_hooks_and_single_pass_verify() -> None:
     # 2. Single-pass apply + chezmoi verify (WITHOUT --exclude scripts) + empty status.
     with tempfile.TemporaryDirectory(prefix="dotfiles-rec-verify-") as tmp:
         home = Path(tmp)
-        (home / ".local/share/nvim/mason/bin").mkdir(parents=True)
-        (home / ".local/share/nvim/mason/bin/clangd").touch()
-        (home / ".local/share/nvim/lazy/mason.nvim").mkdir(parents=True)
-        lock = home / ".config/nvim/lazy-lock.json"
-        lock.parent.mkdir(parents=True)
-        lock.write_text("{}")
         base, env = apply_container(home)
-        assert not (home / ".local/share/nvim/mason").exists() and not (home / ".local/share/nvim/lazy").exists() and not lock.exists()
         ver = subprocess.run([*base, "verify", "--exclude", "externals"], env=env, text=True, capture_output=True, check=False)
         assert ver.returncode == 0, f"chezmoi verify failed: {ver.stdout}\n{ver.stderr}"
         assert subprocess.check_output([*base, "status", "--exclude", "externals"], env=env, text=True).strip() == ""
@@ -2200,7 +2165,7 @@ def main() -> int:
     test_skills_sync_and_cli()
     test_integrations_pnpm_herdr_git_and_zotero_isolation()
     test_user_services_scoping_bus_and_errors()
-    test_user_services_deployed_digests_and_legacy_migration()
+    test_user_services_deployed_digests()
     test_system_initramfs_and_disable_fail_closed()
     test_companion_execution()
     test_companions_boundary_and_transfer()

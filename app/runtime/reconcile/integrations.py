@@ -26,10 +26,8 @@ from .common import (
     resolve_tool,
     run_checked,
     run_cmd,
-    sha256_bytes,
     sha256_file,
 )
-from .handoff import verify_apt_replacement
 
 
 def _tool_selection_state(ctx: ReconcileContext, tool_id: str) -> tuple[bool, bool]:
@@ -283,66 +281,6 @@ def _reconcile_source_repo(
     return out_digests, applied
 
 
-# Only retire files rendered by the Fetch and APT launchers, never local edits.
-# Desktop hashes use the literal "$HOME" in place of the rendered home directory.
-def _retire_zotero_launcher(ctx: ReconcileContext, actions: list[str]) -> None:
-    launcher = ctx.home / ".local/libexec/dotfiles/zotero-launch"
-    if launcher.is_symlink() or not launcher.is_file() or sha256_file(launcher) not in {
-        "66ff13d76c901dd7e5b692393cd64250b98e786b78ff9e4b39053efdafd3cb89",
-        "63636d36a97493ed25079fbd94d116827d7ab171429d4d157d154754078f682a",
-    }:
-        return
-    root = Path(ctx.config.get("system_policy", {}).get("test_root_prefix") or "/")
-    ok, _ = verify_apt_replacement(
-        "zotero", root / "usr/bin/zotero", executable=True,
-        extra_paths=(root / "usr/share/applications/zotero.desktop",),
-        env=ctx.env, forbidden_roots=(ctx.home / ".local/opt/dotfiles",),
-    )
-    if not ok:
-        return
-
-    apps = ctx.home / ".local/share/applications"
-    old_id = "dotfiles-zotero.desktop"
-    overrides = []
-    for name, hashes in {
-        "zotero.desktop": {"7d64b2a90eb72e5eeb03c8b0e2096a0a231674add41bc4a93843d5bb9202e9f5"},
-        old_id: {
-            "5bc0b753ffdf66dabbc831fddd0b27d326d526dbafdfa22d53d3e0233dd77705",
-            "5b75e4fc8af711b2839b053a5cad1d4e79257872bbdc62725397aaf9a9543a51",
-        },
-    }.items():
-        path = apps / name
-        if path.is_symlink():
-            return
-        if path.is_file():
-            if sha256_bytes(path.read_bytes().replace(os.fsencode(ctx.home), b"$HOME")) not in hashes:
-                return
-            overrides.append(path)
-
-    actions.append("hand Zotero desktop launch to the system package")
-    if ctx.dry_run:
-        return
-    keep_alias = any(
-        old_id in path.read_text(encoding="utf-8", errors="replace")
-        for folder in (ctx.xdg_config, apps)
-        for path in folder.glob("*mimeapps.list")
-        if path.is_file()
-    )
-    for path in overrides:
-        if path.name == old_id and keep_alias:
-            atomic_write_text(
-                path,
-                "[Desktop Entry]\nType=Application\nName=Zotero\nNoDisplay=true\n"
-                "Exec=/usr/bin/zotero --url %u\nMimeType=x-scheme-handler/zotero;\n",
-                mode=0o644,
-            )
-        else:
-            path.unlink()
-    launcher.unlink()
-    if overrides and (refresh := resolve_tool("update-desktop-database", ctx.env, ctx.home)):
-        run_cmd([refresh, str(apps)], env=ctx.env, timeout=10)
-
-
 def _zotero_profile(home: Path) -> Path:
     root = home / ".zotero/zotero"
     profiles = ConfigParser(interpolation=None)
@@ -468,11 +406,6 @@ def _bootstrap_plugins(ctx: ReconcileContext, profile: Path, actions: list[str],
 
 def _reconcile_zotero(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> tuple[str | None, str | None, str | None]:
     before = len(issues)
-    try:
-        _retire_zotero_launcher(ctx, actions)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        issues.append(f"Zotero desktop handoff: {exc}")
-
     try:
         profile = _zotero_profile(ctx.home)
     except (OSError, ConfigParserError, ValueError) as exc:
