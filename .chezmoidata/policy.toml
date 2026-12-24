@@ -1,6 +1,6 @@
 # Single source of truth for secret protection & sandbox policy shared by:
-#   - agent-jail (dot_local/libexec/dotfiles/executable_agent-jail) via ~/.config/dotfiles/policy.json
-#   - alma-server-sandbox (dot_local/libexec/dotfiles/executable_alma-server-sandbox)
+#   - agent-jail (app/runtime/agent-jail) via ~/.config/dotfiles/policy.json
+#   - alma-server-sandbox (app/runtime/alma-server-sandbox)
 #   - Git secret hooks (.github/scripts/check-encrypted.sh and check-secrets.py)
 #
 # Checked on 2026-12-10.

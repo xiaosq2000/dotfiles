@@ -1,5 +1,4 @@
-#!/usr/bin/env python3
-"""M1 dual-profile acceptance check.
+"""Dual-profile acceptance check for the packaged engine.
 
 Runs the exact same compiled `dotfiles` binary against:
   1. An assembled clean-sample source tree (rootless Linux server: no personal
@@ -14,25 +13,30 @@ Runs the exact same compiled `dotfiles` binary against:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import platform
 import shlex
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
-import tomllib
 from pathlib import Path
 
 from app_binary import find_app
+from check_release import VERSION, package_release
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 CLEAN_FIXTURE_DIR = ROOT / "tests/fixtures/clean_sample"
 
 # Explicit allowlist of non-personal source files assembled into the clean sample.
-# Temporary M1 boundary: dot_local/libexec/dotfiles/ is reused until M4 packages
-# runtime scripts with the binary.
 CLEAN_SOURCE_FILES = (
     ".chezmoi.toml.tmpl",
     ".chezmoiignore",
@@ -112,23 +116,16 @@ def _assemble_clean_source(dest: Path) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, target, follow_symlinks=False)
 
-    # Reuse runtime scripts under dot_local/libexec/dotfiles/ (M1 temporary boundary).
-    libexec_src = ROOT / "dot_local/libexec/dotfiles"
-    for item in sorted(libexec_src.rglob("*")):
-        if "__pycache__" in item.parts or item.suffix == ".pyc":
-            continue
-        if "hardware.d" in item.relative_to(libexec_src).parts:
-            continue
-        if item.is_file() or item.is_symlink():
-            rel = item.relative_to(ROOT)
-            target = dest / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item, target, follow_symlinks=False)
-
     data_dir = dest / ".chezmoidata"
     data_dir.mkdir(parents=True, exist_ok=True)
     for fixture_toml in sorted(CLEAN_FIXTURE_DIR.glob("*.toml")):
         shutil.copy2(fixture_toml, data_dir / fixture_toml.name)
+    # Release commits change Cargo.toml, not the checked-in example pin.
+    catalog = data_dir / "mise.toml"
+    text = catalog.read_text()
+    pin = tomllib.loads(text)["mise"]["dotfiles"]["version"]
+    catalog.write_text(text.replace(f'version = "{pin}"', f'version = "{VERSION}"', 1))
+    assert tomllib.loads(catalog.read_text())["mise"]["dotfiles"]["version"] == VERSION
     for shared_name in CLEAN_SHARED_DATA:
         shutil.copy2(ROOT / ".chezmoidata" / shared_name, data_dir / shared_name)
 
@@ -151,7 +148,7 @@ def _assemble_clean_source(dest: Path) -> None:
         "private_dot_agents",
         "private_dot_config/systemd",
         "private_dot_config/dotfiles/private_wireguard",
-        "dot_local/libexec/dotfiles/hardware.d",
+        "dot_local/libexec/dotfiles",
         ".chezmoidata/secrets.toml",
         ".chezmoidata/vpns.toml",
         ".chezmoidata/system.toml",
@@ -182,7 +179,7 @@ def _setup_isolated_env(
     root: Path,
     source: Path,
     home: Path,
-    rust_app: str,
+    archive: Path,
     real_chezmoi: str,
 ) -> tuple[dict[str, str], list[str], Path, Path, Path]:
     shim_dir = root / "shims"
@@ -259,7 +256,7 @@ def _setup_isolated_env(
     _write_exec(
         shim_dir / "herdr",
         f"#!{py}\n"
-        "import json, os, sys, tomllib\n"
+        f"import json, os, sys, {tomllib.__name__} as tomllib\n"
         "from pathlib import Path\n"
         f"LOG = Path({str(tool_log)!r})\n"
         f"SVC_LOG = Path({str(host_svc_log)!r})\n"
@@ -350,10 +347,11 @@ def _setup_isolated_env(
     _write_exec(
         mise_payload,
         f"#!{py}\n"
-        "import json, os, stat, sys, tomllib\n"
+        f"import json, os, stat, sys, tarfile, {tomllib.__name__} as tomllib\n"
         "from pathlib import Path\n"
         f"LOG = Path({str(tool_log)!r})\n"
-        f"RUST_APP = {rust_app!r}\n"
+        f"ARCHIVE = Path({str(archive)!r})\n"
+        f"VERSION = {VERSION!r}\n"
         f"SHIM_DIR = Path({str(shim_dir)!r})\n"
         "DELEGATE_TOOLS = {'sheldon', 'herdr', 'pnpm', 'pre-commit', 'rbw', 'gh'}\n"
         "args = sys.argv[1:]\n"
@@ -373,7 +371,14 @@ def _setup_isolated_env(
         "        bname = str(mise_bins.get(tid) or tid)\n"
         "        p = shims / bname\n"
         "        if bname == 'dotfiles':\n"
-        "            p.write_text(f'#!/bin/sh\\nexec \"{RUST_APP}\" \"$@\"\\n', encoding='utf-8')\n"
+        "            assert mise_cfg['tools']['github:xiaosq2000/dotfiles']['version'] == VERSION\n"
+        "            prefix = shims.parent / 'installs/github-xiaosq2000-dotfiles' / VERSION\n"
+        "            engine = prefix / 'dotfiles'\n"
+        "            if not engine.exists():\n"
+        "                prefix.mkdir(parents=True, exist_ok=True)\n"
+        "                with tarfile.open(ARCHIVE) as tar:\n"
+        "                    tar.extractall(prefix, filter='data')\n"
+        "            p.write_text(f'#!/bin/sh\\nexec \"{engine}\" \"$@\"\\n', encoding='utf-8')\n"
         "        elif bname in DELEGATE_TOOLS and (SHIM_DIR / bname).is_file():\n"
         "            p.write_text(f'#!/bin/sh\\nexec \"{SHIM_DIR / bname}\" \"$@\"\\n', encoding='utf-8')\n"
         "        else:\n"
@@ -395,7 +400,7 @@ def _setup_isolated_env(
         "        raise SystemExit(0)\n"
         "if args and args[0] == 'outdated':\n"
         "    if '--bump' in args:\n"
-        "        df_ver = str(rec.get('dotfiles_version') or '0.18.0')\n"
+        "        df_ver = str(rec.get('dotfiles_version') or VERSION)\n"
         "        print(json.dumps({\n"
         "            'github:xiaosq2000/dotfiles': {\n"
         "                'name': 'github:xiaosq2000/dotfiles',\n"
@@ -426,7 +431,7 @@ def _setup_isolated_env(
     _write_exec(
         shim_dir / "pixi",
         f"#!{py}\n"
-        "import json, os, shutil, stat, sys, tomllib\n"
+        f"import json, os, shutil, stat, sys, {tomllib.__name__} as tomllib\n"
         "from pathlib import Path\n"
         f"LOG = Path({str(tool_log)!r})\n"
         f"MISE_PAYLOAD = Path({str(mise_payload)!r})\n"
@@ -482,6 +487,9 @@ def _setup_isolated_env(
         "TMUX_TMPDIR": str(tmux_tmp),
         "GIT_CONFIG_NOSYSTEM": "1",
         "DOTFILES_UPGRADE_GITHUB_API": "off",
+        "DOTFILES_BOOTSTRAP_ARCHIVE_DIR": str(archive.parent),
+        "TMPDIR": str(root),
+        "LC_ALL": "C",
         "PATH": os.pathsep.join(path_parts),
         "TERM": "xterm-256color",
     }
@@ -494,7 +502,7 @@ def _read_jsonl(log_path: Path) -> list[dict]:
     return [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def _run_clean_sample(rust_app: str, real_chezmoi: str) -> None:
+def _run_clean_sample(rust_app: str, real_chezmoi: str, archive: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="dotfiles-m1-clean-") as tmp:
         root = Path(tmp)
         source = root / "source"
@@ -503,7 +511,7 @@ def _run_clean_sample(rust_app: str, real_chezmoi: str) -> None:
 
         _assemble_clean_source(source)
         env, chezmoi_base, tool_log, sudo_log, host_svc_log = _setup_isolated_env(
-            root, source, home, rust_app, real_chezmoi
+            root, source, home, archive, real_chezmoi
         )
         _git_init_repo(source, env)
 
@@ -546,9 +554,23 @@ def _run_clean_sample(rust_app: str, real_chezmoi: str) -> None:
         assert _read_jsonl(tool_log) == [], _read_jsonl(tool_log)
         assert not (home / ".pixi/bin/mise").exists(), "mise must not exist before fresh pixi bootstrap"
 
-        # 3. Apply and reconcile via `dotfiles sync --no-externals` on fresh rootless server.
-        first_sync = _run([rust_app, "sync", "--no-externals"], env=env, cwd=home)
-        assert bashrc.read_text(encoding="utf-8") != seeded_content, first_sync.stdout
+        # 3. Direct apply runs the thin-tree hook; managed sync deliberately skips it.
+        apply = chezmoi_base + ["apply", "--force", "--exclude", "externals"]
+        sums = archive.parent / "SHA256SUMS"
+        valid = sums.read_text()
+        sums.write_text("0" * 64 + f"  {archive.name}\n")
+        rejected = subprocess.run(apply, env=env, cwd=home, capture_output=True, text=True, check=False)
+        assert rejected.returncode != 0 and "sha256sum" in rejected.stderr, rejected
+        assert not _read_jsonl(tool_log) and not list(root.glob("dotfiles-bootstrap.*"))
+        assert not (home / ".local/state/dotfiles/reconcile-state.json").exists()
+        sums.write_text(valid)
+        _run(apply, env=env, cwd=home)
+        assert not list(root.glob("dotfiles-bootstrap.*"))
+        assert not (home / ".local/libexec/dotfiles/dotfiles-reconcile").exists()
+        rust_app = str(home / ".local/share/mise/shims/dotfiles")
+        _run([rust_app, "__runtime-check"], env=env, cwd=home)
+        _run([rust_app, "sync", "--no-externals"], env=env, cwd=home)
+        assert bashrc.read_text(encoding="utf-8") != seeded_content
         assert (home / ".config/starship.toml").is_file()
         assert (home / ".pixi/bin/mise").is_file(), "pixi global sync must bootstrap mise on a fresh host"
         assert not sudo_log.exists(), "rootless server sync must never call sudo"
@@ -695,7 +717,7 @@ def _run_clean_sample(rust_app: str, real_chezmoi: str) -> None:
     print("ok       clean-sample dual-profile check passed (lab-server, rootless)")
 
 
-def _run_existing_profile(rust_app: str, real_chezmoi: str) -> None:
+def _run_existing_profile(rust_app: str, real_chezmoi: str, archive: Path) -> None:
     baseline_machines = tomllib.loads((ROOT / ".chezmoidata/machines.toml").read_text(encoding="utf-8"))["machines"]
     baseline_tools = tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text(encoding="utf-8"))
     ws_spec = baseline_machines["workstation"]
@@ -714,7 +736,7 @@ def _run_existing_profile(rust_app: str, real_chezmoi: str) -> None:
 
         _copy_existing_source(source)
         env, chezmoi_base, tool_log, sudo_log, _host_svc_log = _setup_isolated_env(
-            root, source, home, rust_app, real_chezmoi
+            root, source, home, archive, real_chezmoi
         )
         _git_init_repo(source, env)
 
@@ -822,9 +844,16 @@ def main() -> int:
     real_chezmoi = shutil.which("chezmoi")
     assert real_chezmoi, "chezmoi is required"
     rust_app = str(Path(find_app()).resolve())
-    _run_clean_sample(rust_app, real_chezmoi)
-    _run_existing_profile(rust_app, real_chezmoi)
-    print("Dual-profile M1 acceptance check passed.")
+    arch = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}[platform.machine()]
+    with tempfile.TemporaryDirectory(prefix="dotfiles-release-") as tmp:
+        archive = Path(tmp) / f"dotfiles-v{VERSION}-linux-{arch}.tar.gz"
+        package_release.build_archive(Path(rust_app), package_release.RUNTIME, VERSION, archive)
+        package_release.verify_archive(archive, f"v{VERSION}", arch)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        (archive.parent / "SHA256SUMS").write_text(f"{digest}  {archive.name}\n")
+        _run_clean_sample(rust_app, real_chezmoi, archive)
+        _run_existing_profile(rust_app, real_chezmoi, archive)
+    print("Dual-profile acceptance check passed.")
     return 0
 
 

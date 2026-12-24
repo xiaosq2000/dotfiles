@@ -1246,6 +1246,7 @@ fn list_targets(catalog: &Catalog, json: bool) -> Result<i32> {
 }
 
 pub fn cmd_upgrade(args: UpgradeArgs) -> Result<i32> {
+    crate::infra::ValidatedRuntime::resolve()?;
     if args.recover {
         return print_report(&upgrade::recover(args.verbose), args.json);
     }

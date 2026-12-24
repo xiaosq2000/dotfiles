@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from app_binary import find_app
+from check_release import stage_test_engine
 from chezmoi_fixture import apply_container
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,6 +42,9 @@ assert (
     and "__companion" not in help_res.stdout
 ), help_res.stdout
 
+subprocess.run([*CMD, "__runtime-check"], check=True)
+subprocess.run([*CMD, "alma-sandbox", "--help"], capture_output=True, check=True)
+
 with tempfile.TemporaryDirectory() as companion_home:
     env = {"HOME": companion_home, "PATH": "/usr/bin:/bin"}
     for cid in ("../escape", "Bad", "a" * 65, "a" * 64):
@@ -54,9 +58,9 @@ with tempfile.TemporaryDirectory() as companion_home:
     result = subprocess.run([*CMD, "__companion", "demo"], env=env, text=True, capture_output=True, check=True)
     assert json.loads(result.stdout)["reason"] == "unsafe_companion_path"
     (home / ".local").unlink()
-    helper = home / ".local/libexec/dotfiles/dotfiles-reconcile"
-    demo = helper.parent / "reconcile.d/demo"
-    for directory in (home / ".local", home / ".local/libexec", helper.parent, demo.parent):
+    providers = home / ".local/libexec/dotfiles"
+    demo = providers / "reconcile.d/demo"
+    for directory in (home / ".local", home / ".local/libexec", providers, demo.parent):
         directory.mkdir(mode=0o700)
     demo.write_text('#!/bin/sh\nsleep 10 &\necho "$$ $!" > "$HOME/pids"\nwait\n')
     demo.chmod(0o755)
@@ -85,10 +89,11 @@ with tempfile.TemporaryDirectory() as companion_home:
         finally:
             if engine.poll() is None:
                 engine.kill()
+    staged = stage_test_engine(home / "engine", Path(RUST_APP))
+    helper = staged.parent / "libexec/dotfiles/dotfiles-reconcile"
     helper.write_text('#!/bin/sh\necho "$DOTFILES_ENGINE_BIN"\n')
-    helper.chmod(0o755)
-    result = subprocess.run([*CMD, "reconcile"], env={**env, "DOTFILES_ENGINE_BIN": "stale"}, text=True, capture_output=True, check=True)
-    assert Path(result.stdout.strip()).samefile(RUST_APP)
+    result = subprocess.run([staged, "reconcile"], env={**env, "DOTFILES_ENGINE_BIN": "stale"}, text=True, capture_output=True, check=True)
+    assert Path(result.stdout.strip()).samefile(staged)
 
 for herdr_cmd in (["network", "herdr"], ["net", "herdr"], ["herdr"]):
     herdr_help = subprocess.run([*CMD, *herdr_cmd, "--help"], text=True, capture_output=True, check=True)
@@ -399,9 +404,6 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
         raise AssertionError("DOTFILES_REQUIRE_BWRAP=1 but bwrap --unshare-pid is unavailable")
 
     if bwrap_alma_ok:
-        sandbox_dst = home / ".local/libexec/dotfiles/alma-server-sandbox"
-        sandbox_dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT / "dot_local/libexec/dotfiles/executable_alma-server-sandbox", sandbox_dst)
         fake_alma = home / ".local/opt/dotfiles/alma-server/current/bin/alma-server"
         fake_alma.parent.mkdir(parents=True, exist_ok=True)
 
@@ -902,7 +904,7 @@ exit 0
     #   single-pass `chezmoi apply`, `chezmoi verify`, and post-apply `dotfiles-reconcile --trigger sync`.
     # - Unlocked vault -> pre-apply creates `key.txt`, post-apply runs with `DOTFILES_SYNC_KEYLESS` unset.
     # - Locked vault -> pre-apply leaves `key.txt` absent, post-apply runs with `DOTFILES_SYNC_KEYLESS=1`.
-    # - Fresh host (no `dotfiles-reconcile` yet) -> skips pre-apply cleanly and runs apply + verify.
+    # - Incomplete engine -> abort before apply.
     # - Cross-process Writer Gate contention on `/tmp/dotfiles-<uid>/upgrade.lock` fails fast (exit 1)
     #   with zero `chezmoi apply` or `dotfiles-reconcile` invocations.
     sync_env_home = home / "sync-age-home"
@@ -928,11 +930,12 @@ exit 0
     )
     sync_cz.write_text(sync_cz_script, encoding="utf-8")
     sync_cz.chmod(0o755)
-    fake_sync_rec = sync_env_home / ".local/libexec/dotfiles/dotfiles-reconcile"
-    fake_sync_rec.parent.mkdir(parents=True, exist_ok=True)
+    sync_engine = stage_test_engine(home / "sync-engine", Path(RUST_APP))
+    sync_cmd = [sync_engine, "sync", "--no-sudo", "--no-initramfs", "--no-externals"]
+    fake_sync_rec = sync_engine.parent / "libexec/dotfiles/dotfiles-reconcile"
     fake_sync_rec_script = (
         f'#!/bin/sh\n'
-        f'[ "$DOTFILES_ENGINE_BIN" = {shlex.quote(str(Path(RUST_APP).resolve()))} ] || exit 42\n'
+        f'[ "$DOTFILES_ENGINE_BIN" = {shlex.quote(str(sync_engine.resolve()))} ] || exit 42\n'
         f'if [ "$1" = "--trigger" ] && [ "$2" = "sync" ] && [ "$3" = "--domain" ] && [ "$4" = "secrets" ] && [ "$5" = "--config" ] && [ -f "$6" ]; then\n'
         f'  printf "reconcile:--trigger sync --domain secrets --config <tmp>:keyless=%s\\n" "${{DOTFILES_SYNC_KEYLESS:-}}" >> "{sync_log}"\n'
         f'  if [ "${{TEST_VAULT_UNLOCKED:-0}}" = "1" ]; then\n'
@@ -960,7 +963,7 @@ exit 0
     #    runs with DOTFILES_SYNC_KEYLESS=1 and installs key.txt (0600) BEFORE chezmoi apply, then
     #    single-pass apply + verify + post-apply runs with DOTFILES_SYNC_KEYLESS unset.
     sync_age_res = subprocess.run(
-        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
+        sync_cmd,
         env={**sync_age_env, "TEST_VAULT_UNLOCKED": "1", "DOTFILES_SYNC_KEYLESS": "1"},
         text=True,
         capture_output=True,
@@ -984,7 +987,7 @@ exit 0
     # 1b) Key already present: skips pre-apply `--domain secrets` completely.
     sync_log.write_text("", encoding="utf-8")
     subprocess.run(
-        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
+        sync_cmd,
         env=sync_age_env,
         text=True,
         capture_output=True,
@@ -1000,7 +1003,7 @@ exit 0
     sync_key.unlink()
     sync_log.write_text("", encoding="utf-8")
     sync_locked_res = subprocess.run(
-        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
+        sync_cmd,
         env={**sync_age_env, "TEST_VAULT_UNLOCKED": "0"},
         text=True,
         capture_output=True,
@@ -1016,23 +1019,16 @@ exit 0
         "reconcile:--trigger sync --no-sudo --no-initramfs --no-externals:keyless=1",
     ], locked_trace
 
-    # 3) Fresh host (no dotfiles-reconcile deployed yet): skips pre-apply cleanly and runs apply + verify.
+    # 3) Missing packaged helper: neither PATH nor a stale home install can rescue sync.
+    stale = sync_env_home / ".local/libexec/dotfiles/dotfiles-reconcile"
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(fake_sync_rec, stale)
+    shutil.copy2(fake_sync_rec, sync_env_stubs / fake_sync_rec.name)
     fake_sync_rec.unlink()
     sync_log.write_text("", encoding="utf-8")
-    sync_fresh_res = subprocess.run(
-        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
-        env=sync_age_env,
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    assert sync_fresh_res.returncode == 0, sync_fresh_res.stderr
-    assert not sync_key.exists()
-    fresh_trace = sync_log.read_text(encoding="utf-8").splitlines()
-    assert fresh_trace == [
-        "chezmoi:apply --exclude externals:skip_sys=1:skip_init=1:key=0",
-        "chezmoi:verify --exclude externals:skip_sys=:skip_init=:key=0",
-    ], fresh_trace
+    broken = subprocess.run(sync_cmd, env=sync_age_env, text=True, capture_output=True, check=False)
+    assert broken.returncode != 0 and "runtime" in broken.stderr, broken
+    assert not sync_key.exists() and not sync_log.read_text()
 
     # 3b) Real Python reconcile boundary: stale deployed reconcile.json + loose 0775 parent + failed apply.
     real_data = json.loads(
@@ -1056,9 +1052,7 @@ exit 0
         )
     )
     expected_recipient = real_data["secrets"]["ageRecipient"]
-    real_rec_dir = sync_env_home / ".local/libexec/dotfiles"
-    shutil.copytree(ROOT / "dot_local/libexec/dotfiles/reconcile", real_rec_dir / "reconcile", dirs_exist_ok=True)
-    shutil.copy2(ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile", fake_sync_rec)
+    shutil.copy2(ROOT / "app/runtime/dotfiles-reconcile", fake_sync_rec)
     fake_sync_rec.chmod(0o755)
     # Plant a stale deployed reconcile.json pointing at an old rotated recipient.
     deployed_rec_cfg = sync_env_home / ".config/dotfiles/reconcile.json"
@@ -1102,7 +1096,7 @@ exit 0
     )
     fail_cz.chmod(0o755)
     failed_apply_res = subprocess.run(
-        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
+        sync_cmd,
         env=sync_age_env,
         text=True,
         capture_output=True,
@@ -1148,7 +1142,7 @@ exit 0
         assert ready_line.strip() == "LOCKED", f"lock helper failed: {ready_line!r}"
         sync_log.write_text("", encoding="utf-8")
         contended_res = subprocess.run(
-            [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
+            sync_cmd,
             env=sync_age_env,
             text=True,
             capture_output=True,
@@ -1161,7 +1155,7 @@ exit 0
             f"contended sync must not invoke chezmoi apply or reconcile: {sync_log.read_text(encoding='utf-8')!r}"
         )
         dry_while_locked = subprocess.run(
-            [*CMD, "sync", "--dry-run", "--no-externals"],
+            [sync_engine, "sync", "--dry-run", "--no-externals"],
             env=sync_age_env,
             text=True,
             capture_output=True,
@@ -1202,7 +1196,7 @@ exit 0
         encoding="utf-8",
     )
     sync_pend_res = subprocess.run(
-        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
+        sync_cmd,
         env=sync_age_env,
         text=True,
         capture_output=True,
@@ -1227,7 +1221,7 @@ exit 0
     sync_upg_marker = sync_state_dir / "upgrade-pending.json"
     sync_upg_marker.write_text(json.dumps({"schema_version": 1, "layers": ["mise"]}), encoding="utf-8")
     sync_upg_res = subprocess.run(
-        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
+        sync_cmd,
         env=sync_age_env,
         text=True,
         capture_output=True,

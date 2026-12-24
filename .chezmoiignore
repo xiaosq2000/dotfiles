@@ -49,8 +49,6 @@ tests
 # managed by `dotfiles reconcile`.
 .ssh/config.d/10-dotfiles-wg.conf
 .local/bin/herdr
-.local/libexec/dotfiles/reconcile/__pycache__
-.local/libexec/dotfiles/reconcile/__pycache__/**
 
 # .secrets is a separate, local-only repository that happens to live in $HOME.
 # It must never be managed here and must never reach this public repo. chezmoi
@@ -156,7 +154,6 @@ tests
 {{ if not $alma -}}
 .config/systemd/user/alma-server.service
 .local/bin/alma-server
-.local/libexec/dotfiles/alma-server-sandbox
 {{ end -}}
 
 # Configuration a machine's bundles do not select, from the `config` lists in

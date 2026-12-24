@@ -9,14 +9,17 @@ Split into three test classes so CI jobs can run the matching subset cleanly:
 import hashlib
 import json
 import os
-from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 import unittest
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "tests"
@@ -207,7 +210,7 @@ class UnitChecks(unittest.TestCase):
                 env[f"XDG_{key}_HOME"] = str(Path(tmp) / key.lower())
             result = subprocess.run(
                 ["nvim", "--headless", "-u", "NONE", "-i", "NONE", "-c", "luafile tests/check_nvim.lua"],
-                cwd=ROOT, env=env, capture_output=True, text=True, timeout=10,
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=10, check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stderr, "")
@@ -247,7 +250,7 @@ class ChezmoiChecks(unittest.TestCase):
         _run_script([sys.executable, str(TESTS / "check_render.py")])
 
     def test_system_files_manifest_prune_guardrails(self):
-        reconcile_bin = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"
+        reconcile_bin = ROOT / "app/runtime/dotfiles-reconcile"
         rec_tmpl = ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl"
 
         def render_sys_cfg(dest: Path, machine: str, system_policy: dict) -> Path:
@@ -357,7 +360,7 @@ class ChezmoiChecks(unittest.TestCase):
                 "    esac\n"
                 "  done\n"
                 f'  case "$dst" in\n'
-                f'    {str(root)}/*|{str(root)}) target="$dst" ;;\n'
+                f'    {root!s}/*|{root!s}) target="$dst" ;;\n'
                 f'    *) target={str(crash_root)!r}"$dst" ;;\n'
                 "  esac\n"
                 '  if [ "$dir_mode" -eq 1 ]; then\n'
@@ -372,7 +375,7 @@ class ChezmoiChecks(unittest.TestCase):
                 '  for a in "$@"; do\n'
                 '    case "$a" in\n'
                 '      -*) flags="$flags $a" ;;\n'
-                f'      {str(root)}/*) last="$a" ;;\n'
+                f'      {root!s}/*) last="$a" ;;\n'
                 f'      /*) last={str(crash_root)!r}"$a" ;;\n'
                 '      *) last="$a" ;;\n'
                 '    esac\n'
@@ -383,7 +386,7 @@ class ChezmoiChecks(unittest.TestCase):
                 'if [ "$1" = "mktemp" ]; then\n'
                 '  shift\n'
                 f'  case "$1" in\n'
-                f'    {str(root)}/*|{str(crash_root)}/*) exec {real_mktemp!r} "$1" ;;\n'
+                f'    {root!s}/*|{crash_root!s}/*) exec {real_mktemp!r} "$1" ;;\n'
                 '    *) echo "unexpected sudo mktemp path: $1" >&2; exit 99 ;;\n'
                 '  esac\n'
                 'fi\n'
@@ -391,7 +394,7 @@ class ChezmoiChecks(unittest.TestCase):
                 '  shift\n'
                 '  for a in "$@"; do\n'
                 '    case "$a" in\n'
-                f'      -*|{str(root)}/*|{str(crash_root)}/*) ;;\n'
+                f'      -*|{root!s}/*|{crash_root!s}/*) ;;\n'
                 '      *) echo "unexpected sudo mv path: $a" >&2; exit 99 ;;\n'
                 '    esac\n'
                 '  done\n'
@@ -704,7 +707,7 @@ class ChezmoiChecks(unittest.TestCase):
                 "  done\n"
                 '  if [ "$dst" = "/etc/sysctl.d/20-second-fail.conf" ]; then echo "disk full" >&2; exit 1; fi\n'
                 f'  case "$dst" in\n'
-                f'    {str(root)}/*|{str(root)}) target="$dst" ;;\n'
+                f'    {root!s}/*|{root!s}) target="$dst" ;;\n'
                 f'    *) target={str(partial_root)!r}"$dst" ;;\n'
                 "  esac\n"
                 '  if [ "$dir_mode" -eq 1 ]; then exec ' + repr(real_install) + ' -d -m "$mode" "$target"; fi\n'
@@ -809,7 +812,7 @@ class ChezmoiChecks(unittest.TestCase):
                 "    esac\n"
                 "  done\n"
                 f'  case "$dst" in\n'
-                f'    {str(root)}/*|{str(root)}) target="$dst" ;;\n'
+                f'    {root!s}/*|{root!s}) target="$dst" ;;\n'
                 f'    *) target={str(p08_root)!r}"$dst" ;;\n'
                 "  esac\n"
                 '  if [ "$dir_mode" -eq 1 ]; then exec ' + repr(real_install) + ' -d -m "$mode" "$target"; fi\n'
@@ -916,7 +919,7 @@ class ChezmoiChecks(unittest.TestCase):
             self.assertIn("/etc/systemd/system/old-demo.service\n", p08_manifest.read_text(encoding="utf-8"))
 
     def test_alma_user_units_convergence(self):
-        reconcile_bin = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"
+        reconcile_bin = ROOT / "app/runtime/dotfiles-reconcile"
         rec_tmpl = ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl"
 
         with tempfile.TemporaryDirectory(prefix="dotfiles-alma-units-") as tmp:
@@ -956,6 +959,13 @@ class ChezmoiChecks(unittest.TestCase):
                 encoding="utf-8",
             )
             stub_sc.chmod(0o755)
+            engine = home / ".local/share/mise/shims/dotfiles"
+            engine.parent.mkdir(parents=True)
+            engine.write_text(
+                '#!/bin/sh\ncase "$1" in\n  __runtime-check) exit 0 ;;\n'
+                '  --version) echo "dotfiles 0.18.0" ;;\n  *) exit 1 ;;\nesac\n'
+            )
+            engine.chmod(0o755)
 
             env = {
                 **os.environ,

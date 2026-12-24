@@ -3,9 +3,9 @@
 #
 # OS-level secret isolation ($HOME allowlist, .git/hooks RO, TCP 23001 block,
 # default-deny HERDR/SSH/D-Bus sockets, and scoped ~/.config/gh-agent PAT) is
-# enforced uniformly by dot_local/libexec/dotfiles/executable_agent-jail.
+# enforced uniformly by app/runtime/agent-jail.
 #
-# dot_local/libexec/dotfiles/executable_agent-reconcile.py reconciles these
+# .chezmoitemplates/agent-reconcile.py reconciles these
 # settings non-destructively into each agent's native config file during
 # `chezmoi apply`, preserving local state (auth, sessions, trusted projects,
 # Herdr hooks, unrelated packages and extensions).

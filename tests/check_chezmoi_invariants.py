@@ -16,15 +16,19 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-RECONCILE = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"
+RECONCILE = ROOT / "app/runtime/dotfiles-reconcile"
 
 FORBIDDEN_MANAGED_PREFIXES = (
     ".terminfo",
@@ -89,6 +93,10 @@ def main() -> int:
         #    - succeeds without an age key (all encrypted_* targets ignored)
         #    - never leaks non-dotfile root repo infrastructure into ~
         #    - never tracks fetch-owned or runtime-rewritten paths
+        unit = ROOT / "private_dot_config/systemd/user/alma-server.service"
+        assert [line for line in unit.read_text().splitlines() if line.startswith("ExecStart=")] == [
+            "ExecStart=%h/.local/bin/alma-server"
+        ]
         for machine in sorted(machines):
             managed_out = subprocess.check_output(
                 base_cmd
@@ -120,7 +128,6 @@ def main() -> int:
             )
             has_alma_unit = ".config/systemd/user/alma-server.service" in managed
             has_alma_bin = ".local/bin/alma-server" in managed
-            has_alma_sandbox = ".local/libexec/dotfiles/alma-server-sandbox" in managed
             want_alma = bool(machines[machine].get("alma", False))
             assert has_alma_unit == want_alma, (
                 f"machine={machine}: alma-server.service managed={has_alma_unit}, expected {want_alma}"
@@ -128,9 +135,19 @@ def main() -> int:
             assert has_alma_bin == want_alma, (
                 f"machine={machine}: .local/bin/alma-server managed={has_alma_bin}, expected {want_alma}"
             )
-            assert has_alma_sandbox == want_alma, (
-                f"machine={machine}: alma-server-sandbox managed={has_alma_sandbox}, expected {want_alma}"
-            )
+            prefix = ".local/libexec/dotfiles/"
+            helpers = {target.removeprefix(prefix) for target in managed if target.startswith(prefix)}
+            for name in ("dotfiles-reconcile", "dotfiles-fetch", "agent-jail", "alma-server-sandbox",
+                         "theme", "machine", "agent-reconcile.py", "reconcile"):
+                assert name not in helpers and not any(p.startswith(name + "/") for p in helpers), (machine, name)
+            for bundle, paths in {
+                "dev": ("herdr-nav-plugin/nav.sh", "herdr-nav-plugin/scrollback.sh",
+                        "herdr-nav-plugin/herdr-plugin.toml", "herdr-scrollback-pager"),
+                "desktop": ("hardware.d/keymap", "hardware.d/logid"),
+                "laptop": ("hardware.d/dgpu", "hardware.d/battery", "hardware.d/refresh", "refresh-rate-on-power"),
+            }.items():
+                for path in paths:
+                    assert (path in helpers) == (bundle in machines[machine]["bundles"]), (machine, path)
 
         # 3. Verify `dotfiles-reconcile --domain secrets` with rendered reconcile.json:
         #    - on keyless hosts without `secrets` (`vps`), skips silently;
@@ -305,6 +322,7 @@ def main() -> int:
             (mise_shims / "dotfiles").write_text(
                 "#!/bin/sh\n"
                 'if [ "$1" = "--version" ]; then echo "dotfiles 0.13.0"; exit 0; fi\n'
+                'if [ "$1" = "__runtime-check" ]; then exit 0; fi\n'
                 f'printf "%s\\n" "$*" >> "{df_log}"\n'
                 "exit 0\n",
                 encoding="utf-8",
@@ -408,7 +426,7 @@ def main() -> int:
                 f"wg-topology={sha256_rel(wg_topo_rel)}\n"
                 f"wg=1\n"
             )
-            sc_mig, df_mig, st_mig = run_user_units_case("ws-cipher-mig", "workstation", True, True, legacy_cipher_state)
+            sc_mig, _df_mig, st_mig = run_user_units_case("ws-cipher-mig", "workstation", True, True, legacy_cipher_state)
             assert not any("restart --no-block wg.service" in line for line in sc_mig), sc_mig
             assert st_mig["digests"].get("wg-topology") == deployed_topo_sha, st_mig
             assert st_mig["digests"].get("wg-ssh-config") == deployed_ssh_sha, st_mig
@@ -430,8 +448,6 @@ def main() -> int:
             "private_dot_config/mise/config.toml.tmpl",
             "private_dot_config/pixi/config.toml.tmpl",
             "private_dot_config/starship.toml.tmpl",
-            "dot_local/libexec/dotfiles/executable_machine",
-            "dot_local/libexec/dotfiles/executable_theme",
         ):
             dst = min_root / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -528,8 +544,8 @@ def main() -> int:
             (
                 "missing-dotfiles-ver",
                 ".chezmoidata/mise.toml",
-                '[mise.dotfiles]\ntool = "github:xiaosq2000/dotfiles"\n'
-                '[mise.ripgrep]\ntool = "aqua:BurntSushi/ripgrep"\nbin = "rg"\n',
+                ('[mise.dotfiles]\ntool = "github:xiaosq2000/dotfiles"\n'
+                 '[mise.ripgrep]\ntool = "aqua:BurntSushi/ripgrep"\nbin = "rg"\n'),
             ),
         ):
             orig = (min_root / bad_file).read_text(encoding="utf-8")
@@ -542,17 +558,17 @@ def main() -> int:
             assert bad_res.returncode != 0, f"{bad_name} should fail closed"
 
         mach_out = subprocess.check_output(
-            [str(min_home / ".local/libexec/dotfiles/machine")], env=min_env, text=True
+            [str(ROOT / "app/runtime/machine")], env=min_env, text=True
         )
         assert "lab-server" in mach_out, mach_out
         dry_theme = subprocess.check_output(
-            [str(min_home / ".local/libexec/dotfiles/theme"), "--dry-run", "--no-externals", "rose-pine-moon"],
+            [str(ROOT / "app/runtime/theme"), "--dry-run", "--no-externals", "rose-pine-moon"],
             env=min_env, text=True,
         )
         assert '+palette = "rose-pine-moon"' in dry_theme, dry_theme
         assert 'theme = "rose-pine"' in min_cfg.read_text(encoding="utf-8")
         subprocess.run(
-            [str(min_home / ".local/libexec/dotfiles/theme"), "--no-externals", "rose-pine-moon"],
+            [str(ROOT / "app/runtime/theme"), "--no-externals", "rose-pine-moon"],
             env=min_env, check=True, stdout=subprocess.DEVNULL,
         )
         assert 'theme = "rose-pine-moon"' in min_cfg.read_text(encoding="utf-8")

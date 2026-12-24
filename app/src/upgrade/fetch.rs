@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 pub fn probe(targets: &[&Target], rolling: bool) -> Result<Probe> {
+    crate::infra::ValidatedRuntime::resolve()?;
     let out = runner::run(
         runner::command("dotfiles-fetch", false)
             .args(["outdated", "--json"])
@@ -107,6 +108,10 @@ fn snapshot() -> Option<Snapshot> {
 
 pub fn apply(ops: &[&Item], verbose: bool) -> Outcome {
     let mut result = Outcome::new(Layer::Fetch);
+    if let Err(err) = crate::infra::ValidatedRuntime::resolve() {
+        result.fail(ops.iter().map(|op| op.key.clone()), &format!("{err:#}"));
+        return result;
+    }
     let before = snapshot();
     let output = runner::run(
         runner::command("dotfiles-fetch", true)

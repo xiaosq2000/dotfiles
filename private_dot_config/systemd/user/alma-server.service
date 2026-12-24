@@ -12,7 +12,7 @@ Environment=ALMA_DATA_DIR=%h/.local/share/dotfiles/alma
 Environment=HERDR_SOCKET_PATH=%h/.config/herdr/herdr.sock
 Environment=ALMA_AUTO_UPDATE=0
 Environment=ALMA_TOOL_APPROVAL=deny
-ExecStart=%h/.local/libexec/dotfiles/alma-server-sandbox
+ExecStart=%h/.local/bin/alma-server
 Restart=on-failure
 RestartSec=3s
 

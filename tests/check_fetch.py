@@ -24,13 +24,17 @@ import sys
 import tarfile
 import tempfile
 import threading
-import tomllib
 import zipfile
 from pathlib import Path
 from typing import cast
 
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
 ROOT = Path(__file__).resolve().parents[1]
-FETCH = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-fetch"
+FETCH = ROOT / "app/runtime/dotfiles-fetch"
 
 
 class FixtureServer(http.server.ThreadingHTTPServer):
@@ -67,6 +71,7 @@ class Releases(http.server.BaseHTTPRequestHandler):
 class Sandbox:
     def __init__(self, base, live):
         self.base = base
+        self.fetch_bin = FETCH
         self.home = base / "home"
         self.home.mkdir()
         self.stubs = base / "stubs"
@@ -102,8 +107,8 @@ class Sandbox:
             path = self.home / ".config/dotfiles/downloads.json"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(manifest, indent=2))
-        result = subprocess.run([sys.executable, str(FETCH), *arguments], env=self.env,
-                                text=True, capture_output=True, timeout=3600)
+        result = subprocess.run([sys.executable, str(self.fetch_bin), *arguments], env=self.env,
+                                text=True, capture_output=True, timeout=3600, check=False)
         print(result.stdout + result.stderr, end="", flush=True)
         if check and result.returncode:
             raise AssertionError(f"dotfiles-fetch {' '.join(arguments)} exited {result.returncode}")
@@ -128,8 +133,7 @@ def script(text):
 
 
 def tar(path, files, compression):
-    archive = tarfile.open(path, "w:xz") if compression == "xz" else tarfile.open(path, "w:gz")
-    with archive:
+    with tarfile.open(path, "w:xz" if compression == "xz" else "w:gz") as archive:
         for name, content in files.items():
             member = tarfile.TarInfo(name)
             member.size = len(content)
@@ -344,7 +348,7 @@ def fixtures(box, catalog):
         assert "kitty" in box.fetch("outdated", "kitty").stdout
         assert box.fetch("outdated", "no-such-download", check=False).returncode == 1
         box.fetch("update", "kitty", manifest=everything)
-        assert subprocess.run([str(store / "bin/kitty")], capture_output=True, text=True).stdout == f"kitty {version}\n"
+        assert subprocess.run([str(store / "bin/kitty")], capture_output=True, text=True, check=True).stdout == f"kitty {version}\n"
     assert sorted(p.name for p in (store / "kitty").iterdir()) == ["current", "v2", "v3"]
     assert (home / ".terminfo/78/xterm-kitty").read_text() == "terminfo 3"
 
@@ -365,7 +369,7 @@ def fixtures(box, catalog):
     shutil.rmtree(fonts / "libertinus", ignore_errors=True)
     resources["kitty"] = publish(box, "kitty", catalog["kitty"], "4")
     box.fetch("update", "kitty", manifest=everything)
-    assert subprocess.run([str(store / "bin/kitty")], capture_output=True, text=True).stdout == "kitty 4\n"
+    assert subprocess.run([str(store / "bin/kitty")], capture_output=True, text=True, check=True).stdout == "kitty 4\n"
     after_scoped = box.lock()
     assert "obsolete-app" in after_scoped, "scoped update must never prune unrelated obsolete entries"
     assert "libertinus" not in after_scoped and not (fonts / "libertinus").exists(), "scoped update must never install unrelated missing entries"
@@ -506,8 +510,12 @@ def fixtures(box, catalog):
     # `--tool <changed_id>` for each changed resource, and is suppressed by
     # DOTFILES_SYNC_MANAGED=1, DOTFILES_RECONCILE_ACTIVE=1, and DOTFILES_UPGRADE_BATCH=1.
     hook_log = home / "reconcile-hook.log"
-    hook_bin = home / ".local/libexec/dotfiles/dotfiles-reconcile"
-    hook_bin.parent.mkdir(parents=True, exist_ok=True)
+    runtime = box.base / "runtime"
+    runtime.mkdir()
+    (runtime / "reconcile").symlink_to(FETCH.parent / "reconcile", target_is_directory=True)
+    box.fetch_bin = runtime / FETCH.name
+    shutil.copy2(FETCH, box.fetch_bin)
+    hook_bin = runtime / "dotfiles-reconcile"
     hook_bin.write_text(
         "#!/usr/bin/env python3\n"
         "import fcntl, os, sys\n"
@@ -577,7 +585,7 @@ def fixtures(box, catalog):
                 box.env.pop(guard_var, None)
             else:
                 box.env[guard_var] = saved
-    hook_bin.unlink()
+    box.fetch_bin = FETCH
 
     # Branch archives follow commits, not HTTP validators. Skip the body even
     # for legacy locks with a moving URL and a SHA-256 display version.
@@ -794,16 +802,13 @@ def check_font_inventory(box, spec):
     assert expected["font_files"] == {"Regular.otf": 7, "Bold.otf": 4}
     family = box.home / ".local/share/fonts/dotfiles/fira"
     regular, bold = family / "Regular.otf", family / "Bold.otf"
-    fetch = box.home / ".local/libexec/dotfiles/dotfiles-fetch"
-    fetch.parent.mkdir(parents=True, exist_ok=True)
-    fetch.symlink_to(FETCH)
     (box.home / ".config/dotfiles/reconcile.json").write_text(json.dumps({
         "schema_version": 1, "machine": "test", "bundles": [],
         "selection": {"downloads": ["fira"]}, "digests": {"downloads": "unchanged"},
     }))
 
     def reconcile(*args):
-        cmd = [sys.executable, str(FETCH.with_name("executable_dotfiles-reconcile")),
+        cmd = [sys.executable, str(FETCH.with_name("dotfiles-reconcile")),
                "--trigger", "sync", "--domain", "toolchain", "--json", *args]
         result = subprocess.run(cmd, env=box.env, capture_output=True, text=True, check=True)
         return json.loads(result.stdout)["actions"]

@@ -45,7 +45,18 @@ jobs:
           cargo build --release --locked --manifest-path app/Cargo.toml --target ${{ matrix.target }}
           bin=app/target/${{ matrix.target }}/release
           [[ "$("$bin/dotfiles" --version)" == "dotfiles ${GITHUB_REF_NAME#v}" ]]
-          tar -C "$bin" -czf "dotfiles-$GITHUB_REF_NAME-${{ matrix.platform }}.tar.gz" dotfiles
+          python3 app/package_release.py --build --binary "$bin/dotfiles" --runtime-dir app/runtime \
+            --version "${GITHUB_REF_NAME#v}" --output "dotfiles-$GITHUB_REF_NAME-${{ matrix.platform }}.tar.gz"
+          smoke_dir=$(mktemp -d /tmp/dotfiles-release.XXXXXX)
+          trap 'rm -rf "$smoke_dir"' EXIT
+          tar -xzf "dotfiles-$GITHUB_REF_NAME-${{ matrix.platform }}.tar.gz" -C "$smoke_dir"
+          cd "$smoke_dir"
+          "$smoke_dir/dotfiles" --version
+          "$smoke_dir/dotfiles" __runtime-check
+          "$smoke_dir/dotfiles" reconcile -- --help
+          "$smoke_dir/dotfiles" fetch -- --help
+          "$smoke_dir/dotfiles" jail -- --help
+          "$smoke_dir/dotfiles" alma-sandbox -- --help
       - uses: actions/upload-artifact@v4
         with:
           name: dotfiles-${{ matrix.platform }}
@@ -74,7 +85,7 @@ jobs:
           cd dist
           archives=("dotfiles-$GITHUB_REF_NAME-linux-amd64.tar.gz" "dotfiles-$GITHUB_REF_NAME-linux-arm64.tar.gz")
           for file in "${archives[@]}"; do
-            [[ "$(tar -tzf "$file")" == dotfiles ]]
+            python3 ../app/package_release.py --verify "$file" --tag "$GITHUB_REF_NAME"
           done
           sha256sum "${archives[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" "${archives[@]}" SHA256SUMS \

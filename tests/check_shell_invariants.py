@@ -9,11 +9,11 @@ unanchored matchers, and kitty SSH wrapper boundaries.
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ENV_SH = ROOT / "private_dot_config/dotfiles/env.sh"
@@ -26,6 +26,47 @@ def _top_block(text: str, start_line: str, end_line: str) -> str:
     start = text.index(f"\n{start_line}\n") + 1
     end = text.index(f"\n{end_line}\n", start) + len(end_line) + 2
     return text[start:end]
+
+
+AGENTS = ("claude", "codex", "agy", "pi")
+
+
+def agent_wrappers(shell: str) -> str:
+    text = (ROOT / f"dot_{shell}rc").read_text(encoding="utf-8")
+    # Keep the whole registration block: a conditional around the functions
+    # must not silently disable the wrappers on a fresh installation.
+    start = text.index("\nunjail() {\n")
+    last = '\npi() { _dotfiles_run_jailed pi "$@"; }\n'
+    block = text[start:text.index(last, start) + len(last)]
+    for agent in AGENTS:
+        assert f'\n{agent}() {{ _dotfiles_run_jailed {agent} "$@"; }}\n' in block
+    assert "return 126" in block and '"$_df" jail --wrap "$_agent" -- "$@"' in block
+    # Never invoke a host-wide engine when testing an empty installation.
+    return block.replace("/usr/local/bin/dotfiles", '"$HOME/system-bin/dotfiles"')
+
+
+def check_agent_wrappers() -> None:
+    with tempfile.TemporaryDirectory(prefix="dotfiles-wrappers-") as tmp:
+        home = Path(tmp)
+        for agent in AGENTS:
+            raw = home / agent
+            raw.write_text(f'#!/bin/sh\necho "raw:{agent}:$*"\n')
+            raw.chmod(0o755)
+        for shell in ("bash", "zsh"):
+            block = agent_wrappers(shell)
+            if not (binary := shutil.which(shell)):
+                continue
+            for agent in AGENTS:
+                for prefix in ("", "unjail ", "DOTFILES_NO_JAIL=1 "):
+                    result = subprocess.run(
+                        [binary, "-f", "-c", block + f"{prefix}{agent} --version"],
+                        env={"HOME": tmp, "PATH": tmp}, capture_output=True, text=True, check=False,
+                    )
+                    if prefix:
+                        assert result.returncode == 0 and result.stdout == f"raw:{agent}:--version\n", result
+                    else:
+                        assert result.returncode == 126 and not result.stdout, result
+                        assert f"refusing to run {agent}" in result.stderr, result
 
 
 def check_env_sh() -> None:
@@ -443,6 +484,7 @@ def main() -> int:
     check_env_sh()
     check_zshenv_non_interactive_silent()
     check_zshrc_invariants()
+    check_agent_wrappers()
     check_mosh_wrapper_invariants()
     print("Shell behavioral invariants (env.sh, zshenv, completions, kitty ssh, mosh wrapper, dotfiles wrapper) passed.")
     return 0

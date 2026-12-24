@@ -17,11 +17,12 @@ from typing import Any
 from chezmoi_fixture import apply_container
 
 ROOT = Path(__file__).resolve().parents[1]
-LIBEXEC = ROOT / "dot_local/libexec/dotfiles"
-RECONCILE = LIBEXEC / "executable_dotfiles-reconcile"
+LIBEXEC = ROOT / "app/runtime"
+RECONCILE = LIBEXEC / "dotfiles-reconcile"
 ENGINE = Path(os.environ.get("DOTFILES_APP_BIN") or ROOT / "app/target/debug/dotfiles").resolve()
-HAS_ENGINE = ENGINE.is_file() and os.access(ENGINE, os.X_OK)
-if os.environ.get("DOTFILES_APP_BIN"):
+SKIP_ENGINE = os.environ.get("DOTFILES_SKIP_RUST_ENGINE") == "1"
+HAS_ENGINE = not SKIP_ENGINE and ENGINE.is_file() and os.access(ENGINE, os.X_OK)
+if not SKIP_ENGINE and os.environ.get("DOTFILES_APP_BIN"):
     assert HAS_ENGINE, f"DOTFILES_APP_BIN is not an executable file: {ENGINE}"
 
 if str(LIBEXEC) not in sys.path:
@@ -33,9 +34,10 @@ def run_rec(
     env: dict[str, str],
     check: bool = True,
     cwd: Path | None = None,
+    executable: Path = RECONCILE,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-B", str(RECONCILE), *args],
+        [sys.executable, "-B", str(executable), *args],
         env=env,
         cwd=str(cwd) if cwd else None,
         text=True,
@@ -50,6 +52,7 @@ class ReconcileEnv:
     def __init__(self, prefix: str = "dotfiles-rec-") -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix=prefix)
         self.home = Path(self._tmp.name)
+        self.reconcile = RECONCILE
         self.stubs = self.home / "stubs"
         self.stubs.mkdir()
         self.cfg_path = self.home / ".config/dotfiles/reconcile.json"
@@ -70,6 +73,7 @@ class ReconcileEnv:
             "XDG_CONFIG_HOME": str(self.home / ".config"),
             "XDG_STATE_HOME": str(self.home / ".local/state"),
             "XDG_DATA_HOME": str(self.home / ".local/share"),
+            "DOTFILES_SYSTEM_ENGINE_BIN": str(self.home / "system-bin/dotfiles"),
             "PATH": os.pathsep.join(parts),
         }
         if HAS_ENGINE:
@@ -98,6 +102,14 @@ class ReconcileEnv:
         dest.write_text(f"{shebang}\n{body.rstrip()}\n", encoding="utf-8")
         dest.chmod(0o755)
         return dest
+
+    def stub_fetch(self, body: str, *, runtime: Path | None = None) -> Path:
+        # toolchain.py resolves fetch relative to its own real path.
+        runtime = runtime or self.home / "runtime"
+        shutil.copytree(LIBEXEC / "reconcile", runtime / "reconcile", ignore=shutil.ignore_patterns("__pycache__"))
+        self.reconcile = runtime / RECONCILE.name
+        shutil.copy2(RECONCILE, self.reconcile)
+        return self.stub_cmd("dotfiles-fetch", body, shebang="#!/usr/bin/env python3", directory=runtime)
 
     def stub_systemctl(
         self,
@@ -130,7 +142,10 @@ class ReconcileEnv:
     def stub_dotfiles(self, *, version: str = "0.18.0", log: Path | None = None, body: str | None = None) -> Path:
         if body is not None:
             return self.stub_cmd("dotfiles", body)
-        lines = [f'if [ "$1" = "--version" ]; then echo "dotfiles {version}"; exit 0; fi']
+        lines = [
+            'if [ "$1" = "__runtime-check" ]; then exit 0; fi',
+            f'if [ "$1" = "--version" ]; then echo "dotfiles {version}"; exit 0; fi',
+        ]
         if log is not None:
             lines.append(f'printf "%s\\n" "$*" >> "{log}"')
         lines.append("exit 0")
@@ -196,7 +211,7 @@ class ReconcileEnv:
         argv = list(args)
         if with_cfg and "--config" not in argv and (not argv or argv[0] != "skills"):
             argv.extend(("--config", str(self.cfg_path)))
-        return run_rec(argv, env=self.env() if env is None else env, check=check, cwd=cwd)
+        return run_rec(argv, env=self.env() if env is None else env, check=check, cwd=cwd, executable=self.reconcile)
 
     def run_json(
         self,
@@ -694,6 +709,34 @@ def test_toolchain_pixi_mise_order_and_guards() -> None:
         assert r_ls.returncode == 1 and any("mise ls --missing failed" in i for i in p_ls["domains"]["toolchain"]["issues"])
 
 
+def test_mise_self_upgrade_prune() -> None:
+    for target in ("0.20.0", "0.19.0"):
+        with ReconcileEnv() as env:
+            runtime = env.home / ".local/share/mise/installs/github-xiaosq2000-dotfiles/0.19.0/libexec/dotfiles"
+            env.stub_fetch(
+                'import sys\nfrom pathlib import Path\n'
+                'with (Path.home() / "calls").open("a") as log:\n    print("fetch", *sys.argv[1:], file=log)',
+                runtime=runtime,
+            )
+            (runtime / "RUNTIME_VERSION").write_text("0.19.0\n")
+            env.stub_mise(body='[ "$(umask)" = 0022 ] || exit 1\necho "mise $*" >> "$HOME/calls"')
+            env.write_cfg({
+                "dotfiles_version": target,
+                "selection": {"mise": ["dotfiles"], "downloads": ["example"]},
+                "digests": {"mise_config": "m1", "downloads": "d1"},
+            })
+            previous = os.umask(0o002)
+            try:
+                env.run_json(["--domain", "toolchain"])
+            finally:
+                os.umask(previous)
+            calls = (env.home / "calls").read_text().splitlines()
+            expected = ["mise install"]
+            if target == "0.19.0":
+                expected.append("mise prune --yes")
+            assert calls == [*expected, "mise ls --global --missing --no-header", "mise reshim", "fetch sync"], calls
+
+
 def test_toolchain_fetch_handoff_shadow_and_no_externals() -> None:
     # 1. Shadow fetch cleanup, fail-closed missing mise, traversal protection, legacy markers, & Fetch handoff guard.
     with ReconcileEnv("dotfiles-tc-shadow-") as env:
@@ -743,12 +786,7 @@ def test_toolchain_fetch_handoff_shadow_and_no_externals() -> None:
         (shims / "agy").unlink()
         (state_dir / "downloads.lock.json").write_text(json.dumps({"resources": {"agy": {"version": "1.5.28"}}}))
         fetch_marker = env.home / "fetch-ran"
-        fake_fetch = env.stub_cmd(
-            "dotfiles-fetch",
-            f'from pathlib import Path\nPath({str(fetch_marker)!r}).touch()',
-            shebang="#!/usr/bin/env python3",
-            directory=env.home / ".local/libexec/dotfiles",
-        )
+        fake_fetch = env.stub_fetch(f'from pathlib import Path\nPath({str(fetch_marker)!r}).touch()')
         env.write_cfg({"bundles": ["core", "dev"], "selection": {"packages": [], "mise": ["agy"], "downloads": []}, "mise_bins": {"agy": "agy"}, "digests": {"mise_config": "m1", "downloads": "d1"}})
 
         for mise_body, create_shim in (
@@ -785,11 +823,8 @@ def test_toolchain_fetch_handoff_shadow_and_no_externals() -> None:
             '  chmod +x "$HOME/.local/share/mise/shims/sheldon" "$HOME/.local/share/mise/shims/rg"\nfi\nexit 0',
         )
         env.stub_cmd("sheldon", f'echo "sheldon $*" >> "{calls_log}"\nmkdir -p "$XDG_DATA_HOME/sheldon"\nprintf "plugins = []\\n" > "$XDG_DATA_HOME/sheldon/plugins.lock"\nexit 0')
-        env.stub_cmd(
-            "dotfiles-fetch",
-            f'import sys\nwith open({str(calls_log)!r}, "a", encoding="utf-8") as fh: fh.write("fetch " + " ".join(sys.argv[1:]) + "\\n")',
-            shebang="#!/usr/bin/env python3",
-            directory=env.home / ".local/libexec/dotfiles",
+        env.stub_fetch(
+            f'import sys\nwith open({str(calls_log)!r}, "a", encoding="utf-8") as fh: fh.write("fetch " + " ".join(sys.argv[1:]) + "\\n")'
         )
         env.write_cfg({
             "selection": {"packages": ["git"], "mise": ["sheldon", "ripgrep"], "downloads": ["kitty"]},
@@ -845,10 +880,9 @@ def test_handoff_apt_and_direct_contracts() -> None:
             env.home / ".local/opt/dotfiles",
             env.home / ".local/share/fonts/dotfiles",
         )
-        fetch = env.home / ".local/libexec/dotfiles/dotfiles-fetch"
-        for p in (config, state, store / "zotero/current", store / "bin", fonts / "inter", fetch.parent):
+        fetch = RECONCILE.with_name("dotfiles-fetch")
+        for p in (config, state, store / "zotero/current", store / "bin", fonts / "inter"):
             p.mkdir(parents=True, exist_ok=True)
-        fetch.symlink_to(RECONCILE.with_name("executable_dotfiles-fetch"))
         old_zot = store / "zotero/current/zotero"
         old_zot.write_text("old-zotero")
         (store / "bin/zotero").symlink_to("../zotero/current/zotero")
@@ -1258,7 +1292,9 @@ def test_user_services_scoping_bus_and_errors() -> None:
     with ReconcileEnv("dotfiles-rec-usvc-") as env:
         wg_log, sc_mode = env.home / "wg.log", env.home / "sc.mode"
         sc_mode.write_text("ok")
-        env.stub_dotfiles(version="0.13.0", log=wg_log)
+        shim = env.home / ".local/share/mise/shims/dotfiles"
+        shim.parent.mkdir(parents=True)
+        shim.symlink_to(env.stub_dotfiles(version="0.13.0", log=wg_log))
         env.stub_systemctl(
             body=(
                 f'mode=$(cat "{sc_mode}")\n'
@@ -1369,8 +1405,9 @@ def test_user_services_scoping_bus_and_errors() -> None:
                 '  for a in "$@"; do if [ "$a" = "wg.service" ]; then echo "wg fail" >&2; exit 1; fi; done\nfi\nexit 0'
             )
         )
-        env.stub_dotfiles(
+        working_engine = env.stub_dotfiles(
             body=(
+                'if [ "$1" = "__runtime-check" ]; then exit 0; fi\n'
                 f'mode=$(cat "{df_mode}")\n'
                 'if [ "$1" = "--version" ]; then echo "dotfiles 0.18.0"; exit 0; fi\n'
                 f'printf "%s\\n" "$*" >> "{df_log}"\n'
@@ -1408,9 +1445,23 @@ def test_user_services_scoping_bus_and_errors() -> None:
         _, p_miss = env.run_json(["--domain", "user-services"])
         assert p_miss["status"] == "deferred" and p_miss["domains"]["user-services"]["reason"] == "alma_binary_missing"
 
+        env.install_alma_bin("v1")
+        # A working PATH engine is not a persistent service launcher.
+        _, missing = env.run_json(["--trigger", "fetch", "--tool", "alma-server"])
+        assert missing["domains"]["user-services"]["reason"] == "alma_runtime_missing", missing
+        shim = env.stub_cmd(
+            "dotfiles", 'if [ "$1" = "__runtime-check" ]; then exit 1; fi\necho "dotfiles 0.18.0"',
+            directory=env.home / ".local/share/mise/shims",
+        )
+        sc_log.write_text("")
+        _, missing = env.run_json(["--trigger", "fetch", "--tool", "alma-server"])
+        assert missing["status"] == "deferred" and missing["domains"]["user-services"]["reason"] == "alma_runtime_missing", missing
+        assert "start alma-server.service" not in sc_log.read_text()
+        shim.unlink()
+        shim.symlink_to(working_engine)
+
         # Fetch trigger ignores invalid non-target vpns=["bad/vpn"], starts Alma, never touches wg.service;
         # full run rejects "bad/vpn" while preserving WG digests.
-        env.install_alma_bin("v1")
         env.write_state({"user-services": {"status": "ok", "state": {"tunnels": [], "vpns": [], "wg": True, "alma": False, "digests": {"wg-unit": "keep-wg"}}}})
         env.write_cfg({"wg": False, "alma": True, "alma_always_on": True, "tunnels": [], "vpns": ["bad/vpn"], "digests": {"alma_unit": "a1"}})
         sc_log.write_text("")
@@ -2090,13 +2141,16 @@ def test_chezmoi_hooks_and_single_pass_verify() -> None:
     with tempfile.TemporaryDirectory(prefix="dotfiles-hook-after-") as tmp:
         home = Path(tmp)
         script = home / "10-reconcile.sh"
-        script.write_text(rendered, encoding="utf-8")
+        # Exercise the full-source fallback without modifying the actual runtime.
+        source = f'CHEZMOI_SOURCE_DIR="{ROOT}"'
+        assert source in rendered
+        script.write_text(rendered.replace(source, f'CHEZMOI_SOURCE_DIR="{home}"'), encoding="utf-8")
         script.chmod(0o755)
         subprocess.run(["bash", "-n", str(script)], check=True)
         if sc := shutil.which("shellcheck"):
             subprocess.run([sc, "--severity=warning", str(script)], check=True)
         argv_log = home / "reconcile-argv.log"
-        fake_rec = home / ".local/libexec/dotfiles/dotfiles-reconcile"
+        fake_rec = home / "app/runtime/dotfiles-reconcile"
         fake_rec.parent.mkdir(parents=True)
         fake_rec.write_text(f"#!/usr/bin/env python3\nimport json, sys\nwith open({str(argv_log)!r}, 'a', encoding='utf-8') as fh: fh.write(json.dumps(sys.argv[1:]) + '\\n')\n")
         fake_rec.chmod(0o755)
@@ -2140,6 +2194,7 @@ def main() -> int:
     test_cli_scoping_and_fail_closed()
     test_secrets_bootstrap_and_hardening()
     test_toolchain_pixi_mise_order_and_guards()
+    test_mise_self_upgrade_prune()
     test_toolchain_fetch_handoff_shadow_and_no_externals()
     test_handoff_apt_and_direct_contracts()
     test_skills_sync_and_cli()

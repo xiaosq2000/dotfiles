@@ -8,6 +8,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,6 +46,13 @@ _WG_MISSING_REC: dict[str, Any] = {
     "summary": "WireGuard topology not decrypted yet",
     "reason": "wg_topology_missing",
     "retry_hint": "Unlock secrets and run `dotfiles sync`",
+    "issues": [],
+}
+_ALMA_RUNTIME_REC: dict[str, Any] = {
+    "status": "deferred",
+    "summary": "alma-server sandbox runtime unavailable",
+    "reason": "alma_runtime_missing",
+    "retry_hint": "Install the matching dotfiles release and run `dotfiles sync`",
     "issues": [],
 }
 _ALMA_MISSING_REC: dict[str, Any] = {
@@ -92,6 +100,7 @@ class _SingleUnitPlan:
     missing_link: bool = False
     enabled: bool = False
     present: bool = False
+    runtime_version: str = ""
 
 
 def _companion_owner_for_unit(companion_owned: dict[str, str], unit: str) -> str | None:
@@ -477,6 +486,25 @@ def _installed_dotfiles_version(ctx: ReconcileContext) -> str:
     return str(ctx.config.get("dotfiles_version") or "")
 
 
+def _alma_runtime_version(ctx: ReconcileContext) -> str:
+    # systemd does not inherit the invoking engine (which may be a disposable
+    # bootstrap). Prefer the same persistent paths as the service launcher.
+    system_engine = Path(ctx.env.get("DOTFILES_SYSTEM_ENGINE_BIN") or "/usr/local/bin/dotfiles")
+    for path in (ctx.home / ".local/share/mise/shims/dotfiles", system_engine):
+        if path.is_file() and os.access(path, os.X_OK):
+            engine = str(path)
+            break
+    else:
+        return ""
+    try:
+        if run_cmd([engine, "__runtime-check"], env=ctx.env, timeout=5).returncode != 0:
+            return ""
+        version = run_cmd([engine, "--version"], env=ctx.env, timeout=5)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return ""
+    return version.stdout.strip() if version.returncode == 0 else ""
+
+
 def _refresh_wg_dropin(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> bool:
     dropin = ctx.home / ".ssh/config.d/10-dotfiles-wg.conf"
     if not dropin.is_file():
@@ -546,7 +574,7 @@ def _reconcile_alma(run: _ServiceRun, plan: _SingleUnitPlan, phase: str, issues:
 
     if not plan.selected:
         return
-    if plan.enabled and plan.present:
+    if plan.enabled and plan.present and plan.runtime_version:
         if plan.changed:
             active_now = _unit_is_active(run.ctx, run.systemctl, "alma-server.service", issues)
             if active_now is True and _systemctl_checked(run.ctx, run.systemctl, ["restart", "alma-server.service"], "failed to restart alma-server.service", issues, timeout=20, warn_prefix=""):
@@ -648,6 +676,9 @@ def reconcile_user_services(
     alma_present = alma_id != "absent"
     alma_enabled = _read_alma_desired_enabled(ctx) if (do_alma and has_alma) else False
     alma_binary_missing = do_alma and has_alma and alma_enabled and not alma_present
+    alma_runtime = _alma_runtime_version(ctx) if do_alma and has_alma and alma_enabled and alma_present else ""
+    alma_runtime_missing = do_alma and has_alma and alma_enabled and alma_present and not alma_runtime
+    alma_deferred = _ALMA_MISSING_REC if alma_binary_missing else _ALMA_RUNTIME_REC if alma_runtime_missing else None
     wg_topology_digest = _deployed_file_digest(ctx.home / ".config/dotfiles/wireguard/topology.toml") if (do_wg and has_wg) else "absent"
     wg_topology_missing = do_wg and has_wg and wg_topology_digest == "absent"
     ssh_config_digest = _deployed_file_digest(ctx.home / ".ssh/config") if ((do_tunnels and tunnels) or (do_wg and has_wg)) else "absent"
@@ -670,7 +701,7 @@ def reconcile_user_services(
     if do_alma and has_alma:
         expected_digests.update({
             "alma-unit": str(digests.get("alma_unit") or ""),
-            "alma-sandbox": str(digests.get("alma_sandbox") or ""),
+            "alma-sandbox": alma_runtime,
             "alma-policy": str(digests.get("alma_policy") or ""),
             "alma-bin": alma_id,
             "alma-enabled": "1" if alma_enabled else "0",
@@ -740,15 +771,16 @@ def reconcile_user_services(
     alma_plan = _SingleUnitPlan(
         selected=has_alma,
         changed=(
-            do_alma and has_alma
+            do_alma and has_alma and not alma_runtime_missing
             and (not prev_alma or any(prev_digests.get(k) != expected_digests.get(k) for k in ("alma-unit", "alma-sandbox", "alma-policy", "alma-bin", "alma-enabled")))
         ),
         removed=removed_alma,
         wants_to_remove=_path_present_for_removal(wants_dir / "alma-server.service") if (do_alma and ((has_alma and not alma_enabled) or removed_alma)) else False,
         unit_to_remove=_path_present_for_removal(user_unit_dir / "alma-server.service") if removed_alma else False,
-        missing_link=_needs_symlink(wants_dir / "alma-server.service", "../alma-server.service") if (do_alma and has_alma and alma_enabled) else False,
+        missing_link=_needs_symlink(wants_dir / "alma-server.service", "../alma-server.service") if (do_alma and has_alma and alma_enabled and not alma_runtime_missing) else False,
         enabled=alma_enabled,
         present=alma_present,
+        runtime_version=alma_runtime,
     )
 
     legacy_wants: list[Path] = [p for p in sorted(wants_dir.glob("nat-traversal@*.service")) if _path_present_for_removal(p)] if (do_legacy and wants_dir.is_dir()) else []
@@ -769,7 +801,7 @@ def reconcile_user_services(
             ("tunnels", do_tunnels, bool(tunnel_plan.removed_units or tunnel_plan.changed or tunnel_plan.missing_links), _SSH_MISSING_REC if ssh_config_missing else None, bool(tunnels)),
             ("vpns", do_vpns, bool(vpn_plan.removed_units or vpn_plan.changed), None, bool(vpns)),
             ("wg", do_wg, bool(wg_plan.removed or wg_plan.changed), _WG_MISSING_REC if wg_topology_missing else None, has_wg),
-            ("alma", do_alma, bool(alma_plan.removed or alma_plan.changed or alma_plan.missing_link or (has_alma and not alma_enabled and alma_plan.wants_to_remove)), _ALMA_MISSING_REC if alma_binary_missing else None, has_alma),
+            ("alma", do_alma, bool(alma_plan.removed or alma_plan.changed or alma_plan.missing_link or (has_alma and not alma_enabled and alma_plan.wants_to_remove)), alma_deferred, has_alma),
         )
         for key, in_scope, needs_bus, deferred_rec, active in table:
             if not in_scope:
@@ -788,7 +820,7 @@ def reconcile_user_services(
                 items.pop(key, None)
 
     def _deferred_missing(state_out: dict[str, Any]) -> DomainOutcome | None:
-        for flag, rec in ((ssh_config_missing, _SSH_MISSING_REC), (wg_topology_missing, _WG_MISSING_REC), (alma_binary_missing, _ALMA_MISSING_REC)):
+        for flag, rec in ((ssh_config_missing, _SSH_MISSING_REC), (wg_topology_missing, _WG_MISSING_REC), (alma_binary_missing, _ALMA_MISSING_REC), (alma_runtime_missing, _ALMA_RUNTIME_REC)):
             if flag:
                 return DomainOutcome("user-services", status="deferred", summary=rec["summary"], reason=rec["reason"], retry_hint=rec["retry_hint"], actions=actions, state=state_out)
         return None
@@ -814,7 +846,7 @@ def reconcile_user_services(
     bus_ok = bool(systemctl and run_cmd([systemctl, "--user", "show-environment"], env=ctx.env, timeout=5).returncode == 0)
 
     alma_stale_reason: str | None = None
-    if do_alma and has_alma and alma_enabled and alma_present and bus_ok and systemctl:
+    if alma_plan.runtime_version and bus_ok and systemctl:
         alma_active = _unit_is_active(ctx, systemctl, "alma-server.service", sub_issues["alma"])
         if alma_active is True:
             if alma_stale_reason := _alma_running_stale_release(ctx, systemctl):

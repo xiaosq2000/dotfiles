@@ -2,7 +2,9 @@ use crate::doctor::{
     ReconcileLedger, SetupDetailLine, build_doctor_snapshot, build_snapshot,
     format_setup_domain_lines, inspect_system_plan, load_reconcile_ledger, print_doctor_pretty,
 };
-use crate::infra::{home_dir, load_chezmoi_data, which, xdg_state_home};
+use crate::infra::{
+    ValidatedRuntime, home_dir, load_chezmoi_data, which, xdg_config_home, xdg_state_home,
+};
 use crate::model::{ChezmoiData, SetupState, SystemCheck, project_domain_state};
 use crate::process::run_capture;
 use crate::ui::{Spinner, Ui, format_duration};
@@ -93,23 +95,39 @@ fn print_system_plan(u: &Ui, plan: &SystemCheck, no_initramfs: bool, dry_run: bo
     }
 }
 
-pub fn exec_helper(name: &str, args: &[String]) -> Result<i32> {
-    let binary = home_dir().join(".local/libexec/dotfiles").join(name);
-    if !binary.is_file() {
-        Ui::stderr().print_err_stderr(
-            &format!("helper '{name}' not found"),
-            Some(&format!("{} — run `chezmoi apply`", binary.display())),
-        );
-        return Ok(1);
-    }
+pub fn checked_runtime() -> Option<ValidatedRuntime> {
+    ValidatedRuntime::resolve()
+        .map_err(|err| {
+            Ui::stderr().print_err_stderr(&format!("{err:#}"), None);
+        })
+        .ok()
+}
 
-    let mut cmd = if name == "dotfiles-reconcile" {
-        crate::provider_exec::reconcile_command(&binary)
-    } else {
-        Command::new(&binary)
+pub fn cmd_alma_sandbox(dry_run: bool, args: &[String]) -> Result<i32> {
+    // Clap consumes the separator; restore it before argparse sees payload flags.
+    let flags = dry_run.then_some("--dry-run").into_iter().chain(["--"]);
+    exec_helper(
+        "alma-server-sandbox",
+        flags.chain(args.iter().map(String::as_str)),
+    )
+}
+
+pub fn exec_helper(
+    name: &str,
+    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+) -> Result<i32> {
+    let Some(rt) = checked_runtime() else {
+        return Ok(1);
     };
-    let err = cmd.args(args).exec();
-    Err(anyhow::anyhow!("failed to exec {}: {err}", binary.display()))
+    let binary = rt.helper(name);
+    let err = Command::new(&binary)
+        .env("DOTFILES_ENGINE_BIN", &rt.engine_bin)
+        .args(args)
+        .exec();
+    Err(anyhow::anyhow!(
+        "failed to exec {}: {err}",
+        binary.display()
+    ))
 }
 
 pub fn cmd_doctor(json_out: bool) -> Result<i32> {
@@ -210,7 +228,42 @@ fn run_pre_apply_secrets_reconcile(
     let _ = fs::remove_dir_all(&cfg_dir);
 }
 
+fn preview_config() -> Result<Option<PathBuf>> {
+    let (rc, source, _) = run_capture("chezmoi", &["source-path"]);
+    let template = Path::new(&source).join("private_dot_config/dotfiles/reconcile.json.tmpl");
+    if rc != 0 || !template.is_absolute() || !template.is_file() {
+        return Ok(None);
+    }
+    let rendered = Command::new("chezmoi")
+        .arg("execute-template")
+        .stdin(fs::File::open(template)?)
+        .output()?;
+    if !rendered.status.success() || rendered.stdout.is_empty() {
+        return Ok(None);
+    }
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let path = env::temp_dir().join(format!(
+        "dotfiles-preview-{}-{stamp}.json",
+        std::process::id()
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    if let Err(err) = file.write_all(&rendered.stdout) {
+        let _ = fs::remove_file(&path);
+        return Err(err.into());
+    }
+    Ok(Some(path))
+}
+
 pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
+    let Some(rt) = checked_runtime() else {
+        return Ok(1);
+    };
+    let reconcile_bin = rt.helper("dotfiles-reconcile");
+    let home = home_dir();
     if which("chezmoi").is_none() {
         bail!("chezmoi not found on PATH");
     }
@@ -362,10 +415,24 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         if !status.success() {
             return Ok(status.code().unwrap_or(1));
         }
-        let reconcile_bin = home_dir().join(".local/libexec/dotfiles/dotfiles-reconcile");
-        if reconcile_bin.is_file() {
+        {
             let mut rec_cmd = crate::provider_exec::reconcile_command(&reconcile_bin);
             rec_cmd.args(["--trigger", "sync", "--dry-run"]);
+            let mut temporary = None;
+            if !xdg_config_home(&home)
+                .join("dotfiles/reconcile.json")
+                .try_exists()?
+            {
+                let Some(path) = preview_config()? else {
+                    uerr.print_note_stderr(
+                        "skipping reconcile preview: configuration not yet available",
+                        None,
+                    );
+                    return Ok(0);
+                };
+                rec_cmd.arg("--config").arg(&path);
+                temporary = Some(path);
+            }
             if opts.no_sudo {
                 rec_cmd.arg("--no-sudo");
             }
@@ -375,7 +442,11 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
             if opts.no_externals {
                 rec_cmd.arg("--no-externals");
             }
-            let rec_status = rec_cmd.status()?;
+            let status = rec_cmd.status();
+            if let Some(path) = temporary {
+                fs::remove_file(path)?;
+            }
+            let rec_status = status?;
             if !rec_status.success() {
                 return Ok(rec_status.code().unwrap_or(1));
             }
@@ -421,15 +492,13 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
     // enabled vault bundles never validate against a stale reconcile.json) and
     // `DOTFILES_SYNC_KEYLESS=1` (so interrupted applies leave the ledger Pending
     // rather than publishing a premature Ready state).
-    let home = home_dir();
-    let reconcile_bin = home.join(".local/libexec/dotfiles/dotfiles-reconcile");
+
     if let Some(ref data) = chezmoi_data
         && let Some(machine) = data.machines.get(&data.machine)
         && machine.bundles.iter().any(|b| b == "secrets")
         && machine.bundles.iter().any(|b| b == "vault")
         && !data.secrets.age_recipient.trim().is_empty()
         && resolve_age_key_path(data, &home).is_some_and(|p| !is_nonempty_regular_key(&p))
-        && reconcile_bin.is_file()
     {
         run_pre_apply_secrets_reconcile(data, &machine.bundles, &home, &reconcile_bin);
     }
@@ -469,7 +538,7 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         return Ok(verify_status.code().unwrap_or(1));
     }
 
-    let reconcile_exit_code = if reconcile_bin.is_file() {
+    let reconcile_exit_code = {
         let mut rec_cmd = crate::provider_exec::reconcile_command(&reconcile_bin);
         rec_cmd.args(["--trigger", "sync"]);
         if !key_present_before_apply {
@@ -492,8 +561,6 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         } else {
             None
         }
-    } else {
-        None
     };
 
     let elapsed = format_duration(started.elapsed());

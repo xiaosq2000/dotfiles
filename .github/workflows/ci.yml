@@ -93,6 +93,7 @@ jobs:
           python3 tests/check_dual_profile.py
           python3 tests/check_hardware_providers.py
           python3 tests/check_reconcile.py
+          python3 -m unittest tests/check_release.py -v
 
   smoke:
     runs-on: ubuntu-latest

@@ -1298,7 +1298,7 @@ def main():
         and os.environ.get("DOTFILES_RECONCILE_ACTIVE") != "1"
         and os.environ.get("DOTFILES_UPGRADE_BATCH") != "1"
     ):
-        reconcile_bin = HOME / ".local/libexec/dotfiles/dotfiles-reconcile"
+        reconcile_bin = Path(__file__).resolve().with_name("dotfiles-reconcile")
         if reconcile_bin.is_file() and os.access(reconcile_bin, os.X_OK):
             hook_cmd = [str(reconcile_bin), "--trigger", "fetch"]
             for identifier in safe_changed_ids:

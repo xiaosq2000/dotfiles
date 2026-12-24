@@ -4,13 +4,17 @@
 import copy
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
-import tomllib
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-RECONCILE = ROOT / "dot_local/libexec/dotfiles/executable_agent-reconcile.py"
+RECONCILE = ROOT / ".chezmoitemplates/agent-reconcile.py"
 NOTIFY = ROOT / "private_dot_agents/hooks/executable_agent-notify.py"
 AGENTS = tomllib.loads((ROOT / ".chezmoidata/agents.toml").read_text())["agents"]
 

@@ -48,10 +48,9 @@ fn executable(p: &Path) -> bool {
 
 pub fn find(name: &str) -> Option<PathBuf> {
     if matches!(name, "dotfiles-reconcile" | "dotfiles-fetch") {
-        let path = home_dir().join(".local/libexec/dotfiles").join(name);
-        if executable(&path) {
-            return Some(path);
-        }
+        return crate::infra::ValidatedRuntime::resolve()
+            .ok()
+            .map(|rt| rt.helper(name));
     }
     env::split_paths(&tool_path())
         .map(|p| p.join(name))
@@ -59,7 +58,11 @@ pub fn find(name: &str) -> Option<PathBuf> {
 }
 
 pub fn command(name: &str, batch: bool) -> Command {
-    let mut cmd = Command::new(find(name).unwrap_or_else(|| name.into()));
+    let path = find(name).unwrap_or_else(|| match name {
+        "dotfiles-fetch" | "dotfiles-reconcile" => PathBuf::new(),
+        _ => name.into(),
+    });
+    let mut cmd = Command::new(path);
     if matches!(name, "mise" | "pixi") {
         cmd.current_dir(home_dir());
     }

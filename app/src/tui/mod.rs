@@ -35,10 +35,28 @@ use std::process::Command;
 use std::time::Duration;
 
 fn current_dotfiles_exe() -> String {
+    // Never resolve a replacement engine on PATH. Subcommands validate their
+    // runtime again when the queued action executes.
     env::current_exe()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "dotfiles".to_string())
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+impl App {
+    fn queue_runtime(&mut self, label: String, args: Vec<String>, pause: PauseMode) {
+        match crate::infra::ValidatedRuntime::resolve() {
+            Ok(rt) => {
+                self.pending_action = Some(PendingAction::RunCommand {
+                    label,
+                    prog: rt.engine_bin.to_string_lossy().into_owned(),
+                    args,
+                    pause,
+                });
+            }
+            Err(err) => self.status_msg = Some(format!("{err:#}")),
+        }
+    }
 }
 
 struct TerminalGuard {
@@ -455,40 +473,35 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
             });
         }
         KeyCode::Enter | KeyCode::Char('x') if app.tab == Tab::Safety => {
-            let helper = home_dir().join(".local/libexec/dotfiles/agent-jail");
-            app.pending_action = Some(PendingAction::RunCommand {
-                label: "agent-jail --agent none --dry-run".to_string(),
-                prog: helper.to_string_lossy().into_owned(),
-                args: vec![
+            app.queue_runtime(
+                "agent-jail --agent none --dry-run".to_string(),
+                vec![
+                    "jail".into(),
                     "--agent".to_string(),
                     "none".to_string(),
                     "--dry-run".to_string(),
                     "--".to_string(),
                     "true".to_string(),
                 ],
-                pause: PauseMode::Always,
-            });
+                PauseMode::Always,
+            );
         }
         KeyCode::Enter if app.tab == Tab::Themes => {
             if let Some(item) = app.themes.get(app.theme_idx) {
-                let helper = home_dir().join(".local/libexec/dotfiles/theme");
-                app.pending_action = Some(PendingAction::RunCommand {
-                    label: format!("theme {}", item.slug),
-                    prog: helper.to_string_lossy().into_owned(),
-                    args: vec![item.slug.clone()],
-                    pause: PauseMode::Never,
-                });
+                app.queue_runtime(
+                    format!("theme {}", item.slug),
+                    vec!["theme".into(), item.slug.clone()],
+                    PauseMode::Never,
+                );
             }
         }
         KeyCode::Char('p') if app.tab == Tab::Themes => {
             if let Some(item) = app.themes.get(app.theme_idx) {
-                let helper = home_dir().join(".local/libexec/dotfiles/theme");
-                app.pending_action = Some(PendingAction::RunCommand {
-                    label: format!("theme --dry-run {}", item.slug),
-                    prog: helper.to_string_lossy().into_owned(),
-                    args: vec!["--dry-run".to_string(), item.slug.clone()],
-                    pause: PauseMode::Always,
-                });
+                app.queue_runtime(
+                    format!("theme --dry-run {}", item.slug),
+                    vec!["theme".into(), "--dry-run".to_string(), item.slug.clone()],
+                    PauseMode::Always,
+                );
             }
         }
         KeyCode::Enter if app.browsing_collections() => {
@@ -500,27 +513,24 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
         }
         KeyCode::Enter | KeyCode::Char('x') if app.tab == Tab::Agents => {
             if let Some(ToolItemKind::Agent(agent)) = app.selected_tool_item() {
-                let helper = home_dir().join(".local/libexec/dotfiles/agent-jail");
-                app.pending_action = Some(PendingAction::RunCommand {
-                    label: format!("agent-jail --wrap {agent} --dry-run"),
-                    prog: helper.to_string_lossy().into_owned(),
-                    args: vec![
+                app.queue_runtime(
+                    format!("agent-jail --wrap {agent} --dry-run"),
+                    vec![
+                        "jail".into(),
                         "--wrap".to_string(),
                         agent.to_string(),
                         "--dry-run".to_string(),
                     ],
-                    pause: PauseMode::Always,
-                });
+                    PauseMode::Always,
+                );
             }
         }
         KeyCode::Char('S') if app.tab == Tab::Agents => {
-            let helper = home_dir().join(".local/libexec/dotfiles/dotfiles-reconcile");
-            app.pending_action = Some(PendingAction::RunCommand {
-                label: "agent skills".to_string(),
-                prog: helper.to_string_lossy().into_owned(),
-                args: vec!["skills".to_string()],
-                pause: PauseMode::Always,
-            });
+            app.queue_runtime(
+                "agent skills".to_string(),
+                vec!["reconcile".into(), "skills".to_string()],
+                PauseMode::Always,
+            );
         }
         KeyCode::Char('u') if app.tab == Tab::Software => {
             if !app.upgrade_probe_in_flight {
@@ -547,13 +557,11 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
             });
         }
         KeyCode::Char('f') if app.tab == Tab::Software => {
-            let helper = home_dir().join(".local/libexec/dotfiles/dotfiles-fetch");
-            app.pending_action = Some(PendingAction::RunCommand {
-                label: "dotfiles fetch sync".to_string(),
-                prog: helper.to_string_lossy().into_owned(),
-                args: vec!["sync".to_string()],
-                pause: PauseMode::Always,
-            });
+            app.queue_runtime(
+                "dotfiles fetch sync".to_string(),
+                vec!["fetch".into(), "sync".to_string()],
+                PauseMode::Always,
+            );
         }
         KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Char('t') if app.tab == Tab::Network => {
             activate_network_item_in_tui(app, jobs);
@@ -976,6 +984,7 @@ mod tests {
                 assert_eq!(
                     args,
                     vec![
+                        "jail".to_string(),
                         "--agent".to_string(),
                         "none".to_string(),
                         "--dry-run".to_string(),

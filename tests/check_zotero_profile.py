@@ -7,12 +7,16 @@ import os
 import subprocess
 import sys
 import tempfile
-import tomllib
 from pathlib import Path
 from zipfile import ZipFile
 
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
 ROOT = Path(__file__).resolve().parents[1]
-RECONCILE = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"
+RECONCILE = ROOT / "app/runtime/dotfiles-reconcile"
 PLUGINS = tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text())["zotero_plugins"]
 BBT = "better-bibtex@iris-advies.com"
 EXTRA = "extra-meta@dotfiles.local"
