@@ -164,6 +164,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
                         hook_tool,
                         spec,
                     )
+                    assert '[ "$(id -u)" -ne 0 ] || exit 0;' in spec["postinstall"], (machine, hook_tool, spec)
         else:
             assert machine == "container", f"unexpected missing mise config on {machine}"
         script_entries = [p for p, e in entries.items() if e["type"] == "script"]

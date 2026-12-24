@@ -29,6 +29,12 @@ app
 mise.toml
 tests
 
+# Python bytecode generated in the source tree.
+**/__pycache__
+**/__pycache__/**
+**/*.pyc
+**/*.pyo
+
 # Keep local archives out of the destination. Actual checkouts must live outside
 # this tree: ignoring them does not stop chezmoi loading their template data.
 .worktrees
