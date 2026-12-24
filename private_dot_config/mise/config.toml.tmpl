@@ -28,7 +28,7 @@ status = { missing_tools = "never", show_env = false, show_tools = false }
 {{-       $fields = append $fields (printf "components = %s" ($components | toJson)) }}
 {{-     end }}
 {{-     if $hasPost }}
-{{-       $hook := printf `sh -c 'df="$HOME/.local/share/mise/shims/dotfiles"; [ -x "$df" ] || exit 0; exec "$df" reconcile --trigger mise --tool %s --quiet'` $id }}
+{{-       $hook := printf `sh -c '[ "$(id -u)" -ne 0 ] || exit 0; df="$HOME/.local/share/mise/shims/dotfiles"; [ -x "$df" ] || exit 0; exec "$df" reconcile --trigger mise --tool %s --quiet'` $id }}
 {{-       $fields = append $fields (printf "postinstall = %s" ($hook | quote)) }}
 {{-     end }}
 {{ $spec.tool | quote }} = { {{ join ", " $fields }} }
