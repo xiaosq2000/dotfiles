@@ -428,7 +428,6 @@ def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict[str, Any] | None
     actions: list[str] = []
     issues: list[str] = []
     new_digests = dict(prev_digests)
-    new_digests.pop("nvim_plugins", None)
 
     selection = ctx.config.get("selection") or {}
     packages = selection.get("packages") or []

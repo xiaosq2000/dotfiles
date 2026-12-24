@@ -36,8 +36,7 @@ base_spec = {
     "claude_profile": "strict",
 }
 
-# 1. Claude settings: strict vs remote-control privacy, gh deny/ask, Stop hook,
-#    and automatic cleanup of retired key-guard.py and RTK PreToolUse hooks.
+# 1. Claude settings: strict vs remote-control privacy, gh deny/ask, Stop notification and custom hooks.
 claude_in = json.dumps({
     "theme": "dark",
     "env": {"CUSTOM_VAR": "keep", "DO_NOT_TRACK": "1"},
@@ -45,11 +44,6 @@ claude_in = json.dumps({
     "hooks": {
         "PreToolUse": [
             {"matcher": "Bash", "hooks": [{"type": "command", "command": "other-hook"}]},
-            {"matcher": "Bash", "hooks": [
-                {"type": "command", "command": "rtk hook claude"},
-                {"type": "command", "command": "~/.claude/hooks/rtk-rewrite.sh"},
-            ]},
-            {"matcher": "Bash|Read", "hooks": [{"type": "command", "command": "~/.agents/hooks/key-guard.py"}]},
         ]
     },
 })
@@ -84,18 +78,17 @@ for conflict in ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELEMETRY"
 assert rc_out["env"]["DISABLE_AUTOUPDATER"] == "1"
 assert rc_out["env"]["DISABLE_ERROR_REPORTING"] == "1"
 
-# 2. Codex config: [otel] privacy, MCP injection, idempotency, and automatic
-#    migration stripping legacy default_permissions = "key-guard" + [permissions.key-guard].
+# 2. Codex config: [otel] privacy, MCP injection, idempotency and local permissions.
 codex_in = (
-    'default_permissions = "key-guard"\n'
+    'default_permissions = "local"\n'
     'model = "gpt-6.1"\n\n'
     '[otel]\n'
     'exporter = "otlp"\n'
     'custom_flag = true\n\n'
-    '[permissions.key-guard]\n'
-    'description = "legacy"\n'
+    '[permissions.local]\n'
+    'description = "custom"\n'
     'extends = ":workspace"\n\n'
-    '[permissions.key-guard.filesystem]\n'
+    '[permissions.local.filesystem]\n'
     '"~/.secrets" = "deny"\n\n'
     '[projects."/tmp/demo"]\n'
     'trust_level = "trusted"\n'
@@ -118,8 +111,8 @@ mcp_spec["agents"]["mcp"] = {
 codex_res = run_reconcile("codex-config", codex_in, mcp_spec)
 codex_parsed = tomllib.loads(codex_res.stdout)
 assert codex_parsed["model"] == "gpt-6.1"
-assert "default_permissions" not in codex_parsed
-assert "permissions" not in codex_parsed
+assert codex_parsed["default_permissions"] == "local"
+assert codex_parsed["permissions"] == tomllib.loads(codex_in)["permissions"]
 assert codex_parsed["otel"]["exporter"] == "none"
 assert codex_parsed["otel"]["log_user_prompt"] is False
 assert codex_parsed["otel"]["custom_flag"] is True
@@ -132,13 +125,11 @@ assert codex_parsed["mcp_servers"]["demo"] == {
 assert "skipped" not in codex_parsed["mcp_servers"]
 assert run_reconcile("codex-config", codex_res.stdout, mcp_spec).stdout == codex_res.stdout
 
-# 3. Codex hooks: preserves Herdr SessionStart and unrelated PreToolUse, strips retired key-guard and RTK, adds Stop notify
+# 3. Codex hooks: preserves Herdr SessionStart and unrelated PreToolUse, adds Stop notify
 codex_hooks_in = json.dumps({
     "hooks": {
         "PreToolUse": [
             {"matcher": "Bash", "hooks": [{"type": "command", "command": "custom-codex-hook"}]},
-            {"matcher": "Bash", "hooks": [{"type": "command", "command": "rtk hook codex"}]},
-            {"matcher": "Bash|mcp__.*", "hooks": [{"type": "command", "command": "~/.agents/hooks/key-guard.py"}]},
         ],
         "SessionStart": [{"hooks": [{"type": "command", "command": "bash herdr.sh"}]}],
     }
@@ -151,15 +142,13 @@ assert len(ch_out["hooks"]["SessionStart"]) == 1
 assert len(ch_out["hooks"]["Stop"]) == 1
 assert run_reconcile("codex-hooks", ch_res.stdout, base_spec).stdout == ch_res.stdout
 
-# 4. Antigravity CLI hooks & MCP: preserves Herdr hook, strips legacy dotfiles-key-guard, sets Stop notify
+# 4. Antigravity CLI hooks & MCP: preserves Herdr hook, sets Stop notify
 agy_hooks_in = json.dumps({
     "herdr": {"PreInvocation": [{"type": "command", "command": "bash herdr.sh", "timeout": 10}]},
-    "dotfiles-key-guard": {"PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "~/.agents/hooks/key-guard.py"}]}]},
 })
 ah_res = run_reconcile("agy-hooks", agy_hooks_in, base_spec)
 ah_out = json.loads(ah_res.stdout)
 assert "herdr" in ah_out
-assert "dotfiles-key-guard" not in ah_out
 assert ah_out["dotfiles-agent-notify"]["Stop"][0]["command"] == AGENTS["hooks"]["notify"]
 assert run_reconcile("agy-hooks", ah_res.stdout, base_spec).stdout == ah_res.stdout
 
@@ -175,8 +164,8 @@ assert "skipped" not in am_out["mcpServers"]
 assert run_reconcile("agy-mcp", am_res.stdout, mcp_spec).stdout == am_res.stdout
 
 # 5. Pi settings: preserves interactive model/thinking prefs and local/object packages,
-#    deduplicates pinned specs, merges declarative runtime settings, cleans legacy
-#    inherit-only overrides, and enforces subagent modelScope / role overrides.
+#    deduplicates pinned specs, merges declarative runtime settings,
+#    and enforces subagent modelScope / role overrides.
 pi_wanted = [f"npm:{name}" for name in AGENTS["pi"]["packages"]]
 pi_first_name = AGENTS["pi"]["packages"][0]
 pi_second_name = AGENTS["pi"]["packages"][1]
@@ -204,12 +193,11 @@ pi_in = json.dumps({
         pi_filtered_pkg,
     ],
     "subagents": {
-        "defaultSubagentOnlyExtensions": ["~/.pi/agent/extensions/dotfiles-guard.ts", "~/.pi/agent/extensions/custom.ts"],
+        "defaultSubagentOnlyExtensions": ["~/.pi/agent/extensions/custom.ts"],
         "agentOverrides": {
-            "scout": {"inheritProjectContext": True, "inheritGlobalContext": True},
             "worker": {"inheritProjectContext": True, "inheritGlobalContext": False},
             "oracle": {"model": "google-ai-ultra/gemini-4-carbon", "thinking": "high"},
-            "reviewer": {"tools": ["read", "grep"], "inheritProjectContext": True, "inheritGlobalContext": True},
+            "reviewer": {"tools": ["read", "grep"]},
             "custom-role": {"model": "openai/gpt-6.3-astra"},
         },
     },
@@ -243,9 +231,6 @@ for model_key, override in AGENTS["pi"]["compaction"]["modelOverrides"].items():
 assert pi_out["subagents"]["defaultInheritGlobalContext"] is True
 assert pi_out["subagents"]["defaultSubagentOnlyExtensions"] == ["~/.pi/agent/extensions/custom.ts"]
 assert pi_out["subagents"]["modelScope"] == AGENTS["pi"]["subagents"]["modelScope"]
-# Legacy inheritProjectContext/inheritGlobalContext pair stripped, managed model/thinking merged,
-# while explicit opt-out (inheritGlobalContext: False) and custom local fields/roles survive.
-assert "inheritGlobalContext" not in pi_out["subagents"]["agentOverrides"]["scout"]
 assert pi_out["subagents"]["agentOverrides"]["scout"] == AGENTS["pi"]["subagents"]["agentOverrides"]["scout"]
 assert pi_out["subagents"]["agentOverrides"]["oracle"] == {"model": "inherit", "thinking": False}
 assert pi_out["subagents"]["agentOverrides"]["worker"] == {
@@ -262,24 +247,6 @@ assert pi_out["subagents"]["agentOverridesByProvider"] == AGENTS["pi"]["subagent
 assert run_reconcile("pi-settings", pi_res.stdout, base_spec).stdout == pi_res.stdout
 compact_pi = json.dumps(pi_out, separators=(",", ":"))
 assert run_reconcile("pi-settings", compact_pi, base_spec).stdout == compact_pi
-
-# Pure legacy agentOverrides (with no managed role overrides) are dropped completely.
-minimal_pi_spec = copy.deepcopy(base_spec)
-minimal_pi_spec["agents"]["pi"] = {
-    "packages": list(AGENTS["pi"]["packages"]),
-    "subagents": {"defaultInheritGlobalContext": True},
-}
-pi_legacy_only = json.dumps({
-    "packages": pi_wanted,
-    "subagents": {
-        "agentOverrides": {
-            "scout": {"inheritProjectContext": True, "inheritGlobalContext": True},
-            "delegate": {"inheritProjectContext": True, "inheritGlobalContext": True},
-        }
-    },
-})
-pi_legacy_out = json.loads(run_reconcile("pi-settings", pi_legacy_only, minimal_pi_spec).stdout)
-assert pi_legacy_out["subagents"] == {"defaultInheritGlobalContext": True}, pi_legacy_out
 
 # Explicit empty defaultTools opt-out and per-agent modelScope.agents are preserved.
 pi_optout_in = json.dumps({
@@ -389,23 +356,6 @@ claude_stop = subprocess.run(
 )
 assert claude_stop.stdout == ""
 
-# Malformed config containing a retired hook reference must fail non-zero rather
-# than returning exit 0 while .chezmoiremove retires legacy hooks; unrelated
-# malformed configs still leave the file unchanged with a stderr warning.
-for bad_target, bad_body in (
-    ("claude-settings", '{"hooks": "~/.agents/hooks/key-guard.py" BROKEN'),
-    ("claude-settings", '{"hooks": "~/.claude/hooks/rtk-rewrite.sh" BROKEN'),
-    ("codex-hooks", '{"hooks": "rtk hook codex" BROKEN'),
-):
-    bad_retired = subprocess.run(
-        [sys.executable, str(RECONCILE), bad_target, "--spec", json.dumps(base_spec)],
-        input=bad_body,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert bad_retired.returncode != 0 and "retired hook references remain" in bad_retired.stderr, bad_retired
-    assert bad_retired.stdout == "", bad_retired
 bad_plain = subprocess.run(
     [sys.executable, str(RECONCILE), "claude-settings", "--spec", json.dumps(base_spec)],
     input="{not valid json",

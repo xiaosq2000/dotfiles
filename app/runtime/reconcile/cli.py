@@ -17,7 +17,6 @@ from .common import (
     DomainOutcome,
     ReconcileContext,
     build_env,
-    cleanup_legacy_markers,
     load_config,
     load_state,
     merge_itemized_domain_entry,
@@ -48,7 +47,7 @@ FETCH_ROUTES: dict[str, tuple[tuple[str, frozenset[str] | None], ...]] = {
 _STATUS_SEVERITY = {"skipped": 0, "ok": 1, "deferred": 2, "error": 3}
 _ITEMIZED_DOMAIN_META: dict[str, tuple[tuple[str, ...], str, str, str]] = {
     "integrations": (("pnpm", "herdr", "source_repo", "zotero"), "integration", "integration_failed", "Zotero setup deferred"),
-    "user-services": (("legacy", "refresh", "tunnels", "vpns", "wg", "alma"), "service", "service_failed", "user services deferred"),
+    "user-services": (("refresh", "tunnels", "vpns", "wg", "alma"), "service", "service_failed", "user services deferred"),
 }
 _DOMAIN_HANDLERS: dict[str, Callable[[ReconcileContext, dict[str, Any] | None, set[str] | None], DomainOutcome]] = {
     "secrets": lambda ctx, _prev, _sub: reconcile_secrets(ctx),
@@ -355,8 +354,6 @@ def main(argv: list[str] | None = None) -> int:
 
         if not ctx.dry_run:
             save_state(ctx.state_path, state)
-            if trigger in {"sync", "chezmoi", "manual"} and args.domain is None:
-                cleanup_legacy_markers(ctx.state_dir)
 
     if args.json:
         overall = "error" if any(o.status == "error" for o in outcomes) else ("deferred" if any(o.status == "deferred" for o in outcomes) else "ok")

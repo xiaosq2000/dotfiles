@@ -3,12 +3,16 @@
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
-import tomllib
+from pathlib import Path
 
 from policy_data import effective_policy
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 machines = tomllib.loads((ROOT / ".chezmoidata/machines.toml").read_text())["machines"]
@@ -70,7 +74,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
             env=environment, text=True,
         )
         entries = json.loads(rendered)
-        for _path, entry in entries.items():
+        for entry in entries.values():
             if entry["type"] == "script" and entry["contents"].strip():
                 subprocess.run(["bash", "-n"], input=entry["contents"], text=True, check=True)
                 subprocess.run(

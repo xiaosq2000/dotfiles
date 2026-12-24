@@ -1,7 +1,11 @@
 """Resolve additive policy lists for source-level checks and jail fixtures."""
 
 from pathlib import Path
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 
 def effective_policy(root: Path) -> dict:

@@ -8,10 +8,6 @@ reconciled file to stdout. Always fails open (returns stdin verbatim with a
 warning on stderr) so malformed local state or missing optional tools never
 abort `chezmoi apply`.
 
-Also strips legacy key-guard and retired RTK hook/sandbox entries left behind
-by earlier dotfiles versions (secret isolation is enforced uniformly at the OS
-level by agent-jail).
-
 Compatible with Python 3.10+ (e.g. Ubuntu 22.04). Only `codex-config` needs
 `tomllib` (Python 3.11+) or `tomli`.
 """
@@ -23,36 +19,13 @@ import re
 import sys
 
 TOML_HEADER = re.compile(r"^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$")
-TOML_TOP_DEFAULT = re.compile(r"^\s*default_permissions\s*=\s*(.*?)\s*(#.*)?$")
 CODEX_COMMENT = [
     "# Managed by chezmoi from .chezmoidata/agents.toml (agent-reconcile.py).",
     "# Edits to managed sections are overwritten on the next apply. See .chezmoidata/agents.toml.",
 ]
-MANAGED_CODEX_COMMENTS = set(CODEX_COMMENT) | {
-    "# Managed by chezmoi from .chezmoidata/agents.toml and .chezmoidata/policy.toml (agent-reconcile.py).",
-    "# Set by chezmoi from dot_codex/modify_private_config.toml, so an edit to",
-    "# this profile is undone by the next apply. See .chezmoidata/policy.toml.",
-}
-
-LEGACY_KEY_GUARD_CMD = "~/.agents/hooks/key-guard.py"
-LEGACY_RTK_HOOK_RE = re.compile(
-    r"(?:^|[\s/'\"])rtk-rewrite\.sh(?:$|[\s'\"])"
-    r"|(?:^|[\s/'\"])rtk\s+hook\b"
-)
-LEGACY_PI_GUARD_EXT = "~/.pi/agent/extensions/dotfiles-guard.ts"
 PI_SETTINGS_SCHEMA = "https://pi.dev/schemas/settings.schema.json"
 PI_MCP_SCHEMA = "https://pi.dev/schemas/mcp.schema.json"
 PI_MCP_EXTRA_KEYS = ("exposure", "toolExposure", "description", "timeout", "protocol")
-LEGACY_PI_INHERIT_AGENTS = (
-    "scout",
-    "worker",
-    "reviewer",
-    "researcher",
-    "oracle",
-    "delegate",
-    "evidence-auditor",
-)
-LEGACY_CODEX_PROFILE = "key-guard"
 
 
 def warn(target, message):
@@ -123,31 +96,6 @@ def upsert_hook_group(groups, command, matcher, hook_entry):
     return merged
 
 
-def is_retired_pre_tool_command(command):
-    return isinstance(command, str) and (
-        command == LEGACY_KEY_GUARD_CMD or bool(LEGACY_RTK_HOOK_RE.search(command))
-    )
-
-
-def remove_hook_commands(groups, predicate):
-    """Remove any hook entry whose command satisfies predicate, dropping now-empty groups."""
-    kept = []
-    for group in groups:
-        if not isinstance(group, dict):
-            kept.append(group)
-            continue
-        hooks = group.get("hooks")
-        if not isinstance(hooks, list):
-            kept.append(group)
-            continue
-        remaining = [h for h in hooks if not (isinstance(h, dict) and predicate(h.get("command")))]
-        if remaining:
-            entry = copy.deepcopy(group)
-            entry["hooks"] = remaining
-            kept.append(entry)
-    return kept
-
-
 def reconcile_claude_settings(raw, spec):
     agents = spec["agents"]
     privacy = agents["privacy"]
@@ -186,15 +134,6 @@ def reconcile_claude_settings(raw, spec):
     hooks = after.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         raise ValueError("'hooks' is not a JSON object")
-    pre = hooks.get("PreToolUse")
-    if pre is not None:
-        if not isinstance(pre, list):
-            raise ValueError("'hooks.PreToolUse' is not a JSON array")
-        cleaned_pre = remove_hook_commands(pre, is_retired_pre_tool_command)
-        if cleaned_pre:
-            hooks["PreToolUse"] = cleaned_pre
-        else:
-            hooks.pop("PreToolUse", None)
     stop = hooks.setdefault("Stop", [])
     if not isinstance(stop, list):
         raise ValueError("'hooks.Stop' is not a JSON array")
@@ -220,15 +159,6 @@ def reconcile_codex_hooks(raw, spec):
     hooks = after.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         raise ValueError("'hooks' is not a JSON object")
-    pre = hooks.get("PreToolUse")
-    if pre is not None:
-        if not isinstance(pre, list):
-            raise ValueError("'hooks.PreToolUse' is not a JSON array")
-        cleaned_pre = remove_hook_commands(pre, is_retired_pre_tool_command)
-        if cleaned_pre:
-            hooks["PreToolUse"] = cleaned_pre
-        else:
-            hooks.pop("PreToolUse", None)
     stop = hooks.setdefault("Stop", [])
     if not isinstance(stop, list):
         raise ValueError("'hooks.Stop' is not a JSON array")
@@ -283,14 +213,9 @@ def reconcile_codex_config(raw, spec):
         raise ValueError("[otel] is not a table")
     merged_otel = {**(existing_otel or {}), **otel_want}
 
-    has_legacy_key_guard = (
-        before.get("default_permissions") == LEGACY_CODEX_PROFILE
-        or LEGACY_CODEX_PROFILE in (before.get("permissions") or {})
-    )
     existing_mcp = before.get("mcp_servers") or {}
     if (
         raw.strip()
-        and not has_legacy_key_guard
         and before.get("otel") == merged_otel
         and all(existing_mcp.get(name) == cfg for name, cfg in mcp_want.items())
     ):
@@ -298,10 +223,6 @@ def reconcile_codex_config(raw, spec):
 
     def table_is_managed(table):
         norm = re.sub(r"[\s\"']", "", table)
-        if norm == f"permissions.{LEGACY_CODEX_PROFILE}" or norm.startswith(
-            f"permissions.{LEGACY_CODEX_PROFILE}."
-        ):
-            return True
         if norm == "otel":
             return True
         for name in mcp_want:
@@ -311,18 +232,13 @@ def reconcile_codex_config(raw, spec):
         return False
 
     kept = []
-    in_top, in_managed = True, False
+    in_managed = False
     for line in raw.splitlines():
         m = TOML_HEADER.match(line)
         if m:
-            in_top = False
             in_managed = table_is_managed(m.group(1))
-        if in_managed or line in MANAGED_CODEX_COMMENTS:
+        if in_managed or line in CODEX_COMMENT:
             continue
-        if in_top:
-            d = TOML_TOP_DEFAULT.match(line)
-            if d and d.group(1).strip().strip('"\'') == LEGACY_CODEX_PROFILE:
-                continue
         kept.append(line)
 
     blocks = list(CODEX_COMMENT)
@@ -350,14 +266,7 @@ def reconcile_codex_config(raw, spec):
 
     def without_managed(cfg):
         c = copy.deepcopy(cfg)
-        if c.get("default_permissions") == LEGACY_CODEX_PROFILE:
-            c.pop("default_permissions", None)
         c.pop("otel", None)
-        perms = c.get("permissions")
-        if isinstance(perms, dict):
-            perms.pop(LEGACY_CODEX_PROFILE, None)
-            if not perms:
-                c.pop("permissions")
         mcps = c.get("mcp_servers")
         if isinstance(mcps, dict):
             for name in mcp_want:
@@ -383,8 +292,6 @@ def reconcile_agy_hooks(raw, spec):
         raise ValueError("top level is not a JSON object")
     after = copy.deepcopy(before)
 
-    # Strip retired dotfiles-key-guard entry from previous versions.
-    after.pop("dotfiles-key-guard", None)
     after["dotfiles-agent-notify"] = {
         "Stop": [
             {
@@ -523,34 +430,9 @@ def reconcile_pi_settings(raw, spec):
     sub = after.get("subagents")
     if sub is not None and not isinstance(sub, dict):
         raise ValueError("'subagents' must be a JSON object")
-    if isinstance(sub, dict) and "defaultSubagentOnlyExtensions" in sub:
-        exts = sub["defaultSubagentOnlyExtensions"]
-        if not isinstance(exts, list):
-            raise ValueError("'subagents.defaultSubagentOnlyExtensions' must be an array")
-        cleaned = [e for e in exts if e != LEGACY_PI_GUARD_EXT]
-        if cleaned:
-            sub["defaultSubagentOnlyExtensions"] = cleaned
-        else:
-            sub.pop("defaultSubagentOnlyExtensions", None)
     if "defaultInheritGlobalContext" in sub_policy:
         sub = after.setdefault("subagents", {})
-        inherit_global = bool(sub_policy["defaultInheritGlobalContext"])
-        sub["defaultInheritGlobalContext"] = inherit_global
-        overrides = sub.get("agentOverrides")
-        if inherit_global and isinstance(overrides, dict):
-            for agent_name in LEGACY_PI_INHERIT_AGENTS:
-                entry = overrides.get(agent_name)
-                if (
-                    isinstance(entry, dict)
-                    and entry.get("inheritProjectContext") is True
-                    and entry.get("inheritGlobalContext") is True
-                ):
-                    entry.pop("inheritProjectContext", None)
-                    entry.pop("inheritGlobalContext", None)
-                    if not entry:
-                        overrides.pop(agent_name, None)
-            if not overrides:
-                sub.pop("agentOverrides", None)
+        sub["defaultInheritGlobalContext"] = bool(sub_policy["defaultInheritGlobalContext"])
 
     if "modelScope" in sub_policy:
         sub = after.setdefault("subagents", {})
@@ -651,18 +533,6 @@ def main():
             spec = json.loads(args.spec)
         output = HANDLERS[args.target](raw, spec)
     except Exception as error:  # noqa: BLE001 - preserve input on any modifier failure
-        retired_markers = (
-            "key-guard.py",
-            "dotfiles-guard.ts",
-            "dotfiles-key-guard",
-            "permissions.key-guard",
-        )
-        if any(marker in raw for marker in retired_markers) or LEGACY_RTK_HOOK_RE.search(raw):
-            warn(
-                args.target,
-                f"reconciliation failed while retired hook references remain (target left unchanged): {error}",
-            )
-            return 1
         warn(args.target, f"left file unchanged: {error}")
         output = raw
     sys.stdout.write(output)

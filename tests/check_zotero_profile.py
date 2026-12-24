@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for one-time Zotero bootstrap and desktop handoff."""
+"""Offline tests for Zotero profile and plugin bootstrap."""
 
 import fcntl
 import json
@@ -94,7 +94,7 @@ with tempfile.TemporaryDirectory(prefix="zotero-profile-") as directory:
     executable(home / ".local/bin/gh", GH)
     cfg = {
         "machine": "fixture", "schema_version": 1, "bundles": ["desktop"],
-        "zotero_plugins": dict(PLUGINS), "system_policy": {"test_root_prefix": str(home / "system")},
+        "zotero_plugins": dict(PLUGINS),
     }
 
     def run(*args, fault="", status="ok"):
@@ -206,72 +206,4 @@ with tempfile.TemporaryDirectory(prefix="zotero-profile-") as directory:
     run(status="deferred")
     assert other_record.is_symlink() and not calls.exists()
 
-    # The old launcher remains usable until dpkg finishes the APT handoff.
-    other_record.unlink()
-    other_record.write_text(json.dumps({"plugins": sorted(PLUGINS)}))
-    launcher = home / ".local/libexec/dotfiles/zotero-launch"
-    executable(launcher, r'''#!/usr/bin/env sh
-# Lightweight Zotero launcher that flushes any deferred plugin update right
-# before Zotero acquires .parentlock, then execs Zotero directly.
-set -eu
-
-STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
-DEFERRED="$STATE_HOME/dotfiles/zotero-deferred"
-RECONCILE="$HOME/.local/libexec/dotfiles/dotfiles-reconcile"
-ZOTERO_BIN="$HOME/.local/opt/dotfiles/zotero/current/zotero"
-
-if [ -f "$DEFERRED" ] && [ -x "$RECONCILE" ]; then
-    "$RECONCILE" --trigger zotero --quiet >/dev/null 2>&1 || true
-fi
-
-if [ ! -x "$ZOTERO_BIN" ]; then
-    echo "zotero-launch: $ZOTERO_BIN not found; run 'dotfiles sync'" >&2
-    exit 127
-fi
-
-exec "$ZOTERO_BIN" "$@"
-''')
-    apps = home / ".local/share/applications"
-    apps.mkdir(parents=True)
-    legacy = apps / "dotfiles-zotero.desktop"
-    previous = f"""[Desktop Entry]
-Type=Application
-Name=Zotero
-NoDisplay=true
-Exec="{launcher}" --url %u
-Icon=/usr/lib/zotero/icons/icon128.png
-MimeType=x-scheme-handler/zotero;
-Terminal=false
-"""
-    legacy.write_text(previous)
-    vendor = home / "system/usr/share/applications/zotero.desktop"
-    vendor.parent.mkdir(parents=True)
-    vendor.write_text("[Desktop Entry]\nExec=/usr/bin/zotero --url %u\n")
-    executable(home / "system/usr/bin/zotero", "#!/bin/sh\nexit 0\n")
-    dpkg = home / ".local/bin/dpkg-query"
-    executable(dpkg, "#!/bin/sh\necho unpacked\n")
-    run()
-    assert launcher.is_file() and legacy.read_text() == previous
-    executable(dpkg, "#!/bin/sh\necho installed\n")
-    run("--dry-run")
-    assert launcher.is_file() and legacy.read_text() == previous
-    legacy.write_text(previous + "# local changes\n")
-    run()
-    assert launcher.is_file() and legacy.read_text().endswith("# local changes\n")
-    legacy.write_text(previous)
-    original_launcher = launcher.read_text()
-    run()
-    assert not launcher.exists() and not legacy.exists() and vendor.is_file()
-
-    # An explicit association keeps a hidden, direct alias; unrelated defaults never change.
-    executable(launcher, original_launcher)
-    legacy.write_text(previous)
-    mime = home / ".config/mimeapps.list"
-    defaults = "[Default Applications]\nx-scheme-handler/zotero=dotfiles-zotero.desktop;\ntext/plain=local.desktop;\n"
-    mime.write_text(defaults)
-    run()
-    assert not launcher.exists() and mime.read_text() == defaults
-    assert "NoDisplay=true" in legacy.read_text() and "Exec=/usr/bin/zotero --url %u" in legacy.read_text()
-    assert not run()["actions"] and not calls.exists()
-
-print("ok       Zotero: bootstrap, adoption, uninstall, retry, lock, integrity and desktop handoff")
+print("ok       Zotero: bootstrap, adoption, uninstall, retry, lock and integrity")
