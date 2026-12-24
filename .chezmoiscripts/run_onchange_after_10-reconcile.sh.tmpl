@@ -7,14 +7,27 @@
 # reconcile modules sha256: {{ range (glob (joinPath .chezmoi.sourceDir "dot_local/libexec/dotfiles/reconcile/*.py")) }}{{ include . | sha256sum }}{{ end }}
 set -eu
 
-if [ "${DOTFILES_SYNC_MANAGED:-0}" = "1" ]; then
+if [ "${DOTFILES_SYNC_MANAGED:-0}" = "1" ] \
+    || [ "${DOTFILES_RECONCILE_ACTIVE:-0}" = "1" ] \
+    || [ "${DOTFILES_UPGRADE_BATCH:-0}" = "1" ]; then
     exit 0
 fi
 
 RECONCILE="$HOME/.local/libexec/dotfiles/dotfiles-reconcile"
 if ! command -v python3 >/dev/null 2>&1 || [ ! -f "$RECONCILE" ]; then
-    echo "dotfiles-reconcile: python3 or helper missing; run 'dotfiles reconcile' once available" >&2
+    echo "dotfiles-reconcile: python3 or helper missing; run 'dotfiles sync' once available" >&2
     exit 0
 fi
 
-exec python3 -B "$RECONCILE" --from-chezmoi
+args=(--from-chezmoi)
+if [ "${DOTFILES_NO_EXTERNALS:-0}" = "1" ]; then
+    args+=(--no-externals)
+fi
+if [ "${DOTFILES_SKIP_SYSTEM:-0}" = "1" ]; then
+    args+=(--no-sudo)
+fi
+if [ "${DOTFILES_SKIP_INITRAMFS:-0}" = "1" ]; then
+    args+=(--no-initramfs)
+fi
+
+exec python3 -B "$RECONCILE" "${args[@]}"

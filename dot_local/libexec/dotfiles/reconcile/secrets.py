@@ -3,11 +3,121 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 from pathlib import Path
+import stat
 import tempfile
 
-from .common import DomainOutcome, ReconcileContext, resolve_tool, run_cmd
+from .common import DomainOutcome, ReconcileContext, _fsync_dir, resolve_tool, run_cmd
+
+
+def _unsafe_identity_outcome(ctx: ReconcileContext, detail: str) -> DomainOutcome:
+    msg = f"unsafe age identity path: {detail}"
+    ctx.warn(f"age-identity: {msg}")
+    return DomainOutcome(
+        "secrets",
+        status="error",
+        summary=msg,
+        reason="unsafe_identity_path",
+        retry_hint="Fix the symlink or non-regular file at the age identity path and run `dotfiles sync`",
+        issues=[msg],
+    )
+
+
+def _parse_relative_identity(identity_rel: str) -> tuple[str, ...] | None:
+    if not identity_rel:
+        return None
+    p = Path(identity_rel)
+    if p.is_absolute():
+        return None
+    parts = tuple(part for part in p.parts if part not in ("", "."))
+    if not parts or ".." in parts:
+        return None
+    return parts
+
+
+def _inspect_identity_path(ctx: ReconcileContext, rel_parts: tuple[str, ...]) -> tuple[str | None, str]:
+    """Validate every ancestor under $HOME and the target path using lstat (no symlinks).
+
+    Returns (error_detail_or_None, state) where state is 'absent' | 'empty' | 'present'.
+    """
+    cur = ctx.home
+    for part in rel_parts[:-1]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return (f"{cur}: {exc}", "error")
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return (f"{cur} is a symlink or non-directory", "error")
+
+    identity = ctx.home.joinpath(*rel_parts)
+    try:
+        st = os.lstat(identity)
+    except FileNotFoundError:
+        return (None, "absent")
+    except OSError as exc:
+        return (f"{identity}: {exc}", "error")
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return (f"{identity} is a symlink or non-regular file", "error")
+    return (None, "present" if st.st_size > 0 else "empty")
+
+
+def _ensure_safe_parent_dirs(ctx: ReconcileContext, rel_parts: tuple[str, ...]) -> str | None:
+    """Create missing ancestor directories under $HOME component-by-component without following symlinks."""
+    cur = ctx.home
+    parent_parts = rel_parts[:-1]
+    for idx, part in enumerate(parent_parts):
+        cur = cur / part
+        mode = 0o700 if idx == len(parent_parts) - 1 else 0o755
+        created = False
+        try:
+            os.mkdir(cur, mode)
+            created = True
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            return f"{cur}: {exc}"
+        try:
+            st = os.lstat(cur)
+        except OSError as exc:
+            return f"{cur}: {exc}"
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return f"{cur} is a symlink or non-directory"
+        if created and idx == len(parent_parts) - 1:
+            try:
+                os.chmod(cur, 0o700)
+            except OSError as exc:
+                return f"{cur}: {exc}"
+    return None
+
+
+def _unlink_empty_regular(identity: Path) -> str | None:
+    """Remove identity ONLY if it is still a 0-byte regular non-symlink file. Returns error detail or None."""
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(str(identity), flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return f"{identity} is a symlink"
+        return f"{identity}: {exc}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return f"{identity} is not a regular file"
+        if st.st_size == 0:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(identity)
+        return None
+    finally:
+        os.close(fd)
 
 
 def reconcile_secrets(ctx: ReconcileContext) -> DomainOutcome:
@@ -21,8 +131,25 @@ def reconcile_secrets(ctx: ReconcileContext) -> DomainOutcome:
     if not recipient or not ctx.has_bundle("secrets"):
         return DomainOutcome("secrets", status="ok", summary="not required on this host", reason="not_selected")
 
-    identity = ctx.home / identity_rel
-    if identity.is_file() and identity.stat().st_size > 0:
+    rel_parts = _parse_relative_identity(identity_rel)
+    if rel_parts is None:
+        return _unsafe_identity_outcome(ctx, f"invalid relative path {identity_rel!r}")
+
+    identity = ctx.home.joinpath(*rel_parts)
+    err_detail, path_state = _inspect_identity_path(ctx, rel_parts)
+    if err_detail is not None:
+        return _unsafe_identity_outcome(ctx, err_detail)
+
+    sync_keyless = ctx.trigger == "sync" and ctx.env.get("DOTFILES_SYNC_KEYLESS") == "1"
+    if path_state == "present":
+        if sync_keyless:
+            return DomainOutcome(
+                "secrets",
+                status="deferred",
+                summary="age identity installed; encrypted targets pending apply",
+                reason="key_installed_apply_pending",
+                retry_hint="Age identity installed; run `dotfiles sync` to deploy encrypted files",
+            )
         return DomainOutcome("secrets", status="ok", summary="age identity present")
 
     if not ctx.has_bundle("vault"):
@@ -55,7 +182,7 @@ def reconcile_secrets(ctx: ReconcileContext) -> DomainOutcome:
             status="deferred",
             summary="rbw not installed yet",
             reason="rbw_missing",
-            retry_hint="Run `dotfiles sync` after mise installs rbw",
+            retry_hint="Run `rbw unlock && dotfiles sync` after mise installs rbw",
         )
 
     unlocked = run_cmd([rbw, "unlocked"], env=ctx.env, timeout=15)
@@ -67,6 +194,18 @@ def reconcile_secrets(ctx: ReconcileContext) -> DomainOutcome:
             summary="Bitwarden vault locked",
             reason="vault_locked",
             retry_hint="Run `rbw unlock && dotfiles sync`",
+        )
+
+    age_keygen = resolve_tool("age-keygen", ctx.env, ctx.home)
+    if not age_keygen:
+        msg = "age-keygen not found; cannot verify age identity recipient"
+        ctx.warn(f"age-identity: {msg}")
+        return DomainOutcome(
+            "secrets",
+            status="deferred",
+            summary="age-keygen not installed yet",
+            reason="age_keygen_missing",
+            retry_hint="Install age and run `dotfiles sync`",
         )
 
     if ctx.dry_run:
@@ -106,8 +245,12 @@ def reconcile_secrets(ctx: ReconcileContext) -> DomainOutcome:
             issues=[msg],
         )
 
-    identity.parent.mkdir(parents=True, exist_ok=True)
+    parent_err = _ensure_safe_parent_dirs(ctx, rel_parts)
+    if parent_err is not None:
+        return _unsafe_identity_outcome(ctx, parent_err)
+
     fd, tmp_name = tempfile.mkstemp(dir=str(identity.parent), prefix=".key.txt.")
+    installed_new = False
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fd = -1
@@ -115,32 +258,48 @@ def reconcile_secrets(ctx: ReconcileContext) -> DomainOutcome:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        age_keygen = resolve_tool("age-keygen", ctx.env, ctx.home)
-        if age_keygen:
-            pub = run_cmd([age_keygen, "-y", tmp_name], env=ctx.env, timeout=15)
-            got = pub.stdout.strip() if pub.returncode == 0 else ""
-            if not got:
-                msg = f"the key in '{item}' could not be parsed by age-keygen"
-                ctx.warn(f"age-identity: {msg}")
-                return DomainOutcome(
-                    "secrets",
-                    status="error",
-                    summary=msg,
-                    reason="age_keygen_parse_failed",
-                    issues=[msg],
-                )
-            if got != recipient:
-                msg = f"the key in '{item}' is for {got}, expected {recipient}"
-                ctx.warn(f"age-identity: {msg}")
-                return DomainOutcome(
-                    "secrets",
-                    status="error",
-                    summary=msg,
-                    reason="recipient_mismatch",
-                    issues=[msg],
-                )
+
+        pub = run_cmd([age_keygen, "-y", tmp_name], env=ctx.env, timeout=15)
+        got = pub.stdout.strip() if pub.returncode == 0 else ""
+        if not got:
+            msg = f"the key in '{item}' could not be parsed by age-keygen"
+            ctx.warn(f"age-identity: {msg}")
+            return DomainOutcome(
+                "secrets",
+                status="error",
+                summary=msg,
+                reason="age_keygen_parse_failed",
+                issues=[msg],
+            )
+        if got != recipient:
+            msg = f"the key in '{item}' is for {got}, expected {recipient}"
+            ctx.warn(f"age-identity: {msg}")
+            return DomainOutcome(
+                "secrets",
+                status="error",
+                summary=msg,
+                reason="recipient_mismatch",
+                issues=[msg],
+            )
+
         os.chmod(tmp_name, 0o600)
-        os.replace(tmp_name, identity)
+
+        # Re-check target path safely: only remove if it is still a 0-byte regular file.
+        empty_err = _unlink_empty_regular(identity)
+        if empty_err is not None:
+            return _unsafe_identity_outcome(ctx, empty_err)
+
+        # Atomic no-clobber install via hardlink: never overwrite a concurrently installed key.
+        try:
+            os.link(tmp_name, identity)
+            installed_new = True
+        except FileExistsError:
+            # Another writer installed a file concurrently; keep it if valid regular non-empty.
+            err_after, state_after = _inspect_identity_path(ctx, rel_parts)
+            if err_after is not None:
+                return _unsafe_identity_outcome(ctx, err_after)
+            if state_after != "present":
+                return _unsafe_identity_outcome(ctx, f"{identity} changed concurrently to {state_after}")
     finally:
         if fd >= 0:
             with contextlib.suppress(OSError):
@@ -148,10 +307,31 @@ def reconcile_secrets(ctx: ReconcileContext) -> DomainOutcome:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
 
-    ctx.log(f"age-identity: installed {identity}")
-    return DomainOutcome(
-        "secrets",
-        status="ok",
-        summary="age identity installed",
-        actions=[f"installed ~/{identity_rel}"],
-    )
+    if installed_new:
+        _fsync_dir(identity.parent)
+        ctx.log(f"age-identity: installed {identity}")
+        if sync_keyless:
+            return DomainOutcome(
+                "secrets",
+                status="deferred",
+                summary="age identity installed; encrypted targets pending apply",
+                reason="key_installed_apply_pending",
+                retry_hint="Age identity installed; run `dotfiles sync` to deploy encrypted files",
+                actions=[f"installed ~/{identity_rel}"],
+            )
+        return DomainOutcome(
+            "secrets",
+            status="ok",
+            summary="age identity installed",
+            actions=[f"installed ~/{identity_rel}"],
+        )
+
+    if sync_keyless:
+        return DomainOutcome(
+            "secrets",
+            status="deferred",
+            summary="age identity installed; encrypted targets pending apply",
+            reason="key_installed_apply_pending",
+            retry_hint="Age identity installed; run `dotfiles sync` to deploy encrypted files",
+        )
+    return DomainOutcome("secrets", status="ok", summary="age identity present")

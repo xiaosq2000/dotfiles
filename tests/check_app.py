@@ -7,6 +7,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -831,16 +832,73 @@ exit 0
         "update --init --dry-run --verbose --exclude externals",
     ], chezmoi_log.read_text(encoding="utf-8")
 
-    # Live `dotfiles sync --no-sudo --no-initramfs --no-externals` forwards legacy compat env vars
-    # to `chezmoi apply` and automatically runs a follow-up apply+verify if reconcile acquires a new age key.
+    # Live `dotfiles sync --no-sudo --no-initramfs --no-externals`:
+    # - Single-pass pre-apply key acquisition on a vault host (`workstation`) fetches `key.txt` (0600)
+    #   from an unlocked `rbw` BEFORE `chezmoi apply`, then runs exactly ONE apply, ONE verify,
+    #   and ONE dotfiles-reconcile pass (no Pass 0 reconcile and no coarse 2nd pass).
+    # - When `rbw` is locked, `dotfiles sync` runs ONE pass fail-open without fetching `key.txt`.
+    # - Cross-process Writer Gate contention on `/tmp/dotfiles-<uid>/upgrade.lock` fails fast (exit 1)
+    #   with zero `chezmoi apply` or `dotfiles-reconcile` invocations.
     sync_env_home = home / "sync-age-home"
     sync_env_stubs = sync_env_home / "stubs"
     sync_env_stubs.mkdir(parents=True)
+    sync_managed_bin = sync_env_home / ".local/bin"
+    sync_managed_bin.mkdir(parents=True, exist_ok=True)
     sync_log = sync_env_home / "sync-trace.log"
     sync_key = sync_env_home / ".config/chezmoi/key.txt"
     sync_cfg = sync_env_home / ".config/chezmoi/chezmoi.toml"
     sync_cfg.parent.mkdir(parents=True, exist_ok=True)
     sync_cfg.write_text('[data]\nmachine = "workstation"\ntheme = "rose-pine"\n', encoding="utf-8")
+    ws_chezmoi_data = json.loads(
+        subprocess.check_output(
+            [
+                real_chezmoi,
+                "--source",
+                str(ROOT),
+                "--destination",
+                str(sync_env_home),
+                "--config",
+                str(sync_cfg),
+                "--persistent-state",
+                str(sync_env_home / "state.boltdb"),
+                "data",
+                "--format",
+                "json",
+            ],
+            text=True,
+        )
+    )
+    ws_age_recipient = ws_chezmoi_data["secrets"]["ageRecipient"]
+    assert ws_age_recipient, ws_chezmoi_data["secrets"]
+
+    sync_rbw = sync_managed_bin / "rbw"
+    sync_rbw.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = "unlocked" ]; then\n'
+        '  [ "${TEST_RBW_LOCKED:-0}" = "1" ] && exit 1\n'
+        '  exit 0\n'
+        'fi\n'
+        'if [ "$1" = "get" ]; then\n'
+        '  [ "${TEST_RBW_LOCKED:-0}" = "1" ] && exit 1\n'
+        '  printf "AGE-SECRET-KEY-1TESTPREAPPLY\\n"\n'
+        '  exit 0\n'
+        'fi\n'
+        'exit 1\n',
+        encoding="utf-8",
+    )
+    sync_rbw.chmod(0o755)
+    sync_age_keygen = sync_managed_bin / "age-keygen"
+    sync_age_keygen.write_text(
+        f'#!/bin/sh\n'
+        f'if [ "$1" = "-y" ] && grep -q "^AGE-SECRET-KEY-1TESTPREAPPLY$" "$2"; then\n'
+        f'  printf "%s\\n" "{ws_age_recipient}"\n'
+        f'  exit 0\n'
+        f'fi\n'
+        f'exit 1\n',
+        encoding="utf-8",
+    )
+    sync_age_keygen.chmod(0o755)
+
     sync_cz = sync_env_stubs / "chezmoi"
     sync_cz.write_text(
         f'#!/bin/sh\n'
@@ -848,7 +906,9 @@ exit 0
         f'  exec "{real_chezmoi}" --source "{ROOT}" --destination "{sync_env_home}" --config "{sync_cfg}" --persistent-state "{sync_env_home}/state.boltdb" "$@"\n'
         f'fi\n'
         f'if [ "$1" = "source-path" ]; then printf "%s\\n" "{ROOT}"; exit 0; fi\n'
-        f'printf "chezmoi:%s:skip_sys=%s:skip_init=%s\\n" "$*" "${{DOTFILES_SKIP_SYSTEM:-}}" "${{DOTFILES_SKIP_INITRAMFS:-}}" >> "{sync_log}"\n'
+        f'key_present=0\n'
+        f'if [ -s "{sync_key}" ]; then key_present=1; fi\n'
+        f'printf "chezmoi:%s:skip_sys=%s:skip_init=%s:key=%s\\n" "$*" "${{DOTFILES_SKIP_SYSTEM:-}}" "${{DOTFILES_SKIP_INITRAMFS:-}}" "$key_present" >> "{sync_log}"\n'
         f'exit 0\n',
         encoding="utf-8",
     )
@@ -857,9 +917,7 @@ exit 0
     fake_sync_rec.parent.mkdir(parents=True, exist_ok=True)
     fake_sync_rec.write_text(
         f'#!/bin/sh\n'
-        f'printf "reconcile:%s\\n" "$*" >> "{sync_log}"\n'
-        f'if [ "$*" = "--trigger sync --domain secrets" ]; then exit 0; fi\n'
-        f'if [ ! -f "{sync_key}" ]; then printf "AGE-SECRET-KEY-1TEST\\n" > "{sync_key}"; fi\n'
+        f'printf "reconcile:%s:keyless=%s\\n" "$*" "${{DOTFILES_SYNC_KEYLESS:-}}" >> "{sync_log}"\n'
         f'exit 0\n',
         encoding="utf-8",
     )
@@ -872,24 +930,97 @@ exit 0
         "XDG_DATA_HOME": str(sync_env_home / ".local/share"),
         "PATH": f"{sync_env_stubs}{os.pathsep}{env['PATH']}",
     }
+
+    # 1) Locked rbw: single pass fail-open without fetching key.txt; forwards DOTFILES_SYNC_KEYLESS=1.
+    sync_locked_res = subprocess.run(
+        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
+        env={**sync_age_env, "TEST_RBW_LOCKED": "1"},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert sync_locked_res.returncode == 0, sync_locked_res.stderr
+    assert not sync_key.exists(), "locked rbw must not create key.txt"
+    locked_trace = sync_log.read_text(encoding="utf-8").splitlines()
+    assert locked_trace == [
+        "chezmoi:apply --exclude externals:skip_sys=1:skip_init=1:key=0",
+        "chezmoi:verify --exclude externals:skip_sys=:skip_init=:key=0",
+        "reconcile:--trigger sync --no-sudo --no-initramfs --no-externals:keyless=1",
+    ], locked_trace
+
+    # 2) Unlocked rbw: fetches key.txt (0600) BEFORE chezmoi apply, then runs exactly ONE pass (keyless unset).
+    sync_log.write_text("", encoding="utf-8")
     sync_age_res = subprocess.run(
         [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
-        env=sync_age_env,
+        env={**sync_age_env, "DOTFILES_SYNC_KEYLESS": "1"},
         text=True,
         capture_output=True,
         check=True,
     )
     assert sync_age_res.returncode == 0, sync_age_res.stderr
+    assert sync_key.is_file() and not sync_key.is_symlink(), sync_key
+    assert (sync_key.stat().st_mode & 0o777) == 0o600, oct(sync_key.stat().st_mode)
+    assert sync_key.read_text(encoding="utf-8") == "AGE-SECRET-KEY-1TESTPREAPPLY\n"
     trace_lines = sync_log.read_text(encoding="utf-8").splitlines()
     assert trace_lines == [
-        "reconcile:--trigger sync --domain secrets",
-        "chezmoi:apply --exclude externals:skip_sys=1:skip_init=1",
-        "chezmoi:verify --exclude externals:skip_sys=:skip_init=",
-        "reconcile:--trigger sync --no-sudo --no-initramfs --no-externals",
-        "chezmoi:apply --exclude externals:skip_sys=1:skip_init=1",
-        "chezmoi:verify --exclude externals:skip_sys=:skip_init=",
-        "reconcile:--trigger sync --no-sudo --no-initramfs --no-externals",
+        "chezmoi:apply --exclude externals:skip_sys=1:skip_init=1:key=1",
+        "chezmoi:verify --exclude externals:skip_sys=:skip_init=:key=1",
+        "reconcile:--trigger sync --no-sudo --no-initramfs --no-externals:keyless=",
     ], trace_lines
+
+    # 3) Cross-process Writer Gate contention: holding /tmp/dotfiles-<uid>/upgrade.lock
+    #    makes live `dotfiles sync` fail fast (exit 1) with ZERO apply/reconcile calls,
+    #    while `dotfiles sync --dry-run` remains unblocked.
+    lock_holder_script = (
+        "import fcntl, os, sys\n"
+        "from pathlib import Path\n"
+        "root = Path(f'/tmp/dotfiles-{os.getuid()}')\n"
+        "root.mkdir(mode=0o700, exist_ok=True)\n"
+        "os.chmod(root, 0o700)\n"
+        "fd = os.open(root / 'upgrade.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)\n"
+        "with os.fdopen(fd, 'r+') as fh:\n"
+        "    fcntl.lockf(fh, fcntl.LOCK_EX)\n"
+        "    print('LOCKED', flush=True)\n"
+        "    sys.stdin.read()\n"
+        "    fcntl.lockf(fh, fcntl.LOCK_UN)\n"
+    )
+    lock_proc = subprocess.Popen(
+        [sys.executable, "-c", lock_holder_script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        ready_line = lock_proc.stdout.readline() if lock_proc.stdout else ""
+        assert ready_line.strip() == "LOCKED", f"lock helper failed: {ready_line!r}"
+        sync_log.write_text("", encoding="utf-8")
+        contended_res = subprocess.run(
+            [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
+            env=sync_age_env,
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        assert contended_res.returncode == 1, contended_res
+        assert "already running" in (contended_res.stdout + contended_res.stderr).lower(), contended_res
+        assert sync_log.read_text(encoding="utf-8") == "", (
+            f"contended sync must not invoke chezmoi apply or reconcile: {sync_log.read_text(encoding='utf-8')!r}"
+        )
+        dry_while_locked = subprocess.run(
+            [*CMD, "sync", "--dry-run", "--no-externals"],
+            env=sync_age_env,
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        assert dry_while_locked.returncode == 0, dry_while_locked
+    finally:
+        if lock_proc.stdin:
+            lock_proc.stdin.close()
+        lock_proc.wait(timeout=5)
 
     # Honest post-sync summary: never prints `converged` when reconcile-state.json has a
     # deferred domain or upgrade-pending.json exists, and never clears upgrade-pending.json.

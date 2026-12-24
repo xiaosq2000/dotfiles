@@ -74,6 +74,7 @@ LOCK = _xdg_dir("XDG_STATE_HOME", ".local/state") / "dotfiles/downloads.lock.jso
 API = os.environ.get("DOTFILES_FETCH_GITHUB_API", "https://api.github.com").rstrip("/")
 CODELOAD = os.environ.get("DOTFILES_FETCH_GITHUB_CODELOAD", "https://codeload.github.com").rstrip("/")
 BRANCH_ARCHIVE = re.compile(r"https://codeload\.github\.com/([^/]+/[^/]+)/(zip|tar\.gz)/refs/heads/([^?#]+)")
+VALID_HOOK_ID = re.compile(r"^[A-Za-z0-9._-]+$")
 MAX_CHECK_WORKERS = 6
 
 
@@ -915,6 +916,7 @@ def sync(manifest, lock, update=(), scoped_only=False):
     tidy(only_ids=set(update) if scoped_only else None)
     resources = lock.setdefault("resources", {})
     failed = []
+    changed_ids = []
     changed = fonts_changed = False
     is_update = bool(update)
 
@@ -930,6 +932,8 @@ def sync(manifest, lock, update=(), scoped_only=False):
                 remove(identifier, resources.pop(identifier))
                 save(lock)
                 changed = True
+                if identifier not in changed_ids:
+                    changed_ids.append(identifier)
                 log(f"removed {identifier}")
 
         to_resolve = []
@@ -1017,6 +1021,8 @@ def sync(manifest, lock, update=(), scoped_only=False):
                     resources[identifier] = new
                     save(lock)
                     changed = True
+                    if identifier not in changed_ids:
+                        changed_ids.append(identifier)
                     fonts_changed |= "fonts" in spec
                     if not entry:
                         log(f"installed {identifier} {new['version']}")
@@ -1032,27 +1038,14 @@ def sync(manifest, lock, update=(), scoped_only=False):
         progress.finish()
         _PROGRESS = None
 
-    if (
-        changed
-        and os.environ.get("DOTFILES_RECONCILE_ACTIVE") != "1"
-        and os.environ.get("DOTFILES_UPGRADE_BATCH") != "1"
-    ):
-        reconcile_bin = HOME / ".local/libexec/dotfiles/dotfiles-reconcile"
-        if reconcile_bin.is_file() and os.access(reconcile_bin, os.X_OK):
-            with contextlib.suppress(OSError):
-                subprocess.run(
-                    [str(reconcile_bin), "--trigger", "fetch", "--quiet"],
-                    check=False,
-                )
-
     if failed:
         warn(f"not installed: {', '.join(sorted(set(failed)))}; the next sync retries")
-        return 1
+        return 1, changed_ids
     if is_update and not changed:
         elapsed = _format_duration(time.monotonic() - started)
         count = len(update & set(wanted))
         log(_paint("2", f"{count} up to date ({elapsed})"))
-    return 0
+    return 0, changed_ids
 
 
 def _check_outdated_one(identifier, spec, entry, platform):
@@ -1232,29 +1225,59 @@ def main():
         return 1
     with os.fdopen(guard_fd, "r+") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX)
-        lock = load(LOCK, {"resources": {}})
-        if command == "status":
-            return status(manifest, lock)
-        if command == "outdated":
-            only_ids = None
-            raw_ids = getattr(arguments, "ids", None)
-            if raw_ids:
-                only_ids = set(raw_ids)
-                unknown = only_ids - set(manifest["resources"])
+        try:
+            lock = load(LOCK, {"resources": {}})
+            if command == "status":
+                return status(manifest, lock)
+            if command == "outdated":
+                only_ids = None
+                raw_ids = getattr(arguments, "ids", None)
+                if raw_ids:
+                    only_ids = set(raw_ids)
+                    unknown = only_ids - set(manifest["resources"])
+                    if unknown:
+                        warn(f"not selected on this machine: {', '.join(sorted(unknown))}")
+                        return 1
+                return outdated(manifest, lock, json_out=getattr(arguments, "json", False), only_ids=only_ids)
+            update = ()
+            scoped_only = False
+            if command == "update":
+                update = set(arguments.ids or manifest["resources"])
+                unknown = update - set(manifest["resources"])
                 if unknown:
                     warn(f"not selected on this machine: {', '.join(sorted(unknown))}")
                     return 1
-            return outdated(manifest, lock, json_out=getattr(arguments, "json", False), only_ids=only_ids)
-        update = ()
-        scoped_only = False
-        if command == "update":
-            update = set(arguments.ids or manifest["resources"])
-            unknown = update - set(manifest["resources"])
-            if unknown:
-                warn(f"not selected on this machine: {', '.join(sorted(unknown))}")
-                return 1
-            scoped_only = True
-        return sync(manifest, lock, update, scoped_only=scoped_only)
+                scoped_only = True
+            rc, changed_ids = sync(manifest, lock, update, scoped_only=scoped_only)
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(guard, fcntl.LOCK_UN)
+
+    # Release `.downloads.flock` BEFORE acquiring `reconcile.lock` (avoids D -> R lock inversion).
+    safe_changed_ids = [
+        ident
+        for ident in changed_ids
+        if isinstance(ident, str)
+        and VALID_HOOK_ID.fullmatch(ident)
+        and not ident.startswith("-")
+        and ident not in (".", "..")
+    ]
+    if (
+        safe_changed_ids
+        and os.environ.get("DOTFILES_SYNC_MANAGED") != "1"
+        and os.environ.get("DOTFILES_RECONCILE_ACTIVE") != "1"
+        and os.environ.get("DOTFILES_UPGRADE_BATCH") != "1"
+    ):
+        reconcile_bin = HOME / ".local/libexec/dotfiles/dotfiles-reconcile"
+        if reconcile_bin.is_file() and os.access(reconcile_bin, os.X_OK):
+            hook_cmd = [str(reconcile_bin), "--trigger", "fetch"]
+            for identifier in safe_changed_ids:
+                hook_cmd.extend(["--tool", identifier])
+            hook_cmd.append("--quiet")
+            with contextlib.suppress(OSError):
+                subprocess.run(hook_cmd, check=False)
+
+    return rc
 
 
 if __name__ == "__main__":

@@ -60,12 +60,22 @@ pub struct VpnProfileSpec {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct SecretsConfig {
+    #[serde(rename = "ageRecipient", default)]
+    pub age_recipient: String,
     #[serde(rename = "ageIdentity", default = "default_age_identity")]
     pub age_identity: String,
+    #[serde(rename = "bitwardenItem", default = "default_bitwarden_item")]
+    pub bitwarden_item: String,
+    #[serde(rename = "bitwardenField", default)]
+    pub bitwarden_field: String,
 }
 
 fn default_age_identity() -> String {
     ".config/chezmoi/key.txt".to_string()
+}
+
+fn default_bitwarden_item() -> String {
+    "chezmoi age identity".to_string()
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]

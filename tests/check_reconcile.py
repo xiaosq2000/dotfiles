@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -576,8 +577,17 @@ def test_user_services_narrow_hook_digests_and_daemonless_wg() -> None:
         )
         (stub_bin / "systemctl").chmod(0o755)
 
+        topo_path = home / ".config/dotfiles/wireguard/topology.toml"
+        topo_path.parent.mkdir(parents=True)
+        topo_path.write_text('hub = "hub"\n', encoding="utf-8")
+        topo_sha = hashlib.sha256(topo_path.read_bytes()).hexdigest()
+        ssh_cfg_path = home / ".ssh/config"
+        ssh_cfg_path.parent.mkdir(parents=True)
+        ssh_cfg_path.write_text("Host demo-v1\n", encoding="utf-8")
+        ssh_sha_v1 = hashlib.sha256(ssh_cfg_path.read_bytes()).hexdigest()
+
         cfg = home / ".config/dotfiles/reconcile.json"
-        cfg.parent.mkdir(parents=True)
+        cfg.parent.mkdir(parents=True, exist_ok=True)
         cfg.write_text(
             json.dumps(
                 {
@@ -593,8 +603,8 @@ def test_user_services_narrow_hook_digests_and_daemonless_wg() -> None:
                         "refresh_unit": "ref-v2",
                         "refresh_helper": "refh-v1",
                         "wg_unit": "wgu-v1",
-                        "wg_topology": "wgt-v1",
-                        "ssh_config": "ssh-v1",
+                        "wg_topology": "wgt-ciphertext-ignored",
+                        "ssh_config": "ssh-ciphertext-ignored",
                         "alma_unit": "au-v1",
                         "alma_sandbox": "as-v1",
                         "alma_policy": "ap-v2",
@@ -622,9 +632,9 @@ def test_user_services_narrow_hook_digests_and_daemonless_wg() -> None:
                                     "refresh-unit": "ref-v1",
                                     "refresh-helper": "refh-v1",
                                     "wg-unit": "wgu-v1",
-                                    "wg-topology": "wgt-v1",
+                                    "wg-topology": topo_sha,
                                     "wg-cli": "0.13.0",
-                                    "wg-ssh-config": "ssh-v1",
+                                    "wg-ssh-config": ssh_sha_v1,
                                     "alma-unit": "au-v1",
                                     "alma-sandbox": "as-v1",
                                     "alma-policy": "ap-v1",
@@ -655,12 +665,13 @@ def test_user_services_narrow_hook_digests_and_daemonless_wg() -> None:
 
         # 2. Daemonless WG drop-in refresh runs even when user systemd bus is unavailable and needs_systemd=True.
         dropin = home / ".ssh/config.d/10-dotfiles-wg.conf"
-        dropin.parent.mkdir(parents=True)
+        dropin.parent.mkdir(parents=True, exist_ok=True)
         dropin.write_text("# wg dropin\n")
         cfg_data = json.loads(cfg.read_text(encoding="utf-8"))
         cfg_data["digests"]["wg_unit"] = "wgu-v2"
-        cfg_data["digests"]["ssh_config"] = "ssh-v2"
         cfg.write_text(json.dumps(cfg_data), encoding="utf-8")
+        ssh_cfg_path.write_text("Host demo-v2\n", encoding="utf-8")
+        ssh_sha_v2 = hashlib.sha256(ssh_cfg_path.read_bytes()).hexdigest()
         sc_mode.write_text("nobus", encoding="utf-8")
         res_nobus = run_rec(["--domain", "user-services", "--config", str(cfg), "--json"], env=env)
         p_nobus = json.loads(res_nobus.stdout)
@@ -669,7 +680,7 @@ def test_user_services_narrow_hook_digests_and_daemonless_wg() -> None:
         assert "network wg refresh-ssh" in wg_log.read_text(encoding="utf-8")
         assert "network wg on" not in wg_log.read_text(encoding="utf-8")
         saved_nobus = json.loads(state_file.read_text(encoding="utf-8"))["domains"]["user-services"]["state"]["digests"]
-        assert saved_nobus["wg-ssh-config"] == "ssh-v2", saved_nobus
+        assert saved_nobus["wg-ssh-config"] == ssh_sha_v2, saved_nobus
         assert saved_nobus["wg-unit"] == "wgu-v1", saved_nobus
 
         # 3. Failed `systemctl --user restart wg.service` returns error and does NOT advance digests.
@@ -1139,8 +1150,14 @@ def test_user_services_no_bus_preserves_wants_and_uses_refresh_ssh() -> None:
         wants.mkdir(parents=True)
         old_link = wants / "ssh-tunnel@old.service"
         old_link.symlink_to("../ssh-tunnel@.service")
+        topo = home / ".config/dotfiles/wireguard/topology.toml"
+        topo.parent.mkdir(parents=True)
+        topo.write_text('hub = "hub"\n', encoding="utf-8")
+        ssh_cfg = home / ".ssh/config"
+        ssh_cfg.parent.mkdir(parents=True)
+        ssh_cfg.write_text("Host demo\n", encoding="utf-8")
         dropin = home / ".ssh/config.d/10-dotfiles-wg.conf"
-        dropin.parent.mkdir(parents=True)
+        dropin.parent.mkdir(parents=True, exist_ok=True)
         dropin.write_text("# wg dropin\n", encoding="utf-8")
         state_file = home / ".local/state/dotfiles/reconcile-state.json"
         state_file.parent.mkdir(parents=True)
@@ -1161,7 +1178,7 @@ def test_user_services_no_bus_preserves_wants_and_uses_refresh_ssh() -> None:
         )
 
         cfg = home / ".config/dotfiles/reconcile.json"
-        cfg.parent.mkdir(parents=True)
+        cfg.parent.mkdir(parents=True, exist_ok=True)
         cfg.write_text(
             json.dumps(
                 {
@@ -2427,6 +2444,12 @@ def test_r3_pixi_migration_guard_and_partial_user_service_state() -> None:
         (unit_dir / "ssh-tunnel@.service").write_text("[Unit]\n", encoding="utf-8")
         (unit_dir / "wg.service").write_text("[Unit]\n", encoding="utf-8")
         (unit_dir / "alma-server.service").write_text("[Unit]\n", encoding="utf-8")
+        wg_topo = home / ".config/dotfiles/wireguard/topology.toml"
+        wg_topo.parent.mkdir(parents=True)
+        wg_topo.write_text('hub = "hub"\n', encoding="utf-8")
+        ssh_cfg_r3 = home / ".ssh/config"
+        ssh_cfg_r3.parent.mkdir(parents=True)
+        ssh_cfg_r3.write_text("Host tunnel-dev\n  HostName 127.0.0.1\n", encoding="utf-8")
         alma_dir = home / ".local/opt/dotfiles/alma-server/v1/bin"
         alma_dir.mkdir(parents=True)
         (alma_dir / "alma-server").write_text("#!/bin/sh\n", encoding="utf-8")
@@ -2460,7 +2483,7 @@ def test_r3_pixi_migration_guard_and_partial_user_service_state() -> None:
         (stub_bin / "systemctl").chmod(0o755)
 
         cfg = home / ".config/dotfiles/reconcile.json"
-        cfg.parent.mkdir(parents=True)
+        cfg.parent.mkdir(parents=True, exist_ok=True)
         cfg.write_text(
             json.dumps(
                 {
@@ -2523,6 +2546,908 @@ def test_r3_pixi_migration_guard_and_partial_user_service_state() -> None:
         assert state_c["domains"]["user-services"]["state"]["items"]["wg"]["status"] == "error", state_c
 
 
+def test_user_services_wg_deployed_target_digests() -> None:
+    """Keyless Pass 1 records absent WG topology as deferred and converges cleanly once deployed."""
+    with tempfile.TemporaryDirectory(prefix="dotfiles-rec-wg-digest-") as tmp:
+        home = Path(tmp)
+        stub_bin = home / "stubs"
+        stub_bin.mkdir()
+        sc_log = home / "systemctl.log"
+        df_log = home / "dotfiles.log"
+        (stub_bin / "systemctl").write_text(
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$*" >> "{sc_log}"\n'
+            'if [ "$2" = "show-environment" ]; then exit 0; fi\n'
+            'if [ "$2" = "list-units" ]; then echo "wg.service loaded active running WG"; exit 0; fi\n'
+            'if [ "$2" = "is-active" ] && [ "$4" = "wg.service" ]; then exit 0; fi\n'
+            'if [ "$2" = "is-active" ]; then exit 3; fi\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        (stub_bin / "systemctl").chmod(0o755)
+        (stub_bin / "dotfiles").write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "--version" ]; then echo "dotfiles 0.18.0"; exit 0; fi\n'
+            f'printf "%s\\n" "$*" >> "{df_log}"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        (stub_bin / "dotfiles").chmod(0o755)
+
+        dropin = home / ".ssh/config.d/10-dotfiles-wg.conf"
+        dropin.parent.mkdir(parents=True)
+        dropin.write_text("# dropin\n", encoding="utf-8")
+
+        cfg = home / ".config/dotfiles/reconcile.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "host",
+                    "bundles": ["core", "secrets"],
+                    "wg": True,
+                    "alma": False,
+                    "tunnels": [],
+                    "vpns": [],
+                    "digests": {
+                        "wg_unit": "wgu-1",
+                        "wg_topology": "ciphertext-digest-constant",
+                        "ssh_config": "ssh-ciphertext-constant",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "PATH": f"{stub_bin}:/usr/bin:/bin",
+        }
+        state_file = home / ".local/state/dotfiles/reconcile-state.json"
+
+        # Pass 1: keyless (topology.toml & .ssh/config absent) -> deferred/wg_topology_missing, no restart/refresh.
+        r1 = json.loads(run_rec(["--domain", "user-services", "--config", str(cfg), "--json"], env=env).stdout)
+        assert r1["status"] == "deferred", r1
+        dom1 = r1["domains"]["user-services"]
+        assert dom1["reason"] == "wg_topology_missing", dom1
+        assert dom1["retry_hint"] == "Unlock secrets and run `dotfiles sync`", dom1
+        assert not (sc_log.exists() and "restart" in sc_log.read_text(encoding="utf-8")), sc_log.read_text(encoding="utf-8") if sc_log.exists() else ""
+        assert not df_log.exists(), df_log.read_text(encoding="utf-8")
+        st1 = json.loads(state_file.read_text(encoding="utf-8"))["domains"]["user-services"]["state"]
+        assert st1["digests"]["wg-topology"] == "absent", st1
+        assert st1["digests"]["wg-ssh-config"] == "absent", st1
+        assert st1["items"]["wg"]["reason"] == "wg_topology_missing", st1
+
+        # Pass 1b: symlinked topology.toml is ignored as "absent" (fail-closed).
+        outside_topo = home / "outside.toml"
+        outside_topo.write_text('hub = "outside"\n', encoding="utf-8")
+        topo_path = home / ".config/dotfiles/wireguard/topology.toml"
+        topo_path.parent.mkdir(parents=True)
+        topo_path.symlink_to(outside_topo)
+        r1b = json.loads(run_rec(["--domain", "user-services", "--config", str(cfg), "--json"], env=env).stdout)
+        assert r1b["status"] == "deferred" and r1b["domains"]["user-services"]["reason"] == "wg_topology_missing", r1b
+        assert r1b["domains"]["user-services"]["state"]["digests"]["wg-topology"] == "absent", r1b
+        topo_path.unlink()
+
+        # Pass 2: unlock deploys plaintext topology.toml & .ssh/config (reconcile.json unchanged!) -> converges!
+        topo_path.write_text('hub = "peer-a"\n', encoding="utf-8")
+        ssh_cfg = home / ".ssh/config"
+        ssh_cfg.write_text("Host peer-a\n  HostName 10.0.0.1\n", encoding="utf-8")
+        topo_sha = hashlib.sha256(topo_path.read_bytes()).hexdigest()
+        ssh_sha1 = hashlib.sha256(ssh_cfg.read_bytes()).hexdigest()
+        sc_log.write_text("", encoding="utf-8")
+        r2 = json.loads(run_rec(["--domain", "user-services", "--config", str(cfg), "--json"], env=env).stdout)
+        assert r2["status"] == "ok", r2
+        assert any("restart --no-block wg.service" in line for line in sc_log.read_text(encoding="utf-8").splitlines()), sc_log.read_text(encoding="utf-8")
+        st2 = json.loads(state_file.read_text(encoding="utf-8"))["domains"]["user-services"]
+        assert st2["status"] == "ok", st2
+        assert st2["state"]["digests"]["wg-topology"] == topo_sha, st2
+        assert st2["state"]["digests"]["wg-ssh-config"] == ssh_sha1, st2
+        assert st2["state"]["items"]["wg"]["status"] == "ok", st2
+
+        # Pass 3: plaintext .ssh/config changes while topology.toml stays unchanged -> refreshes drop-in only.
+        ssh_cfg.write_text("Host peer-a\n  HostName 10.0.0.2\n", encoding="utf-8")
+        ssh_sha2 = hashlib.sha256(ssh_cfg.read_bytes()).hexdigest()
+        sc_log.write_text("", encoding="utf-8")
+        df_log.write_text("", encoding="utf-8")
+        r3 = json.loads(run_rec(["--domain", "user-services", "--config", str(cfg), "--json"], env=env).stdout)
+        assert r3["status"] == "ok", r3
+        assert not any("restart" in line for line in sc_log.read_text(encoding="utf-8").splitlines()), sc_log.read_text(encoding="utf-8")
+        assert df_log.read_text(encoding="utf-8").splitlines() == ["network wg refresh-ssh"]
+        st3 = json.loads(state_file.read_text(encoding="utf-8"))["domains"]["user-services"]["state"]
+        assert st3["digests"]["wg-ssh-config"] == ssh_sha2, st3
+
+        # Pass 4: unchanged files -> clean idempotent no-op.
+        sc_log.write_text("", encoding="utf-8")
+        df_log.write_text("", encoding="utf-8")
+        r4 = json.loads(run_rec(["--domain", "user-services", "--config", str(cfg), "--json"], env=env).stdout)
+        assert r4["status"] == "ok" and r4["actions"] == [], r4
+        assert not any("restart" in line for line in sc_log.read_text(encoding="utf-8").splitlines())
+        assert df_log.read_text(encoding="utf-8").strip() == ""
+
+
+def test_first_boot_scenarios() -> None:
+    """Acceptance matrix: fresh vault without rbw, locked->unlock convergence, shared host, rootless host."""
+    # Scenario 1: Fresh vault host without rbw -> secrets deferred/rbw_missing with unlock hint, mise installs rbw & ordinary domains succeed.
+    with tempfile.TemporaryDirectory(prefix="dotfiles-fb-norbw-") as tmp:
+        home = Path(tmp)
+        stub_bin = home / "stubs"
+        stub_bin.mkdir()
+        (stub_bin / "mise").write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = "install" ]; then\n'
+            '  mkdir -p "$HOME/.local/share/mise/shims"\n'
+            '  printf "#!/bin/sh\\nexit 0\\n" > "$HOME/.local/share/mise/shims/rg"\n'
+            '  printf "#!/bin/sh\\nexit 1\\n" > "$HOME/.local/share/mise/shims/rbw"\n'
+            '  chmod +x "$HOME/.local/share/mise/shims/rg" "$HOME/.local/share/mise/shims/rbw"\n'
+            "fi\nexit 0\n",
+            encoding="utf-8",
+        )
+        (stub_bin / "mise").chmod(0o755)
+        (home / ".agents/skills/demo").mkdir(parents=True)
+        (home / ".agents/skills/demo/SKILL.md").write_text("---\nname: demo\ndescription: demo\n---\n", encoding="utf-8")
+        cfg = home / ".config/dotfiles/reconcile.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "vault-fresh",
+                    "bundles": ["core", "secrets", "vault", "dev"],
+                    "sudo": False,
+                    "manage_system": False,
+                    "secrets": {
+                        "ageRecipient": "age1testrecipient",
+                        "ageIdentity": ".config/chezmoi/key.txt",
+                        "bitwardenItem": "chezmoi age identity",
+                    },
+                    "selection": {"packages": [], "mise": ["ripgrep", "rbw"], "downloads": []},
+                    "mise_bins": {"ripgrep": "rg", "rbw": "rbw"},
+                    "digests": {"mise_config": "m1"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "PATH": f"{stub_bin}:/usr/bin:/bin",
+        }
+        r1 = run_rec(["--trigger", "sync", "--config", str(cfg), "--json"], env=env)
+        assert r1.returncode == 0, r1
+        p1 = json.loads(r1.stdout)
+        assert p1["status"] == "deferred", p1
+        assert p1["domains"]["secrets"]["status"] == "deferred", p1
+        assert p1["domains"]["secrets"]["reason"] == "rbw_missing", p1
+        assert "rbw unlock && dotfiles sync" in p1["domains"]["secrets"]["retry_hint"], p1
+        assert (home / ".local/share/mise/shims/rbw").is_file(), "toolchain must install rbw on fresh vault host"
+        assert p1["domains"]["toolchain"]["status"] == "ok", p1
+        assert p1["domains"]["skills"]["status"] == "ok", p1
+        assert p1["domains"]["integrations"]["status"] == "ok", p1
+
+    # Scenario 2: Locked vault host -> unlock -> second run converges without re-running unchanged toolchain/system.
+    with tempfile.TemporaryDirectory(prefix="dotfiles-fb-unlock-") as tmp:
+        home = Path(tmp)
+        stub_bin = home / "stubs"
+        stub_bin.mkdir()
+        tc_log = home / "tc.log"
+        sudo_log = home / "sudo.log"
+        rbw_state = home / "rbw.state"
+        rbw_state.write_text("locked", encoding="utf-8")
+
+        src_root = home / "source"
+        sys_file = src_root / "system/core/etc/sysctl.d/90-test.conf"
+        sys_file.parent.mkdir(parents=True)
+        sys_file.write_text("net.ipv4.ip_forward=0\n", encoding="utf-8")
+        fake_root = home / "fake-root"
+        fake_root.mkdir()
+        manifest = home / "managed-system-files"
+
+        (stub_bin / "rbw").write_text(
+            "#!/bin/sh\n"
+            f'state=$(cat "{rbw_state}")\n'
+            'if [ "$1" = "unlocked" ]; then [ "$state" = "unlocked" ] && exit 0 || exit 1; fi\n'
+            'if [ "$1" = "get" ] && [ "$state" = "unlocked" ]; then printf "AGE-SECRET-KEY-1UNLOCKED\\n"; exit 0; fi\n'
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        (stub_bin / "rbw").chmod(0o755)
+        (stub_bin / "age-keygen").write_text("#!/bin/sh\necho age1matchedrecipient\nexit 0\n", encoding="utf-8")
+        (stub_bin / "age-keygen").chmod(0o755)
+        (stub_bin / "mise").write_text(
+            "#!/bin/sh\n"
+            f'echo "mise $*" >> "{tc_log}"\n'
+            'if [ "$1" = "install" ]; then\n'
+            '  mkdir -p "$HOME/.local/share/mise/shims"\n'
+            '  printf "#!/bin/sh\\nexit 0\\n" > "$HOME/.local/share/mise/shims/rg"\n'
+            '  chmod +x "$HOME/.local/share/mise/shims/rg"\n'
+            "fi\nexit 0\n",
+            encoding="utf-8",
+        )
+        (stub_bin / "mise").chmod(0o755)
+        (stub_bin / "systemctl").write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "--user" ] && [ "$2" = "show-environment" ]; then exit 0; fi\n'
+            'if [ "$1" = "--user" ] && [ "$2" = "list-units" ]; then exit 0; fi\n'
+            'if [ "$1" = "--user" ] && [ "$2" = "is-active" ]; then exit 3; fi\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        (stub_bin / "systemctl").chmod(0o755)
+        (stub_bin / "sudo").write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, shutil, sys, tempfile\n"
+            "from pathlib import Path\n"
+            f"root = Path({str(fake_root)!r})\n"
+            f"log = Path({str(sudo_log)!r})\n"
+            "args = sys.argv[1:]\n"
+            "if args and args[0] == '-n': args = args[1:]\n"
+            "if args == ['true']: sys.exit(0)\n"
+            "with log.open('a', encoding='utf-8') as fh: fh.write(' '.join(args) + '\\n')\n"
+            "def map_p(p):\n"
+            "    if p.startswith('/etc/'): return root / p.lstrip('/')\n"
+            "    return Path(p)\n"
+            "if args[0] == 'install':\n"
+            "    if '-d' in args:\n"
+            "        map_p(args[-1]).mkdir(parents=True, exist_ok=True)\n"
+            "        sys.exit(0)\n"
+            "    mode = int(args[args.index('-m') + 1], 8)\n"
+            "    src, dst = Path(args[-2]), map_p(args[-1])\n"
+            "    dst.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    shutil.copyfile(src, dst)\n"
+            "    os.chmod(dst, mode)\n"
+            "    sys.exit(0)\n"
+            "if args[0] == 'mktemp':\n"
+            "    p = Path(args[1]).parent\n"
+            "    p.mkdir(parents=True, exist_ok=True)\n"
+            "    fd, name = tempfile.mkstemp(dir=str(p), prefix='.manifest.')\n"
+            "    os.close(fd)\n"
+            "    print(name)\n"
+            "    sys.exit(0)\n"
+            "if args[0] == 'mv':\n"
+            "    os.replace(args[-2], args[-1])\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        (stub_bin / "sudo").chmod(0o755)
+
+        cfg = home / ".config/dotfiles/reconcile.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "vault-host",
+                    "bundles": ["core", "secrets", "vault"],
+                    "sudo": True,
+                    "manage_system": True,
+                    "wg": True,
+                    "source_dir": str(src_root),
+                    "system_policy": {
+                        "manifest_path": str(manifest),
+                        "allowed_prune_prefixes": ["/etc/sysctl.d/"],
+                        "test_root_prefix": str(fake_root),
+                    },
+                    "secrets": {
+                        "ageRecipient": "age1matchedrecipient",
+                        "ageIdentity": ".config/chezmoi/key.txt",
+                        "bitwardenItem": "chezmoi age identity",
+                    },
+                    "selection": {"packages": [], "mise": ["ripgrep"], "downloads": []},
+                    "mise_bins": {"ripgrep": "rg"},
+                    "digests": {"mise_config": "m1", "wg_unit": "w1"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "PATH": f"{stub_bin}:/usr/bin:/bin",
+        }
+
+        # Pass 1 (locked vault): secrets & WG defer; system & toolchain converge cleanly.
+        r_lock = json.loads(run_rec(["--trigger", "sync", "--config", str(cfg), "--json"], env=env).stdout)
+        assert r_lock["status"] == "deferred", r_lock
+        assert r_lock["domains"]["secrets"]["reason"] == "vault_locked", r_lock
+        assert r_lock["domains"]["user-services"]["reason"] == "wg_topology_missing", r_lock
+        assert r_lock["domains"]["system"]["status"] == "ok", r_lock
+        assert r_lock["domains"]["toolchain"]["status"] == "ok", r_lock
+        assert (fake_root / "etc/sysctl.d/90-test.conf").is_file()
+        assert tc_log.read_text(encoding="utf-8").strip() != ""
+        assert sudo_log.read_text(encoding="utf-8").strip() != ""
+
+        # Unlock vault and deploy encrypted topology.toml; clear call logs.
+        rbw_state.write_text("unlocked", encoding="utf-8")
+        topo = home / ".config/dotfiles/wireguard/topology.toml"
+        topo.parent.mkdir(parents=True)
+        topo.write_text('hub = "peer"\n', encoding="utf-8")
+        tc_log.write_text("", encoding="utf-8")
+        sudo_log.write_text("", encoding="utf-8")
+
+        # Pass 2 (unlocked): secrets & WG converge; unchanged toolchain & system do ZERO work.
+        r_unlock = json.loads(run_rec(["--trigger", "sync", "--config", str(cfg), "--json"], env=env).stdout)
+        assert r_unlock["status"] == "ok", r_unlock
+        assert r_unlock["domains"]["secrets"]["status"] == "ok", r_unlock
+        assert (home / ".config/chezmoi/key.txt").is_file()
+        assert (home / ".config/chezmoi/key.txt").stat().st_mode & 0o777 == 0o600
+        assert r_unlock["domains"]["user-services"]["status"] == "ok", r_unlock
+        assert r_unlock["domains"]["system"]["status"] == "ok", r_unlock
+        assert r_unlock["domains"]["toolchain"]["status"] == "ok", r_unlock
+        assert tc_log.read_text(encoding="utf-8").strip() == "", tc_log.read_text(encoding="utf-8")
+        assert sudo_log.read_text(encoding="utf-8").strip() == "", sudo_log.read_text(encoding="utf-8")
+
+    # Scenario 3: Shared host (secrets without vault) -> deferred/no_vault_bundle, NEVER invokes rbw.
+    with tempfile.TemporaryDirectory(prefix="dotfiles-fb-shared-") as tmp:
+        home = Path(tmp)
+        stub_bin = home / "stubs"
+        stub_bin.mkdir()
+        rbw_called = home / "rbw-called"
+        (stub_bin / "rbw").write_text(f'#!/bin/sh\ntouch "{rbw_called}"\nexit 1\n', encoding="utf-8")
+        (stub_bin / "rbw").chmod(0o755)
+        cfg = home / ".config/dotfiles/reconcile.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "shared-node",
+                    "bundles": ["core", "secrets", "dev"],
+                    "sudo": False,
+                    "manage_system": False,
+                    "secrets": {
+                        "ageRecipient": "age1testrecipient",
+                        "ageIdentity": ".config/chezmoi/key.txt",
+                        "bitwardenItem": "chezmoi age identity",
+                    },
+                    "selection": {"packages": [], "mise": [], "downloads": []},
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "PATH": f"{stub_bin}:/usr/bin:/bin",
+        }
+        r_shared = run_rec(["--trigger", "sync", "--config", str(cfg), "--json"], env=env)
+        assert r_shared.returncode == 0, r_shared
+        p_shared = json.loads(r_shared.stdout)
+        assert p_shared["domains"]["secrets"]["status"] == "deferred", p_shared
+        assert p_shared["domains"]["secrets"]["reason"] == "no_vault_bundle", p_shared
+        assert not rbw_called.exists(), "shared host without vault bundle must never invoke rbw"
+        assert p_shared["domains"]["toolchain"]["status"] == "ok", p_shared
+        assert p_shared["domains"]["skills"]["status"] == "ok", p_shared
+        assert p_shared["domains"]["integrations"]["status"] == "ok", p_shared
+
+    # Scenario 4: Rootless host (sudo=false, no desktop, no systemd bus) -> system skipped/rootless_host, no sudo.
+    with tempfile.TemporaryDirectory(prefix="dotfiles-fb-rootless-") as tmp:
+        home = Path(tmp)
+        stub_bin = home / "stubs"
+        stub_bin.mkdir()
+        sudo_called = home / "sudo-called"
+        (stub_bin / "sudo").write_text(f'#!/bin/sh\ntouch "{sudo_called}"\nexit 1\n', encoding="utf-8")
+        (stub_bin / "sudo").chmod(0o755)
+        (stub_bin / "systemctl").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (stub_bin / "systemctl").chmod(0o755)
+        cfg = home / ".config/dotfiles/reconcile.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "rootless-node",
+                    "bundles": ["core"],
+                    "sudo": False,
+                    "manage_system": False,
+                    "wg": False,
+                    "alma": False,
+                    "tunnels": [],
+                    "vpns": [],
+                    "selection": {"packages": [], "mise": [], "downloads": []},
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "PATH": f"{stub_bin}:/usr/bin:/bin",
+        }
+        r_rl = run_rec(["--trigger", "sync", "--config", str(cfg), "--json"], env=env)
+        assert r_rl.returncode == 0, r_rl
+        p_rl = json.loads(r_rl.stdout)
+        assert p_rl["status"] == "ok", p_rl
+        assert p_rl["domains"]["system"]["status"] == "skipped", p_rl
+        assert p_rl["domains"]["system"]["reason"] == "rootless_host", p_rl
+        assert not sudo_called.exists(), "rootless host must never invoke sudo"
+        assert p_rl["domains"]["toolchain"]["status"] == "ok", p_rl
+        assert p_rl["domains"]["skills"]["status"] == "ok", p_rl
+        assert p_rl["domains"]["integrations"]["status"] == "ok", p_rl
+        assert p_rl["domains"]["user-services"]["status"] == "ok", p_rl
+
+
+def test_node_lock_hardening() -> None:
+    """Verify node_lock enforces 0700 dir, 0600 regular file, and refuses symlinks/non-regular nodes."""
+    libexec = str(ROOT / "dot_local/libexec/dotfiles")
+    sys.path.insert(0, libexec)
+    try:
+        from reconcile.common import node_lock
+    finally:
+        if libexec in sys.path:
+            sys.path.remove(libexec)
+
+    uid = os.getuid()
+    with tempfile.TemporaryDirectory(prefix="dotfiles-lock-hard-") as tmp:
+        base = Path(tmp)
+
+        # 1. Normal acquire creates 0700 dir + 0600 file and blocks concurrent non-blocking contender.
+        b_ok = base / "ok"
+        b_ok.mkdir()
+        with node_lock({}, nonblocking=False, _tmp_base=b_ok) as acquired:
+            assert acquired is True
+            lock_root = b_ok / f"dotfiles-{uid}"
+            lock_file = lock_root / "reconcile.lock"
+            assert (lock_root.stat().st_mode & 0o777) == 0o700
+            assert (lock_file.stat().st_mode & 0o777) == 0o600
+            probe = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    (
+                        f"import sys; from pathlib import Path; sys.path.insert(0, {libexec!r}); "
+                        "from reconcile.common import node_lock\n"
+                        f"with node_lock({{}}, nonblocking=True, _tmp_base=Path({str(b_ok)!r})) as acq:\n"
+                        "    raise SystemExit(0 if acq is False else 2)\n"
+                    ),
+                ],
+                check=False,
+            )
+            assert probe.returncode == 0, "concurrent nonblocking contender should see acquired=False"
+
+        # 2. Loose 0755 lock_root is tightened back to 0700.
+        os.chmod(b_ok / f"dotfiles-{uid}", 0o755)
+        with node_lock({}, nonblocking=True, _tmp_base=b_ok) as acquired2:
+            assert acquired2 is True
+            assert ((b_ok / f"dotfiles-{uid}").stat().st_mode & 0o777) == 0o700
+
+        # 3. Symlinked lock_root is refused.
+        b_symdir = base / "symdir"
+        b_symdir.mkdir()
+        real_dir = b_symdir / "real"
+        real_dir.mkdir()
+        (b_symdir / f"dotfiles-{uid}").symlink_to(real_dir)
+        try:
+            with node_lock({}, nonblocking=True, _tmp_base=b_symdir):
+                raise AssertionError("symlinked lock_root should have raised OSError")
+        except OSError:
+            pass
+        assert not (real_dir / "reconcile.lock").exists()
+
+        # 4. Regular file at lock_root is refused.
+        b_filedir = base / "filedir"
+        b_filedir.mkdir()
+        (b_filedir / f"dotfiles-{uid}").write_text("not a dir\n", encoding="utf-8")
+        try:
+            with node_lock({}, nonblocking=True, _tmp_base=b_filedir):
+                raise AssertionError("non-directory lock_root should have raised OSError")
+        except OSError:
+            pass
+
+        # 5. Symlinked reconcile.lock is refused without modifying sentinel target.
+        b_symfile = base / "symfile"
+        (b_symfile / f"dotfiles-{uid}").mkdir(parents=True, mode=0o700)
+        sentinel = b_symfile / "sentinel.txt"
+        sentinel.write_text("KEEP-ME\n", encoding="utf-8")
+        (b_symfile / f"dotfiles-{uid}/reconcile.lock").symlink_to(sentinel)
+        try:
+            with node_lock({}, nonblocking=True, _tmp_base=b_symfile):
+                raise AssertionError("symlinked reconcile.lock should have raised OSError")
+        except OSError:
+            pass
+        assert sentinel.read_text(encoding="utf-8") == "KEEP-ME\n"
+
+        # 6. Non-regular FIFO at reconcile.lock is refused immediately.
+        b_fifo = base / "fifo"
+        (b_fifo / f"dotfiles-{uid}").mkdir(parents=True, mode=0o700)
+        os.mkfifo(b_fifo / f"dotfiles-{uid}/reconcile.lock")
+        try:
+            with node_lock({}, nonblocking=True, _tmp_base=b_fifo):
+                raise AssertionError("FIFO reconcile.lock should have raised OSError")
+        except OSError:
+            pass
+
+        # 7. Hardlinked reconcile.lock (st_nlink > 1) is refused WITHOUT modifying original file permissions.
+        b_hard = base / "hardlink"
+        (b_hard / f"dotfiles-{uid}").mkdir(parents=True, mode=0o700)
+        orig_file = b_hard / "original.txt"
+        orig_file.write_text("do-not-chmod\n", encoding="utf-8")
+        os.chmod(orig_file, 0o644)
+        os.link(orig_file, b_hard / f"dotfiles-{uid}/reconcile.lock")
+        try:
+            with node_lock({}, nonblocking=True, _tmp_base=b_hard):
+                raise AssertionError("hardlinked reconcile.lock should have raised OSError")
+        except OSError:
+            pass
+        assert (orig_file.stat().st_mode & 0o777) == 0o644, oct(orig_file.stat().st_mode)
+
+
+def test_chezmoi_after_reconcile_hook_guards() -> None:
+    """Verify run_onchange_after_10-reconcile.sh.tmpl short-circuit guards and flag forwarding."""
+    if not shutil.which("chezmoi"):
+        return
+    tmpl = ROOT / ".chezmoiscripts/run_onchange_after_10-reconcile.sh.tmpl"
+    rendered = subprocess.check_output(
+        [
+            "chezmoi",
+            "--source",
+            str(ROOT),
+            "--no-tty",
+            "--override-data",
+            json.dumps({"machine": "container"}),
+            "execute-template",
+            "--file",
+            str(tmpl),
+        ],
+        text=True,
+    )
+    with tempfile.TemporaryDirectory(prefix="dotfiles-hook-after-") as tmp:
+        home = Path(tmp)
+        script = home / "10-reconcile.sh"
+        script.write_text(rendered, encoding="utf-8")
+        script.chmod(0o755)
+
+        subprocess.run(["bash", "-n", str(script)], check=True)
+        if sc := shutil.which("shellcheck"):
+            subprocess.run([sc, "--severity=warning", str(script)], check=True)
+
+        argv_log = home / "reconcile-argv.log"
+        fake_rec = home / ".local/libexec/dotfiles/dotfiles-reconcile"
+        fake_rec.parent.mkdir(parents=True)
+        fake_rec.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"with open({str(argv_log)!r}, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+            encoding="utf-8",
+        )
+        fake_rec.chmod(0o755)
+        base_env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+
+        # Short-circuit on all 3 guard vars (never invokes dotfiles-reconcile).
+        for guard in ("DOTFILES_SYNC_MANAGED", "DOTFILES_RECONCILE_ACTIVE", "DOTFILES_UPGRADE_BATCH"):
+            res = subprocess.run(["bash", str(script)], env={**base_env, guard: "1"}, check=True)
+            assert res.returncode == 0
+        assert not argv_log.exists(), argv_log.read_text(encoding="utf-8")
+
+        # Default invocation and flag forwarding.
+        cases = [
+            ({}, ["--from-chezmoi"]),
+            ({"DOTFILES_NO_EXTERNALS": "1"}, ["--from-chezmoi", "--no-externals"]),
+            ({"DOTFILES_SKIP_SYSTEM": "1"}, ["--from-chezmoi", "--no-sudo"]),
+            ({"DOTFILES_SKIP_INITRAMFS": "1"}, ["--from-chezmoi", "--no-initramfs"]),
+            (
+                {
+                    "DOTFILES_NO_EXTERNALS": "1",
+                    "DOTFILES_SKIP_SYSTEM": "1",
+                    "DOTFILES_SKIP_INITRAMFS": "1",
+                },
+                ["--from-chezmoi", "--no-externals", "--no-sudo", "--no-initramfs"],
+            ),
+        ]
+        for extra_env, want_argv in cases:
+            argv_log.unlink(missing_ok=True)
+            subprocess.run(["bash", str(script)], env={**base_env, **extra_env}, check=True)
+            got = json.loads(argv_log.read_text(encoding="utf-8").strip())
+            assert got == want_argv, (extra_env, got, want_argv)
+
+
+def test_secrets_hardening_and_sync_keyless() -> None:
+    """Verify secrets.py symlink/ancestor rejection, mandatory age-keygen, sync keyless deferral, and no-clobber install."""
+    with tempfile.TemporaryDirectory(prefix="dotfiles-rec-sec-hard-") as tmp:
+        base = Path(tmp)
+
+        def make_cfg(home: Path) -> Path:
+            cfg = home / ".config/dotfiles/reconcile.json"
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "machine": "vault-host",
+                        "bundles": ["core", "secrets", "vault"],
+                        "secrets": {
+                            "ageRecipient": "age1expectedrecipient",
+                            "ageIdentity": ".config/chezmoi/key.txt",
+                            "bitwardenItem": "chezmoi age identity",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return cfg
+
+        # 1. rbw_missing hint directs user to `rbw unlock && dotfiles sync`.
+        h1 = base / "no-rbw"
+        h1.mkdir()
+        cfg1 = make_cfg(h1)
+        empty_bin = base / "empty-bin"
+        empty_bin.mkdir()
+        r_norbw = json.loads(
+            run_rec(
+                ["--domain", "secrets", "--config", str(cfg1), "--json"],
+                env={"HOME": str(h1), "XDG_STATE_HOME": str(h1 / ".local/state"), "PATH": str(empty_bin)},
+            ).stdout
+        )
+        assert r_norbw["domains"]["secrets"]["reason"] == "rbw_missing", r_norbw
+        assert r_norbw["domains"]["secrets"]["retry_hint"] == "Run `rbw unlock && dotfiles sync` after mise installs rbw", r_norbw
+
+        # 2. Symlinked parent directory (.config/chezmoi -> outside_dir) rejected fail-closed without writing outside $HOME.
+        h2 = base / "sym-parent"
+        h2.mkdir()
+        cfg2 = make_cfg(h2)
+        outside_dir = base / "outside-dir"
+        outside_dir.mkdir()
+        (h2 / ".config/chezmoi").symlink_to(outside_dir)
+        stub2 = base / "stubs2"
+        stub2.mkdir()
+        (stub2 / "rbw").write_text(
+            '#!/bin/sh\nif [ "$1" = unlocked ]; then exit 0; fi\n'
+            'if [ "$1" = get ]; then printf "AGE-SECRET-KEY-1TEST\\n"; exit 0; fi\nexit 1\n',
+            encoding="utf-8",
+        )
+        (stub2 / "rbw").chmod(0o755)
+        (stub2 / "age-keygen").write_text("#!/bin/sh\nprintf 'age1expectedrecipient\\n'\nexit 0\n", encoding="utf-8")
+        (stub2 / "age-keygen").chmod(0o755)
+        r_sym_parent = run_rec(
+            ["--domain", "secrets", "--config", str(cfg2), "--json"],
+            env={"HOME": str(h2), "XDG_STATE_HOME": str(h2 / ".local/state"), "PATH": str(stub2)},
+            check=False,
+        )
+        assert r_sym_parent.returncode == 1, r_sym_parent
+        p_sym_parent = json.loads(r_sym_parent.stdout)
+        assert p_sym_parent["domains"]["secrets"]["reason"] == "unsafe_identity_path", p_sym_parent
+        assert list(outside_dir.iterdir()) == [], "must never write through symlinked parent directory"
+
+        # 3. Symlinked key.txt target rejected fail-closed.
+        h3 = base / "sym-file"
+        h3.mkdir()
+        cfg3 = make_cfg(h3)
+        (h3 / ".config/chezmoi").mkdir(parents=True, exist_ok=True)
+        outside_key = base / "outside-key.txt"
+        outside_key.write_text("AGE-SECRET-KEY-1OUTSIDE\n", encoding="utf-8")
+        (h3 / ".config/chezmoi/key.txt").symlink_to(outside_key)
+        r_sym_file = run_rec(
+            ["--domain", "secrets", "--config", str(cfg3), "--json"],
+            env={"HOME": str(h3), "XDG_STATE_HOME": str(h3 / ".local/state"), "PATH": str(stub2)},
+            check=False,
+        )
+        assert r_sym_file.returncode == 1, r_sym_file
+        assert json.loads(r_sym_file.stdout)["domains"]["secrets"]["reason"] == "unsafe_identity_path"
+
+        # 4. Missing age-keygen defers fail-closed (never installs unverified key).
+        h4 = base / "no-keygen"
+        h4.mkdir()
+        cfg4 = make_cfg(h4)
+        stub_rbw_only = base / "stubs-rbw-only"
+        stub_rbw_only.mkdir()
+        (stub_rbw_only / "rbw").write_text(
+            '#!/bin/sh\nif [ "$1" = unlocked ]; then exit 0; fi\n'
+            'if [ "$1" = get ]; then printf "AGE-SECRET-KEY-1UNVERIFIED\\n"; exit 0; fi\nexit 1\n',
+            encoding="utf-8",
+        )
+        (stub_rbw_only / "rbw").chmod(0o755)
+        r_nokg = run_rec(
+            ["--domain", "secrets", "--config", str(cfg4), "--json"],
+            env={"HOME": str(h4), "XDG_STATE_HOME": str(h4 / ".local/state"), "PATH": str(stub_rbw_only)},
+        )
+        assert r_nokg.returncode == 0, r_nokg
+        p_nokg = json.loads(r_nokg.stdout)
+        assert p_nokg["status"] == "deferred", p_nokg
+        assert p_nokg["domains"]["secrets"]["reason"] == "age_keygen_missing", p_nokg
+        assert p_nokg["domains"]["secrets"]["retry_hint"] == "Install age and run `dotfiles sync`", p_nokg
+        assert not (h4 / ".config/chezmoi/key.txt").exists()
+
+        # 5. DOTFILES_SYNC_KEYLESS=1 under --trigger sync installs key.txt (replacing 0-byte file)
+        #    AND returns deferred/key_installed_apply_pending so cmd_sync never prints converged.
+        h5 = base / "sync-keyless"
+        h5.mkdir()
+        cfg5 = make_cfg(h5)
+        (h5 / ".config/chezmoi").mkdir(parents=True, exist_ok=True)
+        (h5 / ".config/chezmoi/key.txt").write_bytes(b"")
+        r_keyless = run_rec(
+            ["--trigger", "sync", "--domain", "secrets", "--config", str(cfg5), "--json"],
+            env={
+                "HOME": str(h5),
+                "XDG_STATE_HOME": str(h5 / ".local/state"),
+                "PATH": str(stub2),
+                "DOTFILES_SYNC_KEYLESS": "1",
+            },
+        )
+        assert r_keyless.returncode == 0, r_keyless
+        p_keyless = json.loads(r_keyless.stdout)
+        assert p_keyless["status"] == "deferred", p_keyless
+        sec5 = p_keyless["domains"]["secrets"]
+        assert sec5["reason"] == "key_installed_apply_pending", sec5
+        assert sec5["retry_hint"] == "Age identity installed; run `dotfiles sync` to deploy encrypted files", sec5
+        k5 = h5 / ".config/chezmoi/key.txt"
+        assert k5.is_file() and (k5.stat().st_mode & 0o777) == 0o600
+        assert "AGE-SECRET-KEY-1TEST" in k5.read_text(encoding="utf-8")
+
+        # 6. Concurrent key installation during verification must NOT clobber the winner's key.
+        h6 = base / "noclobber"
+        h6.mkdir()
+        cfg6 = make_cfg(h6)
+        stub_race = base / "stubs-race"
+        stub_race.mkdir()
+        (stub_race / "rbw").write_text(
+            '#!/bin/sh\nif [ "$1" = unlocked ]; then exit 0; fi\n'
+            'if [ "$1" = get ]; then printf "AGE-SECRET-KEY-1LOSER\\n"; exit 0; fi\nexit 1\n',
+            encoding="utf-8",
+        )
+        (stub_race / "rbw").chmod(0o755)
+        k6 = h6 / ".config/chezmoi/key.txt"
+        (stub_race / "age-keygen").write_text(
+            "#!/bin/sh\n"
+            f'printf "AGE-SECRET-KEY-1CONCURRENT-WINNER\\n" > "{k6}"\n'
+            f'chmod 600 "{k6}"\n'
+            "printf 'age1expectedrecipient\\n'\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        (stub_race / "age-keygen").chmod(0o755)
+        r_race = run_rec(
+            ["--domain", "secrets", "--config", str(cfg6), "--json"],
+            env={"HOME": str(h6), "XDG_STATE_HOME": str(h6 / ".local/state"), "PATH": f"{stub_race}:/usr/bin:/bin"},
+        )
+        assert r_race.returncode == 0, r_race
+        assert k6.read_text(encoding="utf-8") == "AGE-SECRET-KEY-1CONCURRENT-WINNER\n"
+        leftovers6 = list((h6 / ".config/chezmoi").glob(".key.txt.*"))
+        assert leftovers6 == [], f"temp key leaked after concurrent no-clobber: {leftovers6}"
+
+
+def test_user_services_ssh_config_zero_byte_and_xdg_override() -> None:
+    """Verify missing/0-byte .ssh/config defers tunnels without restarting, 0-byte topology defers WG, and WG ignores XDG_CONFIG_HOME."""
+    with tempfile.TemporaryDirectory(prefix="dotfiles-rec-usvc-p06-") as tmp:
+        home = Path(tmp)
+        stub_bin = home / "stubs"
+        stub_bin.mkdir()
+        sc_log = home / "systemctl.log"
+        (stub_bin / "systemctl").write_text(
+            "#!/bin/sh\n"
+            f'printf "%s\\n" "$*" >> "{sc_log}"\n'
+            'if [ "$2" = "show-environment" ]; then exit 0; fi\n'
+            'if [ "$2" = "list-units" ]; then echo "ssh-tunnel@demo.service loaded active running Demo"; exit 0; fi\n'
+            'if [ "$2" = "is-active" ] && [ "$4" = "wg.service" ]; then exit 0; fi\n'
+            'if [ "$2" = "is-active" ]; then exit 3; fi\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        (stub_bin / "systemctl").chmod(0o755)
+
+        custom_xdg = home / "custom-xdg"
+        custom_xdg.mkdir()
+        wants = custom_xdg / "systemd/user/default.target.wants"
+        wants.mkdir(parents=True)
+        (wants / "ssh-tunnel@demo.service").symlink_to("../ssh-tunnel@.service")
+
+        cfg = custom_xdg / "dotfiles/reconcile.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "host",
+                    "bundles": ["core", "secrets"],
+                    "tunnels": ["demo"],
+                    "vpns": [],
+                    "wg": True,
+                    "alma": False,
+                    "digests": {"tunnel_unit": "tu-1", "wg_unit": "wgu-1"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Seed running tunnel in previous state with an earlier ssh-config hash.
+        state_file = home / ".local/state/dotfiles/reconcile-state.json"
+        state_file.parent.mkdir(parents=True)
+        state_file.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "domains": {
+                        "user-services": {
+                            "status": "ok",
+                            "summary": "up to date",
+                            "state": {
+                                "tunnels": ["demo"],
+                                "vpns": [],
+                                "wg": True,
+                                "alma": False,
+                                "digests": {"tunnel-unit": "tu-1", "ssh-config": "old-sha", "wg-unit": "wgu-1"},
+                            },
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(custom_xdg),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "PATH": f"{stub_bin}:/usr/bin:/bin",
+        }
+
+        # 1. Missing .ssh/config & missing topology.toml: defers tunnels (ssh_config_missing) and WG (wg_topology_missing)
+        #    WITHOUT restarting already-running ssh-tunnel@demo.service!
+        r1 = json.loads(run_rec(["--domain", "user-services", "--config", str(cfg), "--json"], env=env).stdout)
+        assert r1["status"] == "deferred", r1
+        dom1 = r1["domains"]["user-services"]
+        assert dom1["reason"] == "ssh_config_missing", dom1
+        assert dom1["retry_hint"] == "Unlock secrets and run `dotfiles sync`", dom1
+        assert dom1["state"]["items"]["tunnels"]["reason"] == "ssh_config_missing", dom1
+        assert dom1["state"]["items"]["wg"]["reason"] == "wg_topology_missing", dom1
+        assert not (sc_log.exists() and "restart" in sc_log.read_text(encoding="utf-8")), sc_log.read_text(encoding="utf-8") if sc_log.exists() else ""
+
+        # 2. 0-byte topology.toml and 0-byte .ssh/config are BOTH treated as "absent" (never converged).
+        home_topo = home / ".config/dotfiles/wireguard/topology.toml"
+        home_topo.parent.mkdir(parents=True)
+        home_topo.write_bytes(b"")
+        ssh_cfg = home / ".ssh/config"
+        ssh_cfg.parent.mkdir(parents=True)
+        ssh_cfg.write_bytes(b"")
+        r2 = json.loads(run_rec(["--domain", "user-services", "--config", str(cfg), "--json"], env=env).stdout)
+        assert r2["status"] == "deferred", r2
+        st2 = r2["domains"]["user-services"]["state"]
+        assert st2["digests"]["ssh-config"] == "absent", st2
+        assert st2["digests"]["wg-topology"] == "absent", st2
+        assert st2["items"]["tunnels"]["reason"] == "ssh_config_missing", st2
+        assert st2["items"]["wg"]["reason"] == "wg_topology_missing", st2
+
+        # 3. Non-empty .ssh/config + non-empty $HOME/.config/dotfiles/wireguard/topology.toml (despite XDG_CONFIG_HOME=custom_xdg)
+        #    both transition from "absent" to real SHA-256 and converge cleanly!
+        ssh_cfg.write_text("Host tunnel-demo\n  HostName 10.0.0.1\n", encoding="utf-8")
+        home_topo.write_text('hub = "peer-hub"\n', encoding="utf-8")
+        # Plant a DIFFERENT file under custom_xdg to prove XDG_CONFIG_HOME is NOT used for WG topology.
+        xdg_topo = custom_xdg / "dotfiles/wireguard/topology.toml"
+        xdg_topo.parent.mkdir(parents=True, exist_ok=True)
+        xdg_topo.write_text('hub = "wrong-xdg"\n', encoding="utf-8")
+        want_ssh_sha = hashlib.sha256(ssh_cfg.read_bytes()).hexdigest()
+        want_topo_sha = hashlib.sha256(home_topo.read_bytes()).hexdigest()
+        sc_log.write_text("", encoding="utf-8")
+        r3 = json.loads(run_rec(["--domain", "user-services", "--config", str(cfg), "--json"], env=env).stdout)
+        assert r3["status"] == "ok", r3
+        sc_lines = sc_log.read_text(encoding="utf-8").splitlines()
+        assert any("restart --no-block ssh-tunnel@demo.service" in line for line in sc_lines), sc_lines
+        assert any("restart --no-block wg.service" in line for line in sc_lines), sc_lines
+        st3 = r3["domains"]["user-services"]["state"]
+        assert st3["digests"]["ssh-config"] == want_ssh_sha, st3
+        assert st3["digests"]["wg-topology"] == want_topo_sha, st3
+        assert st3["items"]["tunnels"]["status"] == "ok" and st3["items"]["wg"]["status"] == "ok", st3
+
+        # 4. Deferred tunnels when prev_tunnels=[] must NOT claim ownership in reconcile-state.json.
+        ssh_cfg.unlink()
+        (home / ".local/state/dotfiles/reconcile-state.json").unlink()
+        r4 = json.loads(run_rec(["--domain", "user-services", "--config", str(cfg), "--json"], env=env).stdout)
+        assert r4["status"] == "deferred", r4
+        assert r4["domains"]["user-services"]["state"]["tunnels"] == [], r4["domains"]["user-services"]["state"]
+
+
 def main() -> int:
     test_trigger_scoping_and_reentrancy()
     test_skills_zotero_cli_sync_and_cli_subcommand()
@@ -2552,7 +3477,13 @@ def main() -> int:
     test_r2_user_services_recovery_unmanaged_instances_and_rc_checks()
     test_r2_pixi_self_heals_despite_broken_path_mise()
     test_r3_pixi_migration_guard_and_partial_user_service_state()
-    print("ok       dotfiles-reconcile: trigger scoping, fail-closed guards, skills -I, pnpm, shadow cleanup, WG/secrets, R1-R3 regressions, and single-pass verify pass")
+    test_user_services_wg_deployed_target_digests()
+    test_first_boot_scenarios()
+    test_node_lock_hardening()
+    test_chezmoi_after_reconcile_hook_guards()
+    test_secrets_hardening_and_sync_keyless()
+    test_user_services_ssh_config_zero_byte_and_xdg_override()
+    print("ok       dotfiles-reconcile: trigger scoping, fail-closed guards, skills -I, pnpm, shadow cleanup, WG/secrets, R1-R3 regressions, first-boot matrix, lock hardening, and single-pass verify pass")
     return 0
 
 

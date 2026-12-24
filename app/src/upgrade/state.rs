@@ -26,21 +26,18 @@ fn marker() -> PathBuf {
     dir().join("upgrade-pending.json")
 }
 
-pub fn lock() -> Result<File> {
-    // SAFETY: getuid has no preconditions.
-    let uid = unsafe { libc::getuid() };
-    let root = PathBuf::from(format!("/tmp/dotfiles-{uid}"));
-    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&root)
+fn open_lock_file_in(root: &Path, uid: u32) -> Result<File> {
+    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(root)
         && e.kind() != io::ErrorKind::AlreadyExists
     {
         return Err(e.into());
     }
-    let meta = fs::symlink_metadata(&root)?;
+    let meta = fs::symlink_metadata(root)?;
     ensure!(
         meta.is_dir() && meta.uid() == uid,
         "unsafe upgrade lock directory"
     );
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -50,12 +47,41 @@ pub fn lock() -> Result<File> {
         .mode(0o600)
         .open(root.join("upgrade.lock"))?;
     ensure!(file.metadata()?.is_file(), "not a regular lock file");
+    Ok(file)
+}
+
+fn open_lock_file() -> Result<File> {
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    let root = PathBuf::from(format!("/tmp/dotfiles-{uid}"));
+    open_lock_file_in(&root, uid)
+}
+
+fn try_lock_file(file: File) -> Result<Option<File>> {
+    // SAFETY: the descriptor stays open for this entire call and until the guard is dropped.
+    // Non-blocking F_TLOCK interoperates with blocking F_LOCK and Python fcntl.lockf.
+    if unsafe { libc::lockf(file.as_raw_fd(), libc::F_TLOCK, 0) } != 0 {
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) {
+            return Ok(None);
+        }
+        return Err(err.into());
+    }
+    Ok(Some(file))
+}
+
+pub fn lock() -> Result<File> {
+    let file = open_lock_file()?;
     // SAFETY: the descriptor stays open for this entire call and until the guard is dropped.
     // lockf interoperates with fcntl.lockf in an in-flight upgrade from the previous release.
     if unsafe { libc::lockf(file.as_raw_fd(), libc::F_LOCK, 0) } != 0 {
         return Err(io::Error::last_os_error().into());
     }
     Ok(file)
+}
+
+pub fn try_lock() -> Result<Option<File>> {
+    try_lock_file(open_lock_file()?)
 }
 
 fn safe(path: &Path) -> Result<()> {
@@ -255,5 +281,86 @@ impl Key {
             &cache_dir().join("upgrade-probe.json"),
             payload.to_string().as_bytes(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn open_lock_file_in_rejects_symlinks_and_try_lock_detects_cross_process_contention() {
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        let base = std::env::temp_dir().join(format!(
+            "dotfiles-lock-test-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Symlinked lock directory must be refused.
+        let real_dir = base.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let sym_dir = base.join("sym-dir");
+        symlink(&real_dir, &sym_dir).unwrap();
+        assert!(open_lock_file_in(&sym_dir, uid).is_err());
+
+        // 2. Symlinked upgrade.lock file must be refused (O_NOFOLLOW).
+        let lock_dir = base.join("lock-dir");
+        fs::create_dir_all(&lock_dir).unwrap();
+        let victim = base.join("victim");
+        fs::write(&victim, "keep").unwrap();
+        symlink(&victim, lock_dir.join("upgrade.lock")).unwrap();
+        assert!(open_lock_file_in(&lock_dir, uid).is_err());
+        fs::remove_file(lock_dir.join("upgrade.lock")).unwrap();
+
+        // 3. Uncontested try_lock succeeds and drops cleanly.
+        {
+            let guard = try_lock_file(open_lock_file_in(&lock_dir, uid).unwrap()).unwrap();
+            assert!(guard.is_some());
+        }
+
+        // 4. Cross-process lock contention returns Ok(None) while another process holds fcntl.lockf.
+        let lock_path = lock_dir.join("upgrade.lock");
+        let helper_script = r#"
+import fcntl, sys
+fh = open(sys.argv[1], "r+")
+fcntl.lockf(fh, fcntl.LOCK_EX)
+print("LOCKED", flush=True)
+sys.stdin.read()
+fcntl.lockf(fh, fcntl.LOCK_UN)
+fh.close()
+"#;
+        let mut child = Command::new("python3")
+            .args(["-c", helper_script, &lock_path.to_string_lossy()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn python3 lock holder");
+
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "LOCKED");
+
+        let contended = try_lock_file(open_lock_file_in(&lock_dir, uid).unwrap()).unwrap();
+        assert!(
+            contended.is_none(),
+            "try_lock must return Ok(None) when another process holds lockf"
+        );
+
+        // Release child lock and verify try_lock succeeds again.
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+
+        let reacquired = try_lock_file(open_lock_file_in(&lock_dir, uid).unwrap()).unwrap();
+        assert!(reacquired.is_some());
+        drop(reacquired);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

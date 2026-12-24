@@ -288,7 +288,12 @@ while [ "$1" = "--config" ] || [ "$1" = "--config-format" ]; do
 done
 case "$1" in
 execute-template) echo 'rose-pine catppuccin-mocha' ;;
-apply) echo apply >> "$THEME_TEST_LOG" ;;
+apply)
+    echo apply >> "$THEME_TEST_LOG"
+    if [ -n "${THEME_TEST_ENV_LOG:-}" ]; then
+        printf 'DOTFILES_NO_EXTERNALS=%s ARGS=%s\n' "${DOTFILES_NO_EXTERNALS:-}" "$*" >> "$THEME_TEST_ENV_LOG"
+    fi
+    ;;
 diff) echo diff >> "$THEME_TEST_LOG" ;;
 *) exit 1 ;;
 esac
@@ -370,6 +375,26 @@ exit 0
                    env=environment, text=True, capture_output=True, check=True)
     assert log.read_text().splitlines() == ["diff"]
     assert tomllib.loads(config.read_text())["data"]["theme"] == "rose-pine"
+
+    # Verify `theme --no-externals` exports DOTFILES_NO_EXTERNALS=1 for `chezmoi apply`,
+    # whereas normal `theme` leaves DOTFILES_NO_EXTERNALS unset.
+    env_log = base / "theme-env.log"
+    theme_env_check = {**environment, "THEME_TEST_ENV_LOG": str(env_log)}
+    theme_env_check.pop("DOTFILES_NO_EXTERNALS", None)
+    config.write_text('[data]\ntheme = "rose-pine"\n')
+    subprocess.run(
+        ["bash", str(ROOT / "dot_local/libexec/dotfiles/executable_theme"), "catppuccin-mocha"],
+        env=theme_env_check, text=True, capture_output=True, check=True,
+    )
+    config.write_text('[data]\ntheme = "rose-pine"\n')
+    subprocess.run(
+        ["bash", str(ROOT / "dot_local/libexec/dotfiles/executable_theme"), "--no-externals", "catppuccin-mocha"],
+        env=theme_env_check, text=True, capture_output=True, check=True,
+    )
+    assert env_log.read_text(encoding="utf-8").splitlines() == [
+        "DOTFILES_NO_EXTERNALS= ARGS=apply",
+        "DOTFILES_NO_EXTERNALS=1 ARGS=apply --exclude externals",
+    ], env_log.read_text(encoding="utf-8")
 
     # Exercise herdr-nav-plugin/executable_nav.sh and herdr-scrollback-pager offline.
     helper_stubs = base / "helper-bin"

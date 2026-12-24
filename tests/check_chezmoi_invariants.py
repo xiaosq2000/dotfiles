@@ -222,6 +222,12 @@ def main() -> int:
             'exit 1\n',
             encoding="utf-8",
         )
+        fake_age_keygen = mise_shims / "age-keygen"
+        fake_age_keygen.write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "{secrets["ageRecipient"]}"\nexit 0\n',
+            encoding="utf-8",
+        )
+        fake_age_keygen.chmod(0o755)
         res_unlocked = subprocess.run(
             [sys.executable, "-B", str(RECONCILE), "--domain", "secrets", "--config", str(ws_cfg)],
             env={
@@ -306,9 +312,15 @@ def main() -> int:
             (mise_shims / "dotfiles").chmod(0o755)
             (case_home / ".local/share/dotfiles/wg").mkdir(parents=True)
             (case_home / ".local/share/dotfiles/vpn").mkdir(parents=True)
+            topo_path = case_home / ".config/dotfiles/wireguard/topology.toml"
+            topo_path.parent.mkdir(parents=True, exist_ok=True)
+            topo_path.write_text('hub = "imrl"\n', encoding="utf-8")
+            ssh_cfg_path = case_home / ".ssh/config"
+            ssh_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            ssh_cfg_path.write_text("Host demo\n  HostName 127.0.0.1\n", encoding="utf-8")
             if has_dropin:
                 dropin_path = case_home / ".ssh/config.d/10-dotfiles-wg.conf"
-                dropin_path.parent.mkdir(parents=True)
+                dropin_path.parent.mkdir(parents=True, exist_ok=True)
                 dropin_path.write_text("# legacy dropin\n", encoding="utf-8")
             state_dir = case_home / ".local/state/dotfiles"
             state_dir.mkdir(parents=True)
@@ -354,15 +366,22 @@ def main() -> int:
             return hashlib.sha256((ROOT / rel).read_bytes()).hexdigest()
 
         wg_unit_sha = sha256_rel("private_dot_config/systemd/user/wg.service")
-        wg_topo_rel = "private_dot_config/dotfiles/private_wireguard/encrypted_private_topology.toml.age"
-        wg_topo_line = f"wg-topology={sha256_rel(wg_topo_rel)}\n" if (ROOT / wg_topo_rel).is_file() else ""
-        legacy_wg_state = f"# Managed by dotfiles (user systemd units)\nwg-unit={wg_unit_sha}\n{wg_topo_line}wg=1\n"
+        deployed_topo_sha = hashlib.sha256(b'hub = "imrl"\n').hexdigest()
+        deployed_ssh_sha = hashlib.sha256(b"Host demo\n  HostName 127.0.0.1\n").hexdigest()
+        legacy_wg_state = (
+            f"# Managed by dotfiles (user systemd units)\n"
+            f"wg-unit={wg_unit_sha}\n"
+            f"wg-topology={deployed_topo_sha}\n"
+            f"wg=1\n"
+        )
 
         # 5a. Daemonless initiator (laptop) with existing drop-in refreshes via `dotfiles network wg refresh-ssh`.
         sc_lap, df_lap, st_lap = run_user_units_case("lap-dropin", "laptop", False, True, legacy_wg_state)
         assert not any("restart --no-block wg.service" in line for line in sc_lap), sc_lap
         assert "network wg refresh-ssh" in df_lap, df_lap
-        assert "wg-cli" in st_lap["digests"] and "wg-ssh-config" in st_lap["digests"], st_lap
+        assert st_lap["digests"].get("wg-topology") == deployed_topo_sha, st_lap
+        assert st_lap["digests"].get("wg-ssh-config") == deployed_ssh_sha, st_lap
+        assert "wg-cli" in st_lap["digests"], st_lap
 
         # 5b. Hub (imrl) with active wg.service and no drop-in does NOT restart wg.service on dropin-only drift.
         sc_hub, df_hub, _ = run_user_units_case("hub-cli", "imrl", True, False, legacy_wg_state)
@@ -379,6 +398,20 @@ def main() -> int:
         sc_ws_d, df_ws_d, _ = run_user_units_case("ws-dropin", "workstation", True, True, legacy_wg_state)
         assert not any("restart --no-block wg.service" in line for line in sc_ws_d), sc_ws_d
         assert "network wg refresh-ssh" in df_ws_d, df_ws_d
+
+        # 5e. Legacy pre-M3 ciphertext wg-topology digest in user-units.state migrates seamlessly to deployed plaintext digest without unnecessary restart.
+        wg_topo_rel = "private_dot_config/dotfiles/private_wireguard/encrypted_private_topology.toml.age"
+        if (ROOT / wg_topo_rel).is_file():
+            legacy_cipher_state = (
+                f"# Managed by dotfiles (user systemd units)\n"
+                f"wg-unit={wg_unit_sha}\n"
+                f"wg-topology={sha256_rel(wg_topo_rel)}\n"
+                f"wg=1\n"
+            )
+            sc_mig, df_mig, st_mig = run_user_units_case("ws-cipher-mig", "workstation", True, True, legacy_cipher_state)
+            assert not any("restart --no-block wg.service" in line for line in sc_mig), sc_mig
+            assert st_mig["digests"].get("wg-topology") == deployed_topo_sha, st_mig
+            assert st_mig["digests"].get("wg-ssh-config") == deployed_ssh_sha, st_mig
 
         # 6. Minimal source tree without app/, secrets.toml, vpns.toml, encrypted files, or pixi subtables
         #    renders core templates cleanly, enforces fail-closed guards, and supports `theme --no-externals`.
@@ -524,6 +557,157 @@ def main() -> int:
         )
         assert 'theme = "rose-pine-moon"' in min_cfg.read_text(encoding="utf-8")
         assert 'palette = "rose-pine-moon"' in (min_home / ".config/starship.toml").read_text(encoding="utf-8")
+
+        # 7. Negative .chezmoiignore tests:
+        #    7a. Empty 0-byte key.txt (and directory at key.txt) keep encrypted targets ignored and apply cleanly.
+        empty_key_home = Path(tmp) / "empty-key-home"
+        empty_key = empty_key_home / secrets["ageIdentity"]
+        empty_key.parent.mkdir(parents=True)
+        empty_key.write_bytes(b"")
+        empty_key.chmod(0o600)
+        empty_ignore = subprocess.check_output(
+            [
+                real_cz, "--source", str(ROOT), "--destination", str(empty_key_home),
+                "--config", str(config), "--no-tty",
+                "--override-data", json.dumps({"machine": "laptop"}),
+                "execute-template", "--file", str(ROOT / ".chezmoiignore"),
+            ],
+            env={**env, "HOME": str(empty_key_home)}, text=True,
+        ).splitlines()
+        for pat in (
+            ".ssh/config",
+            ".agents/skills/machines",
+            ".agents/skills/machines/**",
+            ".config/dotfiles/wireguard",
+        ):
+            assert pat in empty_ignore, (pat, empty_ignore)
+        subprocess.run(
+            [
+                real_cz, "--source", str(ROOT), "--destination", str(empty_key_home),
+                "--config", str(config), "--persistent-state", str(Path(tmp) / "empty-key.boltdb"),
+                "--no-tty", "--override-data", json.dumps({"machine": "laptop"}),
+                "apply", "--exclude", "externals", "--exclude", "scripts",
+            ],
+            env={**env, "HOME": str(empty_key_home)}, check=True,
+        )
+        assert not (empty_key_home / ".ssh/config").exists()
+        assert not (empty_key_home / ".agents/skills/machines").exists()
+        assert not (empty_key_home / ".config/dotfiles/wireguard/topology.toml").exists()
+
+        # Directory at key.txt must also stay ignored.
+        empty_key.unlink()
+        empty_key.mkdir(mode=0o700)
+        dir_ignore = subprocess.check_output(
+            [
+                real_cz, "--source", str(ROOT), "--destination", str(empty_key_home),
+                "--config", str(config), "--no-tty",
+                "--override-data", json.dumps({"machine": "laptop"}),
+                "execute-template", "--file", str(ROOT / ".chezmoiignore"),
+            ],
+            env={**env, "HOME": str(empty_key_home)}, text=True,
+        ).splitlines()
+        assert ".ssh/config" in dir_ignore and ".agents/skills/machines/**" in dir_ignore, dir_ignore
+
+        # Symlinked key.txt pointing to a valid non-empty file must stay ignored via lstat.
+        empty_key.rmdir()
+        real_key_target = Path(tmp) / "outside-key.txt"
+        real_key_target.write_text("AGE-SECRET-KEY-1SYMLINKTARGET\n", encoding="utf-8")
+        real_key_target.chmod(0o600)
+        empty_key.symlink_to(real_key_target)
+        sym_ignore = subprocess.check_output(
+            [
+                real_cz, "--source", str(ROOT), "--destination", str(empty_key_home),
+                "--config", str(config), "--no-tty",
+                "--override-data", json.dumps({"machine": "laptop"}),
+                "execute-template", "--file", str(ROOT / ".chezmoiignore"),
+            ],
+            env={**env, "HOME": str(empty_key_home)}, text=True,
+        ).splitlines()
+        for pat in (
+            ".ssh/config",
+            ".agents/skills/machines",
+            ".agents/skills/machines/**",
+            ".config/dotfiles/wireguard",
+        ):
+            assert pat in sym_ignore, (pat, sym_ignore)
+        subprocess.run(
+            [
+                real_cz, "--source", str(ROOT), "--destination", str(empty_key_home),
+                "--config", str(config), "--persistent-state", str(Path(tmp) / "sym-key.boltdb"),
+                "--no-tty", "--override-data", json.dumps({"machine": "laptop"}),
+                "apply", "--exclude", "externals", "--exclude", "scripts",
+            ],
+            env={**env, "HOME": str(empty_key_home)}, check=True,
+        )
+        assert not (empty_key_home / ".ssh/config").exists()
+        assert not (empty_key_home / ".agents/skills/machines").exists()
+        assert not (empty_key_home / ".config/dotfiles/wireguard/topology.toml").exists()
+
+        #    7b. Non-`secrets` bundle host (`vps`) with an existing valid key.txt keeps encrypted targets ignored.
+        nonsec_home = Path(tmp) / "nonsec-home"
+        nonsec_key = nonsec_home / secrets["ageIdentity"]
+        nonsec_key.parent.mkdir(parents=True)
+        nonsec_key.write_text("AGE-SECRET-KEY-1VALIDNONEMPTYDUMMY\n", encoding="utf-8")
+        nonsec_key.chmod(0o600)
+        nonsec_ignore = subprocess.check_output(
+            [
+                real_cz, "--source", str(ROOT), "--destination", str(nonsec_home),
+                "--config", str(config), "--no-tty",
+                "--override-data", json.dumps({"machine": "vps"}),
+                "execute-template", "--file", str(ROOT / ".chezmoiignore"),
+            ],
+            env={**env, "HOME": str(nonsec_home)}, text=True,
+        ).splitlines()
+        for pat in (
+            ".ssh/config",
+            ".agents/skills/machines",
+            ".agents/skills/machines/**",
+            ".config/dotfiles/wireguard",
+        ):
+            assert pat in nonsec_ignore, (pat, nonsec_ignore)
+        nonsec_managed = subprocess.check_output(
+            [
+                real_cz, "--source", str(ROOT), "--destination", str(nonsec_home),
+                "--config", str(config), "--no-tty",
+                "--override-data", json.dumps({"machine": "vps"}),
+                "managed", "--exclude", "externals",
+            ],
+            env={**env, "HOME": str(nonsec_home)}, text=True,
+        ).splitlines()
+        assert ".ssh/config" not in nonsec_managed, nonsec_managed
+        assert not any(t.startswith(".agents/skills/machines") for t in nonsec_managed), nonsec_managed
+        assert not any(t.startswith(".config/dotfiles/wireguard") for t in nonsec_managed), nonsec_managed
+        subprocess.run(
+            [
+                real_cz, "--source", str(ROOT), "--destination", str(nonsec_home),
+                "--config", str(config), "--persistent-state", str(Path(tmp) / "nonsec.boltdb"),
+                "--no-tty", "--override-data", json.dumps({"machine": "vps"}),
+                "apply", "--exclude", "externals", "--exclude", "scripts",
+            ],
+            env={**env, "HOME": str(nonsec_home)}, check=True,
+        )
+        assert not (nonsec_home / ".ssh/config").exists()
+        assert not (nonsec_home / ".agents/skills/machines").exists()
+        assert not (nonsec_home / ".config/dotfiles/wireguard/topology.toml").exists()
+
+        #    7c. Keyless apply with a pre-existing file matching `.chezmoiremove` under
+        #        `.agents/skills/machines/references/` must NOT delete it while keyless.
+        keyless_rm_home = Path(tmp) / "keyless-rm-home"
+        retired_ref = keyless_rm_home / ".agents/skills/machines/references/vps-sg.md"
+        retired_ref.parent.mkdir(parents=True)
+        retired_ref.write_text("preserve-me-while-keyless\n", encoding="utf-8")
+        subprocess.run(
+            [
+                real_cz, "--source", str(ROOT), "--destination", str(keyless_rm_home),
+                "--config", str(config), "--persistent-state", str(Path(tmp) / "keyless-rm.boltdb"),
+                "--no-tty", "--override-data", json.dumps({"machine": "workstation"}),
+                "apply", "--exclude", "externals", "--exclude", "scripts",
+            ],
+            env={**env, "HOME": str(keyless_rm_home)}, check=True,
+        )
+        assert retired_ref.is_file() and retired_ref.read_text(encoding="utf-8") == "preserve-me-while-keyless\n", (
+            "keyless chezmoi apply deleted retired machine reference despite .agents/skills/machines/** ignore"
+        )
 
     print("Chezmoi behavioral invariants (config encryption, keyless managed, hermetic masked-dirs, secrets & user-services reconcile) passed.")
     return 0

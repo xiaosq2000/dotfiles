@@ -3,15 +3,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import os
 import pty
 import select
 import shutil
+import signal
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import time
@@ -19,6 +22,7 @@ from pathlib import Path
 
 from app_binary import find_app
 
+ROOT = Path(__file__).resolve().parents[1]
 CMD = [str(Path(find_app()).resolve()), "upgrade"]
 
 
@@ -404,6 +408,20 @@ if args and args[0] == "outdated":
     sys.exit(0)
 
 if args and args[0] == "upgrade":
+    ready_path = os.environ.get("TEST_MISE_BARRIER_READY")
+    if ready_path:
+        import time
+        marker_path = Path(os.environ["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json"
+        snap = {{
+            "pid": os.getpid(),
+            "exists": marker_path.is_file(),
+            "content": json.loads(marker_path.read_text()) if marker_path.is_file() else None,
+        }}
+        tmp_ready = Path(ready_path + ".tmp")
+        tmp_ready.write_text(json.dumps(snap))
+        tmp_ready.replace(ready_path)
+        time.sleep(30)
+        sys.exit(0)
     if os.environ.get("TEST_MISE_APPLY_FAIL"):
         sys.stderr.write("installer: unknown flag --something")
         sys.exit(1)
@@ -540,6 +558,20 @@ if args and args[0] == "outdated":
     sys.exit(1 if errors else 0)
 
 if args and args[0] == "update":
+    ready_path = os.environ.get("TEST_FETCH_BARRIER_READY")
+    if ready_path:
+        import time
+        marker_path = Path(os.environ["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json"
+        snap = {{
+            "pid": os.getpid(),
+            "exists": marker_path.is_file(),
+            "content": json.loads(marker_path.read_text()) if marker_path.is_file() else None,
+        }}
+        tmp_ready = Path(ready_path + ".tmp")
+        tmp_ready.write_text(json.dumps(snap))
+        tmp_ready.replace(ready_path)
+        time.sleep(30)
+        sys.exit(0)
     ids = args[1:]
     lock = json.loads(LOCK.read_text())
     if os.environ.get("TEST_FETCH_NOOP_UPDATE") == "1":
@@ -616,8 +648,13 @@ if mode == "deferred":
         "actions": [],
     }}))
     sys.exit(0)
+if mode == "empty_stdout":
+    sys.exit(0)
 if mode == "empty_json":
     print(json.dumps({{}}))
+    sys.exit(0)
+if mode == "garbage":
+    print("not valid json {{{{")
     sys.exit(0)
 print(json.dumps({{
     "status": "ok",
@@ -1103,7 +1140,7 @@ def test_noop_deferred_reconcile_fail_closed_marker_and_lock() -> None:
             "verbose mode lost deferred reconcile status and deleted upgrade-pending.json!"
         )
 
-        # 3c. Missing/unrecognized reconcile status (`{}` with exit 0) MUST stay `warn` & keep `upgrade-pending.json`!
+        # 3c. Missing/unrecognized reconcile status (`{}` with exit 0) MUST fail closed (exit 1, error) & keep `upgrade-pending.json`!
         marker.unlink(missing_ok=True)
         empty_rec = _run(
             ["fetch:kitty", "--yes", "--refresh", "--no-doctor", "--json"],
@@ -1113,8 +1150,8 @@ def test_noop_deferred_reconcile_fail_closed_marker_and_lock() -> None:
                 "TEST_FETCH_SAME_VERSION_REINSTALL": "3",
             },
         )
-        assert empty_rec.returncode == 0, empty_rec.stderr
-        assert json.loads(empty_rec.stdout)["reconcile"]["status"] == "warn"
+        assert empty_rec.returncode == 1, empty_rec.stderr
+        assert json.loads(empty_rec.stdout)["reconcile"]["status"] == "error"
         assert (
             marker.is_file() and "fetch" in json.loads(marker.read_text())["layers"]
         ), "unconfirmed `{}` reconcile JSON cleared upgrade-pending.json!"
@@ -1631,6 +1668,417 @@ else:
         assert "✓  pixi" in human_apply.stdout and "pixi 0.87.0 → 0.88.0" in human_apply.stdout, human_apply.stdout
 
 
+@contextlib.contextmanager
+def _hold_upgrade_lock():
+    """Hold /tmp/dotfiles-<uid>/upgrade.lock via fcntl.lockf in an isolated helper child."""
+    script = """
+import fcntl, os, sys
+from pathlib import Path
+root = Path(f"/tmp/dotfiles-{os.getuid()}")
+root.mkdir(mode=0o700, exist_ok=True)
+os.chmod(root, 0o700)
+fd = os.open(root / "upgrade.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+with os.fdopen(fd, "r+") as fh:
+    fcntl.lockf(fh, fcntl.LOCK_EX)
+    print("LOCKED", flush=True)
+    sys.stdin.read()
+    fcntl.lockf(fh, fcntl.LOCK_UN)
+"""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        line = proc.stdout.readline() if proc.stdout else ""
+        err_text = proc.stderr.read() if line.strip() != "LOCKED" and proc.stderr else ""
+        assert line.strip() == "LOCKED", f"lock helper failed: {line!r} {err_text}"
+        yield proc
+    finally:
+        if proc.stdin:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def _pid_exited(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    try:
+        stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    _, _, rest = stat_txt.rpartition(") ")
+    return rest.startswith("Z")
+
+
+def _assert_pid_exits_promptly(pid: int, label: str, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _pid_exited(pid):
+            return
+        time.sleep(0.02)
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.kill(pid, signal.SIGKILL)
+    raise AssertionError(f"{label} (pid {pid}) survived parent termination")
+
+
+def test_pre_mutation_persistence_and_sigkill_recovery() -> None:
+    """Barrier-synchronized SIGKILL/SIGINT proves upgrade-pending.json persists before mutation, backends do not orphan, and --recover runs only scoped postflight."""
+    for target, layer, env_key, kill_sig in (
+        ("mise:gh", "mise", "TEST_MISE_BARRIER_READY", signal.SIGKILL),
+        ("fetch:kitty", "fetch", "TEST_FETCH_BARRIER_READY", signal.SIGKILL),
+        ("mise:gh", "mise", "TEST_MISE_BARRIER_READY", signal.SIGINT),
+    ):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            env, log_file, _ = _make_sandbox(tmp)
+            marker = Path(env["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json"
+            ready_file = tmp / f"{layer}-{kill_sig.name}-ready.json"
+
+            proc = subprocess.Popen(
+                [*CMD, target, "--yes", "--refresh", "--no-doctor"],
+                env={**env, env_key: str(ready_file)},
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                # Restore default SIGINT disposition so non-interactive/background test runners
+                # (which may inherit SIG_IGN) still deliver SIGINT just like a foreground terminal.
+                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+            )
+            backend_pid: int | None = None
+            try:
+                deadline = time.monotonic() + 8.0
+                while not ready_file.is_file() and time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        out, err = proc.communicate(timeout=2)
+                        raise AssertionError(
+                            f"upgrade exited before {layer} barrier: rc={proc.returncode} out={out!r} err={err!r}"
+                        )
+                    time.sleep(0.02)
+                assert ready_file.is_file(), f"{layer} backend did not reach pre-mutation barrier"
+                snap = json.loads(ready_file.read_text(encoding="utf-8"))
+                backend_pid = snap["pid"]
+                assert snap["exists"] is True, f"upgrade-pending.json missing before {layer} mutation: {snap}"
+                assert snap["content"]["schema_version"] == 1 and snap["content"]["layers"] == [layer], snap
+
+                # Kill the orchestrator mid-flight with SIGKILL or SIGINT.
+                os.kill(proc.pid, kill_sig)
+                rc = proc.wait(timeout=5)
+                assert rc == -kill_sig, (kill_sig, rc)
+
+                # PR_SET_PDEATHSIG must terminate the direct backend child promptly (zero orphans!).
+                _assert_pid_exits_promptly(backend_pid, f"{layer} backend after {kill_sig.name}")
+                backend_pid = None
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if backend_pid is not None:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        os.kill(backend_pid, signal.SIGKILL)
+
+            assert marker.is_file(), f"upgrade-pending.json did not survive {kill_sig.name} for {layer}"
+            assert json.loads(marker.read_text(encoding="utf-8"))["layers"] == [layer]
+            assert not any(
+                e["tool"] == "dotfiles-reconcile" for e in _read_log(log_file)
+            ), _read_log(log_file)
+
+            log_file.unlink(missing_ok=True)
+            rec = _run(["--recover", "--json"], env)
+            assert rec.returncode == 0, rec.stderr
+            rec_data = json.loads(rec.stdout)
+            assert rec_data["reconcile"]["status"] == "ok", rec_data
+            assert not marker.exists(), "upgrade --recover must clear marker on ok ack"
+            assert [(e["tool"], e["argv"]) for e in _read_log(log_file)] == [
+                (
+                    "dotfiles-reconcile",
+                    ["--trigger", "upgrade", "--layers", layer, "--json"],
+                )
+            ], _read_log(log_file)
+
+
+def test_failed_nonjson_and_missing_reconcile_ack_retention() -> None:
+    """Failed, empty-stdout, empty-JSON, non-JSON, and absent dotfiles-reconcile all exit 1 and retain upgrade-pending.json on both apply and --recover."""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        env, _, _ = _make_sandbox(tmp)
+        marker = Path(env["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json"
+        rec_bin = Path(env["HOME"]) / ".local/libexec/dotfiles/dotfiles-reconcile"
+
+        for idx, (mode, expected_issue_substr) in enumerate(
+            (
+                ("fail", None),
+                ("empty_stdout", "no JSON status"),
+                ("empty_json", "missing/unrecognized status"),
+                ("garbage", "non-JSON"),
+            )
+        ):
+            marker.unlink(missing_ok=True)
+            apply_res = _run(
+                ["fetch:kitty", "--yes", "--refresh", "--no-doctor", "--json"],
+                {
+                    **env,
+                    "TEST_RECONCILE_MODE": mode,
+                    "TEST_FETCH_SAME_VERSION_REINSTALL": f"ack-{idx}-{mode}",
+                },
+            )
+            assert apply_res.returncode == 1, (mode, apply_res)
+            apply_data = json.loads(apply_res.stdout)
+            assert apply_data["reconcile"]["status"] == "error", (mode, apply_data)
+            if expected_issue_substr:
+                assert any(
+                    expected_issue_substr in iss["message"]
+                    for iss in apply_data["reconcile"]["issues"]
+                ), (mode, apply_data)
+            assert marker.is_file() and json.loads(marker.read_text())["layers"] == ["fetch"], mode
+
+            rec_res = _run(["--recover", "--json"], {**env, "TEST_RECONCILE_MODE": mode})
+            assert rec_res.returncode == 1, (mode, rec_res)
+            rec_data = json.loads(rec_res.stdout)
+            assert rec_data["reconcile"]["status"] == "error", (mode, rec_data)
+            if expected_issue_substr:
+                assert any(
+                    expected_issue_substr in iss["message"]
+                    for iss in rec_data["reconcile"]["issues"]
+                ), (mode, rec_data)
+            assert marker.is_file() and json.loads(marker.read_text())["layers"] == ["fetch"], mode
+
+        # Missing dotfiles-reconcile binary on upgrade --yes and upgrade --recover
+        saved_rec = tmp / "saved-dotfiles-reconcile"
+        rec_bin.rename(saved_rec)
+        try:
+            marker.unlink(missing_ok=True)
+            miss_apply = _run(
+                ["fetch:kitty", "--yes", "--refresh", "--no-doctor", "--json"],
+                {**env, "TEST_FETCH_SAME_VERSION_REINSTALL": "missing-apply"},
+            )
+            assert miss_apply.returncode == 1, miss_apply
+            assert json.loads(miss_apply.stdout)["reconcile"]["status"] == "error"
+            assert marker.is_file() and json.loads(marker.read_text())["layers"] == ["fetch"]
+
+            miss_recover = _run(["--recover", "--json"], env)
+            assert miss_recover.returncode == 1, miss_recover
+            assert json.loads(miss_recover.stdout)["reconcile"]["status"] == "error"
+            assert marker.is_file() and json.loads(marker.read_text())["layers"] == ["fetch"]
+        finally:
+            saved_rec.rename(rec_bin)
+
+        # Restoring dotfiles-reconcile lets --recover succeed and clear the retained marker.
+        ok_recover = _run(["--recover", "--json"], env)
+        assert ok_recover.returncode == 0, ok_recover
+        assert not marker.exists()
+
+
+def test_lock_contention_and_catalog_drift_on_upgrade_yes() -> None:
+    """Waiting `upgrade --yes` revalidates the catalog under lock and refuses stale approval with zero mutations."""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        env, log_file, paths = _make_sandbox(tmp)
+        marker = Path(env["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json"
+
+        with _hold_upgrade_lock():
+            proc = subprocess.Popen(
+                [*CMD, "mise:gh", "--yes", "--refresh", "--no-doctor", "--json"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline:
+                    if any(
+                        e["tool"] == "mise" and e["argv"][:1] == ["outdated"]
+                        for e in _read_log(log_file)
+                    ):
+                        break
+                    if proc.poll() is not None:
+                        out, err = proc.communicate(timeout=2)
+                        raise AssertionError(
+                            f"upgrade exited before lock wait: rc={proc.returncode} out={out!r} err={err!r}"
+                        )
+                    time.sleep(0.02)
+                else:
+                    raise AssertionError("mise outdated probe never ran")
+
+                # Confirm upgrade --yes is actively blocked waiting on upgrade.lock.
+                time.sleep(0.25)
+                assert proc.poll() is None, "upgrade --yes bypassed upgrade.lock"
+
+                # Mutate reconcile.json catalog while holding the lock.
+                manifest = json.loads(paths["reconcile_json"].read_text(encoding="utf-8"))
+                cat = manifest["upgrade_catalog"]
+                cat["targets"] = [t for t in cat["targets"] if t["id"] != "gh"]
+                for grp in cat["groups"].values():
+                    grp["members"] = [m for m in grp["members"] if m != "mise:gh"]
+                paths["reconcile_json"].write_text(json.dumps(manifest), encoding="utf-8")
+            except BaseException:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                raise
+
+        stdout, stderr = proc.communicate(timeout=8)
+        assert proc.returncode == 1, f"expected stale catalog rejection: rc={proc.returncode} out={stdout!r} err={stderr!r}"
+        report = json.loads(stdout)
+        assert any(
+            "catalog changed" in r.get("error_output", "")
+            for r in report.get("results", [])
+        ), report
+        assert not any(
+            e["tool"] == "mise" and e["argv"][:1] == ["upgrade"]
+            for e in _read_log(log_file)
+        ), _read_log(log_file)
+        assert not marker.exists()
+
+
+def test_scoped_upgrade_ack_isolation() -> None:
+    """Real dotfiles-reconcile: unrelated Zotero deferred never blocks mise ack; pnpm/herdr errors retain marker."""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        env, _, paths = _make_sandbox(tmp)
+        home = Path(env["HOME"])
+        bin_dir = home / ".local/bin"
+        libexec = home / ".local/libexec/dotfiles"
+        state_dir = Path(env["XDG_STATE_HOME"]) / "dotfiles"
+        marker = state_dir / "upgrade-pending.json"
+        rec_state = state_dir / "reconcile-state.json"
+
+        # Point dotfiles-reconcile directly at the real Python implementation in this repo.
+        _write_exec(
+            libexec / "dotfiles-reconcile",
+            f"""#!/usr/bin/env python3
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, {str(ROOT / "dot_local/libexec/dotfiles")!r})
+from reconcile.cli import main
+raise SystemExit(main())
+""",
+        )
+
+        # Configure reconcile.json with desktop+dev bundles and pnpm+herdr selected in mise.
+        rec_cfg = json.loads(paths["reconcile_json"].read_text(encoding="utf-8"))
+        rec_cfg["bundles"] = ["core", "dev", "desktop"]
+        rec_cfg["selection"] = {"mise": ["pnpm", "herdr"], "downloads": [], "system_packages": []}
+        rec_cfg["herdr_plugin_manifest"] = {}
+        rec_cfg["user_services"] = {"wg": False, "alma": False, "tunnels": [], "vpns": []}
+        paths["reconcile_json"].write_text(json.dumps(rec_cfg, indent=2), encoding="utf-8")
+
+        # Install real-looking herdr binary (resolved by `mise which herdr`) and controllable pnpm stub.
+        real_herdr = tmp / "mise-store/herdr"
+        _write_exec(real_herdr, "#!/bin/sh\nexit 0\n")
+        _write_exec(
+            bin_dir / "mise",
+            f"""#!/usr/bin/env python3
+import os, sys
+if sys.argv[1:3] == ["which", "herdr"]:
+    if os.environ.get("TEST_HERDR_BROKEN") == "1":
+        sys.stderr.write("herdr not installed\\n")
+        sys.exit(1)
+    print({str(real_herdr)!r})
+    sys.exit(0)
+sys.exit(1)
+""",
+        )
+        pnpm_root = tmp / "pnpm-global-root"
+        pnpm_root.mkdir(parents=True, exist_ok=True)
+        pnpm_bin_state = tmp / "pnpm-global-bin-dir.txt"
+        _write_exec(
+            bin_dir / "pnpm",
+            f"""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+if os.environ.get("TEST_PNPM_BROKEN") == "1":
+    sys.stderr.write("pnpm broken\\n")
+    sys.exit(1)
+args = sys.argv[1:]
+cfg = Path({str(pnpm_bin_state)!r})
+if args == ["config", "get", "global-bin-dir"]:
+    print(cfg.read_text().strip() if cfg.is_file() else "")
+    sys.exit(0)
+if args[:3] == ["config", "set", "global-bin-dir"] and len(args) == 4:
+    cfg.write_text(args[3])
+    sys.exit(0)
+if args == ["root", "--global"]:
+    print({str(pnpm_root)!r})
+    sys.exit(0)
+sys.exit(0)
+""",
+        )
+
+        # Pre-seed an unrelated Zotero deferral in reconcile-state.json.
+        rec_state.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "domains": {
+                        "integrations": {
+                            "status": "deferred",
+                            "summary": "Zotero is running",
+                            "reason": "zotero_locked",
+                            "retry_hint": "Close Zotero and run `dotfiles sync`",
+                            "issues": [],
+                            "state": {
+                                "items": {
+                                    "zotero": {
+                                        "status": "deferred",
+                                        "summary": "Zotero is running",
+                                        "reason": "zotero_locked",
+                                        "retry_hint": "Close Zotero and run `dotfiles sync`",
+                                        "issues": [],
+                                    }
+                                }
+                            },
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # 1. Unrelated Zotero deferral MUST NOT block `mise` upgrade recovery ack,
+        #    and Zotero's persisted deferral in reconcile-state.json MUST remain intact.
+        marker.write_text(json.dumps({"schema_version": 1, "layers": ["mise"]}), encoding="utf-8")
+        ok_res = _run(["--recover", "--json"], env)
+        assert ok_res.returncode == 0, ok_res.stdout + ok_res.stderr
+        ok_data = json.loads(ok_res.stdout)
+        assert ok_data["reconcile"]["status"] == "ok", ok_data
+        assert not marker.exists(), "unrelated Zotero deferred blocked mise recovery ack!"
+        persisted = json.loads(rec_state.read_text(encoding="utf-8"))
+        assert persisted["domains"]["integrations"]["status"] == "deferred", persisted
+        assert persisted["domains"]["integrations"]["reason"] == "zotero_locked", persisted
+
+        # 2. A `pnpm` failure MUST exit 1 and retain `upgrade-pending.json`.
+        marker.write_text(json.dumps({"schema_version": 1, "layers": ["mise"]}), encoding="utf-8")
+        pnpm_fail = _run(["--recover", "--json"], {**env, "TEST_PNPM_BROKEN": "1"})
+        assert pnpm_fail.returncode == 1, pnpm_fail.stdout + pnpm_fail.stderr
+        assert json.loads(pnpm_fail.stdout)["reconcile"]["status"] == "error"
+        assert marker.is_file() and json.loads(marker.read_text())["layers"] == ["mise"]
+
+        # 3. A `herdr` failure MUST exit 1 and retain `upgrade-pending.json`.
+        (bin_dir / "herdr").unlink(missing_ok=True)
+        herdr_fail = _run(["--recover", "--json"], {**env, "TEST_HERDR_BROKEN": "1"})
+        assert herdr_fail.returncode == 1, herdr_fail.stdout + herdr_fail.stderr
+        assert json.loads(herdr_fail.stdout)["reconcile"]["status"] == "error"
+        assert marker.is_file() and json.loads(marker.read_text())["layers"] == ["mise"]
+
+        # 4. Once pnpm + herdr are healthy again, recovery clears the retained marker.
+        final_ok = _run(["--recover", "--json"], env)
+        assert final_ok.returncode == 0, final_ok.stdout + final_ok.stderr
+        assert not marker.exists()
+
+
 def main() -> int:
     test_release_credentials_stay_on_official_api()
     test_catalog_and_authoritative_bounds()
@@ -1641,6 +2089,10 @@ def main() -> int:
     test_sheldon_never_widens_and_pins_planned_commit()
     test_noop_deferred_reconcile_fail_closed_marker_and_lock()
     test_explicit_recovery_without_new_upgrades()
+    test_pre_mutation_persistence_and_sigkill_recovery()
+    test_failed_nonjson_and_missing_reconcile_ack_retention()
+    test_lock_contention_and_catalog_drift_on_upgrade_yes()
+    test_scoped_upgrade_ack_isolation()
     test_reject_stale_approval()
     test_require_compiled_catalog()
     test_probe_errors_and_cache_race()
