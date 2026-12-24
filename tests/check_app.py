@@ -833,23 +833,144 @@ exit 0
     ], chezmoi_log.read_text(encoding="utf-8")
 
     # Live `dotfiles sync --no-sudo --no-initramfs --no-externals`:
-    # - Single-pass pre-apply key acquisition on a vault host (`workstation`) fetches `key.txt` (0600)
-    #   from an unlocked `rbw` BEFORE `chezmoi apply`, then runs exactly ONE apply, ONE verify,
-    #   and ONE dotfiles-reconcile pass (no Pass 0 reconcile and no coarse 2nd pass).
-    # - When `rbw` is locked, `dotfiles sync` runs ONE pass fail-open without fetching `key.txt`.
+    # - Single-owner pre-apply key fetch on a vault host (`workstation`) delegates to
+    #   `dotfiles-reconcile --trigger sync --domain secrets` BEFORE `chezmoi apply`, then runs
+    #   single-pass `chezmoi apply`, `chezmoi verify`, and post-apply `dotfiles-reconcile --trigger sync`.
+    # - Unlocked vault -> pre-apply creates `key.txt`, post-apply runs with `DOTFILES_SYNC_KEYLESS` unset.
+    # - Locked vault -> pre-apply leaves `key.txt` absent, post-apply runs with `DOTFILES_SYNC_KEYLESS=1`.
+    # - Fresh host (no `dotfiles-reconcile` yet) -> skips pre-apply cleanly and runs apply + verify.
     # - Cross-process Writer Gate contention on `/tmp/dotfiles-<uid>/upgrade.lock` fails fast (exit 1)
     #   with zero `chezmoi apply` or `dotfiles-reconcile` invocations.
     sync_env_home = home / "sync-age-home"
     sync_env_stubs = sync_env_home / "stubs"
     sync_env_stubs.mkdir(parents=True)
-    sync_managed_bin = sync_env_home / ".local/bin"
-    sync_managed_bin.mkdir(parents=True, exist_ok=True)
     sync_log = sync_env_home / "sync-trace.log"
     sync_key = sync_env_home / ".config/chezmoi/key.txt"
     sync_cfg = sync_env_home / ".config/chezmoi/chezmoi.toml"
     sync_cfg.parent.mkdir(parents=True, exist_ok=True)
     sync_cfg.write_text('[data]\nmachine = "workstation"\ntheme = "rose-pine"\n', encoding="utf-8")
-    ws_chezmoi_data = json.loads(
+
+    sync_cz = sync_env_stubs / "chezmoi"
+    sync_cz_script = (
+        f'#!/bin/sh\n'
+        f'if [ "$1" = "data" ]; then\n'
+        f'  exec "{real_chezmoi}" --source "{ROOT}" --destination "{sync_env_home}" --config "{sync_cfg}" --persistent-state "{sync_env_home}/state.boltdb" "$@"\n'
+        f'fi\n'
+        f'if [ "$1" = "source-path" ]; then printf "%s\\n" "{ROOT}"; exit 0; fi\n'
+        f'key_present=0\n'
+        f'if [ -s "{sync_key}" ]; then key_present=1; fi\n'
+        f'printf "chezmoi:%s:skip_sys=%s:skip_init=%s:key=%s\\n" "$*" "${{DOTFILES_SKIP_SYSTEM:-}}" "${{DOTFILES_SKIP_INITRAMFS:-}}" "$key_present" >> "{sync_log}"\n'
+        f'exit 0\n'
+    )
+    sync_cz.write_text(sync_cz_script, encoding="utf-8")
+    sync_cz.chmod(0o755)
+    fake_sync_rec = sync_env_home / ".local/libexec/dotfiles/dotfiles-reconcile"
+    fake_sync_rec.parent.mkdir(parents=True, exist_ok=True)
+    fake_sync_rec_script = (
+        f'#!/bin/sh\n'
+        f'if [ "$1" = "--trigger" ] && [ "$2" = "sync" ] && [ "$3" = "--domain" ] && [ "$4" = "secrets" ] && [ "$5" = "--config" ] && [ -f "$6" ]; then\n'
+        f'  printf "reconcile:--trigger sync --domain secrets --config <tmp>:keyless=%s\\n" "${{DOTFILES_SYNC_KEYLESS:-}}" >> "{sync_log}"\n'
+        f'  if [ "${{TEST_VAULT_UNLOCKED:-0}}" = "1" ]; then\n'
+        f'    mkdir -p "{sync_key.parent}"\n'
+        f'    umask 077\n'
+        f'    printf "AGE-SECRET-KEY-1TESTPREAPPLY\\n" > "{sync_key}"\n'
+        f'  fi\n'
+        f'else\n'
+        f'  printf "reconcile:%s:keyless=%s\\n" "$*" "${{DOTFILES_SYNC_KEYLESS:-}}" >> "{sync_log}"\n'
+        f'fi\n'
+        f'exit 0\n'
+    )
+    fake_sync_rec.write_text(fake_sync_rec_script, encoding="utf-8")
+    fake_sync_rec.chmod(0o755)
+    sync_age_env = {
+        **env,
+        "HOME": str(sync_env_home),
+        "XDG_CONFIG_HOME": str(sync_env_home / ".config"),
+        "XDG_STATE_HOME": str(sync_env_home / ".local/state"),
+        "XDG_DATA_HOME": str(sync_env_home / ".local/share"),
+        "PATH": f"{sync_env_stubs}{os.pathsep}{env['PATH']}",
+    }
+
+    # 1) Unlocked vault: pre-apply `dotfiles-reconcile --trigger sync --domain secrets --config <tmp>`
+    #    runs with DOTFILES_SYNC_KEYLESS=1 and installs key.txt (0600) BEFORE chezmoi apply, then
+    #    single-pass apply + verify + post-apply runs with DOTFILES_SYNC_KEYLESS unset.
+    sync_age_res = subprocess.run(
+        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
+        env={**sync_age_env, "TEST_VAULT_UNLOCKED": "1", "DOTFILES_SYNC_KEYLESS": "1"},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert sync_age_res.returncode == 0, sync_age_res.stderr
+    assert sync_key.is_file() and not sync_key.is_symlink(), sync_key
+    assert (sync_key.stat().st_mode & 0o777) == 0o600, oct(sync_key.stat().st_mode)
+    assert sync_key.read_text(encoding="utf-8") == "AGE-SECRET-KEY-1TESTPREAPPLY\n"
+    assert not list((sync_env_home / ".local/state/dotfiles").glob(".pre-apply-secrets.*")), (
+        "pre-apply temp config must be removed after invocation"
+    )
+    trace_lines = sync_log.read_text(encoding="utf-8").splitlines()
+    assert trace_lines == [
+        "reconcile:--trigger sync --domain secrets --config <tmp>:keyless=1",
+        "chezmoi:apply --exclude externals:skip_sys=1:skip_init=1:key=1",
+        "chezmoi:verify --exclude externals:skip_sys=:skip_init=:key=1",
+        "reconcile:--trigger sync --no-sudo --no-initramfs --no-externals:keyless=",
+    ], trace_lines
+
+    # 1b) Key already present: skips pre-apply `--domain secrets` completely.
+    sync_log.write_text("", encoding="utf-8")
+    subprocess.run(
+        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
+        env=sync_age_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert sync_log.read_text(encoding="utf-8").splitlines() == [
+        "chezmoi:apply --exclude externals:skip_sys=1:skip_init=1:key=1",
+        "chezmoi:verify --exclude externals:skip_sys=:skip_init=:key=1",
+        "reconcile:--trigger sync --no-sudo --no-initramfs --no-externals:keyless=",
+    ]
+
+    # 2) Locked vault: pre-apply leaves key.txt absent; single pass fail-open forwards DOTFILES_SYNC_KEYLESS=1.
+    sync_key.unlink()
+    sync_log.write_text("", encoding="utf-8")
+    sync_locked_res = subprocess.run(
+        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
+        env={**sync_age_env, "TEST_VAULT_UNLOCKED": "0"},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert sync_locked_res.returncode == 0, sync_locked_res.stderr
+    assert not sync_key.exists(), "locked vault must not create key.txt"
+    locked_trace = sync_log.read_text(encoding="utf-8").splitlines()
+    assert locked_trace == [
+        "reconcile:--trigger sync --domain secrets --config <tmp>:keyless=1",
+        "chezmoi:apply --exclude externals:skip_sys=1:skip_init=1:key=0",
+        "chezmoi:verify --exclude externals:skip_sys=:skip_init=:key=0",
+        "reconcile:--trigger sync --no-sudo --no-initramfs --no-externals:keyless=1",
+    ], locked_trace
+
+    # 3) Fresh host (no dotfiles-reconcile deployed yet): skips pre-apply cleanly and runs apply + verify.
+    fake_sync_rec.unlink()
+    sync_log.write_text("", encoding="utf-8")
+    sync_fresh_res = subprocess.run(
+        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
+        env=sync_age_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert sync_fresh_res.returncode == 0, sync_fresh_res.stderr
+    assert not sync_key.exists()
+    fresh_trace = sync_log.read_text(encoding="utf-8").splitlines()
+    assert fresh_trace == [
+        "chezmoi:apply --exclude externals:skip_sys=1:skip_init=1:key=0",
+        "chezmoi:verify --exclude externals:skip_sys=:skip_init=:key=0",
+    ], fresh_trace
+
+    # 3b) Real Python reconcile boundary: stale deployed reconcile.json + loose 0775 parent + failed apply.
+    real_data = json.loads(
         subprocess.check_output(
             [
                 real_chezmoi,
@@ -866,109 +987,75 @@ exit 0
                 "json",
             ],
             text=True,
+            env=sync_age_env,
         )
     )
-    ws_age_recipient = ws_chezmoi_data["secrets"]["ageRecipient"]
-    assert ws_age_recipient, ws_chezmoi_data["secrets"]
-
-    sync_rbw = sync_managed_bin / "rbw"
-    sync_rbw.write_text(
-        '#!/bin/sh\n'
-        'if [ "$1" = "unlocked" ]; then\n'
-        '  [ "${TEST_RBW_LOCKED:-0}" = "1" ] && exit 1\n'
-        '  exit 0\n'
-        'fi\n'
-        'if [ "$1" = "get" ]; then\n'
-        '  [ "${TEST_RBW_LOCKED:-0}" = "1" ] && exit 1\n'
-        '  printf "AGE-SECRET-KEY-1TESTPREAPPLY\\n"\n'
-        '  exit 0\n'
-        'fi\n'
-        'exit 1\n',
+    expected_recipient = real_data["secrets"]["ageRecipient"]
+    real_rec_dir = sync_env_home / ".local/libexec/dotfiles"
+    shutil.copytree(ROOT / "dot_local/libexec/dotfiles/reconcile", real_rec_dir / "reconcile", dirs_exist_ok=True)
+    shutil.copy2(ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile", fake_sync_rec)
+    fake_sync_rec.chmod(0o755)
+    # Plant a stale deployed reconcile.json pointing at an old rotated recipient.
+    deployed_rec_cfg = sync_env_home / ".config/dotfiles/reconcile.json"
+    deployed_rec_cfg.parent.mkdir(parents=True, exist_ok=True)
+    deployed_rec_cfg.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "machine": "workstation",
+            "bundles": ["core", "secrets", "vault"],
+            "secrets": {
+                "ageRecipient": "age1staleoldrecipient00000000000000000000000000000000000000",
+                "ageIdentity": ".config/chezmoi/key.txt",
+                "bitwardenItem": "stale-item",
+            },
+        }),
         encoding="utf-8",
     )
-    sync_rbw.chmod(0o755)
-    sync_age_keygen = sync_managed_bin / "age-keygen"
-    sync_age_keygen.write_text(
-        f'#!/bin/sh\n'
-        f'if [ "$1" = "-y" ] && grep -q "^AGE-SECRET-KEY-1TESTPREAPPLY$" "$2"; then\n'
-        f'  printf "%s\\n" "{ws_age_recipient}"\n'
-        f'  exit 0\n'
-        f'fi\n'
-        f'exit 1\n',
+    (sync_env_stubs / "rbw").write_text(
+        '#!/bin/sh\nif [ "$1" = "unlocked" ]; then exit 0; fi\nif [ "$1" = "get" ]; then printf "AGE-SECRET-KEY-1REALBOUNDARY\\n"; exit 0; fi\nexit 1\n',
         encoding="utf-8",
     )
-    sync_age_keygen.chmod(0o755)
-
-    sync_cz = sync_env_stubs / "chezmoi"
-    sync_cz.write_text(
+    (sync_env_stubs / "rbw").chmod(0o755)
+    (sync_env_stubs / "age-keygen").write_text(
+        f'#!/bin/sh\nprintf "{expected_recipient}\\n"\nexit 0\n',
+        encoding="utf-8",
+    )
+    (sync_env_stubs / "age-keygen").chmod(0o755)
+    # Loose pre-existing parent directory must be tightened to 0700; failed apply must NOT leave ledger Ready.
+    sync_key.parent.mkdir(parents=True, exist_ok=True)
+    sync_key.parent.chmod(0o775)
+    fail_cz = sync_env_stubs / "chezmoi"
+    fail_cz.write_text(
         f'#!/bin/sh\n'
         f'if [ "$1" = "data" ]; then\n'
         f'  exec "{real_chezmoi}" --source "{ROOT}" --destination "{sync_env_home}" --config "{sync_cfg}" --persistent-state "{sync_env_home}/state.boltdb" "$@"\n'
         f'fi\n'
         f'if [ "$1" = "source-path" ]; then printf "%s\\n" "{ROOT}"; exit 0; fi\n'
-        f'key_present=0\n'
-        f'if [ -s "{sync_key}" ]; then key_present=1; fi\n'
-        f'printf "chezmoi:%s:skip_sys=%s:skip_init=%s:key=%s\\n" "$*" "${{DOTFILES_SKIP_SYSTEM:-}}" "${{DOTFILES_SKIP_INITRAMFS:-}}" "$key_present" >> "{sync_log}"\n'
+        f'if [ "$1" = "apply" ]; then exit 1; fi\n'
         f'exit 0\n',
         encoding="utf-8",
     )
+    fail_cz.chmod(0o755)
+    failed_apply_res = subprocess.run(
+        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
+        env=sync_age_env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert failed_apply_res.returncode != 0, "failed chezmoi apply must fail sync"
+    assert sync_key.is_file() and (sync_key.stat().st_mode & 0o777) == 0o600
+    assert (sync_key.parent.stat().st_mode & 0o777) == 0o700, oct(sync_key.parent.stat().st_mode)
+    sync_ledger = json.loads((sync_env_home / ".local/state/dotfiles/reconcile-state.json").read_text(encoding="utf-8"))
+    assert sync_ledger["domains"]["secrets"]["status"] == "deferred", sync_ledger
+    assert sync_ledger["domains"]["secrets"]["reason"] == "key_installed_apply_pending", sync_ledger
+
+    sync_cz.write_text(sync_cz_script, encoding="utf-8")
     sync_cz.chmod(0o755)
-    fake_sync_rec = sync_env_home / ".local/libexec/dotfiles/dotfiles-reconcile"
-    fake_sync_rec.parent.mkdir(parents=True, exist_ok=True)
-    fake_sync_rec.write_text(
-        f'#!/bin/sh\n'
-        f'printf "reconcile:%s:keyless=%s\\n" "$*" "${{DOTFILES_SYNC_KEYLESS:-}}" >> "{sync_log}"\n'
-        f'exit 0\n',
-        encoding="utf-8",
-    )
+    fake_sync_rec.write_text(fake_sync_rec_script, encoding="utf-8")
     fake_sync_rec.chmod(0o755)
-    sync_age_env = {
-        **env,
-        "HOME": str(sync_env_home),
-        "XDG_CONFIG_HOME": str(sync_env_home / ".config"),
-        "XDG_STATE_HOME": str(sync_env_home / ".local/state"),
-        "XDG_DATA_HOME": str(sync_env_home / ".local/share"),
-        "PATH": f"{sync_env_stubs}{os.pathsep}{env['PATH']}",
-    }
 
-    # 1) Locked rbw: single pass fail-open without fetching key.txt; forwards DOTFILES_SYNC_KEYLESS=1.
-    sync_locked_res = subprocess.run(
-        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
-        env={**sync_age_env, "TEST_RBW_LOCKED": "1"},
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    assert sync_locked_res.returncode == 0, sync_locked_res.stderr
-    assert not sync_key.exists(), "locked rbw must not create key.txt"
-    locked_trace = sync_log.read_text(encoding="utf-8").splitlines()
-    assert locked_trace == [
-        "chezmoi:apply --exclude externals:skip_sys=1:skip_init=1:key=0",
-        "chezmoi:verify --exclude externals:skip_sys=:skip_init=:key=0",
-        "reconcile:--trigger sync --no-sudo --no-initramfs --no-externals:keyless=1",
-    ], locked_trace
-
-    # 2) Unlocked rbw: fetches key.txt (0600) BEFORE chezmoi apply, then runs exactly ONE pass (keyless unset).
-    sync_log.write_text("", encoding="utf-8")
-    sync_age_res = subprocess.run(
-        [*CMD, "sync", "--no-sudo", "--no-initramfs", "--no-externals"],
-        env={**sync_age_env, "DOTFILES_SYNC_KEYLESS": "1"},
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    assert sync_age_res.returncode == 0, sync_age_res.stderr
-    assert sync_key.is_file() and not sync_key.is_symlink(), sync_key
-    assert (sync_key.stat().st_mode & 0o777) == 0o600, oct(sync_key.stat().st_mode)
-    assert sync_key.read_text(encoding="utf-8") == "AGE-SECRET-KEY-1TESTPREAPPLY\n"
-    trace_lines = sync_log.read_text(encoding="utf-8").splitlines()
-    assert trace_lines == [
-        "chezmoi:apply --exclude externals:skip_sys=1:skip_init=1:key=1",
-        "chezmoi:verify --exclude externals:skip_sys=:skip_init=:key=1",
-        "reconcile:--trigger sync --no-sudo --no-initramfs --no-externals:keyless=",
-    ], trace_lines
-
-    # 3) Cross-process Writer Gate contention: holding /tmp/dotfiles-<uid>/upgrade.lock
+    # 4) Cross-process Writer Gate contention: holding /tmp/dotfiles-<uid>/upgrade.lock
     #    makes live `dotfiles sync` fail fast (exit 1) with ZERO apply/reconcile calls,
     #    while `dotfiles sync --dry-run` remains unblocked.
     lock_holder_script = (

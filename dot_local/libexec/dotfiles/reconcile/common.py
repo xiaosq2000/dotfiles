@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass, field
-import datetime
 import errno
 import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 CONFIG_SCHEMA_VERSION = 1
@@ -44,11 +44,7 @@ class DomainOutcome:
     state: dict[str, Any] | None = None
 
     def to_state_entry(self) -> dict[str, Any]:
-        entry: dict[str, Any] = {
-            "status": self.status,
-            "summary": self.summary,
-            "issues": list(self.issues),
-        }
+        entry: dict[str, Any] = {"status": self.status, "summary": self.summary, "issues": list(self.issues)}
         if self.reason:
             entry["reason"] = self.reason
         if self.retry_hint:
@@ -92,6 +88,10 @@ class ReconcileContext:
 
     def has_bundle(self, name: str) -> bool:
         return name in self.bundles
+
+    @property
+    def pixi_home(self) -> Path:
+        return Path(self.env.get("PIXI_HOME") or (self.home / ".pixi"))
 
     @property
     def state_dir(self) -> Path:
@@ -138,13 +138,12 @@ def build_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
 def resolve_tool(name: str, env: dict[str, str], home: Path) -> str | None:
     """Resolve an executable from managed dirs first, then PATH."""
     pixi_home = Path(env.get("PIXI_HOME") or (home / ".pixi"))
-    candidates = [
+    for cand in (
         home / ".local/opt/dotfiles/bin" / name,
         home / ".local/share/mise/shims" / name,
         pixi_home / "bin" / name,
         home / ".local/bin" / name,
-    ]
-    for cand in candidates:
+    ):
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
     return shutil.which(name, path=env.get("PATH"))
@@ -167,12 +166,7 @@ def validate_config(data: Any, path: Path) -> dict[str, Any]:
     return data
 
 
-def load_config(
-    xdg_config: Path,
-    config_override: Path | None = None,
-    *,
-    required: bool = True,
-) -> dict[str, Any]:
+def load_config(xdg_config: Path, config_override: Path | None = None, *, required: bool = True) -> dict[str, Any]:
     path = config_override or (xdg_config / "dotfiles/reconcile.json")
     if not path.is_file():
         if required:
@@ -199,22 +193,15 @@ def sha256_bytes(data: bytes) -> str:
 
 _DIR_FSYNC_IGNORED_ERRNOS = frozenset(
     code
-    for code in (
-        errno.EINVAL,
-        errno.EBADF,
-        errno.EROFS,
-        getattr(errno, "ENOTSUP", None),
-        getattr(errno, "EOPNOTSUPP", None),
-    )
+    for code in (errno.EINVAL, errno.EBADF, errno.EROFS, getattr(errno, "ENOTSUP", None), getattr(errno, "EOPNOTSUPP", None))
     if code is not None
 )
 
 
 def _fsync_dir(directory: Path) -> None:
     """Flush directory entry metadata after atomic rename when supported by the filesystem."""
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     try:
-        dir_fd = os.open(str(directory), flags)
+        dir_fd = os.open(str(directory), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     except OSError as exc:
         if exc.errno in _DIR_FSYNC_IGNORED_ERRNOS:
             return
@@ -253,26 +240,102 @@ def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
 def load_state(state_path: Path) -> dict[str, Any]:
     """Load reconcile-state.json or return an empty schema v1 skeleton."""
     if state_path.is_file() and not state_path.is_symlink():
-        try:
+        with contextlib.suppress(OSError, json.JSONDecodeError):
             raw = json.loads(state_path.read_text(encoding="utf-8"))
-            if (
-                isinstance(raw, dict)
-                and raw.get("schema_version") == STATE_SCHEMA_VERSION
-                and isinstance(raw.get("domains"), dict)
-            ):
+            if isinstance(raw, dict) and raw.get("schema_version") == STATE_SCHEMA_VERSION and isinstance(raw.get("domains"), dict):
                 return raw
-        except (OSError, json.JSONDecodeError):
-            pass
     return {"schema_version": STATE_SCHEMA_VERSION, "domains": {}}
 
 
 def save_state(state_path: Path, state: dict[str, Any]) -> None:
     payload = {
         "schema_version": STATE_SCHEMA_VERSION,
-        "updated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "domains": state.get("domains") or {},
     }
     atomic_write_text(state_path, json.dumps(payload, indent=2, sort_keys=True) + "\n", mode=0o600)
+
+
+def error_item_record(
+    item_issues: list[str],
+    *,
+    reason: str = "domain_failed",
+    retry_hint: str = "Resolve the issue and run `dotfiles sync`",
+    plural_noun: str = "",
+) -> dict[str, Any]:
+    suffix = f"{plural_noun} error(s)" if plural_noun else "error(s)"
+    return {
+        "status": "error",
+        "summary": item_issues[0] if len(item_issues) == 1 else f"{len(item_issues)} {suffix}",
+        "reason": reason,
+        "retry_hint": retry_hint,
+        "issues": list(item_issues),
+    }
+
+
+def merge_itemized_domain_entry(
+    domain: str,
+    previous_entry: dict[str, Any] | None,
+    outcome: DomainOutcome,
+    *,
+    selected_items: set[str] | None = None,
+    all_items: tuple[str, ...] = (),
+    error_noun: str = "item",
+    default_error_reason: str = "domain_failed",
+    default_deferred_summary: str | None = None,
+) -> dict[str, Any]:
+    """Derive a persisted reconcile-state.json entry from merged per-item sub-states."""
+    state = outcome.state if isinstance(outcome.state, dict) else {}
+    items = state.get("items")
+    if not isinstance(items, dict):
+        return outcome.to_state_entry()
+
+    ordered = [items[k] for k in all_items if isinstance(items.get(k), dict)] + [
+        v for k, v in items.items() if k not in all_items and isinstance(v, dict)
+    ]
+    errors = [it for it in ordered if it.get("status") == "error"]
+    deferred = [it for it in ordered if it.get("status") == "deferred"]
+    if outcome.status == "error" and not errors:
+        return outcome.to_state_entry()
+
+    def _dedup_issues(recs: list[dict[str, Any]]) -> list[str]:
+        return list(dict.fromkeys(iss for r in recs for iss in (r.get("issues") or []) if isinstance(iss, str)))
+
+    if errors:
+        first = errors[0]
+        summary = str(first.get("summary") or f"{error_noun} failed") if len(errors) == 1 else f"{len(errors)} {error_noun} error(s)"
+        return {
+            "status": "error",
+            "summary": summary,
+            "reason": str(first.get("reason") or default_error_reason),
+            "retry_hint": str(first.get("retry_hint") or "Resolve the issue and run `dotfiles sync`"),
+            "issues": _dedup_issues([*errors, *deferred]),
+            "state": state,
+        }
+    prev_status = str(previous_entry.get("status") or "") if isinstance(previous_entry, dict) else ""
+    prev_items = (previous_entry.get("state") or {}).get("items") if isinstance(previous_entry, dict) else None
+    prev_has_matching_item = isinstance(prev_items, dict) and any(
+        isinstance(v, dict) and v.get("status") == prev_status for v in prev_items.values()
+    )
+    if selected_items is not None and isinstance(previous_entry, dict) and prev_status == "error" and not prev_has_matching_item:
+        return {**previous_entry, "state": state}
+    if deferred:
+        first = deferred[0]
+        entry: dict[str, Any] = {
+            "status": "deferred",
+            "summary": str(first.get("summary") or default_deferred_summary or f"{domain} deferred"),
+            "issues": _dedup_issues(deferred),
+            "state": state,
+        }
+        for key in ("reason", "retry_hint"):
+            if first.get(key):
+                entry[key] = str(first[key])
+        return entry
+    if selected_items is not None and isinstance(previous_entry, dict) and prev_status == "deferred" and not prev_has_matching_item:
+        return {**previous_entry, "state": state}
+    if ordered:
+        return {"status": "ok", "summary": outcome.summary or "up to date", "issues": [], "state": state}
+    return outcome.to_state_entry()
 
 
 def parse_legacy_user_units_state(path: Path) -> dict[str, Any] | None:
@@ -286,8 +349,7 @@ def parse_legacy_user_units_state(path: Path) -> dict[str, Any] | None:
     tunnels: list[str] = []
     vpns: list[str] = []
     digests: dict[str, str] = {}
-    wg = False
-    alma = False
+    wg = alma = False
     for raw in lines:
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -303,22 +365,14 @@ def parse_legacy_user_units_state(path: Path) -> dict[str, Any] | None:
             alma = True
         else:
             digests[k] = v
-    return {
-        "tunnels": tunnels,
-        "vpns": vpns,
-        "wg": wg,
-        "alma": alma,
-        "digests": digests,
-    }
+    return {"tunnels": tunnels, "vpns": vpns, "wg": wg, "alma": alma, "digests": digests}
 
 
 def cleanup_legacy_markers(state_dir: Path) -> None:
     """Remove superseded legacy state files once reconcile-state.json takes over."""
     for name in ("user-units.state", "mise-pending", "zotero-pending", "zotero-deferred"):
         p = state_dir / name
-        if p.exists() or p.is_symlink():
-            if p.is_dir() and not p.is_symlink():
-                continue
+        if (p.exists() or p.is_symlink()) and not (p.is_dir() and not p.is_symlink()):
             with contextlib.suppress(OSError):
                 p.unlink()
 
@@ -337,39 +391,26 @@ def node_lock(env: dict[str, str], nonblocking: bool = False, *, _tmp_base: Path
     lock_root = tmp_base / f"dotfiles-{uid}"
     if lock_root.is_symlink():
         raise OSError(f"refusing symlinked lock directory {lock_root}")
-    try:
+    with contextlib.suppress(FileExistsError):
         os.mkdir(lock_root, 0o700)
-    except FileExistsError:
-        pass
     dir_st = os.lstat(lock_root)
     if not stat.S_ISDIR(dir_st.st_mode) or dir_st.st_uid != uid:
         raise OSError(f"unsafe lock directory {lock_root}")
-    dir_flags = os.O_RDONLY
-    if hasattr(os, "O_DIRECTORY"):
-        dir_flags |= os.O_DIRECTORY
-    if hasattr(os, "O_NOFOLLOW"):
-        dir_flags |= os.O_NOFOLLOW
-    dir_fd = os.open(str(lock_root), dir_flags)
+    dir_fd = os.open(str(lock_root), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
     lock_fd = -1
     try:
         fd_st = os.fstat(dir_fd)
         if not stat.S_ISDIR(fd_st.st_mode) or fd_st.st_uid != uid:
             raise OSError(f"unsafe lock directory {lock_root}")
         os.fchmod(dir_fd, 0o700)
-        open_flags = os.O_CREAT | os.O_RDWR | os.O_NONBLOCK
-        if hasattr(os, "O_NOFOLLOW"):
-            open_flags |= os.O_NOFOLLOW
+        open_flags = os.O_CREAT | os.O_RDWR | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
         lock_fd = os.open("reconcile.lock", open_flags, 0o600, dir_fd=dir_fd)
     finally:
         os.close(dir_fd)
 
     try:
         file_st = os.fstat(lock_fd)
-        if (
-            not stat.S_ISREG(file_st.st_mode)
-            or file_st.st_uid != uid
-            or file_st.st_nlink != 1
-        ):
+        if not stat.S_ISREG(file_st.st_mode) or file_st.st_uid != uid or file_st.st_nlink != 1:
             raise OSError(f"unsafe lock file: {lock_root / 'reconcile.lock'}")
         os.fchmod(lock_fd, 0o600)
     except BaseException:
@@ -379,9 +420,8 @@ def node_lock(env: dict[str, str], nonblocking: bool = False, *, _tmp_base: Path
     fh = os.fdopen(lock_fd, "r+", encoding="utf-8")
     acquired = False
     try:
-        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
         try:
-            fcntl.lockf(fh, flags)
+            fcntl.lockf(fh, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
             acquired = True
         except BlockingIOError:
             acquired = False
@@ -415,3 +455,32 @@ def run_cmd(
 def cmd_err(res: subprocess.CompletedProcess[str]) -> str:
     """Safely extract stripped stderr/stdout text even when capture=False (fields are None)."""
     return ((res.stderr or "") or (res.stdout or "")).strip()
+
+
+def format_cmd_failure(prefix: str, res: subprocess.CompletedProcess[str]) -> str:
+    """Format a subprocess failure consistently, handling capture=False safely."""
+    detail = cmd_err(res)
+    return f"{prefix}: {detail}" if detail else f"{prefix} (exit {res.returncode})"
+
+
+def run_checked(
+    ctx: ReconcileContext,
+    cmd: list[str],
+    label: str,
+    issues: list[str],
+    *,
+    warn_prefix: str | None = "",
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    capture: bool = True,
+    timeout: float | None = None,
+) -> bool:
+    """Run cmd; on failure append formatted error to issues (and warn unless warn_prefix is None)."""
+    res = run_cmd(cmd, env=ctx.env if env is None else env, cwd=cwd, capture=capture, timeout=timeout)
+    if res.returncode != 0:
+        msg = format_cmd_failure(label, res)
+        if warn_prefix is not None:
+            ctx.warn(f"{warn_prefix}: {msg}" if warn_prefix else msg)
+        issues.append(msg)
+        return False
+    return True

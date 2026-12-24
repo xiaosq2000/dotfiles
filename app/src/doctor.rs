@@ -744,76 +744,66 @@ pub fn parse_manifest_entries(contents: &str) -> Vec<String> {
     parse_manifest(contents).entries
 }
 
-pub fn compute_logind_manifest_sha256(entries: &[(&str, &[u8])]) -> Option<String> {
-    let mut parts: Vec<(&str, String)> = entries
-        .iter()
-        .filter(|(dst, _)| dst.starts_with("/etc/systemd/logind.conf.d/"))
-        .map(|(dst, bytes)| (*dst, format!("{dst}={}", sha256_hex(bytes))))
-        .collect();
-    if parts.is_empty() {
+fn is_logind_dropin_path(path: &str) -> bool {
+    path.starts_with("/etc/systemd/logind.conf.d/")
+}
+
+pub fn compute_manifest_sha256(entries: &[(&str, &[u8])]) -> Option<String> {
+    if entries.is_empty() {
         return None;
     }
+    let mut parts: Vec<(&str, String)> = entries
+        .iter()
+        .map(|(dst, bytes)| (*dst, format!("{dst}={}", sha256_hex(bytes))))
+        .collect();
     parts.sort_by(|a, b| a.0.cmp(b.0));
     let joined: Vec<String> = parts.into_iter().map(|(_, s)| s).collect();
     Some(sha256_hex(joined.join(",").as_bytes()))
+}
+
+fn compute_filtered_manifest_sha256(
+    merged: &BTreeMap<String, (PathBuf, u32)>,
+    predicate: fn(&str) -> bool,
+) -> Result<Option<String>, String> {
+    let mut blobs: Vec<(&str, Vec<u8>)> = Vec::new();
+    for (dst, (src, _)) in merged {
+        if predicate(dst) {
+            let bytes = fs::read(src).map_err(|err| {
+                format!(
+                    "failed to read system source file {} (for {dst}): {err}",
+                    src.display()
+                )
+            })?;
+            blobs.push((dst.as_str(), bytes));
+        }
+    }
+    let refs: Vec<(&str, &[u8])> = blobs
+        .iter()
+        .map(|(dst, bytes)| (*dst, bytes.as_slice()))
+        .collect();
+    Ok(compute_manifest_sha256(&refs))
+}
+
+#[cfg(test)]
+pub fn compute_logind_manifest_sha256(entries: &[(&str, &[u8])]) -> Option<String> {
+    let filtered: Vec<(&str, &[u8])> = entries
+        .iter()
+        .copied()
+        .filter(|(dst, _)| is_logind_dropin_path(dst))
+        .collect();
+    compute_manifest_sha256(&filtered)
 }
 
 pub fn compute_logind_sha256(
     merged: &BTreeMap<String, (PathBuf, u32)>,
 ) -> Result<Option<String>, String> {
-    let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
-    for (dst, (src, _)) in merged {
-        if dst.starts_with("/etc/systemd/logind.conf.d/") {
-            let bytes = fs::read(src).map_err(|err| {
-                format!(
-                    "failed to read system source file {} (for {dst}): {err}",
-                    src.display()
-                )
-            })?;
-            blobs.push((dst.clone(), bytes));
-        }
-    }
-    let refs: Vec<(&str, &[u8])> = blobs
-        .iter()
-        .map(|(dst, bytes)| (dst.as_str(), bytes.as_slice()))
-        .collect();
-    Ok(compute_logind_manifest_sha256(&refs))
-}
-
-pub fn compute_initramfs_manifest_sha256(entries: &[(&str, &[u8])]) -> Option<String> {
-    let mut parts: Vec<(&str, String)> = entries
-        .iter()
-        .filter(|(dst, _)| path_triggers_initramfs(dst))
-        .map(|(dst, bytes)| (*dst, format!("{dst}={}", sha256_hex(bytes))))
-        .collect();
-    if parts.is_empty() {
-        return None;
-    }
-    parts.sort_by(|a, b| a.0.cmp(b.0));
-    let joined: Vec<String> = parts.into_iter().map(|(_, s)| s).collect();
-    Some(sha256_hex(joined.join(",").as_bytes()))
+    compute_filtered_manifest_sha256(merged, is_logind_dropin_path)
 }
 
 pub fn compute_initramfs_sha256(
     merged: &BTreeMap<String, (PathBuf, u32)>,
 ) -> Result<Option<String>, String> {
-    let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
-    for (dst, (src, _)) in merged {
-        if path_triggers_initramfs(dst) {
-            let bytes = fs::read(src).map_err(|err| {
-                format!(
-                    "failed to read system source file {} (for {dst}): {err}",
-                    src.display()
-                )
-            })?;
-            blobs.push((dst.clone(), bytes));
-        }
-    }
-    let refs: Vec<(&str, &[u8])> = blobs
-        .iter()
-        .map(|(dst, bytes)| (dst.as_str(), bytes.as_slice()))
-        .collect();
-    Ok(compute_initramfs_manifest_sha256(&refs))
+    compute_filtered_manifest_sha256(merged, path_triggers_initramfs)
 }
 
 pub fn format_expected_manifest_with_digests(
@@ -1018,6 +1008,54 @@ struct RawReconcileState {
     domains: BTreeMap<String, ReconcileDomainSummary>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconcileLedger {
+    Missing,
+    Loaded(BTreeMap<String, ReconcileDomainSummary>),
+    Corrupt(String),
+}
+
+pub fn load_reconcile_ledger(state_dir: &Path) -> ReconcileLedger {
+    let path = state_dir.join("reconcile-state.json");
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ReconcileLedger::Missing,
+        Err(e) => return ReconcileLedger::Corrupt(format!("cannot stat {}: {e}", path.display())),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return ReconcileLedger::Corrupt(format!("refusing symlink at {}", path.display()));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return ReconcileLedger::Corrupt(format!("not a regular file: {}", path.display()));
+        }
+        Ok(_) => {}
+    }
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => return ReconcileLedger::Corrupt(format!("cannot read {}: {e}", path.display())),
+    };
+    let val: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return ReconcileLedger::Corrupt(format!("invalid JSON in {}: {e}", path.display()));
+        }
+    };
+    let Some(obj) = val.as_object() else {
+        return ReconcileLedger::Corrupt(format!("expected JSON object in {}", path.display()));
+    };
+    let Some(domains_val) = obj.get("domains") else {
+        return ReconcileLedger::Corrupt(format!("missing 'domains' object in {}", path.display()));
+    };
+    if !domains_val.is_object() {
+        return ReconcileLedger::Corrupt(format!(
+            "expected 'domains' object in {}",
+            path.display()
+        ));
+    }
+    match serde_json::from_value::<RawReconcileState>(val) {
+        Ok(parsed) => ReconcileLedger::Loaded(parsed.domains),
+        Err(e) => ReconcileLedger::Corrupt(format!("malformed state in {}: {e}", path.display())),
+    }
+}
+
 pub fn check_reconcile(
     home: &Path,
     bundles: &[String],
@@ -1034,7 +1072,6 @@ pub fn check_reconcile_with_xdg(
     data: Option<&ChezmoiData>,
 ) -> ReconcileCheck {
     let state_dir = xdg_state.join("dotfiles");
-    let state_path = state_dir.join("reconcile-state.json");
 
     let mut state_present = false;
     let mut domains: BTreeMap<String, ReconcileDomainSummary> = BTreeMap::new();
@@ -1042,50 +1079,33 @@ pub fn check_reconcile_with_xdg(
     let mut error_domains = Vec::new();
     let mut issues = Vec::new();
 
-    match fs::symlink_metadata(&state_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => {
+    match load_reconcile_ledger(&state_dir) {
+        ReconcileLedger::Missing => {}
+        ReconcileLedger::Corrupt(_) => {
             issues.push("setup state ledger unreadable (run `dotfiles sync`)".to_string());
         }
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-            issues.push("setup state ledger unreadable (run `dotfiles sync`)".to_string());
-        }
-        Ok(_) => {
-            let parsed_ok = fs::read_to_string(&state_path)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                .filter(|val| val.get("domains").is_some_and(serde_json::Value::is_object))
-                .and_then(|val| serde_json::from_value::<RawReconcileState>(val).ok());
-            if let Some(parsed) = parsed_ok {
-                state_present = true;
-                domains = parsed.domains;
-                for (name, dom) in &domains {
-                    let hint_suffix = dom
-                        .retry_hint
-                        .as_deref()
-                        .filter(|h| !h.is_empty())
-                        .map(|h| format!(" ({h})"))
-                        .unwrap_or_default();
-                    if dom.status == "deferred" {
-                        deferred_domains.push(name.clone());
-                        let detail = if dom.summary.is_empty() {
-                            "pending"
-                        } else {
-                            dom.summary.as_str()
-                        };
-                        issues.push(format!("{name}: {detail}{hint_suffix}"));
-                    } else if dom.status == "error" {
-                        error_domains.push(name.clone());
-                        let detail = if dom.summary.is_empty() {
-                            "failed"
-                        } else {
-                            dom.summary.as_str()
-                        };
-                        issues.push(format!("{name}: {detail}{hint_suffix}"));
-                    }
-                }
-            } else {
-                issues.push("setup state ledger unreadable (run `dotfiles sync`)".to_string());
+        ReconcileLedger::Loaded(loaded) => {
+            state_present = true;
+            domains = loaded;
+            for (name, dom) in &domains {
+                let (bucket, fallback) = match dom.status.as_str() {
+                    "deferred" => (&mut deferred_domains, "pending"),
+                    "error" => (&mut error_domains, "failed"),
+                    _ => continue,
+                };
+                bucket.push(name.clone());
+                let hint_suffix = dom
+                    .retry_hint
+                    .as_deref()
+                    .filter(|h| !h.is_empty())
+                    .map(|h| format!(" ({h})"))
+                    .unwrap_or_default();
+                let detail = if dom.summary.is_empty() {
+                    fallback
+                } else {
+                    dom.summary.as_str()
+                };
+                issues.push(format!("{name}: {detail}{hint_suffix}"));
             }
         }
     }
@@ -1954,15 +1974,27 @@ pub fn warning_footer_hint(checks: &DoctorChecks) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct DoctorSetupDetail {
-    severity: &'static str,
-    text: String,
+pub struct SetupDetailLine {
+    pub severity: &'static str,
+    pub text: String,
 }
 
-fn collect_setup_detail_lines(rec: &ReconcileCheck) -> Vec<DoctorSetupDetail> {
-    let mut out = Vec::new();
-    let mut rendered_domain_keys: Vec<&str> = Vec::new();
-    for (name, dom) in ordered_domain_entries(&rec.domains) {
+pub struct DomainLinesSummary<'a> {
+    pub lines: Vec<SetupDetailLine>,
+    pub failed_count: usize,
+    pub pending_count: usize,
+    pub rendered_keys: Vec<&'a str>,
+}
+
+pub fn format_setup_domain_lines<'a>(
+    domains: &'a BTreeMap<String, ReconcileDomainSummary>,
+) -> DomainLinesSummary<'a> {
+    let mut lines = Vec::new();
+    let mut failed_count = 0usize;
+    let mut pending_count = 0usize;
+    let mut rendered_keys = Vec::new();
+
+    for (name, dom) in ordered_domain_entries(domains) {
         let state = project_domain_state(dom);
         let label = domain_display_name(name);
         let hint = dom
@@ -1973,51 +2005,33 @@ fn collect_setup_detail_lines(rec: &ReconcileCheck) -> Vec<DoctorSetupDetail> {
             .map(|h| format!(" — {h}"))
             .unwrap_or_default();
         match state {
-            SetupState::Failed => {
-                rendered_domain_keys.push(name);
+            SetupState::Failed | SetupState::Pending => {
+                rendered_keys.push(name);
+                let (severity, prefix, fallback) = if state == SetupState::Failed {
+                    failed_count += 1;
+                    ("error", "Failed", "failed")
+                } else {
+                    pending_count += 1;
+                    ("warn", "Pending", "awaiting prerequisite")
+                };
                 let detail = if dom.summary.is_empty() {
-                    "failed"
+                    fallback
                 } else {
                     dom.summary.as_str()
                 };
-                out.push(DoctorSetupDetail {
-                    severity: "error",
-                    text: format!("Failed · {label}: {detail}{hint}"),
+                lines.push(SetupDetailLine {
+                    severity,
+                    text: format!("{prefix} · {label}: {detail}{hint}"),
                 });
                 let (dom_issues, more) = unique_domain_issues(dom, 5);
                 for iss in dom_issues {
-                    out.push(DoctorSetupDetail {
-                        severity: "error",
+                    lines.push(SetupDetailLine {
+                        severity,
                         text: format!("  {iss}"),
                     });
                 }
                 if more > 0 {
-                    out.push(DoctorSetupDetail {
-                        severity: "dim",
-                        text: format!("  ... ({more} more)"),
-                    });
-                }
-            }
-            SetupState::Pending => {
-                rendered_domain_keys.push(name);
-                let detail = if dom.summary.is_empty() {
-                    "awaiting prerequisite"
-                } else {
-                    dom.summary.as_str()
-                };
-                out.push(DoctorSetupDetail {
-                    severity: "warn",
-                    text: format!("Pending · {label}: {detail}{hint}"),
-                });
-                let (dom_issues, more) = unique_domain_issues(dom, 5);
-                for iss in dom_issues {
-                    out.push(DoctorSetupDetail {
-                        severity: "warn",
-                        text: format!("  {iss}"),
-                    });
-                }
-                if more > 0 {
-                    out.push(DoctorSetupDetail {
+                    lines.push(SetupDetailLine {
                         severity: "dim",
                         text: format!("  ... ({more} more)"),
                     });
@@ -2029,7 +2043,7 @@ fn collect_setup_detail_lines(rec: &ReconcileCheck) -> Vec<DoctorSetupDetail> {
                 } else {
                     dom.summary.as_str()
                 };
-                out.push(DoctorSetupDetail {
+                lines.push(SetupDetailLine {
                     severity: "dim",
                     text: format!("Unsupported · {label}: {detail}"),
                 });
@@ -2037,19 +2051,32 @@ fn collect_setup_detail_lines(rec: &ReconcileCheck) -> Vec<DoctorSetupDetail> {
             SetupState::Ready | SetupState::NotSelected => {}
         }
     }
+
+    DomainLinesSummary {
+        lines,
+        failed_count,
+        pending_count,
+        rendered_keys,
+    }
+}
+
+fn collect_setup_detail_lines(rec: &ReconcileCheck) -> Vec<SetupDetailLine> {
+    let summary = format_setup_domain_lines(&rec.domains);
+    let mut out = summary.lines;
     let fallback_sev = match rec.status.as_str() {
         "error" => "error",
         "warn" => "warn",
         _ => "dim",
     };
     for issue in &rec.issues {
-        if rendered_domain_keys
+        if summary
+            .rendered_keys
             .iter()
             .any(|k| issue.starts_with(&format!("{k}: ")))
         {
             continue;
         }
-        out.push(DoctorSetupDetail {
+        out.push(SetupDetailLine {
             severity: fallback_sev,
             text: issue.clone(),
         });

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import filecmp
 import os
-from pathlib import Path
 import shutil
+from pathlib import Path
 
 from .common import DomainOutcome, ReconcileContext, resolve_tool, run_cmd
 
@@ -230,7 +230,6 @@ def reconcile_skills(ctx: ReconcileContext) -> DomainOutcome:
                 pruned += 1
 
     total_links = linked + updated + skipped
-    total_changed = linked + updated + pruned
 
     if conflicts > 0:
         summary = f"{conflicts} conflict(s)"
