@@ -11,7 +11,7 @@ description: >-
 
 # Academic Research
 
-Checked on 2026-12-21.
+Checked on 2026-12-24.
 
 Choose task references directly. Links are lookup choices, not required reading.
 

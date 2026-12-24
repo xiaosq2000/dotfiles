@@ -1,6 +1,6 @@
 # Scientific Writing, Theory, and Prose Cadence
 
-Checked on 2026-12-21.
+Checked on 2026-12-24.
 
 Synthesizes Paul Graham (*Write Simply*, 2021), Princeton ZLab (*Writing Guide*), and empirical Stage-1 lessons.
 
@@ -8,7 +8,8 @@ Synthesizes Paul Graham (*Write Simply*, 2021), Princeton ZLab (*Writing Guide*)
 
 - **Write for the reader, not yourself (ZLab G.1; Paul Graham)**: Use ordinary words and clear sentences so ideas reach the reader with minimal friction. Difficult ideas never justify difficult prose, especially for non-native English readers. Writing simply also exposes weak reasoning immediately.
 - **Ontology-first gate (freeze before prose)**: Before drafting, lock a 1-page ontology specifying **at most 1–3 core new terms** (ZLab G.1), plain standard terms for everything else, and a **zero-collision symbol budget**. Never coin compound noun phrases mid-paragraph.
-- **Draft unconstrained, squeeze last (ZLab LA.2)**: Do not squeeze prose to fit a page limit during drafting. Keep early and middle drafts uncrowded and readable; tune layout and page limits only in the final 24–48 hours.
+- **Draft unconstrained, squeeze last (ZLab LA.2)**: Do not squeeze prose to fit a page limit during drafting. For conceptually or mathematically dense work, write a self-contained unconstrained exposition first (e.g., LuaLaTeX `notes/` with standalone TikZ figures and annotated equations reusable for journal or post-review web SVG export) to stress-test the ontology in prose; carve out and fit the page-bounded conference paper last.
+- **Socratic gate & non-sycophantic co-drafting**: In human-in-the-loop writing, align foundational domain terms (e.g., environment vs. constraint vs. task vs. prior) and verify literature conventions and symbol collisions in Zotero before drafting. Never blindly echo an author's off-the-cuff phrasing; withhold prose polishing and ask 1–3 sharp questions whenever definitions overlap or causal steps jump.
 - **Human-led voice and cutting passes (ZLab LLM.1; Paul Graham)**: Write core drafts fast, then spend editing time cutting (~20% of words without losing meaning, ZLab L.1). Do not let coding agents silently rewrite full human-crafted sections from scratch; prefer outline locks, paragraph-by-paragraph co-editing, and minimal diff suggestions that preserve human cadence.
 
 ## 2. Narrative architecture and paragraph discipline
@@ -16,6 +17,7 @@ Synthesizes Paul Graham (*Write Simply*, 2021), Princeton ZLab (*Writing Guide*)
 - **Story with a conflict (ZLab G.3)**: Open `Abstract` and `Introduction` around a real tension every reviewer recognizes (two goals that seem incompatible, or a concrete failure of mainstream paradigms), then introduce the work as the resolution. Keep `Abstract` concise ($\le 18$ single-column lines; shorter is often better, ZLab S.3).
 - **Explicit contributions (ZLab G.2)**: State the core contributions cleanly in 2–3 sentences across `Abstract` and `Introduction` and echo them in `Experiments`—do not leave readers guessing or parsing method descriptions disguised as contributions.
 - **No method plumbing in `Introduction` (ZLab S.4)**: Keep `Abstract` and `Introduction` free of implementation details, hyperparameters, or specialized tools. If understanding a phrase in `Introduction` requires context not yet introduced, move it later.
+- **Earn abstract nouns from concrete mechanisms**: Ground new tensions in a concrete physical or algorithmic example and plain mechanisms before naming umbrella abstractions. Never open with under-defined contrasts (e.g., *"geometry vs. measure"*) before the underlying objects are defined; introduce the abstract noun at the end of the passage as an earned summary or bridge.
 - **One point per paragraph (ZLab S.1–S.2)**: Every paragraph must be summarizable in one short sentence; split multi-point paragraphs. Aim for 5–8 lines single-column (at most ~14 lines double-column, excluding citations), and merge stubs under 3 lines.
 - **Causal chaining & claim-first experiments**: State causes before effects without mechanically repeating words across adjacent sentences. Open every experimental subsection and paragraph with the empirical takeaway or boundary finding, never `"Table X compares/shows/reports..."`.
 - **No defensive audit-patch parentheticals**: Match claim scope rigorously to proved theorems and measured evidence without overclaiming (ZLab G.5). When an audit flags a caveat, fix the theorem hypothesis or place the boundary cleanly in `Limitations` or `Appendix`—never stuff defensive disclaimers into parentheticals inside `Abstract` or `Introduction`.
@@ -36,7 +38,7 @@ Synthesizes Paul Graham (*Write Simply*, 2021), Princeton ZLab (*Writing Guide*)
 ## 4. Language, formatting, and citation verification
 
 - **Cut words ruthlessly (ZLab L.1)**: Prefer `"X does..."` over `"X is a method that does..."`, and `"to"` over `"in order to"`.
-- **Mix short and medium sentences freely (Paul Graham; ZLab L.4)**: Never force artificially long sentences. Avoid chaining `which`, `that`, `and`, or trailing `, -ing` participial clauses—start a new sentence instead.
+- **Mix short and medium sentences freely (Paul Graham; ZLab L.4)**: Never force artificially long sentences. Avoid chaining `which`, `that`, `and`, or trailing `, -ing` participial clauses—start a new sentence instead. Avoid consecutive `A, B, or C` list enumerations and opening multi-citation bricks where one concrete example and 1–2 anchor citations carry the point cleanly.
 - **Plain, specific academic English (ZLab L.2, L.5–L.10)**:
   - Avoid promotional self-praise (`novel`, `critical`, `great`) and AI clichés (`delve`, `underscore`, `groundbreaking`, `tapestry`, `myriad`).
   - Never assert `"commonly assumed"` or `"widely believed"` without an explicit citation.
