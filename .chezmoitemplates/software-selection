@@ -33,7 +33,6 @@
 {{- end -}}
 {{- if (get $m "alma" | default false) -}}
 {{-   $downloads = append $downloads "alma-server" -}}
-{{-   $config = append $config ".local/libexec/dotfiles/alma-server-sandbox" -}}
 {{- end -}}
 {{- $versions := dict -}}
 {{- $hasCargo := stat (joinPath .chezmoi.sourceDir "app/Cargo.toml") -}}

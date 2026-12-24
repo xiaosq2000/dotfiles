@@ -6,6 +6,6 @@ if ! command -v python3 >/dev/null 2>&1; then
     exec cat
 fi
 
-exec python3 {{ joinPath .chezmoi.sourceDir "dot_local/libexec/dotfiles/executable_agent-reconcile.py" | quote }} pi-settings --spec-file /dev/fd/3 3<<'JSON'
+exec python3 {{ joinPath .chezmoi.sourceDir ".chezmoitemplates/agent-reconcile.py" | quote }} pi-settings --spec-file /dev/fd/3 3<<'JSON'
 {{ $spec }}
 JSON

@@ -190,6 +190,18 @@ def _github_env(ctx: ReconcileContext) -> dict[str, str]:
     return env
 
 
+def _running_from_superseded_mise_install(ctx: ReconcileContext) -> bool:
+    runtime_dir = Path(__file__).resolve().parents[1]
+    if not runtime_dir.is_relative_to((ctx.xdg_data / "mise/installs").resolve()):
+        return False
+    try:
+        running_ver = (runtime_dir / "RUNTIME_VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        return True
+    target_ver = str(ctx.config.get("dotfiles_version") or "").strip()
+    return not target_ver or running_ver != target_ver
+
+
 def _reconcile_mise(
     ctx: ReconcileContext,
     prev_digests: dict[str, str],
@@ -207,8 +219,9 @@ def _reconcile_mise(
     missing_shims = [tid for tid in selected_mise if not (shims_dir / str(mise_bins.get(tid) or tid)).exists()]
     if prev_digests.get("mise_config") == digests.get("mise_config") and not missing_shims and prev_ok:
         return True
+    defer_prune = _running_from_superseded_mise_install(ctx)
     if ctx.dry_run:
-        actions.append("mise install && prune && reshim")
+        actions.append("mise install && reshim" if defer_prune else "mise install && prune && reshim")
         return True
 
     mise_bin = resolve_tool("mise", ctx.env, ctx.home)
@@ -224,20 +237,28 @@ def _reconcile_mise(
     def _run_mise(args: list[str], label: str) -> bool:
         return run_checked(ctx, [mise_bin, *args], label, issues, cwd=ctx.home, env=mise_env, capture=not ctx.verbose)
 
-    if not _run_mise(["install"], "mise install failed"):
-        return False
+    old_umask = os.umask(0o022)
+    try:
+        if not _run_mise(["install"], "mise install failed"):
+            return False
 
-    mise_ok = _run_mise(["prune", "--yes"], "mise prune failed")
-    missing_after = run_cmd([mise_bin, "ls", "--global", "--missing", "--no-header"], env=mise_env, cwd=ctx.home)
-    if missing_after.returncode != 0:
-        msg = format_cmd_failure("mise ls --missing failed", missing_after)
-        ctx.warn(msg)
-        issues.append(msg)
-        mise_ok = False
-    elif (missing_after.stdout or "").strip():
-        mise_ok = _run_mise(["install"], "mise post-prune install failed") and mise_ok
+        if defer_prune:
+            ctx.log("mise: deferring prune while upgrading running dotfiles runtime")
+            mise_ok = True
+        else:
+            mise_ok = _run_mise(["prune", "--yes"], "mise prune failed")
+        missing_after = run_cmd([mise_bin, "ls", "--global", "--missing", "--no-header"], env=mise_env, cwd=ctx.home)
+        if missing_after.returncode != 0:
+            msg = format_cmd_failure("mise ls --missing failed", missing_after)
+            ctx.warn(msg)
+            issues.append(msg)
+            mise_ok = False
+        elif (missing_after.stdout or "").strip():
+            mise_ok = _run_mise(["install"], "mise retry install failed") and mise_ok
 
-    mise_ok = _run_mise(["reshim"], "mise reshim failed") and mise_ok
+        mise_ok = _run_mise(["reshim"], "mise reshim failed") and mise_ok
+    finally:
+        os.umask(old_umask)
     if not mise_ok:
         return False
     actions.append("mise install && reshim")
@@ -370,7 +391,7 @@ def _reconcile_fetch(
         actions.append("dotfiles-fetch sync")
         return True, False
 
-    fetch_bin = ctx.home / ".local/libexec/dotfiles/dotfiles-fetch"
+    fetch_bin = Path(__file__).resolve().parents[1] / "dotfiles-fetch"
     if not fetch_bin.is_file():
         msg = f"dotfiles-fetch not found at {fetch_bin}"
         ctx.warn(f"downloads: {msg}")

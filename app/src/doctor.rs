@@ -520,7 +520,7 @@ fn check_agents(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> 
     let agent_notify = is_executable(&home.join(".agents/hooks/agent-notify.py"));
     let gh_audit = audit_gh_agent(&home.join(".config/gh-agent/hosts.yml"));
     let gh_agent_configured = gh_audit.configured;
-    let jail_bin = home.join(".local/libexec/dotfiles/agent-jail");
+    let jail_bin = crate::infra::ValidatedRuntime::resolve().map(|rt| rt.helper("agent-jail"));
 
     let active_jail = if env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1") {
         Some(
@@ -535,9 +535,12 @@ fn check_agents(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> 
 
     let mut jail_backends = Vec::new();
     let probe_dir = env::temp_dir().join(format!("dotfiles-doctor-probe-{}", std::process::id()));
-    let probe_ready = is_executable(&jail_bin) && fs::create_dir_all(&probe_dir).is_ok();
+    let probe_ready = jail_bin.is_ok() && fs::create_dir_all(&probe_dir).is_ok();
     if active_jail.as_deref() == Some("bwrap")
-        || (probe_ready && probe_jail_backend(&jail_bin, &probe_dir, "bwrap"))
+        || (probe_ready
+            && jail_bin
+                .as_ref()
+                .is_ok_and(|bin| probe_jail_backend(bin, &probe_dir, "bwrap")))
     {
         jail_backends.push("bwrap".to_string());
     }
@@ -589,6 +592,9 @@ fn check_agents(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> 
     );
 
     let mut issues = Vec::new();
+    if let Err(err) = jail_bin {
+        issues.push(format!("{err:#}"));
+    }
     if has_bundle {
         if !agent_notify {
             issues.push("agent-notify.py missing or not executable".to_string());

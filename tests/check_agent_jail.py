@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Test agent-jail planning, policy unification, and live bwrap + Landlock net/socket isolation."""
 
+import itertools
 import json
 import os
-from pathlib import Path
 import shutil
 import socket
 import subprocess
@@ -11,11 +11,15 @@ import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
+
+from check_shell_invariants import AGENTS, agent_wrappers, check_agent_wrappers
 from policy_data import effective_policy
 
 ROOT = Path(__file__).resolve().parents[1]
-JAIL = ROOT / "dot_local/libexec/dotfiles/executable_agent-jail"
-ALMA_SANDBOX = ROOT / "dot_local/libexec/dotfiles/executable_alma-server-sandbox"
+JAIL = ROOT / "app/runtime/agent-jail"
+ALMA_SANDBOX = ROOT / "app/runtime/alma-server-sandbox"
+ALMA_WRAPPER = ROOT / "dot_local/bin/executable_alma-server"
 POLICY = effective_policy(ROOT)
 
 # Verify check-secrets.py reads the exact same policy.toml lists.
@@ -514,9 +518,9 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     assert json.loads(dry_agy.stdout)["command"] == ["agy", "--dangerously-skip-permissions"]
 
     # Verify DOTFILES_NO_JAIL=1 and DOTFILES_AGENT_JAIL=1 wrapper semantics with stub binaries.
-    stub_bin = base / "stub-bin"
+    stub_bin = ws / "stub-bin"
     stub_bin.mkdir()
-    for name in ("codex", "agy", "pi"):
+    for name in AGENTS:
         stub = stub_bin / name
         stub.write_text("#!/bin/sh\nprintf 'JAIL=%s ARGS=%s\\n' \"${DOTFILES_AGENT_JAIL:-0}\" \"$*\"\n")
         stub.chmod(0o755)
@@ -530,71 +534,51 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     assert r_nested_codex.stdout.strip() == "JAIL=1 ARGS=-s danger-full-access --no-daemon hi", r_nested_codex
 
     # Verify interactive dot_zshrc and dot_bashrc wrap all four agents uniformly.
-    shell_stub_bin = base / "shell-stub-bin"
-    shell_stub_bin.mkdir()
-    for name in ("claude", "codex", "agy", "pi"):
-        s = shell_stub_bin / name
-        s.write_text(f"#!/bin/sh\nprintf 'DIRECT:{name}:%s\\n' \"$*\"\n")
-        s.chmod(0o755)
-    fake_jail = home / ".local/libexec/dotfiles/agent-jail"
-    fake_jail.parent.mkdir(parents=True, exist_ok=True)
-    fake_jail.write_text("#!/bin/sh\nprintf 'JAILED:%s\\n' \"$*\"\n")
-    fake_jail.chmod(0o755)
-
-    zshrc_text = (ROOT / "dot_zshrc").read_text(encoding="utf-8")
-    bashrc_text = (ROOT / "dot_bashrc").read_text(encoding="utf-8")
-    assert "codex()" in zshrc_text and "codex()" in bashrc_text
-
-    # Slice column-0 `unjail` + agent-jail wrapper blocks without relying on neighbor comments.
-    def _top_block(text: str, start_line: str, end_line: str) -> str:
-        start = text.index(f"\n{start_line}\n") + 1
-        end = text.index(f"\n{end_line}\n", start) + len(end_line) + 2
-        return text[start:end]
-
-    zsh_block = (
-        _top_block(zshrc_text, "unjail() {", "}")
-        + "\n"
-        + _top_block(zshrc_text, 'if [[ -x "${HOME}/.local/libexec/dotfiles/agent-jail" ]]; then', "fi")
+    check_agent_wrappers()
+    shim = home / ".local/share/mise/shims/dotfiles"
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    shim.write_text(
+        '#!/bin/sh\ncase "$1" in\n'
+        '  jail) echo "ENGINE:$*"; shift; [ "$TRACE_ONLY" = 1 ] && exit 0; '
+        f'exec "{JAIL}" --backend bwrap "$@" ;;\n'
+        f'  alma-sandbox) shift; exec "{ALMA_SANDBOX}" "$@" ;;\n'
+        '  *) exit 1 ;;\nesac\n'
     )
-    bash_block = (
-        _top_block(bashrc_text, "unjail() {", "}")
-        + "\n"
-        + _top_block(bashrc_text, 'if [ -x "$HOME/.local/libexec/dotfiles/agent-jail" ]; then', "fi")
-    )
-
-    shell_env = {**env, "PATH": f"{shell_stub_bin}:{env.get('PATH', '')}"}
-    for shell_bin, has_def, block in (
-        ("bash", "_has() { command -v \"$1\" >/dev/null 2>&1; }", bash_block),
-        ("zsh", "has() { command -v \"$1\" >/dev/null 2>&1; }", zsh_block),
-    ):
+    shim.chmod(0o755)
+    shell_env = {**env, **stub_env, "TRACE_ONLY": "0"}
+    for shell_bin in ("bash", "zsh"):
         if not shutil.which(shell_bin):
             continue
-        script = "\n".join([
-            has_def,
-            block,
-            'claude hi',
-            'codex hi',
-            'codex login',
-            'agy hi',
-            'pi hi',
-            'pi auth check --provider openai',
-            'pi mcp login docs',
-            'pi mcp list',
-            'pi uninstall demo',
-        ])
-        sh_res = subprocess.run([shell_bin, "-c", script], env=shell_env, text=True, capture_output=True, check=True)
+        block = agent_wrappers(shell_bin)
+        script = block + """
+claude hi
+codex hi
+codex login
+agy hi
+pi hi
+pi auth check --provider openai
+pi mcp login docs
+pi mcp list
+pi uninstall demo
+"""
+        sh_res = subprocess.run([shell_bin, "-f", "-c", script], env={**shell_env, "TRACE_ONLY": "1"},
+                                text=True, capture_output=True, check=True)
         lines = sh_res.stdout.strip().splitlines()
         assert lines == [
-            "JAILED:--wrap claude -- hi",
-            "JAILED:--wrap codex -- hi",
-            "DIRECT:codex:login",
-            "JAILED:--wrap agy -- hi",
-            "JAILED:--wrap pi -- hi",
-            "DIRECT:pi:auth check --provider openai",
-            "DIRECT:pi:mcp login docs",
-            "JAILED:--wrap pi -- mcp list",
-            "DIRECT:pi:uninstall demo",
+            "ENGINE:jail --wrap claude -- hi",
+            "ENGINE:jail --wrap codex -- hi",
+            "ENGINE:jail --wrap codex -- login",
+            "ENGINE:jail --wrap agy -- hi",
+            "ENGINE:jail --wrap pi -- hi",
+            "ENGINE:jail --wrap pi -- auth check --provider openai",
+            "ENGINE:jail --wrap pi -- mcp login docs",
+            "ENGINE:jail --wrap pi -- mcp list",
+            "ENGINE:jail --wrap pi -- uninstall demo",
         ], (shell_bin, lines, sh_res.stderr)
+        # Only agent-jail, never the shell wrapper, decides passthrough.
+        for agent, args in (("codex", "login"), ("pi", "mcp login docs"), ("agy", "--version")):
+            output = subprocess.check_output([shell_bin, "-f", "-c", block + f"{agent} {args}"], env=shell_env, text=True)
+            assert output.splitlines() == [f"ENGINE:jail --wrap {agent} -- {args}", f"JAIL=0 ARGS={args}"]
 
     for pi_sub in (["auth", "check", "--provider", "openai"], ["mcp", "login", "docs"], ["mcp", "add", "docs", "--url", "https://example.com"], ["uninstall", "demo"]):
         r_pi_pt = run_jail("--wrap", "pi", "--", *pi_sub, extra_env=stub_env)
@@ -708,6 +692,14 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
 
     try:
         if bwrap_ok:
+            for shell in ("bash", "zsh"):
+                if shutil.which(shell):
+                    output = subprocess.check_output(
+                        [shell, "-f", "-c", agent_wrappers(shell) + "codex hi"], cwd=ws, env=shell_env, text=True,
+                    )
+                    assert output.splitlines() == [
+                        "ENGINE:jail --wrap codex -- hi", "JAIL=1 ARGS=-s danger-full-access --no-daemon hi",
+                    ], output
             # Deny-by-default $HOME allowlist: unlisted files, secrets, rbw, personal gh,
             # host zsh completion cache, uv/hf/cargo credentials, and private keys are invisible.
             for hidden_path, needle in (
@@ -1123,7 +1115,7 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     assert str(home / "Projects") not in alma_plan["ro_home_binds"], alma_plan
     bwrap_argv = alma_plan["bwrap_argv"]
     assert "--unshare-pid" in bwrap_argv, bwrap_argv
-    argv_pairs = list(zip(bwrap_argv, bwrap_argv[1:]))
+    argv_pairs = list(itertools.pairwise(bwrap_argv))
     assert ("--tmpfs", "/run") in argv_pairs, bwrap_argv
     assert ("--tmpfs", str(home)) in argv_pairs, bwrap_argv
     assert ("--remount-ro", str(home)) in argv_pairs, bwrap_argv
@@ -1249,7 +1241,7 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
         )
         probe_bin.chmod(0o755)
         proc = subprocess.Popen(
-            [sys.executable, str(ALMA_SANDBOX)],
+            [str(ALMA_WRAPPER)],
             env=alma_env,
             text=True,
             stdout=subprocess.PIPE,
@@ -1413,14 +1405,43 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
 
     # 5. Verify ~/.local/bin/alma-server PATH wrapper always routes through alma-server-sandbox
     #    and blocks in-place self-update while allowing `update --check` and `pair`.
-    alma_wrapper = ROOT / "dot_local/bin/executable_alma-server"
-    assert alma_wrapper.is_file() and os.access(alma_wrapper, os.X_OK), f"missing {alma_wrapper}"
+    assert ALMA_WRAPPER.is_file() and os.access(ALMA_WRAPPER, os.X_OK), f"missing {ALMA_WRAPPER}"
     wrapper_home = base / "alma-wrapper-home"
-    stub_sb = wrapper_home / ".local/libexec/dotfiles/alma-server-sandbox"
+    alma_wrapper = wrapper_home / "alma-server"
+    wrapper_home.mkdir()
+    alma_wrapper.write_text(ALMA_WRAPPER.read_text().replace("/usr/local/bin/dotfiles", '"$HOME/system-bin/dotfiles"'))
+    alma_wrapper.chmod(0o755)
+    wrapper_env = {"HOME": str(wrapper_home), "PATH": "/usr/bin:/bin"}
+    missing = subprocess.run([str(alma_wrapper), "status"], env=wrapper_env, text=True, capture_output=True, check=False)
+    assert missing.returncode == 126 and "refusing to run alma-server" in missing.stderr, missing
+
+    stub_sb = wrapper_home / ".local/share/mise/shims/dotfiles"
     stub_sb.parent.mkdir(parents=True, exist_ok=True)
+    engine = Path(os.environ.get("DOTFILES_APP_BIN", ROOT / "app/target/debug/dotfiles")).resolve()
+    if engine.is_file() or "DOTFILES_APP_BIN" in os.environ:
+        # Exercise both real parsers even on hosts without user namespaces.
+        # Only the bwrap probe and our fixture payload may run in this stub.
+        payload = wrapper_home / "payload"
+        payload.write_text('#!/bin/sh\necho "ARGS:$*"\n')
+        payload.chmod(0o755)
+        bwrap = wrapper_home / "bwrap"
+        bwrap.write_text(
+            '#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done\n'
+            'shift\ncase "$1" in\n  /bin/true) exit 0 ;;\n'
+            '  "$HOME/payload") exec "$@" ;;\n  *) exit 1 ;;\nesac\n'
+        )
+        bwrap.chmod(0o755)
+        forwarding_env = {
+            **wrapper_env, "PATH": f"{wrapper_home}:/usr/bin:/bin",
+            "ALMA_SERVER_BIN": str(payload),
+        }
+        stub_sb.symlink_to(engine)
+        for args in (["pair", "--help"], ["--dry-run"]):
+            forwarded = subprocess.run([str(alma_wrapper), *args], env=forwarding_env, text=True, capture_output=True, check=False)
+            assert forwarded.returncode == 0 and forwarded.stdout.strip() == "ARGS:" + " ".join(args), forwarded
+        stub_sb.unlink()
     stub_sb.write_text("#!/bin/sh\nprintf 'SANDBOX:%s\\n' \"$*\"\n", encoding="utf-8")
     stub_sb.chmod(0o755)
-    wrapper_env = {**os.environ, "HOME": str(wrapper_home)}
 
     wr_pair = subprocess.run(
         [str(alma_wrapper), "pair", "--token", "tok-1"],
@@ -1429,7 +1450,7 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
         capture_output=True,
         check=True,
     )
-    assert wr_pair.stdout.strip() == "SANDBOX:-- pair --token tok-1", wr_pair
+    assert wr_pair.stdout.strip() == "SANDBOX:alma-sandbox -- pair --token tok-1", wr_pair
 
     wr_upd_block = subprocess.run(
         [str(alma_wrapper), "update"],
@@ -1447,7 +1468,7 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
         capture_output=True,
         check=True,
     )
-    assert wr_upd_check.stdout.strip() == "SANDBOX:-- update --check", wr_upd_check
+    assert wr_upd_check.stdout.strip() == "SANDBOX:alma-sandbox -- update --check", wr_upd_check
 
     # 6. Verify Neovim's unified capability flags & real headless startup under RO data/config,
     #    plus real lua-language-server initialization using agent-jail's prepare_sandbox_env.

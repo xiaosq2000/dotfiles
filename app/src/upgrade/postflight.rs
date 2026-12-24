@@ -60,8 +60,9 @@ fn strings(value: &Value) -> impl Iterator<Item = &str> {
 
 pub fn reconcile(layers: &BTreeSet<Layer>, verbose: bool) -> Postflight {
     let start = Instant::now();
-    let Some(path) = runner::find("dotfiles-reconcile") else {
-        return Postflight::error("dotfiles-reconcile not installed; pending marker kept".into());
+    let path = match crate::infra::ValidatedRuntime::resolve() {
+        Ok(rt) => rt.helper("dotfiles-reconcile"),
+        Err(err) => return Postflight::error(format!("{err:#}; pending marker kept")),
     };
     let csv = layers
         .iter()

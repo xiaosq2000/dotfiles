@@ -201,7 +201,11 @@ impl AlmaPaths {
             legacy_relay_url_file,
             unit_file: user_systemd.join(ALMA_UNIT),
             wants_link: user_systemd.join("default.target.wants").join(ALMA_UNIT),
-            sandbox_bin: home.join(".local/libexec/dotfiles/alma-server-sandbox"),
+            sandbox_bin: crate::infra::ValidatedRuntime::resolve()
+                .map(|rt| rt.helper("alma-server-sandbox"))
+                .unwrap_or_else(|_| {
+                    home.join(".local/libexec/dotfiles/.missing-alma-server-sandbox")
+                }),
             server_bin,
             herdr_socket,
             data_dir,
@@ -1236,6 +1240,10 @@ pub fn probe_alma_relay_rtt_ms(relay_url: &str) -> Option<f64> {
 }
 
 fn is_executable_file(path: &Path) -> bool {
+    // Never let a file at the diagnostic sentinel stand in for the sandbox.
+    if path.ends_with(".missing-alma-server-sandbox") {
+        return false;
+    }
     fs::metadata(path)
         .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
         .unwrap_or(false)
@@ -1470,10 +1478,8 @@ pub fn collect_alma(machine: &str, role: Option<bool>, live_probe: bool) -> Opti
             "~/.config/systemd/user/alma-server.service missing (run `dotfiles sync`)".to_string(),
         );
     } else if !sandbox_present && detail.is_none() {
-        detail = Some(
-            "~/.local/libexec/dotfiles/alma-server-sandbox missing (run `dotfiles sync`)"
-                .to_string(),
-        );
+        detail =
+            Some("dotfiles alma-sandbox (engine runtime) missing (reinstall dotfiles)".to_string());
     } else if role == "always-on"
         && enabled
         && linger.as_deref() == Some("no")
@@ -1569,6 +1575,9 @@ pub fn write_relay_url_file(paths: &AlmaPaths, url: &str) -> Result<String> {
 
 pub fn set_alma_inline(machine: &str, enable: bool) -> Result<String> {
     let paths = AlmaPaths::from_env();
+    if enable && !is_executable_file(&paths.sandbox_bin) {
+        bail!("dotfiles alma-sandbox (engine runtime) is missing (reinstall dotfiles)");
+    }
     if enable && !is_executable_file(&paths.server_bin) {
         bail!("alma-server is not installed yet (run `dotfiles fetch sync`)");
     }
@@ -1600,6 +1609,9 @@ pub fn set_alma_inline(machine: &str, enable: bool) -> Result<String> {
 
 pub fn restart_alma_inline() -> Result<()> {
     let paths = AlmaPaths::from_env();
+    if !is_executable_file(&paths.sandbox_bin) {
+        bail!("dotfiles alma-sandbox (engine runtime) is missing (reinstall dotfiles)");
+    }
     if !is_executable_file(&paths.server_bin) {
         bail!("alma-server is not installed yet (run `dotfiles fetch sync`)");
     }
@@ -1687,6 +1699,9 @@ pub fn help_advertises_long_flag(help_stdout: &str, flag: &str) -> bool {
 }
 
 fn probe_pair_relay_flag(sandbox_bin: &Path, server_bin: &Path) -> Option<&'static str> {
+    if !is_executable_file(sandbox_bin) {
+        return None;
+    }
     let sandbox_str = sandbox_bin.to_string_lossy().into_owned();
     let server_str = server_bin.to_string_lossy().into_owned();
     let (rc, out, _err) = run_capture_timeout_env(
@@ -1709,7 +1724,7 @@ fn probe_pair_relay_flag(sandbox_bin: &Path, server_bin: &Path) -> Option<&'stat
 
 fn run_sandboxed_alma_command(paths: &AlmaPaths, sub_args: &[String]) -> Result<i32> {
     if !is_executable_file(&paths.sandbox_bin) {
-        bail!("~/.local/libexec/dotfiles/alma-server-sandbox is missing (run `dotfiles sync`)");
+        bail!("dotfiles alma-sandbox (engine runtime) is missing (reinstall dotfiles)");
     }
     if !is_executable_file(&paths.server_bin) {
         bail!("alma-server is not installed yet (run `dotfiles fetch sync`)");

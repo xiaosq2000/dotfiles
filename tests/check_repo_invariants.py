@@ -9,19 +9,26 @@ from __future__ import annotations
 
 import ast
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
+from pathlib import Path
 
 from policy_data import effective_policy
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 
 APP_SRC = ROOT / "app/src"
+RUNTIME = ROOT / "app/runtime"
+RUNTIME_COMMANDS = {"dotfiles-reconcile", "dotfiles-fetch", "agent-jail", "alma-server-sandbox", "theme", "machine"}
+SHARED_PYTHON = {".chezmoitemplates/agent-reconcile.py", "app/package_release.py", "app/release.py"}
 
 # Directories at repo root that are not chezmoi target source trees.
 NON_CHEZMOI_TOP_DIRS = {
@@ -284,7 +291,7 @@ PERSONAL_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Known legacy files under app/src/ and dot_local/libexec/dotfiles/ that still contain
+# Known legacy files in shared code that still contain
 # personal host, organization, or bundle names. Remove entries as files are cleaned up or moved out.
 LEGACY_PERSONAL_FILES = set()
 
@@ -362,8 +369,7 @@ def _normalize_chezmoi_component(comp: str, is_dir: bool) -> str:
     if not is_dir:
         while name.endswith((".tmpl", ".age")):
             for suffix in (".tmpl", ".age"):
-                if name.endswith(suffix):
-                    name = name[: -len(suffix)]
+                name = name.removesuffix(suffix)
     prefixes = (
         ("remove_", "external_", "exact_", "private_", "readonly_", "literal_")
         if is_dir
@@ -425,10 +431,7 @@ def check_encrypted_files_and_policy(tracked: list[tuple[str, str]], policy: dic
                     f"({list(protected_dirs)})"
                 )
             head = (ROOT / rel).read_bytes()[:34]
-            if not (
-                head.startswith(b"-----BEGIN AGE ENCRYPTED FILE-----")
-                or head.startswith(b"age-encryption.org/v1")
-            ):
+            if not head.startswith((b"-----BEGIN AGE ENCRYPTED FILE-----", b"age-encryption.org/v1")):
                 fail(f"{rel}: encrypted file does not start with an age header")
         elif in_protected:
             fail(f"{rel}: plaintext file under protected_source_dirs; use chezmoi add --encrypt")
@@ -481,21 +484,31 @@ def _lint_script_by_shebang(rel: str, full: Path, shellcheck_bin: str | None) ->
 
 
 def check_dot_local_scripts(tracked: list[tuple[str, str]]) -> None:
-    """Syntax-check and shellcheck every executable_* user script and reconcile module under dot_local/."""
+    """Check engine entry points, shared Python helpers and profile scripts."""
     shellcheck_bin = shutil.which("shellcheck")
-    for _mode, rel in tracked:
+    modes = {rel: mode for mode, rel in tracked}
+    for name in sorted(RUNTIME_COMMANDS):
+        rel = f"app/runtime/{name}"
+        if modes.get(rel) != "100755":
+            fail(f"{rel}: must be tracked with git mode 100755")
+        if (ROOT / rel).is_file():
+            _lint_script_by_shebang(rel, ROOT / rel, shellcheck_bin)
+    python_files = SHARED_PYTHON | {p.relative_to(ROOT).as_posix() for p in RUNTIME.rglob("*.py")}
+    for rel in modes:
+        if "__pycache__" in Path(rel).parts or rel.endswith((".pyc", ".pyo")):
+            fail(f"{rel}: generated Python bytecode must not be tracked")
         if not rel.startswith(("dot_local/bin/", "dot_local/libexec/")):
             continue
         name = Path(rel).name
-        if rel.startswith("dot_local/libexec/dotfiles/reconcile/") and name.endswith(".py"):
-            try:
-                ast.parse((ROOT / rel).read_text(encoding="utf-8"), filename=rel)
-            except SyntaxError as exc:
-                fail(f"{rel}: python syntax error: {exc}")
-            continue
-        if not name.startswith("executable_") or name.endswith(".tmpl"):
-            continue
-        _lint_script_by_shebang(rel, ROOT / rel, shellcheck_bin)
+        if name.endswith(".py"):
+            python_files.add(rel)
+        elif name.startswith("executable_") and not name.endswith(".tmpl"):
+            _lint_script_by_shebang(rel, ROOT / rel, shellcheck_bin)
+    for rel in sorted(python_files):
+        try:
+            ast.parse((ROOT / rel).read_text(encoding="utf-8"), filename=rel)
+        except SyntaxError as exc:
+            fail(f"{rel}: python syntax error: {exc}")
 
 
 def check_system_invariants(
@@ -547,12 +560,12 @@ def check_system_invariants(
         if m_sock:
             dropin_name = m_sock.group(1)
             body = full.read_text(encoding="utf-8", errors="replace")
-            if re.search(r"^\s*(?:ListenStream|ListenDatagram|ListenSequentialPacket)=\s*$", body, re.MULTILINE):
-                if not dropin_name.startswith("z") or dropin_name <= "addresses.conf":
-                    fail(
-                        f"{rel}: ssh socket reset drop-in {dropin_name!r} must start with 'z' "
-                        "(e.g. zz-*.conf) so it sorts after sshd-socket-generator's addresses.conf"
-                    )
+            resets = re.search(r"^\s*(?:ListenStream|ListenDatagram|ListenSequentialPacket)=\s*$", body, re.MULTILINE)
+            if resets and (not dropin_name.startswith("z") or dropin_name <= "addresses.conf"):
+                fail(
+                    f"{rel}: ssh socket reset drop-in {dropin_name!r} must start with 'z' "
+                    "(e.g. zz-*.conf) so it sorts after sshd-socket-generator's addresses.conf"
+                )
 
 
 SYSTEMD_POST_249_DIRECTIVES = {
@@ -1013,11 +1026,11 @@ def check_shared_code_independence() -> None:
     """Block new personal host, org, or account names in production Rust and runtime scripts."""
     matched_files: set[str] = set()
     candidates = [p for p in sorted(APP_SRC.rglob("*.rs")) if p.relative_to(ROOT).as_posix() not in RUST_TEST_ONLY_FILES]
-    libexec = ROOT / "dot_local/libexec/dotfiles"
-    if libexec.is_dir():
+    candidates.extend(ROOT / rel for rel in sorted(SHARED_PYTHON))
+    for directory in (RUNTIME, ROOT / "dot_local/libexec/dotfiles"):
         candidates.extend(
-            p for p in sorted(libexec.rglob("*"))
-            if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+            p for p in sorted(directory.rglob("*"))
+            if p.is_file() and "__pycache__" not in p.parts and p.suffix not in {".pyc", ".pyo"}
         )
 
     for path in candidates:
@@ -1119,20 +1132,20 @@ def check_config_jail_classification(tracked: list[tuple[str, str]], policy: dic
 
 def check_reconcile_route_invariants(mise_catalog: dict) -> None:
     """Verify every reconcile_on_change mise tool is registered in MISE_ROUTES and stays unidirectional."""
-    libexec_dir = str(ROOT / "dot_local/libexec/dotfiles")
+    runtime_dir = str(RUNTIME)
     prev_dont_write = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     added_path = False
-    if libexec_dir not in sys.path:
-        sys.path.insert(0, libexec_dir)
+    if runtime_dir not in sys.path:
+        sys.path.insert(0, runtime_dir)
         added_path = True
     try:
         from reconcile.cli import FETCH_ROUTES, MISE_ROUTES
         from reconcile.common import ALL_DOMAINS
     finally:
         sys.dont_write_bytecode = prev_dont_write
-        if added_path and libexec_dir in sys.path:
-            sys.path.remove(libexec_dir)
+        if added_path and runtime_dir in sys.path:
+            sys.path.remove(runtime_dir)
 
     forbidden_hook_domains = {"system", "toolchain", "secrets"}
 

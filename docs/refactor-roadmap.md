@@ -6,15 +6,15 @@ shortcuts, hardware controls, network, credentials and agent protections.
 Neither user maintains a second copy of the app.
 
 This is a working plan, not installation instructions. Update it as milestones
-land; archive or remove it once the public split finishes. Baseline: 2026-12-21,
-app `v0.18.0` (`e5a03cd`). Follow [App direction](../README.md#app-direction)
+land; archive or remove it once the public split finishes. Release baseline:
+app `v0.18.1` (`54b6d4f`). Follow [App direction](../README.md#app-direction)
 and [repository rules](../AGENTS.md). Keep the current name and one CLI/TUI.
 Do not split repositories, publish a release or move live resources to run the
 first demo.
 
-## Already on `main`
+## Implementation status
 
-| Area | Landed in | What is already in place |
+| Area | Change | What is in place |
 | --- | --- | --- |
 | Core boundaries | `#41` | `infra.rs`, `platform/linux.rs`, rendered `context.json`, `[policy.overlays.*]`, `underlay.rs`, declarative host roles. |
 | TUI cards & topology | `#42`, `#43` | `ControlCard`, dynamic `Hardware` tab (hidden when empty), 3-tier `topology.rs`, fleet-name check on `ui.rs` and `topology.rs`. |
@@ -24,7 +24,9 @@ first demo.
 | Hardware cutover | `#53` (M2 PR 2) | Built-in hardware fallbacks and `DOTFILES_HARDWARE_BUILTIN` retired, `hardware status --json` converged to `{ cards, system }`, and `LEGACY_PERSONAL_FILES` shrunk from 8 to 5. |
 | Sync scoping & UX | `#54` (M3 PR 1) | Scoped reconcile routing/isolation (`effective_scope = trigger ∩ requested`), Fetch/Mise & integration bugfixes, non-activating `wg refresh-ssh`, presentation-layer 5-state UX without `reconcile` jargon, and `user_services.py` removed from `LEGACY_PERSONAL_FILES` (5 → 4). |
 | Keyless sync & locks | `#55` (M3 PR 2) | Single-pass keyless/unlock sync with fail-closed pre-apply key fetch, unidirectional outer Writer Gate lock (`U → R → D`), hardened `node_lock` & `.chezmoiignore` (`lstat` + `secrets` gate + `machines/**`), deployed-target WG/SSH digests, hook guards, and `upgrade --recover` crash/lock/ack-isolation tests. |
-| Handoff & companions | M3 PR 3 | Proof-based handoff helpers (`Deselect` / `Replace` / `Transfer`), `# initramfs-sha256:` root activation recovery (Python + Rust `doctor` parity), and minimal declarative `companions` ownership boundary (shared Rust provider executor deferred to M4 alongside `hardware.d/`). |
+| Handoff & companions | `#56`, `#57` (M3, `v0.18.1`) | Proof-based handoffs, `initramfs` recovery, declarative companion ownership, and simplified reconcile and key-fetch paths. |
+| Shared provider execution | `#58` (M4 PR 1) | One Cargo package, `LEGACY_PERSONAL_FILES` at zero, passive SSH guards, and one Rust executor for hardware and companions. |
+| Matched release archive | M4 PR 2 | Binary and versioned runtime installed together; thin sources bootstrap the exact pin without deploying helpers into the home directory. |
 
 ## What users must be able to do
 
@@ -68,13 +70,9 @@ future Starter, start with `core` and `dev`; candidate bundles for later are
    companion binaries and repository development trees (`app/`, `tests/`,
    `.github/`). An empty home backed by the full personal repository is not this
    test.
-2. **Temporary runtime boundary for M1:** the assembled sample source may reuse
-   this repository's `dot_local/libexec/dotfiles/` runtime scripts until M4
-   packages runtime files with the binary. Fix template assumptions that fail
-   without personal or development files — such as reading `app/Cargo.toml` in
-   [software-selection](../.chezmoitemplates/software-selection) or
-   unconditionally including personal/repo files in
-   [reconcile.json.tmpl](../private_dot_config/dotfiles/reconcile.json.tmpl).
+2. Keep `app/` and `dot_local/libexec/dotfiles/` out of the sample. The test
+   copies the Cargo version into the sample's `[mise.dotfiles]` pin before
+   rendering. Templates need only the pin, not a checkout of the engine.
 3. Reuse the isolation pattern in [the container fixture](../tests/chezmoi_fixture.py):
    separate home, configuration, state, cache and disposable source repository.
    Keep the caller's Git hooks, login files and services untouched. Use offline
@@ -96,16 +94,8 @@ future Starter, start with `core` and `dev`; candidate bundles for later are
 `tests/fixtures/clean_sample/` (rootless server) and an isolated copy of the
 existing profile, backed by Rust dual-snapshot TUI tests.
 
-Remaining assumptions about the original user (tracked in
-`LEGACY_PERSONAL_FILES` inside
-[check_repo_invariants.py](../tests/check_repo_invariants.py), shrunk from 12
-to 4 files, and targeted by M4):
-
-| Area | Files still carrying personal assumptions | Target milestone |
-| --- | --- | --- |
-| Campus VPN & lab networking | `app/src/vpn.rs` | M4 (`ext-labnet` / `ops` separation) |
-| Personal system & sandbox helpers | `dot_local/libexec/dotfiles/reconcile/system.py`, `dot_local/libexec/dotfiles/executable_agent-jail`, `dot_local/libexec/dotfiles/executable_alma-server-sandbox` | M4 (ownership & packaged runtime boundary) |
-| Runtime script location | Clean sample still copies `dot_local/libexec/dotfiles/` from the source tree | M4 (package runtime archive alongside the binary) |
+`LEGACY_PERSONAL_FILES` in [check_repo_invariants.py](../tests/check_repo_invariants.py)
+is empty. Keep personal inventory and policy in data, not shared code.
 
 ### M2 — Move one hardware control without changing its use (completed)
 
@@ -147,7 +137,7 @@ Candidate entry points, **not a frozen API**:
 | `hardware.d/` | A provider adds a card; missing, malformed or slow output does not stall other pages. Target a two-second probe deadline. |
 | `fleet.d/` | Synthetic nodes and edges render at all supported widths, including local-only fallback. Privacy mode hides sensitive details. |
 | `doctor.d/` | CLI and Safety report the same finding; querying does not start a connection or request credentials. |
-| `reconcile.d/` | M3 ownership boundary landed (a declared missing companion reports `Pending` without running unrelated domains or deleting owned resources); shared Rust provider executor lands in M4 alongside `hardware.d/`. |
+| `reconcile.d/` | A missing declared companion reports `Pending` without running unrelated domains or deleting owned resources. Rust validates and runs it through the same executor as `hardware.d/`. |
 
 The hardware path is now proven. Add the other entry points as real consumers
 need them, rather than implementing five separate execution systems.
@@ -171,8 +161,8 @@ machine-readable domain state into the five user-facing states below with no
 
 - **Scoped routing & non-interference (`#54`):** trigger execution enforces
   `effective_scope = trigger_allowed_scope ∩ requested_scope`, guards every
-  plan/stop/prune branch in [user_services.py](../dot_local/libexec/dotfiles/reconcile/user_services.py)
-  and [integrations.py](../dot_local/libexec/dotfiles/reconcile/integrations.py),
+  plan/stop/prune branch in [user_services.py](../app/runtime/reconcile/user_services.py)
+  and [integrations.py](../app/runtime/reconcile/integrations.py),
   separates pure SSH drop-in rendering (`wg refresh-ssh`) from VPN activation,
   records per-operation toolchain receipts (`pixi`/`mise`/`sheldon`/`fetch`),
   and removes `user_services.py` from `LEGACY_PERSONAL_FILES` (`5 → 4`).
@@ -188,34 +178,56 @@ machine-readable domain state into the five user-facing states below with no
 - **Proof-based handoffs, `initramfs` recovery & companion boundary (M3 PR 3):**
   explicit `Deselect` / `Replace` / `Transfer` helpers in `reconcile/handoff.py`
   protect APT ↔ Fetch and Pixi/Fetch ↔ Mise transitions; `/var/lib/dotfiles/managed-system-files`
-  tracks `# initramfs-sha256:` across both Python [system.py](../dot_local/libexec/dotfiles/reconcile/system.py)
+  tracks `# initramfs-sha256:` across both Python [system.py](../app/runtime/reconcile/system.py)
   and Rust [doctor.rs](../app/src/doctor.rs) so skipped or failed rebuilds
   retry reliably; declarative `companions` in `reconcile.json` report absent
   companions as `Pending` (`Companion (<id>)`) while blocking built-in
-  `user-services` from stopping or pruning transferred units. Full companion
-  execution is deferred to M4 to share one Rust provider executor with
-  `hardware.d/`.
+  `user-services` from stopping or pruning transferred units.
 
-### M4 — Deliver the engine and runtime together (next PR)
+### M4 — Deliver the engine and runtime together
 
-1. Package the binary, Reconcile, Fetch, agent jail and schemas as a matched
-   release archive. Update [release.yml](../.github/workflows/release.yml) and
-   release tests to match the new layout, and test the unpacked archive without
-   this checkout. Reject an incompatible runtime before writes. Keep previous
-   versions usable via normal versioned install directories (such as `mise`)
-   rather than a custom self-upgrade rollback engine. The Starter pins one
-   engine version.
-2. Use a Cargo workspace for shared platform helpers, the core binary, a shared
-   Rust provider executor for `hardware.d/` and `reconcile.d/` companions, and
-   optional Linux lab networking. Keep generic SSH, tunnels and multiplexing
-   usable without lab networking. Move personal VPN and device logic to
-   `ops` only after the M2 and M3 tests pass.
-3. Preserve passive SSH guards (`DOTFILES_PASSIVE_PROBE=1`,
-   `DOTFILES_VPN_AUTO=0`). Run [underlay setup](../app/src/underlay.rs)
-   **before** taking the [WireGuard lifecycle lock](../app/src/wg.rs).
-   Test direct reachability without a VPN and prevent recursive recovery.
-4. Compare both profiles and verify daily workflows on active machines before
-   retiring built-ins. Keep a documented way back for each cutover.
+**Execution boundary (#58).** Keep one Cargo package. Hardware and companions
+share [provider_exec.rs](../app/src/provider_exec.rs). The companion call is
+inverted: Python passes a declared ID and flags to the hidden `dotfiles
+__companion` filter and consumes its JSON result. Rust validates the provider
+path, restricts its environment and bounds execution. Passive SSH sets
+`DOTFILES_PASSIVE_PROBE=1` and `DOTFILES_VPN_AUTO=0`; [underlay setup](../app/src/underlay.rs)
+precedes the [WireGuard lifecycle lock](../app/src/wg.rs).
+
+**Distribution (PR 2).** [Cargo staging](../app/build.rs) and the
+[Linux archive](../app/package_release.py) use the same layout:
+`<prefix>/dotfiles` plus `<prefix>/libexec/dotfiles/` containing Reconcile,
+Fetch, jail, Alma sandbox, theme, machine and `RUNTIME_VERSION`. Only `dotfiles`
+is exposed at the root. The canonical executable selects the prefix. Missing,
+unsafe or version-mismatched runtimes stop sync and upgrade before writes;
+neither `PATH` nor home-directory helpers are fallbacks. The Chezmoi modifier
+[agent-reconcile.py](../.chezmoitemplates/agent-reconcile.py) is source-only,
+not an installed runtime entrypoint.
+
+**Cold start.** Direct Chezmoi apply prefers a validated exact-pin mise shim.
+A full checkout can run the source reconciler. On a thin non-root install the
+hook verifies the pinned platform archive against `SHA256SUMS`, unpacks it in
+private temporary storage, checks the runtime and runs reconciliation once.
+The stage is discarded on exit; mise owns the persistent install. Managed sync
+skips the hook to avoid a second pass.
+
+**Cutover and rollback.** Keep the previous mise installation. To try an older
+installed packaged version, set `previous` to its exact version and run
+`mise exec "github:xiaosq2000/dotfiles@$previous" -- dotfiles __runtime-check`,
+then repeat with `doctor --json`. For a persistent rollback restore the matching
+source revision and pin before applying. Never mix helpers across versions.
+Pre-archive releases need their matching Chezmoi source and legacy scripts.
+
+Existing `~/.local/libexec/dotfiles/` runtime scripts remain inert. After the
+rollback window, optionally move only the old runtime aside; keep `hardware.d/`,
+`reconcile.d/` and other user providers in place:
+
+```sh
+(cd "$HOME/.local/libexec/dotfiles" && backup=$(mktemp -d ./legacy.XXXXXX) &&
+  for item in dotfiles-reconcile reconcile dotfiles-fetch agent-jail alma-server-sandbox theme machine agent-reconcile.py; do
+    [ ! -e "$item" ] || mv -- "$item" "$backup/"
+  done)
+```
 
 ## Review table for independence
 
@@ -255,18 +267,12 @@ Already in place:
 - `mise run app:check` and CI run `tui::` tests (including dual-profile TUI
   snapshots) with an empty temporary `HOME` and isolated `XDG_*` paths
   automatically.
-- [check_repo_invariants.py](../tests/check_repo_invariants.py) checks all
-  production code under `app/src/` and `dot_local/libexec/dotfiles/` against
-  personal host or organization names with an explicit list of legacy files
-  that shrinks as items are cleaned up or moved out, and groups generic checks
-  separately from personal fleet checks.
-
-Remaining harness work for M4:
-
-1. **Passive SSH and unpacked release checks (M4)**: extend the passive SSH
-   check in [check_repo_invariants.py](../tests/check_repo_invariants.py) to
-   require `DOTFILES_PASSIVE_PROBE=1` alongside `DOTFILES_VPN_AUTO=0`, and test
-   the unpacked release archive outside this checkout.
+- [check_repo_invariants.py](../tests/check_repo_invariants.py) enforces both
+  passive SSH guards and separates shared-code checks from fleet checks.
+- [check_release.py](../tests/check_release.py) verifies archive membership,
+  permissions and architecture, then runs the unpacked engine outside the
+  checkout. The clean profile tests a rejected checksum and a successful
+  offline bootstrap through the real Chezmoi hook.
 
 ## After the four demonstrations
 

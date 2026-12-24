@@ -8,8 +8,17 @@ import subprocess
 import tarfile
 import tempfile
 import time
-import tomllib
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
+if __package__:
+    from .package_release import verify_archive
+else:
+    from package_release import verify_archive
 
 MAIN = "refs/heads/main"
 
@@ -46,22 +55,12 @@ def remote_refs(tag_ref: str) -> tuple[str, str | None]:
 
 def verify_archives(directory: Path, tag: str) -> None:
     checksums = []
-    for arch, machine in (("amd64", 62), ("arm64", 183)):
+    for arch in ("amd64", "arm64"):
         path = directory / f"dotfiles-{tag}-linux-{arch}.tar.gz"
         with path.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         checksums.append(f"{digest}  {path.name}")
-        with tarfile.open(path, "r:gz") as archive:
-            (member,) = archive.getmembers()
-            if member.name != "dotfiles" or not member.isfile() or not member.mode & 0o111:
-                raise ValueError(f"invalid executable in {path.name}")
-            binary = archive.extractfile(member)
-            if binary is None:
-                raise ValueError(f"missing executable in {path.name}")
-            header = binary.read(20)
-            # ELF64 little endian; e_machine identifies the target without running it.
-            if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != machine.to_bytes(2, "little"):
-                raise ValueError(f"wrong architecture in {path.name}")
+        verify_archive(path, tag, arch)
     if sorted((directory / "SHA256SUMS").read_text().splitlines()) != sorted(checksums):
         raise ValueError("published checksums do not match both Linux archives")
 

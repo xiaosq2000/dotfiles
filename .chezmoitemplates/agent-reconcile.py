@@ -1,4 +1,5 @@
-#!/usr/bin/env python3
+# Invalid JSON field shapes are input validation failures, not caller type errors.
+# ruff: noqa: TRY004
 """Reconcile shared agent policy from .chezmoidata/agents.toml into native configs.
 
 Called by thin chezmoi modify_ shims across Claude Code, Codex, Antigravity CLI
@@ -649,7 +650,7 @@ def main():
         else:
             spec = json.loads(args.spec)
         output = HANDLERS[args.target](raw, spec)
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - preserve input on any modifier failure
         retired_markers = (
             "key-guard.py",
             "dotfiles-guard.ts",

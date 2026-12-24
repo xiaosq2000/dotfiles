@@ -58,6 +58,17 @@ enum Commands {
         args: Vec<String>,
     },
 
+    #[command(name = "__runtime-check", hide = true)]
+    RuntimeCheck,
+
+    #[command(name = "alma-sandbox", hide = true)]
+    AlmaSandbox {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
     /// Manage shared coding agent skills or inspect 4-agent status
     Agent {
         #[command(subcommand)]
@@ -414,6 +425,8 @@ pub fn run() -> anyhow::Result<i32> {
         Some(Commands::Machine { args }) => commands::exec_helper("machine", &args),
         Some(Commands::Theme { args }) => commands::exec_helper("theme", &args),
         Some(Commands::Fetch { args }) => commands::exec_helper("dotfiles-fetch", &args),
+        Some(Commands::RuntimeCheck) => Ok(i32::from(commands::checked_runtime().is_none())),
+        Some(Commands::AlmaSandbox { dry_run, args }) => commands::cmd_alma_sandbox(dry_run, &args),
         Some(Commands::Jail { args }) => commands::exec_helper("agent-jail", &args),
         Some(Commands::Agent { action }) => match action {
             AgentAction::Skills { args } => {

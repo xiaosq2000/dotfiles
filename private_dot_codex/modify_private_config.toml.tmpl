@@ -21,6 +21,6 @@ if [ -z "$python" ]; then
     exec cat
 fi
 
-exec "$python" {{ joinPath .chezmoi.sourceDir "dot_local/libexec/dotfiles/executable_agent-reconcile.py" | quote }} codex-config --spec-file /dev/fd/3 3<<'JSON'
+exec "$python" {{ joinPath .chezmoi.sourceDir ".chezmoitemplates/agent-reconcile.py" | quote }} codex-config --spec-file /dev/fd/3 3<<'JSON'
 {{ $spec }}
 JSON

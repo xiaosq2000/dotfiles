@@ -1,10 +1,5 @@
 #!/usr/bin/env bash
-# Trigger Plane-3 runtime reconciliation when declarative manifests or
-# reconciler sources change. Pure static inputs only (zero $HOME runtime probes).
-#
 # reconcile.json sha256: {{ includeTemplate "private_dot_config/dotfiles/reconcile.json.tmpl" . | sha256sum }}
-# dotfiles-reconcile sha256: {{ include "dot_local/libexec/dotfiles/executable_dotfiles-reconcile" | sha256sum }}
-# reconcile modules sha256: {{ range (glob (joinPath .chezmoi.sourceDir "dot_local/libexec/dotfiles/reconcile/*.py")) }}{{ include . | sha256sum }}{{ end }}
 set -eu
 
 if [ "${DOTFILES_SYNC_MANAGED:-0}" = "1" ] \
@@ -13,11 +8,14 @@ if [ "${DOTFILES_SYNC_MANAGED:-0}" = "1" ] \
     exit 0
 fi
 
-RECONCILE="$HOME/.local/libexec/dotfiles/dotfiles-reconcile"
-if ! command -v python3 >/dev/null 2>&1 || [ ! -f "$RECONCILE" ]; then
-    echo "dotfiles-reconcile: python3 or helper missing; run 'dotfiles sync' once available" >&2
-    exit 0
-fi
+{{- $selection := includeTemplate "software-selection" . | fromJson -}}
+{{- $version := "" -}}
+{{- if has "dotfiles" $selection.mise -}}
+{{-   $version = $selection.mise_versions.dotfiles -}}
+{{- end }}
+DOTFILES_VERSION={{ $version | quote }}
+DOTFILES_REPO={{ get (get (get . "mise" | default dict) "dotfiles" | default dict) "tool" | trimPrefix "github:" | quote }}
+CHEZMOI_SOURCE_DIR={{ .chezmoi.sourceDir | quote }}
 
 args=(--from-chezmoi)
 if [ "${DOTFILES_NO_EXTERNALS:-0}" = "1" ]; then
@@ -30,4 +28,53 @@ if [ "${DOTFILES_SKIP_INITRAMFS:-0}" = "1" ]; then
     args+=(--no-initramfs)
 fi
 
-exec python3 -B "$RECONCILE" "${args[@]}"
+shim="$HOME/.local/share/mise/shims/dotfiles"
+if [ -n "$DOTFILES_VERSION" ] && [ -x "$shim" ] \
+    && installed=$("$shim" --version 2>/dev/null) && [ "$installed" = "dotfiles $DOTFILES_VERSION" ] \
+    && "$shim" __runtime-check >/dev/null 2>&1; then
+    exec "$shim" reconcile "${args[@]}"
+fi
+if [ -f "$CHEZMOI_SOURCE_DIR/app/runtime/dotfiles-reconcile" ] && command -v python3 >/dev/null 2>&1; then
+    exec python3 -B "$CHEZMOI_SOURCE_DIR/app/runtime/dotfiles-reconcile" "${args[@]}"
+fi
+if [ -z "$DOTFILES_VERSION" ] || [ "$(id -u)" -eq 0 ]; then
+    exit 0
+fi
+
+# Thin source tree: run the pinned release once without installing a second engine.
+case $(uname -m) in
+    x86_64) platform=linux-amd64 ;;
+    aarch64|arm64) platform=linux-arm64 ;;
+    *) echo 'dotfiles: unsupported bootstrap architecture' >&2; exit 1 ;;
+esac
+[[ $DOTFILES_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'dotfiles: expected an exact release pin' >&2; exit 1; }
+STAGE=$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-bootstrap.XXXXXX")
+trap 'rm -rf "$STAGE"' EXIT
+chmod 700 "$STAGE"
+archive="dotfiles-v${DOTFILES_VERSION}-${platform}.tar.gz"
+for file in SHA256SUMS "$archive"; do
+    if [ -n "${DOTFILES_BOOTSTRAP_ARCHIVE_DIR:-}" ]; then
+        cp -- "$DOTFILES_BOOTSTRAP_ARCHIVE_DIR/$file" "$STAGE/$file"
+    else
+        curl -fsSL "https://github.com/${DOTFILES_REPO}/releases/download/v${DOTFILES_VERSION}/$file" -o "$STAGE/$file"
+    fi
+done
+(
+    cd "$STAGE"
+    awk -v f="$archive" '$2 == f || $2 == ("*" f) { if (NF != 2) exit 1; print; c++ } END { if (c != 1) exit 1 }' SHA256SUMS > expected.sha256
+    sha256sum -c expected.sha256
+    tar -tzf "$archive" > names
+    tar -tvzf "$archive" > entries
+    awk '/^\// || /(^|\/)\.\.(\/|$)/ { exit 1 } END { if (!NR) exit 1 }' names
+    awk '!/^[-d]/ { exit 1 } END { if (!NR) exit 1 }' entries
+    umask 022
+    mkdir pkg
+    tar -xzf "$archive" --no-same-owner --no-same-permissions -C pkg
+)
+[ "$("$STAGE/pkg/dotfiles" --version)" = "dotfiles $DOTFILES_VERSION" ]
+"$STAGE/pkg/dotfiles" __runtime-check
+"$STAGE/pkg/dotfiles" reconcile "${args[@]}"
+if [ "${DOTFILES_NO_EXTERNALS:-0}" != 1 ] && [ -x "$shim" ]; then
+    [ "$("$shim" --version)" = "dotfiles $DOTFILES_VERSION" ]
+    "$shim" __runtime-check
+fi

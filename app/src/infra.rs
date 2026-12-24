@@ -1,9 +1,183 @@
 //! Shared paths, tool lookup and chezmoi data access. No domain probes.
 use crate::model::ChezmoiData;
 use crate::process::run_probe;
-use std::os::unix::fs::PermissionsExt;
+use anyhow::{Context as _, Result, ensure};
+use std::ffi::CStr;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
+
+#[path = "../runtime_files.rs"]
+mod runtime_files;
+
+fn private_group_matches(
+    pw_name: &[u8],
+    pw_gid: u32,
+    gid: u32,
+    gr_name: &[u8],
+    members: &[&[u8]],
+) -> bool {
+    !pw_name.is_empty()
+        && pw_gid == gid
+        && gr_name == pw_name
+        && members.iter().all(|&member| member == pw_name)
+}
+
+fn nss_lookup<T>(mut lookup: impl FnMut(&mut [u8]) -> Result<T, i32>) -> Option<T> {
+    let mut buffer = vec![0; 1024];
+    loop {
+        match lookup(&mut buffer) {
+            Ok(value) => return Some(value),
+            Err(libc::ERANGE) if buffer.len() < 64 * 1024 => buffer.resize(buffer.len() * 2, 0),
+            Err(_) => return None,
+        }
+    }
+}
+
+fn is_sole_member_private_group(uid: u32, gid: u32) -> bool {
+    // SAFETY: The result and scratch space are live for the lookup. Copy the
+    // NUL-terminated name before the scratch buffer is released.
+    let user = nss_lookup(|buf| unsafe {
+        let mut pw = std::mem::MaybeUninit::uninit();
+        let mut result = std::ptr::null_mut();
+        let rc = libc::getpwuid_r(
+            uid,
+            pw.as_mut_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut result,
+        );
+        if rc != 0 || result.is_null() || (*result).pw_name.is_null() {
+            return Err(rc);
+        }
+        Ok((
+            CStr::from_ptr((*result).pw_name).to_bytes().to_vec(),
+            (*result).pw_gid,
+        ))
+    });
+    let Some((name, primary_gid)) = user else {
+        return false;
+    };
+    // SAFETY: On success gr_mem is a NULL-terminated array of C strings.
+    // All borrowed strings are consumed while the group buffer is live.
+    nss_lookup(|buf| unsafe {
+        let mut group = std::mem::MaybeUninit::uninit();
+        let mut result = std::ptr::null_mut();
+        let rc = libc::getgrgid_r(
+            gid,
+            group.as_mut_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut result,
+        );
+        if rc != 0 || result.is_null() || (*result).gr_name.is_null() || (*result).gr_mem.is_null()
+        {
+            return Err(rc);
+        }
+        let mut member = (*result).gr_mem;
+        let mut members = Vec::new();
+        while !(*member).is_null() {
+            members.push(CStr::from_ptr(*member).to_bytes());
+            member = member.add(1);
+        }
+        Ok(private_group_matches(
+            &name,
+            primary_gid,
+            gid,
+            CStr::from_ptr((*result).gr_name).to_bytes(),
+            &members,
+        ))
+    })
+    .unwrap_or(false)
+}
+
+fn safe_runtime_mode(mode: u32, directory: bool, private_group: impl FnOnce() -> bool) -> bool {
+    mode & 0o002 == 0 && (mode & 0o020 == 0 || (directory && private_group()))
+}
+
+pub struct ValidatedRuntime {
+    pub engine_bin: PathBuf,
+    pub libexec_dir: PathBuf,
+}
+
+impl ValidatedRuntime {
+    pub fn resolve() -> Result<Self> {
+        Self::validate()
+            .context("invalid dotfiles runtime; reinstall the complete matching release")
+    }
+
+    fn validate() -> Result<Self> {
+        let engine_bin = fs::canonicalize(env::current_exe()?)?;
+        let prefix = engine_bin.parent().context("missing engine prefix")?;
+        #[cfg(test)]
+        let prefix = if prefix.ends_with("deps") {
+            prefix.parent().context("missing test profile")?
+        } else if prefix.ends_with("out")
+            && prefix
+                .ancestors()
+                .nth(3)
+                .is_some_and(|p| p.ends_with("build"))
+        {
+            // Cargo's split build/<crate>/<hash>/out test binary layout.
+            prefix.ancestors().nth(4).context("missing test profile")?
+        } else {
+            prefix
+        };
+        let libexec = prefix.join("libexec");
+        let libexec_dir = libexec.join("dotfiles");
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let check = |path: &Path, directory: bool, executable: bool| -> Result<()> {
+            let meta = path
+                .symlink_metadata()
+                .with_context(|| path.display().to_string())?;
+            ensure!(
+                (meta.uid() == 0 || meta.uid() == uid)
+                    && safe_runtime_mode(meta.mode(), directory, || {
+                        meta.uid() == uid
+                            && uid != 0
+                            && is_sole_member_private_group(uid, meta.gid())
+                    })
+                    && (if directory {
+                        meta.is_dir()
+                    } else {
+                        meta.is_file()
+                    })
+                    && (!executable || meta.mode() & 0o111 != 0),
+                "unsafe type, owner or permissions: {}",
+                path.display()
+            );
+            Ok(())
+        };
+        for dir in [prefix, &libexec, &libexec_dir] {
+            check(dir, true, false)?;
+        }
+        let reconcile_dir = libexec_dir.join("reconcile");
+        check(&reconcile_dir, true, false)?;
+        for name in runtime_files::RECONCILE_MODULES {
+            check(&reconcile_dir.join(name), false, false)?;
+        }
+        let version = libexec_dir.join("RUNTIME_VERSION");
+        check(&version, false, false)?;
+        ensure!(
+            fs::read_to_string(&version)?.trim() == env!("CARGO_PKG_VERSION"),
+            "runtime version mismatch at {} (expected {})",
+            version.display(),
+            env!("CARGO_PKG_VERSION")
+        );
+        for name in runtime_files::ENTRYPOINTS {
+            check(&libexec_dir.join(name), false, true)?;
+        }
+        Ok(Self {
+            engine_bin,
+            libexec_dir,
+        })
+    }
+
+    pub fn helper(&self, name: &str) -> PathBuf {
+        self.libexec_dir.join(name)
+    }
+}
 
 pub fn home_dir() -> PathBuf {
     env::var_os("HOME")
@@ -225,6 +399,26 @@ pub fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_group_membership_and_modes() {
+        assert!(private_group_matches(b"user", 42, 42, b"user", &[]));
+        assert!(private_group_matches(b"user", 42, 42, b"user", &[b"user"]));
+        assert!(!private_group_matches(b"", 42, 42, b"", &[]));
+        assert!(!private_group_matches(b"user", 42, 42, b"shared", &[]));
+        assert!(!private_group_matches(b"user", 41, 42, b"user", &[]));
+        assert!(!private_group_matches(
+            b"user",
+            42,
+            42,
+            b"user",
+            &[b"user", b"otheruser"]
+        ));
+        assert!(safe_runtime_mode(0o775, true, || true));
+        assert!(!safe_runtime_mode(0o775, true, || false));
+        assert!(!safe_runtime_mode(0o777, true, || true));
+        assert!(!safe_runtime_mode(0o664, false, || true));
+    }
 
     #[test]
     fn bootstrap_reads_versioned_machine_context() {

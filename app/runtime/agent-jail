@@ -173,6 +173,7 @@ PASSTHROUGH_SUBCOMMANDS = {
         "doctor",
         "features",
         "help",
+        "install",
         "login",
         "logout",
         "mcp",
@@ -198,7 +199,7 @@ PASSTHROUGH_SUBCOMMANDS = {
         "remote-control",
         "update",
     },
-    "pi": {"auth", "config", "doctor", "help", "install", "list", "remove", "uninstall", "update"},
+    "pi": {"auth", "config", "doctor", "help", "install", "list", "plugin", "plugins", "remove", "uninstall", "update"},
 }
 
 PI_PASSTHROUGH_MCP_SUBCOMMANDS = {"add", "remove", "login", "logout", "-h", "--help"}

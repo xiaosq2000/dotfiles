@@ -4,16 +4,22 @@
 import importlib.util
 import json
 import os
-from pathlib import Path
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
-import tomllib
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+THEME = ROOT / "app/runtime/theme"
+RECONCILE = ROOT / "app/runtime/dotfiles-reconcile"
 MAPPING = {
     "rose-pine": "rose-pine",
     "rose-pine-moon": "rose-pine",
@@ -256,7 +262,7 @@ command = "echo custom-global-up"
         [
             sys.executable,
             "-B",
-            str(ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"),
+            str(RECONCILE),
             "--trigger",
             "mise",
             "--tool",
@@ -319,7 +325,7 @@ exit 0
     for status in ("0", "1"):
         config.write_text('[data]\ntheme = "rose-pine"\n')
         log.write_text("")
-        result = subprocess.run(["bash", str(ROOT / "dot_local/libexec/dotfiles/executable_theme"), "catppuccin-mocha"],
+        result = subprocess.run(["bash", str(THEME), "catppuccin-mocha"],
                                 env={**environment, "THEME_TEST_RELOAD_STATUS": status},
                                 text=True, capture_output=True, check=True)
         assert log.read_text().splitlines() == ["apply", "reload"]
@@ -341,7 +347,7 @@ exit 0
         config.write_text('[data]\ntheme = "rose-pine"\n')
         log.write_text("")
         res_kitty = subprocess.run(
-            ["bash", str(ROOT / "dot_local/libexec/dotfiles/executable_theme"), "catppuccin-mocha"],
+            ["bash", str(THEME), "catppuccin-mocha"],
             env={**environment, "XDG_RUNTIME_DIR": str(fake_runtime), "THEME_TEST_RELOAD_STATUS": "0"},
             text=True, capture_output=True, check=True,
         )
@@ -353,7 +359,7 @@ exit 0
         config.write_text('[data]\ntheme = "rose-pine"\n')
         log.write_text("")
         res_ssh = subprocess.run(
-            ["bash", str(ROOT / "dot_local/libexec/dotfiles/executable_theme"), "catppuccin-mocha"],
+            ["bash", str(THEME), "catppuccin-mocha"],
             env={
                 **environment,
                 "XDG_RUNTIME_DIR": str(fake_runtime),
@@ -371,7 +377,7 @@ exit 0
 
     config.write_text('[data]\ntheme = "rose-pine"\n')
     log.write_text("")
-    subprocess.run(["bash", str(ROOT / "dot_local/libexec/dotfiles/executable_theme"), "--dry-run", "catppuccin-mocha"],
+    subprocess.run(["bash", str(THEME), "--dry-run", "catppuccin-mocha"],
                    env=environment, text=True, capture_output=True, check=True)
     assert log.read_text().splitlines() == ["diff"]
     assert tomllib.loads(config.read_text())["data"]["theme"] == "rose-pine"
@@ -383,12 +389,12 @@ exit 0
     theme_env_check.pop("DOTFILES_NO_EXTERNALS", None)
     config.write_text('[data]\ntheme = "rose-pine"\n')
     subprocess.run(
-        ["bash", str(ROOT / "dot_local/libexec/dotfiles/executable_theme"), "catppuccin-mocha"],
+        ["bash", str(THEME), "catppuccin-mocha"],
         env=theme_env_check, text=True, capture_output=True, check=True,
     )
     config.write_text('[data]\ntheme = "rose-pine"\n')
     subprocess.run(
-        ["bash", str(ROOT / "dot_local/libexec/dotfiles/executable_theme"), "--no-externals", "catppuccin-mocha"],
+        ["bash", str(THEME), "--no-externals", "catppuccin-mocha"],
         env=theme_env_check, text=True, capture_output=True, check=True,
     )
     assert env_log.read_text(encoding="utf-8").splitlines() == [
@@ -543,7 +549,7 @@ printf 'UNWRAPPED:%s\\n' "${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}" >> "$HELPER_LOG"
             ),
             encoding="utf-8",
         )
-        reconcile_script = str(ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile")
+        reconcile_script = str(RECONCILE)
 
         def run_herdr_rec(*extra_args):
             res = subprocess.run(
@@ -768,7 +774,7 @@ printf 'UNWRAPPED:%s\\n' "${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}" >> "$HELPER_LOG"
             while not stop_server.is_set():
                 try:
                     conn, _ = srv.accept()
-                except socket.timeout:
+                except TimeoutError:
                     continue
                 except OSError:
                     break

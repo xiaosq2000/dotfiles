@@ -11,7 +11,6 @@ import pty
 import select
 import shutil
 import signal
-import stat
 import struct
 import subprocess
 import sys
@@ -21,15 +20,20 @@ import time
 from pathlib import Path
 
 from app_binary import find_app
+from check_release import stage_test_engine
 
 ROOT = Path(__file__).resolve().parents[1]
-CMD = [str(Path(find_app()).resolve()), "upgrade"]
+APP = Path(find_app()).resolve()
+
+
+def _cmd(env: dict[str, str]) -> list[str]:
+    return [str(Path(env['HOME']).parent / 'engine/dotfiles'), 'upgrade']
 
 
 def _write_exec(path: Path, body: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    path.chmod(0o755)
 
 
 def _git_env() -> dict[str, str]:
@@ -140,7 +144,8 @@ def _make_sandbox(
 ) -> tuple[dict[str, str], Path, dict[str, Path]]:
     home = tmp / "home"
     bin_dir = home / ".local/bin"
-    libexec = home / ".local/libexec/dotfiles"
+    engine = stage_test_engine(tmp / 'engine', APP)
+    libexec = engine.parent / 'libexec/dotfiles'
     cfg_dir = home / ".config/dotfiles"
     data_dir = home / ".local/share"
     state_dir = home / ".local/state/dotfiles"
@@ -723,6 +728,7 @@ sys.exit(0)
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     paths = {
+        "libexec": libexec,
         "alpha_work": alpha_work,
         "alpha_dir": alpha_dir,
         "beta_work": beta_work,
@@ -746,7 +752,7 @@ def _run(
     args: list[str], env: dict[str, str], stdin_text: str = ""
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        CMD + args,
+        _cmd(env) + args,
         env=env,
         input=stdin_text,
         text=True,
@@ -763,7 +769,7 @@ def _picker(env, args, keys, before_approval=None):
     try:
         env_use = {**env, "TERM": "xterm-256color"}
         proc = subprocess.Popen(
-            [*CMD, "-i", *args],
+            [*_cmd(env), "-i", *args],
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,
@@ -1175,7 +1181,7 @@ def test_noop_deferred_reconcile_fail_closed_marker_and_lock() -> None:
         with lock.open("r+") as guard:
             fcntl.lockf(guard, fcntl.LOCK_EX)
             with subprocess.Popen(
-                [*CMD, "--recover", "--json"], env=env, stdout=subprocess.PIPE
+                [*_cmd(env), "--recover", "--json"], env=env, stdout=subprocess.PIPE
             ) as proc:
                 try:
                     proc.wait(timeout=0.25)
@@ -1747,14 +1753,12 @@ def test_pre_mutation_persistence_and_sigkill_recovery() -> None:
             ready_file = tmp / f"{layer}-{kill_sig.name}-ready.json"
 
             proc = subprocess.Popen(
-                [*CMD, target, "--yes", "--refresh", "--no-doctor"],
+                # Reset inherited SIG_IGN without running Python between fork and exec.
+                ["env", "--default-signal=INT", *_cmd(env), target, "--yes", "--refresh", "--no-doctor"],
                 env={**env, env_key: str(ready_file)},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                # Restore default SIGINT disposition so non-interactive/background test runners
-                # (which may inherit SIG_IGN) still deliver SIGINT just like a foreground terminal.
-                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
             )
             backend_pid: int | None = None
             try:
@@ -1808,13 +1812,23 @@ def test_pre_mutation_persistence_and_sigkill_recovery() -> None:
             ], _read_log(log_file)
 
 
+def test_mismatched_runtime_blocks_upgrade() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        env, log, paths = _make_sandbox(Path(td))
+        (paths['libexec'] / 'RUNTIME_VERSION').write_text('0.0.1\n')
+        result = _run(['fetch:kitty', '--yes', '--refresh', '--no-doctor'], env)
+        assert result.returncode != 0 and 'runtime' in result.stderr, result
+        assert not _read_log(log), 'backend ran before runtime validation'
+        assert not (Path(env['XDG_STATE_HOME']) / 'dotfiles/upgrade-pending.json').exists()
+
+
 def test_failed_nonjson_and_missing_reconcile_ack_retention() -> None:
-    """Failed, empty-stdout, empty-JSON, non-JSON, and absent dotfiles-reconcile all exit 1 and retain upgrade-pending.json on both apply and --recover."""
+    """Invalid acknowledgements retain pending work; missing runtime blocks apply and recovery."""
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        env, _, _ = _make_sandbox(tmp)
+        env, log, paths = _make_sandbox(tmp)
         marker = Path(env["XDG_STATE_HOME"]) / "dotfiles/upgrade-pending.json"
-        rec_bin = Path(env["HOME"]) / ".local/libexec/dotfiles/dotfiles-reconcile"
+        rec_bin = paths['libexec'] / 'dotfiles-reconcile'
 
         for idx, (mode, expected_issue_substr) in enumerate(
             (
@@ -1858,19 +1872,17 @@ def test_failed_nonjson_and_missing_reconcile_ack_retention() -> None:
         saved_rec = tmp / "saved-dotfiles-reconcile"
         rec_bin.rename(saved_rec)
         try:
-            marker.unlink(missing_ok=True)
+            pending = marker.read_bytes()
+            calls = _read_log(log)
             miss_apply = _run(
                 ["fetch:kitty", "--yes", "--refresh", "--no-doctor", "--json"],
                 {**env, "TEST_FETCH_SAME_VERSION_REINSTALL": "missing-apply"},
             )
-            assert miss_apply.returncode == 1, miss_apply
-            assert json.loads(miss_apply.stdout)["reconcile"]["status"] == "error"
-            assert marker.is_file() and json.loads(marker.read_text())["layers"] == ["fetch"]
-
+            assert miss_apply.returncode != 0 and 'runtime' in miss_apply.stderr, miss_apply
+            assert marker.read_bytes() == pending
             miss_recover = _run(["--recover", "--json"], env)
-            assert miss_recover.returncode == 1, miss_recover
-            assert json.loads(miss_recover.stdout)["reconcile"]["status"] == "error"
-            assert marker.is_file() and json.loads(marker.read_text())["layers"] == ["fetch"]
+            assert miss_recover.returncode != 0 and 'runtime' in miss_recover.stderr, miss_recover
+            assert marker.read_bytes() == pending and _read_log(log) == calls
         finally:
             saved_rec.rename(rec_bin)
 
@@ -1889,7 +1901,7 @@ def test_lock_contention_and_catalog_drift_on_upgrade_yes() -> None:
 
         with _hold_upgrade_lock():
             proc = subprocess.Popen(
-                [*CMD, "mise:gh", "--yes", "--refresh", "--no-doctor", "--json"],
+                [*_cmd(env), "mise:gh", "--yes", "--refresh", "--no-doctor", "--json"],
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -1950,22 +1962,13 @@ def test_scoped_upgrade_ack_isolation() -> None:
         env, _, paths = _make_sandbox(tmp)
         home = Path(env["HOME"])
         bin_dir = home / ".local/bin"
-        libexec = home / ".local/libexec/dotfiles"
+        libexec = paths['libexec']
         state_dir = Path(env["XDG_STATE_HOME"]) / "dotfiles"
         marker = state_dir / "upgrade-pending.json"
         rec_state = state_dir / "reconcile-state.json"
 
-        # Point dotfiles-reconcile directly at the real Python implementation in this repo.
-        _write_exec(
-            libexec / "dotfiles-reconcile",
-            f"""#!/usr/bin/env python3
-import sys
-sys.dont_write_bytecode = True
-sys.path.insert(0, {str(ROOT / "dot_local/libexec/dotfiles")!r})
-from reconcile.cli import main
-raise SystemExit(main())
-""",
-        )
+        # Restore the real entrypoint alongside the staged Python modules.
+        shutil.copyfile(ROOT / 'app/runtime/dotfiles-reconcile', libexec / 'dotfiles-reconcile')
 
         # Configure reconcile.json with desktop+dev bundles and pnpm+herdr selected in mise.
         rec_cfg = json.loads(paths["reconcile_json"].read_text(encoding="utf-8"))
@@ -2090,6 +2093,7 @@ def main() -> int:
     test_noop_deferred_reconcile_fail_closed_marker_and_lock()
     test_explicit_recovery_without_new_upgrades()
     test_pre_mutation_persistence_and_sigkill_recovery()
+    test_mismatched_runtime_blocks_upgrade()
     test_failed_nonjson_and_missing_reconcile_ack_retention()
     test_lock_contention_and_catalog_drift_on_upgrade_yes()
     test_scoped_upgrade_ack_isolation()

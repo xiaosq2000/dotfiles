@@ -97,47 +97,26 @@ unjail() {
     DOTFILES_NO_JAIL=1 "$@"
 }
 
-if [ -x "$HOME/.local/libexec/dotfiles/agent-jail" ]; then
-    _dotfiles_run_jailed() {
-        local _agent="$1"
-        shift
-        case "$_agent:${1:-}" in
-            *:-h|*:-v|*:-V|*:--help|*:--version|*:help|*:update|*:install|*:plugin|*:plugins|*:doctor)
-                command "$_agent" "$@"
-                return
-                ;;
-            claude:auth|claude:config|claude:mcp|claude:setup-token)
-                command "$_agent" "$@"
-                return
-                ;;
-            codex:agents|codex:apply|codex:archive|codex:completion|codex:debug|codex:delete|codex:features|codex:login|codex:logout|codex:mcp|codex:queue|codex:sandbox|codex:unarchive|codex:migrate-*)
-                command "$_agent" "$@"
-                return
-                ;;
-            agy:agent|agy:agents|agy:changelog|agy:mcp|agy:mic-serve|agy:models|agy:remote-control)
-                command "$_agent" "$@"
-                return
-                ;;
-            pi:remove|pi:uninstall|pi:list|pi:config|pi:auth)
-                command "$_agent" "$@"
-                return
-                ;;
-            pi:mcp)
-                case "${2:-}" in
-                    add|remove|login|logout|-h|--help)
-                        command "$_agent" "$@"
-                        return
-                        ;;
-                esac
-                ;;
-        esac
-        "$HOME/.local/libexec/dotfiles/agent-jail" --wrap "$_agent" -- "$@"
-    }
-    if _has claude; then claude() { _dotfiles_run_jailed claude "$@"; }; fi
-    if _has codex; then codex() { _dotfiles_run_jailed codex "$@"; }; fi
-    if _has agy; then agy() { _dotfiles_run_jailed agy "$@"; }; fi
-    if _has pi; then pi() { _dotfiles_run_jailed pi "$@"; }; fi
-fi
+_dotfiles_run_jailed() {
+    local _agent="$1" _df
+    shift
+    if [[ ${DOTFILES_NO_JAIL:-0} == 1 ]]; then
+        command "$_agent" "$@"
+        return
+    fi
+    for _df in "$HOME/.local/share/mise/shims/dotfiles" /usr/local/bin/dotfiles; do
+        if [[ -f $_df && -x $_df ]]; then
+            "$_df" jail --wrap "$_agent" -- "$@"
+            return
+        fi
+    done
+    echo "dotfiles: refusing to run $_agent without agent-jail sandbox (reinstall the matching dotfiles release, e.g. mise install)" >&2
+    return 126
+}
+claude() { _dotfiles_run_jailed claude "$@"; }
+codex() { _dotfiles_run_jailed codex "$@"; }
+agy() { _dotfiles_run_jailed agy "$@"; }
+pi() { _dotfiles_run_jailed pi "$@"; }
 
 # Proxy client
 _sbc="${XDG_DATA_HOME:-$HOME/.local/share}/sbc/cli/sbc"

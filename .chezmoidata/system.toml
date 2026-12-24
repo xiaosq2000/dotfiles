@@ -1,5 +1,5 @@
 # Declarative policy for root-owned files under / managed from system/.
-# Read by both dot_local/libexec/dotfiles/reconcile/system.py and
+# Read by both app/runtime/reconcile/system.py and
 # app/src/doctor.rs (via `chezmoi data --format json`) so apply, sync, and
 # doctor share a single source of truth.
 # Checked on 2026-12-06.

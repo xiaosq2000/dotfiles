@@ -17,4 +17,10 @@ if [ "${1:-}" = "update" ]; then
     fi
 fi
 
-exec "$HOME/.local/libexec/dotfiles/alma-server-sandbox" -- "$@"
+for _df in "$HOME/.local/share/mise/shims/dotfiles" /usr/local/bin/dotfiles; do
+    if [ -f "$_df" ] && [ -x "$_df" ]; then
+        exec "$_df" alma-sandbox -- "$@"
+    fi
+done
+echo "dotfiles: refusing to run alma-server without alma-sandbox (reinstall the matching dotfiles release, e.g. mise install)" >&2
+exit 126

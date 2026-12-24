@@ -189,6 +189,7 @@ impl Plan {
         options: Options,
         progress: &TaskHandle,
     ) -> Result<Self> {
+        crate::infra::ValidatedRuntime::resolve()?;
         let start = Instant::now();
         let dirs = if filter.layers.contains(&Layer::Sheldon) {
             sheldon::dirs(&catalog)
@@ -285,6 +286,7 @@ impl Plan {
         results: &mut Vec<Outcome>,
         progress: &TaskHandle,
     ) -> Result<Option<Postflight>> {
+        crate::infra::ValidatedRuntime::resolve()?;
         let approved = self.approved(keys)?;
         if approved.is_empty() {
             return Ok(None);
@@ -455,6 +457,7 @@ pub fn recover(verbose: bool) -> Report {
         ..Report::default()
     };
     let mut run = || -> Result<Option<Postflight>> {
+        crate::infra::ValidatedRuntime::resolve()?;
         let _lock = state::lock()?;
         let layers = state::pending()?;
         report.filter.layers = layers.iter().copied().collect();

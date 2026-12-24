@@ -529,7 +529,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                     if a.sandbox_present {
                         "bwrap pid+allowlist · ALMA_TOOL_APPROVAL=deny"
                     } else {
-                        "missing (run `dotfiles sync`)"
+                        "missing (reinstall the matching dotfiles release, e.g. mise install)"
                     },
                 ));
                 lines.push(CardRow::kv(
@@ -1001,9 +1001,9 @@ pub fn sandbox(app: &App) -> Option<(bool, String, Vec<CardRow>)> {
     lines.push(CardRow::kv(
         "bwrap Wrapper",
         if a.sandbox_present {
-            "~/.local/libexec/dotfiles/alma-server-sandbox (ok)"
+            "dotfiles alma-sandbox (engine runtime) (ok)"
         } else {
-            "missing (run dotfiles sync)"
+            "missing (reinstall the matching dotfiles release, e.g. mise install)"
         },
     ));
     lines.push(CardRow::kv(
