@@ -21,7 +21,10 @@ first demo.
 | Software & plugins | `#45`, `#46`, `#47` | Consolidated `mise` catalog, native Neovim `vim.pack`, Software collections and a separate `Agents` tab. |
 | Dual-profile baseline | `#49`, M1 | Templates and runtime decoupled from personal/repo-dev files; `tests/fixtures/clean_sample/` and `mise run dual-profile` verify the same binary on a rootless clean sample and an isolated existing profile. |
 | Hardware providers | `#52` (M2 PR 1) | External `hardware.d/` v1 provider engine and five standalone providers (`battery`, `dgpu`, `refresh`, `keymap`, `logid`). |
-| Hardware cutover | M2 PR 2 | Built-in hardware fallbacks and `DOTFILES_HARDWARE_BUILTIN` retired, `hardware status --json` converged to `{ cards, system }`, and `LEGACY_PERSONAL_FILES` shrunk from 8 to 5. |
+| Hardware cutover | `#53` (M2 PR 2) | Built-in hardware fallbacks and `DOTFILES_HARDWARE_BUILTIN` retired, `hardware status --json` converged to `{ cards, system }`, and `LEGACY_PERSONAL_FILES` shrunk from 8 to 5. |
+| Sync scoping & UX | `#54` (M3 PR 1) | Scoped reconcile routing/isolation (`effective_scope = trigger ∩ requested`), Fetch/Mise & integration bugfixes, non-activating `wg refresh-ssh`, presentation-layer 5-state UX without `reconcile` jargon, and `user_services.py` removed from `LEGACY_PERSONAL_FILES` (5 → 4). |
+| Keyless sync & locks | `#55` (M3 PR 2) | Single-pass keyless/unlock sync with fail-closed pre-apply key fetch, unidirectional outer Writer Gate lock (`U → R → D`), hardened `node_lock` & `.chezmoiignore` (`lstat` + `secrets` gate + `machines/**`), deployed-target WG/SSH digests, hook guards, and `upgrade --recover` crash/lock/ack-isolation tests. |
+| Handoff & companions | M3 PR 3 | Proof-based handoff helpers (`Deselect` / `Replace` / `Transfer`), `# initramfs-sha256:` root activation recovery (Python + Rust `doctor` parity), and minimal declarative `companions` ownership boundary (shared Rust provider executor deferred to M4 alongside `hardware.d/`). |
 
 ## What users must be able to do
 
@@ -96,12 +99,12 @@ existing profile, backed by Rust dual-snapshot TUI tests.
 Remaining assumptions about the original user (tracked in
 `LEGACY_PERSONAL_FILES` inside
 [check_repo_invariants.py](../tests/check_repo_invariants.py), shrunk from 12
-to 5 files, and targeted by M3–M4):
+to 4 files, and targeted by M4):
 
 | Area | Files still carrying personal assumptions | Target milestone |
 | --- | --- | --- |
-| Campus VPN & lab networking | `app/src/vpn.rs`, `dot_local/libexec/dotfiles/reconcile/user_services.py` | M4 (`ext-labnet` / `ops` separation) |
-| Personal system & sandbox helpers | `dot_local/libexec/dotfiles/reconcile/system.py`, `dot_local/libexec/dotfiles/executable_agent-jail`, `dot_local/libexec/dotfiles/executable_alma-server-sandbox` | M3–M4 (ownership & packaged runtime boundary) |
+| Campus VPN & lab networking | `app/src/vpn.rs` | M4 (`ext-labnet` / `ops` separation) |
+| Personal system & sandbox helpers | `dot_local/libexec/dotfiles/reconcile/system.py`, `dot_local/libexec/dotfiles/executable_agent-jail`, `dot_local/libexec/dotfiles/executable_alma-server-sandbox` | M4 (ownership & packaged runtime boundary) |
 | Runtime script location | Clean sample still copies `dot_local/libexec/dotfiles/` from the source tree | M4 (package runtime archive alongside the binary) |
 
 ### M2 — Move one hardware control without changing its use (completed)
@@ -144,12 +147,19 @@ Candidate entry points, **not a frozen API**:
 | `hardware.d/` | A provider adds a card; missing, malformed or slow output does not stall other pages. Target a two-second probe deadline. |
 | `fleet.d/` | Synthetic nodes and edges render at all supported widths, including local-only fallback. Privacy mode hides sensitive details. |
 | `doctor.d/` | CLI and Safety report the same finding; querying does not start a connection or request credentials. |
-| `reconcile.d/` | **M3 only:** a selected but not-yet-installed companion reports pending; no unrelated domain runs or deletes its resources. |
+| `reconcile.d/` | M3 ownership boundary landed (a declared missing companion reports `Pending` without running unrelated domains or deleting owned resources); shared Rust provider executor lands in M4 alongside `hardware.d/`. |
 
 The hardware path is now proven. Add the other entry points as real consumers
 need them, rather than implementing five separate execution systems.
 
-### M3 — Make sync safe to interrupt and easy to resume (next PR)
+### M3 — Make sync safe to interrupt and easy to resume (completed)
+
+Sync, upgrade recovery, root activation, and cross-manager handoffs now
+converge safely after interruptions, unmet prerequisites, or concurrent
+invocations without deleting working files, tools, or services. All user
+surfaces (`dotfiles sync`, `dotfiles doctor`, and TUI Safety → Drift) project
+machine-readable domain state into the five user-facing states below with no
+`reconcile` jargon:
 
 | User sees | Meaning | Next step |
 | --- | --- | --- |
@@ -159,34 +169,34 @@ need them, rather than implementing five separate execution systems.
 | Unsupported | This machine cannot provide it. | Explain the limitation; never silently bypass isolation. |
 | Failed | An attempted operation failed. | Identify the affected item and a safe recovery action. |
 
-These are display semantics, not replacements for existing machine-readable
-statuses or exit codes. Distinguish optional pending work from an unmet
-required task. Never claim the whole machine is ready when a required task failed.
+- **Scoped routing & non-interference (`#54`):** trigger execution enforces
+  `effective_scope = trigger_allowed_scope ∩ requested_scope`, guards every
+  plan/stop/prune branch in [user_services.py](../dot_local/libexec/dotfiles/reconcile/user_services.py)
+  and [integrations.py](../dot_local/libexec/dotfiles/reconcile/integrations.py),
+  separates pure SSH drop-in rendering (`wg refresh-ssh`) from VPN activation,
+  records per-operation toolchain receipts (`pixi`/`mise`/`sheldon`/`fetch`),
+  and removes `user_services.py` from `LEGACY_PERSONAL_FILES` (`5 → 4`).
+- **Single-pass keyless/unlock sync & Writer Gate lock (`#55`):**
+  [commands.rs](../app/src/cli/commands.rs) performs fail-closed pre-apply key
+  acquisition when `rbw` is unlocked and eliminates the redundant full second
+  apply/reconcile pass. Non-dry-run `sync` and `upgrade` share the outer Writer
+  Gate lock (`U → R → D`), hardened Python `node_lock`, gated `.chezmoiignore`
+  (`lstat` + `secrets` + `machines/**`), deployed-target WG/SSH digests, and
+  hook recursion/flag guards. Verified by first-boot and crash/lock/ack-isolation
+  recovery tests in [check_reconcile.py](../tests/check_reconcile.py),
+  [check_app.py](../tests/check_app.py), and [check_upgrade.py](../tests/check_upgrade.py).
+- **Proof-based handoffs, `initramfs` recovery & companion boundary (M3 PR 3):**
+  explicit `Deselect` / `Replace` / `Transfer` helpers in `reconcile/handoff.py`
+  protect APT ↔ Fetch and Pixi/Fetch ↔ Mise transitions; `/var/lib/dotfiles/managed-system-files`
+  tracks `# initramfs-sha256:` across both Python [system.py](../dot_local/libexec/dotfiles/reconcile/system.py)
+  and Rust [doctor.rs](../app/src/doctor.rs) so skipped or failed rebuilds
+  retry reliably; declarative `companions` in `reconcile.json` report absent
+  companions as `Pending` (`Companion (<id>)`) while blocking built-in
+  `user-services` from stopping or pruning transferred units. Full companion
+  execution is deferred to M4 to share one Rust provider executor with
+  `hardware.d/`.
 
-- **First install:** deploy ordinary files and the tools needed for credentials
-  without requiring a key. Use an existing identity when available. Otherwise
-  obtain one only on authorized hosts, then apply protected targets. Replace the
-  current full second apply/reconcile in [commands.rs](../app/src/cli/commands.rs)
-  with a narrow follow-up pass so unlocking later does not reinstall unrelated
-  tools or repeat the entire sync.
-- **Do not blindly reorder domains.** The [current order](../dot_local/libexec/dotfiles/reconcile/common.py)
-  is `secrets → system → toolchain → skills → integrations → user-services`.
-  Preserve system installation before Fetch cleanup. Test first boot without
-  a vault client, a locked vault, a shared host and a host without system privileges.
-- **Upgrade:** keep sync separate from upgrade. Revalidate the approved catalog
-  under lock, record work before mutation, reconcile only affected domains,
-  then confirm completion. A failed or deferred acknowledgement retains the
-  recovery record. [Recovery tests](../tests/check_upgrade.py) must show that
-  `upgrade --recover` does not approve more upgrades.
-- **Ownership:** name the current owner of each managed file, service or
-  artifact. Stage and verify the replacement before transferring ownership.
-  On failure keep the old resource usable. Test both package handoff and an
-  interrupted move to an extension before enabling automatic cleanup.
-- **Automatic hooks:** specify owner, domain, triggers and inputs. Respect
-  dry-run, permission limits, skipped external downloads and existing trigger
-  restrictions. Hooks must not recursively launch a full sync.
-
-### M4 — Deliver the engine and runtime together
+### M4 — Deliver the engine and runtime together (next PR)
 
 1. Package the binary, Reconcile, Fetch, agent jail and schemas as a matched
    release archive. Update [release.yml](../.github/workflows/release.yml) and
@@ -195,7 +205,8 @@ required task. Never claim the whole machine is ready when a required task faile
    versions usable via normal versioned install directories (such as `mise`)
    rather than a custom self-upgrade rollback engine. The Starter pins one
    engine version.
-2. Use a Cargo workspace for shared platform helpers, the core binary and
+2. Use a Cargo workspace for shared platform helpers, the core binary, a shared
+   Rust provider executor for `hardware.d/` and `reconcile.d/` companions, and
    optional Linux lab networking. Keep generic SSH, tunnels and multiplexing
    usable without lab networking. Move personal VPN and device logic to
    `ops` only after the M2 and M3 tests pass.

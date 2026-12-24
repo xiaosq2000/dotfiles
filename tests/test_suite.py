@@ -391,7 +391,7 @@ class ChezmoiChecks(unittest.TestCase):
                 f'  exec {real_mv!r} "$@"\n'
                 'fi\n'
                 'case "$1" in\n'
-                f'  systemctl|sysctl|udevadm|dpkg-query|nmcli|keyd|keyd.rvaiya|apt-get|dnf|pacman|zypper)\n'
+                f'  systemctl|sysctl|udevadm|dpkg-query|nmcli|keyd|keyd.rvaiya|apt-get|dnf|pacman|zypper|update-initramfs|dracut)\n'
                 f'    cmd="$1"; shift; exec {str(crash_stub)!r}/"$cmd" "$@" ;;\n'
                 '  env)\n'
                 '    shift\n'
@@ -430,6 +430,16 @@ class ChezmoiChecks(unittest.TestCase):
                 encoding="utf-8",
             )
             (crash_stub / "cc").chmod(0o755)
+            initramfs_log = root / "sys-initramfs.log"
+            initramfs_mode = root / "sys-initramfs.mode"
+            initramfs_mode.write_text("ok", encoding="utf-8")
+            (crash_stub / "update-initramfs").write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> {str(initramfs_log)!r}\n'
+                f'if [ "$(cat {str(initramfs_mode)!r})" = "fail" ]; then echo "initramfs boom" >&2; exit 1; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (crash_stub / "update-initramfs").chmod(0o755)
             crash_env = {**base_env, "PATH": f"{crash_stub}{os.pathsep}{os.environ.get('PATH', '')}"}
 
             # 1) Mid-run daemon-reload crash: 10-dotfiles-lid.conf is installed and recorded
@@ -464,7 +474,8 @@ class ChezmoiChecks(unittest.TestCase):
             self.assertIn("# logind-sha256: pending\n", crash_manifest_txt)
             self.assertIn("/etc/systemd/logind.conf.d/10-dotfiles-lid.conf\n", crash_manifest_txt)
 
-            # 2) Succeeding laptop run completes HUP, runs sshd -t, enables ssh.socket, and writes final logind sha256.
+            # 2) Laptop run with --no-initramfs completes logind HUP, writes final logind sha256,
+            #    retains `# initramfs-sha256: pending`, and returns deferred (initramfs_skipped).
             sc_log.write_text("", encoding="utf-8")
             sshd_log.write_text("", encoding="utf-8")
             (crash_stub / "systemctl").write_text(
@@ -477,13 +488,17 @@ class ChezmoiChecks(unittest.TestCase):
             )
             (crash_stub / "systemctl").chmod(0o755)
             ok_laptop = subprocess.run(
-                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_crash), "--no-initramfs"],
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_crash), "--no-initramfs", "--json"],
                 env=crash_env,
                 text=True,
                 capture_output=True,
                 check=False,
             )
             self.assertEqual(ok_laptop.returncode, 0, ok_laptop.stderr)
+            ok_laptop_json = json.loads(ok_laptop.stdout)
+            self.assertEqual(ok_laptop_json["status"], "deferred", ok_laptop_json)
+            self.assertEqual(ok_laptop_json["domains"]["system"]["reason"], "initramfs_skipped", ok_laptop_json)
+            self.assertIn("--no-initramfs", ok_laptop_json["domains"]["system"]["retry_hint"])
             sc_laptop = sc_log.read_text(encoding="utf-8")
             self.assertIn("daemon-reload", sc_laptop)
             self.assertIn("kill --kill-who=main -s HUP systemd-logind.service", sc_laptop)
@@ -494,14 +509,60 @@ class ChezmoiChecks(unittest.TestCase):
             lid_bytes = (ROOT / "system/laptop/etc/systemd/logind.conf.d/10-dotfiles-lid.conf").read_bytes()
             lid_part = f"/etc/systemd/logind.conf.d/10-dotfiles-lid.conf={hashlib.sha256(lid_bytes).hexdigest()}"
             expected_logind_sha = hashlib.sha256(lid_part.encode()).hexdigest()
-            self.assertIn(f"# logind-sha256: {expected_logind_sha}\n", crash_manifest.read_text(encoding="utf-8"))
+            nvidia_bytes = (ROOT / "system/laptop/etc/modprobe.d/nvidia-pm.conf").read_bytes()
+            nvidia_part = f"/etc/modprobe.d/nvidia-pm.conf={hashlib.sha256(nvidia_bytes).hexdigest()}"
+            expected_initramfs_sha = hashlib.sha256(nvidia_part.encode()).hexdigest()
+            lap_manifest_txt = crash_manifest.read_text(encoding="utf-8")
+            self.assertIn(f"# logind-sha256: {expected_logind_sha}\n", lap_manifest_txt)
+            self.assertIn("# initramfs-sha256: pending\n", lap_manifest_txt)
+            self.assertFalse(initramfs_log.exists(), "update-initramfs must not run under --no-initramfs")
+
+            # 2b) Failed update-initramfs keeps `# initramfs-sha256: pending` so next sync retries even
+            #     when /etc/modprobe.d/nvidia-pm.conf already matches on disk.
+            initramfs_mode.write_text("fail", encoding="utf-8")
+            fail_initrd = subprocess.run(
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_crash), "--json"],
+                env=crash_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(fail_initrd.returncode, 1, fail_initrd.stdout)
+            self.assertIn("# initramfs-sha256: pending\n", crash_manifest.read_text(encoding="utf-8"))
+            self.assertEqual(len(initramfs_log.read_text(encoding="utf-8").splitlines()), 1)
+
+            # 2c) Succeeding update-initramfs writes `# initramfs-sha256: <expected>` and subsequent sync is a no-op.
+            initramfs_mode.write_text("ok", encoding="utf-8")
+            ok_initrd = subprocess.run(
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_crash), "--json"],
+                env=crash_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(ok_initrd.returncode, 0, ok_initrd.stdout + ok_initrd.stderr)
+            ok_initrd_json = json.loads(ok_initrd.stdout)
+            self.assertEqual(ok_initrd_json["status"], "ok", ok_initrd_json)
+            self.assertIn("rebuilt initramfs", ok_initrd_json["actions"])
+            self.assertIn(f"# initramfs-sha256: {expected_initramfs_sha}\n", crash_manifest.read_text(encoding="utf-8"))
+            self.assertEqual(len(initramfs_log.read_text(encoding="utf-8").splitlines()), 2)
+
+            noop_initrd = subprocess.run(
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_crash), "--json"],
+                env=crash_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(noop_initrd.returncode, 0, noop_initrd.stderr)
+            noop_actions = json.loads(noop_initrd.stdout)["actions"]
+            self.assertNotIn("rebuilt initramfs", noop_actions)
+            self.assertNotIn(f"updated {crash_manifest}", noop_actions)
+            self.assertEqual(len(initramfs_log.read_text(encoding="utf-8").splitlines()), 2)
 
             # Verify sshd activation on fresh laptop root runs `sshd -t` and enables `ssh.socket`.
             sc_log.write_text("", encoding="utf-8")
             sshd_log.write_text("", encoding="utf-8")
-            fresh_lap_root = root / "fresh-lap-root"
-            fresh_lap_root.mkdir()
-            # Point sudo root to fresh_lap_root by testing directly against crash_root after removing sshd drop-in.
             (crash_root / "etc/ssh/sshd_config.d/10-dotfiles-loopback.conf").unlink()
             act_run = subprocess.run(
                 [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_crash), "--no-initramfs"],
@@ -515,6 +576,7 @@ class ChezmoiChecks(unittest.TestCase):
             self.assertIn("enable --now ssh.socket", sc_log.read_text(encoding="utf-8"))
 
             # 3) Deselecting laptop (rendering workstation) prunes 10-dotfiles-lid.conf + retires ssh listener + sends HUP.
+            #    With --no-initramfs, old `# initramfs-sha256:` is retained and returns deferred until normal sync runs.
             sc_log.write_text("", encoding="utf-8")
             (crash_stub / "systemctl").write_text(
                 f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {str(sc_log)!r}\n"
@@ -531,27 +593,301 @@ class ChezmoiChecks(unittest.TestCase):
                 "workstation",
                 {
                     "manifest_path": str(crash_manifest),
-                    "allowed_prune_prefixes": ["/etc/systemd/logind.conf.d/", "/etc/ssh/sshd_config.d/"],
+                    "allowed_prune_prefixes": ["/etc/systemd/logind.conf.d/", "/etc/ssh/sshd_config.d/", "/etc/modprobe.d/"],
                     "superseded_files": [],
                     "test_root_prefix": str(crash_root),
                 },
             )
             deselect_run = subprocess.run(
-                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_deselect), "--no-initramfs"],
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_deselect), "--no-initramfs", "--json"],
                 env=crash_env,
                 text=True,
                 capture_output=True,
                 check=False,
             )
             self.assertEqual(deselect_run.returncode, 0, deselect_run.stderr)
+            self.assertEqual(json.loads(deselect_run.stdout)["domains"]["system"]["reason"], "initramfs_skipped")
             self.assertFalse((crash_root / "etc/systemd/logind.conf.d/10-dotfiles-lid.conf").exists())
             sc_deselect = sc_log.read_text(encoding="utf-8")
             self.assertIn("kill --kill-who=main -s HUP systemd-logind.service", sc_deselect)
             self.assertIn("disable --now ssh.socket", sc_deselect)
             self.assertNotIn("enable --now ssh.socket", sc_deselect)
-            final_deselect_manifest = crash_manifest.read_text(encoding="utf-8")
-            self.assertNotIn("/etc/systemd/logind.conf.d/10-dotfiles-lid.conf", final_deselect_manifest)
-            self.assertNotIn("# logind-sha256:", final_deselect_manifest)
+            deselect_manifest_deferred = crash_manifest.read_text(encoding="utf-8")
+            self.assertNotIn("/etc/systemd/logind.conf.d/10-dotfiles-lid.conf", deselect_manifest_deferred)
+            self.assertNotIn("# logind-sha256:", deselect_manifest_deferred)
+            self.assertIn(f"# initramfs-sha256: {expected_initramfs_sha}\n", deselect_manifest_deferred)
+
+            # Normal sync after deselect rebuilds initramfs and clears `# initramfs-sha256:`.
+            deselect_finish = subprocess.run(
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_deselect), "--json"],
+                env=crash_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(deselect_finish.returncode, 0, deselect_finish.stdout + deselect_finish.stderr)
+            self.assertEqual(json.loads(deselect_finish.stdout)["status"], "ok")
+            self.assertNotIn("# initramfs-sha256:", crash_manifest.read_text(encoding="utf-8"))
+
+            # 4) Mid-install failure MUST NOT pre-claim un-installed paths in the manifest.
+            partial_src = root / "partial-src"
+            (partial_src / "system/demo/etc/sysctl.d").mkdir(parents=True)
+            (partial_src / "system/demo/etc/systemd/logind.conf.d").mkdir(parents=True)
+            (partial_src / "system/demo/etc/sysctl.d/10-first.conf").write_text("vm.swappiness=10\n", encoding="utf-8")
+            (partial_src / "system/demo/etc/sysctl.d/20-second-fail.conf").write_text("vm.swappiness=20\n", encoding="utf-8")
+            (partial_src / "system/demo/etc/systemd/logind.conf.d/10-third.conf").write_text("[Login]\n", encoding="utf-8")
+            partial_root = root / "partial-root"
+            partial_root.mkdir()
+            partial_manifest = root / "partial-manifest"
+            partial_cfg = root / "partial-reconcile.json"
+            partial_cfg.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "machine": "demo",
+                        "bundles": ["core"],
+                        "sudo": True,
+                        "manage_system": True,
+                        "source_dir": str(partial_src),
+                        "system_policy": {
+                            "manifest_path": str(partial_manifest),
+                            "allowed_prune_prefixes": ["/etc/sysctl.d/", "/etc/systemd/logind.conf.d/"],
+                            "test_root_prefix": str(partial_root),
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            partial_stub = root / "partial-stub"
+            partial_stub.mkdir()
+            (partial_stub / "sudo").write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "-n" ]; then shift; fi\n'
+                'if [ "$1" = "true" ]; then exit 0; fi\n'
+                'if [ "$1" = "install" ]; then\n'
+                "  shift\n"
+                "  dir_mode=0; mode=0644; src=''; dst=''\n"
+                "  while [ $# -gt 0 ]; do\n"
+                '    case "$1" in\n'
+                '      -d) dir_mode=1; shift ;;\n'
+                '      -D) shift ;;\n'
+                '      -o|-g) shift 2 ;;\n'
+                '      -m) mode="$2"; shift 2 ;;\n'
+                '      *) if [ "$dir_mode" -eq 1 ]; then dst="$1"; elif [ -z "$src" ]; then src="$1"; else dst="$1"; fi; shift ;;\n'
+                "    esac\n"
+                "  done\n"
+                '  if [ "$dst" = "/etc/sysctl.d/20-second-fail.conf" ]; then echo "disk full" >&2; exit 1; fi\n'
+                f'  case "$dst" in\n'
+                f'    {str(root)}/*|{str(root)}) target="$dst" ;;\n'
+                f'    *) target={str(partial_root)!r}"$dst" ;;\n'
+                "  esac\n"
+                '  if [ "$dir_mode" -eq 1 ]; then exec ' + repr(real_install) + ' -d -m "$mode" "$target"; fi\n'
+                f'  exec {real_install!r} -D -m "$mode" "$src" "$target"\n'
+                "fi\n"
+                f'if [ "$1" = "mktemp" ]; then shift; exec {real_mktemp!r} "$1"; fi\n'
+                f'if [ "$1" = "mv" ]; then shift; exec {real_mv!r} "$@"; fi\n'
+                f'if [ "$1" = "rm" ]; then shift; exec {real_rm!r} "$@"; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (partial_stub / "sudo").chmod(0o755)
+            partial_env = {**base_env, "PATH": f"{partial_stub}{os.pathsep}{os.environ.get('PATH', '')}"}
+            partial_res = subprocess.run(
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(partial_cfg), "--json"],
+                env=partial_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(partial_res.returncode, 1, partial_res.stdout)
+            partial_txt = partial_manifest.read_text(encoding="utf-8")
+            self.assertIn("/etc/sysctl.d/10-first.conf\n", partial_txt)
+            self.assertNotIn("/etc/sysctl.d/20-second-fail.conf", partial_txt)
+            self.assertNotIn("/etc/systemd/logind.conf.d/10-third.conf", partial_txt)
+
+            # 5) Silent activation failures (e.g. sysctl -p non-zero) MUST report status=error rather than ok.
+            (crash_stub / "sysctl").write_text("#!/bin/sh\necho 'invalid sysctl key' >&2\nexit 1\n", encoding="utf-8")
+            (crash_stub / "sysctl").chmod(0o755)
+            (crash_root / "etc/sysctl.d/90-dotfiles-network.conf").unlink(missing_ok=True)
+            sysctl_fail = subprocess.run(
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_deselect), "--json"],
+                env=crash_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(sysctl_fail.returncode, 1, sysctl_fail.stdout)
+            sf_json = json.loads(sysctl_fail.stdout)
+            self.assertEqual(sf_json["status"], "error", sf_json)
+            self.assertTrue(any("sysctl -p" in iss for iss in sf_json["domains"]["system"]["issues"]), sf_json)
+
+            # 6) P0-8: Drifted modprobe file persists `# initramfs-sha256: pending` BEFORE mutating the file
+            #    so even a post-install manifest publish failure still triggers initramfs rebuild on next sync!
+            p08_src = root / "p08-src"
+            (p08_src / "system/demo/etc/modprobe.d").mkdir(parents=True)
+            (p08_src / "system/demo/etc/sysctl.d").mkdir(parents=True)
+            mod_src = p08_src / "system/demo/etc/modprobe.d/10-gpu.conf"
+            mod_src.write_text("options nvidia NVreg_DynamicPowerManagement=0x02\n", encoding="utf-8")
+            (p08_src / "system/demo/etc/sysctl.d/20-extra.conf").write_text("vm.swappiness=10\n", encoding="utf-8")
+            # P1-3: Symlink inside system/ must be skipped (matching Rust doctor.rs walk_system_root).
+            (p08_src / "system/demo/etc/modprobe.d/99-symlink-ignored.conf").symlink_to(mod_src)
+            p08_root = root / "p08-root"
+            (p08_root / "etc/modprobe.d").mkdir(parents=True)
+            mod_dst = p08_root / "etc/modprobe.d/10-gpu.conf"
+            mod_dst.write_text("# drifted content on disk\n", encoding="utf-8")
+            mod_part = f"/etc/modprobe.d/10-gpu.conf={hashlib.sha256(mod_src.read_bytes()).hexdigest()}"
+            p08_sha = hashlib.sha256(mod_part.encode()).hexdigest()
+            p08_manifest = root / "p08-manifest"
+            p08_manifest.write_text(
+                f"# Managed by dotfiles (chezmoi system/)\n# initramfs-sha256: {p08_sha}\n/etc/modprobe.d/10-gpu.conf\n",
+                encoding="utf-8",
+            )
+            p08_manifest.chmod(0o644)
+            p08_cfg = root / "p08-reconcile.json"
+            p08_cfg.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "machine": "demo",
+                        "bundles": ["core"],
+                        "sudo": True,
+                        "manage_system": True,
+                        "source_dir": str(p08_src),
+                        "system_policy": {
+                            "manifest_path": str(p08_manifest),
+                            "allowed_prune_prefixes": ["/etc/modprobe.d/", "/etc/systemd/system/"],
+                            "test_root_prefix": str(p08_root),
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            p08_stub = root / "p08-stub"
+            p08_stub.mkdir()
+            p08_mv_count = root / "p08-mv-count"
+            p08_mv_count.write_text("0", encoding="utf-8")
+            (p08_stub / "sudo").write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "-n" ]; then shift; fi\n'
+                'if [ "$1" = "true" ]; then exit 0; fi\n'
+                'if [ "$1" = "install" ]; then\n'
+                "  shift\n"
+                "  dir_mode=0; mode=0644; src=''; dst=''\n"
+                "  while [ $# -gt 0 ]; do\n"
+                '    case "$1" in\n'
+                '      -d) dir_mode=1; shift ;;\n'
+                '      -D) shift ;;\n'
+                '      -o|-g) shift 2 ;;\n'
+                '      -m) mode="$2"; shift 2 ;;\n'
+                '      *) if [ "$dir_mode" -eq 1 ]; then dst="$1"; elif [ -z "$src" ]; then src="$1"; else dst="$1"; fi; shift ;;\n'
+                "    esac\n"
+                "  done\n"
+                f'  case "$dst" in\n'
+                f'    {str(root)}/*|{str(root)}) target="$dst" ;;\n'
+                f'    *) target={str(p08_root)!r}"$dst" ;;\n'
+                "  esac\n"
+                '  if [ "$dir_mode" -eq 1 ]; then exec ' + repr(real_install) + ' -d -m "$mode" "$target"; fi\n'
+                f'  exec {real_install!r} -D -m "$mode" "$src" "$target"\n'
+                "fi\n"
+                f'if [ "$1" = "mktemp" ]; then shift; exec {real_mktemp!r} "$1"; fi\n'
+                'if [ "$1" = "mv" ]; then\n'
+                f'  n=$(( $(cat {str(p08_mv_count)!r}) + 1 ))\n'
+                f'  echo "$n" > {str(p08_mv_count)!r}\n'
+                '  # Succeed on pre-mutation pending publish (#1), fail on post-install publish (#2)!\n'
+                '  if [ "$n" -eq 2 ]; then echo "mv fail after install" >&2; exit 1; fi\n'
+                f'  shift; exec {real_mv!r} "$@"\n'
+                "fi\n"
+                f'if [ "$1" = "rm" ]; then shift; exec {real_rm!r} "$@"; fi\n'
+                f'if [ "$1" = "update-initramfs" ]; then shift; exec {str(p08_stub)!r}/update-initramfs "$@"; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (p08_stub / "sudo").chmod(0o755)
+            p08_initrd_log = root / "p08-initrd.log"
+            (p08_stub / "update-initramfs").write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" >> {str(p08_initrd_log)!r}\nexit 0\n',
+                encoding="utf-8",
+            )
+            (p08_stub / "update-initramfs").chmod(0o755)
+            p08_env = {**base_env, "PATH": f"{p08_stub}{os.pathsep}{os.environ.get('PATH', '')}"}
+            r_p08_fail = subprocess.run(
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(p08_cfg), "--json"],
+                env=p08_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(r_p08_fail.returncode, 1, r_p08_fail.stdout)
+            self.assertEqual(mod_dst.read_text(encoding="utf-8"), mod_src.read_text(encoding="utf-8"))
+            self.assertFalse((p08_root / "etc/modprobe.d/99-symlink-ignored.conf").exists())
+            self.assertIn("# initramfs-sha256: pending\n", p08_manifest.read_text(encoding="utf-8"))
+            self.assertNotIn("99-symlink-ignored.conf", p08_manifest.read_text(encoding="utf-8"))
+            self.assertFalse(p08_initrd_log.exists())
+
+            # Next sync sees `# initramfs-sha256: pending` even though mod_dst matches source and rebuilds initramfs!
+            p08_mv_count.write_text("10", encoding="utf-8")
+            r_p08_ok = subprocess.run(
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(p08_cfg), "--json"],
+                env=p08_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(r_p08_ok.returncode, 0, r_p08_ok.stdout + r_p08_ok.stderr)
+            self.assertIn("rebuilt initramfs", json.loads(r_p08_ok.stdout)["actions"])
+            self.assertIn(f"# initramfs-sha256: {p08_sha}\n", p08_manifest.read_text(encoding="utf-8"))
+            self.assertEqual(len(p08_initrd_log.read_text(encoding="utf-8").splitlines()), 1)
+
+            # 7) P1-1: Failing `systemctl disable --now` when pruning a unit MUST record an error,
+            #    preserve the unit file on disk, and keep it tracked in the manifest for retry.
+            p11_unit = p08_root / "etc/systemd/system/old-demo.service"
+            p11_unit.parent.mkdir(parents=True, exist_ok=True)
+            p11_unit.write_text("[Unit]\nDescription=Old\n", encoding="utf-8")
+            p08_manifest.write_text(
+                f"# Managed by dotfiles (chezmoi system/)\n# initramfs-sha256: {p08_sha}\n"
+                "/etc/modprobe.d/10-gpu.conf\n/etc/systemd/system/old-demo.service\n",
+                encoding="utf-8",
+            )
+            (p08_stub / "systemctl").write_text(
+                '#!/bin/sh\nif [ "$1" = "disable" ] && [ "$2" = "--now" ]; then echo "disable failed" >&2; exit 1; fi\nexit 0\n',
+                encoding="utf-8",
+            )
+            (p08_stub / "systemctl").chmod(0o755)
+            # Route systemctl through p08_stub/sudo as well.
+            (p08_stub / "sudo").write_text(
+                (p08_stub / "sudo").read_text(encoding="utf-8").replace(
+                    'exit 0\n',
+                    f'if [ "$1" = "systemctl" ]; then shift; exec {str(p08_stub)!r}/systemctl "$@"; fi\nexit 0\n',
+                ),
+                encoding="utf-8",
+            )
+            (p08_stub / "sudo").chmod(0o755)
+            r_p11 = subprocess.run(
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(p08_cfg), "--json"],
+                env=p08_env,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(r_p11.returncode, 1, r_p11.stdout)
+            p11_json = json.loads(r_p11.stdout)
+            self.assertTrue(any("systemctl disable --now old-demo.service" in i for i in p11_json["domains"]["system"]["issues"]), p11_json)
+            self.assertTrue(p11_unit.is_file(), "unit file must NOT be unlinked when systemctl disable --now fails")
+            self.assertIn("/etc/systemd/system/old-demo.service\n", p08_manifest.read_text(encoding="utf-8"))
+
+            # 8) P1-1 regression guard: missing `systemctl` on PATH must ALSO refuse to unlink pruned unit!
+            (p08_stub / "systemctl").unlink()
+            p08_env_nosys = {**p08_env, "PATH": str(p08_stub)}
+            r_p11_nosys = subprocess.run(
+                [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(p08_cfg), "--json"],
+                env=p08_env_nosys,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(r_p11_nosys.returncode, 1, r_p11_nosys.stdout)
+            self.assertTrue(p11_unit.is_file(), "unit file must NOT be unlinked when systemctl is absent")
+            self.assertIn("/etc/systemd/system/old-demo.service\n", p08_manifest.read_text(encoding="utf-8"))
 
     def test_alma_user_units_convergence(self):
         reconcile_bin = ROOT / "dot_local/libexec/dotfiles/executable_dotfiles-reconcile"

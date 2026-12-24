@@ -311,11 +311,27 @@ def test_pnpm_store_shadow_cleanup_and_legacy_markers() -> None:
         assert res_before.returncode == 0, res_before.stderr
         assert agy_shadow.is_symlink(), "shadow symlink must not be removed before mise shim exists"
 
-        # Once mise shim exists, full manual reconcile removes stale shadow symlink and keeps manual regular file.
+        # Once shim exists WITHOUT mise binary, fail-closed verification keeps shadow symlink.
         mise_shims = home / ".local/share/mise/shims"
         mise_shims.mkdir(parents=True, exist_ok=True)
         (mise_shims / "agy").write_text("#!/bin/sh\n")
         (mise_shims / "agy").chmod(0o755)
+        res_no_mise = run_rec(["--trigger", "manual", "--config", str(cfg), "--no-sudo"], env=env)
+        assert res_no_mise.returncode == 0, res_no_mise.stderr
+        assert agy_shadow.is_symlink(), "shadow symlink must stay when mise binary is absent (fail-closed)"
+
+        # Once live mise + `mise which agy` resolves an independent binary, full reconcile removes stale shadow symlink.
+        real_agy = home / ".local/share/mise/installs/agy/bin/agy"
+        real_agy.parent.mkdir(parents=True, exist_ok=True)
+        real_agy.write_text("#!/bin/sh\nexit 0\n")
+        real_agy.chmod(0o755)
+        (stub_bin / "mise").write_text(
+            "#!/bin/sh\n"
+            f'if [ "$1" = "which" ] && [ "$2" = "agy" ]; then echo "{real_agy}"; exit 0; fi\n'
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        (stub_bin / "mise").chmod(0o755)
         res_full = run_rec(["--trigger", "manual", "--config", str(cfg), "--no-sudo"], env=env)
         assert res_full.returncode == 0, res_full.stderr
         assert not agy_shadow.is_symlink() and not agy_shadow.exists()
@@ -395,8 +411,20 @@ def test_pixi_mise_order_and_chezmoi_handoff() -> None:
             mise.parent.mkdir(parents=True, exist_ok=True)
             mise.write_text(
                 '#!/bin/sh\n'
+                'if [ "$1" = which ] && [ "$2" = chezmoi ]; then\n'
+                '  if [ -x "$HOME/.local/share/mise/installs/chezmoi/bin/chezmoi" ]; then\n'
+                '    echo "$HOME/.local/share/mise/installs/chezmoi/bin/chezmoi"\n'
+                '    exit 0\n'
+                '  fi\n'
+                '  exit 1\n'
+                'fi\n'
                 'echo "mise $*" >> "$HOME/calls"\n'
-                'if [ "$1" = reshim ]; then /bin/ln -s "$0" "$HOME/.local/share/mise/shims/chezmoi"; fi\n'
+                'if [ "$1" = reshim ]; then\n'
+                '  /bin/mkdir -p "$HOME/.local/share/mise/installs/chezmoi/bin"\n'
+                '  /bin/cp "$0" "$HOME/.local/share/mise/installs/chezmoi/bin/chezmoi"\n'
+                '  /bin/chmod +x "$HOME/.local/share/mise/installs/chezmoi/bin/chezmoi"\n'
+                '  /bin/ln -s "$0" "$HOME/.local/share/mise/shims/chezmoi"\n'
+                'fi\n'
             )
             mise.chmod(0o755)
             if not fresh:
@@ -446,10 +474,28 @@ def test_failed_mise_defers_pixi_migrations() -> None:
         assert res_reshim.returncode == 1 and "deferred pixi global sync" in res_reshim.stdout, res_reshim
         assert not (home / "calls").exists()
 
-        # An unrelated mise failure should not block a completed handoff.
+        # P0-1: A stale shim whose `mise which` fails MUST still block pixi global sync!
         (pixi / "bin/mise").write_text("#!/bin/sh\nexit 1\n")
         for name in ("codespell", "hf"):
             (home / ".local/share/mise/shims" / name).symlink_to(pixi / "bin/mise")
+        res_stale = run_rec(args, env, check=False)
+        assert res_stale.returncode == 1 and "deferred pixi global sync" in res_stale.stdout, res_stale
+        assert not (home / "calls").exists(), "stale mise shim without live `mise which` must block pixi sync"
+
+        # An unrelated mise install failure should not block a completed handoff once `mise which` resolves real binaries.
+        install_bin = home / ".local/share/mise/installs/bin"
+        install_bin.mkdir(parents=True)
+        for name in ("codespell", "hf"):
+            (install_bin / name).write_text("#!/bin/sh\nexit 0\n")
+            (install_bin / name).chmod(0o755)
+        (pixi / "bin/mise").write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = which ] && [ -x "$HOME/.local/share/mise/installs/bin/$2" ]; then\n'
+            '  echo "$HOME/.local/share/mise/installs/bin/$2"\n'
+            '  exit 0\n'
+            'fi\n'
+            'exit 1\n'
+        )
         res = run_rec(args, env, check=False)
         assert res.returncode == 1 and (home / "calls").read_text() == "pixi global sync\n", res
 
@@ -759,6 +805,7 @@ def test_system_tree_digest_in_reconcile_json() -> None:
         )
         parsed = json.loads(raw)
         assert parsed["refresh_service"] is (machine == "laptop"), (machine, parsed.get("refresh_service"))
+        assert parsed["companions"] == [], (machine, parsed.get("companions"))
         catalog = parsed["upgrade_catalog"]
         layers = {"mise", "pixi", "fetch", "sheldon"}
         assert layers <= catalog["groups"].keys()
@@ -1293,11 +1340,30 @@ def test_toolchain_reshim_failure_and_unconditional_fetch_handoff() -> None:
         assert any("deferred fetch sync" in i for i in payload2["domains"]["toolchain"]["issues"]), payload2
         assert not fetch_marker.exists(), "fetch must not drop migrated tool without a replacement shim"
 
-        # 3. Once shim exists, if dotfiles-fetch sync itself fails, shadow cleanup must NOT run.
+        # 2b. P0-1: Even if a stale shim file exists, failing `mise which` MUST block Fetch!
         shims = home / ".local/share/mise/shims"
         shims.mkdir(parents=True)
         (shims / "agy").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         (shims / "agy").chmod(0o755)
+        (stub_bin / "mise").write_text(
+            '#!/bin/sh\nif [ "$1" = "which" ]; then exit 1; fi\nexit 0\n',
+            encoding="utf-8",
+        )
+        res_stale = run_rec(["--domain", "toolchain", "--config", str(cfg), "--json"], env=env, check=False)
+        assert res_stale.returncode == 1, res_stale
+        assert any("deferred fetch sync" in i for i in json.loads(res_stale.stdout)["domains"]["toolchain"]["issues"])
+        assert not fetch_marker.exists(), "fetch must not run when shim is stale and `mise which` fails"
+        assert shadow.is_symlink(), "shadow symlink must remain when `mise which` fails"
+
+        # 3. Once shim + live `mise which` exist, if dotfiles-fetch sync itself fails, shadow cleanup must NOT run.
+        real_agy = home / ".local/share/mise/installs/agy/bin/agy"
+        real_agy.parent.mkdir(parents=True)
+        real_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        real_agy.chmod(0o755)
+        (stub_bin / "mise").write_text(
+            f'#!/bin/sh\nif [ "$1" = "which" ] && [ "$2" = "agy" ]; then echo "{real_agy}"; exit 0; fi\nexit 0\n',
+            encoding="utf-8",
+        )
         fake_fetch.write_text(
             '#!/usr/bin/env python3\nimport sys\nprint("fetch boom", file=sys.stderr)\nsys.exit(1)\n',
             encoding="utf-8",
@@ -3448,6 +3514,883 @@ def test_user_services_ssh_config_zero_byte_and_xdg_override() -> None:
         assert r4["domains"]["user-services"]["state"]["tunnels"] == [], r4["domains"]["user-services"]["state"]
 
 
+def _make_safe_reconcile_d(home: Path) -> Path:
+    cur = home
+    for comp in (".local", "libexec", "dotfiles", "reconcile.d"):
+        cur = cur / comp
+        cur.mkdir(exist_ok=True)
+        cur.chmod(0o755)
+    return cur
+
+
+def test_companion_boundary_and_service_transfer() -> None:
+    """Cover undeclared ignore, missing deferral, same-name Transfer, unsafe paths, and config validation."""
+    with tempfile.TemporaryDirectory(prefix="dotfiles-rec-companions-") as tmp:
+        home = Path(tmp)
+        stub_bin = home / "stubs"
+        stub_bin.mkdir()
+        sc_log = home / "systemctl.log"
+        df_log = home / "dotfiles.log"
+        (stub_bin / "systemctl").write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{sc_log}"\n'
+            'if [ "$1" = "--user" ] && [ "$2" = "show-environment" ]; then exit 0; fi\n'
+            'if [ "$1" = "--user" ] && [ "$2" = "list-units" ]; then\n'
+            '  echo "wg.service loaded active running WG"\n'
+            '  echo "alma-server.service loaded active running Alma"\n'
+            '  echo "ssh-tunnel@foo.service loaded active running Tunnel"\n'
+            '  echo "vpn@corp.service loaded active running VPN"\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [ "$1" = "--user" ] && [ "$2" = "is-active" ]; then exit 0; fi\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        (stub_bin / "systemctl").chmod(0o755)
+        (stub_bin / "dotfiles").write_text(
+            f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "dotfiles 0.18.0"; exit 0; fi\n'
+            f'printf "%s\\n" "$*" >> "{df_log}"\nexit 0\n',
+            encoding="utf-8",
+        )
+        (stub_bin / "dotfiles").chmod(0o755)
+
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "PATH": f"{stub_bin}:/usr/bin:/bin",
+        }
+
+        reconcile_d = _make_safe_reconcile_d(home)
+        # 1. Undeclared executable in reconcile.d/ is strictly ignored and never executed.
+        rogue_ran = home / "rogue-ran"
+        rogue = reconcile_d / "rogue-companion"
+        rogue.write_text(f'#!/bin/sh\ntouch "{rogue_ran}"\nexit 0\n', encoding="utf-8")
+        rogue.chmod(0o755)
+
+        cfg = home / ".config/dotfiles/reconcile.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "host",
+                    "bundles": ["core"],
+                    "companions": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_empty = json.loads(run_rec(["--domain", "companions", "--config", str(cfg), "--json"], env=env).stdout)
+        assert res_empty == {"status": "ok", "trigger": "manual", "domains": {}, "actions": []}, res_empty
+        assert not rogue_ran.exists(), "undeclared companion executable was invoked!"
+
+        # Seed existing built-in managed services (wg, alma, tunnel foo, vpn corp) in state and on disk.
+        unit_dir = home / ".config/systemd/user"
+        wants_dir = unit_dir / "default.target.wants"
+        wants_dir.mkdir(parents=True)
+        wg_unit = unit_dir / "wg.service"
+        wg_unit.write_text("[Unit]\nDescription=WG\n", encoding="utf-8")
+        wg_want = wants_dir / "wg.service"
+        wg_want.symlink_to("../wg.service")
+        wg_dropin = home / ".ssh/config.d/10-dotfiles-wg.conf"
+        wg_dropin.parent.mkdir(parents=True)
+        wg_dropin.write_text("# active wg dropin\n", encoding="utf-8")
+        alma_unit = unit_dir / "alma-server.service"
+        alma_unit.write_text("[Unit]\nDescription=Alma\n", encoding="utf-8")
+        alma_want = wants_dir / "alma-server.service"
+        alma_want.symlink_to("../alma-server.service")
+        tun_tmpl = unit_dir / "ssh-tunnel@.service"
+        tun_tmpl.write_text("[Unit]\nDescription=Tunnel\n", encoding="utf-8")
+        tun_want = wants_dir / "ssh-tunnel@foo.service"
+        tun_want.symlink_to("../ssh-tunnel@.service")
+        vpn_tmpl = unit_dir / "vpn@.service"
+        vpn_tmpl.write_text("[Unit]\nDescription=VPN\n", encoding="utf-8")
+        vpn_want = wants_dir / "vpn@corp.service"
+        vpn_want.symlink_to("../vpn@.service")
+
+        state_file = home / ".local/state/dotfiles/reconcile-state.json"
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        prev_user_services_state = {
+            "status": "ok",
+            "summary": "up to date",
+            "state": {
+                "tunnels": ["foo"],
+                "vpns": ["corp"],
+                "wg": True,
+                "alma": True,
+                "digests": {},
+            },
+        }
+        state_file.write_text(
+            json.dumps({"schema_version": 1, "domains": {"user-services": prev_user_services_state}}),
+            encoding="utf-8",
+        )
+
+        # 2. Declared-but-missing companion reports companion:<id> as deferred,
+        #    --domain companions runs zero unrelated domains, and user-services preserves all owned units untouched.
+        cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "host",
+                    "bundles": ["core"],
+                    "wg": False,
+                    "alma": False,
+                    "tunnels": [],
+                    "vpns": [],
+                    "companions": [
+                        {
+                            "id": "example-net",
+                            "owns": [
+                                "service:wg.service",
+                                "service:alma-server.service",
+                                "service:ssh-tunnel@foo.service",
+                                "service:vpn@corp.service",
+                            ],
+                            "required": False,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_comp_only = run_rec(["--domain", "companions", "--config", str(cfg), "--json"], env=env)
+        assert res_comp_only.returncode == 0, res_comp_only
+        p_comp = json.loads(res_comp_only.stdout)
+        assert list(p_comp["domains"]) == ["companion:example-net"], p_comp
+        c_entry = p_comp["domains"]["companion:example-net"]
+        assert c_entry["status"] == "deferred" and c_entry["reason"] == "companion_not_installed", c_entry
+        assert "example-net" in c_entry["summary"] and "example-net" in c_entry["retry_hint"], c_entry
+        assert not sc_log.exists(), f"--domain companions ran systemctl: {sc_log.read_text()}"
+
+        # Scoped package-manager triggers must never run or touch companions.
+        res_fetch_scope = json.loads(
+            run_rec(["--trigger", "fetch", "--domain", "companions", "--config", str(cfg), "--json"], env=env).stdout
+        )
+        assert res_fetch_scope["domains"] == {}, res_fetch_scope
+
+        # Run built-in user-services while companion is still missing: ALL owned units stay untouched!
+        res_usvc_missing = json.loads(
+            run_rec(["--domain", "user-services", "--config", str(cfg), "--json"], env=env).stdout
+        )
+        assert res_usvc_missing["status"] == "ok", res_usvc_missing
+        assert not sc_log.exists(), f"user-services touched systemd for companion-owned units: {sc_log.read_text()}"
+        assert not df_log.exists(), f"user-services ran dotfiles teardown: {df_log.read_text()}"
+        for p in (wg_unit, wg_want, wg_dropin, alma_unit, alma_want, tun_tmpl, tun_want, vpn_tmpl, vpn_want):
+            assert p.exists() or p.is_symlink(), f"companion-owned artifact removed: {p}"
+
+        # 3. Same-name service Transfer: install executable companion in reconcile.d/, reset prev_wg=True,
+        #    and verify full manual run reports companion:example-net ok (companion_present) WITHOUT executing it
+        #    and WITHOUT stopping or deleting wg.service!
+        state_file.write_text(
+            json.dumps({"schema_version": 1, "domains": {"user-services": prev_user_services_state}}),
+            encoding="utf-8",
+        )
+        comp_ran = home / "companion-ran"
+        comp_bin = reconcile_d / "example-net"
+        comp_bin.write_text(f'#!/bin/sh\ntouch "{comp_ran}"\nexit 0\n', encoding="utf-8")
+        comp_bin.chmod(0o755)
+        res_transfer = run_rec(["--trigger", "manual", "--config", str(cfg), "--no-sudo", "--json"], env=env)
+        assert res_transfer.returncode == 0, res_transfer
+        p_tr = json.loads(res_transfer.stdout)
+        assert p_tr["domains"]["companion:example-net"]["status"] == "ok", p_tr
+        assert p_tr["domains"]["companion:example-net"]["reason"] == "companion_present", p_tr
+        assert not comp_ran.exists(), "M3 must inspect reconcile.d/<id> without executing it"
+        assert not rogue_ran.exists(), "undeclared companion must never be executed"
+        assert "companion:rogue-companion" not in p_tr["domains"], p_tr
+        assert not sc_log.exists(), f"Transfer stopped/restarted unit: {sc_log.read_text()}"
+        assert not df_log.exists(), f"Transfer invoked wg/vpn off: {df_log.read_text()}"
+        for p in (wg_unit, wg_want, wg_dropin, alma_unit, alma_want, tun_tmpl, tun_want, vpn_tmpl, vpn_want):
+            assert p.exists() or p.is_symlink(), f"Transfer deleted artifact: {p}"
+
+        # Even if built-in wg=True is still set while companion owns service:wg.service, built-in does not restart it.
+        cfg_still_true = json.loads(cfg.read_text(encoding="utf-8"))
+        cfg_still_true["wg"] = True
+        cfg.write_text(json.dumps(cfg_still_true), encoding="utf-8")
+        res_still = json.loads(run_rec(["--domain", "user-services", "--config", str(cfg), "--json"], env=env).stdout)
+        assert res_still["status"] == "ok" and not sc_log.exists(), (res_still, sc_log.read_text() if sc_log.exists() else "")
+        cfg_still_true["wg"] = False
+        cfg.write_text(json.dumps(cfg_still_true), encoding="utf-8")
+
+        # 4. Unsafe companion directory/file permissions fail closed as status=error (unsafe_companion_path)
+        #    AND still preserve built-in resources!
+        state_file.write_text(
+            json.dumps({"schema_version": 1, "domains": {"user-services": prev_user_services_state}}),
+            encoding="utf-8",
+        )
+        reconcile_d.chmod(0o775)
+        res_gwrite = run_rec(["--domain", "companions", "--domain", "user-services", "--config", str(cfg), "--json"], env=env, check=False)
+        assert res_gwrite.returncode == 1, res_gwrite
+        p_gw = json.loads(res_gwrite.stdout)
+        assert p_gw["domains"]["companion:example-net"]["status"] == "error", p_gw
+        assert p_gw["domains"]["companion:example-net"]["reason"] == "unsafe_companion_path", p_gw
+        assert wg_unit.is_file() and wg_want.is_symlink() and not sc_log.exists()
+        reconcile_d.chmod(0o755)
+
+        # Symlinked companion binary fails closed as unsafe_companion_path and preserves resources.
+        real_target = home / "real-companion"
+        real_target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        real_target.chmod(0o755)
+        comp_bin.unlink()
+        comp_bin.symlink_to(real_target)
+        res_sym = run_rec(["--domain", "companions", "--config", str(cfg), "--json"], env=env, check=False)
+        assert res_sym.returncode == 1, res_sym
+        p_sym = json.loads(res_sym.stdout)
+        assert p_sym["domains"]["companion:example-net"]["reason"] == "unsafe_companion_path", p_sym
+        assert wg_unit.is_file() and wg_want.is_symlink()
+
+        # Non-executable companion binary fails closed as unsafe_companion_path.
+        comp_bin.unlink()
+        comp_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        comp_bin.chmod(0o644)
+        res_noexec = run_rec(["--domain", "companions", "--config", str(cfg), "--json"], env=env, check=False)
+        assert res_noexec.returncode == 1, res_noexec
+        assert json.loads(res_noexec.stdout)["domains"]["companion:example-net"]["reason"] == "unsafe_companion_path"
+        comp_bin.chmod(0o755)
+
+        # 5. Invalid companion config (duplicate IDs or duplicate ownership) fails closed as invalid_companion_config.
+        cfg_dup = json.loads(cfg.read_text(encoding="utf-8"))
+        cfg_dup["companions"] = [
+            {"id": "comp-a", "owns": ["service:wg.service"]},
+            {"id": "comp-b", "owns": ["service:wg.service"]},
+        ]
+        cfg.write_text(json.dumps(cfg_dup), encoding="utf-8")
+        res_dup = run_rec(["--domain", "companions", "--config", str(cfg), "--json"], env=env, check=False)
+        assert res_dup.returncode == 1, res_dup
+        p_dup = json.loads(res_dup.stdout)
+        assert p_dup["domains"]["companion:comp-a"]["reason"] == "invalid_companion_config", p_dup
+        assert p_dup["domains"]["companion:comp-b"]["reason"] == "invalid_companion_config", p_dup
+
+        cfg_dup_id = json.loads(cfg.read_text(encoding="utf-8"))
+        cfg_dup_id["companions"] = [
+            {"id": "comp-a", "owns": ["service:wg.service"]},
+            {"id": "comp-a", "owns": ["service:alma-server.service"]},
+        ]
+        cfg.write_text(json.dumps(cfg_dup_id), encoding="utf-8")
+        res_dup_id = run_rec(["--domain", "companions", "--config", str(cfg), "--json"], env=env, check=False)
+        assert res_dup_id.returncode == 1, res_dup_id
+        assert json.loads(res_dup_id.stdout)["domains"]["companion:comp-a"]["reason"] == "invalid_companion_config"
+
+        # 6. Clearing companions prunes stale companion:* entries from reconcile-state.json.
+        cfg_clear = json.loads(cfg.read_text(encoding="utf-8"))
+        cfg_clear["companions"] = []
+        cfg.write_text(json.dumps(cfg_clear), encoding="utf-8")
+        res_clear = run_rec(["--domain", "companions", "--config", str(cfg), "--json"], env=env)
+        assert res_clear.returncode == 0, res_clear
+        saved_domains = json.loads(state_file.read_text(encoding="utf-8"))["domains"]
+        assert not any(k.startswith("companion:") or k == "companions" for k in saved_domains), saved_domains
+
+
+def test_handoff_apt_consumer_continuity_and_independent_shims() -> None:
+    """Verify APT extra_paths continuity (Zotero desktop) and independent shim proof for Fetch/Pixi."""
+    with tempfile.TemporaryDirectory(prefix="dotfiles-handoff-proof-") as tmp:
+        home = Path(tmp)
+        stubs = home / "stubs"
+        stubs.mkdir()
+        env = {"HOME": str(home), "PATH": f"{stubs}:/usr/bin:/bin"}
+        (home / "system").mkdir()
+        manifest = home / "managed-system-files"
+        manifest.write_text("# Managed by dotfiles (chezmoi system/)\n", encoding="utf-8")
+        manifest.chmod(0o644)
+
+        config = home / ".config/dotfiles"
+        state = home / ".local/state/dotfiles"
+        store = home / ".local/opt/dotfiles"
+        fonts = home / ".local/share/fonts/dotfiles"
+        fetch = home / ".local/libexec/dotfiles/dotfiles-fetch"
+        for path in (config, state, store / "zotero/current", store / "bin", fonts / "inter", fetch.parent):
+            path.mkdir(parents=True)
+        fetch.symlink_to(RECONCILE.with_name("executable_dotfiles-fetch"))
+        old_zot = store / "zotero/current/zotero"
+        old_zot.write_text("old-fetch-zotero", encoding="utf-8")
+        (store / "bin/zotero").symlink_to("../zotero/current/zotero")
+        (fonts / "inter/Inter.otf").write_text("old-font", encoding="utf-8")
+        lock = state / "downloads.lock.json"
+        lock.write_text(
+            json.dumps(
+                {
+                    "resources": {
+                        "inter": {"version": "1"},
+                        "zotero": {"version": "1", "bin": ["zotero"]},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        zot_bin = home / "usr/bin/zotero"
+        zot_desktop = home / "usr/share/applications/zotero.desktop"
+        inter_font = home / "usr/share/fonts/Inter.otf"
+        replacements = {
+            "inter": {"package": "fonts-inter", "path": str(inter_font)},
+            "zotero": {
+                "package": "zotero",
+                "path": str(zot_bin),
+                "extra_paths": [str(zot_desktop)],
+            },
+        }
+        (config / "downloads.json").write_text(
+            json.dumps({"platform": "linux-amd64", "resources": {}, "system_replacements": replacements}),
+            encoding="utf-8",
+        )
+        packages = {
+            "fonts-inter": {"probe": [str(inter_font)], "apt": ["fonts-inter"], "replaces_download": "inter"},
+            "zotero": {"probe": [str(zot_bin)], "apt": ["zotero"], "replaces_download": "zotero"},
+        }
+        (config / "reconcile.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "test",
+                    "bundles": [],
+                    "source_dir": str(home),
+                    "sudo": True,
+                    "manage_system": True,
+                    "system_policy": {"manifest_path": str(manifest)},
+                    "selection": {"system_packages": ["fonts-inter", "zotero"]},
+                    "system_packages": packages,
+                    "digests": {"downloads": "unchanged"},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def stub(name: str, body: str) -> None:
+            p = stubs / name
+            p.write_text("#!/bin/sh\nset -eu\n" + body + "\n", encoding="utf-8")
+            p.chmod(0o755)
+
+        stub("fc-cache", "exit 0")
+        stub(
+            "sudo",
+            """
+case "$*" in
+    "-n true") exit 0;;
+    "-n env DEBIAN_FRONTEND=noninteractive apt-get "*) shift 4; exec "$HOME/stubs/apt-get" "$@";;
+    *) exit 99;;
+esac""",
+        )
+        stub(
+            "dpkg-query",
+            r"""
+format=$2; shift 2
+for pkg do
+    [ -f "$HOME/$pkg.status" ] || continue
+    case "$format" in *Package*) printf '%s\t' "$pkg";; esac
+    cat "$HOME/$pkg.status"
+done""",
+        )
+        stub(
+            "apt-get",
+            r"""
+[ "$1" = update ] && exit 0
+for pkg do :; done
+case "$pkg" in
+    fonts-inter)
+        mkdir -p "$HOME/usr/share/fonts"
+        touch "$HOME/usr/share/fonts/Inter.otf"
+        echo installed > "$HOME/fonts-inter.status"
+        ;;
+    zotero)
+        mkdir -p "$HOME/usr/bin"
+        touch "$HOME/usr/bin/zotero"; chmod +x "$HOME/usr/bin/zotero"
+        echo installed > "$HOME/zotero.status"
+        ;;
+    *) exit 99;;
+esac
+""",
+        )
+
+        # 1. Inter succeeds and is cleaned up; Zotero binary + dpkg are installed,
+        #    but zotero.desktop (extra_paths) is still missing -> Fetch MUST keep Zotero!
+        args = ["--domain", "system", "--domain", "toolchain", "--json"]
+        r1 = json.loads(run_rec(args, env).stdout)
+        assert r1["status"] == "ok", r1
+        assert not (fonts / "inter").exists(), "Inter should be cleaned once fonts-inter APT succeeds"
+        assert old_zot.is_file() and (store / "bin/zotero").is_symlink(), "Zotero must be kept while zotero.desktop is missing"
+        assert set(json.loads(lock.read_text(encoding="utf-8"))["resources"]) == {"zotero"}
+
+        # 2. Once zotero.desktop appears, next sync verifies full consumer continuity and retires Fetch copy.
+        zot_desktop.parent.mkdir(parents=True, exist_ok=True)
+        zot_desktop.write_text("[Desktop Entry]\nExec=/usr/bin/zotero\n", encoding="utf-8")
+        r2 = json.loads(run_rec(args, env).stdout)
+        assert r2["status"] == "ok", r2
+        assert not (store / "zotero").exists() and not (store / "bin/zotero").is_symlink()
+        assert json.loads(lock.read_text(encoding="utf-8"))["resources"] == {}
+
+        # 3. Verify Fetch->Mise replacement check requires an independent executable shim
+        #    (non-executable shim or shim pointing back into ~/.local/opt/dotfiles must block Fetch prune!).
+        shims = home / ".local/share/mise/shims"
+        shims.mkdir(parents=True)
+        (store / "demo/current").mkdir(parents=True)
+        demo_old = store / "demo/current/demo"
+        demo_old.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        demo_old.chmod(0o755)
+        (store / "bin/demo").symlink_to("../demo/current/demo")
+        lock.write_text(json.dumps({"resources": {"demo": {"version": "1", "bin": ["demo"]}}}), encoding="utf-8")
+        (config / "reconcile.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "test",
+                    "bundles": [],
+                    "selection": {"packages": [], "mise": [], "downloads": []},
+                    "mise_bins": {"demo": "demo"},
+                    "digests": {"downloads": "d2"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        # 3a. Shim symlinked back into ~/.local/opt/dotfiles is NOT independent -> blocks Fetch sync!
+        (shims / "demo").symlink_to(demo_old)
+        r_dep = run_rec(["--domain", "toolchain", "--json"], env, check=False)
+        assert r_dep.returncode == 1 and "deferred fetch sync" in r_dep.stdout, r_dep
+        assert demo_old.is_file() and (store / "bin/demo").is_symlink()
+
+        # 3b. Non-executable regular shim is NOT a live executable replacement -> blocks Fetch sync!
+        (shims / "demo").unlink()
+        (shims / "demo").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (shims / "demo").chmod(0o644)
+        r_noexec = run_rec(["--domain", "toolchain", "--json"], env, check=False)
+        assert r_noexec.returncode == 1 and "deferred fetch sync" in r_noexec.stdout, r_noexec
+        assert demo_old.is_file() and (store / "bin/demo").is_symlink()
+
+        # 3c. Executable shim WITHOUT `mise` binary still fails closed (blocks Fetch prune!).
+        (shims / "demo").chmod(0o755)
+        r_no_mise = run_rec(["--domain", "toolchain", "--json"], env, check=False)
+        assert r_no_mise.returncode == 1 and "deferred fetch sync" in r_no_mise.stdout, r_no_mise
+        assert demo_old.is_file() and (store / "bin/demo").is_symlink()
+
+        # 3d. Independent executable shim + live `mise which demo` lets Fetch retire old copy cleanly!
+        real_demo = home / ".local/share/mise/installs/demo/bin/demo"
+        real_demo.parent.mkdir(parents=True, exist_ok=True)
+        real_demo.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        real_demo.chmod(0o755)
+        (stubs / "mise").write_text(
+            "#!/bin/sh\n"
+            f'if [ "$1" = "which" ] && [ "$2" = "demo" ]; then echo "{real_demo}"; exit 0; fi\n'
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        (stubs / "mise").chmod(0o755)
+        r_ok = run_rec(["--domain", "toolchain", "--json"], env)
+        assert r_ok.returncode == 0, r_ok
+        assert not (store / "demo").exists() and not (store / "bin/demo").is_symlink()
+
+        # 4. Also verify rendered downloads.json.tmpl emits extra_paths for Zotero AND mise_replacements for migrated mise tools!
+        if shutil.which("chezmoi"):
+            rendered_dl = subprocess.check_output(
+                [
+                    "chezmoi",
+                    "--source",
+                    str(ROOT),
+                    "--no-tty",
+                    "--override-data",
+                    json.dumps({"machine": "workstation"}),
+                    "execute-template",
+                    "--file",
+                    str(ROOT / "private_dot_config/dotfiles/downloads.json.tmpl"),
+                ],
+                text=True,
+            )
+            dl_obj = json.loads(rendered_dl)
+            assert dl_obj["system_replacements"]["zotero"]["extra_paths"] == [
+                "/usr/share/applications/zotero.desktop"
+            ], dl_obj["system_replacements"]["zotero"]
+            assert dl_obj["mise_replacements"].get("agy") == "agy", dl_obj["mise_replacements"]
+            assert dl_obj["mise_replacements"].get("ripgrep") == "rg", dl_obj["mise_replacements"]
+
+
+def test_pr3_review_regressions() -> None:
+    """P0/P1 regressions: APT fetch-store symlink, nat-traversal transfer, malformed companion fail-closed, unsafe $HOME, and shadow symlink traversal."""
+    # 1. P0-3: APT probe symlink resolving back into ~/.local/opt/dotfiles is rejected.
+    with tempfile.TemporaryDirectory(prefix="dotfiles-p03-apt-") as tmp:
+        home = Path(tmp)
+        stubs = home / "stubs"
+        stubs.mkdir()
+        dpkg = stubs / "dpkg-query"
+        dpkg.write_text("#!/bin/sh\necho installed\n", encoding="utf-8")
+        dpkg.chmod(0o755)
+        env = {"HOME": str(home), "PATH": f"{stubs}:/usr/bin:/bin"}
+        fetch_zot = home / ".local/opt/dotfiles/zotero/current/zotero"
+        fetch_zot.parent.mkdir(parents=True)
+        fetch_zot.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fetch_zot.chmod(0o755)
+        fake_apt_bin = home / "usr/bin/zotero"
+        fake_apt_bin.parent.mkdir(parents=True)
+        fake_apt_bin.symlink_to(fetch_zot)
+        libexec = str(ROOT / "dot_local/libexec/dotfiles")
+        if libexec not in sys.path:
+            sys.path.insert(0, libexec)
+        from reconcile.handoff import verify_apt_replacement
+
+        ok_sym, reason_sym = verify_apt_replacement("zotero", fake_apt_bin, executable=True, env=env)
+        assert not ok_sym and "forbidden" in reason_sym, (ok_sym, reason_sym)
+
+        # Also reject extra_paths symlink pointing back into ~/.local/opt/dotfiles.
+        real_apt_bin = home / "usr/bin/zotero-real"
+        real_apt_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        real_apt_bin.chmod(0o755)
+        fetch_desktop = home / ".local/opt/dotfiles/zotero/current/zotero.desktop"
+        fetch_desktop.write_text("[Desktop Entry]\n", encoding="utf-8")
+        bad_desktop = home / "usr/share/applications/zotero.desktop"
+        bad_desktop.parent.mkdir(parents=True)
+        bad_desktop.symlink_to(fetch_desktop)
+        ok_extra, reason_extra = verify_apt_replacement(
+            "zotero", real_apt_bin, executable=True, extra_paths=(bad_desktop,), env=env
+        )
+        assert not ok_extra and "forbidden" in reason_extra, (ok_extra, reason_extra)
+
+        # Also reject APT font probe symlink resolving back into ~/.local/share/fonts/dotfiles.
+        old_font = home / ".local/share/fonts/dotfiles/inter/Inter.ttf"
+        old_font.parent.mkdir(parents=True)
+        old_font.write_bytes(b"TTF")
+        bad_font_probe = home / "usr/share/fonts/Inter.ttf"
+        bad_font_probe.parent.mkdir(parents=True)
+        bad_font_probe.symlink_to(old_font)
+        ok_font, reason_font = verify_apt_replacement("fonts-inter", bad_font_probe, executable=False, env=env)
+        assert not ok_font and "forbidden" in reason_font, (ok_font, reason_font)
+
+    # 2. P0-5 & P0-6: Companion owning service:nat-traversal@abc.service is never wildcard-stopped/deleted,
+    #    and malformed companion ID (`Bad-ID`) fails closed in user-services BEFORE deleting wg.service!
+    with tempfile.TemporaryDirectory(prefix="dotfiles-p05-p06-") as tmp:
+        home = Path(tmp)
+        stub_bin = home / "stubs"
+        stub_bin.mkdir()
+        sc_log = home / "systemctl.log"
+        (stub_bin / "systemctl").write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{sc_log}"\n'
+            'if [ "$1" = "--user" ] && [ "$2" = "show-environment" ]; then exit 0; fi\n'
+            'if [ "$1" = "--user" ] && [ "$2" = "list-units" ]; then\n'
+            '  echo "nat-traversal@abc.service loaded active running CompanionNAT"\n'
+            '  echo "nat-traversal@old.service loaded active running LegacyNAT"\n'
+            '  echo "wg.service loaded active running WG"\n'
+            '  exit 0\n'
+            'fi\n'
+            'if [ "$1" = "--user" ] && [ "$2" = "is-active" ]; then exit 0; fi\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        (stub_bin / "systemctl").chmod(0o755)
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "PATH": f"{stub_bin}:/usr/bin:/bin",
+        }
+        unit_dir = home / ".config/systemd/user"
+        wants_dir = unit_dir / "default.target.wants"
+        wants_dir.mkdir(parents=True)
+        nat_tmpl = unit_dir / "nat-traversal@.service"
+        nat_notify = unit_dir / "nat-traversal-notify@.service"
+        nat_tmpl.write_text("[Unit]\n", encoding="utf-8")
+        nat_notify.write_text("[Unit]\n", encoding="utf-8")
+        nat_abc = wants_dir / "nat-traversal@abc.service"
+        nat_abc.symlink_to("../nat-traversal@.service")
+        nat_old = wants_dir / "nat-traversal@old.service"
+        nat_old.symlink_to("../nat-traversal@.service")
+        wg_unit = unit_dir / "wg.service"
+        wg_unit.write_text("[Unit]\n", encoding="utf-8")
+        wg_want = wants_dir / "wg.service"
+        wg_want.symlink_to("../wg.service")
+
+        state_file = home / ".local/state/dotfiles/reconcile-state.json"
+        state_file.parent.mkdir(parents=True)
+        seed_state = {
+            "schema_version": 1,
+            "domains": {
+                "user-services": {
+                    "status": "ok",
+                    "summary": "up to date",
+                    "state": {
+                        "tunnels": [],
+                        "vpns": [],
+                        "wg": True,
+                        "alma": False,
+                        "digests": {},
+                        "items": {"wg": {"status": "ok"}},
+                    },
+                }
+            },
+        }
+        state_file.write_text(json.dumps(seed_state), encoding="utf-8")
+
+        # P0-6: Malformed companion ID (`Bad-ID`) fails closed in user-services BEFORE stopping/deleting wg.service!
+        cfg = home / ".config/dotfiles/reconcile.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "host",
+                    "bundles": ["core"],
+                    "wg": False,
+                    "companions": [{"id": "Bad-ID", "owns": ["service:wg.service"]}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_bad = run_rec(["--domain", "user-services", "--config", str(cfg), "--json"], env=env, check=False)
+        assert res_bad.returncode == 1, res_bad
+        p_bad = json.loads(res_bad.stdout)
+        assert p_bad["domains"]["user-services"]["reason"] == "invalid_companion_config", p_bad
+        saved_bad = json.loads(state_file.read_text(encoding="utf-8"))["domains"]["user-services"]
+        assert saved_bad["status"] == "error" and saved_bad["reason"] == "invalid_companion_config", saved_bad
+        assert saved_bad["state"]["wg"] is True, saved_bad
+        assert not sc_log.exists(), f"malformed companion must fail closed before systemctl: {sc_log.read_text()}"
+        assert wg_unit.is_file() and wg_want.is_symlink()
+
+        # P0-5: Companion owning service:nat-traversal@abc.service + service:wg.service stops ONLY
+        #       unowned nat-traversal@old.service (never wildcard nat-traversal@*) and preserves templates + abc!
+        cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "host",
+                    "bundles": ["core"],
+                    "wg": False,
+                    "companions": [
+                        {
+                            "id": "nat-comp",
+                            "owns": ["service:nat-traversal@abc.service", "service:wg.service"],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_nat = run_rec(["--domain", "user-services", "--config", str(cfg), "--json"], env=env)
+        assert res_nat.returncode == 0, res_nat
+        sc_lines = sc_log.read_text(encoding="utf-8").splitlines()
+        assert not any(
+            ("stop " in line or "reset-failed " in line) and "nat-traversal@*" in line for line in sc_lines
+        ), sc_lines
+        assert not any("nat-traversal@abc.service" in line for line in sc_lines), sc_lines
+        assert any("stop nat-traversal@old.service" in line for line in sc_lines), sc_lines
+        assert not nat_old.exists() and not nat_old.is_symlink()
+        assert nat_abc.is_symlink() and nat_tmpl.is_file() and nat_notify.is_file()
+        assert wg_unit.is_file() and wg_want.is_symlink()
+
+    # 3. P1-2: 0777 or symlinked $HOME fails closed as unsafe_companion_path.
+    with tempfile.TemporaryDirectory(prefix="dotfiles-p12-home-") as tmp:
+        base = Path(tmp)
+        real_home = base / "real-home"
+        real_home.mkdir(mode=0o755)
+        real_home.chmod(0o755)
+        reconcile_d = _make_safe_reconcile_d(real_home)
+        comp = reconcile_d / "demo-comp"
+        comp.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        comp.chmod(0o755)
+
+        cfg = base / "reconcile.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "host",
+                    "bundles": ["core"],
+                    "companions": [{"id": "demo-comp", "owns": []}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        # 3a. World-writable $HOME (0o777) -> unsafe_companion_path
+        real_home.chmod(0o777)
+        env_777 = {
+            "HOME": str(real_home),
+            "XDG_CONFIG_HOME": str(base / "cfg"),
+            "XDG_STATE_HOME": str(base / "state"),
+            "XDG_DATA_HOME": str(base / "data"),
+            "PATH": "/usr/bin:/bin",
+        }
+        r_777 = run_rec(["--domain", "companions", "--config", str(cfg), "--json"], env=env_777, check=False)
+        assert r_777.returncode == 1, r_777
+        p_777 = json.loads(r_777.stdout)
+        assert p_777["domains"]["companion:demo-comp"]["reason"] == "unsafe_companion_path", p_777
+        real_home.chmod(0o755)
+
+        # 3b. Symlinked $HOME -> unsafe_companion_path
+        sym_home = base / "sym-home"
+        sym_home.symlink_to(real_home)
+        env_sym = {**env_777, "HOME": str(sym_home)}
+        r_sym = run_rec(["--domain", "companions", "--config", str(cfg), "--json"], env=env_sym, check=False)
+        assert r_sym.returncode == 1, r_sym
+        p_sym = json.loads(r_sym.stdout)
+        assert p_sym["domains"]["companion:demo-comp"]["reason"] == "unsafe_companion_path", p_sym
+
+    # 4. P1-5: `../../manual/agy` shadow symlink is preserved (not deleted by _cleanup_shadow_fetch_bins).
+    with tempfile.TemporaryDirectory(prefix="dotfiles-p15-shadow-") as tmp:
+        home = Path(tmp)
+        manual_dir = home / ".local/opt/manual"
+        manual_dir.mkdir(parents=True)
+        (manual_dir / "agy").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (manual_dir / "agy").chmod(0o755)
+        fetch_bin = home / ".local/opt/dotfiles/bin"
+        fetch_bin.mkdir(parents=True)
+        traversal_link = fetch_bin / "agy"
+        traversal_link.symlink_to("../../manual/agy")
+        shims = home / ".local/share/mise/shims"
+        shims.mkdir(parents=True)
+        (shims / "agy").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (shims / "agy").chmod(0o755)
+        cfg = home / ".config/dotfiles/reconcile.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "machine": "host",
+                    "bundles": ["core"],
+                    "selection": {"packages": [], "mise": [], "downloads": []},
+                    "mise_bins": {"agy": "agy"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            "HOME": str(home),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "PATH": "/usr/bin:/bin",
+        }
+        # Also verify `../manual/agy` and `../old/../selected/current/agy` are preserved (even with live mise).
+        (home / ".local/opt/dotfiles/manual").mkdir(parents=True)
+        (home / ".local/opt/dotfiles/manual/agy").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (home / ".local/opt/dotfiles/selected/current").mkdir(parents=True)
+        (home / ".local/opt/dotfiles/selected/current/agy").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        real_agy = home / ".local/share/mise/installs/agy/bin/agy"
+        real_agy.parent.mkdir(parents=True)
+        real_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        real_agy.chmod(0o755)
+        mise_stub_dir = home / "mise-stubs"
+        mise_stub_dir.mkdir()
+        (mise_stub_dir / "mise").write_text(
+            f'#!/bin/sh\nif [ "$1" = "which" ] && [ "$2" = "agy" ]; then echo "{real_agy}"; exit 0; fi\nexit 1\n',
+            encoding="utf-8",
+        )
+        (mise_stub_dir / "mise").chmod(0o755)
+        env_mise = {**env, "PATH": f"{mise_stub_dir}:/usr/bin:/bin"}
+        for bad_target in ("../../manual/agy", "../manual/agy", "../old/../selected/current/agy"):
+            traversal_link.unlink()
+            traversal_link.symlink_to(bad_target)
+            r_p15 = run_rec(["--domain", "toolchain", "--config", str(cfg), "--json"], env=env_mise)
+            assert r_p15.returncode == 0, r_p15
+            assert traversal_link.is_symlink() and os.readlink(traversal_link) == bad_target, (
+                f"shadow cleanup must never unlink non-fetch/escaping symlink {bad_target}"
+            )
+
+        # P0-6: Leading whitespace in companion `owns` entry fails closed!
+        from reconcile.handoff import parse_companion_ownership
+
+        _ow, ws_errs = parse_companion_ownership([{"id": "net", "owns": [" service:wg.service"]}])
+        assert ws_errs, "leading whitespace in companion owns must fail validation"
+
+
+def test_handoff_module_direct_contracts() -> None:
+    """Directly verify handoff.py dataclasses, intent enum, and helper edge cases."""
+    libexec = str(ROOT / "dot_local/libexec/dotfiles")
+    if libexec not in sys.path:
+        sys.path.insert(0, libexec)
+    from reconcile.handoff import (
+        HandoffDecision,
+        RemovalIntent,
+        evaluate_service_handoff,
+        verify_apt_replacement,
+        verify_independent_replacement,
+    )
+    from reconcile.system import INITRAMFS_PREFIXES
+
+    assert INITRAMFS_PREFIXES == (
+        "/etc/udev/rules.d/",
+        "/etc/modprobe.d/",
+        "/etc/dracut.conf.d/",
+        "/etc/initramfs-tools/",
+    )
+
+    # evaluate_service_handoff covers Transfer, Deselect, and Not-Retirable explicitly.
+    d_transfer = evaluate_service_handoff(
+        "wg.service", selected=False, previously_managed=True, companion_owner="example-net"
+    )
+    assert d_transfer == HandoffDecision(
+        allowed=False,
+        intent=RemovalIntent.TRANSFER,
+        reason="companion_owned",
+        detail="example-net",
+    )
+    d_deselect = evaluate_service_handoff(
+        "wg.service", selected=False, previously_managed=True, companion_owner=None
+    )
+    assert d_deselect == HandoffDecision(
+        allowed=True,
+        intent=RemovalIntent.DESELECT,
+        reason="deselected",
+    )
+    d_keep = evaluate_service_handoff(
+        "wg.service", selected=False, previously_managed=False, companion_owner=None
+    )
+    assert d_keep == HandoffDecision(
+        allowed=False,
+        intent=RemovalIntent.DESELECT,
+        reason="not_retirable",
+    )
+    d_active = evaluate_service_handoff(
+        "wg.service", selected=True, previously_managed=True, companion_owner=None
+    )
+    assert d_active == HandoffDecision(
+        allowed=False,
+        intent=RemovalIntent.DESELECT,
+        reason="not_retirable",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="dotfiles-handoff-unit-") as tmp:
+        root = Path(tmp)
+        forbidden = root / "old-root"
+        allowed = forbidden / "envs/mise"
+        shims = root / "shims"
+        other = root / "other"
+        for d in (forbidden / "bin", allowed / "bin", shims, other):
+            d.mkdir(parents=True)
+        old_bin = forbidden / "bin/tool"
+        old_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        old_bin.chmod(0o755)
+        mise_bin = allowed / "bin/mise"
+        mise_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        mise_bin.chmod(0o755)
+        ext_bin = other / "tool"
+        ext_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        ext_bin.chmod(0o755)
+
+        # Link inside forbidden root pointing to external bin is rejected (parent under forbidden).
+        link_in_old = forbidden / "bin/link-out"
+        link_in_old.symlink_to(ext_bin)
+        assert not verify_independent_replacement(link_in_old, (forbidden,))
+
+        # Shim pointing into forbidden/envs/mise is rejected without allowed_roots, accepted with allowed_roots.
+        shim = shims / "tool"
+        shim.symlink_to(mise_bin)
+        assert not verify_independent_replacement(shim, (forbidden,))
+        assert verify_independent_replacement(shim, (forbidden,), allowed_roots=(allowed,))
+
+        # verify_apt_replacement checks probe, executable bit, extra_paths, and dpkg-query status.
+        stubs = root / "stubs"
+        stubs.mkdir()
+        dpkg = stubs / "dpkg-query"
+        dpkg.write_text("#!/bin/sh\necho installed\n", encoding="utf-8")
+        dpkg.chmod(0o755)
+        env = {"PATH": f"{stubs}:/usr/bin:/bin"}
+        extra = root / "app.desktop"
+        ok_missing_extra, _ = verify_apt_replacement("zotero", ext_bin, executable=True, extra_paths=(extra,), env=env)
+        assert not ok_missing_extra
+        extra.write_text("[Desktop Entry]\n", encoding="utf-8")
+        ok_all, reason = verify_apt_replacement("zotero", ext_bin, executable=True, extra_paths=(extra,), env=env)
+        assert ok_all and reason == "installed"
+        ext_bin.chmod(0o644)
+        ok_noexec, _ = verify_apt_replacement("zotero", ext_bin, executable=True, extra_paths=(extra,), env=env)
+        assert not ok_noexec
+
+
 def main() -> int:
     test_trigger_scoping_and_reentrancy()
     test_skills_zotero_cli_sync_and_cli_subcommand()
@@ -3483,7 +4426,11 @@ def main() -> int:
     test_chezmoi_after_reconcile_hook_guards()
     test_secrets_hardening_and_sync_keyless()
     test_user_services_ssh_config_zero_byte_and_xdg_override()
-    print("ok       dotfiles-reconcile: trigger scoping, fail-closed guards, skills -I, pnpm, shadow cleanup, WG/secrets, R1-R3 regressions, first-boot matrix, lock hardening, and single-pass verify pass")
+    test_companion_boundary_and_service_transfer()
+    test_handoff_apt_consumer_continuity_and_independent_shims()
+    test_handoff_module_direct_contracts()
+    test_pr3_review_regressions()
+    print("ok       dotfiles-reconcile: trigger scoping, fail-closed guards, skills -I, pnpm, shadow cleanup, WG/secrets, R1-R3 regressions, first-boot matrix, lock hardening, companions/handoff, and single-pass verify pass")
     return 0
 
 

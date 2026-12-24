@@ -715,13 +715,33 @@ pub fn is_prune_path_allowed(path: &str, allowed_prefixes: &[String]) -> bool {
     })
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedManifest {
+    pub entries: Vec<String>,
+    pub logind_sha256: Option<String>,
+    pub initramfs_sha256: Option<String>,
+}
+
+pub fn parse_manifest(contents: &str) -> ParsedManifest {
+    let mut out = ParsedManifest::default();
+    for raw in contents.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("# logind-sha256:") {
+            let val = rest.trim();
+            out.logind_sha256 = (!val.is_empty()).then(|| val.to_string());
+        } else if let Some(rest) = line.strip_prefix("# initramfs-sha256:") {
+            let val = rest.trim();
+            out.initramfs_sha256 = (!val.is_empty()).then(|| val.to_string());
+        } else if !line.is_empty() && !line.starts_with('#') {
+            out.entries.push(line.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 pub fn parse_manifest_entries(contents: &str) -> Vec<String> {
-    contents
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(ToString::to_string)
-        .collect()
+    parse_manifest(contents).entries
 }
 
 pub fn compute_logind_manifest_sha256(entries: &[(&str, &[u8])]) -> Option<String> {
@@ -738,17 +758,87 @@ pub fn compute_logind_manifest_sha256(entries: &[(&str, &[u8])]) -> Option<Strin
     Some(sha256_hex(joined.join(",").as_bytes()))
 }
 
+pub fn compute_logind_sha256(
+    merged: &BTreeMap<String, (PathBuf, u32)>,
+) -> Result<Option<String>, String> {
+    let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+    for (dst, (src, _)) in merged {
+        if dst.starts_with("/etc/systemd/logind.conf.d/") {
+            let bytes = fs::read(src).map_err(|err| {
+                format!(
+                    "failed to read system source file {} (for {dst}): {err}",
+                    src.display()
+                )
+            })?;
+            blobs.push((dst.clone(), bytes));
+        }
+    }
+    let refs: Vec<(&str, &[u8])> = blobs
+        .iter()
+        .map(|(dst, bytes)| (dst.as_str(), bytes.as_slice()))
+        .collect();
+    Ok(compute_logind_manifest_sha256(&refs))
+}
+
+pub fn compute_initramfs_manifest_sha256(entries: &[(&str, &[u8])]) -> Option<String> {
+    let mut parts: Vec<(&str, String)> = entries
+        .iter()
+        .filter(|(dst, _)| path_triggers_initramfs(dst))
+        .map(|(dst, bytes)| (*dst, format!("{dst}={}", sha256_hex(bytes))))
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    parts.sort_by(|a, b| a.0.cmp(b.0));
+    let joined: Vec<String> = parts.into_iter().map(|(_, s)| s).collect();
+    Some(sha256_hex(joined.join(",").as_bytes()))
+}
+
+pub fn compute_initramfs_sha256(
+    merged: &BTreeMap<String, (PathBuf, u32)>,
+) -> Result<Option<String>, String> {
+    let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+    for (dst, (src, _)) in merged {
+        if path_triggers_initramfs(dst) {
+            let bytes = fs::read(src).map_err(|err| {
+                format!(
+                    "failed to read system source file {} (for {dst}): {err}",
+                    src.display()
+                )
+            })?;
+            blobs.push((dst.clone(), bytes));
+        }
+    }
+    let refs: Vec<(&str, &[u8])> = blobs
+        .iter()
+        .map(|(dst, bytes)| (dst.as_str(), bytes.as_slice()))
+        .collect();
+    Ok(compute_initramfs_manifest_sha256(&refs))
+}
+
+pub fn format_expected_manifest_with_digests(
+    desired_paths: &[String],
+    logind_sha256: Option<&str>,
+    initramfs_sha256: Option<&str>,
+) -> String {
+    let mut lines = Vec::with_capacity(desired_paths.len() + 3);
+    lines.push("# Managed by dotfiles (chezmoi system/)".to_string());
+    if let Some(hex) = logind_sha256.filter(|s| !s.is_empty()) {
+        lines.push(format!("# logind-sha256: {hex}"));
+    }
+    if let Some(hex) = initramfs_sha256.filter(|s| !s.is_empty()) {
+        lines.push(format!("# initramfs-sha256: {hex}"));
+    }
+    lines.extend(desired_paths.iter().cloned());
+    format!("{}\n", lines.join("\n"))
+}
+
+#[cfg(test)]
 pub fn format_expected_manifest_with_logind(
     desired_paths: &[String],
     logind_sha256: Option<&str>,
 ) -> String {
-    let mut lines = Vec::with_capacity(desired_paths.len() + 2);
-    lines.push("# Managed by dotfiles (chezmoi system/)".to_string());
-    if let Some(hex) = logind_sha256 {
-        lines.push(format!("# logind-sha256: {hex}"));
-    }
-    lines.extend(desired_paths.iter().cloned());
-    format!("{}\n", lines.join("\n"))
+    format_expected_manifest_with_digests(desired_paths, logind_sha256, None)
 }
 
 #[cfg(test)]
@@ -759,6 +849,7 @@ pub fn format_expected_manifest(desired_paths: &[String]) -> String {
 pub fn path_triggers_initramfs(path: &str) -> bool {
     path.starts_with("/etc/udev/rules.d/")
         || path.starts_with("/etc/modprobe.d/")
+        || path.starts_with("/etc/initramfs-tools/")
         || path.starts_with("/etc/dracut.conf.d/")
 }
 
@@ -806,6 +897,9 @@ fn walk_system_root(root: &Path, cur: &Path, out: &mut BTreeMap<String, (PathBuf
         let Ok(meta) = entry.metadata() else {
             continue;
         };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         if meta.is_dir() {
             if entry.file_name() == "__pycache__" {
                 continue;
@@ -1092,7 +1186,22 @@ pub fn check_reconcile_with_xdg(
     }
 }
 
+fn resolve_system_target(root_prefix: Option<&Path>, dst: &str) -> PathBuf {
+    match root_prefix {
+        Some(prefix) => prefix.join(dst.trim_start_matches('/')),
+        None => PathBuf::from(dst),
+    }
+}
+
 fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemCheck {
+    check_system_with_root(chezmoi, data, None)
+}
+
+fn check_system_with_root(
+    chezmoi: &ChezmoiCheck,
+    data: Option<&ChezmoiData>,
+    root_prefix: Option<&Path>,
+) -> SystemCheck {
     let default_policy = SystemPolicy::default();
     let policy = data.map(|d| &d.system_policy).unwrap_or(&default_policy);
     let manifest_path = if policy.manifest_path.is_empty() {
@@ -1144,33 +1253,48 @@ fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemChe
 
     let desired_paths: Vec<String> = merged.keys().cloned().collect();
     let desired_set: BTreeSet<String> = desired_paths.iter().cloned().collect();
-    let logind_blobs: Vec<(String, Vec<u8>)> = merged
-        .iter()
-        .filter(|(dst, _)| dst.starts_with("/etc/systemd/logind.conf.d/"))
-        .filter_map(|(dst, (src, _))| fs::read(src).ok().map(|bytes| (dst.clone(), bytes)))
-        .collect();
-    let logind_refs: Vec<(&str, &[u8])> = logind_blobs
-        .iter()
-        .map(|(dst, bytes)| (dst.as_str(), bytes.as_slice()))
-        .collect();
-    let logind_sha = compute_logind_manifest_sha256(&logind_refs);
-    let expected_manifest =
-        format_expected_manifest_with_logind(&desired_paths, logind_sha.as_deref());
+    let mut source_read_errors = Vec::new();
+    let expected_logind = match compute_logind_sha256(&merged) {
+        Ok(digest) => Some(digest),
+        Err(err) => {
+            source_read_errors.push(err);
+            None
+        }
+    };
+    let expected_initramfs = match compute_initramfs_sha256(&merged) {
+        Ok(digest) => Some(digest),
+        Err(err) => {
+            source_read_errors.push(err);
+            None
+        }
+    };
+    let expected_manifest = match (&expected_logind, &expected_initramfs) {
+        (Some(logind), Some(initramfs)) => Some(format_expected_manifest_with_digests(
+            &desired_paths,
+            logind.as_deref(),
+            initramfs.as_deref(),
+        )),
+        _ => None,
+    };
 
-    let (manifest_needs_update, manifest_entries) =
+    let (manifest_needs_update, parsed_manifest) =
         match (fs::metadata(&manifest_path), fs::read_to_string(&manifest_path)) {
             (Ok(meta), Ok(cur)) if meta.is_file() => {
-                let needs =
-                    cur != expected_manifest || (meta.permissions().mode() & 0o777) != 0o644;
-                (needs, parse_manifest_entries(&cur))
+                let needs = expected_manifest
+                    .as_deref()
+                    .is_some_and(|exp| cur != exp)
+                    || (meta.permissions().mode() & 0o777) != 0o644;
+                (needs, parse_manifest(&cur))
             }
-            _ => (true, Vec::new()),
+            _ => (expected_manifest.is_some(), ParsedManifest::default()),
         };
+    let manifest_entries = parsed_manifest.entries;
+    let cur_initramfs_sha = parsed_manifest.initramfs_sha256;
 
     let mut drifted_files = Vec::new();
     for (dst, (src, expected_mode)) in &merged {
-        let dst_path = Path::new(dst);
-        let matches = match (fs::metadata(dst_path), fs::read(dst_path), fs::read(src)) {
+        let dst_path = resolve_system_target(root_prefix, dst);
+        let matches = match (fs::metadata(&dst_path), fs::read(&dst_path), fs::read(src)) {
             (Ok(meta), Ok(dst_bytes), Ok(src_bytes)) => {
                 (meta.permissions().mode() & 0o777) == *expected_mode && dst_bytes == src_bytes
             }
@@ -1185,9 +1309,11 @@ fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemChe
             .iter()
             .any(|p| p == "/usr/share/dotfiles/openconnect-keepalive.c")
     {
-        let so_path = Path::new("/usr/lib/dotfiles/libopenconnect-keepalive.so");
-        let src_path = Path::new("/usr/share/dotfiles/openconnect-keepalive.c");
-        let so_stale = match (fs::metadata(so_path), fs::metadata(src_path)) {
+        let so_path =
+            resolve_system_target(root_prefix, "/usr/lib/dotfiles/libopenconnect-keepalive.so");
+        let src_path =
+            resolve_system_target(root_prefix, "/usr/share/dotfiles/openconnect-keepalive.c");
+        let so_stale = match (fs::metadata(&so_path), fs::metadata(&src_path)) {
             (Ok(so_m), Ok(src_m)) => match (so_m.modified(), src_m.modified()) {
                 (Ok(so_t), Ok(src_t)) => so_t < src_t,
                 _ => false,
@@ -1215,7 +1341,10 @@ fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemChe
     if let Some(d) = data {
         for pkg in &selected_system_packages {
             if let Some(spec) = d.system_packages.get(pkg) {
-                let present = spec.probe.iter().any(|p| Path::new(p).exists());
+                let present = spec
+                    .probe
+                    .iter()
+                    .any(|p| resolve_system_target(root_prefix, p).exists());
                 if !present {
                     missing_packages.push(pkg.clone());
                 }
@@ -1224,7 +1353,8 @@ fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemChe
     }
 
     let prune_files = plan_prune_paths(&desired_set, &manifest_entries, policy, |p| {
-        fs::symlink_metadata(p).is_ok_and(|m| !m.is_dir())
+        let target = resolve_system_target(root_prefix, p);
+        fs::symlink_metadata(&target).is_ok_and(|m| !m.is_dir())
     });
     let stale_sbin_files: Vec<String> = prune_files
         .iter()
@@ -1237,12 +1367,16 @@ fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemChe
         .cloned()
         .collect();
 
-    let needs_initramfs = drifted_files
+    let initramfs_file_change = drifted_files
         .iter()
         .chain(prune_files.iter())
         .any(|p| path_triggers_initramfs(p));
+    let initramfs_digest_mismatch = expected_initramfs
+        .as_ref()
+        .is_some_and(|exp| cur_initramfs_sha.as_deref() != exp.as_deref());
+    let needs_initramfs = initramfs_file_change || initramfs_digest_mismatch;
 
-    let mut issues = Vec::new();
+    let mut issues = source_read_errors.clone();
     if !drifted_files.is_empty() {
         issues.push(format!(
             "{} system/ file(s) differ from / (run `dotfiles sync`): {}",
@@ -1273,8 +1407,18 @@ fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemChe
             "managed system manifest needs update: {manifest_path} (run `dotfiles sync`)"
         ));
     }
+    if needs_initramfs && !initramfs_file_change {
+        issues.push("initramfs rebuild pending (run `dotfiles sync`)".to_string());
+    }
 
-    let status = if issues.is_empty() { "ok" } else { "warn" }.to_string();
+    let status = if !source_read_errors.is_empty() {
+        "error"
+    } else if issues.is_empty() {
+        "ok"
+    } else {
+        "warn"
+    }
+    .to_string();
     SystemCheck {
         status,
         skipped: false,
@@ -2158,6 +2302,9 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
         if !sys.prune_files.is_empty() {
             parts.push(u.yellow(&format!("{} obsolete", sys.prune_files.len())));
         }
+        if sys.needs_initramfs {
+            parts.push(u.yellow("initramfs pending"));
+        }
         parts.join(&sep)
     };
     u.print_status_row(&sys.status, "system", &sys_summary);
@@ -2527,7 +2674,11 @@ mod tests {
         assert_eq!(domain_display_name("skills"), "Agent skills");
         assert_eq!(domain_display_name("integrations"), "App integrations");
         assert_eq!(domain_display_name("user-services"), "User services");
-        assert_eq!(domain_display_name("companion:demo"), "companion:demo");
+        assert_eq!(domain_display_name("companion:demo"), "Companion (demo)");
+        assert_eq!(
+            domain_display_name("companion:example-net"),
+            "Companion (example-net)"
+        );
     }
 
     #[test]
@@ -2785,6 +2936,413 @@ mod tests {
             vec!["/etc/systemd/logind.conf.d/10-dotfiles-lid.conf".to_string()]
         );
         assert!(!super::format_expected_manifest(&["/etc/foo".to_string()]).contains("logind-sha256"));
+    }
+
+    #[test]
+    fn format_expected_manifest_with_digests_and_initramfs_sha_match_contract() {
+        assert!(super::path_triggers_initramfs("/etc/udev/rules.d/99-test.rules"));
+        assert!(super::path_triggers_initramfs("/etc/modprobe.d/nvidia-pm.conf"));
+        assert!(super::path_triggers_initramfs("/etc/initramfs-tools/conf.d/resume"));
+        assert!(super::path_triggers_initramfs("/etc/dracut.conf.d/custom.conf"));
+        assert!(!super::path_triggers_initramfs("/etc/systemd/logind.conf.d/10-lid.conf"));
+
+        let desired = vec![
+            "/etc/initramfs-tools/conf.d/resume".to_string(),
+            "/etc/modprobe.d/nvidia-pm.conf".to_string(),
+            "/etc/systemd/logind.conf.d/10-lid.conf".to_string(),
+        ];
+        let with_both = super::format_expected_manifest_with_digests(
+            &desired,
+            Some("aaa111"),
+            Some("bbb222"),
+        );
+        assert_eq!(
+            with_both,
+            concat!(
+                "# Managed by dotfiles (chezmoi system/)\n",
+                "# logind-sha256: aaa111\n",
+                "# initramfs-sha256: bbb222\n",
+                "/etc/initramfs-tools/conf.d/resume\n",
+                "/etc/modprobe.d/nvidia-pm.conf\n",
+                "/etc/systemd/logind.conf.d/10-lid.conf\n",
+            )
+        );
+        let parsed = super::parse_manifest(&with_both);
+        assert_eq!(parsed.logind_sha256.as_deref(), Some("aaa111"));
+        assert_eq!(parsed.initramfs_sha256.as_deref(), Some("bbb222"));
+        assert_eq!(parsed.entries, desired);
+
+        // Empty digest strings must be omitted identically to None.
+        let empty_digests = super::format_expected_manifest_with_digests(
+            &["/etc/foo".to_string()],
+            Some(""),
+            Some(""),
+        );
+        assert_eq!(
+            empty_digests,
+            "# Managed by dotfiles (chezmoi system/)\n/etc/foo\n"
+        );
+
+        let initramfs_only = super::format_expected_manifest_with_digests(
+            &["/etc/modprobe.d/nvidia-pm.conf".to_string()],
+            None,
+            Some("ccc333"),
+        );
+        assert_eq!(
+            initramfs_only,
+            concat!(
+                "# Managed by dotfiles (chezmoi system/)\n",
+                "# initramfs-sha256: ccc333\n",
+                "/etc/modprobe.d/nvidia-pm.conf\n",
+            )
+        );
+
+        // Verify compute_initramfs_sha256 sorts by dst and joins with "," before hashing.
+        let base = std::env::temp_dir().join(format!(
+            "dotfiles-initramfs-sha-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let f_modprobe = base.join("nvidia.conf");
+        let f_initramfs = base.join("resume");
+        let f_other = base.join("sysctl.conf");
+        fs::write(&f_modprobe, b"options nvidia NVreg=1\n").unwrap();
+        fs::write(&f_initramfs, b"RESUME=none\n").unwrap();
+        fs::write(&f_other, b"vm.swappiness=10\n").unwrap();
+
+        let mut merged = BTreeMap::new();
+        merged.insert("/etc/modprobe.d/nvidia.conf".to_string(), (f_modprobe, 0o644));
+        merged.insert(
+            "/etc/initramfs-tools/conf.d/resume".to_string(),
+            (f_initramfs, 0o644),
+        );
+        merged.insert("/etc/sysctl.d/99-swap.conf".to_string(), (f_other, 0o644));
+
+        let expected = super::sha256_hex(
+            format!(
+                "/etc/initramfs-tools/conf.d/resume={},/etc/modprobe.d/nvidia.conf={}",
+                super::sha256_hex(b"RESUME=none\n"),
+                super::sha256_hex(b"options nvidia NVreg=1\n"),
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            super::compute_initramfs_sha256(&merged)
+                .expect("compute initramfs digest")
+                .as_deref(),
+            Some(expected.as_str())
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compute_manifest_digests_propagate_source_read_errors() {
+        let base = std::env::temp_dir().join(format!(
+            "dotfiles-digest-read-err-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let good_initramfs = base.join("good-initramfs.conf");
+        let missing_initramfs = base.join("missing-initramfs.conf");
+        fs::write(&good_initramfs, b"options nvidia NVreg=1\n").unwrap();
+
+        let mut merged_initramfs = BTreeMap::new();
+        merged_initramfs.insert(
+            "/etc/modprobe.d/01-good.conf".to_string(),
+            (good_initramfs, 0o644),
+        );
+        merged_initramfs.insert(
+            "/etc/modprobe.d/02-missing.conf".to_string(),
+            (missing_initramfs, 0o644),
+        );
+        let initramfs_err = super::compute_initramfs_sha256(&merged_initramfs)
+            .expect_err("missing initramfs source file must return Err, not partial hash");
+        assert!(initramfs_err.contains("/etc/modprobe.d/02-missing.conf"), "{initramfs_err}");
+
+        let good_logind = base.join("good-logind.conf");
+        let missing_logind = base.join("missing-logind.conf");
+        fs::write(&good_logind, b"[Login]\nHandleLidSwitch=ignore\n").unwrap();
+
+        let mut merged_logind = BTreeMap::new();
+        merged_logind.insert(
+            "/etc/systemd/logind.conf.d/10-good.conf".to_string(),
+            (good_logind, 0o644),
+        );
+        merged_logind.insert(
+            "/etc/systemd/logind.conf.d/20-missing.conf".to_string(),
+            (missing_logind, 0o644),
+        );
+        let logind_err = super::compute_logind_sha256(&merged_logind)
+            .expect_err("missing logind source file must return Err, not partial hash");
+        assert!(
+            logind_err.contains("/etc/systemd/logind.conf.d/20-missing.conf"),
+            "{logind_err}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn walk_system_root_skips_symlinks_for_manifest_parity() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let base = std::env::temp_dir().join(format!(
+            "dotfiles-walk-symlinks-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_root = base.join("src");
+        let fake_root = base.join("root");
+        let manifest_path = base.join("managed-system-files");
+        let outside_file = base.join("outside.conf");
+        let outside_dir = base.join("outside-dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(&outside_file, "options secret=1\n").unwrap();
+        fs::write(outside_dir.join("99-linked.conf"), "options linked=1\n").unwrap();
+
+        let real_rel = "etc/modprobe.d/nvidia-pm.conf";
+        let real_body = "options nvidia NVreg_DynamicPowerManagement=0x02\n";
+        let real_src = src_root.join("system/laptop").join(real_rel);
+        fs::create_dir_all(real_src.parent().unwrap()).unwrap();
+        fs::write(&real_src, real_body).unwrap();
+        fs::set_permissions(&real_src, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Plant a valid file symlink, a dangling symlink, and a directory symlink inside system/.
+        symlink(&outside_file, src_root.join("system/laptop/etc/modprobe.d/zz-link.conf")).unwrap();
+        symlink(
+            base.join("does-not-exist"),
+            src_root.join("system/laptop/etc/modprobe.d/zz-dangling.conf"),
+        )
+        .unwrap();
+        symlink(&outside_dir, src_root.join("system/laptop/etc/dracut.conf.d")).unwrap();
+
+        // Walk must collect ONLY the real file, matching Python system.py skipping symlinks.
+        let mut walked = BTreeMap::new();
+        super::walk_system_root(
+            &src_root.join("system/laptop"),
+            &src_root.join("system/laptop"),
+            &mut walked,
+        );
+        let keys: Vec<&String> = walked.keys().collect();
+        assert_eq!(keys, vec!["/etc/modprobe.d/nvidia-pm.conf"]);
+
+        // Deploy the real file + matching manifest and confirm check_system reports clean ok.
+        let real_dst = fake_root.join(real_rel);
+        fs::create_dir_all(real_dst.parent().unwrap()).unwrap();
+        fs::write(&real_dst, real_body).unwrap();
+        fs::set_permissions(&real_dst, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let expected_sha = super::compute_initramfs_sha256(&walked)
+            .expect("compute digest")
+            .expect("initramfs sha");
+        let manifest = super::format_expected_manifest_with_digests(
+            &["/etc/modprobe.d/nvidia-pm.conf".to_string()],
+            None,
+            Some(&expected_sha),
+        );
+        fs::write(&manifest_path, manifest).unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut data = ChezmoiData::default();
+        data.system_policy.manifest_path = manifest_path.to_string_lossy().into_owned();
+        let chezmoi = ChezmoiCheck {
+            status: "ok".to_string(),
+            detail: None,
+            machine: Some("laptop".to_string()),
+            description: None,
+            theme: None,
+            bundles: vec!["core".to_string(), "laptop".to_string()],
+            sudo: true,
+            manage_system: true,
+            source_path: Some(src_root.to_string_lossy().into_owned()),
+            drifted_count: 0,
+            drifted: vec![],
+            nested_chezmoidata: vec![],
+        };
+        let res = super::check_system_with_root(&chezmoi, Some(&data), Some(&fake_root));
+        assert_eq!(res.status, "ok", "{res:?}");
+        assert_eq!(res.managed_files, 1);
+        assert!(res.drifted_files.is_empty());
+        assert!(!res.manifest_needs_update);
+        assert!(!res.needs_initramfs);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_system_detects_pending_initramfs_when_files_match() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "dotfiles-initramfs-pending-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src_root = base.join("src");
+        let fake_root = base.join("root");
+        let manifest_path = base.join("managed-system-files");
+
+        let modprobe_rel = "etc/modprobe.d/nvidia-pm.conf";
+        let initramfs_rel = "etc/initramfs-tools/conf.d/resume";
+        for (rel, body) in [
+            (modprobe_rel, "options nvidia NVreg_DynamicPowerManagement=0x02\n"),
+            (initramfs_rel, "RESUME=none\n"),
+        ] {
+            let src_file = src_root.join("system/laptop").join(rel);
+            fs::create_dir_all(src_file.parent().unwrap()).unwrap();
+            fs::write(&src_file, body).unwrap();
+            fs::set_permissions(&src_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+            let dst_file = fake_root.join(rel);
+            fs::create_dir_all(dst_file.parent().unwrap()).unwrap();
+            fs::write(&dst_file, body).unwrap();
+            fs::set_permissions(&dst_file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let desired = vec![
+            format!("/{initramfs_rel}"),
+            format!("/{modprobe_rel}"),
+        ];
+        let mut merged = BTreeMap::new();
+        merged.insert(
+            format!("/{initramfs_rel}"),
+            (src_root.join("system/laptop").join(initramfs_rel), 0o644),
+        );
+        merged.insert(
+            format!("/{modprobe_rel}"),
+            (src_root.join("system/laptop").join(modprobe_rel), 0o644),
+        );
+        let expected_sha = super::compute_initramfs_sha256(&merged)
+            .expect("compute initramfs digest")
+            .expect("initramfs digest");
+
+        let mut data = ChezmoiData::default();
+        data.system_policy.manifest_path = manifest_path.to_string_lossy().into_owned();
+        let chezmoi = ChezmoiCheck {
+            status: "ok".to_string(),
+            detail: None,
+            machine: Some("laptop".to_string()),
+            description: None,
+            theme: None,
+            bundles: vec!["core".to_string(), "laptop".to_string()],
+            sudo: true,
+            manage_system: true,
+            source_path: Some(src_root.to_string_lossy().into_owned()),
+            drifted_count: 0,
+            drifted: vec![],
+            nested_chezmoidata: vec![],
+        };
+
+        // 1. Exact matching manifest -> clean, no initramfs rebuild needed.
+        let clean_manifest = super::format_expected_manifest_with_digests(
+            &desired,
+            None,
+            Some(&expected_sha),
+        );
+        fs::write(&manifest_path, &clean_manifest).unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let ok_res = super::check_system_with_root(&chezmoi, Some(&data), Some(&fake_root));
+        assert_eq!(ok_res.status, "ok", "{ok_res:?}");
+        assert!(ok_res.drifted_files.is_empty());
+        assert!(ok_res.prune_files.is_empty());
+        assert!(!ok_res.manifest_needs_update);
+        assert!(!ok_res.needs_initramfs);
+        assert!(ok_res.issues.is_empty());
+
+        // 2. Pending marker (`# initramfs-sha256: pending`) while files match -> pending initramfs reported.
+        let pending_manifest =
+            super::format_expected_manifest_with_digests(&desired, None, Some("pending"));
+        fs::write(&manifest_path, &pending_manifest).unwrap();
+        let pending_res = super::check_system_with_root(&chezmoi, Some(&data), Some(&fake_root));
+        assert_eq!(pending_res.status, "warn", "{pending_res:?}");
+        assert!(pending_res.drifted_files.is_empty());
+        assert!(pending_res.prune_files.is_empty());
+        assert!(pending_res.manifest_needs_update);
+        assert!(pending_res.needs_initramfs);
+        assert!(pending_res.has_pending_changes());
+        assert!(
+            pending_res
+                .issues
+                .iter()
+                .any(|i| i.contains("initramfs rebuild pending")),
+            "{:?}",
+            pending_res.issues
+        );
+
+        // 3. Stale hash while files match -> pending initramfs reported.
+        let stale_manifest =
+            super::format_expected_manifest_with_digests(&desired, None, Some("deadbeef"));
+        fs::write(&manifest_path, &stale_manifest).unwrap();
+        let stale_res = super::check_system_with_root(&chezmoi, Some(&data), Some(&fake_root));
+        assert_eq!(stale_res.status, "warn", "{stale_res:?}");
+        assert!(stale_res.drifted_files.is_empty());
+        assert!(stale_res.needs_initramfs);
+        assert!(
+            stale_res
+                .issues
+                .iter()
+                .any(|i| i.contains("initramfs rebuild pending")),
+            "{:?}",
+            stale_res.issues
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn companion_domain_renders_cleanly_in_doctor_setup_and_footer() {
+        let base = std::env::temp_dir().join(format!(
+            "dotfiles-doctor-companion-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let xdg_state = base.join(".local/state");
+        let xdg_data = base.join(".local/share");
+        let state_file = xdg_state.join("dotfiles/reconcile-state.json");
+        fs::create_dir_all(state_file.parent().unwrap()).unwrap();
+        fs::write(
+            &state_file,
+            r#"{
+              "schema_version": 1,
+              "domains": {
+                "toolchain": {"status": "ok", "summary": "up to date"},
+                "companion:example-net": {
+                  "status": "deferred",
+                  "summary": "companion 'example-net' not installed",
+                  "reason": "companion_not_installed",
+                  "retry_hint": "Install companion 'example-net' and run `dotfiles sync`"
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let rec = super::check_reconcile_with_xdg(&base, &xdg_state, &xdg_data, &[], None);
+        assert_eq!(rec.status, "warn", "{rec:?}");
+        assert_eq!(rec.deferred_domains, vec!["companion:example-net".to_string()]);
+
+        let lines = super::collect_setup_detail_lines(&rec);
+        assert_eq!(lines.len(), 1, "raw fallback issue must be deduplicated: {lines:?}");
+        assert_eq!(lines[0].severity, "warn");
+        assert_eq!(
+            lines[0].text,
+            "Pending · Companion (example-net): companion 'example-net' not installed — Install companion 'example-net' and run `dotfiles sync`"
+        );
+        assert!(!lines[0].text.to_ascii_lowercase().contains("reconcil"));
+
+        let mut checks = clean_checks();
+        checks.reconcile = rec;
+        let hint = warning_footer_hint(&checks);
+        assert_eq!(
+            hint,
+            "Install companion 'example-net' and run `dotfiles sync`"
+        );
+        assert!(!hint.to_ascii_lowercase().contains("reconcil"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

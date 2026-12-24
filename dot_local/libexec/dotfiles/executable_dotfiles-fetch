@@ -53,6 +53,7 @@ from pathlib import Path, PurePosixPath
 
 sys.dont_write_bytecode = True
 from reconcile.fonts import font_sizes, fonts_intact  # noqa: E402
+from reconcile.handoff import verify_apt_replacement, verify_mise_replacement  # noqa: E402
 
 
 def _xdg_dir(var, fallback_rel):
@@ -888,20 +889,39 @@ def same_target(entry, target):
 def replacement_pending(manifest, identifier, entry):
     """Full sync (including standalone fetch) must not remove a working copy early."""
     replacement = manifest.get("system_replacements", {}).get(identifier)
-    if replacement is None:
-        return False
-    path = Path(replacement["path"])
-    if not path.is_file() or not os.access(path, os.X_OK if entry.get("bin") else os.R_OK):
-        return True
-    # Files may already exist after an interrupted dpkg unpack.
-    try:
-        status = subprocess.run(
-            ["dpkg-query", "-W", "-f=${db:Status-Status}", replacement["package"]],
-            capture_output=True, text=True, timeout=10,
+    if replacement is not None:
+        if not isinstance(replacement, dict):
+            return True
+        package = replacement.get("package")
+        raw_path = replacement.get("path")
+        if not isinstance(package, str) or not package or not isinstance(raw_path, str) or not raw_path:
+            return True
+        raw_extra = replacement.get("extra_paths") or []
+        if not isinstance(raw_extra, list) or not all(isinstance(p, str) and p for p in raw_extra):
+            return True
+        extra_paths = tuple(Path(p) for p in raw_extra)
+        ok, _reason = verify_apt_replacement(
+            package,
+            Path(raw_path),
+            executable=bool(entry.get("bin")),
+            extra_paths=extra_paths,
+            forbidden_roots=(STORE, FONTS),
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return True
-    return status.returncode != 0 or status.stdout.strip() != "installed"
+        return not ok
+
+    mise_replacements = manifest.get("mise_replacements")
+    if isinstance(mise_replacements, dict) and identifier in mise_replacements:
+        bin_name = mise_replacements.get(identifier)
+        if not isinstance(bin_name, str) or not bin_name.strip():
+            return True
+        return not verify_mise_replacement(
+            bin_name.strip(),
+            home=HOME,
+            env=dict(os.environ),
+            forbidden_roots=(STORE,),
+        )
+
+    return False
 
 
 def sync(manifest, lock, update=(), scoped_only=False):
@@ -926,7 +946,10 @@ def sync(manifest, lock, update=(), scoped_only=False):
         if not scoped_only:
             for identifier in sorted(set(resources) - set(wanted)):
                 if replacement_pending(manifest, identifier, resources[identifier]):
-                    warn(f"keeping {identifier} until its system package is installed; retry with dotfiles sync")
+                    if identifier in (manifest.get("system_replacements") or {}):
+                        warn(f"keeping {identifier} until its system package is installed; retry with dotfiles sync")
+                    else:
+                        warn(f"keeping {identifier} until its mise replacement is installed; retry with dotfiles sync")
                     continue
                 fonts_changed |= (FONTS / identifier).exists()
                 remove(identifier, resources.pop(identifier))
@@ -1188,7 +1211,14 @@ def status(manifest, lock):
     for identifier in sorted(set(resources) - set(wanted)):
         ver = resources[identifier]["version"]
         pending = replacement_pending(manifest, identifier, resources[identifier])
-        state = "waiting for system package" if pending else "removed by the next sync"
+        if pending:
+            state = (
+                "waiting for system package"
+                if identifier in (manifest.get("system_replacements") or {})
+                else "waiting for mise replacement"
+            )
+        else:
+            state = "removed by the next sync"
         print(
             f"  {_paint('2', g['off'])}  {_paint('2', f'{identifier:<22}')} "
             f"{_paint('2', f'{ver}, {state}')}"

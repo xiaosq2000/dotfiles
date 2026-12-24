@@ -319,6 +319,7 @@ _dotfiles_dynamic_reconcile() {
         'integrations:pnpm, herdr, source repo, and Zotero profile'
         'user-services:User systemd units, WG drop-in, and Alma live version'
         'system:Root-owned / system files, packages, and initramfs'
+        'companions:Declared companion ownership checks'
     )
     triggers=(
         'manual:Full reconciliation'
@@ -742,6 +743,7 @@ mod tests {
         assert!(script.contains("--changelog="));
         assert!(script.contains("--refresh["));
         assert!(script.contains("'*::args:_dotfiles_dynamic_reconcile'"));
+        assert!(script.contains("'companions:Declared companion ownership checks'"));
         assert!(script.contains("'reconcile:"));
         assert!(script.contains(":target -- SSH target host or alias:_dotfiles_dynamic_herdr_machines"));
         assert!(script.contains(

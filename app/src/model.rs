@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -420,15 +421,21 @@ pub fn project_domain_state(dom: &ReconcileDomainSummary) -> SetupState {
     }
 }
 
-pub fn domain_display_name(domain: &str) -> &str {
+pub fn domain_display_name(domain: &str) -> Cow<'_, str> {
     match domain {
-        "secrets" => "Secrets",
-        "system" => "System (/)",
-        "toolchain" => "Tools",
-        "skills" => "Agent skills",
-        "integrations" => "App integrations",
-        "user-services" => "User services",
-        other => other,
+        "secrets" => Cow::Borrowed("Secrets"),
+        "system" => Cow::Borrowed("System (/)"),
+        "toolchain" => Cow::Borrowed("Tools"),
+        "skills" => Cow::Borrowed("Agent skills"),
+        "integrations" => Cow::Borrowed("App integrations"),
+        "user-services" => Cow::Borrowed("User services"),
+        other => {
+            if let Some(id) = other.strip_prefix("companion:").filter(|id| !id.is_empty()) {
+                Cow::Owned(format!("Companion ({id})"))
+            } else {
+                Cow::Borrowed(other)
+            }
+        }
     }
 }
 
@@ -642,7 +649,8 @@ impl SystemCheck {
             && (!self.drifted_files.is_empty()
                 || !self.prune_files.is_empty()
                 || !self.missing_packages.is_empty()
-                || self.manifest_needs_update)
+                || self.manifest_needs_update
+                || self.needs_initramfs)
     }
 }
 
@@ -664,4 +672,85 @@ pub struct FullSnapshot {
     pub host: crate::host::HostReport,
     pub network: crate::network::NetworkReport,
     pub herdr: crate::herdr::HerdrReport,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domain_display_name_formats_builtin_and_companion_domains() {
+        assert_eq!(domain_display_name("secrets"), "Secrets");
+        assert_eq!(domain_display_name("system"), "System (/)");
+        assert_eq!(domain_display_name("toolchain"), "Tools");
+        assert_eq!(domain_display_name("skills"), "Agent skills");
+        assert_eq!(domain_display_name("integrations"), "App integrations");
+        assert_eq!(domain_display_name("user-services"), "User services");
+        assert_eq!(
+            domain_display_name("companion:example-net"),
+            "Companion (example-net)"
+        );
+        assert_eq!(domain_display_name("companion:ops"), "Companion (ops)");
+        assert_eq!(domain_display_name("companion:"), "companion:");
+        assert_eq!(domain_display_name("custom"), "custom");
+    }
+
+    #[test]
+    fn ordered_domain_entries_places_core_first_then_sorted_extras() {
+        let mut domains = BTreeMap::new();
+        for name in [
+            "companion:zeta",
+            "user-services",
+            "companion:example-net",
+            "toolchain",
+            "companion:alpha",
+            "secrets",
+            "skills",
+            "system",
+            "integrations",
+        ] {
+            domains.insert(name.to_string(), ReconcileDomainSummary::default());
+        }
+        let ordered: Vec<&str> = ordered_domain_entries(&domains)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "secrets",
+                "system",
+                "toolchain",
+                "skills",
+                "integrations",
+                "user-services",
+                "companion:alpha",
+                "companion:example-net",
+                "companion:zeta",
+            ]
+        );
+    }
+
+    #[test]
+    fn system_check_has_pending_changes_includes_needs_initramfs() {
+        let mut sys = SystemCheck {
+            status: "warn".to_string(),
+            skipped: false,
+            skip_reason: None,
+            managed_files: 1,
+            drifted_files: vec![],
+            selected_system_packages: vec![],
+            missing_packages: vec![],
+            stale_sbin_files: vec![],
+            stale_system_files: vec![],
+            prune_files: vec![],
+            manifest_path: DEFAULT_SYSTEM_MANIFEST_PATH.to_string(),
+            manifest_needs_update: false,
+            needs_initramfs: true,
+            issues: vec![],
+        };
+        assert!(sys.has_pending_changes());
+        sys.skipped = true;
+        assert!(!sys.has_pending_changes());
+    }
 }

@@ -644,6 +644,141 @@ def fixtures(box, catalog):
     assert not (fonts / "fira/Stale.otf").exists()
 
     check_font_inventory(box, catalog["fira"])
+    check_apt_replacement_extra_paths(box)
+    check_mise_replacements_standalone_fetch(box)
+
+
+def check_mise_replacements_standalone_fetch(box):
+    """P0-2 & P0-3: standalone fetch enforces mise_replacements and rejects fetch-store APT probe symlinks."""
+    home = box.home
+    store = home / ".local/opt/dotfiles"
+    lock_file = home / ".local/state/dotfiles/downloads.lock.json"
+
+    # P0-2: Migrated download listed in `mise_replacements` is kept while no live mise replacement exists.
+    (store / "agy/current").mkdir(parents=True, exist_ok=True)
+    (store / "bin").mkdir(parents=True, exist_ok=True)
+    old_agy = store / "agy/current/agy"
+    old_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    old_agy.chmod(0o755)
+    old_agy_link = store / "bin/agy"
+    old_agy_link.unlink(missing_ok=True)
+    old_agy_link.symlink_to("../agy/current/agy")
+
+    raw_lock = json.loads(lock_file.read_text(encoding="utf-8"))
+    raw_lock["resources"]["agy"] = {"version": "1.0", "bin": ["agy"]}
+    lock_file.write_text(json.dumps(raw_lock, indent=2), encoding="utf-8")
+
+    mise_stub = box.stubs / "mise"
+    mise_stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    mise_stub.chmod(0o755)
+    manifest = {
+        "platform": "linux-amd64",
+        "resources": {},
+        "system_replacements": {},
+        "mise_replacements": {"agy": "agy"},
+    }
+    assert "waiting for mise replacement" in box.fetch("status", manifest=manifest).stdout
+    box.fetch("sync", manifest=manifest)
+    assert old_agy.is_file() and old_agy_link.is_symlink() and "agy" in box.lock()
+
+    # Stale shim without passing `mise which` still keeps Fetch payload.
+    shims = home / ".local/share/mise/shims"
+    shims.mkdir(parents=True, exist_ok=True)
+    (shims / "agy").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (shims / "agy").chmod(0o755)
+    box.fetch("sync", manifest=manifest)
+    assert old_agy.is_file() and old_agy_link.is_symlink() and "agy" in box.lock()
+
+    # Live independent mise replacement lets standalone fetch retire the old Fetch copy cleanly.
+    real_agy = home / ".local/share/mise/installs/agy/1.0/bin/agy"
+    real_agy.parent.mkdir(parents=True, exist_ok=True)
+    real_agy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    real_agy.chmod(0o755)
+    mise_stub.write_text(
+        f'#!/bin/sh\nif [ "$1" = "which" ] && [ "$2" = "agy" ]; then echo "{real_agy}"; exit 0; fi\nexit 1\n',
+        encoding="utf-8",
+    )
+    box.fetch("sync", manifest=manifest)
+    assert not (store / "agy").exists() and not old_agy_link.is_symlink() and "agy" not in box.lock()
+    mise_stub.unlink(missing_ok=True)
+
+    # P0-3: APT probe symlink resolving back into ~/.local/opt/dotfiles MUST NOT retire Fetch payload.
+    (store / "zotero/current").mkdir(parents=True, exist_ok=True)
+    old_zot = store / "zotero/current/zotero"
+    old_zot.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    old_zot.chmod(0o755)
+    old_zot_link = store / "bin/zotero"
+    old_zot_link.unlink(missing_ok=True)
+    old_zot_link.symlink_to("../zotero/current/zotero")
+    raw_lock = json.loads(lock_file.read_text(encoding="utf-8"))
+    raw_lock["resources"]["zotero"] = {"version": "7.0", "bin": ["zotero"]}
+    lock_file.write_text(json.dumps(raw_lock, indent=2), encoding="utf-8")
+    loop_probe = home / "apt-zotero-loop/zotero"
+    loop_probe.parent.mkdir(parents=True, exist_ok=True)
+    loop_probe.unlink(missing_ok=True)
+    loop_probe.symlink_to(old_zot)
+    dpkg_stub = box.stubs / "dpkg-query"
+    dpkg_stub.write_text("#!/bin/sh\necho installed\n", encoding="utf-8")
+    dpkg_stub.chmod(0o755)
+    loop_manifest = {
+        "platform": "linux-amd64",
+        "resources": {},
+        "system_replacements": {"zotero": {"package": "zotero", "path": str(loop_probe)}},
+    }
+    box.fetch("sync", manifest=loop_manifest)
+    assert old_zot.is_file() and old_zot_link.is_symlink() and "zotero" in box.lock()
+    dpkg_stub.unlink(missing_ok=True)
+
+
+def check_apt_replacement_extra_paths(box):
+    """Verify standalone fetch retains replaced payload until dpkg + path + extra_paths all pass."""
+    home = box.home
+    store = home / ".local/opt/dotfiles"
+    lock_file = home / ".local/state/dotfiles/downloads.lock.json"
+    (store / "zotero/current").mkdir(parents=True, exist_ok=True)
+    (store / "bin").mkdir(parents=True, exist_ok=True)
+    old_bin = store / "zotero/current/zotero"
+    old_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    old_bin.chmod(0o755)
+    old_link = store / "bin/zotero"
+    old_link.unlink(missing_ok=True)
+    old_link.symlink_to("../zotero/current/zotero")
+
+    raw_lock = json.loads(lock_file.read_text(encoding="utf-8"))
+    raw_lock["resources"]["zotero"] = {"version": "7.0", "bin": ["zotero"]}
+    lock_file.write_text(json.dumps(raw_lock, indent=2), encoding="utf-8")
+
+    rep_bin = home / "apt-zotero/bin/zotero"
+    rep_desktop = home / "apt-zotero/applications/zotero.desktop"
+    rep_bin.parent.mkdir(parents=True, exist_ok=True)
+    rep_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    rep_bin.chmod(0o755)
+    dpkg_stub = box.stubs / "dpkg-query"
+    dpkg_stub.write_text("#!/bin/sh\necho installed\n", encoding="utf-8")
+    dpkg_stub.chmod(0o755)
+
+    manifest = {
+        "platform": "linux-amd64",
+        "resources": {},
+        "system_replacements": {
+            "zotero": {
+                "package": "zotero",
+                "path": str(rep_bin),
+                "extra_paths": [str(rep_desktop)],
+            }
+        },
+    }
+    # Missing extra_paths (zotero.desktop) keeps Fetch payload usable even when dpkg + binary exist.
+    assert "waiting for system package" in box.fetch("status", manifest=manifest).stdout
+    box.fetch("sync", manifest=manifest)
+    assert old_bin.is_file() and old_link.is_symlink() and "zotero" in box.lock()
+
+    # Once zotero.desktop exists, sync retires the Fetch payload cleanly.
+    rep_desktop.parent.mkdir(parents=True, exist_ok=True)
+    rep_desktop.write_text("[Desktop Entry]\nExec=/usr/bin/zotero\n", encoding="utf-8")
+    box.fetch("sync", manifest=manifest)
+    assert not (store / "zotero").exists() and not old_link.is_symlink() and "zotero" not in box.lock()
+    dpkg_stub.unlink(missing_ok=True)
 
 
 def check_font_inventory(box, spec):

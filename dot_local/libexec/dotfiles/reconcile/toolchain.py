@@ -6,6 +6,7 @@ import contextlib
 import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -13,6 +14,9 @@ from typing import Any
 
 from .common import DomainOutcome, ReconcileContext, cmd_err, resolve_tool, run_cmd
 from .fonts import fonts_intact
+from .handoff import verify_independent_replacement, verify_mise_replacement
+
+_FETCH_OWNER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def _format_cmd_failure(prefix: str, res: subprocess.CompletedProcess[str]) -> str:
@@ -73,21 +77,20 @@ def _has_chezmoi_replacement(
     shims = ctx.home / ".local/share/mise/shims"
     dirs = [shims, ctx.home / ".local/bin"]
     dirs.extend(Path(p) for p in ctx.env.get("PATH", "").split(os.pathsep) if p)
-    root = pixi_home.resolve()
+    mise_allowed = (pixi_home / "bin/mise", pixi_home / "envs/mise") if mise_retained else ()
     for directory in dirs:
+        if directory == shims:
+            if verify_mise_replacement(
+                "chezmoi",
+                home=ctx.home,
+                env=ctx.env,
+                forbidden_roots=(pixi_home,),
+                allowed_roots=mise_allowed,
+            ):
+                return True
+            continue
         candidate = directory / "chezmoi"
-        if not candidate.is_file() or not os.access(candidate, os.X_OK):
-            continue
-        if directory.resolve().is_relative_to(root):
-            continue
-        target = candidate.resolve()
-        if not target.is_relative_to(root):
-            return True
-        if (
-            mise_retained
-            and directory == shims
-            and (target == root / "bin/mise" or target.is_relative_to(root / "envs/mise"))
-        ):
+        if verify_independent_replacement(candidate, (pixi_home,)):
             return True
     return False
 
@@ -98,17 +101,27 @@ def _pixi_would_drop_uninstalled_mise_tools(ctx: ReconcileContext) -> list[str]:
     packages = selection.get("packages") or []
     if not packages:
         return []
+    manifest = pixi_home / "manifests/pixi-global.toml"
+    mise_retained = "mise" in packages and (
+        not manifest.is_file() or "[envs.mise]" in manifest.read_text(encoding="utf-8", errors="replace")
+    )
+    allowed_roots = (pixi_home / "bin/mise", pixi_home / "envs/mise") if mise_retained else ()
     mise_bins = ctx.config.get("mise_bins") or {}
-    shims = ctx.home / ".local/share/mise/shims"
     blocked = []
     for tool_id in selection.get("mise") or []:
         env = "huggingface_hub" if tool_id == "huggingface-hub" else tool_id
         if env in packages:
             continue
-        name = mise_bins.get(tool_id) or tool_id
-        if (shims / name).is_file() and os.access(shims / name, os.X_OK):
+        name = str(mise_bins.get(tool_id) or tool_id)
+        if not ((pixi_home / "envs" / env).is_dir() or (pixi_home / "bin" / name).is_file()):
             continue
-        if (pixi_home / "envs" / env).is_dir() or (pixi_home / "bin" / name).is_file():
+        if not verify_mise_replacement(
+            name,
+            home=ctx.home,
+            env=ctx.env,
+            forbidden_roots=(pixi_home,),
+            allowed_roots=allowed_roots,
+        ):
             blocked.append(tool_id)
     return sorted(blocked)
 
@@ -348,32 +361,54 @@ def _reconcile_sheldon(
 
 
 def _cleanup_shadow_fetch_bins(ctx: ReconcileContext, actions: list[str]) -> None:
-    """Remove stale symlinks in ~/.local/opt/dotfiles/bin once their replacement mise shim exists."""
+    """Remove stale symlinks in ~/.local/opt/dotfiles/bin once their replacement mise binary exists."""
     bin_dir = ctx.home / ".local/opt/dotfiles/bin"
-    shims_dir = ctx.home / ".local/share/mise/shims"
     if not bin_dir.is_dir():
         return
     mise_bins = ctx.config.get("mise_bins") or {}
     selected_mise_bins = {str(v) for v in mise_bins.values()}
     selection = ctx.config.get("selection") or {}
     selected_downloads = set(selection.get("downloads") or [])
+    fetch_root = ctx.home / ".local/opt/dotfiles"
+    resolved_fetch_root = fetch_root.resolve()
     for entry in sorted(bin_dir.iterdir()):
         if entry.name not in selected_mise_bins:
             continue
-        if not (shims_dir / entry.name).exists():
+        if not entry.is_symlink():
             continue
-        if entry.is_symlink():
-            target = os.readlink(entry)
-            # Only remove stale links pointing inside ~/.local/opt/dotfiles/<unselected-id>/...
-            parts = Path(target).parts
-            owner = parts[1] if len(parts) >= 2 and parts[0] == ".." else None
-            if owner and owner not in selected_downloads:
-                if ctx.dry_run:
-                    actions.append(f"remove stale shadow symlink {entry}")
-                else:
-                    with contextlib.suppress(OSError):
-                        entry.unlink()
-                    actions.append(f"removed stale shadow symlink {entry.name}")
+        target = os.readlink(entry)
+        # Only remove stale links pointing inside ~/.local/opt/dotfiles/<unselected-id>/current/...
+        parts = Path(target).parts
+        if len(parts) < 4 or parts[0] != ".." or ".." in parts[1:] or parts[2] != "current":
+            continue
+        owner = parts[1]
+        if owner in (".", "..") or not _FETCH_OWNER_RE.fullmatch(owner):
+            continue
+        if owner in selected_downloads:
+            continue
+        owner_root = fetch_root / owner
+        try:
+            resolved_owner_root = owner_root.resolve()
+            resolved_target = (bin_dir / target).resolve()
+        except OSError:
+            continue
+        if not resolved_owner_root.is_relative_to(resolved_fetch_root):
+            continue
+        if not resolved_target.is_relative_to(resolved_owner_root):
+            continue
+        if not verify_mise_replacement(
+            entry.name,
+            home=ctx.home,
+            env=ctx.env,
+            forbidden_roots=(fetch_root,),
+        ):
+            continue
+        if ctx.dry_run:
+            actions.append(f"remove stale shadow symlink {entry}")
+        else:
+            with contextlib.suppress(OSError):
+                entry.unlink()
+            actions.append(f"removed stale shadow symlink {entry.name}")
 
 
 def _download_resources(path: Path) -> dict:
@@ -399,16 +434,21 @@ def _fetch_pending(ctx: ReconcileContext, downloads: list[str]) -> bool:
 
 
 def _fetch_would_drop_uninstalled_mise_tools(ctx: ReconcileContext) -> list[str]:
-    """Return migrated download IDs whose replacement mise shim is not yet installed."""
+    """Return migrated download IDs whose replacement mise binary is not yet installed."""
     mise_bins = ctx.config.get("mise_bins") or {}
-    shims_dir = ctx.home / ".local/share/mise/shims"
+    fetch_root = ctx.home / ".local/opt/dotfiles"
     blocked: list[str] = []
     locked = _download_resources(ctx.state_dir / "downloads.lock.json")
     selected = (ctx.config.get("selection") or {}).get("downloads") or []
     for dl_id in locked.keys() - set(selected):
         if dl_id in mise_bins:
             bname = str(mise_bins[dl_id] or dl_id)
-            if not (shims_dir / bname).exists():
+            if not verify_mise_replacement(
+                bname,
+                home=ctx.home,
+                env=ctx.env,
+                forbidden_roots=(fetch_root,),
+            ):
                 blocked.append(str(dl_id))
     return sorted(blocked)
 

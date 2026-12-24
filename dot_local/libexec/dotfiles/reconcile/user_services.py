@@ -19,8 +19,19 @@ from .common import (
     resolve_tool,
     run_cmd,
 )
+from .handoff import evaluate_service_handoff, parse_companion_ownership
 
 VALID_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _companion_owner_for_unit(companion_owned: dict[str, str], unit: str) -> str | None:
+    owner = companion_owned.get(unit)
+    if owner is not None:
+        return owner
+    if "@" in unit and unit.endswith(".service"):
+        tmpl = unit.split("@", 1)[0] + "@.service"
+        return companion_owned.get(tmpl)
+    return None
 
 
 def _read_regular_small(path: Path, max_bytes: int) -> bytes | None:
@@ -352,6 +363,9 @@ def persisted_user_services_entry(
     error_items = [it for it in ordered_items if it.get("status") == "error"]
     deferred_items = [it for it in ordered_items if it.get("status") == "deferred"]
 
+    if outcome.status == "error" and not error_items:
+        return outcome.to_state_entry()
+
     if error_items:
         all_issues: list[str] = []
         for it in (*error_items, *deferred_items):
@@ -454,11 +468,46 @@ def reconcile_user_services(
         else {}
     )
 
+    # Validate companions fail-closed BEFORE any stops, unlinks, or prunes.
+    companion_owned, companion_errors = parse_companion_ownership(ctx.config.get("companions"))
+    if companion_errors:
+        summary = (
+            companion_errors[0]
+            if len(companion_errors) == 1
+            else f"{len(companion_errors)} invalid companion config error(s)"
+        )
+        for err in companion_errors:
+            ctx.warn(f"user-services: {err}")
+        return DomainOutcome(
+            "user-services",
+            status="error",
+            summary=summary,
+            reason="invalid_companion_config",
+            retry_hint="Fix companions config in reconcile.json and run `dotfiles sync`",
+            issues=companion_errors,
+            state=prev_state,
+        )
+
     # Defer reading/parsing config fields until after scope checks so malformed non-target
     # config cannot break an unrelated scoped hook.
-    has_refresh = bool(ctx.config.get("refresh_service")) if do_refresh else False
-    has_wg = bool(ctx.config.get("wg")) if do_wg else False
-    has_alma = bool(ctx.config.get("alma")) if do_alma else False
+    refresh_companion_owner = _companion_owner_for_unit(companion_owned, "refresh-rate-on-power.service")
+    wg_companion_owner = _companion_owner_for_unit(companion_owned, "wg.service")
+    alma_companion_owner = _companion_owner_for_unit(companion_owned, "alma-server.service")
+    tunnel_template_claimed = (
+        _companion_owner_for_unit(companion_owned, "ssh-tunnel@.service") is not None
+        or any(u.startswith("ssh-tunnel@") and u.endswith(".service") for u in companion_owned)
+    )
+    vpn_template_claimed = (
+        _companion_owner_for_unit(companion_owned, "vpn@.service") is not None
+        or any(u.startswith("vpn@") and u.endswith(".service") for u in companion_owned)
+    )
+    nat_claimed = any(
+        u.startswith(("nat-traversal@", "nat-traversal-notify@")) for u in companion_owned
+    )
+
+    has_refresh = bool(ctx.config.get("refresh_service")) and refresh_companion_owner is None if do_refresh else False
+    has_wg = bool(ctx.config.get("wg")) and wg_companion_owner is None if do_wg else False
+    has_alma = bool(ctx.config.get("alma")) and alma_companion_owner is None if do_alma else False
 
     tunnels: list[str] = []
     if do_tunnels:
@@ -492,6 +541,12 @@ def reconcile_user_services(
                     state=err_state,
                 )
 
+        tunnels = [
+            t
+            for t in tunnels
+            if _companion_owner_for_unit(companion_owned, f"ssh-tunnel@{t}.service") is None
+        ]
+
     vpns: list[str] = []
     if do_vpns:
         raw_vpns = ctx.config.get("vpns")
@@ -524,6 +579,12 @@ def reconcile_user_services(
                     state=err_state,
                 )
 
+        vpns = [
+            v
+            for v in vpns
+            if _companion_owner_for_unit(companion_owned, f"vpn@{v}.service") is None
+        ]
+
     prev_digests = prev_state.get("digests")
     if not isinstance(prev_digests, dict):
         prev_digests = {}
@@ -541,6 +602,16 @@ def reconcile_user_services(
     )
     prev_wg = bool(prev_state.get("wg"))
     prev_alma = bool(prev_state.get("alma"))
+    prev_tunnels_builtin = [
+        t
+        for t in prev_tunnels
+        if _companion_owner_for_unit(companion_owned, f"ssh-tunnel@{t}.service") is None
+    ]
+    prev_vpns_builtin = [
+        v
+        for v in prev_vpns
+        if _companion_owner_for_unit(companion_owned, f"vpn@{v}.service") is None
+    ]
 
     digests = ctx.config.get("digests") or {}
     alma_id = alma_artifact_id(ctx.home) if (do_alma and has_alma) else "absent"
@@ -613,7 +684,7 @@ def reconcile_user_services(
                 prev_digests.get("ssh-config") != expected_digests.get("ssh-config")
                 and not ssh_cfg_migrated
             )
-            or prev_tunnels != tunnels
+            or prev_tunnels_builtin != tunnels
         )
     )
     vpn_changed = (
@@ -622,7 +693,7 @@ def reconcile_user_services(
         and (
             prev_digests.get("vpn-unit") != expected_digests.get("vpn-unit")
             or prev_digests.get("vpns-config") != expected_digests.get("vpns-config")
-            or prev_vpns != vpns
+            or prev_vpns_builtin != vpns
         )
     )
     wg_changed = (
@@ -691,26 +762,51 @@ def reconcile_user_services(
     alma_wants_to_remove = False
     alma_unit_to_remove = False
 
-    removed_wg = do_wg and prev_wg and not has_wg
-    removed_alma = do_alma and prev_alma and not has_alma
+    wg_decision = evaluate_service_handoff(
+        "wg.service",
+        selected=has_wg,
+        previously_managed=prev_wg,
+        companion_owner=wg_companion_owner,
+    )
+    alma_decision = evaluate_service_handoff(
+        "alma-server.service",
+        selected=has_alma,
+        previously_managed=prev_alma,
+        companion_owner=alma_companion_owner,
+    )
+    removed_wg = do_wg and wg_decision.allowed
+    removed_alma = do_alma and alma_decision.allowed
     tunnels_managed = bool(tunnels) or bool(prev_tunnels)
     vpns_managed = bool(vpns) or bool(prev_vpns)
 
     if do_legacy:
         if wants_dir.is_dir():
             for link in sorted(wants_dir.glob("nat-traversal@*.service")):
-                if _path_present_for_removal(link):
+                decision = evaluate_service_handoff(
+                    link.name,
+                    selected=False,
+                    previously_managed=True,
+                    companion_owner=_companion_owner_for_unit(companion_owned, link.name),
+                )
+                if decision.allowed and _path_present_for_removal(link):
                     legacy_wants_to_remove.append(link)
-        for legacy_name in ("nat-traversal@.service", "nat-traversal-notify@.service"):
-            p = user_unit_dir / legacy_name
-            if _path_present_for_removal(p):
-                legacy_units_to_remove.append(p)
+        if not nat_claimed:
+            for legacy_name in ("nat-traversal@.service", "nat-traversal-notify@.service"):
+                p = user_unit_dir / legacy_name
+                if _path_present_for_removal(p):
+                    legacy_units_to_remove.append(p)
     legacy_present = bool(legacy_wants_to_remove or legacy_units_to_remove)
 
     if do_tunnels and tunnels_managed:
         for old_t in prev_tunnels:
-            if old_t not in tunnels:
-                unit = f"ssh-tunnel@{old_t}.service"
+            unit = f"ssh-tunnel@{old_t}.service"
+            decision = evaluate_service_handoff(
+                unit,
+                selected=(old_t in tunnels),
+                previously_managed=True,
+                companion_owner=_companion_owner_for_unit(companion_owned, unit),
+            )
+            if decision.allowed:
                 if unit not in removed_tunnel_units:
                     removed_tunnel_units.append(unit)
                 link = wants_dir / unit
@@ -720,19 +816,25 @@ def reconcile_user_services(
             for t in tunnels:
                 if _needs_symlink(wants_dir / f"ssh-tunnel@{t}.service", "../ssh-tunnel@.service"):
                     missing_tunnel_links.append(t)
-        if not tunnels and removed_tunnel_units:
+        if not tunnels and removed_tunnel_units and not tunnel_template_claimed:
             tunnel_unit_to_remove = _path_present_for_removal(user_unit_dir / "ssh-tunnel@.service")
 
     if do_vpns and vpns_managed:
         for old_v in prev_vpns:
-            if old_v not in vpns:
-                unit = f"vpn@{old_v}.service"
+            unit = f"vpn@{old_v}.service"
+            decision = evaluate_service_handoff(
+                unit,
+                selected=(old_v in vpns),
+                previously_managed=True,
+                companion_owner=_companion_owner_for_unit(companion_owned, unit),
+            )
+            if decision.allowed:
                 if unit not in removed_vpn_units:
                     removed_vpn_units.append(unit)
                 link = wants_dir / unit
                 if _path_present_for_removal(link):
                     vpn_wants_to_remove[unit] = link
-        if not vpns and removed_vpn_units:
+        if not vpns and removed_vpn_units and not vpn_template_claimed:
             vpn_unit_to_remove = _path_present_for_removal(user_unit_dir / "vpn@.service")
 
     if removed_wg:
@@ -887,6 +989,9 @@ def reconcile_user_services(
         or (do_wg and has_wg)
         or (do_alma and has_alma)
     )
+    persisted_tunnels = prev_tunnels_builtin if ssh_config_missing else tunnels
+    persisted_wg = (prev_wg and wg_companion_owner is None) if wg_topology_missing else has_wg
+
     if not has_scoped_unit and not needs_systemd:
         _update_in_scope_items()
         if run_all:
@@ -897,12 +1002,16 @@ def reconcile_user_services(
                 reason="not_selected",
                 state={"items": {}},
             )
+        merged_digests = _merge_digests(prev_digests, expected_digests, only)
+        scoped_state = _build_final_state(
+            prev_state, persisted_tunnels, vpns, persisted_wg, has_alma, merged_digests, items, only
+        )
         return DomainOutcome(
             "user-services",
             status="ok",
             summary="up to date",
             reason="not_selected",
-            state={**prev_state, "items": items},
+            state=prev_state if ctx.dry_run else scoped_state,
         )
 
     # Probe user systemd bus BEFORE mutating any wants/ symlinks or unit files.
@@ -968,9 +1077,6 @@ def reconcile_user_services(
                 state=state_out,
             )
         return None
-
-    persisted_tunnels = prev_tunnels if ssh_config_missing else tunnels
-    persisted_wg = prev_wg if wg_topology_missing else has_wg
 
     if not needs_systemd and not wg_dropin_changed:
         for d in private_dirs_needed:
@@ -1066,9 +1172,9 @@ def reconcile_user_services(
 
     if needs_systemd and systemctl:
         list_patterns: list[str] = []
-        if do_tunnels and tunnels_managed:
+        if do_tunnels and (tunnels or removed_tunnel_units):
             list_patterns.append("ssh-tunnel@*.service")
-        if do_vpns and vpns_managed:
+        if do_vpns and (vpns or removed_vpn_units):
             list_patterns.append("vpn@*.service")
         if do_wg and (has_wg or removed_wg):
             list_patterns.append("wg.service")
@@ -1112,7 +1218,36 @@ def reconcile_user_services(
         # Stop/remove legacy units only if stop succeeds.
         if do_legacy:
             legacy_stop_failed = False
-            if legacy_present or any(u.startswith("nat-traversal") for u in loaded_units):
+            loaded_legacy = sorted(
+                u
+                for u in loaded_units
+                if u.startswith(("nat-traversal@", "nat-traversal-notify@"))
+                and evaluate_service_handoff(
+                    u,
+                    selected=False,
+                    previously_managed=True,
+                    companion_owner=_companion_owner_for_unit(companion_owned, u),
+                ).allowed
+            )
+            if nat_claimed:
+                valid_legacy_re = re.compile(r"^nat-traversal(?:-notify)?@[A-Za-z0-9._-]+\.(?:service|timer)$")
+                stop_targets = sorted(
+                    u
+                    for u in (set(loaded_legacy) | {p.name for p in legacy_wants_to_remove})
+                    if valid_legacy_re.fullmatch(u)
+                )
+                for unit in stop_targets:
+                    st = run_cmd([systemctl, "--user", "stop", unit], env=ctx.env, timeout=15)
+                    if st.returncode != 0:
+                        detail = cmd_err(st)
+                        msg = f"failed to stop legacy unit {unit}: {detail}" if detail else f"failed to stop legacy unit {unit} (exit {st.returncode})"
+                        ctx.warn(f"user-services: {msg}")
+                        legacy_issues.append(msg)
+                        legacy_stop_failed = True
+                    else:
+                        run_cmd([systemctl, "--user", "reset-failed", unit], env=ctx.env, timeout=10)
+                        actions.append(f"stopped {unit}")
+            elif legacy_present or loaded_legacy:
                 st = run_cmd([systemctl, "--user", "stop", "nat-traversal@*", "nat-traversal-notify@*"], env=ctx.env, timeout=15)
                 if st.returncode != 0:
                     detail = cmd_err(st)
@@ -1145,7 +1280,7 @@ def reconcile_user_services(
                     _remove_file_or_link(tunnel_wants_to_remove[old_u], False, actions)
             for t in missing_tunnel_links:
                 _ensure_symlink(wants_dir / f"ssh-tunnel@{t}.service", "../ssh-tunnel@.service", False, actions)
-            if not tunnels and removed_tunnel_units and not failed_tunnel_stops:
+            if not tunnels and removed_tunnel_units and not failed_tunnel_stops and not tunnel_template_claimed:
                 other_tunnels = any(
                     u.startswith("ssh-tunnel@") and u.endswith(".service") and u not in removed_tunnel_units
                     for u in loaded_units
@@ -1187,7 +1322,7 @@ def reconcile_user_services(
                         continue
                 if old_u in vpn_wants_to_remove:
                     _remove_file_or_link(vpn_wants_to_remove[old_u], False, actions)
-            if not vpns and removed_vpn_units and not failed_vpn_stops:
+            if not vpns and removed_vpn_units and not failed_vpn_stops and not vpn_template_claimed:
                 other_vpns = any(
                     u.startswith("vpn@") and u.endswith(".service") and u not in removed_vpn_units
                     for u in loaded_units

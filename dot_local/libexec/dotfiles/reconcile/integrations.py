@@ -26,6 +26,7 @@ from .common import (
     sha256_bytes,
     sha256_file,
 )
+from .handoff import verify_apt_replacement
 
 
 def _tool_selection_state(ctx: ReconcileContext, tool_id: str) -> tuple[bool, bool]:
@@ -380,10 +381,15 @@ def _retire_zotero_launcher(ctx: ReconcileContext, actions: list[str]) -> None:
     root = Path(ctx.config.get("system_policy", {}).get("test_root_prefix") or "/")
     binary = root / "usr/bin/zotero"
     desktop = root / "usr/share/applications/zotero.desktop"
-    if not (desktop.is_file() and os.access(desktop, os.R_OK) and binary.is_file() and os.access(binary, os.X_OK)):
-        return
-    status = run_cmd(["dpkg-query", "-W", "-f=${db:Status-Status}", "zotero"], env=ctx.env, timeout=10)
-    if status.returncode != 0 or status.stdout.strip() != "installed":
+    ok, _reason = verify_apt_replacement(
+        "zotero",
+        binary,
+        executable=True,
+        extra_paths=(desktop,),
+        env=ctx.env,
+        forbidden_roots=(ctx.home / ".local/opt/dotfiles",),
+    )
+    if not ok:
         return
 
     apps = ctx.home / ".local/share/applications"
