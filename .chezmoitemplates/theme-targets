@@ -1,0 +1,37 @@
+{{- /* Derive the catalog and pack exclusions from the same per-tool decision. */ -}}
+{{- $selection := includeTemplate "software-selection" . | fromJson -}}
+{{- $bundles := (index .machines .machine).bundles -}}
+{{- $configOnly := eq (len $bundles) 0 -}}
+{{- $herdr := ".config/herdr/config.toml" -}}
+{{- $tools := dict
+    "kitty"      (dict "pack_file" "kitty.conf" "reload" "kitty" "enabled" (has ".config/kitty" $selection.config))
+    "zathura"    (dict "pack_file" "zathura" "enabled" (has ".config/zathura" $selection.config))
+    "herdr"      (dict "pack_file" "herdr-theme.toml" "config_path" $herdr "reload" "herdr" "enabled" (has $herdr $selection.config))
+    "tmux"       (dict "pack_file" "tmux.conf" "reload" "tmux" "enabled" (has "tmux" $selection.mise))
+    "starship"   (dict "pack_file" "starship.toml" "config_dir" ".config/starship" "enabled" (or $configOnly (has "starship" $selection.mise)))
+    "fzf"        (dict "pack_file" "fzf.opts" "enabled" (or $configOnly (has "fzf" $selection.mise)))
+    "nvim"       (dict "pack_file" "metadata.json" "enabled" (has "neovim" $selection.mise))
+    "btop"       (dict "pack_file" "btop.theme" "config_dir" ".config/btop/themes" "enabled" (has "btop" $selection.mise))
+    "lazygit"    (dict "pack_file" "lazygit.yml" "enabled" (has "lazygit" $selection.mise))
+    "yazi"       (dict "pack_file" "yazi.toml" "config_dir" ".config/yazi" "enabled" (has "yazi" $selection.mise))
+    "eza"        (dict "pack_file" "eza/theme.yml" "enabled" (has "eza" $selection.mise))
+    "difftastic" (dict "pack_file" "appearance" "enabled" (has "difftastic" $selection.mise)) -}}
+{{- $targets := dict -}}
+{{- $ignore := list -}}
+{{- range $name, $tool := $tools -}}
+{{-   if $tool.enabled -}}
+{{-     $_ := set $targets $name (omit $tool "enabled" "config_dir") -}}
+{{-   else if not (has $tool.pack_file (list "metadata.json" "appearance")) -}}
+{{- /* Keep universal probe files; exclude entire tool-specific subdirectories. */ -}}
+{{-     $path := printf ".config/dotfiles/themes/packs/*/%s" $tool.pack_file -}}
+{{-     if eq $name "eza" -}}
+{{-       $ignore = concat $ignore (list (dir $path) (printf "%s/**" (dir $path))) -}}
+{{-     else -}}
+{{-       $ignore = append $ignore $path -}}
+{{-     end -}}
+{{-     with get $tool "config_dir" -}}
+{{-       $ignore = concat $ignore (list . (printf "%s/**" .)) -}}
+{{-     end -}}
+{{-   end -}}
+{{- end -}}
+{{- dict "targets" $targets "ignore" ($ignore | sortAlpha) | toJson -}}

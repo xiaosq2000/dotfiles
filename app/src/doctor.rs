@@ -1471,7 +1471,7 @@ pub fn inspect_system_plan() -> Result<(SystemCheck, Option<String>, Option<Stri
     let manage_system = m_info.map(|m| m.manage_system).unwrap_or(false);
     let (src_rc, src_out, _) = run_probe("chezmoi", &["source-path"]);
     let machine = (!data.machine.is_empty()).then(|| data.machine.clone());
-    let theme = (!data.theme.is_empty()).then(|| data.theme.clone());
+    let theme = crate::theme::state::resolve_active_theme(&home_dir(), Some(&data.theme));
     let chezmoi = ChezmoiCheck {
         status: "ok".to_string(),
         detail: None,
@@ -1746,7 +1746,15 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         )
     });
 
-    let (chezmoi, data) = finish_chezmoi_check(data_res, src_res, st_res);
+    let (mut chezmoi, mut data) = finish_chezmoi_check(data_res, src_res, st_res);
+    if let Some(data) = &mut data {
+        crate::infra::project_themes(&home, data);
+        if !data.theme.is_empty() {
+            chezmoi.theme = Some(data.theme.clone());
+        }
+    } else {
+        chezmoi.theme = crate::theme::state::resolve_active_theme(&home, None);
+    }
     let bundles = chezmoi.bundles.clone();
     let (machine_name, vpns, wg_enabled) = data
         .as_ref()

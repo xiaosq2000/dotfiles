@@ -56,6 +56,10 @@ tests
 .ssh/config.d/10-dotfiles-wg.conf
 .local/bin/herdr
 
+# Machine-local terminal and multiplexer overrides.
+.config/kitty/kitty.local.conf
+.config/tmux/tmux.local.conf
+
 # .secrets is a separate, local-only repository that happens to live in $HOME.
 # It must never be managed here and must never reach this public repo. chezmoi
 # would not pick it up on its own, but a stray `chezmoi add ~/.secrets` would,
@@ -162,9 +166,7 @@ tests
 {{ end -}}
 
 # Configuration a machine's bundles do not select, from the `config` lists in
-# .chezmoidata/tools.toml. The second pattern of each pair matters: a bare
-# directory hides the files chezmoi manages there, but not an external fetched
-# into it, such as the kitty theme. An ignored path is left as it is, so a
+# .chezmoidata/tools.toml. An ignored path is left as it is, so a
 # machine that drops a bundle keeps its settings, the way an application keeps
 # its profile.
 {{ $selection := includeTemplate "software-selection" . | fromJson -}}
@@ -192,4 +194,20 @@ tests
 {{ $path }}/**
 {{     end -}}
 {{   end -}}
+{{ end -}}
+
+# Offline theme packs. Only the activator owns the current symlink.
+.config/dotfiles/themes/current
+{{ $packs := glob (joinPath .chezmoi.sourceDir "private_dot_config/dotfiles/themes/packs/*") -}}
+{{ if $packs -}}
+{{ range $path := $packs -}}
+{{   if not (hasKey $.themes (base $path)) -}}
+.config/dotfiles/themes/packs/{{ base $path }}
+.config/dotfiles/themes/packs/{{ base $path }}/**
+{{   end -}}
+{{ end -}}
+{{ $themes := includeTemplate "theme-targets" . | fromJson -}}
+{{ range $pattern := $themes.ignore -}}
+{{ $pattern }}
+{{ end -}}
 {{ end -}}

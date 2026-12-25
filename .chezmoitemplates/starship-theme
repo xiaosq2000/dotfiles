@@ -1,0 +1,8 @@
+{{- $t := .theme -}}
+palette = {{ .slug | quote }}
+{{ include "private_dot_config/starship/base.toml" }}
+[palettes.{{ .slug }}]
+{{ range $role := list "error" "warn" "accent" "lang" "vcs" "primary" -}}
+{{ $role }} = {{ index $t.starship $role | quote }}
+{{ end -}}
+branch = {{ if eq $t.appearance "light" }}{{ $t.starship.lang | quote }}{{ else }}{{ $t.starship.vcs | quote }}{{ end }}

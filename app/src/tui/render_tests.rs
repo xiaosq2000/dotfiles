@@ -959,6 +959,27 @@ fn theme_app() -> crate::tui::app::App {
 }
 
 #[test]
+fn theme_activation_updates_the_live_palette_without_moving_the_preview() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = theme_app();
+    let selected = app.themes[0].slug.clone();
+    app.activate_theme(selected.clone());
+    assert_eq!(app.theme_idx, 1);
+    assert!(app.themes[0].active && !app.themes[1].active);
+    assert_eq!(app.active_theme_palette.primary, app.themes[0].palette.primary);
+    assert_eq!(app.active_palette().primary, app.themes[1].palette.primary);
+    let data = app.snapshot.data.as_mut().unwrap();
+    assert_eq!(data.theme, selected);
+    data.theme_targets = Some("fzf · starship".into());
+    let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+    terminal.draw(|f| super::ui::render(f, &mut app)).unwrap();
+    let screen = (0..26)
+        .map(|y| buffer_row(terminal.backend().buffer(), y, 120))
+        .collect::<String>();
+    assert!(screen.contains("fzf · starship") && !screen.contains("kitty"));
+}
+
+#[test]
 fn help_consumes_clicks_and_wheel_without_changing_theme_or_tab() {
     use crate::tui::{app::Tab, ui};
     use ratatui::{Terminal, backend::TestBackend};

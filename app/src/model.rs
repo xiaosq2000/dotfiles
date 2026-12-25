@@ -39,6 +39,9 @@ pub struct ChezmoiData {
     pub schemes: BTreeMap<String, SchemeSpec>,
     #[serde(default)]
     pub themes: BTreeMap<String, ThemeSpec>,
+    /// Deployed targets for display only; never part of the context schema.
+    #[serde(skip)]
+    pub theme_targets: Option<String>,
     #[serde(default)]
     pub vpns: BTreeMap<String, VpnProfileSpec>,
     #[serde(default)]

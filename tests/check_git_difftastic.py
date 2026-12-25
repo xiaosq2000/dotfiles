@@ -23,7 +23,10 @@ with tempfile.TemporaryDirectory(prefix="git-config-check-") as directory:
     binaries.mkdir()
     (binaries / "git").symlink_to(git)
     difft = binaries / "difft"
-    difft.write_text('#!/bin/sh\nprintf "difft-fixture\\n"\n')
+    difft.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$DFT_BACKGROUND" "$@" > "$HOME/difft.args"\n'
+        'printf "difft-fixture\\n"\n'
+    )
     difft.chmod(0o755)
 
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
@@ -54,6 +57,38 @@ with tempfile.TemporaryDirectory(prefix="git-config-check-") as directory:
     assert native.returncode == 1 and "@@" in native.stdout, native
     ext = git_cmd("--no-pager", "dft", "--no-index", str(old), str(new), check=False)
     assert ext.stdout == "difft-fixture\n", ext
+    trace = home / "difft.args"
+    assert trace.read_text().splitlines()[0] == "dark"
+
+    # Exercise Git's own external-diff dispatch with pathspecs and a live background.
+    appearance = home / ".config/dotfiles/themes/current/appearance"
+    appearance.parent.mkdir(parents=True)
+    appearance.write_text("light\n")
+    repo = home / "test repo"
+    git_cmd("init", str(repo))
+    subdir = repo / "a dir"
+    subdir.mkdir()
+    path = subdir / "a file"
+    path.write_text("before\n")
+    git_cmd("add", "--", path.name, cwd=subdir)
+    git_cmd("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture", cwd=repo)
+    path.write_text("after\n")
+    renderer = subprocess.check_output([
+        "chezmoi", "--source", str(ROOT), "execute-template",
+        '{{ (first (include "private_dot_config/lazygit/config.yml" | fromYaml).git.diffRenderers).command }}',
+    ], env=env, text=True).strip().replace("{{diffContext}}", "5")
+    for args in (("dft",), ("-c", f"diff.external={renderer}", "diff"), ("difftool", "-t", "difftastic"),
+                 ("dfts",), ("dlog",), ("dshow",)):
+        if args == ("dfts",):
+            git_cmd("add", "--", path.name, cwd=subdir)
+        trace.unlink()
+        git_cmd(*args, "--", path.name, cwd=subdir)
+        background, *params = trace.read_text().splitlines()
+        assert background == "light", args
+        if args[0] == "-c":
+            assert params[:2] == ["--color=always", "--context=5"]
+            params = params[2:]
+        assert len(params) == 7 and params[0] == str(path.relative_to(repo)), (args, params)
 
     # ~/.gitconfig overrides ~/.config/git/config (Git XDG precedence).
     gitconfig = home / ".gitconfig"
@@ -94,4 +129,4 @@ with tempfile.TemporaryDirectory(prefix="git-config-check-") as directory:
     )
     assert "not found" not in without_gh.stderr, without_gh
 
-print("ok       Git config: XDG defaults, native diff, git dft alias, credential helper, and local override")
+print("ok       Git config: XDG defaults, native diff, themed Difftastic aliases and LazyGit, credential helper, and local override")

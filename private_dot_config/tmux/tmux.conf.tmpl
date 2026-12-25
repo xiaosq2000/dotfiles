@@ -51,9 +51,20 @@ unbind p
 bind p paste-buffer
 
 ################################################################################
-# Theme (rendered from .chezmoidata/themes-*.toml; reloaded by `theme`)
+# Status bar layout
 ################################################################################
-source-file -q "{{ .chezmoi.homeDir }}/.config/tmux/current-theme.conf"
+set -g status on
+set -g status-position bottom
+set -g status-interval 5
+set -g status-justify left
+set -g status-left-length 40
+set -g status-right-length 40
+set -g window-status-separator " "
+set -gw window-status-format " #I:#W "
+set -gw window-status-current-format " #I:#W "
+
+# Reload only colors and styles on theme changes.
+source-file -q "{{ .chezmoi.homeDir }}/.config/dotfiles/themes/current/tmux.conf"
 
 ################################################################################
 # Optional TPM plugins (Prefix + I to install; skipped cleanly when absent)
@@ -69,3 +80,6 @@ bind C-l send-keys 'C-l'
 
 if-shell '[ -x "{{ .chezmoi.homeDir }}/.local/share/tmux/plugins/tpm/tpm" ]' \
     'run "{{ .chezmoi.homeDir }}/.local/share/tmux/plugins/tpm/tpm"'
+
+# Machine-local overrides (silently skipped when absent).
+source-file -q "{{ .chezmoi.homeDir }}/.config/tmux/tmux.local.conf"

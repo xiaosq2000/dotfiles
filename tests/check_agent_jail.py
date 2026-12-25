@@ -4,6 +4,7 @@
 import itertools
 import json
 import os
+import select
 import shutil
 import socket
 import subprocess
@@ -38,6 +39,7 @@ PACK_NOTICE = "Missing Neovim plugins; open nvim interactively once"
 THEME_FIXTURE = """
 return {
   active = {plugin = "catppuccin", scheme = "default"},
+  apply = function() end,
   plugins = {
     {name = "catppuccin", src = "https://github.com/catppuccin/nvim"},
     {name = "rose-pine", src = "https://github.com/rose-pine/neovim"},
@@ -159,7 +161,7 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     for rel_cfg, content in (
         (".config/yazi/yazi.toml", "[mgr]\nshow_hidden = true\n"),
         (".config/lazygit/config.yml", "git:\n  diffRenderers: []\n"),
-        (".config/fzf/current-theme.zsh", "export FZF_DEFAULT_OPTS=''\n"),
+        (".config/fzf/local.opts", "--height=40%\n"),
         (".config/tmux/tmux.conf", "set -g mouse on\n"),
         (".config/btop/btop.conf", "vim_keys = True\n"),
     ):
@@ -298,6 +300,7 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
         ".config/yazi",
         ".config/lazygit",
         ".config/fzf",
+        ".config/dotfiles",
         ".config/tmux",
         ".config/btop",
     ):
@@ -788,13 +791,54 @@ pi uninstall demo
             for ro_cfg, expected in (
                 (".config/yazi/yazi.toml", "show_hidden = true"),
                 (".config/lazygit/config.yml", "diffRenderers"),
-                (".config/fzf/current-theme.zsh", "FZF_DEFAULT_OPTS"),
+                (".config/fzf/local.opts", "--height=40%"),
                 (".config/tmux/tmux.conf", "mouse on"),
                 (".config/btop/btop.conf", "vim_keys = True"),
             ):
                 r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ro_cfg))
                 assert r.returncode == 0 and expected in r.stdout, (ro_cfg, r)
+            # Synchronize over pipes so both reads come from the same jailed process.
+            themes = home / ".config/dotfiles/themes"
+            for slug in ("rose-pine", "rose-pine-moon"):
+                pack = themes / "packs" / slug
+                pack.mkdir(parents=True)
+                (pack / "starship.toml").write_text(f'palette = "{slug}"\n')
+                (pack / "fzf.opts").write_text(f"--label={slug}\n")
+                (pack / "metadata.json").write_text(json.dumps({"slug": slug}))
+            current = themes / "current"
+            current.symlink_to("packs/rose-pine")
+            probe = '''
+import json, os
+from pathlib import Path
+root = Path(os.environ["XDG_CONFIG_HOME"]) / "dotfiles/themes/current"
+def snapshot():
+    slug = json.loads((root / "metadata.json").read_text())["slug"]
+    assert (root / "starship.toml").read_text().strip() == f'palette = "{slug}"'
+    assert (root / "fzf.opts").read_text().strip() == f"--label={slug}"
+    print(slug, flush=True)
+snapshot()
+input()
+snapshot()
+'''
+            with subprocess.Popen(
+                [sys.executable, str(JAIL), "--workspace", str(ws), "--backend", "bwrap", "--",
+                 sys.executable, "-c", probe], env=env, text=True, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as jailed:
+                try:
+                    assert select.select([jailed.stdout], [], [], 10)[0], "jailed reader did not start"
+                    assert jailed.stdout.readline().strip() == "rose-pine"
+                    staged = themes / ".next"
+                    staged.symlink_to("packs/rose-pine-moon")
+                    staged.replace(current)
+                    output, errors = jailed.communicate("continue\n", timeout=10)
+                    assert jailed.returncode == 0 and output.strip() == "rose-pine-moon", (output, errors)
+                finally:
+                    if jailed.poll() is None:
+                        jailed.kill()
+            print("ok       running bwrap jail sees atomic theme switch")
             for ro_nvim in (
+                current / "pwn.toml",
                 home / ".config/nvim/pwn.lua",
                 home / ".local/share/nvim/site/pack/core/opt/pwn.lua",
                 home / ".config/yazi/pwn.toml",

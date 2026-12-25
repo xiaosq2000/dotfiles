@@ -242,10 +242,34 @@ function M.setup()
 		require("catppuccin").setup({
 			term_colors = true,
 			auto_integrations = false,
+			integrations = {
+				blink_cmp = true,
+				flash = true,
+				fzf = true,
+				markview = true,
+				which_key = true,
+				treesitter = true,
+				native_lsp = {
+					enabled = true,
+					underlines = {
+						errors = { "undercurl" },
+						hints = { "undercurl" },
+						warnings = { "undercurl" },
+						information = { "undercurl" },
+					},
+				},
+			},
 		})
 	end
-	if present[theme.active.plugin] then
-		vim.cmd.colorscheme(theme.active.scheme)
+	if present["rose-pine"] then
+		require("rose-pine").setup({
+			enable = { terminal = true },
+			styles = { bold = true, italic = true, transparency = false },
+		})
+	end
+	theme.apply(false)
+	if not env.scrollback_pager and #vim.api.nvim_list_uis() > 0 then
+		theme.watch()
 	end
 	if present["flash.nvim"] then
 		require("plugins.editor.flash")

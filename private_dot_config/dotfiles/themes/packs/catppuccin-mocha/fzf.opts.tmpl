@@ -1,0 +1,3 @@
+{{- if hasKey .themes "catppuccin-mocha" -}}
+{{- includeTemplate "fzf-theme-opts" (dict "slug" "catppuccin-mocha" "theme" (index .themes "catppuccin-mocha")) -}}
+{{- end -}}

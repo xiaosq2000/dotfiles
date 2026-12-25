@@ -1,0 +1,16 @@
+[theme]
+name = "rose-pine"
+auto_switch = false
+
+[theme.custom]
+panel_bg = "reset"
+sidebar_bg = "#2a273f"
+active_row_bg = "#393552"
+selection_bg = "#44415a"
+surface_dim = "#2a273f"
+accent = "#c4a7e7"
+mauve = "#c4a7e7"
+green = "#9ccfd8"
+yellow = "#f6c177"
+red = "#eb6f92"
+peach = "#ea9a97"

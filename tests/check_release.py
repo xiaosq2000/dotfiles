@@ -104,7 +104,7 @@ class Archive(unittest.TestCase):
                                     continue
                                 if fault == 'symlink':
                                     member.type = tarfile.SYMTYPE
-                                    member.linkname = 'theme'
+                                    member.linkname = 'machine'
                                     member.size = 0
                                 if fault == 'mode':
                                     member.mode = 0o666
@@ -135,6 +135,8 @@ class Archive(unittest.TestCase):
                         dest.mkdir(parents=True)
                         self.assertEqual(dest.stat().st_mode & 0o777, 0o777 & ~mask)
                         with tarfile.open(archive) as tar:
+                            names = {Path(name).name for name in tar.getnames()}
+                            self.assertFalse(names & {'sync_themes.py', 'themes-upstream.toml'})
                             tar.extractall(dest, filter='data')
                         result = subprocess.run(
                             [dest / 'dotfiles', '__runtime-check'], cwd=root, env=env, text=True, capture_output=True, check=False,
@@ -190,6 +192,7 @@ class Archive(unittest.TestCase):
             engine = stage_test_engine(root / 'prefix', self.app_binary())
             runtime = engine.parent / 'libexec/dotfiles'
             subprocess.run([engine, '__runtime-check'], cwd=root, env=env, check=True)
+            self.assertFalse((runtime / 'theme').exists())
 
             def rejected():
                 for cmd in ('__runtime-check', 'sync'):

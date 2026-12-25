@@ -5,6 +5,14 @@
 description = "Render all machines, themes, and modify templates and verify shell syntax"
 run = "python3 tests/check_render.py"
 
+[tasks."theme:sync"]
+description = "Regenerate theme packs from pinned upstream assets"
+run = "python3 app/sync_themes.py --sync"
+
+[tasks."theme:check"]
+description = "Verify generated theme files and pinned pack hashes offline"
+run = "python3 app/sync_themes.py --check"
+
 [tasks.fetch-test]
 description = "Run offline dotfiles-fetch fixture tests"
 run = "python3 tests/check_fetch.py"

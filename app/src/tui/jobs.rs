@@ -45,6 +45,11 @@ impl Dashboard {
 
 pub(super) enum Update {
     Snapshot(Box<Dashboard>, Option<String>),
+    Theme {
+        generation: u64,
+        slug: String,
+        result: anyhow::Result<String>,
+    },
     Hardware {
         report: Box<HostReport>,
         message: String,
@@ -61,6 +66,7 @@ pub(super) enum Update {
 #[derive(Default)]
 pub(super) struct Jobs {
     refresh: Option<Receiver<Update>>,
+    applying_theme: bool,
     network: Option<Receiver<ProbeUpdate>>,
     herdr: Option<Receiver<HerdrProbeUpdate>>,
     upgrade: Option<Receiver<UpgradeProbeUpdate>>,
@@ -101,6 +107,25 @@ impl Jobs {
         self.refresh = Some(spawn(work));
     }
 
+    pub(super) fn applying_theme(&self) -> bool {
+        self.applying_theme
+    }
+
+    pub(super) fn apply_theme(&mut self, app: &mut App, slug: String) {
+        if app.refreshing || self.applying_theme {
+            return;
+        }
+        self.applying_theme = true;
+        app.theme_generation = app.theme_generation.wrapping_add(1);
+        let generation = app.theme_generation;
+        app.status_msg = Some(format!("Applying {slug}..."));
+        self.run(app, move || Update::Theme {
+            generation,
+            result: crate::theme::apply_from_tui(&slug),
+            slug,
+        });
+    }
+
     pub(super) fn refresh(&mut self, app: &mut App, message: Option<String>) {
         self.run(app, move || {
             Update::Snapshot(Box::new(Dashboard::load()), message)
@@ -127,6 +152,18 @@ impl Jobs {
                 app.update_snapshot(dashboard.state, dashboard.catalog);
                 if message.is_some() {
                     app.status_msg = message;
+                }
+            }
+            Update::Theme { generation, slug, result } => {
+                if generation != app.theme_generation {
+                    return;
+                }
+                match result {
+                    Ok(summary) => {
+                        app.status_msg = Some(summary);
+                        app.activate_theme(slug);
+                    }
+                    Err(err) => app.status_msg = Some(format!("Theme change failed: {err}")),
                 }
             }
             Update::Mux(states, message) => {
@@ -177,6 +214,7 @@ impl Jobs {
             if self.refresh.is_some() {
                 return;
             }
+            self.applying_theme = false;
             app.refreshing = false;
             app.initial_hydrating = false;
         }
@@ -400,6 +438,31 @@ mod tests {
         assert_eq!(app.tab, expected_tab);
         assert!(app.should_quit);
         tx.send(()).unwrap();
+    }
+
+    #[test]
+    fn theme_jobs_serialize_and_ignore_obsolete_results() {
+        let mut app = App::new(build_bootstrap_snapshot());
+        let mut jobs = Jobs::default();
+        let (tx, rx) = mpsc::channel();
+        jobs.refresh = Some(rx);
+        jobs.applying_theme = true;
+        app.refreshing = true;
+        let generation = app.theme_generation;
+        jobs.apply_theme(&mut app, "second".into());
+        assert_eq!(app.theme_generation, generation);
+        let reply = |slug: &str| Update::Theme {
+            generation,
+            slug: slug.into(),
+            result: Ok("done".into()),
+        };
+        assert!(tx.send(reply("first")).is_ok());
+        jobs.poll(&mut app);
+        assert!(!app.refreshing && !jobs.applying_theme());
+        assert_eq!(app.snapshot.report.checks.chezmoi.theme.as_deref(), Some("first"));
+        app.update_snapshot(app.snapshot.clone(), None);
+        jobs.apply(&mut app, reply("late"));
+        assert_eq!(app.snapshot.report.checks.chezmoi.theme.as_deref(), Some("first"));
     }
 
     #[test]

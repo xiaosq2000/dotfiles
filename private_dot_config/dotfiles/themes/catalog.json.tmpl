@@ -1,0 +1,13 @@
+{{- $selection := includeTemplate "theme-targets" . | fromJson -}}
+{{- $schemes := list -}}
+{{- range $slug, $s := .schemes -}}
+{{-   $schemes = append $schemes (dict "slug" $slug "description" $s.description) -}}
+{{- end -}}
+{{- $themes := dict -}}
+{{- range $slug, $t := .themes -}}
+{{-   $nvim := dict "plugin" (index $.schemes $t.scheme).nvimName "scheme" $t.nvim -}}
+{{-   $_ := set $themes $slug (dict
+        "scheme" $t.scheme "description" $t.description "appearance" $t.appearance
+        "pack_dir" (printf "packs/%s" $slug) "nvim" $nvim) -}}
+{{- end -}}
+{{- dict "schema_version" 1 "default_theme" .theme "schemes" $schemes "targets" $selection.targets "themes" $themes | toPrettyJson }}

@@ -438,6 +438,26 @@ def _reconcile_zotero(ctx: ReconcileContext, actions: list[str], issues: list[st
     return (None, None, None)
 
 
+def _seed_theme(root: Path) -> None:
+    current = root / "current"
+    catalog = root / "catalog.json"
+    if root.is_symlink() or current.is_symlink() or current.exists() or catalog.is_symlink() or not catalog.is_file():
+        return
+    try:
+        data = json.loads(catalog.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    slug = data.get("default_theme") if isinstance(data, dict) else None
+    if not isinstance(slug, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug):
+        return
+    pack = root / "packs" / slug
+    if not pack.parent.is_symlink() and not pack.is_symlink() and pack.is_dir():
+        # symlink(2) publishes atomically with no replacement, even if the
+        # activator wins the race. A normal rename would overwrite its choice.
+        with contextlib.suppress(FileExistsError):
+            current.symlink_to(f"packs/{slug}")
+
+
 def reconcile_integrations(
     ctx: ReconcileContext,
     prev_entry: dict[str, Any] | None = None,
@@ -454,6 +474,8 @@ def reconcile_integrations(
         {str(k): dict(v) for k, v in raw_prev_items.items() if isinstance(v, dict)} if isinstance(raw_prev_items, dict) else {}
     )
     run_all = only is None
+    if run_all and ctx.trigger == "chezmoi" and not ctx.dry_run:
+        _seed_theme(ctx.xdg_config / "dotfiles/themes")
     if not run_all and not items and isinstance(prev_entry, dict) and prev_entry.get("status") == "deferred":
         # Preserve legacy pre-items deferred state (e.g. Zotero) across scoped runs.
         items["zotero"] = {

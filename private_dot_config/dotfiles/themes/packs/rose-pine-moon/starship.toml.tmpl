@@ -1,0 +1,3 @@
+{{- if hasKey .themes "rose-pine-moon" -}}
+{{- includeTemplate "starship-theme" (dict "slug" "rose-pine-moon" "theme" (index .themes "rose-pine-moon") "schemes" .schemes) -}}
+{{- end -}}

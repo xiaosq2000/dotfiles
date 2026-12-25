@@ -25,6 +25,13 @@ usage() {
     printf '%s\n' "  -l, --list      list every known machine"
 }
 
+themes=${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/themes
+active=
+if link=$(readlink "$themes/current") && [[ $link =~ ^packs/([a-z0-9][a-z0-9-]*)$ ]] &&
+    [[ -d $themes/$link && ! -L $themes/$link && ! -L $themes/packs && ! -L $themes ]]; then
+    active=${BASH_REMATCH[1]}
+fi
+
 # Formatting happens in a chezmoi template rather than by parsing `chezmoi data`
 # with jq, so this works on a machine whose bundle set does not include jq.
 describe='{{- $m := index .machines .machine }}
@@ -33,9 +40,19 @@ describe='{{- $m := index .machines .machine }}
 {{- $cacheDir := get $pixi "cacheDir" | default "" }}
 {{- $detached := get $pixi "detachedEnvironments" | default "" }}
 {{- $docs := get $m "docs" | default "" }}
+{{- $theme := .theme }}
+{{- $catalogPath := env "DOTFILES_MACHINE_CATALOG" }}
+{{- if stat $catalogPath }}
+{{-   $catalog := include $catalogPath | fromJson | default dict }}
+{{-   $known := get $catalog "themes" | default dict }}
+{{-   $active := env "DOTFILES_MACHINE_ACTIVE" }}
+{{-   $default := get $catalog "default_theme" }}
+{{-   if hasKey $known $active }}{{ $theme = $active }}
+{{-   else if hasKey $known $default }}{{ $theme = $default }}{{ end }}
+{{- end }}
   '"${CYAN}${ICON_BRAND:-◈}${RESET}"' '"${BOLD}"'{{ .machine }}'"${RESET}"'  '"${DIM}"'— {{ get $m "description" | default "" }}'"${RESET}"'
 
-  '"${DIM}"'theme     '"${RESET}"'  '"${MAGENTA}"'{{ .theme }}'"${RESET}"'
+  '"${DIM}"'theme     '"${RESET}"'  '"${MAGENTA}"'{{ $theme }}'"${RESET}"'
   '"${DIM}"'bundles   '"${RESET}"'  {{ if $bundles }}{{ join " · " $bundles }}{{ else }}'"${DIM}"'(none; config files only)'"${RESET}"'{{ end }}
   '"${DIM}"'sudo      '"${RESET}"'  {{ get $m "sudo" | default false }}
 {{- if (get $m "tunnels") }}
@@ -78,4 +95,5 @@ esac
 command -v chezmoi >/dev/null 2>&1 || die "chezmoi is not on PATH"
 
 # Strip any leading blank line produced by template newlines.
-chezmoi execute-template "$template" | sed '/./,$!d'
+DOTFILES_MACHINE_CATALOG="$themes/catalog.json" DOTFILES_MACHINE_ACTIVE="$active" \
+    chezmoi execute-template "$template" | sed '/./,$!d'

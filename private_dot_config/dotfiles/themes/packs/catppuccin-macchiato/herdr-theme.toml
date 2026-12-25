@@ -1,0 +1,16 @@
+[theme]
+name = "catppuccin"
+auto_switch = false
+
+[theme.custom]
+panel_bg = "reset"
+sidebar_bg = "#1e2030"
+active_row_bg = "#363a4f"
+selection_bg = "#494d64"
+surface_dim = "#24273a"
+accent = "#c6a0f6"
+mauve = "#c6a0f6"
+green = "#a6da95"
+yellow = "#eed49f"
+red = "#ed8796"
+peach = "#f5a97f"

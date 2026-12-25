@@ -7,6 +7,11 @@ use crate::infra::{
 };
 use crate::model::{ChezmoiData, SetupState, SystemCheck, project_domain_state};
 use crate::process::run_capture;
+use crate::theme::{
+    catalog::load_catalog,
+    publish::{ThemePlan, ensure_locked},
+    state::resolve_active_theme,
+};
 use crate::ui::{Spinner, Ui, format_duration};
 use anyhow::{Result, bail};
 use std::env;
@@ -271,7 +276,7 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
     let u = Ui::stdout();
     let uerr = Ui::stderr();
 
-    let _writer_lock = if !opts.dry_run {
+    let writer_lock = if !opts.dry_run {
         match crate::upgrade::state::try_lock() {
             Ok(Some(lock)) => Some(lock),
             Ok(None) => {
@@ -291,15 +296,11 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
     };
 
     let mut chezmoi_data = load_chezmoi_data().ok();
-    let (machine, theme) = chezmoi_data
+    let machine = chezmoi_data
         .as_ref()
-        .map(|d| {
-            (
-                (!d.machine.is_empty()).then(|| d.machine.clone()),
-                (!d.theme.is_empty()).then(|| d.theme.clone()),
-            )
-        })
-        .unwrap_or((None, None));
+        .map(|d| &d.machine)
+        .filter(|m| !m.is_empty());
+    let theme = resolve_active_theme(&home, chezmoi_data.as_ref().map(|d| d.theme.as_str()));
 
     let mode_title = match (opts.update, opts.dry_run) {
         (true, true) => "sync --update (dry-run)",
@@ -308,7 +309,7 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         (false, false) => "sync",
     };
     let mut ctx_parts = Vec::new();
-    if let Some(m) = &machine {
+    if let Some(m) = machine {
         ctx_parts.push(u.bold_cyan(m));
     }
     if let Some(t) = &theme {
@@ -414,6 +415,13 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
             .status()?;
         if !status.success() {
             return Ok(status.code().unwrap_or(1));
+        }
+        if let Some(cat) = load_catalog(&home)? {
+            let seed = chezmoi_data.as_ref().map(|d| d.theme.as_str());
+            let plan = ThemePlan::ensure(&home, &cat, seed, Default::default())?;
+            if plan.changed() {
+                print!("{}", plan.preview());
+            }
         }
         {
             let mut rec_cmd = crate::provider_exec::reconcile_command(&reconcile_bin);
@@ -536,6 +544,18 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
             Some("`chezmoi verify` reported remaining drift"),
         );
         return Ok(verify_status.code().unwrap_or(1));
+    }
+
+    // Use the existing outer writer gate, before reconcile takes its own lock.
+    if let Some(cat) = load_catalog(&home)? {
+        let seed = chezmoi_data.as_ref().map(|d| d.theme.as_str());
+        let gate = writer_lock
+            .as_ref()
+            .expect("non-preview sync holds the writer gate");
+        let report = ensure_locked(&home, &cat, seed, gate)?;
+        if report.changed() {
+            u.print_detail("dim", &report.summary());
+        }
     }
 
     let reconcile_exit_code = {
@@ -888,6 +908,13 @@ pub fn cmd_complete(kind: &str) -> Result<i32> {
         return Ok(0);
     }
 
+    if kind == "themes" && let Some(cat) = load_catalog(&home_dir())? {
+        for (slug, spec) in cat.themes {
+            let desc = spec.description.replace(':', "\\:");
+            println!("{slug}:{desc}");
+        }
+        return Ok(0);
+    }
     let Ok(data) = load_chezmoi_data() else {
         return Ok(0);
     };

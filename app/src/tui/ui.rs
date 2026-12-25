@@ -1511,7 +1511,11 @@ fn render_themes(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         lines.push(kv("Appearance", &s.appearance, p));
         lines.push(kv(
             "Targets",
-            "kitty · tmux · fzf · starship · nvim · btop · zathura · herdr",
+            app.snapshot
+                .data
+                .as_ref()
+                .and_then(|d| d.theme_targets.as_deref())
+                .unwrap_or("kitty · tmux · fzf · starship · nvim · btop · zathura · herdr"),
             p,
         ));
         lines.push(Line::raw(""));

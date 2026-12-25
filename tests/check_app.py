@@ -53,6 +53,10 @@ with tempfile.TemporaryDirectory() as companion_home:
         assert json.loads(result.stdout)["reason"] == expected
     home = Path(companion_home)
     assert not list(home.iterdir())
+    missing = subprocess.run([*CMD, "theme", "rose-pine"], env=env, capture_output=True, text=True)
+    assert missing.returncode and "theme catalog not deployed; run dotfiles sync first" in missing.stderr, missing
+    subprocess.run([*CMD, "theme", "--ensure"], env=env, check=True)
+    assert not list(home.iterdir())
     # Missing reconcile.d must not mask an unsafe ancestor.
     (home / ".local").symlink_to(home / "missing")
     result = subprocess.run([*CMD, "__companion", "demo"], env=env, text=True, capture_output=True, check=True)

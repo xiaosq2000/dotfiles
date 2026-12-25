@@ -249,6 +249,9 @@ class ChezmoiChecks(unittest.TestCase):
     def test_render_all_machines_and_themes(self):
         _run_script([sys.executable, str(TESTS / "check_render.py")])
 
+    def test_theme_packs(self):
+        _run_script([sys.executable, str(TESTS / "check_theme_packs.py")])
+
     def test_system_files_manifest_prune_guardrails(self):
         reconcile_bin = ROOT / "app/runtime/dotfiles-reconcile"
         rec_tmpl = ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl"

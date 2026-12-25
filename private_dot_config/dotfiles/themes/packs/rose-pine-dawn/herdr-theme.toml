@@ -1,0 +1,16 @@
+[theme]
+name = "rose-pine-dawn"
+auto_switch = false
+
+[theme.custom]
+panel_bg = "reset"
+sidebar_bg = "#f2e9e1"
+active_row_bg = "#dfdad9"
+selection_bg = "#cecacd"
+surface_dim = "#f2e9e1"
+accent = "#907aa9"
+mauve = "#907aa9"
+green = "#56949f"
+yellow = "#ea9d34"
+red = "#b4637a"
+peach = "#d7827e"
