@@ -13,7 +13,6 @@ DIRECTORIES = ("libexec", "libexec/dotfiles", "libexec/dotfiles/reconcile")
 ENTRYPOINTS = (
     "dotfiles-reconcile",
     "dotfiles-fetch",
-    "agent-jail",
     "alma-server-sandbox",
     "machine",
 )

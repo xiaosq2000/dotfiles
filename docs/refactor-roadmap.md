@@ -197,7 +197,7 @@ precedes the [WireGuard lifecycle lock](../app/src/wg.rs).
 **Distribution (#59).** [Cargo staging](../app/build.rs) and the
 [Linux archive](../app/package_release.py) use the same layout:
 `<prefix>/dotfiles` plus `<prefix>/libexec/dotfiles/` containing Reconcile,
-Fetch, jail, Alma sandbox, theme, machine and `RUNTIME_VERSION`. Only `dotfiles`
+Fetch, Alma sandbox, machine and `RUNTIME_VERSION`. Only `dotfiles`
 is exposed at the root. The canonical executable selects the prefix. Missing,
 unsafe or version-mismatched runtimes stop sync and upgrade before writes;
 neither `PATH` nor home-directory helpers are fallbacks. The Chezmoi modifier
@@ -217,6 +217,14 @@ installed packaged version, set `previous` to its exact version and run
 then repeat with `doctor --json`. For a persistent rollback restore the matching
 source revision and pin before applying. Never mix helpers across versions.
 Pre-archive releases need their matching Chezmoi source and legacy scripts.
+
+### M5 — Native sandbox engine and modular TUI control plane
+
+| Change | Status | Scope |
+| --- | --- | --- |
+| PR 1 | Completed | [Native Rust jail](../app/src/jail/) powers `dotfiles jail` and the doctor backend check. Retire `app/runtime/agent-jail` from the source and archive. Verify plans and live enforcement with [check_agent_jail.py](../tests/check_agent_jail.py). |
+| PR 2 | Planned | Split TUI pages into modules and share interactive widgets. |
+| PR 3 | Planned | Add persistent agent-jail defaults to the CLI and a streamlined TUI control plane using the same policy validation. |
 
 ## Review table for independence
 

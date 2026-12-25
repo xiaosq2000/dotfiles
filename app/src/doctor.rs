@@ -8,10 +8,9 @@ use crate::model::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use crate::process::{capture, run_probe};
+use crate::process::run_probe;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
@@ -448,25 +447,6 @@ fn audit_gh_agent(hosts_path: &Path) -> GhAgentAudit {
     }
 }
 
-fn probe_jail_backend(jail_bin: &Path, probe_dir: &Path, backend: &str) -> bool {
-    if !is_executable(jail_bin) {
-        return false;
-    }
-    let mut cmd = Command::new(jail_bin);
-    cmd
-        .env_remove("DOTFILES_NO_JAIL")
-        .args([
-            "--force",
-            "--workspace",
-            &probe_dir.to_string_lossy(),
-            "--backend",
-            backend,
-            "--",
-            "/bin/true",
-        ]);
-    matches!(capture(&mut cmd, Duration::from_secs(10)), Some((0, _, _)))
-}
-
 fn check_pi_shadow_bins(home: &Path) -> Vec<String> {
     let mut shadowed = Vec::new();
     let mise_pi = home.join(".local/share/mise/shims/pi");
@@ -520,7 +500,6 @@ fn check_agents(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> 
     let agent_notify = is_executable(&home.join(".agents/hooks/agent-notify.py"));
     let gh_audit = audit_gh_agent(&home.join(".config/gh-agent/hosts.yml"));
     let gh_agent_configured = gh_audit.configured;
-    let jail_bin = crate::infra::ValidatedRuntime::resolve().map(|rt| rt.helper("agent-jail"));
 
     let active_jail = if env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1") {
         Some(
@@ -534,18 +513,15 @@ fn check_agents(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> 
     };
 
     let mut jail_backends = Vec::new();
-    let probe_dir = env::temp_dir().join(format!("dotfiles-doctor-probe-{}", std::process::id()));
-    let probe_ready = jail_bin.is_ok() && fs::create_dir_all(&probe_dir).is_ok();
-    if active_jail.as_deref() == Some("bwrap")
-        || (probe_ready
-            && jail_bin
-                .as_ref()
-                .is_ok_and(|bin| probe_jail_backend(bin, &probe_dir, "bwrap")))
-    {
+    let backend_ready = || {
+        let policy = crate::jail::policy::load_policy(
+            Some(&xdg_config_home(home).join("dotfiles/policy.json")),
+            &BTreeMap::new(),
+        );
+        crate::jail::sandbox_backend_ready(!policy.jail.blocked_tcp_ports.is_empty())
+    };
+    if active_jail.as_deref() == Some("bwrap") || backend_ready() {
         jail_backends.push("bwrap".to_string());
-    }
-    if probe_ready {
-        let _ = fs::remove_dir(&probe_dir);
     }
 
     let mut agents = BTreeMap::new();
@@ -592,9 +568,6 @@ fn check_agents(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> 
     );
 
     let mut issues = Vec::new();
-    if let Err(err) = jail_bin {
-        issues.push(format!("{err:#}"));
-    }
     if has_bundle {
         if !agent_notify {
             issues.push("agent-notify.py missing or not executable".to_string());

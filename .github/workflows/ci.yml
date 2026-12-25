@@ -89,6 +89,7 @@ jobs:
           sh -c "$(curl -fsLS get.chezmoi.io)" -- -b /usr/local/bin
           export DOTFILES_APP_BIN=app/target/debug/dotfiles
           DOTFILES_REQUIRE_BWRAP=1 python3 tests/check_app.py
+          DOTFILES_REQUIRE_BWRAP=1 python3 tests/check_agent_jail.py
           python3 tests/check_upgrade.py
           python3 tests/check_dual_profile.py
           python3 tests/check_hardware_providers.py

@@ -54,6 +54,7 @@ enum Commands {
     },
 
     /// Run a coding agent or command inside the OS-level agent-jail sandbox
+    #[command(disable_help_flag = true)]
     Jail {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -291,11 +292,16 @@ _dotfiles_dynamic_jail() {
         '--workspace:Writable workspace directory'
         '--rw:Additional writable directory'
         '--agent:Explicit agent profile (auto|none|claude|codex|agy|pi)'
+        '--wrap:Interactive agent wrapper (claude|codex|agy|pi)'
         '--backend:Sandbox backend (auto|bwrap)'
+        '--policy:Path to policy.json'
+        '--force:Enter the sandbox even if already jailed'
         '--mask-gh:Disable scoped ~/.config/gh-agent access inside sandbox'
         '--allow-herdr:Expose HERDR_SOCKET_PATH inside sandbox (high-privilege)'
         '--allow-ssh:Expose SSH_AUTH_SOCK and public ~/.ssh metadata inside sandbox'
+        '--allow-x11:Expose DISPLAY and X11 sockets'
         '--dry-run:Print sandbox plan JSON without executing'
+        '--help:Print help'
     )
     agents=(
         'claude:Claude Code inside agent-jail'
@@ -437,7 +443,7 @@ pub fn run() -> anyhow::Result<i32> {
         Some(Commands::Fetch { args }) => commands::exec_helper("dotfiles-fetch", &args),
         Some(Commands::RuntimeCheck) => Ok(i32::from(commands::checked_runtime().is_none())),
         Some(Commands::AlmaSandbox { dry_run, args }) => commands::cmd_alma_sandbox(dry_run, &args),
-        Some(Commands::Jail { args }) => commands::exec_helper("agent-jail", &args),
+        Some(Commands::Jail { args }) => crate::jail::run(&args),
         Some(Commands::Agent { action }) => match action {
             AgentAction::Skills { args } => {
                 let mut full_args = Vec::with_capacity(args.len() + 1);
