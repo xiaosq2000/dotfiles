@@ -1339,8 +1339,21 @@ assert(type(nav.setup) == "function")
             srv.close()
             thread.join(timeout=2)
 
-    # Verify Kitty orthogonal keymap + dotfiles_bridge.py integration.
+    # A theme switch must not rewrite Kitty's base config or reset window font sizes.
     kitty_conf = (ROOT / "private_dot_config/kitty/kitty.conf.tmpl").read_text(encoding="utf-8")
+    assert ".theme" not in kitty_conf
+    kitty_lines = [" ".join(line.split()) for line in kitty_conf.splitlines() if line.strip()]
+    for setting in (
+        "auto_reload_config -1",
+        "draw_minimal_borders yes",
+        "window_border_width 0.5pt",
+        "window_padding_width 4",
+        "inactive_text_alpha 1.0",
+    ):
+        assert setting in kitty_lines, f"kitty.conf missing {setting!r}"
+    assert kitty_lines[-1] == "globinclude kitty.local.conf"
+
+    # Verify Kitty orthogonal keymap + dotfiles_bridge.py integration.
     for required in (
         "map ctrl+h kitten dotfiles_bridge.py nav left",
         "map ctrl+j kitten dotfiles_bridge.py nav down",
@@ -1360,6 +1373,40 @@ assert(type(nav.setup) == "function")
         assert required in kitty_conf, f"kitty.conf missing {required!r}"
     for forbidden in ("kitty_scrollback_nvim", "IN_HERDR", "IS_VIM", "map ctrl+a ", "ctrl+f2", "ctrl+f3"):
         assert forbidden not in kitty_conf, f"kitty.conf must not retain {forbidden!r}"
+
+    # Sourcing a new tmux theme must not override the status bar layout.
+    tmux_dir = ROOT / "private_dot_config/tmux"
+    tmux_conf = (tmux_dir / "tmux.conf.tmpl").read_text(encoding="utf-8").strip().splitlines()
+    tmux_theme = (tmux_dir / "current-theme.conf.tmpl").read_text(encoding="utf-8")
+    theme_options = {line.split()[2] for line in tmux_theme.splitlines() if line.startswith("set ")}
+    for setting in (
+        "set -g status on",
+        "set -g status-position bottom",
+        "set -g status-interval 5",
+        "set -g status-justify left",
+        "set -g status-left-length 40",
+        "set -g status-right-length 40",
+        'set -g window-status-separator " "',
+        'set -gw window-status-format " #I:#W "',
+        'set -gw window-status-current-format " #I:#W "',
+    ):
+        assert setting in tmux_conf, f"tmux.conf missing {setting!r}"
+        assert setting.split()[2] not in theme_options, f"tmux theme must not own {setting!r}"
+    assert tmux_conf[-1] == 'source-file -q "{{ .chezmoi.homeDir }}/.config/tmux/tmux.local.conf"'
+
+    # Both plugin setups must run before applying the selected colorscheme.
+    pack = (ROOT / "private_dot_config/nvim/lua/config/pack.lua").read_text(encoding="utf-8")
+    setup = pack[:pack.index("vim.cmd.colorscheme(")]
+    catppuccin = setup.split('require("catppuccin").setup({', 1)[1].split("})", 1)[0]
+    assert "term_colors = true" in catppuccin and "auto_integrations = false" in catppuccin
+    integrations = catppuccin.split("integrations = {", 1)[1]
+    for plugin in ("blink_cmp", "flash", "fzf", "markview", "which_key", "treesitter"):
+        assert f"{plugin} = true" in integrations, f"missing Catppuccin integration: {plugin}"
+    lsp = integrations.split("native_lsp = {", 1)[1]
+    assert "enabled = true" in lsp
+    for diagnostic in ("errors", "hints", "warnings", "information"):
+        assert f'{diagnostic} = {{ "undercurl" }}' in lsp, diagnostic
+    assert 'if present["rose-pine"] then' in setup and 'require("rose-pine").setup({' in setup
 
     # fcitx5 Hint Trigger must not intercept Ctrl+Alt+h (scrollback pager shortcut).
     fcitx_kb = (ROOT / "private_dot_config/private_fcitx5/private_conf/keyboard.conf").read_text(encoding="utf-8")

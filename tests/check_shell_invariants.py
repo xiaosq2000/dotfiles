@@ -191,6 +191,12 @@ def check_zshrc_invariants() -> None:
     for m in matchers:
         assert "r:|=*" not in m and "l:|=*" not in m, f"anchored completion matcher breaks kitty completion: {m}"
 
+    # Let the active theme set fzf-tab foreground colors.
+    fzf_flags = re.findall(r"^\s*zstyle\s+':fzf-tab:\*'\s+fzf-flags\s+(.+)", text, re.MULTILINE)
+    assert fzf_flags, "fzf-tab fzf-flags missing from dot_zshrc"
+    for flags in fzf_flags:
+        assert "--color=fg:1,fg+:2" not in flags, f"fzf-tab overrides theme colors: {flags}"
+
     # 3. Kitty ssh wrapper behavioral checks:
     #    - Never an alias (`alias ssh=`).
     #    - Guarded on KITTY_WINDOW_ID and KITTY_PID (not TERM alone).

@@ -242,6 +242,29 @@ function M.setup()
 		require("catppuccin").setup({
 			term_colors = true,
 			auto_integrations = false,
+			integrations = {
+				blink_cmp = true,
+				flash = true,
+				fzf = true,
+				markview = true,
+				which_key = true,
+				treesitter = true,
+				native_lsp = {
+					enabled = true,
+					underlines = {
+						errors = { "undercurl" },
+						hints = { "undercurl" },
+						warnings = { "undercurl" },
+						information = { "undercurl" },
+					},
+				},
+			},
+		})
+	end
+	if present["rose-pine"] then
+		require("rose-pine").setup({
+			enable = { terminal = true },
+			styles = { bold = true, italic = true, transparency = false },
 		})
 	end
 	if present[theme.active.plugin] then

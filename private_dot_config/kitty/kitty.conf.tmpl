@@ -1,7 +1,8 @@
 # chezmoi:template:left-delimiter=[[ right-delimiter=]]
 # vim:fileencoding=utf-8:ft=kitty
 
-# Theme: [[ .theme ]] — [[ (index .themes .theme).kittyName ]]
+# Kitty 0.51+ resets per-window font sizes on config reload. Use Ctrl+Shift+F5 to reload manually.
+auto_reload_config -1
 include current-theme.conf
 
 # Fonts
@@ -18,6 +19,10 @@ cursor_trail          1
 background_opacity    1
 background_image      none
 dim_opacity           0.7
+draw_minimal_borders  yes
+window_border_width   0.5pt
+window_padding_width  4
+inactive_text_alpha   1.0
 
 # Layouts & tabs
 enabled_layouts     splits,stack
@@ -52,3 +57,6 @@ map kitty_mod+z toggle_layout stack
 # Unified Neovim scrollback pager (Herdr overlay inside Herdr, Kitty overlay outside)
 map ctrl+alt+h kitten dotfiles_bridge.py scrollback
 map ctrl+alt+/ kitten dotfiles_bridge.py scrollback --search
+
+# Machine-local overrides (silently skipped when absent).
+globinclude kitty.local.conf

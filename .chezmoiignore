@@ -56,6 +56,10 @@ tests
 .ssh/config.d/10-dotfiles-wg.conf
 .local/bin/herdr
 
+# Machine-local terminal and multiplexer overrides.
+.config/kitty/kitty.local.conf
+.config/tmux/tmux.local.conf
+
 # .secrets is a separate, local-only repository that happens to live in $HOME.
 # It must never be managed here and must never reach this public repo. chezmoi
 # would not pick it up on its own, but a stray `chezmoi add ~/.secrets` would,
