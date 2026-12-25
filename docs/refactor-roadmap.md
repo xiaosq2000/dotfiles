@@ -222,8 +222,8 @@ Pre-archive releases need their matching Chezmoi source and legacy scripts.
 
 | Change | Status | Scope |
 | --- | --- | --- |
-| PR 1 | Completed | [Native Rust jail](../app/src/jail/) powers `dotfiles jail` and the doctor backend check. Retire `app/runtime/agent-jail` from the source and archive. Verify plans and live enforcement with [check_agent_jail.py](../tests/check_agent_jail.py). |
-| PR 2 | Planned | Split TUI pages into modules and share interactive widgets. |
+| PR 1 | Completed (#65) | [Native Rust jail](../app/src/jail/) powers `dotfiles jail` and the doctor backend check. Retire `app/runtime/agent-jail` from the source and archive. Verify plans and live enforcement with [check_agent_jail.py](../tests/check_agent_jail.py). |
+| PR 2 | Completed | Each [TUI page](../app/src/tui/pages/) owns its rendering, shortcuts and footer hints. [Shared widgets](../app/src/tui/widgets/) provide layout, text formatting and checklist navigation. |
 | PR 3 | Planned | Add persistent agent-jail defaults to the CLI and a streamlined TUI control plane using the same policy validation. |
 
 ## Review table for independence
