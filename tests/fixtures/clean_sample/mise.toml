@@ -2,7 +2,7 @@
 
 [mise.dotfiles]
 tool = "github:xiaosq2000/dotfiles"
-version = "0.20.0"
+version = "0.21.0"
 version_prefix = "v"
 description = "Dotfiles CLI and TUI"
 tags = { roles = ["configuration"] }
