@@ -1,45 +1,25 @@
 # Experimental Rigor and Fair Baselines
 
-Checked on 2026-12-21.
+Checked on 2026-12-25.
 
-## 1. Baseline faithfulness and visual preview gate
+## 1. Principles
 
-Never treat a baseline or environment as verified merely because it runs without crashing.
-Before launching multi-seed sweeps, pass all six checks:
+- **Elevate baselines, credit prior work**: Tune strong baselines toward their genuine best and give prior work full credit—strong baselines sharpen the value of our own contribution.
+- **Holistic fairness with human judgment**: Fair comparison follows scientific principles, not dogmatic uniformity. When controlled variables conflict with a baseline's native regime (e.g., reward shift, encoder training, horizon), involve the human researcher and run both arms explicitly rather than handicapping a method.
+- **Human-friendly observability**: Stream every pilot and full run continuously to a visual tracker (e.g., W&B—offline+sync on air-gapped nodes—or TensorBoard) with per-term losses/grads, system RAM/VRAM curves, and demo/rollout media so humans can inspect data and dynamics quickly, while keeping local immutable raw files (`metrics.jsonl`, `summary.json`, manifest) as SSOT for paper tables.
 
-| Check | Requirement |
-| --- | --- |
-| **Visual & data preview** | Export a compact preview (**4–8 trajectories or camera frames**, never the full dataset) of demonstrations, RGB observations, and closed-loop rollouts and inspect visually before burning GPU compute to catch floating objects, staged/unnatural trajectories, camera occlusion, or clipping artifacts early. |
-| **Upstream parity** | Diff loss reduction (mean vs. sum), target/teacher update schedule, train vs. eval stochasticity, and feature scaling against official author code. Name adapted variants explicitly when exact parity is impossible. |
-| **Input sensitivity** | In deterministic eval mode, perturb task-critical observations, goals, or constraints and verify nonzero output sensitivity. |
-| **Scale & checkpoint sanity** | Confirm output magnitude and distribution match the prior without collapse. Inspect whether step-0 checkpoint winners mask downstream training collapse or reward gaming (e.g., freezing beating task completion when timeout penalty is miscalibrated). |
-| **Known-solution & gradient** | Verify expected error on an analytic test case and check analytic Jacobians or gradients against `autograd` or finite differences. |
-| **Symmetric upper bound** | Run privileged or oracle references with the exact same backbone architecture, feature encodings, privileged training inputs (e.g., critic inputs in actor-critic RL), control frequency, and eval wrapper. |
+## 2. Staged workflow and deliverables
 
-## 2. Splits, tuning, and anti-adaptive-overfitting
+| Stage | Deliverable | Promotion gate |
+| --- | --- | --- |
+| **1. Spec & pre-GPU check** (`0` GPU) | Baseline fidelity note (paper + official repo) and isolated CPU checks | Runtime checks fail fast; task-only gradient nonzero; remind human if an independent audit is warranted before multi-hour runs |
+| **2. Real-update pilot** (`5–10` min GPU) | Live-tracked pilot on real checkpoint/env (~100–250 updates), 4–8 demo/rollout previews, and resource profile (wall time, VRAM, host RAM slope) | Step-0 matches prior; loss terms balanced; post-update rollouts survive; `--mem`, worker recycling, and queue type sized from measurements |
+| **3. Single-seed pilot** (`seed=0`) | Full-horizon live run (task curves, per-term losses/grads, resource curves, rollout media) | Baselines tuned to native best first; no step-0 winner masking collapse; human inspects curves/media, decides whether to scale to multi-seed, and is reminded whether a multi-agent review is needed |
+| **4. Multi-seed confirmation** (`N×` runs) | Clean-`CODE_SHA` raw shards and verified manifest | Frozen configs, paired seeds/initial states, zero tuning on confirmation seeds |
 
-- **Three-way separation**: Strictly isolate `train`, `val_select` (checkpoint and hyperparameter selection, including step-0 evaluation), and `test_eval` (paired initial states and seeds across all methods, never offset by arm index).
-- **Cluster-level splitting**: Split by trajectory, episode, or scene rather than correlated transitions, and verify byte- or hash-level zero intersection across splits.
-- **Train–validation distribution parity**: When training applies data, state, or action augmentation, align the validation objective and distribution so early stopping does not revert to undertrained early steps. Reset or reactivate the correct scene view in pooled simulators after every validation pass.
-- **Dev-exposed test hygiene**: Once a `test_eval` seed or scene panel has been inspected across iterations to diagnose bugs or refine methods, treat those numbers as development evidence and hold out fresh training seeds and uninspected test scenarios for final confirmation.
-- **Equalized budgets**: Match model capacity, feature encodings, and total updates (`batch_size * steps`) across compared learned baselines; document unavoidable structural differences explicitly.
-- **Symmetric tuning on a priori grids**: Sweep sensitive hyperparameters for both the proposed method and baselines over compact, clean round grids declared before running (e.g., `{0.1, 0.3, 1.0}`; `1.0x, 1.5x, 2.0x, 3.0x`). Keep grids and protocols uniform across benchmarks in the same paper.
-- **Single operating point per baseline**: Select one validation-winning operating point per method via one pre-declared rule (e.g., highest success, breaking ties by lowest violation) applied consistently across all metrics—never pairing different settings for different columns. Keep full sweeps in the appendix.
-- **Single-variable ablations**: Change one factor per ablation row. Assert in tests or logs that distinct arm names execute distinct code paths without hidden detach or temperature confounds.
-- **Clean main-table taxonomy**: Group main comparison tables into distinct blocks when applicable: (1) *Without Finetuning / Pretrained Prior*, (2) *Privileged / Analytical Reference*, and (3) *Non-Oracle Learned Baselines + Proposed*.
+## 3. Hard boundaries
 
-## 3. Telemetry, metrics, and statistical hygiene
-
-- **Post-clip and post-step fidelity**: Record actual executed actions (`u_exec` after clipping and scaling) in demonstrations, avoid bimodal symmetry cancellation in scripted demonstrators, and log post-step rather than pre-action terminal states.
-- **Exhaustive outcome accounting**: Assert `success_rate + violation_rate + timeout_or_other_rate == 1.0`. Separate mutually-exclusive `primary_cause_rates` (summing to `violation_rate`) from concurrent `incident_rates` and non-terminating warnings.
-- **Boundary unit tests on metrics**: Test geometric and summary metrics on extreme edge cases (zero variance, zero gradients, rank deflation, rank inflation).
-- **Verified physical units**: Apply action scaling and `dt` before labeling physical quantities (`m/s`, `rad/s`, `N`). Never combine heterogeneous units into a single norm.
-- **No oracle post-filtering or result gates**: Report unfiltered `All` metrics alongside tail quantiles (`p95`, `max`). Never filter evaluation draws with ground-truth labels or add win-rate/speedup `RuntimeError` assertions to benchmark scripts.
-- **Uniform uncertainty reporting**: Use uniform sample SD (`ddof=1`), 95% Bootstrap or Wilson CIs, and explicit SD vs. SE plot labels. Distinguish single-policy episode binomial CIs from cross-training-seed variance.
-
-## 4. Provenance, storage, and compute preflight
-
-- **Honest provenance stamps**: Record real `git_sha`, `git_dirty`, per-stage `component_git_sha`, hardware, seed list, full hyperparameters, and operator/model schema version in every `summary.json` and checkpoint. Never hardcode constant stamps, and fail fast when loading checkpoints with incompatible schema versions.
-- **Cross-machine storage manifest**: Keep heavy `.pt`, `.npz`, and raw datasets outside git under `$<PROJECT>_STORAGE_DIR`. Track canonical artifacts in a committed `results/storage_manifest.json` (`path`, `size_bytes`, `sha256`) with manifest/verify/mirror helpers.
-- **Git LFS boundary**: Use Git LFS only in companion engineering repositories for compact tracked media or plots; never enable Git LFS in an Overleaf-synced manuscript repository.
-- **Shared-server preflight**: Inspect `nvidia-smi` and foreign compute PIDs/UIDs before choosing GPUs. Measure single-job host PSS RAM before scaling concurrency, prefer shared simulator pools (`snapshot`/`restore`) over duplicate train/val/test pools, and launch long runs in persistent `herdr` panes (or Slurm) with metered proxy variables unset for downloads.
+- **Parity & upper bounds**: Equalize capacity, encodings, and update budgets when structurally compatible; name adapted variants explicitly. Run privileged/oracle references with identical backbones and wrappers.
+- **Splits & selection**: Isolate episode/scene-clustered `train`, `val_select`, and paired `test_eval` with zero hash intersection. Treat any inspected `test_eval` panel as dev evidence and hold out fresh confirmation seeds/panels. Select one `val_select` operating point per method via one pre-declared rule over clean a priori grids; keep ablations single-variable and tables grouped (*Pretrained Prior* / *Privileged Reference* / *Learned Baselines + Proposed*).
+- **Metrics & physical honesty**: Never substitute offline/held-out proxies for closed-loop evaluation. Record post-clip actions and post-step outcomes (`success + violation + other == 1.0`, unfiltered `All` + tail quantiles, verified physical units, uniform `ddof=1` SD and 95% CIs). Use scale-aware divergence aborts on bounded targets, never hardcoded constants or win-rate assertions.
+- **Fail-fast provenance & compute hygiene**: Stamp real `git_sha`, `git_dirty`, schema, and hyperparameters everywhere. Enforce trusted SHA-256, training-budget metadata, and `is_preflight == False` on all staged/auxiliary checkpoints at load and verification time. Keep heavy artifacts outside git (`results/storage_manifest.json`) and never enable Git LFS in Overleaf repos. Use preemptible queues only for verified-resumable workloads; check foreign GPU UIDs, recycle leaking worker pools, and unset metered proxies before downloads.

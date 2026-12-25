@@ -1,23 +1,24 @@
 # Adversarial Audit and Forensic Verification
 
-Checked on 2026-12-21.
+Checked on 2026-12-25.
 
 Store all audit briefs, reviewer reports, verification scripts, and JSON
 outputs under `<code-repo>/reviews/YYYY-MM-DD-<stage>-audit/` indexed by
 `<code-repo>/reviews/README.md`. Move superseded waves to
 `<code-repo>/reviews/archive/`. Keep `<paper-repo>` Overleaf `main` untouched.
 
-## Stage 1: Pre-sweep / post-seed-0 blind multi-model audit
+## Stage 1: Pre-GPU / pre-sweep blind audit
 
-Run before committing full multi-seed compute or right after the first seed
-completes, to catch silent protocol, math-to-code, and baseline defects early.
+Run when scheduled by the human before multi-hour GPU training or before scaling
+to multi-seed sweeps, to catch silent protocol, math-to-code, and baseline
+defects early.
 
 ### Procedure
 
 1. **Freeze commits**: Record clean `CODE_SHA` and `PAPER_SHA` (`git_dirty == False`).
 2. **Blind read-only fan-out**: Launch 3–4 independent read-only reviewer agents across diverse models or review angles in fresh sessions (ZLab LLM.3–LLM.4). Keep reviewers **blind to internal bug lists or remediation drafts** so they do not anchor on known issues. Verify `git status` shows zero edits afterward.
 3. **Audit scope**:
-   - Math-to-code equivalence: objective reductions, normalization order, analytic Jacobians, unexpected `.detach()` calls, and schema mismatches across checkpoints.
+   - Math-to-code equivalence & CPU probes: objective reductions, normalization order, analytic Jacobians, unexpected `.detach()` calls, isolated CPU probes (separate task-only gradient nonzero, auxiliary checkpoint/budget tampering), and schema mismatches across checkpoints.
    - Baseline fidelity: compare local adaptations directly against upstream author repositories.
    - Train–validation traps: augmentation mismatch during early stopping, step-0 checkpoint winners hiding collapse, pooled-env state leaks after validation.
    - Reward/termination gaming and telemetry bugs: freezing beating exploration, pre-clip vs. post-clip action logging, pre-action vs. post-step metrics.
