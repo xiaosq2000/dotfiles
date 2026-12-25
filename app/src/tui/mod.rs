@@ -3,19 +3,23 @@ pub mod app;
 pub mod cards;
 pub mod docs;
 mod jobs;
+mod pages;
 mod software;
 #[cfg(test)]
 mod render_tests;
 pub mod theme;
 mod topology;
 pub mod ui;
+mod widgets;
 
 use crate::doctor::build_bootstrap_snapshot;
-use crate::herdr;
+#[cfg(test)]
+use crate::network;
 use crate::infra::home_dir;
-use crate::network::{self, MuxCleanResult};
 use anyhow::Result;
-use app::{App, NetworkItemKind, PauseMode, PendingAction, Tab, ToolItemKind};
+use app::{App, PauseMode, PendingAction, Tab};
+#[cfg(test)]
+use app::{NetworkItemKind, ToolItemKind};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
     MouseButton, MouseEventKind,
@@ -24,7 +28,8 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use jobs::{Jobs, Update};
+use jobs::Jobs;
+use pages::network::clean_mux_in_tui;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Position;
@@ -34,7 +39,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-fn current_dotfiles_exe() -> String {
+pub(super) fn current_dotfiles_exe() -> String {
     // Never resolve a replacement engine on PATH. Subcommands validate their
     // runtime again when the queued action executes.
     env::current_exe()
@@ -182,14 +187,6 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
     result
 }
 
-fn toggle_topology(app: &mut App) {
-    app.topology_view = app.topology_view.toggle();
-    app.status_msg = Some(match app.topology_view {
-        app::TopologyView::Layered => "Topology view: global layered".to_string(),
-        app::TopologyView::Local => "Topology view: local routes".to_string(),
-    });
-}
-
 fn handle_mouse(app: &mut App, kind: MouseEventKind, pos: Position) {
     app.pending_g = None;
     app.pending_z = None;
@@ -224,7 +221,7 @@ fn handle_mouse(app: &mut App, kind: MouseEventKind, pos: Position) {
                 app.inspector_scroll = 0;
             }
             None if app.topology_rect.contains(pos) && pos.y == app.topology_rect.y => {
-                toggle_topology(app)
+                pages::network::toggle_topology(app)
             }
             None => return,
         }
@@ -280,21 +277,11 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
         return;
     }
 
-    if app.tab == Tab::Software && (mods - KeyModifiers::SHIFT).is_empty() {
-        if code == KeyCode::Char('z') {
-            app.pending_z = Some(std::time::Instant::now());
-            return;
-        }
-        if let KeyCode::Char(c @ ('M' | 'R' | 'a')) = code
-            && pending_z.is_some_and(|at| at.elapsed() < Duration::from_secs(1))
-        {
-            app.clear_filter();
-            app.library.focused = true;
-            let current = app.library.current;
-            app.library.fold(c);
-            if current != app.library.current {
-                app.software.index = 0;
-            }
+    // Only a fold key may consume the previous prefix. Other keys, including
+    // modal input above, cancel it even if they never reach the page dispatcher.
+    if app.tab == Tab::Software && pages::software::is_fold_key(code) {
+        app.pending_z = pending_z;
+        if pages::handle_key(app, code, mods, jobs) {
             return;
         }
     }
@@ -400,11 +387,6 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
         KeyCode::End | KeyCode::Char('G') if (mods - KeyModifiers::SHIFT).is_empty() => {
             app.jump(true)
         }
-        KeyCode::Char('[') if app.tab == Tab::Software => {
-            app.clear_filter();
-            app.library.focused = true;
-        }
-        KeyCode::Char(']') if app.tab == Tab::Software => app.library.focused = false,
         KeyCode::Down | KeyCode::Char('j') => app.move_down(),
         KeyCode::Up | KeyCode::Char('k') => app.move_up(),
         KeyCode::Char('J') | KeyCode::PageDown => app.scroll_inspector_down(3),
@@ -417,381 +399,16 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
                 "Privacy mask: OFF".to_string()
             });
         }
-        KeyCode::Char('[') if app.tab == Tab::Machines => {
-            app.prev_machine_doc_page();
-        }
-        KeyCode::Char(']') if app.tab == Tab::Machines => {
-            app.next_machine_doc_page();
-        }
-        KeyCode::Char('/') if matches!(app.tab, Tab::Software | Tab::Agents) => {
-            if app.tab == Tab::Software { app.library.focused = false; }
-            let list = app.browser_mut();
-            list.before_search.get_or_insert(list.index);
-            app.filter_active = true;
-        }
         KeyCode::Char('r') => {
             if !app.refreshing {
                 app.status_msg = Some("Refreshing state...".to_string());
                 jobs.refresh(app, Some("Refreshed host state.".into()));
             }
         }
-        _ if app.refreshing => {}
-        KeyCode::Char('s') if app.tab == Tab::Safety => {
-            app.pending_action = Some(PendingAction::RunCommand {
-                label: "dotfiles sync".to_string(),
-                prog: current_dotfiles_exe(),
-                args: vec!["sync".to_string()],
-                pause: PauseMode::Always,
-            });
-        }
-        KeyCode::Char('u') if app.tab == Tab::Safety => {
-            app.pending_action = Some(PendingAction::RunCommand {
-                label: "dotfiles update".to_string(),
-                prog: current_dotfiles_exe(),
-                args: vec!["update".to_string()],
-                pause: PauseMode::Always,
-            });
-        }
-        KeyCode::Char('d') if app.tab == Tab::Safety => {
-            app.pending_action = Some(PendingAction::RunCommand {
-                label: "chezmoi diff".to_string(),
-                prog: "chezmoi".to_string(),
-                args: vec![
-                    "diff".to_string(),
-                    "--exclude".to_string(),
-                    "externals".to_string(),
-                ],
-                pause: PauseMode::Always,
-            });
-        }
-        KeyCode::Char('c') if app.tab == Tab::Safety => {
-            app.pending_action = Some(PendingAction::RunCommand {
-                label: "dotfiles check".to_string(),
-                prog: "mise".to_string(),
-                args: vec!["run".to_string(), "check".to_string()],
-                pause: PauseMode::Always,
-            });
-        }
-        KeyCode::Enter | KeyCode::Char('x') if app.tab == Tab::Safety => {
-            app.queue_runtime(
-                "agent-jail --agent none --dry-run".to_string(),
-                vec![
-                    "jail".into(),
-                    "--agent".to_string(),
-                    "none".to_string(),
-                    "--dry-run".to_string(),
-                    "--".to_string(),
-                    "true".to_string(),
-                ],
-                PauseMode::Always,
-            );
-        }
-        KeyCode::Enter if app.tab == Tab::Themes => {
-            if let Some(item) = app.themes.get(app.theme_idx) {
-                jobs.apply_theme(app, item.slug.clone());
-            }
-        }
-        KeyCode::Char('p') if app.tab == Tab::Themes => {
-            if let Some(item) = app.themes.get(app.theme_idx) {
-                app.queue_runtime(
-                    format!("theme --dry-run {}", item.slug),
-                    vec!["theme".into(), "--dry-run".to_string(), item.slug.clone()],
-                    PauseMode::Always,
-                );
-            }
-        }
-        KeyCode::Enter if app.browsing_collections() => {
-            if app.library.groups[app.library.current].branch {
-                app.library.fold('a');
-            } else {
-                app.library.focused = false;
-            }
-        }
-        KeyCode::Enter | KeyCode::Char('x') if app.tab == Tab::Agents => {
-            if let Some(ToolItemKind::Agent(agent)) = app.selected_tool_item() {
-                app.queue_runtime(
-                    format!("agent-jail --wrap {agent} --dry-run"),
-                    vec![
-                        "jail".into(),
-                        "--wrap".to_string(),
-                        agent.to_string(),
-                        "--dry-run".to_string(),
-                    ],
-                    PauseMode::Always,
-                );
-            }
-        }
-        KeyCode::Char('S') if app.tab == Tab::Agents => {
-            app.queue_runtime(
-                "agent skills".to_string(),
-                vec!["reconcile".into(), "skills".to_string()],
-                PauseMode::Always,
-            );
-        }
-        KeyCode::Char('u') if app.tab == Tab::Software => {
-            if !app.upgrade_probe_in_flight {
-                app.request_upgrade_probe = true;
-            }
-        }
-        KeyCode::Char('U') if app.tab == Tab::Software && !app.library.focused => {
-            let Some(ToolItemKind::Toolchain(idx)) = app.selected_tool_item() else {
-                return;
-            };
-            let row = &app.toolchain_rows[idx];
-            if row.managed_by_sync() {
-                app.status_msg = Some("Not an upgrade target. Managed by dotfiles sync.".into());
-                return;
-            }
-            let target = format!("{}:{}", row.layer, row.id);
-            let label = format!("dotfiles upgrade {target}");
-            let args = vec!["upgrade".to_string(), target];
-            app.pending_action = Some(PendingAction::RunCommand {
-                label,
-                prog: current_dotfiles_exe(),
-                args,
-                pause: PauseMode::Always,
-            });
-        }
-        KeyCode::Char('f') if app.tab == Tab::Software => {
-            app.queue_runtime(
-                "dotfiles fetch sync".to_string(),
-                vec!["fetch".into(), "sync".to_string()],
-                PauseMode::Always,
-            );
-        }
-        KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Char('t') if app.tab == Tab::Network => {
-            activate_network_item_in_tui(app, jobs);
-        }
-        KeyCode::Char('R') if app.tab == Tab::Network => {
-            restart_network_item_in_tui(app, jobs);
-        }
-        KeyCode::Char('s') if app.tab == Tab::Network => {
-            if app.snapshot.herdr.dev_selected
-                && (!app.snapshot.herdr.declared.is_empty() || app.selected_herdr_entry().is_some())
-            {
-                app.pending_action = Some(PendingAction::RunCommand {
-                    label: "dotfiles network herdr sync".to_string(),
-                    prog: current_dotfiles_exe(),
-                    args: vec![
-                        "network".to_string(),
-                        "herdr".to_string(),
-                        "sync".to_string(),
-                    ],
-                    pause: PauseMode::Always,
-                });
-            }
-        }
-        KeyCode::Char('p') if app.tab == Tab::Network => {
-            if app.selected_herdr_entry().is_some() {
-                jobs.probe_herdr(app);
-            } else {
-                app.status_msg = Some("Probing network peers...".to_string());
-                jobs.probe_network(app);
-            }
-        }
-        KeyCode::Char('x') if app.tab == Tab::Network => {
-            if let Some(entry) = app.selected_herdr_entry()
-                && let Some(id) = entry.profile_id.clone()
-            {
-                let name = entry.name.clone();
-                app.pending_action = Some(PendingAction::RunCommand {
-                    label: format!("dotfiles network herdr remove {name}"),
-                    prog: current_dotfiles_exe(),
-                    args: vec![
-                        "network".to_string(),
-                        "herdr".to_string(),
-                        "remove".to_string(),
-                        id,
-                    ],
-                    pause: PauseMode::Always,
-                });
-            } else {
-                clean_mux_in_tui(app, jobs);
-            }
-        }
-        KeyCode::Char('v') if app.tab == Tab::Network => toggle_topology(app),
-        KeyCode::Char('e') if matches!(app.tab, Tab::Network | Tab::Hardware) => {
-            app.status_msg = Some("No editable config file for this item.".into())
-        }
-        KeyCode::Char('e') if app.tab == Tab::Machines => {
-            edit_machine_doc_in_tui(app);
-        }
-        _ => {}
-    }
-}
-
-fn edit_machine_doc_in_tui(app: &mut App) {
-    let Some(page) = app.active_machine_doc_page() else {
-        app.status_msg = Some("No local skill doc available to edit for this machine.".to_string());
-        return;
-    };
-    let editor = env::var("EDITOR")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "vi".to_string());
-    app.pending_action = Some(PendingAction::RunCommand {
-        label: format!("{editor} ~/{} (run `chezmoi re-add` to persist)", page.rel_path),
-        prog: editor,
-        args: vec![page.abs_path.to_string_lossy().into_owned()],
-        pause: PauseMode::Never,
-    });
-}
-
-fn activate_herdr_entry_in_tui(
-    app: &mut App,
-    jobs: &mut Jobs,
-) {
-    let Some(entry) = app.selected_herdr_entry().cloned() else {
-        return;
-    };
-    if !entry.saved {
-        app.pending_action = Some(PendingAction::RunCommand {
-            label: format!("dotfiles network herdr add {}", entry.target),
-            prog: current_dotfiles_exe(),
-            args: vec![
-                "network".to_string(),
-                "herdr".to_string(),
-                "add".to_string(),
-                entry.target.clone(),
-                "--label".to_string(),
-                entry.name.clone(),
-            ],
-            pause: PauseMode::Always,
-        });
-        return;
-    }
-
-    let Some(profile_id) = entry.profile_id else {
-        return;
-    };
-    let enable = !entry.enabled;
-    let name = entry.name;
-    app.status_msg = Some(format!(
-        "{} Herdr machine '{}'...",
-        if enable { "Enabling" } else { "Disabling" },
-        name
-    ));
-    jobs.change(app, move || {
-        match herdr::set_machine_enabled(&profile_id, enable) {
-            Ok(()) => format!(
-                "Herdr machine '{}': {}",
-                name,
-                if enable { "enabled" } else { "disabled" }
-            ),
-            Err(err) => format!(
-                "Failed to {} Herdr machine '{}': {err}",
-                if enable { "enable" } else { "disable" },
-                name
-            ),
-        }
-    });
-}
-
-fn activate_network_item_in_tui(
-    app: &mut App,
-    jobs: &mut Jobs,
-) {
-    let Some(item) = app.network_items.get(app.network_idx).cloned() else {
-        return;
-    };
-    match item {
-        NetworkItemKind::HerdrFederation(_) => {
-            activate_herdr_entry_in_tui(app, jobs);
-        }
-        NetworkItemKind::LocalHost | NetworkItemKind::Peer(_) => {
-            app.status_msg = Some("Probing network peers...".to_string());
-            jobs.probe_network(app);
-        }
-        NetworkItemKind::Connection(_) => {}
-    }
-}
-
-fn restart_network_item_in_tui(
-    app: &mut App,
-    jobs: &mut Jobs,
-) {
-    let Some(item) = app.network_items.get(app.network_idx).cloned() else {
-        return;
-    };
-    match item {
-        NetworkItemKind::HerdrFederation(_) => {
-            if let Some(entry) = app.selected_herdr_entry()
-                && let Some(id) = entry.profile_id.clone()
-            {
-                let name = entry.name.clone();
-                app.pending_action = Some(PendingAction::RunCommand {
-                    label: format!("dotfiles network herdr reconnect {name}"),
-                    prog: current_dotfiles_exe(),
-                    args: vec![
-                        "network".to_string(),
-                        "herdr".to_string(),
-                        "reconnect".to_string(),
-                        id,
-                    ],
-                    pause: PauseMode::Always,
-                });
-            }
-        }
-        NetworkItemKind::LocalHost | NetworkItemKind::Connection(_) | NetworkItemKind::Peer(_) => {
-            app.last_rate_at = None;
-            jobs.probe_network(app);
-            app.status_msg = Some("Refreshing network telemetry...".to_string());
+        _ => {
+            pages::handle_key(app, code, mods, jobs);
         }
     }
-}
-
-fn clean_mux_in_tui(app: &mut App, jobs: &mut Jobs) {
-    // Capture the exact selection before starting work. Only an explicitly selected peer
-    // may have a live session closed; bulk cleanup is always stale-only.
-    let selected = match app.network_items.get(app.network_idx) {
-        Some(NetworkItemKind::Peer(name)) => Some(name.clone()),
-        _ => None,
-    };
-    let targets: Vec<_> = app.snapshot.network.peers.iter()
-        .filter(|peer| selected.as_ref().is_none_or(|name| name == &peer.name))
-        .filter_map(|peer| {
-            Some((
-                peer.name.clone(),
-                peer.alias.clone(),
-                peer.control_path.clone()?,
-            ))
-        })
-        .collect();
-    if let Some(name) = &selected && targets.is_empty() {
-        app.status_msg = Some(format!("No SSH ControlPath configured for {name}."));
-        return;
-    }
-    app.status_msg = Some("Checking SSH mux sockets...".into());
-    jobs.run(app, move || {
-        let mut cleaned = Vec::new();
-        let mut states = Vec::new();
-        for (name, alias, path) in targets {
-            let result = network::clean_mux_socket(&alias, &path, selected.is_some());
-            let state = network::inspect_control_socket(&alias, &path);
-            states.push((name.clone(), state));
-            if selected.is_some() {
-                let message = match result {
-                    MuxCleanResult::Closed => format!("Closed SSH mux master for {name}."),
-                    MuxCleanResult::RemovedStale => {
-                        format!("Removed stale SSH mux socket for {name}.")
-                    }
-                    MuxCleanResult::NotPresent => format!("No SSH mux socket present for {name}."),
-                    MuxCleanResult::SkippedAlive => format!("Kept active SSH mux for {name}."),
-                    MuxCleanResult::Failed => format!("Failed to clean SSH mux socket for {name}."),
-                };
-                return Update::Mux(states, message);
-            }
-            if result == MuxCleanResult::RemovedStale {
-                cleaned.push(name);
-            }
-        }
-        let message = if cleaned.is_empty() {
-            "No stale SSH mux sockets found.".to_string()
-        } else {
-            format!("Removed stale SSH mux socket(s): {}.", cleaned.join(", "))
-        };
-        Update::Mux(states, message)
-    });
 }
 
 fn edit_config(cfg_src: PathBuf) -> PendingAction {
