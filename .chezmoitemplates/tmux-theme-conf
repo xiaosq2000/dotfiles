@@ -1,0 +1,18 @@
+{{- $c := .theme.fzf -}}
+{{- $s := .theme.starship -}}
+set -g status-style "bg=default,fg={{ $c.fg }}"
+set -g status-left "#[fg={{ $s.primary }},bold]#{?client_prefix,#[fg={{ $s.warn }}],}  #S #[fg={{ $c.border }},nobold]│ "
+set -g status-right "#{?window_zoomed_flag,#[fg={{ $s.warn }}]󰁌  ,}#[fg={{ $s.accent }}]󰃰 %H:%M "
+
+set -gw window-status-style "bg=default,fg={{ $c.fg }}"
+set -gw window-status-current-style "bg={{ $s.surface }},fg={{ $c.fgPlus }},bold"
+set -gw window-status-activity-style "fg={{ $s.warn }}"
+set -gw window-status-bell-style "fg={{ $s.error }},bold"
+
+set -g pane-border-style "fg={{ $c.border }}"
+set -g pane-active-border-style "fg={{ $s.primary }}"
+set -g message-style "bg={{ $s.surface }},fg={{ $c.fgPlus }}"
+set -g message-command-style "bg={{ $s.surface }},fg={{ $s.primary }}"
+set -gw mode-style "bg={{ $s.surface }},fg={{ $c.fgPlus }}"
+set -g display-panes-colour "{{ $c.fg }}"
+set -g display-panes-active-colour "{{ $s.primary }}"

@@ -1,0 +1,3 @@
+{{- if hasKey .themes "catppuccin-latte" -}}
+{{- includeTemplate "starship-theme" (dict "slug" "catppuccin-latte" "theme" (index .themes "catppuccin-latte") "schemes" .schemes) -}}
+{{- end -}}

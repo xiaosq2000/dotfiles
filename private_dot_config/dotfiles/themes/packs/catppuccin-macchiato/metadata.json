@@ -1,0 +1,10 @@
+{
+  "appearance": "dark",
+  "nvim": {
+    "plugin": "catppuccin",
+    "scheme": "catppuccin-macchiato"
+  },
+  "schema_version": 1,
+  "scheme": "catppuccin",
+  "slug": "catppuccin-macchiato"
+}

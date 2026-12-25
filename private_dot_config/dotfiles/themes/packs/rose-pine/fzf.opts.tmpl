@@ -1,0 +1,3 @@
+{{- if hasKey .themes "rose-pine" -}}
+{{- includeTemplate "fzf-theme-opts" (dict "slug" "rose-pine" "theme" (index .themes "rose-pine")) -}}
+{{- end -}}

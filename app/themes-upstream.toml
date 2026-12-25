@@ -1,0 +1,254 @@
+# Pin commits here, then run mise run theme:sync -- --update-hashes and review the diff.
+# upstream_sha256 covers raw bytes; output_sha256 includes provenance, transforms and EOF normalization.
+
+[variants.rose-pine.kitty]
+repo = "rose-pine/kitty"
+commit = "d254b3c5a119"
+path = "dist/rose-pine.conf"
+upstream_sha256 = "0fe7866f628d9a067a6f95d245e229c80f9b9f39f9c723ab873eadae66e634ed"
+output_sha256 = "2758dbe5285fee45e4c4d3e6884a1d04dddc269153a4c1a7c9a1aa3c1c99c4e5"
+transform = "append_tab_bar_background"
+
+[variants.rose-pine.btop]
+repo = "rose-pine/btop"
+commit = "c27e5d48e44e"
+path = "rose-pine.theme"
+upstream_sha256 = "088675387b0b3665f0424ac6b250748decd8f2387a0acf821bc8f47a80cfd2c6"
+output_sha256 = "b5f0faa5ec7d1c0680e66402a435155ed8a66d802d4ea1f7f297962a6295355d"
+
+[variants.rose-pine.yazi]
+repo = "rose-pine/yazi"
+commit = "c89d745573d4"
+path = "flavors/rose-pine.yazi/flavor.toml"
+upstream_sha256 = "68632b9dc12328d59b437e9a45cfbdabb32129118b93ad6ca03a1188883a0a54"
+output_sha256 = "60578d8a511a0e4936d7e25a3ae768513ab3096717900ab07a45c224f8b6e3a5"
+
+[variants.rose-pine.lazygit]
+repo = "rose-pine/lazygit"
+commit = "acc968a6090b"
+path = "themes/rose-pine.yml"
+upstream_sha256 = "c633466ec21b92a6e0a2762c75ecb76608e09184d6a05210b523ca19e1d8a0fa"
+output_sha256 = "12f233a937d7c884361d9fa50584aa92be8fe2d19c8a4d98af93496f0a5a5d34"
+
+[variants.rose-pine.eza]
+repo = "rose-pine/eza"
+commit = "ffd796b8265c"
+path = "dist/rose-pine.yml"
+upstream_sha256 = "192d052032663e6983c2756242a3451d6986591211aceaa1e7beb9ab6f75c180"
+output_sha256 = "9293664834451467b5b1b501dee95fa95dff30bbad48571fb351aeb1e2bd7f74"
+
+[variants.rose-pine-moon.kitty]
+repo = "rose-pine/kitty"
+commit = "d254b3c5a119"
+path = "dist/rose-pine-moon.conf"
+upstream_sha256 = "8af22f846dbf76e29f517789a9c61f1a794ace94796f1855d3e477153e8017ae"
+output_sha256 = "e0565e80e5cfb72b55b5a41c08bdc14a2353f8c7955440b3fb3668203b67c979"
+transform = "append_tab_bar_background"
+
+[variants.rose-pine-moon.btop]
+repo = "rose-pine/btop"
+commit = "c27e5d48e44e"
+path = "rose-pine-moon.theme"
+upstream_sha256 = "88936158043ac7397a12c234c16c6d375e3f2aa67b61664525aa853998cb3bc8"
+output_sha256 = "80218a92f0d4dae8d68e3ddcdfaa13746fed97dc8d48951d7a01cf4625ee17b2"
+
+[variants.rose-pine-moon.yazi]
+repo = "rose-pine/yazi"
+commit = "c89d745573d4"
+path = "flavors/rose-pine-moon.yazi/flavor.toml"
+upstream_sha256 = "ff3c0969b65124ab53aa1ec889f8b28aeaf32ee57db27611a259f9e179930367"
+output_sha256 = "0f6d7c48fd91b2cb12de0636bd23046734cf285bab32316e14641274edaf2431"
+
+[variants.rose-pine-moon.lazygit]
+repo = "rose-pine/lazygit"
+commit = "acc968a6090b"
+path = "themes/rose-pine-moon.yml"
+upstream_sha256 = "b5426b9018d4eb4f7a305a0c81e225b24a000abac959ebae62ee8393c8af69a6"
+output_sha256 = "2b337b1f6709b37d703d783f6f98b80ccfa5f78d1da574e41b098d5571b4d5b7"
+
+[variants.rose-pine-moon.eza]
+repo = "rose-pine/eza"
+commit = "ffd796b8265c"
+path = "dist/rose-pine-moon.yml"
+upstream_sha256 = "764a50c649d0ec659c1188ab7fe1d1449a9dfbff1b4f86a76b9ef947143d1309"
+output_sha256 = "3b883b5414e3e1fae50465d75bc90840e647038f5a274f7b436584577bdec0dc"
+
+[variants.rose-pine-dawn.kitty]
+repo = "rose-pine/kitty"
+commit = "d254b3c5a119"
+path = "dist/rose-pine-dawn.conf"
+upstream_sha256 = "e6729a0992eaf22f63b19cbf9c2310469e797a0e2588293c530bbc9895e4b1b6"
+output_sha256 = "d15e456f499445c16dbf74262cf179122671672833d3df6521ab1e786546eb96"
+transform = "append_tab_bar_background"
+
+[variants.rose-pine-dawn.btop]
+repo = "rose-pine/btop"
+commit = "c27e5d48e44e"
+path = "rose-pine-dawn.theme"
+upstream_sha256 = "9c5863fefe2ccce52e06efc0c9d7a6f1f75387e0dec50452bb0bbb56266743ac"
+output_sha256 = "33c2bbd217534f756dd8eaecfbfb71cc411d525b67a95722634e82030cc0630d"
+
+[variants.rose-pine-dawn.yazi]
+repo = "rose-pine/yazi"
+commit = "c89d745573d4"
+path = "flavors/rose-pine-dawn.yazi/flavor.toml"
+upstream_sha256 = "d5f84eab9b9ffa883078f66fee81070c078c2d6d392a37905a68b615ef3e11d4"
+output_sha256 = "d821720a80e61c9065b1532a245403dd338be332f5d600e7891d6ab02a0a725d"
+
+[variants.rose-pine-dawn.lazygit]
+repo = "rose-pine/lazygit"
+commit = "acc968a6090b"
+path = "themes/rose-pine-dawn.yml"
+upstream_sha256 = "5c3cb95302cc7de916458685cec0fc5514d9870cf4fc474d0e6b19aa35de6cbf"
+output_sha256 = "05bf528f12ad274734fd9745448387eadeb8f34f47d4bf06926ce6a231186396"
+
+[variants.rose-pine-dawn.eza]
+repo = "rose-pine/eza"
+commit = "ffd796b8265c"
+path = "dist/rose-pine-dawn.yml"
+upstream_sha256 = "11812fb396568ffa73960d4a28339691d232469badcff23c314145f388b10fa8"
+output_sha256 = "62bf2ab8ed059457dc25072ee5c9d18926a559fa503602448ae76932eddce3c5"
+
+[variants.catppuccin-mocha.kitty]
+repo = "catppuccin/kitty"
+commit = "177d447f0c36"
+path = "themes/mocha.conf"
+upstream_sha256 = "08781c2697e42125a23080514135a16be701768102c0a7c535e769c14fdfdcf6"
+output_sha256 = "9932555b2500483b4e8d425e682ef21a7827c57344843eb264e002a459a78e5f"
+
+[variants.catppuccin-mocha.btop]
+repo = "catppuccin/btop"
+commit = "f437574b600f"
+path = "themes/catppuccin_mocha.theme"
+upstream_sha256 = "4c7469ab9bda282c1ff606aca37c9c0b84cd0cb66d041e4e7e1fed39791f4644"
+output_sha256 = "db16e3cc1317071fb513c66538624a73a1d158f3fa32fb06bb1082d83af926bb"
+
+[variants.catppuccin-mocha.yazi]
+repo = "catppuccin/yazi"
+commit = "d62802be3921"
+path = "themes/mocha/catppuccin-mocha-mauve.toml"
+upstream_sha256 = "79d14028498ecf7da42fe3dc53b4436b43a24c723a0dea93020bffd23d235436"
+output_sha256 = "fea2c6d91b17ee8bc751481ea46aad69c548f19ca56d3c4e6fea7c592323ed3d"
+transform = "clear_yazi_syntect_theme"
+
+[variants.catppuccin-mocha.lazygit]
+repo = "catppuccin/lazygit"
+commit = "1a4b26cbc2b5"
+path = "themes-mergable/mocha/mauve.yml"
+upstream_sha256 = "c589209bf5975eb75563fef8d81f54caf612fe624f879065a7dfd74a96dc50e0"
+output_sha256 = "afaca28c16cd799a90bb7b656c8927bfc738e69812c86c7177e61180f2e21477"
+
+[variants.catppuccin-mocha.eza]
+repo = "catppuccin/eza"
+commit = "70f805f6cc27"
+path = "themes/mocha/catppuccin-mocha-mauve.yml"
+upstream_sha256 = "4870baf68074aab617a51148f758a22d33235f814135d243615e402d2eb0fdb7"
+output_sha256 = "6579759af66031ef5cb82c45bbb840bafb68431ca677d983f0da402bda9e2338"
+
+[variants.catppuccin-macchiato.kitty]
+repo = "catppuccin/kitty"
+commit = "177d447f0c36"
+path = "themes/macchiato.conf"
+upstream_sha256 = "01eed6e9a82fb20c37ed6be34fa56946ccf2bea90271ea97310d7feab8a93a54"
+output_sha256 = "791416f17fe2376162b2cef9566f7016a3e9544c252fc39acdb383cba7ed4071"
+
+[variants.catppuccin-macchiato.btop]
+repo = "catppuccin/btop"
+commit = "f437574b600f"
+path = "themes/catppuccin_macchiato.theme"
+upstream_sha256 = "f8b18ccb217bd4ebc184806a91d49a12cb312b9cf37d8ba23322653a78ac8850"
+output_sha256 = "7eb7695fe92baf746b3d9929413a2bd7ab1c2d79bbf8b96eb32b1dec15ac8ff8"
+
+[variants.catppuccin-macchiato.yazi]
+repo = "catppuccin/yazi"
+commit = "d62802be3921"
+path = "themes/macchiato/catppuccin-macchiato-mauve.toml"
+upstream_sha256 = "536c2a2bb46008cd03f5e723826181f0ae725edf708b308911f9ca84b0d4ddb9"
+output_sha256 = "f7a5f0efa36d8f38123170b06d472bd5bfb65632ee02bb1ca62aef1d1682f695"
+transform = "clear_yazi_syntect_theme"
+
+[variants.catppuccin-macchiato.lazygit]
+repo = "catppuccin/lazygit"
+commit = "1a4b26cbc2b5"
+path = "themes-mergable/macchiato/mauve.yml"
+upstream_sha256 = "47b3f22f4d3b0cb98ea1fdd237cad8fc5e8b57d5b8bb89af63d825f9cfd9bf22"
+output_sha256 = "858a0349e050c4a121f309dd97f48de929d1a16b2aeae0ef767b27dbd61a0cb9"
+
+[variants.catppuccin-macchiato.eza]
+repo = "catppuccin/eza"
+commit = "70f805f6cc27"
+path = "themes/macchiato/catppuccin-macchiato-mauve.yml"
+upstream_sha256 = "08fd7a5ace56ccef1b3ac965f33e2128084747ea102a77003a0c796e64ac8ca2"
+output_sha256 = "14d051639b97a1344aaae7a0564948211832140de210ee8e15bb10d563cf7ae3"
+
+[variants.catppuccin-frappe.kitty]
+repo = "catppuccin/kitty"
+commit = "177d447f0c36"
+path = "themes/frappe.conf"
+upstream_sha256 = "dd12a347f7842cc71bcf6d30617fa191780ef1f89f7a8a03c313eef2f6c8b218"
+output_sha256 = "99aa6637dd8cfc8f96eb75f789dae43d04eb44e0c84ad7ccfd494cc88cad4b45"
+
+[variants.catppuccin-frappe.btop]
+repo = "catppuccin/btop"
+commit = "f437574b600f"
+path = "themes/catppuccin_frappe.theme"
+upstream_sha256 = "1689b67c1c6ce2f4985a0047fad6535acecf7872c21963785fa749868a01a2c9"
+output_sha256 = "11e4c7078b832ca2cadb5cb0659475cb4bc460f4bc760fc8a622c325132d4261"
+
+[variants.catppuccin-frappe.yazi]
+repo = "catppuccin/yazi"
+commit = "d62802be3921"
+path = "themes/frappe/catppuccin-frappe-mauve.toml"
+upstream_sha256 = "4a6ec3f8cd709c2e5ebdae922c6d9720c3ab9150ccd42f163151a7f3d5c970c4"
+output_sha256 = "f8eaa9346d0dd8857ff3d1ae83b9204f9f31e7d9acb96c71395df4709c799515"
+transform = "clear_yazi_syntect_theme"
+
+[variants.catppuccin-frappe.lazygit]
+repo = "catppuccin/lazygit"
+commit = "1a4b26cbc2b5"
+path = "themes-mergable/frappe/mauve.yml"
+upstream_sha256 = "2ed8b51149bc0f797657f4900a75d1490dce0adf48e768ec2f66d74a8123086c"
+output_sha256 = "9a470e91e8d070831713fd815bb77b6fb33265e7f9053d8f6b9de84c9c67b32b"
+
+[variants.catppuccin-frappe.eza]
+repo = "catppuccin/eza"
+commit = "70f805f6cc27"
+path = "themes/frappe/catppuccin-frappe-mauve.yml"
+upstream_sha256 = "69851cae5d46c20cac57525cc00d566a4f8518895b4a24294aa9e59aae8eb29c"
+output_sha256 = "3a992527b69621258c7804aa27ae27ab34048b03501f469db2abf30f2a766dbd"
+
+[variants.catppuccin-latte.kitty]
+repo = "catppuccin/kitty"
+commit = "177d447f0c36"
+path = "themes/latte.conf"
+upstream_sha256 = "962e1af2aa1d358ae317761cd5f98b59ab3008f3da0caab298e478e383136972"
+output_sha256 = "e522a6746e4d41b75e1b8a0c0b7c947f33a74ece532b0c238d32e8bcd47562c0"
+
+[variants.catppuccin-latte.btop]
+repo = "catppuccin/btop"
+commit = "f437574b600f"
+path = "themes/catppuccin_latte.theme"
+upstream_sha256 = "90e963ead5ee083a1359dcb694d9784c1bfe41ec2e0d486d3b04f0d9bdb9173b"
+output_sha256 = "370e3a10756f64a3aa5352b016a2c50d2b3ba1e68ef341047fb92baf27d1a13c"
+
+[variants.catppuccin-latte.yazi]
+repo = "catppuccin/yazi"
+commit = "d62802be3921"
+path = "themes/latte/catppuccin-latte-mauve.toml"
+upstream_sha256 = "b100c5d500f7577903de6afffd516de581a64476e5c0da22b11e537f298c4bac"
+output_sha256 = "a77e335a64b2a018926094e96d390259cd54553582520e5071b3304678271f84"
+transform = "clear_yazi_syntect_theme"
+
+[variants.catppuccin-latte.lazygit]
+repo = "catppuccin/lazygit"
+commit = "1a4b26cbc2b5"
+path = "themes-mergable/latte/mauve.yml"
+upstream_sha256 = "756b56d9077a5f502a16daf2a71d5d647014eee7bc0505de67adddfb4bbbf080"
+output_sha256 = "3775b0b97f985f4d952ed1e292a7b2f9309a9842c066dda2d7185cd71a32212e"
+
+[variants.catppuccin-latte.eza]
+repo = "catppuccin/eza"
+commit = "70f805f6cc27"
+path = "themes/latte/catppuccin-latte-mauve.yml"
+upstream_sha256 = "76b4df61bbcc83e0c40f5a7e121aab4641aaa8f7f0932a04cce03237a7d41d12"
+output_sha256 = "b4b1cd312c4100d04fda141dc28f7b14a456c05c9b7afb43451ac6db130df1b3"

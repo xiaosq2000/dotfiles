@@ -197,3 +197,19 @@ tests
 {{     end -}}
 {{   end -}}
 {{ end -}}
+
+# Offline theme packs. Only the activator owns the current symlink.
+.config/dotfiles/themes/current
+{{ $packs := glob (joinPath .chezmoi.sourceDir "private_dot_config/dotfiles/themes/packs/*") -}}
+{{ if $packs -}}
+{{ range $path := $packs -}}
+{{   if not (hasKey $.themes (base $path)) -}}
+.config/dotfiles/themes/packs/{{ base $path }}
+.config/dotfiles/themes/packs/{{ base $path }}/**
+{{   end -}}
+{{ end -}}
+{{ $themes := includeTemplate "theme-targets" . | fromJson -}}
+{{ range $pattern := $themes.ignore -}}
+{{ $pattern }}
+{{ end -}}
+{{ end -}}

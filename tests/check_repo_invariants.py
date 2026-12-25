@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP_SRC = ROOT / "app/src"
 RUNTIME = ROOT / "app/runtime"
 RUNTIME_COMMANDS = {"dotfiles-reconcile", "dotfiles-fetch", "agent-jail", "alma-server-sandbox", "theme", "machine"}
-SHARED_PYTHON = {".chezmoitemplates/agent-reconcile.py", "app/package_release.py", "app/release.py"}
+SHARED_PYTHON = {".chezmoitemplates/agent-reconcile.py", "app/package_release.py", "app/release.py", "app/sync_themes.py"}
 
 # Directories at repo root that are not chezmoi target source trees.
 NON_CHEZMOI_TOP_DIRS = {

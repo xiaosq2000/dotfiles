@@ -1,0 +1,3 @@
+{{- if hasKey .themes "catppuccin-latte" -}}
+{{- includeTemplate "tmux-theme-conf" (dict "slug" "catppuccin-latte" "theme" (index .themes "catppuccin-latte")) -}}
+{{- end -}}

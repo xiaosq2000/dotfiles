@@ -1,0 +1,10 @@
+{
+  "appearance": "dark",
+  "nvim": {
+    "plugin": "rose-pine",
+    "scheme": "rose-pine-moon"
+  },
+  "schema_version": 1,
+  "scheme": "rose-pine",
+  "slug": "rose-pine-moon"
+}
