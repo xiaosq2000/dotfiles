@@ -6,6 +6,7 @@ mod infra;
 mod platform;
 mod herdr;
 mod host;
+mod jail;
 mod model;
 mod network;
 mod process;

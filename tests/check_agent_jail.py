@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Test agent-jail planning, policy unification, and live bwrap + Landlock net/socket isolation."""
 
+import ctypes
 import itertools
 import json
 import os
@@ -18,7 +19,6 @@ from check_shell_invariants import AGENTS, agent_wrappers, check_agent_wrappers
 from policy_data import effective_policy
 
 ROOT = Path(__file__).resolve().parents[1]
-JAIL = ROOT / "app/runtime/agent-jail"
 ALMA_SANDBOX = ROOT / "app/runtime/alma-server-sandbox"
 ALMA_WRAPPER = ROOT / "dot_local/bin/executable_alma-server"
 POLICY = effective_policy(ROOT)
@@ -30,6 +30,7 @@ import importlib.machinery
 import importlib.util
 
 spec = importlib.util.spec_from_file_location("check_secrets", ROOT / ".github/scripts/check-secrets.py")
+assert spec is not None and spec.loader is not None
 cs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cs)
 assert list(cs.PROTECTED) == POLICY["repo"]["protected_source_dirs"]
@@ -47,8 +48,52 @@ return {
 }
 """
 
-with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
-    base = Path(tmp)
+
+def resolve_dotfiles():
+    if "DOTFILES_APP_BIN" in os.environ:
+        binary = Path(os.environ["DOTFILES_APP_BIN"]).resolve()
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            raise AssertionError(f"DOTFILES_APP_BIN is not an executable file: {binary}")
+        return binary
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "app/target"))
+    binary = (target / "debug/dotfiles").resolve()
+    return binary if binary.is_file() else None
+
+
+def landlock_abi_version():
+    if not sys.platform.startswith("linux"):
+        return 0
+    syscall = ctypes.CDLL(None).syscall
+    syscall.restype = ctypes.c_long
+    # landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)
+    return max(0, syscall(ctypes.c_long(444), ctypes.c_void_p(), ctypes.c_size_t(0), ctypes.c_uint32(1)))
+
+
+def check_bwrap():
+    bwrap_ok = bool(shutil.which("bwrap")) and subprocess.run(
+        [
+            "bwrap",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--",
+            "/bin/true",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    ).returncode == 0
+    if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and not bwrap_ok:
+        raise AssertionError("DOTFILES_REQUIRE_BWRAP=1 but bwrap --unshare-pid is unavailable")
+    return bwrap_ok
+
+
+def setup_home(base, home):
     # Exercise the version gate independently of bwrap, using real Git and files.
     if shutil.which("nvim"):
         blink = base / "data/nvim/site/pack/core/opt/blink.cmp"
@@ -113,7 +158,6 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
                  **{f"XDG_{key}_HOME": str(base / key.lower()) for key in ("CONFIG", "DATA", "STATE", "CACHE")}},
         )
 
-    home = base / "home"
     ws = home / "work"
     (ws / ".git/hooks").mkdir(parents=True)
     (ws / ".git/config").write_text("[core]\n\trepositoryformatversion = 0\n")
@@ -189,6 +233,34 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     (home / ".codex/auth.json").write_text('{"token":"CODEX_AUTH"}\n')
     (home / ".pi/agent").mkdir(parents=True)
     (home / ".pi/agent/auth.json").write_text('{"token":"PI_AUTH"}\n')
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "XDG_DATA_HOME": str(home / ".local/share"),
+        "XDG_STATE_HOME": str(home / ".local/state"),
+        "BW_SESSION": "SHOULD_BE_STRIPPED",
+        "GH_TOKEN": "SHOULD_BE_STRIPPED_GH",
+        "GITHUB_TOKEN": "SHOULD_BE_STRIPPED_GITHUB",
+        "DISPLAY": ":0",
+    }
+    env.pop("DOTFILES_AGENT_JAIL", None)
+    env.pop("DOTFILES_AGENT_JAIL_BACKEND", None)
+    env.pop("DOTFILES_NO_JAIL", None)
+    env.pop("DOTFILES_JAIL_RW", None)
+    env.pop("DOTFILES_JAIL_MASK_GH", None)
+    env.pop("DOTFILES_JAIL_ALLOW_HERDR", None)
+    env.pop("DOTFILES_JAIL_ALLOW_SSH", None)
+    env.pop("DOTFILES_JAIL_ALLOW_X11", None)
+    env.pop("WAYLAND_DISPLAY", None)
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    env.pop("PI_CODING_AGENT_DIR", None)
+    return env
+
+
+def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
+    ws = home / "work"
     # Disposable runtime dir with REAL AF_UNIX sockets for D-Bus, Herdr, and SSH,
     # plus a non-socket regular file to verify non-socket paths are rejected.
     fake_runtime = base / "runtime"
@@ -230,35 +302,15 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     (home / "outside.txt").write_text("unlisted-home-file\n")
 
     env = {
-        **os.environ,
-        "HOME": str(home),
-        "XDG_CONFIG_HOME": str(home / ".config"),
-        "XDG_CACHE_HOME": str(home / ".cache"),
-        "XDG_DATA_HOME": str(home / ".local/share"),
-        "XDG_STATE_HOME": str(home / ".local/state"),
+        **env,
         "XDG_RUNTIME_DIR": str(fake_runtime),
         "HERDR_SOCKET_PATH": str(real_herdr_sock),
         "SSH_AUTH_SOCK": str(real_ssh_sock),
         "DBUS_SESSION_BUS_ADDRESS": f"unix:path={real_dbus_sock}",
-        "BW_SESSION": "SHOULD_BE_STRIPPED",
-        "GH_TOKEN": "SHOULD_BE_STRIPPED_GH",
-        "GITHUB_TOKEN": "SHOULD_BE_STRIPPED_GITHUB",
-        "DISPLAY": ":0",
     }
-    env.pop("DOTFILES_AGENT_JAIL", None)
-    env.pop("DOTFILES_AGENT_JAIL_BACKEND", None)
-    env.pop("DOTFILES_NO_JAIL", None)
-    env.pop("DOTFILES_JAIL_RW", None)
-    env.pop("DOTFILES_JAIL_MASK_GH", None)
-    env.pop("DOTFILES_JAIL_ALLOW_HERDR", None)
-    env.pop("DOTFILES_JAIL_ALLOW_SSH", None)
-    env.pop("DOTFILES_JAIL_ALLOW_X11", None)
-    env.pop("WAYLAND_DISPLAY", None)
-    env.pop("CLAUDE_CONFIG_DIR", None)
-    env.pop("PI_CODING_AGENT_DIR", None)
 
     def run_jail(*args, extra_env=None, pass_workspace=True):
-        cmd = [sys.executable, str(JAIL)]
+        cmd = [str(dotfiles_bin), "jail"]
         if pass_workspace:
             cmd.extend(["--workspace", str(ws)])
         cmd.extend(args)
@@ -270,6 +322,13 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
             capture_output=True,
             check=False,
         )
+
+    # The release smoke test uses an explicit separator before --help.
+    for flags in (["--", "--help"], ["--help"], ["-h"]):
+        help_result = run_jail(*flags, pass_workspace=False)
+        assert help_result.returncode == 0 and "--workspace" in help_result.stdout, help_result
+    missing = run_jail(pass_workspace=False)
+    assert missing.returncode != 0 and "agent-jail: error:" in missing.stderr, missing
 
     # 1. Dry-run plan check (works everywhere, including restricted CI containers).
     dry_generic = run_jail("--backend", "bwrap", "--dry-run", "--", "/bin/true")
@@ -366,6 +425,30 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
         bad_res = run_jail("--rw", str(bad_rw), "--backend", "bwrap", "--dry-run", "--", "/bin/true")
         assert bad_res.returncode != 0, (bad_rw, bad_res)
 
+    # Empty allowlists override defaults, but a partial policy cannot remove
+    # the built-in secret masks or TCP block, even alongside invalid ports.
+    partial = base / "jail-policy.json"
+    partial.write_text(json.dumps({
+        "secrets": {"masked_dirs": [], "masked_files": []},
+        "jail": {"home_ro_dirs": [], "blocked_tcp_ports": [22, 22, -1, True, 65536, "123"]},
+    }))
+    dry_partial = run_jail("--policy", str(partial), "--backend", "bwrap", "--dry-run", "--", "/bin/true")
+    assert dry_partial.returncode == 0, dry_partial.stderr
+    partial_plan = json.loads(dry_partial.stdout)
+    assert partial_plan["blocked_tcp_ports"] == [22, 23001]
+    assert str(home / ".config/git") not in partial_plan["ro_dirs"]
+    assert str(home / ".cache") in partial_plan["rw_dirs"]
+    assert str(home / ".config/dotfiles/alma") in partial_plan["masked_dirs"]
+    assert str(home / ".cargo/credentials.toml") in partial_plan["masked_files"]
+
+    # Also protect the destination of a dangling secret symlink, before first use.
+    secret_target = base / "secret-target"
+    secret_target.mkdir()
+    (home / ".netrc").symlink_to(secret_target / "missing")
+    rejected = run_jail("--rw", str(secret_target), "--backend", "bwrap", "--dry-run", "--", "/bin/true")
+    assert rejected.returncode != 0 and "overlaps protected path" in rejected.stderr, rejected
+    (home / ".netrc").unlink()
+
     # Custom host PRE_COMMIT_HOME under ~/.cache is also hidden while jailed PRE_COMMIT_HOME stays isolated.
     custom_pc = home / ".cache/custom-pre-commit"
     custom_pc.mkdir(parents=True)
@@ -409,6 +492,16 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     )
     assert bad_sock_dry.returncode == 0, bad_sock_dry.stderr
     assert str(not_a_socket) not in json.loads(bad_sock_dry.stdout)["allowed_sockets"]
+
+    # A Wayland socket must resolve inside XDG_RUNTIME_DIR, even via symlinks.
+    with socket.socket(socket.AF_UNIX) as outside, socket.socket(socket.AF_UNIX) as wayland:
+        outside.bind(str(base / "outside.sock"))
+        (fake_runtime / "outside").symlink_to(base / "outside.sock")
+        wayland.bind(str(fake_runtime / "wayland-0"))
+        for display, expected in (("outside", []), ("wayland-0", [str(fake_runtime / "wayland-0")])):
+            dry = run_jail("--backend", "bwrap", "--dry-run", "--", "/bin/true",
+                           extra_env={"WAYLAND_DISPLAY": display})
+            assert dry.returncode == 0 and json.loads(dry.stdout)["allowed_sockets"] == expected, dry
 
     # --mask-gh disables ~/.config/gh-agent inside the sandbox.
     dry_mask_gh = run_jail("--backend", "bwrap", "--mask-gh", "--dry-run", "--", "/bin/true")
@@ -537,14 +630,12 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     assert r_nested_codex.stdout.strip() == "JAIL=1 ARGS=-s danger-full-access --no-daemon hi", r_nested_codex
 
     # Verify interactive dot_zshrc and dot_bashrc wrap all four agents uniformly.
-    check_agent_wrappers()
     shim = home / ".local/share/mise/shims/dotfiles"
     shim.parent.mkdir(parents=True, exist_ok=True)
     shim.write_text(
         '#!/bin/sh\ncase "$1" in\n'
         '  jail) echo "ENGINE:$*"; shift; [ "$TRACE_ONLY" = 1 ] && exit 0; '
-        f'exec "{JAIL}" --backend bwrap "$@" ;;\n'
-        f'  alma-sandbox) shift; exec "{ALMA_SANDBOX}" "$@" ;;\n'
+        f'exec "{dotfiles_bin}" jail --backend bwrap "$@" ;;\n'
         '  *) exit 1 ;;\nesac\n'
     )
     shim.chmod(0o755)
@@ -601,47 +692,12 @@ pi uninstall demo
     assert r_passthrough_agy.stdout.strip() == "JAIL=0 ARGS=--version", r_passthrough_agy
 
     # 2. Live bwrap enforcement (when permitted by host/container).
-    bwrap_ok = bool(shutil.which("bwrap")) and subprocess.run(
-        [
-            "bwrap",
-            "--unshare-pid",
-            "--ro-bind",
-            "/",
-            "/",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--",
-            "/bin/true",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    ).returncode == 0
-    if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and not bwrap_ok:
-        raise AssertionError("DOTFILES_REQUIRE_BWRAP=1 but bwrap --unshare-pid is unavailable")
     # Seed local TCP listeners to test Landlock ABI v4+ kernel TCP port blocking
     # under bwrap when supported by the host kernel.
-    jail_mod_spec = importlib.util.spec_from_loader(
-        "agent_jail_mod",
-        importlib.machinery.SourceFileLoader("agent_jail_mod", str(JAIL)),
-    )
-    jail_mod = importlib.util.module_from_spec(jail_mod_spec)
-    jail_mod_spec.loader.exec_module(jail_mod)
-    # Embedded fallbacks retain their legacy order; compare the complete sets.
-    assert set(jail_mod.DEFAULT_POLICY["secrets"]["masked_dirs"]) <= set(POLICY["secrets"]["masked_dirs"])
-    assert {**jail_mod.DEFAULT_POLICY["secrets"], "masked_dirs": POLICY["secrets"]["masked_dirs"]} == POLICY["secrets"]
-    assert sorted(jail_mod.DEFAULT_POLICY["jail"]["home_ro_dirs"]) == sorted(POLICY["jail"]["home_ro_dirs"])
-    assert {
-        k: v for k, v in jail_mod.DEFAULT_POLICY["jail"].items() if k != "machine_rw_dirs"
-    } == {**POLICY["jail"], "home_ro_dirs": jail_mod.DEFAULT_POLICY["jail"]["home_ro_dirs"]}
-    assert jail_mod.DEFAULT_POLICY["jail"]["machine_rw_dirs"] == []
-    has_landlock_net = jail_mod.landlock_abi_version() >= 4
+    abi = landlock_abi_version()
+    has_landlock_net = abi >= 4
     if os.environ.get("DOTFILES_REQUIRE_BWRAP") == "1" and not has_landlock_net:
-        raise AssertionError(
-            f"DOTFILES_REQUIRE_BWRAP=1 requires Landlock ABI v4+ (got v{jail_mod.landlock_abi_version()})"
-        )
+        raise AssertionError(f"DOTFILES_REQUIRE_BWRAP=1 requires Landlock ABI v4+ (got v{abi})")
     blocked_srv = allowed_srv = None
     blocked_port = allowed_port = None
     if has_landlock_net:
@@ -751,7 +807,7 @@ pi uninstall demo
             assert r.returncode != 0, "bwrap allowed write to extra --rw repo .git/hooks"
             # Abstract AF_UNIX listener (e.g. abstract X11) is blocked under bwrap by default
             # on Landlock ABI v6+ and allowed only with --allow-x11.
-            if jail_mod.landlock_abi_version() >= 6:
+            if abi >= 6:
                 abs_name = f"\0dotfiles-jail-abstract-{os.getpid()}"
                 abs_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 abs_srv.bind(abs_name)
@@ -821,11 +877,12 @@ input()
 snapshot()
 '''
             with subprocess.Popen(
-                [sys.executable, str(JAIL), "--workspace", str(ws), "--backend", "bwrap", "--",
+                [str(dotfiles_bin), "jail", "--workspace", str(ws), "--backend", "bwrap", "--",
                  sys.executable, "-c", probe], env=env, text=True, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             ) as jailed:
                 try:
+                    assert jailed.stdout is not None
                     assert select.select([jailed.stdout], [], [], 10)[0], "jailed reader did not start"
                     assert jailed.stdout.readline().strip() == "rose-pine"
                     staged = themes / ".next"
@@ -1033,6 +1090,17 @@ snapshot()
         if allowed_srv is not None:
             allowed_srv.close()
 
+
+def check_alma(base, home, env, bwrap_ok, engine):
+    # The real Alma wrapper needs a shim even in the Python-only CI job.
+    shim = home / ".local/share/mise/shims/dotfiles"
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    shim.write_text(
+        '#!/bin/sh\n[ "$1" = alma-sandbox ] || exit 1\nshift\n'
+        f'exec "{ALMA_SANDBOX}" "$@"\n'
+    )
+    shim.chmod(0o755)
+
     # 4. Verify alma-server-sandbox enforces PID + tmpfs-$HOME allowlist isolation.
     (home / ".claude/.credentials.json").write_text('{"token":"CLAUDE_AUTH"}\n')
     (home / ".zshrc").write_text("# user shell rc\n")
@@ -1046,6 +1114,7 @@ snapshot()
         "alma_server_sandbox",
         importlib.machinery.SourceFileLoader("alma_server_sandbox", str(ALMA_SANDBOX)),
     )
+    assert alma_mod_spec is not None and alma_mod_spec.loader is not None
     alma_mod = importlib.util.module_from_spec(alma_mod_spec)
     alma_mod_spec.loader.exec_module(alma_mod)
     assert set(alma_mod.DEFAULT_POLICY["secrets"]["masked_dirs"]) <= set(POLICY["secrets"]["masked_dirs"])
@@ -1292,6 +1361,7 @@ snapshot()
             stderr=subprocess.PIPE,
         )
         try:
+            assert proc.stderr is not None
             ready_file = home / ".local/share/dotfiles/alma/ready"
             deadline = time.monotonic() + 6.0
             while not ready_file.exists() and proc.poll() is None and time.monotonic() < deadline:
@@ -1461,8 +1531,7 @@ snapshot()
 
     stub_sb = wrapper_home / ".local/share/mise/shims/dotfiles"
     stub_sb.parent.mkdir(parents=True, exist_ok=True)
-    engine = Path(os.environ.get("DOTFILES_APP_BIN", ROOT / "app/target/debug/dotfiles")).resolve()
-    if engine.is_file() or "DOTFILES_APP_BIN" in os.environ:
+    if engine is not None:
         # Exercise both real parsers even on hosts without user namespaces.
         # Only the bwrap probe and our fixture payload may run in this stub.
         payload = wrapper_home / "payload"
@@ -1514,8 +1583,10 @@ snapshot()
     )
     assert wr_upd_check.stdout.strip() == "SANDBOX:alma-sandbox -- update --check", wr_upd_check
 
+
+def check_editors(base, home):
     # 6. Verify Neovim's unified capability flags & real headless startup under RO data/config,
-    #    plus real lua-language-server initialization using agent-jail's prepare_sandbox_env.
+    #    plus real lua-language-server initialization with the jailed cache paths.
     if shutil.which("nvim"):
         ro_data = base / "nvim-ro-data"
         ro_nvim_data = ro_data / "nvim"
@@ -1669,17 +1740,11 @@ assert(not vim.o.rtp:find("/opt/friendly-snippets", 1, true))
             ro_nvim_data.chmod(0o755)
 
     if shutil.which("lua-language-server"):
-        lls_plan = {
-            "home": home,
-            "gh_agent_dir": home / ".config/gh-agent",
-            "agent": "pi",
-            "allow_herdr": False,
-            "allow_ssh": False,
-            "allow_x11": False,
+        lls_env = {
+            **os.environ,
+            "LLS_LOG_PATH": str(home / ".cache/dotfiles-agent-lua-ls/log"),
+            "LLS_META_PATH": str(home / ".cache/dotfiles-agent-lua-ls/meta"),
         }
-        lls_env = jail_mod.prepare_sandbox_env(lls_plan, os.environ)
-        assert lls_env["LLS_LOG_PATH"] == str(home / ".cache/dotfiles-agent-lua-ls/log")
-        assert lls_env["LLS_META_PATH"] == str(home / ".cache/dotfiles-agent-lua-ls/meta")
         lls_proc = subprocess.Popen(
             ["lua-language-server"],
             stdin=subprocess.PIPE,
@@ -1715,6 +1780,21 @@ assert(not vim.o.rtp:find("/opt/friendly-snippets", 1, true))
             lls_proc.wait(timeout=5)
         lls_err = lls_proc.stderr.read().decode(errors="replace") if lls_proc.stderr else ""
         assert clen > 0 and "jsonrpc" in json.loads(body), (hdr, body, lls_err)
-        assert lls_err == "", f"lua-language-server emitted stderr with prepare_sandbox_env: {lls_err!r}"
+        assert lls_err == "", f"lua-language-server emitted stderr with jailed cache paths: {lls_err!r}"
+
+
+dotfiles_bin = resolve_dotfiles()
+check_agent_wrappers()
+bwrap_ok = check_bwrap()
+with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
+    base = Path(tmp)
+    home = base / "home"
+    env = setup_home(base, home)
+    if dotfiles_bin is not None:
+        check_jail(base, home, env, bwrap_ok, dotfiles_bin)
+    else:
+        print("skip     dotfiles jail binary tests (build the app or set DOTFILES_APP_BIN)")
+    check_alma(base, home, env, bwrap_ok, dotfiles_bin)
+    check_editors(base, home)
 
 print("ok       agent-jail policy unification and sandbox checks passed")

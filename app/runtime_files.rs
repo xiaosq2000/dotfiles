@@ -12,10 +12,9 @@ pub const RECONCILE_MODULES: [&str; 11] = [
     "user_services.py",
 ];
 
-pub const ENTRYPOINTS: [&str; 5] = [
+pub const ENTRYPOINTS: [&str; 4] = [
     "dotfiles-reconcile",
     "dotfiles-fetch",
-    "agent-jail",
     "alma-server-sandbox",
     "machine",
 ];

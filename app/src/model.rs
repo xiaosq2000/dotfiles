@@ -305,7 +305,7 @@ pub struct FzfPalette {
     pub prompt: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PolicyFile {
     #[serde(default)]
     pub secrets: PolicySecrets,
@@ -313,20 +313,36 @@ pub struct PolicyFile {
     pub jail: PolicyJail,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PolicySecrets {
     #[serde(default)]
     pub age_identity: String,
+    #[serde(default)]
+    pub safe_chezmoi_files: Vec<String>,
+    #[serde(default)]
+    pub ssh_public_names: Vec<String>,
+    #[serde(default)]
+    pub ssh_public_dirs: Vec<String>,
     #[serde(default)]
     pub masked_dirs: Vec<String>,
     #[serde(default)]
     pub masked_files: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PolicyJail {
     #[serde(default)]
     pub hide_system_dirs: Vec<String>,
+    #[serde(default)]
+    pub hide_home_dirs: Vec<String>,
+    #[serde(default)]
+    pub blocked_tcp_ports: Vec<u16>,
+    #[serde(default)]
+    pub gh_agent_dir: String,
+    #[serde(default)]
+    pub home_ro_dirs: Vec<String>,
+    #[serde(default)]
+    pub home_ro_files: Vec<String>,
     #[serde(default)]
     pub common_rw_dirs: Vec<String>,
     #[serde(default)]
@@ -335,7 +351,7 @@ pub struct PolicyJail {
     pub agents: BTreeMap<String, PolicyAgentJail>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PolicyAgentJail {
     #[serde(default)]
     pub rw_dirs: Vec<String>,
