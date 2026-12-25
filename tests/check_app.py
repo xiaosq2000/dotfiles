@@ -250,6 +250,106 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     assert ag_report["gh_agent_configured"] is False, ag_report
     assert ag_report["agents"]["codex"]["notify_configured"] is False, ag_report
 
+    # Persistent jail defaults use XDG state, not the source or the deployed policy.
+    jail_state = home / "jail-state"
+    runtime = home / "jail-runtime"
+    runtime.mkdir(mode=0o700)
+    jail_env = {**test_env, "XDG_STATE_HOME": str(jail_state), "XDG_RUNTIME_DIR": str(runtime)}
+    shared = jail_state / "dotfiles"
+    shared.mkdir(parents=True)
+    shared.chmod(0o775)
+    private = shared / "jail"
+    overrides_file = private / "overrides.json"
+
+    def jail_json(*args):
+        return json.loads(subprocess.check_output(
+            [*CMD, "agent", "jail", *args, "--json"], env=jail_env, text=True, umask=0o002,
+        ))
+
+    def jail_reject(*args):
+        res = subprocess.run([*CMD, "agent", "jail", *args, "--json"], env=jail_env, text=True, capture_output=True)
+        assert res.returncode != 0, res
+        return res
+
+    def doctor_agents():
+        return json.loads(subprocess.check_output([*CMD, "doctor", "--json"], env=jail_env, text=True))["checks"]["agents"]
+
+    strict = jail_json("status")
+    assert strict["status"] == "strict" and strict["active_relaxations"] == [], strict
+    assert strict["path"] == str(overrides_file) and not private.exists(), strict
+    shared.chmod(0o777)
+    assert json.loads(jail_reject("status").stdout)["status"] == "error"
+    jail_reject("set", "--ssh", "on")
+    assert not private.exists()
+    shared.chmod(0o775)
+    assert jail_reject("set").returncode == 2
+    assert jail_reject("set", "--ssh", "yes").returncode == 2
+    relaxed = jail_json("set", "--ssh", "on", "--herdr", "on", "--x11", "on", "--gh", "off")
+    assert relaxed["status"] == "relaxed", relaxed
+    assert relaxed["active_relaxations"] == ["+ssh", "+herdr", "+x11", "gh-masked"], relaxed
+    assert shared.stat().st_mode & 0o777 == 0o775
+    assert private.stat().st_mode & 0o777 == 0o700
+    assert overrides_file.stat().st_mode & 0o777 == 0o600
+    private.chmod(0o770)
+    assert json.loads(jail_reject("status").stdout)["status"] == "error"
+    jail_reject("reset")
+    private.chmod(0o700)
+    assert json.loads(overrides_file.read_text()) == relaxed["overrides"]
+    relaxed = jail_json("set", "--herdr", "off", "--x11", "off", "--gh", "on")
+    assert relaxed["active_relaxations"] == ["+ssh"] and not relaxed["overrides"]["mask_gh"], relaxed
+    assert jail_json("status") == relaxed
+    agents = doctor_agents()
+    assert agents["status"] == "ok" and agents["jail_overrides"] == relaxed, agents
+    assert json.loads(subprocess.check_output([*CMD, "agent", "status", "--json"], env=jail_env))["jail_overrides"] == relaxed
+    assert "jail defaults: relaxed (+ssh)" in subprocess.check_output([*CMD, "agent", "status"], env=jail_env, text=True)
+
+    docs = home / "jail-docs"
+    work = home / "jail-work"
+    docs.mkdir()
+    work.mkdir()
+    (home / "jail-link").symlink_to(docs)
+    (home / ".ssh").mkdir(exist_ok=True)
+    for protected in ("~", "~/..", "~/.ssh", "~/.config", str(runtime)):
+        jail_reject("add-ro", protected)
+        jail_reject("add-rw", protected)
+    jail_reject("add-rw", "~/.config/dotfiles")
+    # Protect both the active XDG state and the default location, including ancestors.
+    for directory in (private, home / ".local/state/dotfiles/jail"):
+        jail_reject("add-rw", str(directory.parent))
+        directory.mkdir(mode=0o700, exist_ok=True)
+        jail_reject("add-rw", str(directory))
+    jail_reject("add-ro", "relative")
+    jail_reject("add-rw", "~/missing")
+    assert jail_json("status") == relaxed
+    ro = jail_json("add-ro", "~/jail-link", "--disabled")
+    assert ro["overrides"]["extra_ro"] == [{"path": str(docs.resolve()), "enabled": False}], ro
+    rw = jail_json("add-rw", str(work))
+    assert rw["active_relaxations"] == ["+ssh", "+rw(1)"], rw
+    both = jail_json("toggle", "ro", "~/jail-link")
+    assert both["active_relaxations"] == ["+ssh", "+ro(1)", "+rw(1)"], both
+    assert jail_json("remove", "ro", str(docs))["overrides"]["extra_ro"] == []
+    assert jail_json("toggle", "rw", "~/jail-work")["active_relaxations"] == ["+ssh"]
+    work.rmdir()
+    work.symlink_to(home / ".ssh")
+    jail_reject("toggle", "rw", "~/jail-work")
+    work.unlink()
+    assert jail_json("remove", "rw", "~/jail-work") == relaxed
+    jail_reject("toggle", "rw", "~/jail-work")
+
+    overrides_file.chmod(0o644)
+    assert "chmod 0600" in jail_reject("set", "--ssh", "off").stderr
+    overrides_file.chmod(0o600)
+    overrides_file.write_text("{")
+    invalid = json.loads(jail_reject("status").stdout)
+    assert invalid["status"] == "error" and invalid["active_relaxations"] == [], invalid
+    assert "dotfiles agent jail reset" in jail_reject("add-ro", str(docs)).stderr
+    assert overrides_file.read_text() == "{"
+    agents = doctor_agents()
+    assert agents["status"] == "warn" and agents["jail_overrides"] == invalid, agents
+    assert any(issue.startswith("jail/overrides.json: ") for issue in agents["issues"]), agents
+    assert jail_json("reset") == strict and not overrides_file.exists()
+    assert jail_json("reset") == strict
+
     # Codex notify hook and gh-agent status are reported in both JSON and text `dotfiles agent status`.
     # A hosts.yml without oauth_token (e.g., stored in hidden GNOME Keyring) stays unset.
     codex_hooks = home / ".codex/hooks.json"
@@ -1788,4 +1888,4 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-oc-wrap-") as oc_tmp_str:
         finally:
             probe_srv.close()
 
-print(f"ok       Rust dotfiles app ({RUST_APP}): help, doctor --json, loose-key detection, agent status, wg mesh, openconnect wrapper, and completion pass")
+print(f"ok       Rust dotfiles app ({RUST_APP}): help, doctor --json, loose-key detection, agent status, jail overrides, wg mesh, openconnect wrapper, and completion pass")

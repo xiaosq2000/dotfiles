@@ -325,6 +325,14 @@ pub struct PolicyJail {
     #[serde(default)]
     pub hide_system_dirs: Vec<String>,
     #[serde(default)]
+    pub hide_home_dirs: Vec<String>,
+    #[serde(default)]
+    pub home_ro_dirs: Vec<String>,
+    #[serde(default)]
+    pub home_ro_files: Vec<String>,
+    #[serde(default)]
+    pub gh_agent_dir: String,
+    #[serde(default)]
     pub common_rw_dirs: Vec<String>,
     #[serde(default)]
     pub machine_rw_dirs: Vec<String>,
@@ -612,6 +620,55 @@ pub struct AgentEntry {
     pub notify_configured: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JailPathOverride {
+    pub path: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JailOverrides {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub allow_ssh: bool,
+    #[serde(default)]
+    pub allow_herdr: bool,
+    #[serde(default)]
+    pub allow_x11: bool,
+    #[serde(default)]
+    pub mask_gh: bool,
+    #[serde(default)]
+    pub extra_ro: Vec<JailPathOverride>,
+    #[serde(default)]
+    pub extra_rw: Vec<JailPathOverride>,
+}
+
+impl Default for JailOverrides {
+    fn default() -> Self {
+        Self {
+            schema_version: crate::jail_overrides::SCHEMA_VERSION,
+            allow_ssh: false,
+            allow_herdr: false,
+            allow_x11: false,
+            mask_gh: false,
+            extra_ro: Vec::new(),
+            extra_rw: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct JailOverridesSummary {
+    pub path: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub overrides: JailOverrides,
+    pub active_relaxations: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentsCheck {
     pub status: String,
@@ -620,6 +677,7 @@ pub struct AgentsCheck {
     pub gh_agent_configured: bool,
     pub agent_jail_backends: Vec<String>,
     pub active_jail: Option<String>,
+    pub jail_overrides: JailOverridesSummary,
     pub agents: BTreeMap<String, AgentEntry>,
     pub issues: Vec<String>,
 }

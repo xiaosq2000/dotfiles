@@ -3,6 +3,7 @@ mod cli;
 mod doctor;
 mod hardware_providers;
 mod infra;
+mod jail_overrides;
 mod platform;
 mod herdr;
 mod host;

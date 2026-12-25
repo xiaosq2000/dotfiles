@@ -69,7 +69,7 @@ enum Commands {
         args: Vec<String>,
     },
 
-    /// Manage shared coding agent skills or inspect 4-agent status
+    /// Manage shared coding agent skills, jail defaults and agent status
     Agent {
         #[command(subcommand)]
         action: AgentAction,
@@ -186,12 +186,90 @@ enum AgentAction {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Inspect or change persistent agent-jail defaults
+    Jail {
+        #[command(subcommand)]
+        action: AgentJailAction,
+    },
     /// Show 4-Agent installation, hooks, and agent-jail status
     Status {
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum AgentJailAction {
+    /// Show saved defaults and active overrides
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change one or more access defaults
+    #[command(group(
+        clap::ArgGroup::new("access")
+            .args(["ssh", "herdr", "x11", "gh"])
+            .required(true)
+            .multiple(true)
+    ))]
+    Set {
+        #[arg(long, value_enum)]
+        ssh: Option<OnOff>,
+        #[arg(long, value_enum)]
+        herdr: Option<OnOff>,
+        #[arg(long, value_enum)]
+        x11: Option<OnOff>,
+        /// Access to scoped gh-agent configuration (off masks it)
+        #[arg(long, value_enum)]
+        gh: Option<OnOff>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save a read-only directory
+    AddRo(JailAddArgs),
+    /// Save a writable directory
+    AddRw(JailAddArgs),
+    /// Enable or disable a saved directory
+    Toggle(JailPathArgs),
+    /// Forget a saved directory
+    Remove(JailPathArgs),
+    /// Discard all saved overrides, including invalid state
+    Reset {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum OnOff {
+    On,
+    Off,
+}
+
+#[derive(Args, Debug)]
+struct JailAddArgs {
+    path: String,
+    /// Save the directory without enabling it
+    #[arg(long)]
+    disabled: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum JailAccess {
+    Ro,
+    Rw,
+}
+
+#[derive(Args, Debug)]
+struct JailPathArgs {
+    #[arg(value_enum)]
+    access: JailAccess,
+    path: String,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -280,9 +358,16 @@ _dotfiles_dynamic_jail() {
     opts=(
         '--workspace:Writable workspace directory'
         '--rw:Additional writable directory'
+        '--ro:Additional read-only directory'
+        '--strict:Ignore saved jail defaults'
         '--agent:Explicit agent profile (auto|none|claude|codex|agy|pi)'
         '--backend:Sandbox backend (auto|bwrap)'
         '--mask-gh:Disable scoped ~/.config/gh-agent access inside sandbox'
+        '--allow-gh:Allow scoped gh-agent access'
+        '--allow-x11:Allow X11 access'
+        '--no-allow-x11:Disable X11 access'
+        '--no-allow-herdr:Disable Herdr socket access'
+        '--no-allow-ssh:Disable SSH agent access'
         '--allow-herdr:Expose HERDR_SOCKET_PATH inside sandbox (high-privilege)'
         '--allow-ssh:Expose SSH_AUTH_SOCK and public ~/.ssh metadata inside sandbox'
         '--dry-run:Print sandbox plan JSON without executing'
@@ -436,6 +521,7 @@ pub fn run() -> anyhow::Result<i32> {
                 commands::exec_helper("dotfiles-reconcile", &full_args)
             }
             AgentAction::Status { json } => commands::cmd_agent_status(json),
+            AgentAction::Jail { action } => commands::cmd_agent_jail(action),
         },
         Some(Commands::Hardware { action }) => hardware::cmd_host(action),
         Some(Commands::Network { action }) => network::cmd_network(action),
@@ -761,6 +847,9 @@ mod tests {
         assert!(script.contains("'*::args:_dotfiles_dynamic_machines'"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_fetch'"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_jail'"));
+        for flag in ["--ro", "--strict", "--no-allow-ssh", "--no-allow-herdr", "--no-allow-x11", "--allow-gh"] {
+            assert!(script.contains(&format!("'{flag}:")), "{flag}");
+        }
         assert!(script.contains(":TARGET:_dotfiles_dynamic_upgrade_targets"));
         assert!(script.contains(":LAYERS:_dotfiles_dynamic_upgrade_layers"));
         assert!(script.contains("Omit to check all layers:_dotfiles_dynamic_upgrade_targets"));

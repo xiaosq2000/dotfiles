@@ -592,6 +592,13 @@ fn check_agents(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> 
     );
 
     let mut issues = Vec::new();
+    let jail_overrides = crate::jail_overrides::summarize(home);
+    if jail_overrides.status == "error" {
+        issues.push(format!(
+            "jail/overrides.json: {}",
+            jail_overrides.error.as_deref().unwrap_or("invalid")
+        ));
+    }
     if let Err(err) = jail_bin {
         issues.push(format!("{err:#}"));
     }
@@ -631,6 +638,7 @@ fn check_agents(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> 
         gh_agent_configured,
         agent_jail_backends: jail_backends,
         active_jail,
+        jail_overrides,
         agents,
         issues,
     }
@@ -1567,6 +1575,7 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
         gh_agent_configured: false,
         agent_jail_backends: Vec::new(),
         active_jail,
+        jail_overrides: crate::jail_overrides::summarize(&home),
         agents: BTreeMap::new(),
         issues: Vec::new(),
     };
@@ -1918,7 +1927,9 @@ pub fn warning_footer_hint(checks: &DoctorChecks) -> String {
 
     let agents_sync_fixable = checks.agents.status == "warn"
         && checks.agents.issues.iter().any(|i| {
-            !i.starts_with("gh-agent:") && !i.starts_with("pi: stale binary shadows mise")
+            !i.starts_with("gh-agent:")
+                && !i.starts_with("pi: stale binary shadows mise")
+                && !i.starts_with("jail/overrides.json:")
         });
     let physical_setup_drift = checks.reconcile.alma_running_stale
         || checks.reconcile.zotero_skill_stale
@@ -2521,6 +2532,7 @@ mod tests {
                 gh_agent_configured: false,
                 agent_jail_backends: vec![],
                 active_jail: None,
+                jail_overrides: Default::default(),
                 agents: BTreeMap::new(),
                 issues: vec![],
             },
@@ -2562,6 +2574,11 @@ mod tests {
             ],
         });
         assert_eq!(warning_footer_hint(&runtime_only), "inspect findings above");
+
+        let mut invalid_jail = clean_checks();
+        invalid_jail.agents.status = "warn".to_string();
+        invalid_jail.agents.issues.push("jail/overrides.json: invalid".into());
+        assert_eq!(warning_footer_hint(&invalid_jail), "inspect findings above");
 
         let mut wg_missing_unit = clean_checks();
         wg_missing_unit.wg = Some(WgDoctorCheck {
@@ -3510,6 +3527,46 @@ mod tests {
         assert!(super::check_pi_shadow_bins(&base).is_empty());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn jail_overrides_warn_only_on_invalid_state() {
+        use crate::jail_overrides::{overrides_path, save, with_test_home};
+        use crate::model::JailOverrides;
+        use std::os::unix::fs::PermissionsExt;
+
+        with_test_home(|home| {
+            let path = overrides_path(home);
+            let shared = path.parent().unwrap().parent().unwrap();
+            fs::create_dir_all(shared).unwrap();
+            fs::set_permissions(shared, fs::Permissions::from_mode(0o775)).unwrap();
+            let agents = super::check_agents(home, &[], None);
+            assert_eq!(agents.status, "ok", "{:?}", agents.issues);
+            assert_eq!(agents.jail_overrides.status, "strict");
+            let overrides = JailOverrides {
+                allow_ssh: true,
+                ..Default::default()
+            };
+            save(home, &overrides).unwrap();
+            let agents = super::check_agents(home, &[], None);
+            assert_eq!(agents.status, "ok", "{:?}", agents.issues);
+            assert_eq!(agents.jail_overrides.status, "relaxed");
+            assert_eq!(agents.jail_overrides.active_relaxations, ["+ssh"]);
+
+            let assert_warning = || {
+                let agents = super::check_agents(home, &[], None);
+                assert_eq!(agents.status, "warn");
+                assert_eq!(agents.jail_overrides.status, "error");
+                assert!(
+                    agents.issues.iter().any(|i| i.starts_with("jail/overrides.json: "))
+                );
+            };
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_warning();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(path, "{").unwrap();
+            assert_warning();
+        });
     }
 
     #[test]

@@ -5,10 +5,13 @@ use crate::doctor::{
 use crate::infra::{
     ValidatedRuntime, home_dir, load_chezmoi_data, which, xdg_config_home, xdg_state_home,
 };
-use crate::model::{ChezmoiData, SetupState, SystemCheck, project_domain_state};
+use crate::jail_overrides;
+use crate::model::{
+    ChezmoiData, JailOverridesSummary, PolicyFile, SetupState, SystemCheck, project_domain_state,
+};
 use crate::process::run_capture;
 use crate::ui::{Spinner, Ui, format_duration};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::env;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, IsTerminal, Write};
@@ -801,6 +804,118 @@ pub fn cmd_bootstrap() -> Result<i32> {
     cmd_doctor(false)
 }
 
+fn jail_defaults_line(summary: &JailOverridesSummary) -> String {
+    let detail = summary
+        .error
+        .clone()
+        .unwrap_or_else(|| summary.active_relaxations.join(", "));
+    if detail.is_empty() {
+        format!("jail defaults: {}", summary.status)
+    } else {
+        format!("jail defaults: {} ({detail})", summary.status)
+    }
+}
+
+fn validate_jail_directory(raw: &str, writable: bool, home: &Path) -> Result<String> {
+    let path = xdg_config_home(home).join("dotfiles/policy.json");
+    let policy = match fs::read(&path) {
+        Ok(bytes) => Some(
+            serde_json::from_slice::<PolicyFile>(&bytes)
+                .with_context(|| format!("invalid {}", path.display()))?,
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    jail_overrides::validate_extra_path(raw, writable, home, policy.as_ref())
+        .map_err(anyhow::Error::msg)
+}
+
+pub(super) fn cmd_agent_jail(action: super::AgentJailAction) -> Result<i32> {
+    use super::{AgentJailAction::*, JailAccess, OnOff};
+
+    let home = home_dir();
+    let json = match &action {
+        Status { json } => *json,
+        Reset { json } => {
+            jail_overrides::reset(&home)?;
+            *json
+        }
+        Set {
+            ssh,
+            herdr,
+            x11,
+            gh,
+            json,
+        } => {
+            let mut ov = jail_overrides::load_for_mutation(&home)?;
+            if let Some(value) = ssh {
+                ov.allow_ssh = *value == OnOff::On;
+            }
+            if let Some(value) = herdr {
+                ov.allow_herdr = *value == OnOff::On;
+            }
+            if let Some(value) = x11 {
+                ov.allow_x11 = *value == OnOff::On;
+            }
+            if let Some(value) = gh {
+                ov.mask_gh = *value == OnOff::Off;
+            }
+            jail_overrides::save(&home, &ov)?;
+            *json
+        }
+        AddRo(args) | AddRw(args) => {
+            let mut ov = jail_overrides::load_for_mutation(&home)?;
+            let writable = matches!(action, AddRw(_));
+            let path = validate_jail_directory(&args.path, writable, &home)?;
+            jail_overrides::add_path(&mut ov, writable, path, !args.disabled);
+            jail_overrides::save(&home, &ov)?;
+            args.json
+        }
+        Toggle(args) | Remove(args) => {
+            let mut ov = jail_overrides::load_for_mutation(&home)?;
+            let writable = args.access == JailAccess::Rw;
+            let paths = if writable { &ov.extra_rw } else { &ov.extra_ro };
+            // Prefer an exact saved path, even when offline or replaced by a symlink.
+            let raw = jail_overrides::expand_home(args.path.trim(), &home);
+            let entry = paths
+                .iter()
+                .find(|e| Path::new(&e.path) == raw)
+                .or_else(|| {
+                    let canonical = raw.canonicalize().ok()?;
+                    paths.iter().find(|e| Path::new(&e.path) == canonical)
+                })
+                .context("no matching saved directory for this access mode")?;
+            let path = entry.path.clone();
+            if matches!(action, Toggle(_)) {
+                if !entry.enabled && validate_jail_directory(&path, writable, &home)? != path {
+                    bail!("directory changed; remove it and add the new path explicitly");
+                }
+                jail_overrides::toggle_path(&mut ov, writable, &path);
+            } else {
+                jail_overrides::remove_path(&mut ov, writable, &path);
+            }
+            jail_overrides::save(&home, &ov)?;
+            args.json
+        }
+    };
+
+    let summary = jail_overrides::summarize(&home);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        println!("{}", jail_defaults_line(&summary));
+        println!("state: {}", summary.path);
+        let ov = &summary.overrides;
+        for (mode, entries) in [("ro", &ov.extra_ro), ("rw", &ov.extra_rw)] {
+            for entry in entries {
+                let state = if entry.enabled { "on" } else { "off" };
+                println!("  {mode} {state:3} {}", entry.path);
+            }
+        }
+    }
+    Ok(i32::from(summary.status == "error"))
+}
+
 pub fn cmd_agent_status(json_out: bool) -> Result<i32> {
     let snap = build_snapshot();
     let agents = &snap.report.checks.agents;
@@ -831,6 +946,7 @@ pub fn cmd_agent_status(json_out: bool) -> Result<i32> {
         if agents.gh_agent_configured { "configured" } else { "unset" },
     );
     u.print_submeta(&hooks_summary);
+    u.print_submeta(&jail_defaults_line(&agents.jail_overrides));
     println!();
 
     let home = home_dir().to_string_lossy().into_owned();
