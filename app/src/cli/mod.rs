@@ -1,4 +1,4 @@
-mod commands;
+pub(crate) mod commands;
 mod hardware;
 mod network;
 mod upgrade;
@@ -41,6 +41,7 @@ enum Commands {
     },
 
     /// Switch or preview colour theme across tools
+    #[command(disable_help_flag = true)]
     Theme {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -202,9 +203,11 @@ enum CompletionShell {
 }
 
 fn wire_zsh_subcommand(script: &str, subcmd: &str, helper: &str) -> String {
-    let needle = format!("({subcmd})\n_arguments \"${{_arguments_options[@]}}\" : \\\n'-h[Print help]' \\\n'--help[Print help]' \\\n'*::args:_default'");
-    let replacement = format!("({subcmd})\n_arguments \"${{_arguments_options[@]}}\" : \\\n'-h[Print help]' \\\n'--help[Print help]' \\\n'*::args:{helper}'");
-    script.replacen(&needle, &replacement, 1)
+    let marker = format!("({subcmd})\n_arguments ");
+    let Some((prefix, rest)) = script.split_once(&marker) else { return script.into() };
+    let Some((args, suffix)) = rest.split_once(";;") else { return script.into() };
+    let args = args.replace("'*::args:_default'", &format!("'*::args:{helper}'"));
+    format!("{prefix}{marker}{args};;{suffix}")
 }
 
 fn generate_zsh_completion_with_dynamic() -> String {
@@ -218,8 +221,15 @@ _dotfiles_dynamic_themes() {
     local -a opts items
     opts=(
         '--dry-run:Show what would change without applying'
-        '--no-externals:Skip external theme downloads'
+        '--ensure:Repair the active theme'
+        '--desktop:Sync desktop appearance once'
+        '--no-desktop:Skip desktop sync once'
+        '--desktop-sync:Remember desktop sync preference'
     )
+    if [[ "${words[CURRENT-1]:-}" == --desktop-sync ]]; then
+        _values 'desktop sync' on off
+        return
+    fi
     if [[ "${words[CURRENT]:-}" == -* ]]; then
         _describe -t options 'theme option' opts
         return
@@ -423,7 +433,7 @@ pub fn run() -> anyhow::Result<i32> {
         Some(Commands::Tui) => tui::run(),
         Some(Commands::Doctor { json }) => commands::cmd_doctor(json),
         Some(Commands::Machine { args }) => commands::exec_helper("machine", &args),
-        Some(Commands::Theme { args }) => commands::exec_helper("theme", &args),
+        Some(Commands::Theme { args }) => crate::theme::cli::cmd_theme(&args),
         Some(Commands::Fetch { args }) => commands::exec_helper("dotfiles-fetch", &args),
         Some(Commands::RuntimeCheck) => Ok(i32::from(commands::checked_runtime().is_none())),
         Some(Commands::AlmaSandbox { dry_run, args }) => commands::cmd_alma_sandbox(dry_run, &args),
@@ -757,7 +767,9 @@ mod tests {
         assert!(script.contains("'update:"));
         assert!(script.contains("(update)"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_themes'"));
-        assert!(script.contains("--no-externals:Skip external theme downloads"));
+        for flag in ["--dry-run", "--desktop", "--no-desktop", "--desktop-sync", "--ensure"] {
+            assert!(script.contains(&format!("'{flag}:")));
+        }
         assert!(script.contains("'*::args:_dotfiles_dynamic_machines'"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_fetch'"));
         assert!(script.contains("'*::args:_dotfiles_dynamic_jail'"));

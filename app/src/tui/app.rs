@@ -190,6 +190,7 @@ pub struct App {
     pub(super) agents: Browser,
     pub(super) library: super::software::Library,
     pub theme_idx: usize,
+    pub(super) theme_generation: u64,
     pub(super) pending_g: Option<Instant>,
     pub inspector_scroll: u16,
     pub inspector_max_scroll: u16,
@@ -256,6 +257,7 @@ impl App {
             agents: Browser::default(),
             library: Default::default(),
             theme_idx: 0,
+            theme_generation: 0,
             pending_g: None,
             inspector_scroll: 0,
             inspector_max_scroll: 0,
@@ -309,9 +311,23 @@ impl App {
 
     pub fn update_snapshot(&mut self, snapshot: FullSnapshot, catalog: Option<Catalog>) {
         let select_defaults = self.initial_hydrating && !self.user_interacted;
+        self.theme_generation = self.theme_generation.wrapping_add(1);
         self.snapshot = snapshot;
         self.machine_doc_cache.clear();
         self.rebuild_derived(select_defaults, catalog);
+    }
+
+    pub(super) fn activate_theme(&mut self, slug: String) {
+        if let Some(data) = &mut self.snapshot.data {
+            data.theme.clone_from(&slug);
+        }
+        for item in &mut self.themes {
+            item.active = item.slug == slug;
+            if item.active {
+                self.active_theme_palette = item.palette;
+            }
+        }
+        self.snapshot.report.checks.chezmoi.theme = Some(slug);
     }
 
     fn rebuild_derived(&mut self, select_defaults: bool, compiled_cat: Option<Catalog>) {

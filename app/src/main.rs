@@ -10,6 +10,7 @@ mod model;
 mod network;
 mod process;
 mod provider_exec;
+mod theme;
 mod tui;
 mod ui;
 mod upgrade;

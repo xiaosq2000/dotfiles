@@ -153,7 +153,7 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
             continue;
         }
 
-        if app.should_quit {
+        if app.should_quit && !jobs.applying_theme() {
             break Ok(0);
         }
 
@@ -488,11 +488,7 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
         }
         KeyCode::Enter if app.tab == Tab::Themes => {
             if let Some(item) = app.themes.get(app.theme_idx) {
-                app.queue_runtime(
-                    format!("theme {}", item.slug),
-                    vec!["theme".into(), item.slug.clone()],
-                    PauseMode::Never,
-                );
+                jobs.apply_theme(app, item.slug.clone());
             }
         }
         KeyCode::Char('p') if app.tab == Tab::Themes => {

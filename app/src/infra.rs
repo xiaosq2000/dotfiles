@@ -280,17 +280,40 @@ pub fn read_context_data(path: &Path) -> Option<ChezmoiData> {
     read_context(path).map(|ctx| ctx.data)
 }
 
+// The source still supplies palette previews. Project only variants and targets
+// that have actually been deployed, without mutating the context seed on disk.
+pub fn project_themes(home: &Path, data: &mut ChezmoiData) {
+    let Ok(Some(cat)) = crate::theme::catalog::load_catalog(home) else {
+        return;
+    };
+    if let Some(active) = crate::theme::state::selection(home, &cat, Some(&data.theme)) {
+        data.theme = active;
+    }
+    data.theme_targets = Some(cat.targets.into_keys().collect::<Vec<_>>().join(" · "));
+    data.themes.retain(|slug, _| cat.themes.contains_key(slug));
+    for (slug, variant) in cat.themes {
+        let spec = data.themes.entry(slug).or_default();
+        spec.description = variant.description;
+        spec.appearance = variant.appearance;
+        spec.scheme = variant.scheme;
+    }
+}
+
 // Only readers of the deployed configuration use the cache. Doctor, sync and
 // source editing commands must see undeployed changes via chezmoi data.
 pub fn deployed_context(home: &Path) -> (Option<String>, ChezmoiData) {
-    if let Some(ctx) = read_context(&xdg_config_home(home).join("dotfiles/context.json")) {
-        return (Some(ctx.source_dir), ctx.data);
-    }
-    let source = xdg_data_home(home).join("chezmoi");
-    (
-        source.is_dir().then(|| source.display().to_string()),
-        load_chezmoi_data().unwrap_or_default(),
-    )
+    let path = xdg_config_home(home).join("dotfiles/context.json");
+    let (source, mut data) = if let Some(ctx) = read_context(&path) {
+        (Some(ctx.source_dir), ctx.data)
+    } else {
+        let source = xdg_data_home(home).join("chezmoi");
+        (
+            source.is_dir().then(|| source.display().to_string()),
+            load_chezmoi_data().unwrap_or_default(),
+        )
+    };
+    project_themes(home, &mut data);
+    (source, data)
 }
 
 /// Return the active machine name from `data`, honoring a non-empty `DOTFILES_MACHINE` override.

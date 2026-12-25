@@ -10,6 +10,7 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
@@ -50,14 +51,31 @@ fn open_lock_file_in(root: &Path, uid: u32) -> Result<File> {
     Ok(file)
 }
 
-fn open_lock_file() -> Result<File> {
-    // SAFETY: getuid has no preconditions.
-    let uid = unsafe { libc::getuid() };
-    let root = PathBuf::from(format!("/tmp/dotfiles-{uid}"));
-    open_lock_file_in(&root, uid)
+// POSIX record locks are process-wide. Even closing a *different* descriptor
+// for this inode releases the outer lock. Serialize before opening, and drop
+// the descriptor before letting another thread in.
+static LOCAL_WRITER: Mutex<()> = Mutex::new(());
+
+#[must_use = "keep the writer gate alive for the entire mutation"]
+pub struct WriterGate {
+    _file: File,
+    _local: MutexGuard<'static, ()>,
 }
 
-fn try_lock_file(file: File) -> Result<Option<File>> {
+fn lock_root() -> PathBuf {
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    PathBuf::from(format!("/tmp/dotfiles-{uid}"))
+}
+
+fn try_lock_at(root: &Path) -> Result<Option<WriterGate>> {
+    let local = match LOCAL_WRITER.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::WouldBlock) => return Ok(None),
+        Err(TryLockError::Poisoned(_)) => anyhow::bail!("writer gate poisoned"),
+    };
+    // SAFETY: getuid has no preconditions.
+    let file = open_lock_file_in(root, unsafe { libc::getuid() })?;
     // SAFETY: the descriptor stays open for this entire call and until the guard is dropped.
     // Non-blocking F_TLOCK interoperates with blocking F_LOCK and Python fcntl.lockf.
     if unsafe { libc::lockf(file.as_raw_fd(), libc::F_TLOCK, 0) } != 0 {
@@ -67,21 +85,36 @@ fn try_lock_file(file: File) -> Result<Option<File>> {
         }
         return Err(err.into());
     }
-    Ok(Some(file))
+    Ok(Some(WriterGate {
+        _file: file,
+        _local: local,
+    }))
 }
 
-pub fn lock() -> Result<File> {
-    let file = open_lock_file()?;
+pub fn lock() -> Result<WriterGate> {
+    let local = LOCAL_WRITER
+        .lock()
+        .map_err(|_| anyhow::anyhow!("writer gate poisoned"))?;
+    // SAFETY: getuid has no preconditions.
+    let file = open_lock_file_in(&lock_root(), unsafe { libc::getuid() })?;
     // SAFETY: the descriptor stays open for this entire call and until the guard is dropped.
     // lockf interoperates with fcntl.lockf in an in-flight upgrade from the previous release.
     if unsafe { libc::lockf(file.as_raw_fd(), libc::F_LOCK, 0) } != 0 {
         return Err(io::Error::last_os_error().into());
     }
-    Ok(file)
+    Ok(WriterGate {
+        _file: file,
+        _local: local,
+    })
 }
 
-pub fn try_lock() -> Result<Option<File>> {
-    try_lock_file(open_lock_file()?)
+pub fn try_lock() -> Result<Option<WriterGate>> {
+    try_lock_at(&lock_root())
+}
+
+#[cfg(test)]
+pub fn try_lock_in(root: &Path) -> Result<Option<WriterGate>> {
+    try_lock_at(root)
 }
 
 fn safe(path: &Path) -> Result<()> {
@@ -93,7 +126,7 @@ fn safe(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn atomic(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     safe(path)?;
     let parent = path.parent().context("missing parent directory")?;
     fs::create_dir_all(parent)?;
@@ -320,7 +353,7 @@ mod tests {
 
         // 3. Uncontested try_lock succeeds and drops cleanly.
         {
-            let guard = try_lock_file(open_lock_file_in(&lock_dir, uid).unwrap()).unwrap();
+            let guard = try_lock_in(&lock_dir).unwrap();
             assert!(guard.is_some());
         }
 
@@ -347,7 +380,7 @@ fh.close()
         reader.read_line(&mut line).unwrap();
         assert_eq!(line.trim(), "LOCKED");
 
-        let contended = try_lock_file(open_lock_file_in(&lock_dir, uid).unwrap()).unwrap();
+        let contended = try_lock_in(&lock_dir).unwrap();
         assert!(
             contended.is_none(),
             "try_lock must return Ok(None) when another process holds lockf"
@@ -357,7 +390,7 @@ fh.close()
         drop(child.stdin.take());
         assert!(child.wait().unwrap().success());
 
-        let reacquired = try_lock_file(open_lock_file_in(&lock_dir, uid).unwrap()).unwrap();
+        let reacquired = try_lock_in(&lock_dir).unwrap();
         assert!(reacquired.is_some());
         drop(reacquired);
 
