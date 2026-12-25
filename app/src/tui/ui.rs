@@ -381,7 +381,7 @@ fn render_help_modal(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
     }
     let p = ctx.p;
     let width = area.width.min(76);
-    let height = area.height.min(22);
+    let height = area.height.min(23);
     let rect = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
         y: area.y + area.height.saturating_sub(height) / 2,
@@ -443,6 +443,10 @@ fn render_help_modal(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         ),
         help_row("zM / zR", "Software: collapse / expand all"),
         help_row("x / S", "Agents: jail dry-run · skills"),
+        help_row(
+            "Enter/Space/d/R",
+            "Agents · Jail Defaults: edit/toggle/remove/reset",
+        ),
         help_row(
             "U / u / f",
             "Software: upgrade selected · probe all layers · fetch sync",

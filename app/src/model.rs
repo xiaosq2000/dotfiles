@@ -631,8 +631,67 @@ pub struct AgentEntry {
     pub notify_configured: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JailPathOverride {
+    pub path: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct JailOverrides {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub allow_ssh: bool,
+    #[serde(default)]
+    pub allow_herdr: bool,
+    #[serde(default)]
+    pub allow_x11: bool,
+    #[serde(default)]
+    pub mask_gh: bool,
+    #[serde(default)]
+    pub extra_ro: Vec<JailPathOverride>,
+    #[serde(default)]
+    pub extra_rw: Vec<JailPathOverride>,
+}
+
+impl Default for JailOverrides {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            allow_ssh: false,
+            allow_herdr: false,
+            allow_x11: false,
+            mask_gh: false,
+            extra_ro: Vec::new(),
+            extra_rw: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JailOverridesSummary {
+    pub path: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub overrides: JailOverrides,
+    pub active_relaxations: Vec<String>,
+}
+
+impl JailOverridesSummary {
+    pub fn label(&self) -> String {
+        if self.active_relaxations.is_empty() {
+            self.status.clone()
+        } else {
+            format!("{} ({})", self.status, self.active_relaxations.join(" "))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentsCheck {
+    pub jail_overrides: JailOverridesSummary,
     pub status: String,
     pub agent_tools_selected: bool,
     pub agent_notify: bool,

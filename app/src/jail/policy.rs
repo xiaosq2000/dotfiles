@@ -297,11 +297,18 @@ pub fn protected_secret_roots(
     roots
 }
 
+pub(super) fn protected_state_roots(home: &Path, env: &BTreeMap<String, String>) -> Vec<PathBuf> {
+    let state = super::overrides::overrides_path(home, env);
+    let mut roots = Vec::new();
+    add_root(&mut roots, state.parent().unwrap().to_owned());
+    roots
+}
+
 pub fn protected_nonwritable_roots(
     home: &Path,
     policy: &PolicyFile,
-    gh_agent_rel: &str,
     runtime_dir: Option<&Path>,
+    env: &BTreeMap<String, String>,
 ) -> Vec<PathBuf> {
     let mut roots = protected_secret_roots(home, policy, runtime_dir);
     let jail = &policy.jail;
@@ -313,7 +320,8 @@ pub fn protected_nonwritable_roots(
     {
         add_root(&mut roots, home.join(rel));
     }
-    add_root(&mut roots, home.join(gh_agent_rel));
+    add_root(&mut roots, home.join(&jail.gh_agent_dir));
+    roots.extend(protected_state_roots(home, env));
     roots
 }
 
@@ -333,15 +341,34 @@ pub fn validate_rw_target(
     home: &Path,
     protected_roots: &[PathBuf],
 ) -> Result<()> {
+    validate_target(target, label, home, protected_roots, "writable")
+}
+
+pub fn validate_ro_target(
+    target: &Path,
+    label: &str,
+    home: &Path,
+    secret_roots: &[PathBuf],
+) -> Result<()> {
+    validate_target(target, label, home, secret_roots, "read-only")
+}
+
+fn validate_target(
+    target: &Path,
+    label: &str,
+    home: &Path,
+    protected_roots: &[PathBuf],
+    access: &str,
+) -> Result<()> {
     if home.starts_with(target) {
         bail!(
-            "refusing to mount {label} ({}) as writable because it is $HOME or an ancestor of $HOME; cd into a project directory, pass --workspace <dir>, or use unjail",
+            "refusing to mount {label} ({}) as {access} because it is $HOME or an ancestor of $HOME; cd into a project directory, pass --workspace <dir>, or use unjail",
             target.display()
         );
     }
     if let Some(root) = overlap(target, protected_roots) {
         bail!(
-            "refusing to mount {label} ({}) as writable because it overlaps protected path {}",
+            "refusing to mount {label} ({}) as {access} because it overlaps protected path {}",
             target.display(),
             root.display()
         );
@@ -404,7 +431,7 @@ mod tests {
             assert_eq!(resolve(&home.join(path))?.as_os_str(), key.as_os_str());
         }
         let policy = default_policy();
-        let roots = protected_nonwritable_roots(&home, &policy, &policy.jail.gh_agent_dir, None);
+        let roots = protected_nonwritable_roots(&home, &policy, None, &BTreeMap::new());
         assert!(roots.contains(&key));
         let err = validate_rw_target(&dest, "--rw", &home, &roots).unwrap_err();
         assert!(err.to_string().contains("overlaps protected path"));

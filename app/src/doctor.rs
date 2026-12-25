@@ -495,6 +495,35 @@ fn has_selected_coding_agents(bundles: &[String], data: Option<&ChezmoiData>) ->
     bundles.iter().any(|b| b == "dev")
 }
 
+fn jail_issue(issue: &str) -> bool {
+    issue.starts_with("agent-jail overrides:") || issue.starts_with("agent-jail extra ")
+}
+
+pub(crate) fn update_jail_findings(agents: &mut AgentsCheck) {
+    agents.issues.retain(|issue| !jail_issue(issue));
+    let summary = &agents.jail_overrides;
+    if let Some(error) = &summary.error {
+        agents.issues.push(format!("agent-jail overrides: {error}"));
+    }
+    let ov = &summary.overrides;
+    for (kind, entries) in [("ro", &ov.extra_ro), ("rw", &ov.extra_rw)] {
+        for entry in entries {
+            if entry.enabled && !Path::new(&entry.path).is_dir() {
+                agents.issues.push(format!(
+                    "agent-jail extra {kind} path missing: {}",
+                    entry.path
+                ));
+            }
+        }
+    }
+    agents.status = if agents.issues.is_empty() {
+        "ok"
+    } else {
+        "warn"
+    }
+    .into();
+}
+
 fn check_agents(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> AgentsCheck {
     let has_bundle = has_selected_coding_agents(bundles, data);
     let agent_notify = is_executable(&home.join(".agents/hooks/agent-notify.py"));
@@ -597,8 +626,9 @@ fn check_agents(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> 
         issues.extend(gh_audit.issues);
     }
 
-    AgentsCheck {
-        status: if issues.is_empty() { "ok" } else { "warn" }.to_string(),
+    let mut checks = AgentsCheck {
+        jail_overrides: crate::jail::overrides::summarize(home),
+        status: String::new(),
         agent_tools_selected: has_bundle,
         agent_notify,
         gh_agent_configured,
@@ -606,7 +636,9 @@ fn check_agents(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> 
         active_jail,
         agents,
         issues,
-    }
+    };
+    update_jail_findings(&mut checks);
+    checks
 }
 
 fn load_fetch_items(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> Vec<FetchItemStatus> {
@@ -1534,6 +1566,7 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
         issues: Vec::new(),
     };
     let agents = AgentsCheck {
+        jail_overrides: crate::jail::overrides::summarize(&home),
         status: "loading".to_string(),
         agent_tools_selected: has_selected_coding_agents(&bundles, data.as_ref()),
         agent_notify: false,
@@ -1899,7 +1932,9 @@ pub fn warning_footer_hint(checks: &DoctorChecks) -> String {
 
     let agents_sync_fixable = checks.agents.status == "warn"
         && checks.agents.issues.iter().any(|i| {
-            !i.starts_with("gh-agent:") && !i.starts_with("pi: stale binary shadows mise")
+            !jail_issue(i)
+                && !i.starts_with("gh-agent:")
+                && !i.starts_with("pi: stale binary shadows mise")
         });
     let physical_setup_drift = checks.reconcile.alma_running_stale
         || checks.reconcile.zotero_skill_stale
@@ -2280,6 +2315,12 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
         "agents",
         &format!("{inst_str}{sep}{gh_str}{sep}{} {jail_str}", u.dim("jail")),
     );
+    if ag.jail_overrides.status != "strict" {
+        u.print_detail(
+            &ag.status,
+            &format!("Jail defaults: {}", ag.jail_overrides.label()),
+        );
+    }
     for issue in &ag.issues {
         u.print_detail(&ag.status, issue);
     }
@@ -2496,6 +2537,13 @@ mod tests {
                 issues: vec![],
             },
             agents: AgentsCheck {
+                jail_overrides: crate::model::JailOverridesSummary {
+                    path: String::new(),
+                    status: "strict".into(),
+                    error: None,
+                    overrides: Default::default(),
+                    active_relaxations: vec![],
+                },
                 status: "ok".to_string(),
                 agent_tools_selected: true,
                 agent_notify: true,

@@ -2,9 +2,9 @@ use crate::tui::adapters;
 use crate::tui::app::{AGENT_NAMES, App, PauseMode, PendingAction, SafetySection};
 use crate::tui::current_dotfiles_exe;
 use crate::tui::widgets::{
-    ListLayout, RenderCtx, combine_status, glyph_for_status, kv, push_rows, render_inspector_panel,
-    render_pane_header, render_selectable_list, section_heading, split_pane_header,
-    split_workspace,
+    ListLayout, RenderCtx, combine_status, glyph_for_status, kv, kv_tail, masked_text, push_rows,
+    render_inspector_panel, render_pane_header, render_selectable_list, section_heading,
+    split_pane_header, split_workspace,
 };
 use crate::ui::{clean_mode, clean_sbc_route};
 use crossterm::event::KeyCode;
@@ -12,6 +12,29 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+
+fn push_jail_summary(lines: &mut Vec<Line<'static>>, app: &App, ctx: RenderCtx, width: usize) {
+    let p = ctx.p;
+    let summary = &app.snapshot.report.checks.agents.jail_overrides;
+    lines.push(section_heading("Jail Defaults", p));
+    let label = match &summary.error {
+        Some(err) => format!("error ({})", masked_text(err, app.mask_ips)),
+        None => summary.label(),
+    };
+    lines.push(kv("Status", &label, p));
+    let ov = &summary.overrides;
+    for (kind, entries) in [("Extra RO", &ov.extra_ro), ("Extra RW", &ov.extra_rw)] {
+        for entry in entries.iter().filter(|e| e.enabled) {
+            lines.push(kv_tail(
+                kind,
+                &masked_text(&entry.path, app.mask_ips),
+                p,
+                width,
+            ));
+        }
+    }
+    lines.push(Line::raw(""));
+}
 
 pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let p = ctx.p;
@@ -290,6 +313,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             "Secrets & Policy"
         }
         SafetySection::Sandboxes => {
+            push_jail_summary(&mut lines, app, ctx, right.width as usize);
             if ag.status == "loading" {
                 lines.push(Line::from(Span::styled(
                     "Checking live state...",
@@ -389,6 +413,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     lines.push(Line::raw(""));
                     lines.push(section_heading("Findings", p));
                     for issue in &ag.issues {
+                        let issue = masked_text(issue, app.mask_ips && issue.contains('/'));
                         lines.push(Line::from(Span::styled(
                             format!("{}  {issue}", app.glyphs.warn),
                             Style::default().fg(p.warn),
@@ -797,20 +822,7 @@ pub(super) fn handle_key(app: &mut App, code: KeyCode) -> bool {
                 pause: PauseMode::Always,
             });
         }
-        KeyCode::Enter | KeyCode::Char('x') => {
-            app.queue_runtime(
-                "agent-jail --agent none --dry-run".to_string(),
-                vec![
-                    "jail".into(),
-                    "--agent".to_string(),
-                    "none".to_string(),
-                    "--dry-run".to_string(),
-                    "--".to_string(),
-                    "true".to_string(),
-                ],
-                PauseMode::Always,
-            );
-        }
+        KeyCode::Enter | KeyCode::Char('x') => super::agents::preview_defaults(app),
         _ => return false,
     }
     true

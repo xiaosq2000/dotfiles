@@ -133,6 +133,138 @@ fn press(app: &mut super::App, key: crossterm::event::KeyCode) {
 }
 
 #[test]
+fn jail_defaults_focus_persistence_and_recovery() {
+    use crate::jail::overrides::*;
+    use crossterm::event::KeyCode::*;
+    use std::fs;
+    let Some(home) = test_home() else { return };
+    let mut app = super::App::new(crate::doctor::build_bootstrap_snapshot());
+    app.set_tab(super::Tab::Agents);
+    let view = screen(&mut app).join("\n");
+    assert!(
+        view.contains("Jail Defaults")
+            && view.contains("strict")
+            && view.contains("Always Enforced")
+    );
+    assert!(view.contains("dotfiles agent jail add-ro|add-rw"));
+    press(&mut app, Enter);
+    assert!(app.jail_panel.focused);
+    press(&mut app, Char('G'));
+    assert!(!app.jail_panel.focused);
+    assert_eq!(
+        app.selected_tool_item(),
+        Some(super::ToolItemKind::Agent("pi"))
+    );
+    press(&mut app, Home);
+    press(&mut app, Enter);
+    assert!(app.jail_panel.focused);
+    for i in 0..4 {
+        assert_eq!(app.jail_panel.index, i);
+        press(&mut app, Char(' '));
+        press(&mut app, Char('j'));
+    }
+    let mut ov = load_for_mutation(&home).unwrap();
+    assert!(ov.allow_ssh && ov.allow_herdr && ov.allow_x11 && ov.mask_gh);
+    assert!(screen(&mut app).join("\n").contains("relaxed"));
+    press(&mut app, Esc);
+    assert!(!app.jail_panel.focused && !app.should_quit);
+    press(&mut app, Char('x'));
+    assert!(
+        matches!(app.pending_action.take(), Some(super::app::PendingAction::RunCommand { args, .. })
+        if args == ["jail", "--agent", "none", "--dry-run", "--", "true"])
+    );
+
+    let work = home.join("work");
+    fs::create_dir(&work).unwrap();
+    add_path(&mut ov, false, work.display().to_string(), true);
+    add_path(
+        &mut ov,
+        true,
+        home.join("offline").display().to_string(),
+        true,
+    );
+    save(&home, &ov).unwrap();
+    press(&mut app, Char(']'));
+    press(&mut app, Enter);
+    assert!(app.status_msg.as_deref().unwrap().contains("changed"));
+    assert_eq!(load_for_mutation(&home).unwrap(), ov);
+    app.update_snapshot(crate::doctor::build_bootstrap_snapshot(), None);
+    assert!(screen(&mut app).join("\n").contains("[missing]"));
+    press(&mut app, Down);
+    press(&mut app, Enter);
+    assert!(!load_for_mutation(&home).unwrap().extra_ro[0].enabled);
+    press(&mut app, Enter);
+    assert!(load_for_mutation(&home).unwrap().extra_ro[0].enabled);
+    press(&mut app, Char('d'));
+    assert!(load_for_mutation(&home).unwrap().extra_ro.is_empty());
+    press(&mut app, Char(' '));
+    press(&mut app, Char(' ')); // missing: cannot re-enable
+    assert!(!load_for_mutation(&home).unwrap().extra_rw[0].enabled);
+    press(&mut app, Char('x'));
+    assert_eq!(app.jail_panel.index, 3);
+    assert!(load_for_mutation(&home).unwrap().extra_rw.is_empty());
+    press(&mut app, Char('R'));
+    assert_eq!(load_default(&home), OverrideLoadState::Absent);
+
+    save(&home, &ov).unwrap();
+    fs::write(default_overrides_path(&home), "{").unwrap();
+    assert!(app.jail_panel.focused);
+    app.update_snapshot(crate::doctor::build_bootstrap_snapshot(), None);
+    assert!(!app.jail_panel.focused);
+    for key in [Enter, Char(' '), Char(']')] {
+        press(&mut app, key);
+        assert!(!app.jail_panel.focused);
+    }
+    let view = screen(&mut app).join("\n");
+    assert!(view.contains("error") && view.contains("Press R to reset overrides"));
+    press(&mut app, Char('R'));
+    assert_eq!(
+        app.snapshot.report.checks.agents.jail_overrides.status,
+        "strict"
+    );
+    assert_eq!(load_default(&home), OverrideLoadState::Absent);
+}
+
+#[test]
+fn safety_jail_summary_masks_paths_and_keeps_leaf() {
+    use crate::jail::overrides::*;
+    use crossterm::event::KeyCode::*;
+    let Some(home) = test_home() else { return };
+    let mut ov = crate::model::JailOverrides {
+        allow_ssh: true,
+        ..Default::default()
+    };
+    let deep = format!("/{}private-leaf", "long-directory/".repeat(12));
+    add_path(&mut ov, false, deep, true);
+    save(&home, &ov).unwrap();
+    let mut app = super::App::new(crate::doctor::build_bootstrap_snapshot());
+    crate::doctor::update_jail_findings(&mut app.snapshot.report.checks.agents);
+    app.set_tab(super::Tab::Safety);
+    app.safety_idx = 1;
+    let view = screen(&mut app);
+    assert!(
+        view.iter()
+            .any(|line| line.contains("relaxed (+ssh +ro(1))"))
+    );
+    assert!(view.iter().any(|line| line.contains("Extra RO")
+        && line.contains('…')
+        && line.contains("private-leaf")));
+    press(&mut app, Char(' '));
+    press(&mut app, Char('R'));
+    assert_eq!(load_for_mutation(&home).unwrap(), ov);
+    press(&mut app, Char('m'));
+    let masked = screen(&mut app).join("\n");
+    assert!(
+        masked.contains("[hidden]")
+            && !masked.contains("long-directory")
+            && !masked.contains("private-leaf")
+    );
+    app.set_tab(super::Tab::Agents);
+    let masked = screen(&mut app).join("\n");
+    assert!(masked.contains("[hidden]") && !masked.contains("private-leaf"));
+}
+
+#[test]
 fn jumps_follow_filtered_rows_and_leave_search_input_alone() {
     use crossterm::event::KeyCode::*;
     let mut app = super::App::new(crate::doctor::build_bootstrap_snapshot());
@@ -866,11 +998,11 @@ fn mouse_selects_scrolled_cards_and_skips_group_headers() {
     app.set_tab(Tab::Agents);
     let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
     terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-    assert!(buffer_row(terminal.backend().buffer(), 6, 100).contains("Agents"));
+    assert!(buffer_row(terminal.backend().buffer(), 6, 100).contains("Sandbox"));
     app.inspector_scroll = 4;
     handle_mouse(&mut app, click, Position::new(5, 6));
     assert_eq!((app.agents.index, app.inspector_scroll), (0, 4));
-    handle_mouse(&mut app, click, Position::new(5, 8));
+    handle_mouse(&mut app, click, Position::new(5, 9));
     assert_eq!((app.agents.index, app.inspector_scroll), (1, 0));
 }
 

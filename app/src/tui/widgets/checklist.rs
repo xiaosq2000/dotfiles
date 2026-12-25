@@ -8,13 +8,11 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct FocusList {
     pub focused: bool,
     pub index: usize,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl FocusList {
     pub(crate) fn enter(&mut self) {
         self.focused = true;
@@ -50,7 +48,6 @@ impl FocusList {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct CheckRow<'a> {
     pub label: &'a str,
     pub detail: &'a str,
@@ -59,7 +56,6 @@ pub(crate) struct CheckRow<'a> {
     pub tail_truncate_detail: bool,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn render_check_row(
     row: &CheckRow<'_>,
     selected: bool,
@@ -108,7 +104,6 @@ pub(crate) fn render_check_row(
     line
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn clamp_scroll_to_row(scroll: &mut u16, row_idx: usize, viewport_height: u16) {
     if viewport_height == 0 {
         return;

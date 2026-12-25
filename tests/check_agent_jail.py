@@ -248,6 +248,7 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     env.pop("DOTFILES_AGENT_JAIL", None)
     env.pop("DOTFILES_AGENT_JAIL_BACKEND", None)
     env.pop("DOTFILES_NO_JAIL", None)
+    env.pop("DOTFILES_JAIL_RO", None)
     env.pop("DOTFILES_JAIL_RW", None)
     env.pop("DOTFILES_JAIL_MASK_GH", None)
     env.pop("DOTFILES_JAIL_ALLOW_HERDR", None)
@@ -484,6 +485,68 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
     extra_repo_plan = json.loads(extra_repo_dry.stdout)
     assert str(extra_repo / ".git/hooks") in extra_repo_plan["ro_overrides"], extra_repo_plan
     assert str(extra_repo / ".git/config") in extra_repo_plan["ro_overrides"], extra_repo_plan
+
+    # Local defaults, environment, explicit flags, then mandatory boundaries.
+    def dry_plan(*args, extra_env=None, reject=False):
+        result = run_jail(*args, "--backend", "bwrap", "--dry-run", "--", "/bin/true",
+                          extra_env=extra_env, pass_workspace="--workspace" not in args)
+        assert result.returncode == int(reject), (args, result)
+        return result.stderr if reject else json.loads(result.stdout)
+
+    state = Path(env["XDG_STATE_HOME"]) / "dotfiles/jail"
+    state.mkdir(parents=True, mode=0o700)
+    overrides = state / "overrides.json"
+    nested = extra_dir / "readonly"
+    nested.mkdir()
+    keys = ("allow_ssh", "allow_herdr", "allow_x11", "mask_gh")
+    saved_rw = [{"path": str(extra_dir), "enabled": True}, {"path": str(base / "offline"), "enabled": True}]
+    saved = {
+        **dict.fromkeys(keys, True),
+        "schema_version": 1,
+        "extra_ro": [{"path": str(nested), "enabled": True}, {"path": str(home / ".ssh"), "enabled": False}],
+        "extra_rw": saved_rw,
+    }
+    overrides.write_text(json.dumps(saved))
+    overrides.chmod(0o600)
+    local = dry_plan()
+    assert all(local[k] for k in keys), local
+    assert local["extra_ro"] == [str(nested)] and local["extra_rw"] == [str(extra_dir)], local
+    assert str(nested) in local["ro_overrides"] and str(nested) in local["ro_dirs"], local
+    assert local["ro_overrides"].index(str(nested)) < local["ro_overrides"].index(str(ws / ".git/config"))
+    relocated = {"XDG_STATE_HOME": str(home / ".cache")}
+    assert "protected path" in dry_plan("--strict", extra_env=relocated, reject=True)
+    machine_policy = base / "state-policy.json"
+    machine_policy.write_text(json.dumps({"secrets": {}, "jail": {"machine_rw_dirs": [str(state)]}}))
+    assert str(state) not in dry_plan("--policy", str(machine_policy))["rw_dirs"]
+    inherited: dict[str, str] = {"DOTFILES_JAIL_" + k.upper(): "0" for k in keys}
+    inherited.update(DOTFILES_JAIL_RO=str(alt_ws), DOTFILES_JAIL_RW=str(env_extra_dir))
+    merged = dry_plan(extra_env=inherited)
+    assert not any(merged[k] for k in keys), merged
+    assert set(merged["extra_ro"]) == {str(alt_ws), str(nested)}
+    assert set(merged["extra_rw"]) == {str(env_extra_dir), str(extra_dir)}
+    positive = ("--allow-ssh", "--allow-herdr", "--allow-x11", "--mask-gh")
+    explicit = dry_plan(*positive, extra_env=inherited)
+    assert all(explicit[k] for k in keys)
+    inherited.update({"DOTFILES_JAIL_" + k.upper(): "1" for k in keys})
+    for flags in [("--strict",), ("--no-ssh", "--no-herdr", "--no-x11", "--no-mask-gh", "--no-ro", "--no-rw")]:
+        limited = dry_plan(*flags, extra_env=inherited)
+        assert not any(limited[k] for k in (*keys, "extra_ro", "extra_rw")), limited
+    strict = dry_plan("--strict", "--allow-ssh", "--ro", str(alt_ws), "--rw", str(extra_dir), extra_env=inherited)
+    assert strict["allow_ssh"] and not strict["allow_herdr"] and not strict["mask_gh"], strict
+    assert strict["extra_ro"] == [str(alt_ws)] and strict["extra_rw"] == [str(extra_dir)]
+    for forbidden in [home, base, home / ".ssh", home / ".secrets", home / ".config/gh", fake_runtime]:
+        assert "refusing" in dry_plan("--ro", str(forbidden), reject=True)
+    for flag in ["--workspace", "--rw"]:
+        assert "protected path" in dry_plan("--strict", flag, str(state), reject=True)
+    saved_rw.append({"path": str(home / ".ssh/offline"), "enabled": True})
+    overrides.write_text(json.dumps(saved))
+    assert "protected path" in dry_plan(reject=True)
+    for content, mode in [("{", 0o600), ('{"schema_version":1}', 0o644)]:
+        overrides.write_text(content)
+        overrides.chmod(mode)
+        assert "agent jail reset" in dry_plan(reject=True)
+        assert not dry_plan("--strict")["allow_ssh"]
+    overrides.unlink()
 
     # Non-socket regular files passed as WAYLAND_DISPLAY / HERDR_SOCKET_PATH must never be bound.
     bad_sock_dry = run_jail(
@@ -973,8 +1036,9 @@ snapshot()
         (wt_main / ".git/worktrees/linked").mkdir(parents=True)
         (wt_main / ".git/worktrees/linked/HEAD").write_text("ref: refs/heads/feat\n")
         (wt_main / ".git/worktrees/linked/commondir").write_text("../..\n")
-        linked_wt = base / "linked-wt"
-        linked_wt.mkdir()
+        projects = home / "projects"
+        linked_wt = projects / "group/linked-wt"
+        linked_wt.mkdir(parents=True)
         (linked_wt / ".git").write_text(f"gitdir: {wt_main / '.git/worktrees/linked'}\n")
         (wt_main / ".git/worktrees/linked/gitdir").write_text(f"{linked_wt / '.git'}\n")
 
@@ -993,6 +1057,52 @@ snapshot()
         assert str(linked_wt / ".git") in wt_plan["ro_overrides"], wt_plan
         assert str(wt_main / ".git/worktrees/linked/commondir") in wt_plan["ro_overrides"], wt_plan
         assert str(wt_main / ".git/worktrees/linked/gitdir") in wt_plan["ro_overrides"], wt_plan
+
+        child = projects / "group/child"
+        shutil.copytree(extra_repo, child)
+        (child / ".git/config.worktree").touch()
+        (projects / "no-hooks/.git").mkdir(parents=True)
+        (projects / "skip-link").symlink_to(extra_repo)
+        locks = [child / ".git/hooks", child / ".git/config", child / ".git/config.worktree",
+                 linked_wt / ".git", wt_main / ".git/worktrees/linked/commondir",
+                 wt_main / ".git/worktrees/linked/gitdir", wt_main / ".git/hooks", wt_main / ".git/config"]
+        for flag in ("--workspace", "--rw"):
+            multi = dry_plan(flag, str(projects))
+            assert all(str(p) in multi["ro_overrides"] for p in locks), multi
+            assert str(projects / "no-hooks/.git/hooks") in multi["ro_empty_dirs"], multi
+            assert str(child) not in multi["ro_dirs"] and str(wt_main / ".git") not in multi["rw_dirs"]
+            assert not any("skip-link" in p for p in multi["ro_overrides"])
+
+        # Both a repo-root launch and a subdirectory launch resolve the parent Git context.
+        nested_child = ws_sub / "nested-child"
+        shutil.copytree(extra_repo, nested_child)
+        nested_locks = [nested_child / ".git/hooks", nested_child / ".git/config"]
+        for checkout in (ws, ws_sub):
+            parent_plan = dry_plan("--workspace", str(checkout))
+            assert parent_plan["repo_root"] == str(ws), parent_plan
+            assert all(str(p) in parent_plan["ro_overrides"] for p in nested_locks), parent_plan
+
+        if bwrap_ok:
+            # Prove the parent bind works, then require EROFS rather than just any failure.
+            probe = """
+import errno, pathlib, sys
+parent, *protected = map(pathlib.Path, sys.argv[1:])
+(parent / 'write-ok').touch()
+for path in protected:
+    assert path.exists(), path
+    target = path / 'write-denied' if path.is_dir() else path
+    try:
+        with target.open('a'):
+            pass
+    except OSError as exc:
+        assert exc.errno == errno.EROFS, (target, exc)
+    else:
+        raise AssertionError(target)
+"""
+            r = run_jail("--rw", str(projects), "--rw", str(extra_dir), "--ro", str(nested),
+                         "--backend", "bwrap", "--", sys.executable, "-c", probe,
+                         str(extra_dir), str(nested), *map(str, locks + nested_locks))
+            assert r.returncode == 0, r
 
         # Spoofed .git pointer or commondir targeting an arbitrary external host directory
         # without a host-created bidirectional worktree handshake must NEVER be added to rw_dirs.
