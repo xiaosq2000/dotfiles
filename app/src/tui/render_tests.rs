@@ -132,6 +132,368 @@ fn press(app: &mut super::App, key: crossterm::event::KeyCode) {
     );
 }
 
+// Use a subprocess: HOME and XDG_STATE_HOME are process-global, and other
+// dashboard tests read them concurrently. Never edit the invoking user's state.
+fn with_jail_app(test: impl FnOnce(&mut super::App, &std::path::Path)) {
+    use std::{env, process::Command};
+    let thread = std::thread::current();
+    let name = thread.name().unwrap();
+    if env::var("DOTFILES_JAIL_TUI_TEST").as_deref() != Ok(name) {
+        crate::jail_overrides::with_test_home(|home| {
+            let status = Command::new(env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("DOTFILES_JAIL_TUI_TEST", name)
+                .env("HOME", home)
+                .env("XDG_STATE_HOME", home.join(".state"))
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("XDG_DATA_HOME", home.join(".data"))
+                .env("XDG_CACHE_HOME", home.join(".cache"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+        });
+        return;
+    }
+    let home = crate::infra::home_dir();
+    assert_eq!(
+        crate::jail_overrides::overrides_path(&home),
+        home.join(".state/dotfiles/jail/overrides.json")
+    );
+    let mut app = super::App::new(crate::doctor::build_bootstrap_snapshot());
+    app.set_tab(super::Tab::Agents);
+    test(&mut app, &home);
+}
+
+#[test]
+fn jail_defaults_pinned_focus_and_shortcuts() {
+    use super::{PendingAction, ToolItemKind};
+    use crossterm::event::KeyCode::*;
+    let mut app = super::App::new(crate::doctor::build_bootstrap_snapshot());
+    app.set_tab(super::Tab::Agents);
+    for query in [
+        "", "jail", "defaults", "sandbox", "SSH", "herdr", "x11", "gh", "ro", "rw", "override",
+    ] {
+        app.agents.query = query.into();
+        assert_eq!(app.selected_tool_item(), Some(ToolItemKind::JailDefaults));
+    }
+    app.agents.query = "claude".into();
+    assert_eq!(
+        app.selected_tool_item(),
+        Some(ToolItemKind::Agent("claude"))
+    );
+    app.clear_filter();
+    let rows = app.filtered_tool_items();
+    assert_eq!(rows.len(), super::app::AGENT_NAMES.len() + 1);
+    assert_eq!(rows[1], ToolItemKind::Agent("claude"));
+
+    press(&mut app, Char(']'));
+    assert!(app.jail_panel_focused);
+    press(&mut app, Char('k'));
+    assert_eq!(app.jail_panel_idx, 0);
+    press(&mut app, Esc);
+    assert!(!app.jail_panel_focused && !app.should_quit);
+    press(&mut app, Char(' '));
+    assert!(app.jail_panel_focused);
+    press(&mut app, Char('['));
+    assert!(!app.jail_panel_focused);
+    press(&mut app, Enter);
+    press(&mut app, Char('/'));
+    assert!(app.filter_active && !app.jail_panel_focused);
+    press(&mut app, Esc);
+    press(&mut app, Enter);
+    app.select_row(1);
+    assert!(!app.jail_panel_focused);
+    app.select_row(0);
+    press(&mut app, Char('x'));
+    assert!(
+        matches!(app.pending_action.take(), Some(PendingAction::RunCommand { args, .. })
+        if args == ["jail", "--agent", "none", "--dry-run", "--", "true"])
+    );
+    press(&mut app, Enter);
+    press(&mut app, Char('S'));
+    assert!(
+        matches!(app.pending_action.take(), Some(PendingAction::RunCommand { args, .. })
+        if args == ["reconcile", "skills"])
+    );
+    press(&mut app, Char('a'));
+    app.set_tab(super::Tab::Safety);
+    assert!(!app.jail_panel_focused && app.jail_path_input.is_none());
+}
+
+#[test]
+fn jail_toggles_persist_private_defaults() {
+    use crossterm::event::KeyCode::*;
+    use std::os::unix::fs::PermissionsExt;
+    with_jail_app(|app, home| {
+        let rows = screen(app);
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("Jail Defaults") && r.contains("strict"))
+        );
+        assert!(rows.iter().any(|r| r.contains("[x] gh-agent PAT")));
+        assert!(rows.last().unwrap().contains("add RO/RW"));
+        press(app, Enter);
+        assert!(app.jail_panel_focused);
+        press(app, Char('d'));
+        assert!(
+            app.status_msg
+                .as_deref()
+                .unwrap()
+                .contains("Select an Extra RO")
+        );
+        for idx in 0..4 {
+            assert_eq!(app.jail_panel_idx, idx);
+            press(app, Char(' '));
+            press(app, Char('j'));
+        }
+        assert_eq!(app.jail_panel_idx, 3);
+        let path = home.join(".state/dotfiles/jail/overrides.json");
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let saved = crate::jail_overrides::load_for_mutation(home).unwrap();
+        assert!(saved.allow_ssh && saved.allow_herdr && saved.allow_x11 && saved.mask_gh);
+        assert_eq!(
+            saved,
+            app.snapshot.report.checks.agents.jail_overrides.overrides
+        );
+        let rendered = screen(app).join("\n");
+        for label in [
+            "relaxed · +ssh",
+            "[x] SSH",
+            "[x] Herdr",
+            "[x] X11",
+            "[ ] gh-agent PAT (masked)",
+            "Always Enforced (Locked)",
+            "TCP 23001",
+        ] {
+            assert!(rendered.contains(label), "{label}: {rendered}");
+        }
+        press(app, Esc);
+        press(app, Char('R'));
+        assert!(!path.exists());
+        assert!(screen(app).join("\n").contains("strict"));
+    });
+}
+
+fn enter_dir(app: &mut super::App, text: &str) {
+    use crossterm::event::KeyCode::*;
+    for ch in text.chars() {
+        press(app, Char(ch));
+    }
+    press(app, Enter);
+}
+
+#[test]
+fn jail_editor_validates_toggles_and_removes_paths() {
+    use crossterm::event::KeyCode::*;
+    use std::fs;
+    with_jail_app(|app, home| {
+        for dir in [".ssh", "project-one", "project-two"] {
+            fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        for (dir, reason) in [
+            ("", "refusing $HOME"),
+            (".ssh", "overlaps protected"),
+            ("absent", "cannot resolve"),
+        ] {
+            press(app, Char('a'));
+            if dir.is_empty() {
+                press(app, Backspace);
+            }
+            enter_dir(app, dir);
+            let error = app.jail_path_input.as_ref().unwrap().error.clone().unwrap();
+            assert!(error.contains(reason), "{error}");
+            assert!(screen(app).join("\n").contains(reason));
+            press(app, Esc);
+            assert!(app.jail_path_input.is_none());
+        }
+        press(app, Char('a'));
+        press(app, Char('p'));
+        press(app, Tab);
+        let input = app.jail_path_input.as_ref().unwrap();
+        assert_eq!(input.text, "~/project-");
+        assert_eq!(input.completions, ["~/project-one", "~/project-two"]);
+        let rendered = screen(app).join("\n");
+        assert!(rendered.contains("Add RO dir: ~/project-▏") && rendered.contains("~/project-two"));
+        for (w, h) in [(40, 12), (10, 2), (1, 10)] {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|f| super::ui::render(f, app)).unwrap();
+        }
+        press(app, Char('o'));
+        assert!(app.jail_path_input.as_ref().unwrap().completions.is_empty());
+        press(app, Tab);
+        assert_eq!(app.jail_path_input.as_ref().unwrap().text, "~/project-one/");
+        press(app, Enter);
+        assert!(app.jail_path_input.is_none() && app.jail_panel_focused);
+        assert_eq!(app.jail_panel_idx, 4);
+        let rendered = screen(app).join("\n");
+        assert!(rendered.contains("[x] Extra RO") && rendered.contains("project-one"));
+        press(app, Char('A'));
+        assert!(screen(app).join("\n").contains("Add RW dir: ~/"));
+        enter_dir(app, "project-two");
+        assert_eq!(app.jail_panel_idx, 5);
+        assert!(screen(app).join("\n").contains("[x] Extra RW"));
+        press(app, Char(' '));
+        assert!(screen(app).join("\n").contains("[ ] Extra RW"));
+        let policy = app.snapshot.policy.get_or_insert_default();
+        policy.secrets.masked_dirs.push("project-two".into());
+        press(app, Enter);
+        assert!(
+            app.status_msg
+                .as_deref()
+                .unwrap()
+                .contains("overlaps protected")
+        );
+        assert!(
+            !crate::jail_overrides::load_for_mutation(home)
+                .unwrap()
+                .extra_rw[0]
+                .enabled
+        );
+        app.snapshot.policy = None;
+        press(app, Char(' '));
+        assert!(
+            crate::jail_overrides::load_for_mutation(home)
+                .unwrap()
+                .extra_rw[0]
+                .enabled
+        );
+        press(app, Char(' '));
+        fs::remove_dir(home.join("project-two")).unwrap();
+        press(app, Char(' '));
+        assert!(
+            app.status_msg
+                .as_deref()
+                .unwrap()
+                .contains("cannot resolve")
+        );
+        assert!(screen(app).join("\n").contains(" (missing)"));
+        std::os::unix::fs::symlink(home.join("project-one"), home.join("project-two")).unwrap();
+        press(app, Char(' '));
+        assert!(
+            app.status_msg
+                .as_deref()
+                .unwrap()
+                .contains("Directory changed")
+        );
+        assert!(
+            !crate::jail_overrides::load_for_mutation(home)
+                .unwrap()
+                .extra_rw[0]
+                .enabled
+        );
+        press(app, Char('d'));
+        assert_eq!(app.jail_panel_idx, 4);
+        assert!(
+            crate::jail_overrides::load_for_mutation(home)
+                .unwrap()
+                .extra_rw
+                .is_empty()
+        );
+        press(app, Char('R'));
+        assert_eq!(app.jail_panel_idx, 3);
+        assert_eq!(
+            app.snapshot.report.checks.agents.jail_overrides.status,
+            "strict"
+        );
+    });
+}
+
+#[test]
+fn jail_corrupt_state_requires_explicit_reset() {
+    use crossterm::event::KeyCode::*;
+    use std::fs;
+    with_jail_app(|app, home| {
+        app.snapshot.report.checks.agents.status = "ok".into();
+        fs::create_dir(home.join("shared")).unwrap();
+        press(app, Char('a'));
+        enter_dir(app, "shared");
+        assert_eq!(app.jail_panel_idx, 4);
+        let path = crate::jail_overrides::overrides_path(home);
+        fs::write(&path, "{broken").unwrap();
+        press(app, Char('d'));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{broken");
+        let rendered = screen(app).join("\n");
+        assert!(
+            rendered.contains("error")
+                && rendered.contains("Press R to reset overrides or fix permissions")
+        );
+        press(app, Char(' '));
+        assert!(app.status_msg.as_deref().unwrap().contains("fix the state"));
+        press(app, Char('a'));
+        enter_dir(app, "shared");
+        assert!(
+            app.jail_path_input
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("fix the state")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{broken");
+        press(app, Esc);
+        app.set_tab(super::Tab::Safety);
+        app.safety_idx = 1;
+        let rendered = screen(app).join("\n");
+        assert!(rendered.contains("error (") && rendered.contains("jail/overrides.json:"));
+        app.set_tab(super::Tab::Agents);
+        press(app, Char('R'));
+        assert!(!path.exists());
+        assert!(app.snapshot.report.checks.agents.issues.is_empty());
+        assert_eq!(
+            app.snapshot.report.checks.agents.jail_overrides.status,
+            "strict"
+        );
+    });
+}
+
+#[test]
+fn jail_safety_summary_is_read_only_and_masks_paths() {
+    use crossterm::event::KeyCode::*;
+    with_jail_app(|app, home| {
+        app.snapshot.report.checks.agents.status = "ok".into();
+        press(app, Enter);
+        press(app, Char(' '));
+        let prefix = "workspace/".repeat(12);
+        for (key, dir) in [('a', "visible-ro"), ('A', "visible-rw"), ('A', "disabled")] {
+            let path = format!("{prefix}{dir}");
+            std::fs::create_dir_all(home.join(&path)).unwrap();
+            press(app, Char(key));
+            enter_dir(app, &path);
+        }
+        press(app, Char(' '));
+        app.set_tab(super::Tab::Safety);
+        app.safety_idx = 1;
+        let before = crate::jail_overrides::summarize(home);
+        let rendered = screen(app).join("\n");
+        for label in [
+            "Jail Defaults",
+            "relaxed (+ssh +ro(1) +rw(1))",
+            "Local Overrides (dotfiles/jail/overrides.json)",
+        ] {
+            assert!(rendered.contains(label), "{label}: {rendered}");
+        }
+        for (label, leaf) in [("Extra RO", "visible-ro"), ("Extra RW", "visible-rw")] {
+            assert!(
+                rendered
+                    .lines()
+                    .any(|line| line.contains(label) && line.contains('…') && line.contains(leaf)),
+                "{label}: {rendered}"
+            );
+        }
+        assert!(!rendered.contains("/disabled"));
+        press(app, Char('m'));
+        let masked = screen(app).join("\n");
+        assert!(!masked.contains("visible-") && masked.contains("[hidden]"));
+        for key in ['a', 'A', ' ', 'R'] {
+            press(app, Char(key));
+        }
+        assert!(app.jail_path_input.is_none());
+        assert_eq!(crate::jail_overrides::summarize(home), before);
+    });
+}
+
 #[test]
 fn jumps_follow_filtered_rows_and_leave_search_input_alone() {
     use crossterm::event::KeyCode::*;
@@ -866,11 +1228,15 @@ fn mouse_selects_scrolled_cards_and_skips_group_headers() {
     app.set_tab(Tab::Agents);
     let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
     terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-    assert!(buffer_row(terminal.backend().buffer(), 6, 100).contains("Agents"));
+    assert!(buffer_row(terminal.backend().buffer(), 6, 100).contains("Sandbox"));
+    assert!(buffer_row(terminal.backend().buffer(), 7, 100).contains("Jail Defaults"));
+    assert!(buffer_row(terminal.backend().buffer(), 8, 100).contains("Agents"));
     app.inspector_scroll = 4;
     handle_mouse(&mut app, click, Position::new(5, 6));
     assert_eq!((app.agents.index, app.inspector_scroll), (0, 4));
     handle_mouse(&mut app, click, Position::new(5, 8));
+    assert_eq!((app.agents.index, app.inspector_scroll), (0, 4));
+    handle_mouse(&mut app, click, Position::new(5, 9));
     assert_eq!((app.agents.index, app.inspector_scroll), (1, 0));
 }
 

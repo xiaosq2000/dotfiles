@@ -13,9 +13,13 @@ pub mod ui;
 use crate::doctor::build_bootstrap_snapshot;
 use crate::herdr;
 use crate::infra::home_dir;
+use crate::jail_overrides;
 use crate::network::{self, MuxCleanResult};
 use anyhow::Result;
-use app::{App, NetworkItemKind, PauseMode, PendingAction, Tab, ToolItemKind};
+use app::{
+    App, JAIL_PATH_START, JailPathInput, NetworkItemKind, PauseMode, PendingAction, Tab,
+    ToolItemKind, jail_paths,
+};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
     MouseButton, MouseEventKind,
@@ -240,6 +244,184 @@ fn handle_mouse(app: &mut App, kind: MouseEventKind, pos: Position) {
     app.user_interacted = true;
 }
 
+fn refresh_jail(app: &mut App) {
+    let ag = &mut app.snapshot.report.checks.agents;
+    let summary = jail_overrides::summarize(&home_dir());
+    // Keep the corresponding doctor finding in sync after a repair or reset.
+    if ag.status != "loading" && ag.jail_overrides.error != summary.error {
+        ag.issues
+            .retain(|issue| !issue.starts_with("jail/overrides.json: "));
+        if let Some(error) = &summary.error {
+            ag.issues.push(format!("jail/overrides.json: {error}"));
+        }
+        ag.status = if ag.issues.is_empty() { "ok" } else { "warn" }.into();
+    }
+    ag.jail_overrides = summary;
+    app.sync_jail_panel();
+}
+
+fn save_jail_path(
+    input: &JailPathInput,
+    policy: Option<&crate::model::PolicyFile>,
+) -> Result<usize> {
+    let home = home_dir();
+    let path = jail_overrides::validate_extra_path(&input.text, input.writable, &home, policy)
+        .map_err(anyhow::Error::msg)?;
+    let mut ov = jail_overrides::load_for_mutation(&home)?;
+    jail_overrides::add_path(&mut ov, input.writable, path.clone(), true);
+    let index = jail_paths(&ov)
+        .position(|(rw, entry)| rw == input.writable && entry.path == path)
+        .ok_or_else(|| anyhow::anyhow!("Added directory not found."))?;
+    jail_overrides::save(&home, &ov)?;
+    Ok(JAIL_PATH_START + index)
+}
+
+fn handle_jail_input(app: &mut App, code: KeyCode, mods: KeyModifiers) {
+    let Some(input) = &mut app.jail_path_input else {
+        return;
+    };
+    match code {
+        KeyCode::Esc => app.jail_path_input = None,
+        KeyCode::Tab => {
+            (input.text, input.completions) =
+                jail_overrides::complete_directory_input(&input.text, &home_dir());
+            input.error = None;
+        }
+        KeyCode::Backspace => {
+            input.text.pop();
+            input.error = None;
+            input.completions.clear();
+        }
+        KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) => {
+            input.text.push(c);
+            input.error = None;
+            input.completions.clear();
+        }
+        KeyCode::Enter if app.refreshing => {
+            input.error = Some("Wait for refresh before saving.".into());
+        }
+        KeyCode::Enter => {
+            match save_jail_path(input, app.snapshot.policy.as_ref()) {
+                Ok(idx) => {
+                    let mode = if input.writable { "RW" } else { "RO" };
+                    app.status_msg = Some(format!("Saved Extra {mode} directory."));
+                    app.jail_path_input = None;
+                    app.jail_panel_idx = idx;
+                    app.jail_panel_focused = true;
+                }
+                Err(err) => input.error = Some(format!("{err:#}")),
+            }
+            refresh_jail(app);
+        }
+        _ => {}
+    }
+}
+
+fn edit_jail_row(app: &App, remove: bool) -> Result<&'static str> {
+    let idx = app.jail_panel_idx;
+    if remove && idx < JAIL_PATH_START {
+        return Ok("Select an Extra RO or Extra RW directory to remove.");
+    }
+    let home = home_dir();
+    let mut ov = jail_overrides::load_for_mutation(&home)?;
+    // A concurrent CLI edit must not cause a keypress to enable a different mount.
+    anyhow::ensure!(
+        ov == app.snapshot.report.checks.agents.jail_overrides.overrides,
+        "Jail defaults changed. Review the refreshed settings and try again."
+    );
+    match idx {
+        0 => ov.allow_ssh = !ov.allow_ssh,
+        1 => ov.allow_herdr = !ov.allow_herdr,
+        2 => ov.allow_x11 = !ov.allow_x11,
+        3 => ov.mask_gh = !ov.mask_gh,
+        _ => {
+            let (writable, entry) = jail_paths(&ov)
+                .nth(idx - JAIL_PATH_START)
+                .ok_or_else(|| anyhow::anyhow!("Directory no longer listed."))?;
+            let path = entry.path.clone();
+            if remove {
+                jail_overrides::remove_path(&mut ov, writable, &path);
+            } else {
+                // toggle_path addresses the first matching path, not a row number.
+                anyhow::ensure!(
+                    jail_paths(&ov).position(|(rw, e)| rw == writable && e.path == path)
+                        == Some(idx - JAIL_PATH_START),
+                    "Duplicate directory; remove it and add it once."
+                );
+                if !entry.enabled {
+                    let canonical = jail_overrides::validate_extra_path(
+                        &path,
+                        writable,
+                        &home,
+                        app.snapshot.policy.as_ref(),
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                    anyhow::ensure!(
+                        canonical == path,
+                        "Directory changed; remove it and add the new path explicitly."
+                    );
+                }
+                jail_overrides::toggle_path(&mut ov, writable, &path);
+            }
+        }
+    }
+    jail_overrides::save(&home, &ov)?;
+    Ok(if remove {
+        "Removed extra directory."
+    } else {
+        "Updated jail defaults."
+    })
+}
+
+fn handle_jail_key(app: &mut App, code: KeyCode) -> bool {
+    let focused = app.jail_panel_focused;
+    match code {
+        KeyCode::Enter | KeyCode::Char(' ' | ']') if !focused => {
+            app.jail_panel_focused = true;
+            app.sync_jail_panel();
+        }
+        KeyCode::Esc | KeyCode::Char('[') if focused => app.jail_panel_focused = false,
+        KeyCode::Down | KeyCode::Char('j') if focused => {
+            app.jail_panel_idx = app.jail_panel_idx.saturating_add(1);
+            app.clamp_jail_panel();
+        }
+        KeyCode::Up | KeyCode::Char('k') if focused => {
+            app.jail_panel_idx = app.jail_panel_idx.saturating_sub(1);
+        }
+        KeyCode::Char(c @ ('a' | 'A')) => {
+            app.jail_path_input = Some(JailPathInput {
+                writable: c == 'A',
+                text: "~/".into(),
+                error: None,
+                completions: Vec::new(),
+            });
+        }
+        KeyCode::Enter | KeyCode::Char(' ' | 'd' | 'R')
+            if focused || code == KeyCode::Char('R') =>
+        {
+            if app.refreshing {
+                app.status_msg = Some("Wait for refresh before editing jail defaults.".into());
+                return true;
+            }
+            let result = if code == KeyCode::Char('R') {
+                jail_overrides::reset(&home_dir()).map(|_| "Reset jail defaults to strict.")
+            } else {
+                edit_jail_row(app, code == KeyCode::Char('d'))
+            };
+            refresh_jail(app);
+            app.status_msg = Some(match result {
+                Ok(msg) => msg.into(),
+                Err(_) if app.mask_ips => {
+                    "Jail defaults unchanged (error hidden in privacy mode).".into()
+                }
+                Err(err) => format!("{err:#}"),
+            });
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs) {
     let pending_g = app.pending_g.take();
     let pending_z = app.pending_z.take();
@@ -252,6 +434,11 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
         if matches!(code, KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q')) {
             app.show_help = false;
         }
+        return;
+    }
+
+    if app.jail_path_input.is_some() {
+        handle_jail_input(app, code, mods);
         return;
     }
 
@@ -277,6 +464,12 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
             }
             _ => {}
         }
+        return;
+    }
+
+    let jail_selected = app.tab == Tab::Agents
+        && app.selected_tool_item() == Some(ToolItemKind::JailDefaults);
+    if jail_selected && (mods - KeyModifiers::SHIFT).is_empty() && handle_jail_key(app, code) {
         return;
     }
 
@@ -425,6 +618,7 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
         }
         KeyCode::Char('/') if matches!(app.tab, Tab::Software | Tab::Agents) => {
             if app.tab == Tab::Software { app.library.focused = false; }
+            app.jail_panel_focused = false;
             let list = app.browser_mut();
             list.before_search.get_or_insert(list.index);
             app.filter_active = true;
@@ -472,7 +666,8 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
                 pause: PauseMode::Always,
             });
         }
-        KeyCode::Enter | KeyCode::Char('x') if app.tab == Tab::Safety => {
+        KeyCode::Enter | KeyCode::Char('x')
+            if app.tab == Tab::Safety || (jail_selected && code == KeyCode::Char('x')) => {
             app.queue_runtime(
                 "agent-jail --agent none --dry-run".to_string(),
                 vec![
@@ -1944,6 +2139,8 @@ mod tests {
             vec!["ripgrep".to_string(), "fd".to_string()];
         let mut app = App::new(snap);
         app.set_tab(Tab::Agents);
+        assert_eq!(app.selected_tool_item(), Some(ToolItemKind::JailDefaults));
+        app.move_down();
         assert_eq!(app.selected_tool_item(), Some(ToolItemKind::Agent("claude")));
         let agent_screen = render_text(&mut app, 110, 34);
         assert!(agent_screen.contains("Agent · claude"), "{agent_screen}");

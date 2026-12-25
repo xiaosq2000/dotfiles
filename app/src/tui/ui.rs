@@ -2,13 +2,14 @@ use super::{
     adapters::{self, PeerVisualState, classify_peer_visual, private},
     cards::{CardRow, ControlCard, State},
 };
+use crate::model::{JailOverrides, JailOverridesSummary};
 use crate::network::{
     InterfaceInfo, InterfaceRateState, LatencySeries, MuxState, SparkSampleKind, format_bytes,
     format_ms, format_rate, semantic_route_label, warn_rtt_threshold_ms,
 };
 use crate::tui::app::{
-    AGENT_NAMES, App, ClickTarget, MachineListEntry, NetworkItemKind, SafetySection, Tab, ToolItemKind,
-    TopologyView,
+    AGENT_NAMES, App, ClickTarget, JAIL_PATH_START, JailPathInput, MachineListEntry,
+    NetworkItemKind, SafetySection, Tab, ToolItemKind, TopologyView, jail_paths,
 };
 use crate::tui::docs::{MachineDocAvailability, MachineDocPage, render_markdown_lines};
 use crate::tui::theme::TuiTheme;
@@ -819,6 +820,81 @@ fn combine_status(a: &str, b: &str) -> &'static str {
     }
 }
 
+fn jail_controls(ov: &JailOverrides) -> [(&'static str, &'static str, bool); JAIL_PATH_START] {
+    [
+        (
+            "SSH",
+            "SSH_AUTH_SOCK + ~/.ssh public metadata",
+            ov.allow_ssh,
+        ),
+        ("Herdr", "HERDR_SOCKET_PATH", ov.allow_herdr),
+        ("X11", "DISPLAY + /tmp/.X11-unix", ov.allow_x11),
+        (
+            "gh-agent PAT",
+            "~/.config/gh-agent scoped token",
+            !ov.mask_gh,
+        ),
+    ]
+}
+
+fn jail_detail(text: &str, masked: bool) -> String {
+    if masked {
+        return "[hidden]".into();
+    }
+    text.replace(char::is_control, "�")
+}
+
+fn jail_error(summary: &JailOverridesSummary, masked: bool) -> String {
+    jail_detail(
+        summary.error.as_deref().unwrap_or("invalid overrides"),
+        masked,
+    )
+}
+
+fn push_jail_summary(lines: &mut Vec<Line<'static>>, app: &App, p: TuiTheme, width: usize) {
+    let summary = &app.snapshot.report.checks.agents.jail_overrides;
+    let ov = &summary.overrides;
+    let (value, color) = match summary.status.as_str() {
+        "relaxed" => (
+            format!("relaxed ({})", summary.active_relaxations.join(" ")),
+            p.warn,
+        ),
+        "error" => (
+            format!("error ({})", jail_error(summary, app.mask_ips)),
+            p.error,
+        ),
+        _ => ("strict".into(), p.ok),
+    };
+    lines.push(Line::from(vec![
+        Span::styled(format!("{:<16} ", "Jail Defaults"), p.fg_muted),
+        Span::styled(value, color),
+    ]));
+    if summary.status != "relaxed" {
+        return;
+    }
+    lines.push(Line::raw(""));
+    lines.push(section_heading(
+        "Local Overrides (dotfiles/jail/overrides.json)",
+        p,
+    ));
+    for (label, _, enabled) in jail_controls(ov).into_iter().take(3) {
+        if enabled {
+            lines.push(kv(label, "enabled", p));
+        }
+    }
+    if ov.mask_gh {
+        lines.push(kv("gh-agent PAT", "masked", p));
+    }
+    let room = width.saturating_sub(17); // kv label and separator
+    for (rw, entry) in jail_paths(ov).filter(|(_, e)| e.enabled) {
+        let mut detail = jail_detail(&entry.path, app.mask_ips);
+        if room > 1 && display_width(&detail) > room {
+            detail = format!("…{}", tail_fitting_width(&detail, room - 1));
+        }
+        lines.push(kv(if rw { "Extra RW" } else { "Extra RO" }, &detail, p));
+    }
+}
+
 fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let p = ctx.p;
     let (left, right) = split_workspace(frame, ctx, area);
@@ -1062,6 +1138,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         }
         SafetySection::Sandboxes => {
             if ag.status == "loading" {
+                push_jail_summary(&mut lines, app, p, right.width as usize);
                 lines.push(Line::from(Span::styled(
                     "Checking live state...",
                     Style::default().fg(p.fg),
@@ -1091,6 +1168,7 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     },
                     p,
                 ));
+                push_jail_summary(&mut lines, app, p, right.width as usize);
                 if let Some((_, _, rows)) = &sandbox {
                     push_rows(&mut lines, rows, app, p);
                 }
@@ -1142,6 +1220,11 @@ fn render_safety(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
                     lines.push(Line::raw(""));
                     lines.push(section_heading("Findings", p));
                     for issue in &ag.issues {
+                        let issue = if app.mask_ips && issue.starts_with("jail/overrides.json: ") {
+                            "jail/overrides.json: [hidden]"
+                        } else {
+                            issue
+                        };
                         lines.push(Line::from(Span::styled(
                             format!("{}  {issue}", app.glyphs.warn),
                             Style::default().fg(p.warn),
@@ -1659,6 +1742,135 @@ fn render_collections(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Re
     }
 }
 
+fn jail_editor(
+    input: &JailPathInput,
+    masked: bool,
+    width: usize,
+    p: TuiTheme,
+) -> Vec<Line<'static>> {
+    let prefix = if input.writable {
+        "Add RW dir: "
+    } else {
+        "Add RO dir: "
+    };
+    let text = jail_detail(&input.text, masked);
+    let visible = tail_fitting_width(&text, width.saturating_sub(prefix.len() + 1));
+    let mut lines = vec![Line::from(vec![
+        Span::styled(prefix, p.accent),
+        Span::styled(visible, p.fg_bright),
+        Span::styled("▏", p.accent),
+    ])];
+    if let Some(error) = &input.error {
+        let error = jail_detail(error, masked);
+        lines.push(Line::styled(truncate_to_width(&error, width), p.error));
+    }
+    if !masked {
+        for candidate in input.completions.iter().take(5) {
+            let text = jail_detail(candidate, false);
+            lines.push(Line::styled(tail_fitting_width(&text, width), p.vcs));
+        }
+    }
+    lines.push(Line::styled(
+        "Enter save · Tab complete · Esc cancel",
+        p.fg_muted,
+    ));
+    lines.push(Line::raw(""));
+    lines
+}
+
+fn render_jail_panel(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
+    let p = ctx.p;
+    let width = area.width as usize;
+    let summary = &app.snapshot.report.checks.agents.jail_overrides;
+    let ov = &summary.overrides;
+    let mut lines = Vec::new();
+    let pinned = app
+        .jail_path_input
+        .as_ref()
+        .map(|input| jail_editor(input, app.mask_ips, width, p))
+        .unwrap_or_default();
+    if !pinned.is_empty() && area.height <= 4 {
+        // Leave room for feedback even in a short, stacked workspace.
+        app.inspector_rect = area;
+        app.inspector_scroll = 0;
+        app.inspector_max_scroll = 0;
+        frame.render_widget(Paragraph::new(pinned).style(ctx.base_style()), area);
+        return;
+    }
+    if summary.status == "error" {
+        lines.push(Line::styled(
+            format!("Error: {}", jail_error(summary, app.mask_ips)),
+            p.error,
+        ));
+        lines.push(Line::styled(
+            "Press R to reset overrides or fix permissions",
+            p.error,
+        ));
+        lines.push(Line::raw(""));
+    }
+
+    let focused = app.jail_panel_focused && app.jail_path_input.is_none();
+    let mut checkbox = |idx: usize, label: &str, enabled: bool, detail: &str, missing: bool| {
+        let selected = focused && idx == app.jail_panel_idx;
+        let mark = if enabled { "[x]" } else { "[ ]" };
+        let suffix = if missing { " (missing)" } else { "" };
+        let mut row = Line::from(vec![
+            Span::styled(if selected { "▎ " } else { "  " }, p.primary),
+            Span::styled(format!("{mark} "), if enabled { p.vcs } else { p.fg_muted }),
+            Span::styled(format!("{label}  "), p.fg_bright),
+        ]);
+        // Retain the directory name when several mounts share a long prefix.
+        let room = width.saturating_sub(row.width() + suffix.len());
+        let detail = if idx >= JAIL_PATH_START && room > 1 && display_width(detail) > room {
+            format!("…{}", tail_fitting_width(detail, room - 1))
+        } else {
+            detail.to_owned()
+        };
+        row.spans.push(Span::styled(detail, p.fg_muted));
+        fit_spans(&mut row, width.saturating_sub(suffix.len()));
+        if missing {
+            row.spans.push(Span::styled(suffix, p.warn));
+        }
+        if selected {
+            row = row.style(Style::default().bg(p.surface).add_modifier(Modifier::BOLD));
+        }
+        lines.push(row);
+    };
+    for (idx, (label, detail, enabled)) in jail_controls(ov).into_iter().enumerate() {
+        let label = if idx == 3 && !enabled {
+            "gh-agent PAT (masked)"
+        } else {
+            label
+        };
+        checkbox(idx, label, enabled, detail, false);
+    }
+    for (i, (rw, entry)) in jail_paths(ov).enumerate() {
+        checkbox(
+            JAIL_PATH_START + i,
+            if rw { "Extra RW" } else { "Extra RO" },
+            entry.enabled,
+            &jail_detail(&entry.path, app.mask_ips),
+            app.jail_missing.get(i).copied().unwrap_or(false),
+        );
+    }
+    lines.push(Line::raw(""));
+    lines.push(section_heading("Always Enforced (Locked)", p));
+    lines.push(Line::styled(
+        "$HOME allowlist · secret masks · .git/{hooks,config} RO · TCP 23001",
+        p.fg_muted,
+    ));
+
+    // Each checkbox fits one line, so the focused row can follow a small viewport.
+    if focused && summary.status != "error" {
+        let height = split_pane_header(area).1.height.max(1);
+        let cursor = app.jail_panel_idx.min(u16::MAX as usize) as u16;
+        app.inspector_scroll = app
+            .inspector_scroll
+            .clamp(cursor.saturating_sub(height - 1), cursor);
+    }
+    render_inspector_panel(frame, app, ctx, area, "Jail Defaults", pinned, lines);
+}
+
 fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     let p = ctx.p;
     let agents = app.tab == Tab::Agents;
@@ -1697,7 +1909,7 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
         "checking…".into()
     } else {
         let total = if agents {
-            AGENT_NAMES.len()
+            AGENT_NAMES.len() + 1
         } else {
             app.toolchain_rows.len()
         };
@@ -1771,6 +1983,27 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
     } else {
         for (idx, kind) in filtered.iter().enumerate() {
             match kind {
+                ToolItemKind::JailDefaults => {
+                    items.push(layout.group_header("Sandbox", false));
+                    let summary = &ag.jail_overrides;
+                    let (icon, color, badge) = match summary.status.as_str() {
+                        "relaxed" => (
+                            app.glyphs.warn,
+                            p.warn,
+                            format!("relaxed · {}", summary.active_relaxations.join(" ")),
+                        ),
+                        "error" => (app.glyphs.err, p.error, "error".into()),
+                        _ => (app.glyphs.ok, p.ok, "strict".into()),
+                    };
+                    let label = "Jail Defaults";
+                    let room = layout.content_width().saturating_sub(label.len() + 2);
+                    items.push(layout.single_line_row(
+                        idx,
+                        (icon, color),
+                        layout.title(label),
+                        Span::styled(truncate_to_width(&badge, room.max(7)), color),
+                    ));
+                }
                 ToolItemKind::Agent(name) => {
                     if !emitted_agents {
                         items.push(layout.group_header("Agents", false));
@@ -1857,6 +2090,7 @@ fn render_tools(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let title = match filtered.get(selected).copied() {
+        Some(ToolItemKind::JailDefaults) => return render_jail_panel(frame, app, ctx, right),
         Some(ToolItemKind::Agent(selected_agent)) => {
             if let Some(entry) = ag.agents.get(selected_agent) {
                 lines.push(kv(
@@ -3162,7 +3396,9 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
 
     // Row 1: quiet typographic hints on the left, global `? help   q quit` anchored on the right.
     let mut dynamic_pairs: Vec<(&str, &str)> = Vec::new();
-    let pairs: &[(&str, &str)] = if app.filter_active {
+    let pairs: &[(&str, &str)] = if app.jail_path_input.is_some() {
+        &[("Enter", "save"), ("Tab", "complete"), ("Esc", "cancel")]
+    } else if app.filter_active {
         &[("Enter", "keep filter"), ("Esc", "clear"), ("↑/↓", "select")]
     } else {
         match app.tab {
@@ -3234,6 +3470,17 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
                 ("c", "check"),
                 ("r", "refresh"),
             ],
+            Tab::Agents if app.selected_tool_item() == Some(ToolItemKind::JailDefaults) => {
+                let action = if app.jail_panel_focused { "toggle" } else { "edit" };
+                dynamic_pairs.extend([
+                    ("Enter/Space", action), ("a/A", "add RO/RW"), ("d", "remove"),
+                    ("R", "reset"), ("x", "dry-run"), ("S", "skills"),
+                ]);
+                if app.jail_panel_focused {
+                    dynamic_pairs.push(("Esc", "back"));
+                }
+                &dynamic_pairs
+            }
             Tab::Software | Tab::Agents => {
                 dynamic_pairs.push(("/", "filter"));
                 dynamic_pairs.push(("j/k", "select"));
@@ -3265,7 +3512,7 @@ fn render_footer(frame: &mut Frame, app: &App, ctx: RenderCtx, area: Rect) {
         }
     };
 
-    let right_pairs: &[(&str, &str)] = if app.filter_active {
+    let right_pairs: &[(&str, &str)] = if app.filter_active || app.jail_path_input.is_some() {
         &[]
     } else {
         &[("?", "help"), ("q", "quit")]
@@ -3343,7 +3590,7 @@ fn render_help_modal(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
     }
     let p = ctx.p;
     let width = area.width.min(76);
-    let height = area.height.min(22);
+    let height = area.height.min(30);
     let rect = Rect {
         x: area.x + area.width.saturating_sub(width) / 2,
         y: area.y + area.height.saturating_sub(height) / 2,
@@ -3369,16 +3616,18 @@ fn render_help_modal(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         help_row("j / k / ↑ / ↓", "Move selection (live-previews themes on Themes tab)"),
         help_row("gg / G", "First / last item (Home / End)"),
         help_row("J / K / PgUp,Dn", "Scroll right inspector / skill doc panel"),
-        help_row("m", "Global privacy mask (hide IPs & encrypted machine skill docs)"),
+        help_row("m", "Privacy mask: hide IPs, skill docs and jail paths"),
         help_row("r", "Async refresh doctor, hardware, network & skill docs"),
         help_row("Space / R / v / e", "Network: toggle/probe · restart · topology view · edit"),
         help_row("s / p / R / x", "Network (Herdr): sync · probe · reconnect · remove (or reset mux)"),
         help_row("[ / ] / e", "Machines: switch skill doc sub-pages · edit active doc in $EDITOR"),
         help_row("x / s / u / d / c", "Safety: jail dry-run · sync · update · chezmoi diff · mise check"),
+        help_row("Enter/Space / Esc", "Agents: edit Jail Defaults · toggle · back"),
+        help_row("a / A / d / R", "Jail Defaults: add RO / RW · remove · reset"),
+        help_row("x / S", "Agents: jail dry-run · skills"),
         help_row("[ / ]", "Software: focus collections / software list"),
         help_row("Enter / za", "Software: toggle group · / search across all branches"),
         help_row("zM / zR", "Software: collapse / expand all"),
-        help_row("x / S", "Agents: jail dry-run · skills"),
         help_row("U / u / f", "Software: upgrade selected · probe all layers · fetch sync"),
         help_row("Enter / p", "Themes: apply selected theme · dry-run diff"),
         Line::raw(""),

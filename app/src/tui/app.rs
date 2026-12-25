@@ -1,6 +1,6 @@
 use super::{adapters, cards::ControlCard, topology::TopologyGraph};
 use crate::herdr::{HerdrFederationEntry, HerdrProbeUpdate};
-use crate::model::{FullSnapshot, ThemeSpec};
+use crate::model::{FullSnapshot, JailOverrides, JailPathOverride, ThemeSpec};
 use crate::network::{InterfaceRateState, LatencySeries, NetDevBytes};
 use crate::tui::docs::{MachineDocAvailability, MachineDocPage};
 use crate::tui::theme::TuiTheme;
@@ -8,7 +8,7 @@ use crate::ui::Glyphs;
 use crate::upgrade::{Catalog, Layer};
 use ratatui::layout::Rect;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,8 +158,26 @@ pub enum MachineListEntry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolItemKind {
+    JailDefaults,
     Agent(&'static str),
     Toolchain(usize),
+}
+
+pub struct JailPathInput {
+    pub writable: bool,
+    pub text: String,
+    pub error: Option<String>,
+    pub completions: Vec<String>,
+}
+
+pub(super) const JAIL_PATH_START: usize = 4;
+
+/// Panel order is shared by rendering, selection and mutation.
+pub(super) fn jail_paths(ov: &JailOverrides) -> impl Iterator<Item = (bool, &JailPathOverride)> {
+    ov.extra_ro
+        .iter()
+        .map(|e| (false, e))
+        .chain(ov.extra_rw.iter().map(|e| (true, e)))
 }
 
 #[derive(Clone, Copy)]
@@ -200,6 +218,10 @@ pub struct App {
     pub inspector_rect: Rect,
     pub topology_rect: Rect,
     pub filter_active: bool,
+    pub jail_panel_focused: bool,
+    pub jail_panel_idx: usize,
+    pub jail_path_input: Option<JailPathInput>,
+    pub(super) jail_missing: Vec<bool>,
     pub themes: Vec<ThemeListItem>,
     pub toolchain_rows: Vec<ToolchainRow>,
     pub(super) inventory: super::software::Inventory,
@@ -266,6 +288,10 @@ impl App {
             inspector_rect: Rect::default(),
             topology_rect: Rect::default(),
             filter_active: false,
+            jail_panel_focused: false,
+            jail_panel_idx: 0,
+            jail_path_input: None,
+            jail_missing: Vec::new(),
             themes: Vec::new(),
             toolchain_rows: Vec::new(),
             inventory: Default::default(),
@@ -458,6 +484,7 @@ impl App {
         }
         self.toolchain_rows = rows;
         self.clamp_tools_idx();
+        self.sync_jail_panel();
 
         // Physical machines, virtual profiles, then shared network docs.
         let prev_entry = self.machine_entries.get(self.machine_idx).cloned();
@@ -752,11 +779,33 @@ impl App {
         }
     }
 
+    pub(super) fn clamp_jail_panel(&mut self) {
+        let ov = &self.snapshot.report.checks.agents.jail_overrides.overrides;
+        let last = JAIL_PATH_START - 1 + ov.extra_ro.len() + ov.extra_rw.len();
+        self.jail_panel_idx = self.jail_panel_idx.min(last);
+    }
+
+    pub(super) fn sync_jail_panel(&mut self) {
+        self.clamp_jail_panel();
+        // Check mounts on refresh or entry, never on every render tick.
+        if self.tab == Tab::Agents {
+            let ov = &self.snapshot.report.checks.agents.jail_overrides.overrides;
+            self.jail_missing = jail_paths(ov)
+                .map(|(_, entry)| !Path::new(&entry.path).is_dir())
+                .collect();
+        }
+    }
+
     pub fn filtered_tool_items(&self) -> Vec<ToolItemKind> {
         let q = self.browser().query.trim().to_ascii_lowercase();
         if self.tab == Tab::Agents {
             let agents = &self.snapshot.report.checks.agents.agents;
-            return AGENT_NAMES
+            let jail = [
+                "jail", "defaults", "sandbox", "ssh", "herdr", "x11", "gh", "ro", "rw", "override",
+            ]
+            .iter()
+            .any(|term| term.contains(&q));
+            let matches = AGENT_NAMES
                 .into_iter()
                 .filter(|name| {
                     name.contains(&q)
@@ -766,7 +815,11 @@ impl App {
                             .and_then(|entry| entry.binary.as_ref())
                             .is_some_and(|bin| bin.to_ascii_lowercase().contains(&q))
                 })
-                .map(ToolItemKind::Agent)
+                .map(ToolItemKind::Agent);
+            return jail
+                .then_some(ToolItemKind::JailDefaults)
+                .into_iter()
+                .chain(matches)
                 .collect();
         }
         if q.is_empty() {
@@ -828,6 +881,9 @@ impl App {
         };
         if self.tab != tab {
             self.tab = tab;
+            self.jail_panel_focused = false;
+            self.jail_path_input = None;
+            self.sync_jail_panel();
             self.clamp_tools_idx();
             self.inspector_scroll = 0;
             self.filter_active = false;
@@ -891,7 +947,13 @@ impl App {
                     self.select_collection(id);
                 }
             }
-            Tab::Agents | Tab::Software => self.browser_mut().index = idx,
+            Tab::Agents | Tab::Software => {
+                if self.browser().index != idx {
+                    self.jail_panel_focused = false;
+                    self.jail_path_input = None;
+                }
+                self.browser_mut().index = idx;
+            }
             Tab::Themes => self.theme_idx = idx,
         }
     }
