@@ -183,6 +183,11 @@ impl SyncCommonArgs {
 
 #[derive(Subcommand, Debug)]
 enum AgentAction {
+    /// Manage persistent agent-jail defaults
+    Jail {
+        #[command(subcommand)]
+        action: AgentJailAction,
+    },
     /// Inspect or sync shared agent skills
     Skills {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -194,6 +199,51 @@ enum AgentAction {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum ToggleState {
+    On,
+    Off,
+}
+
+#[derive(Subcommand, Debug)]
+enum AgentJailAction {
+    /// Inspect saved defaults and locked boundaries
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable or disable capabilities (gh controls scoped PAT access)
+    #[command(group(clap::ArgGroup::new("settings").required(true).multiple(true).args(["ssh", "herdr", "x11", "gh"])))]
+    Set {
+        #[arg(long)]
+        ssh: Option<ToggleState>,
+        #[arg(long)]
+        herdr: Option<ToggleState>,
+        #[arg(long)]
+        x11: Option<ToggleState>,
+        #[arg(long)]
+        gh: Option<ToggleState>,
+    },
+    AddRo {
+        #[arg(value_hint = clap::ValueHint::DirPath)]
+        path: String,
+    },
+    RemoveRo {
+        #[arg(value_hint = clap::ValueHint::DirPath)]
+        path: String,
+    },
+    AddRw {
+        #[arg(value_hint = clap::ValueHint::DirPath)]
+        path: String,
+    },
+    RemoveRw {
+        #[arg(value_hint = clap::ValueHint::DirPath)]
+        path: String,
+    },
+    /// Remove all saved defaults
+    Reset,
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug)]
@@ -291,6 +341,14 @@ _dotfiles_dynamic_jail() {
     opts=(
         '--workspace:Writable workspace directory'
         '--rw:Additional writable directory'
+        '--ro:Additional read-only directory'
+        '--strict:Ignore local defaults and environment settings'
+        '--no-ssh:Disable SSH access'
+        '--no-herdr:Disable Herdr access'
+        '--no-x11:Disable X11 access'
+        '--no-mask-gh:Restore scoped gh-agent access'
+        '--no-ro:Ignore inherited read-only directories'
+        '--no-rw:Ignore inherited writable directories'
         '--agent:Explicit agent profile (auto|none|claude|codex|agy|pi)'
         '--wrap:Interactive agent wrapper (claude|codex|agy|pi)'
         '--backend:Sandbox backend (auto|bwrap)'
@@ -309,7 +367,9 @@ _dotfiles_dynamic_jail() {
         'agy:Antigravity CLI inside agent-jail'
         'pi:Pi coding agent inside agent-jail'
     )
-    if [[ "${words[CURRENT]:-}" == -* ]]; then
+    if [[ "${words[CURRENT-1]:-}" == (--workspace|--ro|--rw) ]]; then
+        _files -/
+    elif [[ "${words[CURRENT]:-}" == -* ]]; then
         _describe -t options 'agent-jail option' opts
     else
         _describe -t agents 'coding agent' agents
@@ -451,6 +511,7 @@ pub fn run() -> anyhow::Result<i32> {
                 full_args.extend(args);
                 commands::exec_helper("dotfiles-reconcile", &full_args)
             }
+            AgentAction::Jail { action } => commands::cmd_agent_jail(action),
             AgentAction::Status { json } => commands::cmd_agent_status(json),
         },
         Some(Commands::Hardware { action }) => hardware::cmd_host(action),

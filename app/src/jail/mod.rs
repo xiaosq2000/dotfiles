@@ -1,12 +1,14 @@
 mod landlock;
+pub(crate) mod overrides;
 mod plan;
+pub(crate) use plan::expand_home;
 pub(crate) mod policy;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 pub use landlock::sandbox_backend_ready;
 use landlock::{bwrap_available, enforce_landlock_net_denylist, landlock_abi_version};
-use plan::{Access, build_bwrap_argv, collect_plan, expand_home, prepare_sandbox_env};
+use plan::{Access, build_bwrap_argv, collect_plan, prepare_sandbox_env};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -25,6 +27,18 @@ struct Args {
     /// Additional writable directory (repeatable)
     #[arg(long, value_name = "DIR")]
     rw: Vec<PathBuf>,
+    /// Additional read-only directory (repeatable)
+    #[arg(long, value_name = "DIR")]
+    ro: Vec<PathBuf>,
+    /// Ignore saved defaults and DOTFILES_JAIL_* settings
+    #[arg(long)]
+    strict: bool,
+    /// Ignore inherited read-only directories
+    #[arg(long)]
+    no_ro: bool,
+    /// Ignore inherited writable directories
+    #[arg(long)]
+    no_rw: bool,
     /// Agent profile whose own state and auth stay accessible
     #[arg(long, default_value = "auto", value_parser = ["auto", "none", "claude", "codex", "agy", "pi"])]
     agent: String,
@@ -48,6 +62,18 @@ struct Args {
     /// Expose DISPLAY and X11 sockets (DOTFILES_JAIL_ALLOW_X11=1)
     #[arg(long)]
     allow_x11: bool,
+    /// Disable inherited SSH access
+    #[arg(long, overrides_with = "allow_ssh")]
+    no_ssh: bool,
+    /// Disable inherited Herdr access
+    #[arg(long, overrides_with = "allow_herdr")]
+    no_herdr: bool,
+    /// Disable inherited X11 access
+    #[arg(long, overrides_with = "allow_x11")]
+    no_x11: bool,
+    /// Restore scoped GitHub CLI access
+    #[arg(long, overrides_with = "mask_gh")]
+    no_mask_gh: bool,
     /// Enter the sandbox even when already jailed
     #[arg(long)]
     force: bool,
@@ -257,9 +283,34 @@ fn launch(args: Args) -> Result<i32> {
     let home = crate::infra::home_dir()
         .canonicalize()
         .context("cannot resolve $HOME")?;
+    let defaults = if args.strict {
+        Default::default()
+    } else {
+        overrides::load(&home, &env).into_defaults()?
+    };
     let mut extra = args.rw;
-    if let Some(paths) = env.get("DOTFILES_JAIL_RW") {
-        extra.extend(std::env::split_paths(paths).filter(|p| !p.as_os_str().is_empty()));
+    let mut ro = args.ro;
+    for (paths, disabled, key, entries) in [
+        (
+            &mut extra,
+            args.no_rw,
+            "DOTFILES_JAIL_RW",
+            defaults.extra_rw,
+        ),
+        (&mut ro, args.no_ro, "DOTFILES_JAIL_RO", defaults.extra_ro),
+    ] {
+        if args.strict || disabled {
+            continue;
+        }
+        if let Some(value) = env.get(key) {
+            paths.extend(std::env::split_paths(value).filter(|p| !p.as_os_str().is_empty()));
+        }
+        paths.extend(
+            entries
+                .into_iter()
+                .filter(|e| e.enabled)
+                .map(|e| PathBuf::from(e.path)),
+        );
     }
     let mut workspace = args.workspace;
     if binary == Some("codex") {
@@ -272,11 +323,41 @@ fn launch(args: Args) -> Result<i32> {
         None => std::env::current_dir()?,
     };
     let policy = policy::load_policy(args.policy.as_deref(), &env);
+    let setting = |on: bool, off: bool, key: &str, saved: bool| {
+        if on || off || args.strict {
+            return on;
+        }
+        match env.get(key).map(String::as_str) {
+            Some("1") => true,
+            Some("0") => false,
+            _ => saved,
+        }
+    };
     let access = Access {
-        mask_gh: args.mask_gh || enabled("DOTFILES_JAIL_MASK_GH"),
-        allow_herdr: args.allow_herdr || enabled("DOTFILES_JAIL_ALLOW_HERDR"),
-        allow_ssh: args.allow_ssh || enabled("DOTFILES_JAIL_ALLOW_SSH"),
-        allow_x11: args.allow_x11 || enabled("DOTFILES_JAIL_ALLOW_X11"),
+        mask_gh: setting(
+            args.mask_gh,
+            args.no_mask_gh,
+            "DOTFILES_JAIL_MASK_GH",
+            defaults.mask_gh,
+        ),
+        allow_herdr: setting(
+            args.allow_herdr,
+            args.no_herdr,
+            "DOTFILES_JAIL_ALLOW_HERDR",
+            defaults.allow_herdr,
+        ),
+        allow_ssh: setting(
+            args.allow_ssh,
+            args.no_ssh,
+            "DOTFILES_JAIL_ALLOW_SSH",
+            defaults.allow_ssh,
+        ),
+        allow_x11: setting(
+            args.allow_x11,
+            args.no_x11,
+            "DOTFILES_JAIL_ALLOW_X11",
+            defaults.allow_x11,
+        ),
     };
     if !args.dry_run
         && let Some(cfg) = agent.and_then(|name| policy.jail.agents.get(name))
@@ -292,7 +373,7 @@ fn launch(args: Args) -> Result<i32> {
         }
     }
     adapt_agent_cmd(&mut cmd, true, wrap_mode);
-    let plan = collect_plan(&home, &workspace, &extra, agent, &policy, access, &env)?;
+    let plan = collect_plan(&home, &workspace, &extra, &ro, agent, &policy, access, &env)?;
     let ports = &plan.blocked_tcp_ports;
     if args.backend == "auto" && !bwrap_available(!ports.is_empty()) {
         if ports.is_empty() {

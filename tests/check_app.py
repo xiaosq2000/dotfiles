@@ -296,6 +296,56 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     assert jail_plan["command"] == ["codex", "-s", "danger-full-access", "--no-daemon", "resume", "--last"], jail_plan
     assert jail_plan["gh_agent_active"] is False, jail_plan
 
+    def jail_defaults(*args, reject=False):
+        result = subprocess.run([*CMD, "agent", "jail", *args], env=test_env, text=True, capture_output=True)
+        assert (result.returncode != 0) == reject, result
+        return result.stderr if reject else result.stdout
+
+    def doctor_agents():
+        return json.loads(subprocess.check_output([*CMD, "doctor", "--json"], env=test_env, text=True))["checks"]["agents"]
+
+    defaults = json.loads(jail_defaults("show", "--json"))
+    assert defaults["status"] == report["checks"]["agents"]["jail_overrides"]["status"] == "strict"
+    state = Path(defaults["path"])
+    assert state == home / ".local/state/dotfiles/jail/overrides.json"
+    jail_defaults("set", reject=True)
+    jail_defaults("set", "--ssh", "on", "--herdr", "on", "--gh", "off")
+    ro, rw = home / "documents", home / "scratch"
+    ro.mkdir()
+    rw.mkdir()
+    jail_defaults("add-ro", "~/documents")
+    jail_defaults("add-rw", str(rw))
+    for flag, target in [("add-ro", home), ("add-ro", home / ".config/gh"), ("add-rw", state.parent)]:
+        jail_defaults(flag, str(target), reject=True)
+    changed = json.loads(jail_defaults("show", "--json"))
+    assert changed["active_relaxations"] == ["+ssh", "+herdr", "gh-masked", "+ro(1)", "+rw(1)"]
+    assert changed["status"] == "relaxed"
+    preview = json.loads(subprocess.check_output(
+        [*CMD, "jail", "--workspace", str(workspace), "--backend", "bwrap", "--dry-run", "--", "true"],
+        env=test_env, text=True))
+    assert preview["allow_ssh"] and preview["allow_herdr"] and preview["mask_gh"], preview
+    assert preview["extra_ro"] == [str(ro)] and preview["extra_rw"] == [str(rw)], preview
+    ro.rmdir()
+    audit = doctor_agents()
+    assert audit["jail_overrides"] == changed, audit
+    assert any("agent-jail extra ro path missing" in issue and str(ro) in issue for issue in audit["issues"])
+    assert "[missing]" in jail_defaults("show")
+    jail_defaults("remove-ro", "~/documents")
+    jail_defaults("remove-rw", str(rw))
+    jail_defaults("remove-rw", str(rw), reject=True)
+    jail_defaults("set", "--ssh", "off", "--herdr", "off", "--gh", "on")
+    assert json.loads(jail_defaults("show", "--json"))["status"] == "strict"
+    state.write_text("{")
+    assert "agent jail reset" in jail_defaults("set", "--ssh", "on", reject=True)
+    assert state.read_text() == "{"
+    audit = doctor_agents()
+    assert audit["jail_overrides"]["status"] == "error" and any(
+        "agent-jail overrides:" in issue for issue in audit["issues"])
+    jail_defaults("reset")
+    assert not state.exists()
+    jail_defaults("reset")
+    assert json.loads(jail_defaults("show", "--json"))["status"] == "strict"
+
     # `dotfiles network alma status --json` succeeds cleanly (null on container profile).
     alma_res = subprocess.run(
         [*CMD, "network", "alma", "status", "--json"],

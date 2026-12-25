@@ -821,6 +821,110 @@ pub fn cmd_bootstrap() -> Result<i32> {
     cmd_doctor(false)
 }
 
+pub(super) fn cmd_agent_jail(action: super::AgentJailAction) -> Result<i32> {
+    use super::{AgentJailAction::*, ToggleState};
+    use crate::jail::{expand_home, overrides};
+
+    let home = home_dir();
+    let writable = matches!(action, AddRw { .. } | RemoveRw { .. });
+    let ov = match action {
+        Show { json } => {
+            let summary = overrides::summarize(&home);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!(
+                    "Jail defaults: {}\nState: {}",
+                    summary.label(),
+                    summary.path
+                );
+                if let Some(error) = summary.error {
+                    println!("{error}");
+                } else {
+                    let ov = summary.overrides;
+                    for (name, enabled) in [
+                        ("SSH", ov.allow_ssh),
+                        ("Herdr", ov.allow_herdr),
+                        ("X11", ov.allow_x11),
+                        ("gh-agent PAT", !ov.mask_gh),
+                    ] {
+                        println!("{name}: {}", if enabled { "on" } else { "off" });
+                    }
+                    for (kind, paths) in [("RO", ov.extra_ro), ("RW", ov.extra_rw)] {
+                        for entry in paths {
+                            let mark = if entry.enabled { "x" } else { " " };
+                            let missing = if Path::new(&entry.path).is_dir() {
+                                ""
+                            } else {
+                                " [missing]"
+                            };
+                            println!("[{mark}] Extra {kind}: {}{missing}", entry.path);
+                        }
+                    }
+                }
+                println!("Always enforced (locked): {}", overrides::LOCKED);
+            }
+            return Ok(0);
+        }
+        Reset => {
+            if overrides::reset(&home)? {
+                println!("Removed jail overrides.");
+            } else {
+                println!("Jail defaults already strict.");
+            }
+            return Ok(0);
+        }
+        Set {
+            ssh,
+            herdr,
+            x11,
+            gh,
+        } => {
+            let mut ov = overrides::load_for_mutation(&home)?;
+            for (value, setting) in [
+                (ssh, &mut ov.allow_ssh),
+                (herdr, &mut ov.allow_herdr),
+                (x11, &mut ov.allow_x11),
+            ] {
+                if let Some(value) = value {
+                    *setting = value == ToggleState::On;
+                }
+            }
+            if let Some(gh) = gh {
+                ov.mask_gh = gh == ToggleState::Off;
+            }
+            ov
+        }
+        AddRo { path } | AddRw { path } => {
+            let mut ov = overrides::load_for_mutation(&home)?;
+            let path = overrides::validate_local_path(&home, &path, writable)?;
+            overrides::add_path(&mut ov, writable, path, true);
+            ov
+        }
+        RemoveRo { path } | RemoveRw { path } => {
+            let mut ov = overrides::load_for_mutation(&home)?;
+            let raw = path.trim();
+            let expanded = expand_home(Path::new(raw), &home);
+            let canonical = expanded.canonicalize().ok();
+            if ![
+                Some(raw),
+                expanded.to_str(),
+                canonical.as_deref().and_then(Path::to_str),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|path| overrides::remove_path(&mut ov, writable, path))
+            {
+                bail!("no matching jail path: {raw}");
+            }
+            ov
+        }
+    };
+    overrides::save(&home, &ov)?;
+    println!("Saved jail defaults.");
+    Ok(0)
+}
+
 pub fn cmd_agent_status(json_out: bool) -> Result<i32> {
     let snap = build_snapshot();
     let agents = &snap.report.checks.agents;
@@ -851,6 +955,7 @@ pub fn cmd_agent_status(json_out: bool) -> Result<i32> {
         if agents.gh_agent_configured { "configured" } else { "unset" },
     );
     u.print_submeta(&hooks_summary);
+    u.print_submeta(&format!("Jail defaults: {}", agents.jail_overrides.label()));
     println!();
 
     let home = home_dir().to_string_lossy().into_owned();

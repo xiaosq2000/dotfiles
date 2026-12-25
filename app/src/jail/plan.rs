@@ -1,6 +1,6 @@
 use super::policy::{
-    detect_runtime_dir, overlaps_protected, protected_nonwritable_roots, resolve,
-    validate_rw_target, validate_unix_socket,
+    detect_runtime_dir, overlaps_protected, protected_nonwritable_roots, protected_secret_roots,
+    resolve, validate_ro_target, validate_rw_target, validate_unix_socket,
 };
 use crate::model::{PolicyFile, PolicySecrets};
 use anyhow::{Context, Result, ensure};
@@ -14,7 +14,6 @@ const PRE_COMMIT: &str = ".cache/dotfiles-agent-pre-commit";
 
 #[derive(Default, Serialize)]
 pub struct Access {
-    #[serde(skip)]
     pub mask_gh: bool,
     pub allow_herdr: bool,
     pub allow_ssh: bool,
@@ -29,6 +28,8 @@ pub struct JailPlan {
     repo_root: Option<PathBuf>,
     home_allowlist: bool,
     agent: Option<String>,
+    extra_ro: Vec<PathBuf>,
+    extra_rw: Vec<PathBuf>,
     ro_dirs: Vec<PathBuf>,
     ro_files: Vec<PathBuf>,
     rw_dirs: Vec<PathBuf>,
@@ -145,17 +146,64 @@ fn resolve_git_context(workspace: &Path, home: Option<&Path>) -> Option<GitConte
     None
 }
 
+// Only descend through real directories. An unreadable sibling must not
+// prevent us from locking the remaining checkouts in a project collection.
+fn child_git_contexts(parent: &Path, home: &Path, depth: usize) -> Vec<GitContext> {
+    let mut contexts = Vec::new();
+    let Ok(entries) = fs::read_dir(parent) else {
+        return contexts;
+    };
+    for entry in entries.flatten() {
+        let child = entry.path();
+        if child == home
+            || entry.file_name() == ".git"
+            || !entry.file_type().is_ok_and(|ty| ty.is_dir())
+        {
+            continue;
+        }
+        let dot_git = child.join(".git");
+        if let Ok(meta) = dot_git.symlink_metadata()
+            && let Some(context) = git_context_at(&child, dot_git, meta)
+        {
+            contexts.push(context);
+        }
+        if depth > 1 {
+            contexts.extend(child_git_contexts(&child, home, depth - 1));
+        }
+    }
+    contexts.sort_by(|a, b| a.root.cmp(&b.root));
+    contexts
+}
+
 impl JailPlan {
     fn add_checkout(&mut self, checkout: &Path, protected: &[PathBuf]) -> Option<PathBuf> {
+        let root = resolve_git_context(checkout, Some(&self.home)).map(|context| {
+            let root = context.root.clone();
+            if root != checkout && !overlaps_protected(&root, &self.home, protected) {
+                self.ro_dirs.push(root.clone());
+            }
+            self.add_checkout_context(checkout, context, protected);
+            root
+        });
+        // A containing repository doesn't cover independent clones or worktrees below it.
+        for context in child_git_contexts(checkout, &self.home, 2) {
+            self.add_checkout_context(checkout, context, protected);
+        }
+        root
+    }
+
+    fn add_checkout_context(
+        &mut self,
+        checkout: &Path,
+        context: GitContext,
+        protected: &[PathBuf],
+    ) {
         let GitContext {
-            root,
+            root: _,
             gitfile,
             git,
             common,
-        } = resolve_git_context(checkout, Some(&self.home))?;
-        if root != checkout && !overlaps_protected(&root, &self.home, protected) {
-            self.ro_dirs.push(root.clone());
-        }
+        } = context;
         let linked = gitfile.is_some();
         if let Some(path) = gitfile {
             self.ro_overrides.push(path);
@@ -166,25 +214,29 @@ impl JailPlan {
                 }
             }
         }
-        if !git.starts_with(checkout) {
+        if !git.starts_with(checkout) && !overlaps_protected(&git, &self.home, protected) {
             self.rw_dirs.push(git.clone());
-            if linked && common != git {
-                // Never grant writes to the whole common dir or sibling worktrees.
-                for name in ["objects", "refs", "logs"] {
-                    let path = common.join(name);
-                    if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                        self.rw_dirs.push(path);
-                    }
+        }
+        if linked
+            && common != git
+            && !common.starts_with(checkout)
+            && !overlaps_protected(&common, &self.home, protected)
+        {
+            // Never grant writes to the whole common dir or sibling worktrees.
+            for name in ["objects", "refs", "logs"] {
+                let path = common.join(name);
+                if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                    self.rw_dirs.push(path);
                 }
-                let info = common.join("info");
-                if info.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                    self.ro_dirs.push(info);
-                }
-                for name in ["HEAD", "config", "packed-refs"] {
-                    let path = common.join(name);
-                    if regular(&path) {
-                        self.ro_files.push(path);
-                    }
+            }
+            let info = common.join("info");
+            if info.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                self.ro_dirs.push(info);
+            }
+            for name in ["HEAD", "config", "packed-refs"] {
+                let path = common.join(name);
+                if regular(&path) {
+                    self.ro_files.push(path);
                 }
             }
         }
@@ -193,12 +245,11 @@ impl JailPlan {
                 let path = dir.join(name);
                 if path.exists() {
                     self.ro_overrides.push(path);
-                } else if name == "hooks" && dir == &git {
+                } else if name == "hooks" {
                     self.ro_empty_dirs.push(path);
                 }
             }
         }
-        Some(root)
     }
 
     fn add_ssh(&mut self, secrets: &PolicySecrets) {
@@ -276,10 +327,12 @@ fn present_or_parent(path: &Path) -> bool {
     path.exists() || path.parent().is_some_and(Path::is_dir)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn collect_plan(
     home: &Path,
     workspace: &Path,
     extra_rw: &[PathBuf],
+    extra_ro: &[PathBuf],
     agent: Option<&str>,
     policy: &PolicyFile,
     access: Access,
@@ -295,8 +348,7 @@ pub fn collect_plan(
     let workspace = workspace.canonicalize()?;
     let jail = &policy.jail;
     let runtime_dir = detect_runtime_dir(env);
-    let protected =
-        protected_nonwritable_roots(&home, policy, &jail.gh_agent_dir, runtime_dir.as_deref());
+    let protected = protected_nonwritable_roots(&home, policy, runtime_dir.as_deref(), env);
     validate_rw_target(&workspace, "workspace", &home, &protected)?;
     let mut checkouts = vec![workspace.clone()];
     for raw in extra_rw {
@@ -325,10 +377,28 @@ pub fn collect_plan(
         access,
         gh_agent_dir,
         gh_agent_active,
+        extra_rw: checkouts[1..].to_vec(),
         rw_dirs: checkouts.clone(),
         blocked_tcp_ports: jail.blocked_tcp_ports.clone(),
         ..Default::default()
     };
+    if !extra_ro.is_empty() {
+        let secrets = protected_secret_roots(&home, policy, plan.runtime_dir.as_deref());
+        for raw in extra_ro {
+            let path = resolve(&expand_home(raw, &home))?;
+            validate_ro_target(&path, "--ro", &home, &secrets)?;
+            if path.exists() {
+                ensure!(
+                    path.is_dir(),
+                    "--ro target must be a directory, not a file: {}",
+                    path.display()
+                );
+                if !plan.extra_ro.contains(&path) {
+                    plan.extra_ro.push(path);
+                }
+            }
+        }
+    }
     let under_home = |rel: &String| home.join(rel);
     let non_dir = |p: &PathBuf| p.exists() && !p.is_dir();
     plan.ro_dirs.extend(
@@ -395,6 +465,22 @@ pub fn collect_plan(
             plan.repo_root = root;
         }
     }
+    // Built-in caches and agent state can legitimately overlap credential
+    // masks, but must never confer write access to the defaults themselves
+    // (including when XDG_STATE_HOME or a cache is relocated).
+    let state = super::policy::protected_state_roots(&home, env);
+    for dir in plan.rw_dirs.iter().chain(&plan.rw_files) {
+        validate_rw_target(&resolve(dir)?, "writable bind", &home, &state)?;
+    }
+    plan.ro_dirs.extend(plan.extra_ro.iter().cloned());
+    // Reapply nested read-only mounts after all writable parents, but
+    // before the more specific Git locks (including linked worktrees).
+    let nested = plan
+        .extra_ro
+        .iter()
+        .filter(|path| plan.rw_dirs.iter().any(|dir| path.starts_with(dir)))
+        .cloned();
+    plan.ro_overrides.splice(..0, nested);
     plan.hide_system_dirs.extend(
         jail.hide_system_dirs
             .iter()

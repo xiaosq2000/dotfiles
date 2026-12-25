@@ -121,6 +121,12 @@ mod tests {
             (Tab::Themes, "", "p"),
         ] {
             app.tab = tab;
+            if tab == Tab::Agents {
+                assert!(handle_key(&mut app, Enter, Mods::NONE, &mut jobs));
+                assert!(app.jail_panel.focused);
+                app.move_down();
+                assert!(!app.jail_panel.focused);
+            }
             for key in actions.chars().map(Char).chain([Enter]) {
                 assert!(
                     !handle_key(&mut app, key, Mods::NONE, &mut jobs),

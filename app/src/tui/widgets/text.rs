@@ -212,7 +212,6 @@ pub(crate) fn key_hints<'a>(
 }
 
 // For editable inspectors; existing read-only pages retain their own masking policy.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn masked_text(text: &str, masked: bool) -> String {
     if masked {
         "[hidden]".to_owned()
@@ -221,7 +220,6 @@ pub(crate) fn masked_text(text: &str, masked: bool) -> String {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn kv_tail(key: &str, val: &str, p: TuiTheme, width: usize) -> Line<'static> {
     // A standard key occupies 16 cells plus a space. Leave room for the ellipsis.
     if width > 18 && display_width(val) > width - 17 {

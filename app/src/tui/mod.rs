@@ -17,9 +17,9 @@ use crate::doctor::build_bootstrap_snapshot;
 use crate::network;
 use crate::infra::home_dir;
 use anyhow::Result;
-use app::{App, PauseMode, PendingAction, Tab};
 #[cfg(test)]
-use app::{NetworkItemKind, ToolItemKind};
+use app::NetworkItemKind;
+use app::{App, PauseMode, PendingAction, Tab, ToolItemKind};
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
     MouseButton, MouseEventKind,
@@ -274,6 +274,23 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
             }
             _ => {}
         }
+        return;
+    }
+
+    if app.tab == Tab::Agents
+        && app.jail_panel.focused
+        && app.selected_tool_item() == Some(ToolItemKind::JailDefaults)
+        && !mods.contains(KeyModifiers::CONTROL)
+        && matches!(
+            code,
+            KeyCode::Esc
+                | KeyCode::Down
+                | KeyCode::Up
+                | KeyCode::Enter
+                | KeyCode::Char('[' | 'j' | 'k' | ' ' | 'd' | 'x' | 'R')
+        )
+    {
+        pages::agents::handle_key(app, code);
         return;
     }
 
@@ -1557,7 +1574,12 @@ mod tests {
             vec!["ripgrep".to_string(), "fd".to_string()];
         let mut app = App::new(snap);
         app.set_tab(Tab::Agents);
-        assert_eq!(app.selected_tool_item(), Some(ToolItemKind::Agent("claude")));
+        assert_eq!(app.selected_tool_item(), Some(ToolItemKind::JailDefaults));
+        app.move_down();
+        assert_eq!(
+            app.selected_tool_item(),
+            Some(ToolItemKind::Agent("claude"))
+        );
         let agent_screen = render_text(&mut app, 110, 34);
         assert!(agent_screen.contains("Agent · claude"), "{agent_screen}");
         assert!(!agent_screen.contains("ripgrep"));

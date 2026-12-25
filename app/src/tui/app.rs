@@ -158,6 +158,7 @@ pub enum MachineListEntry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolItemKind {
+    JailDefaults,
     Agent(&'static str),
     Toolchain(usize),
 }
@@ -188,6 +189,8 @@ pub struct App {
     pub safety_idx: usize,
     pub(super) software: Browser,
     pub(super) agents: Browser,
+    pub(super) jail_panel: super::widgets::FocusList,
+    pub(super) jail_missing: Vec<bool>,
     pub(super) library: super::software::Library,
     pub theme_idx: usize,
     pub(super) theme_generation: u64,
@@ -255,6 +258,8 @@ impl App {
             safety_idx: 0,
             software: Browser::default(),
             agents: Browser::default(),
+            jail_panel: Default::default(),
+            jail_missing: Vec::new(),
             library: Default::default(),
             theme_idx: 0,
             theme_generation: 0,
@@ -313,6 +318,7 @@ impl App {
         let select_defaults = self.initial_hydrating && !self.user_interacted;
         self.theme_generation = self.theme_generation.wrapping_add(1);
         self.snapshot = snapshot;
+        self.sync_jail_panel();
         self.machine_doc_cache.clear();
         self.rebuild_derived(select_defaults, catalog);
     }
@@ -768,21 +774,46 @@ impl App {
         }
     }
 
+    pub(super) fn sync_jail_panel(&mut self) {
+        let summary = &self.snapshot.report.checks.agents.jail_overrides;
+        if summary.error.is_some() {
+            self.jail_panel.leave();
+        }
+        let ov = &summary.overrides;
+        self.jail_missing = ov
+            .extra_ro
+            .iter()
+            .chain(&ov.extra_rw)
+            .map(|entry| !std::path::Path::new(&entry.path).is_dir())
+            .collect();
+        self.jail_panel.clamp(4 + self.jail_missing.len());
+    }
+
     pub fn filtered_tool_items(&self) -> Vec<ToolItemKind> {
         let q = self.browser().query.trim().to_ascii_lowercase();
         if self.tab == Tab::Agents {
             let agents = &self.snapshot.report.checks.agents.agents;
-            return AGENT_NAMES
+            let defaults = [
+                "jail", "defaults", "sandbox", "ssh", "herdr", "x11", "gh", "ro", "rw", "override",
+            ]
+            .iter()
+            .any(|word| word.contains(&q))
+            .then_some(ToolItemKind::JailDefaults);
+            return defaults
                 .into_iter()
-                .filter(|name| {
-                    name.contains(&q)
-                        || "agent".contains(&q)
-                        || agents
-                            .get(*name)
-                            .and_then(|entry| entry.binary.as_ref())
-                            .is_some_and(|bin| bin.to_ascii_lowercase().contains(&q))
-                })
-                .map(ToolItemKind::Agent)
+                .chain(
+                    AGENT_NAMES
+                        .into_iter()
+                        .filter(|name| {
+                            name.contains(&q)
+                                || "agent".contains(&q)
+                                || agents
+                                    .get(*name)
+                                    .and_then(|entry| entry.binary.as_ref())
+                                    .is_some_and(|bin| bin.to_ascii_lowercase().contains(&q))
+                        })
+                        .map(ToolItemKind::Agent),
+                )
                 .collect();
         }
         if q.is_empty() {
@@ -816,6 +847,14 @@ impl App {
         let last = self.filtered_tool_items().len().saturating_sub(1);
         let list = self.browser_mut();
         list.index = list.index.min(last);
+        self.leave_jail_panel_if_unselected();
+    }
+
+    fn leave_jail_panel_if_unselected(&mut self) {
+        if self.jail_panel.focused && self.selected_tool_item() != Some(ToolItemKind::JailDefaults)
+        {
+            self.jail_panel.leave();
+        }
     }
 
     pub fn selected_tool_item(&self) -> Option<ToolItemKind> {
@@ -843,7 +882,11 @@ impl App {
             tab
         };
         if self.tab != tab {
+            self.jail_panel.leave();
             self.tab = tab;
+            if tab == Tab::Agents {
+                self.sync_jail_panel();
+            }
             self.clamp_tools_idx();
             self.inspector_scroll = 0;
             self.filter_active = false;
@@ -910,6 +953,7 @@ impl App {
             Tab::Agents | Tab::Software => self.browser_mut().index = idx,
             Tab::Themes => self.theme_idx = idx,
         }
+        self.leave_jail_panel_if_unselected();
     }
 
     fn position(&self) -> (usize, usize) {
