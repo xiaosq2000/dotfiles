@@ -246,6 +246,7 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     env.pop("DOTFILES_AGENT_JAIL", None)
     env.pop("DOTFILES_AGENT_JAIL_BACKEND", None)
     env.pop("DOTFILES_NO_JAIL", None)
+    env.pop("DOTFILES_JAIL_RO", None)
     env.pop("DOTFILES_JAIL_RW", None)
     env.pop("DOTFILES_JAIL_MASK_GH", None)
     env.pop("DOTFILES_JAIL_ALLOW_HERDR", None)
@@ -333,6 +334,171 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     assert str(real_herdr_sock) not in plan["allowed_sockets"]
     assert str(real_ssh_sock) not in plan["allowed_sockets"]
 
+    assert plan["mask_gh"] is False and plan["overrides_active"] is False
+    assert plan["overrides_path"] == str(home / ".local/state/dotfiles/jail/overrides.json")
+    assert plan["extra_ro"] == plan["extra_rw"] == []
+
+    def dry_plan(*args, extra_env=None):
+        result = run_jail("--backend", "bwrap", "--dry-run", *args, "--", "/bin/true", extra_env=extra_env)
+        assert result.returncode == 0 and not result.stderr, result
+        return json.loads(result.stdout)
+
+    # Private machine-local state: only absence (not a malformed or insecure file) falls back.
+    state = base / "custom-state"
+    override_env = {"XDG_STATE_HOME": str(state)}
+    dotfiles_state = state / "dotfiles"
+    override_path = dotfiles_state / "jail/overrides.json"
+    dotfiles_state.mkdir(parents=True)
+    dotfiles_state.chmod(0o775)
+    assert dry_plan(extra_env=override_env)["overrides_active"] is False
+    assert dry_plan(extra_env={"XDG_STATE_HOME": ""})["overrides_path"] == plan["overrides_path"]
+
+    def reject_overrides():
+        result = run_jail("--backend", "bwrap", "--dry-run", "--", "/bin/true", extra_env=override_env)
+        assert result.returncode != 0 and not result.stdout, result
+        assert str(override_path) in result.stderr and "dotfiles agent jail reset" in result.stderr, result
+
+    dotfiles_state.chmod(0o777)
+    reject_overrides()  # Insecure even when jail/ does not exist.
+    dotfiles_state.chmod(0o775)
+    override_path.parent.mkdir(mode=0o700)
+    assert dry_plan(extra_env=override_env)["overrides_active"] is False
+    for mode in (0o770, 0o755):
+        override_path.parent.chmod(mode)
+        reject_overrides()
+    override_path.parent.chmod(0o700)
+    for directory in (dotfiles_state, override_path.parent):
+        real_dir = directory.rename(state / "real")
+        directory.symlink_to(real_dir)
+        reject_overrides()
+        directory.unlink()
+        real_dir.rename(directory)
+    override_path.mkdir(mode=0o700)
+    reject_overrides()
+    override_path.rmdir()
+    override_path.write_text('{"schema_version":1}')
+    override_path.chmod(0o644)
+    reject_overrides()
+    override_path.chmod(0o400)
+    assert dry_plan(extra_env=override_env)["overrides_active"] is True
+    actual = override_path.rename(state / "actual.json")
+    override_path.symlink_to(actual)
+    reject_overrides()
+    override_path.unlink()
+
+    override_path.touch(mode=0o600)
+    for invalid in ("{", "[]", "{}", '{"schema_version":1,"allow_ssh":false,"allow_ssh":true}'):
+        override_path.write_text(invalid)
+        reject_overrides()
+    for bad in (
+        {"schema_version": True}, {"schema_version": 1.0}, {"schema_version": 2}, {"schema_version": "1"},
+        {"unknown": False}, {"allow_ssh": 1}, {"allow_herdr": "yes"}, {"allow_x11": None},
+        {"mask_gh": 0}, {"extra_ro": {}}, {"extra_rw": ["/"]},
+        {"extra_ro": [{"path": "/"}]}, {"extra_ro": [{"path": "/", "enabled": 0}]},
+        {"extra_rw": [{"path": "/", "enabled": True, "extra": True}]},
+        {"extra_rw": [{"path": "relative", "enabled": False}]},
+        {"extra_ro": [{"path": "", "enabled": True}]},
+        {"extra_rw": [{"path": "/bad\0path", "enabled": True}]},
+    ):
+        override_path.write_text(json.dumps({"schema_version": 1, **bad}))
+        reject_overrides()
+    override_path.write_text(json.dumps({"schema_version": 1, "extra_ro": [{"path": str(home), "enabled": True}]}))
+    reject_overrides()
+    override_path.write_text("{")
+    for bypass in ("--strict", "--no-overrides"):
+        assert dry_plan(bypass, extra_env=override_env)["overrides_active"] is False
+
+    # Strict bypasses reading the file, not the protection against persisting new grants.
+    state_child = override_path.parent / "child"
+    state_child.mkdir()
+    for target in (state, override_path.parent, state_child):
+        result = run_jail(
+            "--strict", "--rw", target, "--backend", "bwrap", "--dry-run", "--", "true", extra_env=override_env,
+        )
+        assert result.returncode != 0 and "--rw" in result.stderr, result
+
+    projects = home / "Projects"
+    projects.mkdir()
+    (projects / "notes").write_text("public\n")
+    checkouts = home / "checkouts"
+    checkouts.mkdir()
+    caps = ("allow_ssh", "allow_herdr", "allow_x11", "mask_gh")
+    override_path.write_text(json.dumps({
+        "schema_version": 1,
+        **dict.fromkeys(caps, True),
+        "extra_ro": [
+            {"path": str(projects), "enabled": True},
+            {"path": str(home / ".ssh"), "enabled": False},
+            {"path": str(home / "missing-ro"), "enabled": True},
+        ],
+        "extra_rw": [
+            {"path": str(checkouts), "enabled": True},
+            {"path": str(home), "enabled": False},
+            {"path": str(home / "missing-rw"), "enabled": True},
+        ],
+    }))
+    active = dry_plan(extra_env={**override_env, "DOTFILES_JAIL_ALLOW_SSH": ""})
+    assert active["overrides_path"] == str(override_path) and active["overrides_active"] is True
+    assert all(active[key] is True for key in caps) and not active["gh_agent_active"]
+    assert active["extra_ro"] == [str(projects)] and str(projects) in active["ro_dirs"]
+    assert active["extra_rw"] == [str(checkouts)] and str(checkouts) in active["rw_dirs"]
+    assert {str(real_ssh_sock), str(real_herdr_sock)} <= set(active["allowed_sockets"])
+
+    env_off = {**override_env, **{f"DOTFILES_JAIL_{key.upper()}": "0" for key in caps}}
+    env_on = {**override_env, **{f"DOTFILES_JAIL_{key.upper()}": "1" for key in caps}}
+    disabled = dry_plan(extra_env=env_off)
+    assert all(disabled[key] is False for key in caps) and disabled["gh_agent_active"]
+    forced = dry_plan("--allow-ssh", "--allow-herdr", "--allow-x11", "--mask-gh", extra_env=env_off)
+    assert all(forced[key] is True for key in caps)
+    reverse = dry_plan("--no-allow-ssh", "--no-allow-herdr", "--no-allow-x11", "--allow-gh", extra_env=env_on)
+    assert all(reverse[key] is False for key in caps) and reverse["gh_agent_active"]
+    assert not reverse["allowed_sockets"] and reverse["overrides_active"]
+    strict = dry_plan("--strict", extra_env=override_env)
+    assert not strict["overrides_active"] and all(strict[key] is False for key in caps)
+    assert strict["extra_ro"] == strict["extra_rw"] == []
+    assert str(projects) not in strict["ro_dirs"] and str(checkouts) not in strict["rw_dirs"]
+
+    ro_env_dirs = [home / ".config/nvim", home / ".config/git"]
+    merged_env = {
+        **override_env, "DOTFILES_JAIL_RO": os.pathsep.join(map(str, ro_env_dirs)),
+        "DOTFILES_JAIL_RW": str(env_extra_dir), "DOTFILES_JAIL_ALLOW_X11": "1",
+    }
+    more_dirs = ("--ro", alt_ws, "--ro", hidden_target_dir, "--rw", extra_dir)
+    merged = dry_plan(*more_dirs, extra_env=merged_env)
+    assert merged["extra_ro"] == list(map(str, [projects, *ro_env_dirs, alt_ws, hidden_target_dir]))
+    assert merged["extra_rw"] == list(map(str, [checkouts, env_extra_dir, extra_dir]))
+    bypassed = dry_plan("--no-overrides", "--allow-ssh", *more_dirs, extra_env=merged_env)
+    assert not bypassed["overrides_active"] and bypassed["allow_ssh"] and bypassed["allow_x11"]
+    assert bypassed["extra_ro"] == merged["extra_ro"][1:] and bypassed["extra_rw"] == merged["extra_rw"][1:]
+
+    ssh_alias = home / "ssh-alias"
+    ssh_alias.symlink_to(home / ".ssh")
+    for bad_ro in (
+        home, home.parent, "/", fake_runtime, home / ".ssh", ssh_alias, home / ".secrets",
+        home / ".secrets/missing", home / ".config/gh", home / ".config", home / ".aws",
+        home / "outside.txt",
+    ):
+        result = run_jail("--ro", bad_ro, "--backend", "bwrap", "--dry-run", "--", "/bin/true")
+        assert result.returncode != 0 and "--ro" in result.stderr, (bad_ro, result)
+
+    # Policy additions and resolved symlink targets count even if defaults are absent from the policy.
+    policy_path = base / "ro-policy.json"
+    (home / "private-link").symlink_to(projects / "notes")
+    policy_path.write_text(json.dumps({
+        "jail": {}, "secrets": {"masked_files": ["private-link"], "masked_dirs": ["checkouts/missing"]},
+    }))
+    for bad_ro in (projects, checkouts, home / ".cargo"):
+        result = run_jail("--policy", policy_path, "--ro", bad_ro, "--backend", "bwrap", "--dry-run", "--", "true")
+        assert result.returncode != 0 and "--ro" in result.stderr, (bad_ro, result)
+
+    # --mask-gh adds a dynamic file mask even when the scoped config tree is mounted via --ro.
+    scoped = home / ".config/gh-agent"
+    masked = dry_plan("--ro", scoped, extra_env=override_env)
+    assert str(scoped) in masked["ro_dirs"]
+    argv = masked["bwrap_argv"]
+    assert ("--ro-bind", "/dev/null", str(scoped / "hosts.yml")) in zip(argv, argv[1:], argv[2:])
+    assert ("--ro-bind", str(projects), str(projects)) in zip(argv, argv[1:], argv[2:])
+
     # Fail-closed validation: /, $HOME, ancestors of $HOME, runtime_dir, host RO
     # executable dirs, and protected secret dirs must ALL be rejected as RW.
     for bad_ws in (
@@ -398,6 +564,52 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     extra_repo_plan = json.loads(extra_repo_dry.stdout)
     assert str(extra_repo / ".git/hooks") in extra_repo_plan["ro_overrides"], extra_repo_plan
     assert str(extra_repo / ".git/config") in extra_repo_plan["ro_overrides"], extra_repo_plan
+
+    # Non-repo parents protect Git metadata at depths 1 and 2 without separate writable child binds.
+    # Missing search permission blocks .git lstat; missing read permission blocks scandir.
+    unreadable = checkouts / "unreadable"
+    unreadable.mkdir(mode=0o100)
+    inaccessible = checkouts / "inaccessible"
+    inaccessible.mkdir(mode=0o000)
+    shallow = checkouts / "one"
+    nested = checkouts / "group/two"
+    no_hooks = checkouts / "no-hooks"
+    deep = checkouts / "group/deeper/three"
+    outside_repo = base / "outside-repo"
+    for repo in (shallow, nested, no_hooks, deep, outside_repo):
+        git_dir = repo / ".git"
+        git_dir.mkdir(parents=True)
+        if repo != no_hooks:
+            (git_dir / "hooks").mkdir()
+        for name in ("config", "config.worktree"):
+            (git_dir / name).write_text("[core]\n")
+    (checkouts / "alias").symlink_to(outside_repo)
+    (checkouts / "fake").mkdir()
+    (checkouts / "fake/.git").symlink_to(outside_repo / ".git")
+    child_ro = {
+        repo / ".git" / name for repo in (shallow, nested, no_hooks)
+        for name in ("hooks", "config", "config.worktree")
+    }
+    missing_hooks = no_hooks / ".git/hooks"
+    for option in ("--rw", "--workspace"):
+        parent_plan = dry_plan(option, checkouts)
+        assert parent_plan["repo_root"] == (str(ws) if option == "--rw" else None)
+        assert str(checkouts) in parent_plan["rw_dirs"]
+        assert not any(Path(p).is_relative_to(checkouts) and Path(p) != checkouts for p in parent_plan["rw_dirs"])
+        assert str(missing_hooks) in parent_plan["ro_empty_dirs"]
+        git_ro = set(map(Path, parent_plan["ro_overrides"]))
+        assert {p for p in git_ro if p.is_relative_to(checkouts)} == child_ro - {missing_hooks}
+        assert not any(p.is_relative_to(outside_repo) for p in git_ro)
+    unreadable.chmod(0o700)
+    inaccessible.chmod(0o700)
+    frozen = checkouts / "frozen"
+    frozen.mkdir()
+    nested_ro = dry_plan("--rw", checkouts, "--ro", frozen)
+    assert str(frozen) in nested_ro["ro_overrides"]
+    argv = nested_ro["bwrap_argv"]
+    assert argv.index(str(checkouts)) < argv.index(str(frozen))
+    assert argv[argv.index(str(frozen)) - 1] == "--ro-bind"
+    assert argv.count(str(frozen)) == 2  # One source/destination pair, not two mounts.
 
     # Non-socket regular files passed as WAYLAND_DISPLAY / HERDR_SOCKET_PATH must never be bound.
     bad_sock_dry = run_jail(
@@ -746,6 +958,44 @@ pi uninstall demo
             # Extra --rw Git repo also keeps .git/hooks and .git/config RO under live bwrap.
             r = run_jail("--rw", str(extra_repo), "--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {extra_repo / '.git/hooks/pre-commit'}")
             assert r.returncode != 0, "bwrap allowed write to extra --rw repo .git/hooks"
+            # Successful public reads and EROFS (not ENOENT) prove mounts really took effect.
+            live = run_jail(
+                "--ro", scoped, "--ro", frozen, "--backend", "bwrap", "--", sys.executable, "-c",
+                """
+import errno
+import os
+from pathlib import Path
+import stat
+import sys
+
+projects, scoped, writable, frozen, *protected = map(Path, sys.argv[1:])
+assert (projects / "notes").read_text() == "public\\n"
+hosts = scoped / "hosts.yml"
+assert stat.S_ISCHR(hosts.stat().st_mode) and hosts.stat().st_rdev == os.stat("/dev/null").st_rdev
+try:
+    content = hosts.read_bytes()
+except PermissionError as exc:
+    # A nodev tmpfs can deny opening the bound /dev/null device.
+    assert exc.errno == errno.EACCES, exc
+else:
+    assert b"scoped-agent-pat" not in content
+    assert content == b""
+(writable / "probe").write_text("ok")
+for path in [projects, frozen, *protected]:
+    assert path.exists(), path
+    dest = path / "probe" if path.is_dir() else path
+    try:
+        dest.write_text("denied")
+    except OSError as exc:
+        assert exc.errno == errno.EROFS, (dest, exc)
+    else:
+        raise AssertionError(f"writable: {dest}")
+""",
+                projects, scoped, shallow, frozen, *sorted(child_ro), extra_env=override_env,
+            )
+            assert live.returncode == 0 and not live.stdout and not live.stderr, live
+            assert (shallow / "probe").read_text() == "ok"
+
             # Abstract AF_UNIX listener (e.g. abstract X11) is blocked under bwrap by default
             # on Landlock ABI v6+ and allowed only with --allow-x11.
             if jail_mod.landlock_abi_version() >= 6:
@@ -872,7 +1122,7 @@ pi uninstall demo
         (wt_main / ".git/worktrees/linked").mkdir(parents=True)
         (wt_main / ".git/worktrees/linked/HEAD").write_text("ref: refs/heads/feat\n")
         (wt_main / ".git/worktrees/linked/commondir").write_text("../..\n")
-        linked_wt = base / "linked-wt"
+        linked_wt = checkouts / "linked-wt"
         linked_wt.mkdir()
         (linked_wt / ".git").write_text(f"gitdir: {wt_main / '.git/worktrees/linked'}\n")
         (wt_main / ".git/worktrees/linked/gitdir").write_text(f"{linked_wt / '.git'}\n")
@@ -892,6 +1142,13 @@ pi uninstall demo
         assert str(linked_wt / ".git") in wt_plan["ro_overrides"], wt_plan
         assert str(wt_main / ".git/worktrees/linked/commondir") in wt_plan["ro_overrides"], wt_plan
         assert str(wt_main / ".git/worktrees/linked/gitdir") in wt_plan["ro_overrides"], wt_plan
+
+        child_wt_plan = dry_plan("--rw", checkouts)
+        assert str(linked_wt) not in child_wt_plan["rw_dirs"]
+        assert str(wt_main / ".git") not in child_wt_plan["rw_dirs"]
+        assert set(wt_plan["rw_dirs"]) - {str(linked_wt)} <= set(child_wt_plan["rw_dirs"])
+        assert set(wt_plan["ro_overrides"]) <= set(child_wt_plan["ro_overrides"])
+        assert set(wt_plan["ro_empty_dirs"]) <= set(child_wt_plan["ro_empty_dirs"])
 
         # Spoofed .git pointer or commondir targeting an arbitrary external host directory
         # without a host-created bidirectional worktree handshake must NEVER be added to rw_dirs.
@@ -914,6 +1171,13 @@ pi uninstall demo
         assert str(victim_dir) not in json.loads(spoof_dry2.stdout)["rw_dirs"], spoof_dry2.stdout
 
         if bwrap_ok:
+            r = run_jail(
+                "--rw", checkouts, "--backend", "bwrap", "--", "/bin/sh", "-ec",
+                'echo ok > "$1/probe"; for p in "$2" "$1/gitdir" "$1/commondir" "$3/config"; do '
+                'test -f "$p" && test ! -w "$p" || exit 1; done',
+                "sh", wt_main / ".git/worktrees/linked", linked_wt / ".git", wt_main / ".git",
+            )
+            assert r.returncode == 0, r
             r = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--", "/bin/sh", "-c", "echo ok > wt_ok.txt", pass_workspace=False)
             assert r.returncode == 0 and (linked_wt / "wt_ok.txt").read_text() == "ok\n", r
             r = run_jail("--workspace", str(linked_wt), "--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {linked_wt / '.git'}", pass_workspace=False)

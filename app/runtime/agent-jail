@@ -11,8 +11,9 @@ declared in .chezmoidata/policy.toml (deployed to ~/.config/dotfiles/policy.json
     caches (with host startup/bytecode caches like .cache/zsh, .cache/pre-commit,
     and .cache/nvim masked behind tmpfs and nested secrets re-masked), and the
     invoked agent's own state directory.
-  - Mounting $HOME, any ancestor of $HOME, or any protected secret directory as
-    a writable workspace or --rw target is rejected fail-closed.
+  - Additional --ro and --rw trees cannot overlap protected secrets or
+    expose $HOME or its ancestors. Flags override environment variables,
+    then private dotfiles/jail/overrides.json settings (ignored with --strict).
   - Workspace .git/hooks, .git/config, .git/config.worktree, and linked-worktree
     .git pointer files remain read-only so prompt-injected agents cannot plant
     core.fsmonitor or hook triggers for host shells.
@@ -37,6 +38,7 @@ Backend:
 """
 
 import argparse
+from contextlib import ExitStack
 import ctypes
 import json
 import os
@@ -204,6 +206,7 @@ PASSTHROUGH_SUBCOMMANDS = {
 
 PI_PASSTHROUGH_MCP_SUBCOMMANDS = {"add", "remove", "login", "logout", "-h", "--help"}
 
+CAPABILITIES = ("allow_ssh", "allow_herdr", "allow_x11", "mask_gh")
 META_FLAGS = {"-h", "--help", "-v", "-V", "--version"}
 
 
@@ -328,6 +331,96 @@ def load_policy(policy_path=None):
     return DEFAULT_POLICY
 
 
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def _validate_overrides(data):
+    if not isinstance(data, dict) or type(data.get("schema_version")) is not int or data["schema_version"] != 1:
+        raise ValueError("expected an object with integer schema_version 1")
+    if data.keys() - {"schema_version", *CAPABILITIES, "extra_ro", "extra_rw"}:
+        raise ValueError("unknown overrides key")
+    for key in CAPABILITIES:
+        if not isinstance(data.get(key, False), bool):
+            raise ValueError(f"{key} must be a boolean")
+    for key in ("extra_ro", "extra_rw"):
+        entries = data.get(key, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"{key} must be a list")
+        for i, entry in enumerate(entries):
+            label = f"{key}[{i}]"
+            if not isinstance(entry, dict) or entry.keys() != {"path", "enabled"}:
+                raise ValueError(f"{label} must contain exactly path and enabled")
+            path = entry["path"]
+            if not isinstance(path, str) or "\0" in path or not os.path.isabs(path):
+                raise ValueError(f"{label}.path must be an absolute path without NULs")
+            if not isinstance(entry["enabled"], bool):
+                raise ValueError(f"{label}.enabled must be a boolean")
+    return data
+
+
+def _overrides_path(home, env):
+    return Path(env.get("XDG_STATE_HOME") or (home / ".local/state")) / "dotfiles/jail/overrides.json"
+
+
+def _read_overrides(path):
+    """Pin both state directories before opening the private, user-owned file."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | nofollow
+    with ExitStack() as stack:
+        # The shared dotfiles state directory can be group-writable (umask 0002).
+        # Only the jail subdirectory must be private, even before the first save.
+        dir_fd = None
+        for name, forbidden in ((path.parent.parent, 0o002), (path.parent.name, 0o077)):
+            try:
+                parent = os.lstat(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return None
+            if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid() or parent.st_mode & forbidden:
+                mode = "not world-writable" if forbidden == 0o002 else "0700 or stricter"
+                raise ValueError(f"expected an owned, non-symlink directory ({mode}): {name}")
+            dir_fd = os.open(name, flags, dir_fd=dir_fd)
+            stack.callback(os.close, dir_fd)
+            current = os.fstat(dir_fd)
+            if not os.path.samestat(parent, current) or current.st_uid != os.getuid() or current.st_mode & forbidden:
+                raise ValueError(f"directory changed while opening: {name}")
+
+        try:
+            info = os.lstat(path.name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("expected an owned, non-symlink regular file with mode 0600 or stricter")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | nofollow, dir_fd=dir_fd)
+        with os.fdopen(fd, encoding="utf-8") as stream:
+            opened = os.fstat(fd)
+            if not os.path.samestat(info, opened) or opened.st_uid != os.getuid() or opened.st_mode & 0o077:
+                raise ValueError("file changed while opening")
+            return _validate_overrides(json.load(stream, object_pairs_hook=_unique_object))
+
+
+def _capability(key, cli, env, overrides):
+    if cli is not None:
+        return cli
+    name = f"DOTFILES_JAIL_{key.upper()}"
+    value = env.get(name)
+    if not value:
+        return overrides.get(key, False)
+    if value not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1")
+    return value == "1"
+
+
+def _extra_paths(mode, cli, env, overrides):
+    entries = overrides.get(f"extra_{mode}", [])
+    paths = [entry["path"] for entry in entries if entry["enabled"]]
+    paths.extend(p for p in env.get(f"DOTFILES_JAIL_{mode.upper()}", "").split(os.pathsep) if p)
+    return [*paths, *cli]
+
+
 def detect_agent(cmd, explicit):
     if explicit == "none":
         return None
@@ -380,32 +473,26 @@ def _validate_unix_socket(raw_path, must_be_within=None):
     return resolved
 
 
-def _protected_nonwritable_roots(home, secrets, jail, gh_agent_rel, runtime_dir=None):
-    roots = []
-    for rel in (
-        list(DEFAULT_POLICY["secrets"]["masked_dirs"])
-        + list(secrets.get("masked_dirs") or [])
-        + list(DEFAULT_POLICY["secrets"]["masked_files"])
-        + list(secrets.get("masked_files") or [])
-        + list(jail.get("home_ro_dirs", DEFAULT_POLICY["jail"]["home_ro_dirs"]))
-        + list(jail.get("home_ro_files", DEFAULT_POLICY["jail"]["home_ro_files"]))
-        + list(jail.get("hide_home_dirs", DEFAULT_POLICY["jail"]["hide_home_dirs"]))
-        + [".config/gh", gh_agent_rel, ".ssh"]
-    ):
-        p = home / rel
-        roots.append(p)
-        try:
-            if p.exists() or p.is_symlink():
-                roots.append(p.resolve())
-        except OSError:
-            pass
+def _with_resolved_roots(roots):
+    # Resolve symlinked parents even when the protected leaf does not exist yet.
+    return _dedupe_paths([*roots, *(p.resolve() for p in _dedupe_paths(roots))])
+
+
+def _protected_secret_roots(home, secrets, runtime_dir=None):
+    roots = [home / ".config/gh", home / ".ssh"]
+    for key in ("masked_dirs", "masked_files"):
+        roots.extend(home / rel for rel in DEFAULT_POLICY["secrets"][key])
+        roots.extend(home / rel for rel in secrets.get(key) or [])
     if runtime_dir is not None:
         roots.append(runtime_dir)
-        try:
-            roots.append(runtime_dir.resolve())
-        except OSError:
-            pass
-    return _dedupe_paths(roots)
+    return _with_resolved_roots(roots)
+
+
+def _protected_nonwritable_roots(home, secret_roots, jail, gh_agent_rel):
+    roots = [home / gh_agent_rel]
+    for key in ("home_ro_dirs", "home_ro_files", "hide_home_dirs"):
+        roots.extend(home / rel for rel in jail.get(key, DEFAULT_POLICY["jail"][key]))
+    return [*secret_roots, *_with_resolved_roots(roots)]
 
 
 def _overlaps_protected(path, home, protected_roots):
@@ -415,6 +502,11 @@ def _overlaps_protected(path, home, protected_roots):
         if _is_within(path, prot) or _is_within(prot, path):
             return True
     return False
+
+
+def _validate_ro_target(target, label, home, secret_roots):
+    if _overlaps_protected(target, home, secret_roots):
+        raise ValueError(f"refusing to mount {label} ({target}): overlaps $HOME, its ancestors or a protected secret")
 
 
 def _validate_rw_target(target, label, home, protected_roots):
@@ -552,6 +644,32 @@ def resolve_git_context(workspace, home=None):
         cur = cur.parent
 
 
+def _child_git_contexts(parent, home, depth=2):
+    """Check shallow descendants of a non-repository mount, never traversing symlinks or .git."""
+    try:
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                try:
+                    if entry.name == ".git" or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    child = Path(entry.path)
+                    try:
+                        mode = (child / ".git").lstat().st_mode
+                    except FileNotFoundError:
+                        mode = None
+                    if mode is not None and (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                        context = resolve_git_context(child, home=home)
+                        if context[0] == child:
+                            yield child, context
+                    if depth > 1:
+                        yield from _child_git_contexts(child, home, depth - 1)
+                except OSError:
+                    # An inaccessible child must not interrupt protection of its siblings.
+                    continue
+    except OSError:
+        return
+
+
 def collect_plan(
     home,
     workspace,
@@ -563,6 +681,7 @@ def collect_plan(
     allow_ssh=False,
     allow_x11=False,
     env=None,
+    extra_ro=(),
 ):
     raw_env = os.environ if env is None else env
     home = home.resolve()
@@ -574,22 +693,30 @@ def collect_plan(
 
     runtime_dir = _detect_runtime_dir(raw_env)
     gh_agent_rel = jail.get("gh_agent_dir") or DEFAULT_POLICY["jail"]["gh_agent_dir"]
-    protected_roots = _protected_nonwritable_roots(home, secrets, jail, gh_agent_rel, runtime_dir=runtime_dir)
+    secret_roots = _protected_secret_roots(home, secrets, runtime_dir)
+    protected_roots = _protected_nonwritable_roots(home, secret_roots, jail, gh_agent_rel)
+    # A writable parent could let a jailed command grant itself capabilities on the next run.
+    protected_roots.append(_overrides_path(home, raw_env).parent.resolve())
     if not workspace.is_dir():
         raise ValueError(f"workspace must be a directory: {workspace}")
     _validate_rw_target(workspace, "workspace", home, protected_roots)
 
-    validated_extra_rw = []
-    for path in extra_rw:
-        p = Path(path).expanduser().resolve()
-        _validate_rw_target(p, "--rw", home, protected_roots)
-        if p.exists():
-            if not p.is_dir():
-                raise ValueError(f"--rw target must be a directory, not a file: {p}")
-            validated_extra_rw.append(p)
+    def validate_dirs(paths, label, validate, roots):
+        dirs = []
+        for path in paths:
+            p = Path(path).expanduser().resolve()
+            validate(p, label, home, roots)
+            if p.exists():
+                if not p.is_dir():
+                    raise ValueError(f"{label} target must be a directory, not a file: {p}")
+                dirs.append(p)
+        return _dedupe_paths(dirs)
+
+    validated_extra_rw = validate_dirs(extra_rw, "--rw", _validate_rw_target, protected_roots)
+    validated_extra_ro = validate_dirs(extra_ro, "--ro", _validate_ro_target, secret_roots)
 
     # Explicit read-only $HOME allowlist (everything else under $HOME is hidden).
-    ro_dirs = []
+    ro_dirs = validated_extra_ro.copy()
     for rel in jail.get("home_ro_dirs", DEFAULT_POLICY["jail"]["home_ro_dirs"]):
         p = home / rel
         if p.is_dir():
@@ -647,13 +774,21 @@ def collect_plan(
     # Protect .git/hooks, .git/config, .git/config.worktree, and linked-worktree
     # admin pointers across the primary workspace AND any extra --rw checkouts;
     # support subdirectory launches cleanly.
-    ro_overrides = []
+    # Apply nested --ro binds after writable parents, before Git metadata overrides.
+    ro_overrides = [p for p in validated_extra_ro if _is_under_any(p, rw_dirs)]
     ro_empty_dirs = []
+    checkouts = []
     primary_repo_root = None
-    for idx, checkout_dir in enumerate([workspace, *validated_extra_rw]):
-        repo_root, dot_git_entry, git_dir, git_common_dir = resolve_git_context(checkout_dir, home=home)
-        if idx == 0:
-            primary_repo_root = repo_root
+    for checkout_dir in _dedupe_paths([workspace, *validated_extra_rw]):
+        context = resolve_git_context(checkout_dir, home=home)
+        if checkout_dir == workspace:
+            primary_repo_root = context[0]
+        if context[0] is None:
+            checkouts.extend(_child_git_contexts(checkout_dir, home))
+        else:
+            checkouts.append((checkout_dir, context))
+
+    for checkout_dir, (repo_root, dot_git_entry, git_dir, git_common_dir) in checkouts:
         if not (repo_root and git_dir and git_dir.is_dir()):
             continue
         if repo_root != checkout_dir and not _overlaps_protected(repo_root, home, protected_roots):
@@ -793,6 +928,8 @@ def collect_plan(
     return {
         "home": home,
         "workspace": workspace,
+        "extra_ro": validated_extra_ro,
+        "extra_rw": validated_extra_rw,
         "repo_root": repo_root,
         "home_allowlist": True,
         "agent": agent,
@@ -811,6 +948,7 @@ def collect_plan(
         "allow_herdr": bool(allow_herdr),
         "allow_ssh": bool(allow_ssh),
         "allow_x11": bool(allow_x11),
+        "mask_gh": mask_gh,
         "gh_agent_dir": gh_agent_path,
         "gh_agent_active": gh_agent_active,
         "blocked_tcp_ports": sorted(blocked_tcp_ports),
@@ -885,14 +1023,14 @@ def build_bwrap_argv(plan, cmd, env):
     home = plan["home"]
     argv.extend(["--tmpfs", str(home)])
 
-    for path in plan["ro_dirs"]:
-        argv.extend(["--ro-bind", str(path), str(path)])
+    # Mount parents first so a writable tree cannot shadow a nested --ro.
+    mounts = [(p, "--ro-bind") for p in plan["ro_dirs"] if p not in plan["ro_overrides"]]
+    mounts.extend((p, "--bind") for p in plan["rw_dirs"] if p not in plan["extra_ro"])
+    for path, flag in sorted(mounts, key=lambda item: len(item[0].parts)):
+        argv.extend([flag, str(path), str(path)])
 
     for path in plan["ro_files"]:
         argv.extend(["--ro-bind", str(path), str(path)])
-
-    for path in plan["rw_dirs"]:
-        argv.extend(["--bind", str(path), str(path)])
 
     for path in plan["rw_files"]:
         argv.extend(["--bind", str(path), str(path)])
@@ -1068,6 +1206,7 @@ def main():
         description="Run a coding agent or command inside a bubblewrap + Landlock capability sandbox."
     )
     parser.add_argument("--workspace", default=None, help="Writable workspace directory (default: current directory)")
+    parser.add_argument("--ro", action="append", default=[], help="Additional read-only directory (repeatable)")
     parser.add_argument("--rw", action="append", default=[], help="Additional writable directory (repeatable)")
     parser.add_argument(
         "--agent",
@@ -1089,23 +1228,31 @@ def main():
     )
     parser.add_argument("--policy", default=None, help="Path to policy.json (default: ~/.config/dotfiles/policy.json)")
     parser.add_argument(
+        "--strict", "--no-overrides", action="store_true",
+        help="Ignore machine-local dotfiles/jail/overrides.json (environment and flags still apply)",
+    )
+    parser.add_argument(
+        "--allow-gh", dest="mask_gh", action="store_false", default=None,
+        help="Allow scoped ~/.config/gh-agent access when available",
+    )
+    parser.add_argument(
         "--mask-gh",
-        action="store_true",
+        action="store_true", default=None,
         help="Disable scoped ~/.config/gh-agent access inside the sandbox (or set DOTFILES_JAIL_MASK_GH=1)",
     )
     parser.add_argument(
         "--allow-herdr",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         help="Expose HERDR_SOCKET_PATH inside the sandbox (or set DOTFILES_JAIL_ALLOW_HERDR=1; high-privilege)",
     )
     parser.add_argument(
         "--allow-ssh",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         help="Expose SSH_AUTH_SOCK and public ~/.ssh metadata inside the sandbox (or set DOTFILES_JAIL_ALLOW_SSH=1)",
     )
     parser.add_argument(
         "--allow-x11",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         help="Expose DISPLAY and /tmp/.X11-unix inside the sandbox (or set DOTFILES_JAIL_ALLOW_X11=1)",
     )
     parser.add_argument(
@@ -1143,10 +1290,18 @@ def main():
     if AGENT_ALIASES.get(Path(cmd[0]).name.lower()) == "codex":
         inferred_ws, codex_rw = extract_codex_paths(cmd[1:])
 
-    env_rw = [p for p in os.environ.get("DOTFILES_JAIL_RW", "").split(os.pathsep) if p]
-    extra_rw = [*args.rw, *env_rw, *codex_rw]
-
     home = Path.home().resolve()
+    overrides_path = _overrides_path(home, os.environ)
+    try:
+        overrides = None if args.strict else _read_overrides(overrides_path)
+    except (OSError, ValueError, RecursionError) as exc:
+        sys.stderr.write(f"agent-jail: error: {overrides_path}: {exc}; run 'dotfiles agent jail reset'\n")
+        return 1
+    overrides_active = overrides is not None
+    overrides = overrides or {}
+    extra_ro = _extra_paths("ro", args.ro, os.environ, overrides)
+    extra_rw = _extra_paths("rw", args.rw, os.environ, overrides) + codex_rw
+
     if args.workspace:
         workspace = Path(args.workspace).expanduser().resolve()
     elif inferred_ws and Path(inferred_ws).expanduser().is_dir():
@@ -1155,10 +1310,6 @@ def main():
         workspace = Path.cwd().resolve()
 
     policy = load_policy(args.policy)
-    mask_gh = bool(args.mask_gh or os.environ.get("DOTFILES_JAIL_MASK_GH") == "1")
-    allow_herdr = bool(args.allow_herdr or os.environ.get("DOTFILES_JAIL_ALLOW_HERDR") == "1")
-    allow_ssh = bool(args.allow_ssh or os.environ.get("DOTFILES_JAIL_ALLOW_SSH") == "1")
-    allow_x11 = bool(args.allow_x11 or os.environ.get("DOTFILES_JAIL_ALLOW_X11") == "1")
     if not args.dry_run:
         # Ensure the invoked agent's own state directory exists before mounting
         # so first-run state persists outside bwrap's ephemeral tmpfs $HOME.
@@ -1174,19 +1325,21 @@ def main():
                         pass
     cmd = adapt_agent_cmd(cmd, jailed=True, wrap_mode=wrap_mode)
     try:
+        capabilities = {
+            key: _capability(key, getattr(args, key), os.environ, overrides) for key in CAPABILITIES
+        }
         plan = collect_plan(
             home,
             workspace,
             extra_rw,
             agent,
             policy,
-            mask_gh=mask_gh,
-            allow_herdr=allow_herdr,
-            allow_ssh=allow_ssh,
-            allow_x11=allow_x11,
+            extra_ro=extra_ro,
+            **capabilities,
         )
-    except ValueError as exc:
-        sys.stderr.write(f"agent-jail: error: {exc}\n")
+    except (OSError, ValueError, RuntimeError) as exc:
+        hint = f"; check {overrides_path} or run 'dotfiles agent jail reset'" if overrides_active else ""
+        sys.stderr.write(f"agent-jail: error: {exc}{hint}\n")
         return 1
 
     backend = args.backend
@@ -1215,6 +1368,11 @@ def main():
             "backend": backend,
             "agent": agent,
             "workspace": str(plan["workspace"]),
+            "mask_gh": plan["mask_gh"],
+            "overrides_path": str(overrides_path),
+            "overrides_active": overrides_active,
+            "extra_ro": [str(p) for p in plan["extra_ro"]],
+            "extra_rw": [str(p) for p in plan["extra_rw"]],
             "repo_root": str(plan["repo_root"]) if plan["repo_root"] else None,
             "home_allowlist": plan["home_allowlist"],
             "ro_dirs": [str(p) for p in plan["ro_dirs"]],
