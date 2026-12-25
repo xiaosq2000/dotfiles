@@ -267,8 +267,9 @@ function M.setup()
 			styles = { bold = true, italic = true, transparency = false },
 		})
 	end
-	if present[theme.active.plugin] then
-		vim.cmd.colorscheme(theme.active.scheme)
+	theme.apply(false)
+	if not env.scrollback_pager and #vim.api.nvim_list_uis() > 0 then
+		theme.watch()
 	end
 	if present["flash.nvim"] then
 		require("plugins.editor.flash")

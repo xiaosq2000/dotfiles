@@ -15,7 +15,6 @@ ENTRYPOINTS = (
     "dotfiles-fetch",
     "agent-jail",
     "alma-server-sandbox",
-    "theme",
     "machine",
 )
 MACHINES = {"amd64": 62, "arm64": 183}

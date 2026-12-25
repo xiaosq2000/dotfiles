@@ -166,9 +166,7 @@ tests
 {{ end -}}
 
 # Configuration a machine's bundles do not select, from the `config` lists in
-# .chezmoidata/tools.toml. The second pattern of each pair matters: a bare
-# directory hides the files chezmoi manages there, but not an external fetched
-# into it, such as the kitty theme. An ignored path is left as it is, so a
+# .chezmoidata/tools.toml. An ignored path is left as it is, so a
 # machine that drops a bundle keeps its settings, the way an application keeps
 # its profile.
 {{ $selection := includeTemplate "software-selection" . | fromJson -}}

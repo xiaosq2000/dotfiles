@@ -21,13 +21,14 @@
 	prompt = false
 
 [difftool "difftastic"]
-	cmd = difft "$MERGED" "$LOCAL" "abcdef1" "100644" "$REMOTE" "abcdef2" "100644"
+	cmd = DFT_BACKGROUND=\"$(cat \"${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/themes/current/appearance\" 2>/dev/null || echo dark)\" difft \"$MERGED\" \"$LOCAL\" abcdef1 100644 \"$REMOTE\" abcdef2 100644
 
 [alias]
-	dft = -c diff.external=difft diff
-	dfts = -c diff.external=difft diff --staged
-	dlog = -c diff.external=difft log -p --ext-diff
-	dshow = -c diff.external=difft show --ext-diff
+	# Git appends the external diff arguments. Keep aliases native for relative pathspecs.
+	dft = -c 'diff.external=DFT_BACKGROUND=\"$(cat \"${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/themes/current/appearance\" 2>/dev/null || echo dark)\" difft' diff
+	dfts = dft --staged
+	dlog = -c 'diff.external=DFT_BACKGROUND=\"$(cat \"${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/themes/current/appearance\" 2>/dev/null || echo dark)\" difft' log -p --ext-diff
+	dshow = -c 'diff.external=DFT_BACKGROUND=\"$(cat \"${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/themes/current/appearance\" 2>/dev/null || echo dark)\" difft' show --ext-diff
 
 [merge]
 	conflictStyle = zdiff3

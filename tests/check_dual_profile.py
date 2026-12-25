@@ -43,6 +43,7 @@ CLEAN_SOURCE_FILES = (
     ".chezmoiscripts/run_onchange_before_00-masked-dirs.sh.tmpl",
     ".chezmoiscripts/run_onchange_after_10-reconcile.sh.tmpl",
     ".chezmoitemplates/software-selection",
+    ".chezmoitemplates/theme-targets",
     "dot_bashrc",
     "dot_zshenv",
     "modify_dot_profile",
@@ -52,12 +53,20 @@ CLEAN_SOURCE_FILES = (
     "private_dot_config/dotfiles/env.sh",
     "private_dot_config/dotfiles/policy.json.tmpl",
     "private_dot_config/dotfiles/reconcile.json.tmpl",
-    "private_dot_config/fzf/current-theme.zsh.tmpl",
+    ".chezmoitemplates/starship-theme",
+    ".chezmoitemplates/fzf-theme-opts",
+    ".chezmoitemplates/tmux-theme-conf",
+    "private_dot_config/dotfiles/themes/catalog.json.tmpl",
+    *(
+        str(path.relative_to(ROOT))
+        for path in sorted((ROOT / "private_dot_config/dotfiles/themes/packs").glob("rose-pine*/**/*"))
+        if path.is_file()
+    ),
     "private_dot_config/git/config",
     "private_dot_config/git/ignore",
     "private_dot_config/mise/config.toml.tmpl",
     "private_dot_config/pixi/config.toml.tmpl",
-    "private_dot_config/starship.toml.tmpl",
+    "private_dot_config/starship/base.toml",
 )
 
 # Shared non-personal starter metadata reused from .chezmoidata/.
@@ -549,7 +558,9 @@ def _run_clean_sample(rust_app: str, real_chezmoi: str, archive: Path) -> None:
 
         dry_sync = _run([rust_app, "sync", "--dry-run", "--no-externals"], env=env, cwd=home)
         assert bashrc.read_text(encoding="utf-8") == seeded_content, dry_sync.stdout
-        assert not (home / ".config/starship.toml").exists()
+        themes = home / ".config/dotfiles/themes"
+        current = themes / "current"
+        assert not themes.exists()
         assert not sudo_log.exists(), "dry-run must never call sudo"
         assert _read_jsonl(tool_log) == [], _read_jsonl(tool_log)
         assert not (home / ".pixi/bin/mise").exists(), "mise must not exist before fresh pixi bootstrap"
@@ -565,13 +576,17 @@ def _run_clean_sample(rust_app: str, real_chezmoi: str, archive: Path) -> None:
         assert not (home / ".local/state/dotfiles/reconcile-state.json").exists()
         sums.write_text(valid)
         _run(apply, env=env, cwd=home)
+        assert current.readlink() == Path("packs/rose-pine"), "direct apply did not seed current"
+        catalog = json.loads((themes / "catalog.json").read_text())
+        assert set(catalog["targets"]) == {"starship", "fzf"}
+        assert set(catalog["themes"]) == {"rose-pine", "rose-pine-moon", "rose-pine-dawn"}
         assert not list(root.glob("dotfiles-bootstrap.*"))
         assert not (home / ".local/libexec/dotfiles/dotfiles-reconcile").exists()
         rust_app = str(home / ".local/share/mise/shims/dotfiles")
         _run([rust_app, "__runtime-check"], env=env, cwd=home)
         _run([rust_app, "sync", "--no-externals"], env=env, cwd=home)
         assert bashrc.read_text(encoding="utf-8") != seeded_content
-        assert (home / ".config/starship.toml").is_file()
+        assert (current / "starship.toml").is_file() and (current / "fzf.opts").is_file()
         assert (home / ".pixi/bin/mise").is_file(), "pixi global sync must bootstrap mise on a fresh host"
         assert not sudo_log.exists(), "rootless server sync must never call sudo"
 
@@ -656,13 +671,17 @@ def _run_clean_sample(rust_app: str, real_chezmoi: str, archive: Path) -> None:
         tool_log.write_text("", encoding="utf-8")
         host_svc_log.unlink(missing_ok=True)
 
-        dry_theme = _run([rust_app, "theme", "--dry-run", "--no-externals", "rose-pine-moon"], env=env, cwd=home).stdout
-        assert '+palette = "rose-pine-moon"' in dry_theme, dry_theme
-        assert 'theme = "rose-pine"' in cfg_file.read_text(encoding="utf-8")
+        seed = cfg_file.read_bytes()
+        dry_theme = _run([rust_app, "theme", "--dry-run", "rose-pine-moon"], env=env, cwd=home).stdout
+        assert "packs/rose-pine -> packs/rose-pine-moon" in dry_theme, dry_theme
+        assert cfg_file.read_bytes() == seed and current.readlink() == Path("packs/rose-pine")
 
-        _run([rust_app, "theme", "--no-externals", "rose-pine-moon"], env=env, cwd=home)
-        assert 'theme = "rose-pine-moon"' in cfg_file.read_text(encoding="utf-8")
-        assert 'palette = "rose-pine-moon"' in (home / ".config/starship.toml").read_text(encoding="utf-8")
+        _run([rust_app, "theme", "rose-pine-moon"], env=env, cwd=home)
+        assert cfg_file.read_bytes() == seed and current.readlink() == Path("packs/rose-pine-moon")
+        assert 'palette = "rose-pine-moon"' in (current / "starship.toml").read_text()
+        for tool in ("kitty", "tmux", "herdr", "zathura"):
+            assert not (home / ".config" / tool).exists(), tool
+        assert {p.name for p in current.iterdir()} == {"appearance", "metadata.json", "starship.toml", "fzf.opts"}
         assert json.loads(reconcile_cfg_path.read_text(encoding="utf-8"))["upgrade_catalog"] == catalog_before_theme
         theme_calls = [
             c
@@ -678,7 +697,10 @@ def _run_clean_sample(rust_app: str, real_chezmoi: str, archive: Path) -> None:
 
         # 8. Second unchanged sync must perform ZERO additional managed work (both log & ledger).
         tool_log.write_text("", encoding="utf-8")
+        inode = current.lstat().st_ino
         _run([rust_app, "sync", "--no-externals"], env=env, cwd=home)
+        assert current.lstat().st_ino == inode and current.readlink() == Path("packs/rose-pine-moon")
+        assert cfg_file.read_bytes() == seed
         second_calls = _read_jsonl(tool_log)
         mutating_calls = [
             c
@@ -765,6 +787,11 @@ def _run_existing_profile(rust_app: str, real_chezmoi: str, archive: Path) -> No
         assert (home / ".local/share/sheldon/plugins.lock").is_file(), "sheldon lock must converge on pass 1"
         assert (source / ".git/hooks/pre-commit").is_file(), "pre-commit hook must converge on pass 1"
         assert (home / ".config/herdr/plugins.json").is_file(), "herdr plugin must register on pass 1"
+        current = home / ".config/dotfiles/themes/current"
+        assert current.readlink() == Path("packs/rose-pine")
+        for rel, asset in (("btop/themes/current.theme", "btop.theme"), ("yazi/theme.toml", "yazi.toml")):
+            link = home / ".config" / rel
+            assert not link.readlink().is_absolute() and link.samefile(current / asset), link
 
         # 2. Verify baseline parity via `dotfiles doctor --json`.
         doc = json.loads(_run([rust_app, "doctor", "--json"], env=env, cwd=home).stdout)

@@ -3,6 +3,8 @@ git:
   # cycle between renderers with `|`
   diffRenderers:
     - type: extDiff
-      command: difft --color=always --context={{diffContext}}
+      command: >-
+        DFT_BACKGROUND="$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/themes/current/appearance" 2>/dev/null || echo dark)"
+        difft --color=always --context={{diffContext}}
     - type: rawGit
       name: default

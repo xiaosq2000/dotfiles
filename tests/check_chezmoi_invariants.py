@@ -22,6 +22,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from app_binary import find_app
+
 try:
     import tomllib
 except ModuleNotFoundError:
@@ -425,6 +427,7 @@ def main() -> int:
             ".chezmoi.toml.tmpl",
             ".chezmoiignore",
             ".chezmoitemplates/software-selection",
+            ".chezmoitemplates/theme-targets",
             ".chezmoidata/themes-rose-pine.toml",
             "dot_pixi/manifests/pixi-global.toml.tmpl",
             "private_dot_config/dotfiles/context.json.tmpl",
@@ -432,16 +435,17 @@ def main() -> int:
             "private_dot_config/dotfiles/reconcile.json.tmpl",
             "private_dot_config/mise/config.toml.tmpl",
             "private_dot_config/pixi/config.toml.tmpl",
-            "private_dot_config/starship.toml.tmpl",
+            "private_dot_config/starship/base.toml",
+            "private_dot_config/dotfiles/themes/catalog.json.tmpl",
+            ".chezmoitemplates/starship-theme",
+            ".chezmoitemplates/fzf-theme-opts",
+            ".chezmoitemplates/tmux-theme-conf",
         ):
             dst = min_root / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / rel, dst)
-        # Unreachable external proves --no-externals genuinely excludes externals offline.
-        (min_root / ".chezmoiexternal.toml").write_text(
-            '[".config/unreachable-theme"]\ntype = "file"\nurl = "http://127.0.0.1:1/unreachable"\n',
-            encoding="utf-8",
-        )
+        for pack in (ROOT / "private_dot_config/dotfiles/themes/packs").glob("rose-pine*"):
+            shutil.copytree(pack, min_root / pack.relative_to(ROOT))
         (min_root / ".chezmoidata/machines.toml").write_text(
             '[machines.lab-server]\ndescription = "Rootless lab server"\nbundles = ["core"]\nsudo = false\n',
             encoding="utf-8",
@@ -521,6 +525,12 @@ def main() -> int:
             env=min_env, text=True,
         ).splitlines()
         assert ".ssh/config" in min_ignore and ".config/mise/locks/**" in min_ignore, min_ignore
+        for directory in (".config/starship", ".config/btop/themes", ".config/yazi"):
+            assert directory in min_ignore and f"{directory}/**" in min_ignore, directory
+        min_themes = min_home / ".config/dotfiles/themes"
+        assert json.loads((min_themes / "catalog.json").read_text())["targets"] == {}
+        for pack in (min_themes / "packs").iterdir():
+            assert {path.name for path in pack.iterdir()} == {"appearance", "metadata.json"}, pack
         leftover_key.unlink()
 
         # Fail-closed checks: missing `bundles` key or missing `mise.dotfiles.version` without Cargo must fail.
@@ -542,22 +552,52 @@ def main() -> int:
             (min_root / bad_file).write_text(orig, encoding="utf-8")
             assert bad_res.returncode != 0, f"{bad_name} should fail closed"
 
-        mach_out = subprocess.check_output(
-            [str(ROOT / "app/runtime/machine")], env=min_env, text=True
-        )
-        assert "lab-server" in mach_out, mach_out
-        dry_theme = subprocess.check_output(
-            [str(ROOT / "app/runtime/theme"), "--dry-run", "--no-externals", "rose-pine-moon"],
-            env=min_env, text=True,
-        )
-        assert '+palette = "rose-pine-moon"' in dry_theme, dry_theme
-        assert 'theme = "rose-pine"' in min_cfg.read_text(encoding="utf-8")
-        subprocess.run(
-            [str(ROOT / "app/runtime/theme"), "--no-externals", "rose-pine-moon"],
-            env=min_env, check=True, stdout=subprocess.DEVNULL,
-        )
-        assert 'theme = "rose-pine-moon"' in min_cfg.read_text(encoding="utf-8")
-        assert 'palette = "rose-pine-moon"' in (min_home / ".config/starship.toml").read_text(encoding="utf-8")
+        machine_cmd = [ROOT / "app/runtime/machine"]
+        mach_out = subprocess.check_output(machine_cmd, env=min_env, text=True)
+        assert "lab-server" in mach_out and "rose-pine" in mach_out, mach_out
+        current = min_home / ".config/dotfiles/themes/current"
+        seed = min_cfg.read_bytes()
+        if os.environ.get("SKIP_RUST_APP") == "1":
+            # No Rust binary in the Chezmoi-only smoke image.
+            current.symlink_to("packs/rose-pine-moon")
+        else:
+            engine = find_app()
+            dry_theme = subprocess.check_output(
+                [engine, "theme", "--dry-run", "--no-externals", "rose-pine-moon"], env=min_env, text=True,
+            )
+            assert "(missing) -> packs/rose-pine-moon" in dry_theme, dry_theme
+            assert not current.is_symlink() and min_cfg.read_bytes() == seed
+            subprocess.run([engine, "theme", "rose-pine-moon"], env=min_env, check=True, stdout=subprocess.DEVNULL)
+            machine_cmd = [engine, "machine"]
+        assert current.readlink() == Path("packs/rose-pine-moon") and min_cfg.read_bytes() == seed
+        assert json.loads((current / "metadata.json").read_text())["slug"] == "rose-pine-moon"
+        assert "rose-pine-moon" in subprocess.check_output(machine_cmd, env=min_env, text=True)
+
+        # The Chezmoi hook seeds only on first use, never repairs or replaces.
+        hook = [sys.executable, "-B", RECONCILE, "--from-chezmoi", "--domain", "integrations"]
+        for link in ("packs/rose-pine-moon", "packs/dangling"):
+            current.unlink()
+            current.symlink_to(link)
+            subprocess.run(hook, env=min_env, check=True)
+            assert str(current.readlink()) == link
+        current.unlink()
+        catalog = current.parent / "catalog.json"
+        original = catalog.read_bytes()
+        catalog.write_text(json.dumps({**json.loads(original), "default_theme": "rose-pine-dawn"}))
+        (current.parent / "packs/unknown").mkdir()
+        current.symlink_to("packs/unknown")
+        assert "rose-pine-dawn" in subprocess.check_output(machine_cmd, env=min_env, text=True)
+        current.unlink()
+        (current.parent / "packs/alias").symlink_to("rose-pine")
+        for invalid in ("../packs/rose-pine", "alias", "missing"):
+            catalog.write_text(json.dumps({"default_theme": invalid}))
+            subprocess.run(hook, env=min_env, check=True)
+            assert not current.is_symlink()
+        catalog.write_bytes(original)
+        subprocess.run([*hook, "--dry-run"], env=min_env, check=True)
+        assert not current.is_symlink()
+        subprocess.run(hook, env=min_env, check=True)
+        assert current.readlink() == Path("packs/rose-pine")
 
         # 7. Negative .chezmoiignore tests:
         #    7a. Empty 0-byte key.txt (and directory at key.txt) keep encrypted targets ignored and apply cleanly.
@@ -587,7 +627,7 @@ def main() -> int:
                 real_cz, "--source", str(ROOT), "--destination", str(empty_key_home),
                 "--config", str(config), "--persistent-state", str(Path(tmp) / "empty-key.boltdb"),
                 "--no-tty", "--override-data", json.dumps({"machine": "laptop"}),
-                "apply", "--exclude", "externals", "--exclude", "scripts",
+                "apply", "--exclude", "externals,scripts",
             ],
             env={**env, "HOME": str(empty_key_home)}, check=True,
         )
@@ -636,7 +676,7 @@ def main() -> int:
                 real_cz, "--source", str(ROOT), "--destination", str(empty_key_home),
                 "--config", str(config), "--persistent-state", str(Path(tmp) / "sym-key.boltdb"),
                 "--no-tty", "--override-data", json.dumps({"machine": "laptop"}),
-                "apply", "--exclude", "externals", "--exclude", "scripts",
+                "apply", "--exclude", "externals,scripts",
             ],
             env={**env, "HOME": str(empty_key_home)}, check=True,
         )
@@ -683,7 +723,7 @@ def main() -> int:
                 real_cz, "--source", str(ROOT), "--destination", str(nonsec_home),
                 "--config", str(config), "--persistent-state", str(Path(tmp) / "nonsec.boltdb"),
                 "--no-tty", "--override-data", json.dumps({"machine": "vps"}),
-                "apply", "--exclude", "externals", "--exclude", "scripts",
+                "apply", "--exclude", "externals,scripts",
             ],
             env={**env, "HOME": str(nonsec_home)}, check=True,
         )
@@ -693,7 +733,6 @@ def main() -> int:
 
         #    7c. Keyless apply with a pre-existing file matching `.chezmoiremove` under
         #        `.agents/skills/machines/references/` must NOT delete it while keyless.
-        (min_root / ".chezmoiexternal.toml").unlink()
         (min_root / ".chezmoiremove").write_text(
             ".agents/skills/machines/references/vps-sg.md\n.removal-control\n", encoding="utf-8"
         )
@@ -708,7 +747,7 @@ def main() -> int:
                 real_cz, "--source", str(min_root), "--destination", str(keyless_rm_home),
                 "--config", str(config), "--persistent-state", str(Path(tmp) / "keyless-rm.boltdb"),
                 "--no-tty", "--override-data", json.dumps({"machine": "lab-server"}),
-                "apply", "--exclude", "externals", "--exclude", "scripts",
+                "apply", "--exclude", "externals,scripts",
             ],
             env={**env, "HOME": str(keyless_rm_home)}, check=True,
         )

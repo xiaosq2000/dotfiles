@@ -27,6 +27,11 @@ modify_templates = sorted(
     if ".git" not in path.parts
 )
 
+for script in sorted(ROOT.rglob("modify_*")):
+    if script.is_file() and script.suffix != ".tmpl" and ".git" not in script.parts:
+        subprocess.run(["sh", "-n", script], check=True)
+        subprocess.run(["shellcheck", "--severity=warning", script], check=True)
+
 with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
     home = Path(temporary)
     config = home / "chezmoi.toml"
@@ -91,13 +96,21 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
                 [shell, "-n"], input=entries[name]["contents"],
                 text=True, check=True,
             )
-        starship_cfg = tomllib.loads(entries[".config/starship.toml"]["contents"])
-        for removed in ("c", "golang", "nodejs", "rust", "time"):
-            assert removed not in starship_cfg, f"unexpected starship [{removed}] section"
-        assert "substitutions" not in starship_cfg.get("directory", {}), "unexpected directory.substitutions"
-        assert starship_cfg.get("pixi", {}).get("detect_files") == [], starship_cfg.get("pixi")
-        assert starship_cfg.get("python", {}).get("detect_files") == [], starship_cfg.get("python")
-        assert starship_cfg.get("python", {}).get("detect_extensions") == [], starship_cfg.get("python")
+        assert ".config/starship.toml" not in entries
+        catalog = json.loads(entries[".config/dotfiles/themes/catalog.json"]["contents"])
+        for slug in themes:
+            key = f".config/dotfiles/themes/packs/{slug}/starship.toml"
+            assert (key in entries) == ("starship" in catalog["targets"])
+            if key not in entries:
+                continue
+            starship_cfg = tomllib.loads(entries[key]["contents"])
+            assert starship_cfg["palette"] == slug
+            for removed in ("c", "golang", "nodejs", "rust", "time"):
+                assert removed not in starship_cfg, f"unexpected starship [{removed}] section"
+            assert "substitutions" not in starship_cfg.get("directory", {}), "unexpected directory.substitutions"
+            assert starship_cfg.get("pixi", {}).get("detect_files") == [], starship_cfg.get("pixi")
+            assert starship_cfg.get("python", {}).get("detect_files") == [], starship_cfg.get("python")
+            assert starship_cfg.get("python", {}).get("detect_extensions") == [], starship_cfg.get("python")
         context = json.loads(entries[".config/dotfiles/context.json"]["contents"])
         assert context["schema_version"] == 1 and context["machine"] == machine
         assert context["machines"] == machines and context["themes"] == themes

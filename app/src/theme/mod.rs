@@ -12,22 +12,20 @@ use catalog::{ThemeCatalog, load_catalog};
 use publish::{Options, apply_locked};
 use std::path::Path;
 
+const MISSING_CATALOG: &str = "theme catalog not deployed; run dotfiles sync first";
+
 fn locked_catalog(home: &Path) -> Result<(WriterGate, ThemeCatalog)> {
     let gate =
         try_lock()?.context("another sync, upgrade or theme change is running; retry shortly")?;
-    let cat = load_catalog(home)?.context("theme catalog disappeared; retry after sync")?;
+    let cat = load_catalog(home)?.context(MISSING_CATALOG)?;
     Ok((gate, cat))
 }
 
-/// None requests the legacy foreground action on a pre-catalog installation.
-pub fn apply_from_tui(slug: &str) -> Result<Option<String>> {
+pub fn apply_from_tui(slug: &str) -> Result<String> {
     let home = home_dir();
-    if load_catalog(&home)?.is_none() {
-        return Ok(None);
-    }
     let (gate, cat) = locked_catalog(&home)?;
     let report = apply_locked(&home, &cat, slug, Options::default(), &gate)?;
-    Ok(Some(report.summary()))
+    Ok(report.summary())
 }
 
 #[cfg(test)]

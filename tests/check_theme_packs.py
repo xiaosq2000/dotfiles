@@ -224,11 +224,18 @@ def check_source(source, home):
         }
     checked_packs = False
     for name, machine in machines.items():
-        args = ["--override-data", json.dumps({"machine": name}), "dump", "--exclude", "externals",
-                "--format", "json", str(home / DEST)]
-        output = subprocess.check_output(cmd + args, env=env, text=True)
+        profile = cmd + ["--override-data", json.dumps({"machine": name})]
+        output = subprocess.check_output(
+            profile + ["dump", "--exclude", "externals", "--format", "json", str(home / DEST)], env=env, text=True,
+        )
         entries = json.loads(output)
         targets = expected_targets(machine, bundles)
+        ignore = subprocess.check_output(
+            profile + ["execute-template", "--file", str(source / ".chezmoiignore")], env=env, text=True,
+        ).splitlines()
+        for tool, directory in (("starship", ".config/starship"), ("btop", ".config/btop/themes"), ("yazi", ".config/yazi")):
+            for pattern in (directory, f"{directory}/**"):
+                assert ignore.count(pattern) == (0 if tool in targets else 1), (name, pattern)
         check_contents = not checked_packs and targets.keys() == FILES.keys()
         if clean:
             assert not PERSONAL_NAME_RE.search(output)

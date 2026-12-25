@@ -1,14 +1,87 @@
-{{- $variant := get . "theme" | default "rose-pine" -}}
-{{- $theme := index .themes $variant -}}
-{{- $scheme := index .schemes $theme.scheme -}}
-return {
-	active = {
-		plugin = {{ $scheme.nvimName | quote }},
-		scheme = {{ $theme.nvim | quote }},
-	},
+local M = {
 	plugins = {
 {{- range .schemes }}
 		{ name = {{ .nvimName | quote }}, src = "https://github.com/{{ .nvimRepo }}" },
 {{- end }}
 	},
 }
+
+local root = (vim.env.XDG_CONFIG_HOME or (vim.env.HOME .. "/.config")) .. "/dotfiles/themes"
+local last_applied_scheme
+
+function M.read_active()
+	local file = io.open(root .. "/current/metadata.json", "r")
+	if file then
+		local raw = file:read("*a")
+		file:close()
+		local ok, data = pcall(vim.json.decode, raw)
+		local entry = ok and type(data) == "table" and data.nvim
+		if type(entry) == "table" and type(entry.scheme) == "string" and entry.scheme:match("^[%w_-]+$") then
+			for _, spec in ipairs(M.plugins) do
+				if spec.name == entry.plugin then
+					return { plugin = entry.plugin, scheme = entry.scheme }
+				end
+			end
+		end
+	end
+	return { plugin = "rose-pine", scheme = "rose-pine-main" }
+end
+
+M.active = M.read_active()
+
+function M.apply(force)
+	local next_theme = M.read_active()
+	if not force and last_applied_scheme then
+		-- Some plugins set colors_name to a different name than the requested variant.
+		if vim.g.colors_name ~= last_applied_scheme or next_theme.scheme == M.active.scheme then
+			return
+		end
+	end
+	if package.loaded[next_theme.plugin] and pcall(vim.cmd.colorscheme, next_theme.scheme) then
+		last_applied_scheme = vim.g.colors_name
+		M.active = next_theme
+	end
+end
+
+vim.api.nvim_create_user_command("ThemeReload", function()
+	M.apply(true)
+end, {})
+
+local watching = false
+function M.watch()
+	if watching then
+		return
+	end
+	local group = vim.api.nvim_create_augroup("DotfilesTheme", {})
+	local function refresh()
+		M.apply(false)
+	end
+	vim.api.nvim_create_autocmd("FocusGained", { group = group, callback = refresh })
+
+	-- Watch the parent: an atomic switch replaces the symlink inode.
+	local watcher = vim.uv.new_fs_event()
+	if not watcher then
+		return
+	end
+	local timer = vim.uv.new_timer()
+	if not timer then
+		watcher:close()
+		return
+	end
+	local function close()
+		watcher:close()
+		timer:close()
+	end
+	if not watcher:start(root, {}, function(err)
+		if not err and not timer:is_closing() then
+			timer:start(50, 0, vim.schedule_wrap(refresh))
+		end
+	end) then
+		close()
+		return
+	end
+	watching = true
+	vim.api.nvim_create_autocmd("VimLeavePre", { group = group, once = true, callback = close })
+end
+
+return M

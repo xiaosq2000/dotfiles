@@ -64,7 +64,7 @@ set -gw window-status-format " #I:#W "
 set -gw window-status-current-format " #I:#W "
 
 # Reload only colors and styles on theme changes.
-source-file -q "{{ .chezmoi.homeDir }}/.config/tmux/current-theme.conf"
+source-file -q "{{ .chezmoi.homeDir }}/.config/dotfiles/themes/current/tmux.conf"
 
 ################################################################################
 # Optional TPM plugins (Prefix + I to install; skipped cleanly when absent)

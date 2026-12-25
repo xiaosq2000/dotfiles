@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 APP_SRC = ROOT / "app/src"
 RUNTIME = ROOT / "app/runtime"
-RUNTIME_COMMANDS = {"dotfiles-reconcile", "dotfiles-fetch", "agent-jail", "alma-server-sandbox", "theme", "machine"}
+RUNTIME_COMMANDS = {"dotfiles-reconcile", "dotfiles-fetch", "agent-jail", "alma-server-sandbox", "machine"}
 SHARED_PYTHON = {".chezmoitemplates/agent-reconcile.py", "app/package_release.py", "app/release.py", "app/sync_themes.py"}
 
 # Directories at repo root that are not chezmoi target source trees.
@@ -255,7 +255,7 @@ def check_hermetic_chezmoi_templates(tracked: list[tuple[str, str]]) -> None:
     for _mode, rel in tracked:
         if (
             rel.endswith(".tmpl")
-            or rel in {".chezmoiignore", ".chezmoiexternal.toml"}
+            or rel == ".chezmoiignore"
             or rel.startswith(".chezmoitemplates/")
         ):
             candidates.add(rel)
@@ -862,7 +862,7 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
         for field in ("btop", "kitty", "kittyName", "nvim", "zathura", "herdr"):
             if not isinstance(t_spec.get(field), str) or not t_spec[field].strip():
                 fail(f"themes.{slug}: missing required string field {field!r}")
-        zathura_file = ROOT / "private_dot_config/zathura" / str(t_spec.get("zathura", ""))
+        zathura_file = ROOT / "private_dot_config/dotfiles/themes/packs" / slug / "zathura"
         if not zathura_file.is_file():
             fail(f"themes.{slug}: missing zathura theme file {zathura_file.relative_to(ROOT)}")
         elif re.search(r'^\s*set\s+recolor\s+"?true"?\b', zathura_file.read_text(encoding="utf-8"), re.MULTILINE):
@@ -876,12 +876,10 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
         if missing_fzf:
             fail(f"themes.{slug}.fzf missing keys: {sorted(missing_fzf)}")
 
-    # Ensure zathurarc.tmpl derives its theme from .theme rather than hard-coding a slug.
-    zathurarc = (ROOT / "private_dot_config/zathura/zathurarc.tmpl").read_text(encoding="utf-8")
-    for line in zathurarc.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("include ") and "{{" not in stripped:
-            fail(f"private_dot_config/zathura/zathurarc.tmpl hard-codes theme include: {stripped}")
+    zathurarc = (ROOT / "private_dot_config/zathura/zathurarc").read_text(encoding="utf-8")
+    settings = [line.strip() for line in zathurarc.splitlines() if line.strip().startswith(("include ", "set recolor"))]
+    if settings != ["include ../dotfiles/themes/current/zathura", "set recolor false", "set recolor-keephue true"]:
+        fail(f"unexpected Zathura theme or recolor settings: {settings}")
 
 
 def _parse_frontmatter(text: str) -> dict[str, str] | None:

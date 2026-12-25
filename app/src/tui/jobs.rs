@@ -48,7 +48,7 @@ pub(super) enum Update {
     Theme {
         generation: u64,
         slug: String,
-        result: anyhow::Result<Option<String>>,
+        result: anyhow::Result<String>,
     },
     Hardware {
         report: Box<HostReport>,
@@ -159,16 +159,10 @@ impl Jobs {
                     return;
                 }
                 match result {
-                    Ok(Some(summary)) => {
+                    Ok(summary) => {
                         app.status_msg = Some(summary);
                         app.activate_theme(slug);
                     }
-                    Ok(None) if !app.should_quit => app.queue_runtime(
-                        format!("theme {slug}"),
-                        vec!["theme".into(), slug],
-                        super::app::PauseMode::Never,
-                    ),
-                    Ok(None) => (),
                     Err(err) => app.status_msg = Some(format!("Theme change failed: {err}")),
                 }
             }
@@ -460,7 +454,7 @@ mod tests {
         let reply = |slug: &str| Update::Theme {
             generation,
             slug: slug.into(),
-            result: Ok(Some("done".into())),
+            result: Ok("done".into()),
         };
         assert!(tx.send(reply("first")).is_ok());
         jobs.poll(&mut app);

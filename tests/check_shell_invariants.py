@@ -191,6 +191,19 @@ def check_zshrc_invariants() -> None:
     for m in matchers:
         assert "r:|=*" not in m and "l:|=*" not in m, f"anchored completion matcher breaks kitty completion: {m}"
 
+    config = "${XDG_CONFIG_HOME:-$HOME/.config}"
+    current = f"{config}/dotfiles/themes/current"
+    for rc in (text, (ROOT / "dot_bashrc").read_text()):
+        for variable, path in {
+            "STARSHIP_CONFIG": f"{current}/starship.toml",
+            "FZF_DEFAULT_OPTS_FILE": f"{current}/fzf.opts",
+            "LG_CONFIG_FILE": f"{config}/lazygit/config.yml,{current}/lazygit.yml",
+            "EZA_CONFIG_DIR": f"{current}/eza",
+        }.items():
+            assert f'export {variable}="{path}"' in rc, variable
+        assert "current-theme.zsh" not in rc
+    assert 'alias starshipconfig="chezmoi edit ~/.config/starship/base.toml"' in text
+
     # Let the active theme set fzf-tab foreground colors.
     fzf_flags = re.findall(r"^\s*zstyle\s+':fzf-tab:\*'\s+fzf-flags\s+(.+)", text, re.MULTILINE)
     assert fzf_flags, "fzf-tab fzf-flags missing from dot_zshrc"

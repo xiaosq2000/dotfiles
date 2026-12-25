@@ -4,6 +4,52 @@ vim.opt.rtp:prepend(vim.fn.getcwd() .. "/private_dot_config/nvim")
 local root = vim.fn.stdpath("data") .. "/site/pack/core/opt/"
 assert(root:find("dotfiles-nvim-", 1, true) and not vim.uv.fs_stat(root))
 
+local function check_theme()
+	local config = vim.env.XDG_CONFIG_HOME
+	local themes = config .. "/dotfiles/themes/"
+	vim.fn.mkdir(themes, "p")
+	local rendered = vim.system({
+		"chezmoi", "--source", vim.fn.getcwd(), "--destination", config,
+		"--config", config .. "/chezmoi.toml", "execute-template", "--file",
+		"private_dot_config/nvim/lua/config/theme.lua.tmpl",
+	}, { env = { HOME = config }, text = true }):wait()
+	assert(rendered.code == 0, rendered.stderr)
+	local theme = assert(loadstring(rendered.stdout))()
+	assert(theme.active.scheme == "rose-pine-main" and theme.active.plugin == "rose-pine")
+	assert(vim.fn.exists(":ThemeReload") == 2)
+	local function switch(slug, scheme)
+		local pack = "packs/" .. slug
+		vim.fn.mkdir(themes .. pack, "p")
+		local metadata = { nvim = { plugin = "rose-pine", scheme = scheme } }
+		vim.fn.writefile({ vim.json.encode(metadata) }, themes .. pack .. "/metadata.json")
+		assert(vim.uv.fs_symlink(pack, themes .. ".new"))
+		assert(vim.uv.fs_rename(themes .. ".new", themes .. "current"))
+	end
+	-- Use bundled schemes so the real :colorscheme command runs offline.
+	switch("one", "desert")
+	assert(theme.read_active().scheme == "desert")
+	theme.apply(false)
+	assert(vim.g.colors_name ~= "desert")
+	package.loaded["rose-pine"] = {}
+	theme.apply(false)
+	assert(vim.g.colors_name == "desert")
+	switch("two", "slate")
+	theme.apply(false)
+	assert(vim.g.colors_name == "slate")
+	vim.cmd.colorscheme("default")
+	switch("one", "desert")
+	theme.apply(false)
+	assert(vim.g.colors_name == "default")
+	vim.cmd.ThemeReload()
+	assert(vim.g.colors_name == "desert")
+	-- Explicitly exercise the interactive watcher in this isolated process.
+	theme.watch()
+	switch("two", "slate")
+	assert(vim.wait(1500, function() return vim.g.colors_name == "slate" end))
+	vim.cmd.colorscheme("default")
+	package.loaded["rose-pine"] = nil
+end
+
 local function check_native_install()
 	local base = vim.fn.stdpath("data")
 	local repo = base .. "/fixture.git"
@@ -37,6 +83,7 @@ local function check_native_install()
 	vim.fn.writefile({ "stale" }, partial .. "/.git/sentinel")
 	package.loaded["config.theme"] = {
 		active = { plugin = "unused" },
+		apply = function() end,
 		plugins = {
 			{ name = "fresh", src = "file://" .. repo },
 			{ name = "partial", src = "file://" .. repo },
@@ -105,6 +152,7 @@ local function check_pack()
 	end
 	package.loaded["config.theme"] = {
 		active = { plugin = "rose-pine", scheme = "default" },
+		apply = function() end,
 		plugins = { { name = "rose-pine" }, { name = "catppuccin" } },
 	}
 	local blink
@@ -410,6 +458,7 @@ end
 vim.defer_fn(function()
 	vim.cmd("cquit")
 end, 6000)
+check_theme()
 check_native_install()
 check_pack()
 check_codespell()

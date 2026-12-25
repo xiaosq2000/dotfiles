@@ -121,12 +121,6 @@ fn pick(home: &Path, cat: &ThemeCatalog, opts: Options) -> Result<Option<String>
 
 pub fn cmd_theme(args: &[String]) -> Result<i32> {
     let home = home_dir();
-    let Some(cat) = load_catalog(&home)? else {
-        if args.iter().any(|s| s == "--ensure") {
-            return Ok(0);
-        }
-        return crate::cli::commands::exec_helper("theme", args);
-    };
     let mut parsed = match Args::try_parse_from(
         std::iter::once("dotfiles theme").chain(args.iter().map(String::as_str)),
     ) {
@@ -135,6 +129,12 @@ pub fn cmd_theme(args: &[String]) -> Result<i32> {
             err.print()?;
             return Ok(err.exit_code());
         }
+    };
+    let Some(cat) = load_catalog(&home)? else {
+        if parsed.ensure {
+            return Ok(0);
+        }
+        bail!(super::MISSING_CATALOG);
     };
     let preference = parsed.desktop_sync.as_deref().map(|s| s == "on");
     let opts = Options {

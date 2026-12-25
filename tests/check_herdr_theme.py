@@ -17,8 +17,9 @@ try:
 except ModuleNotFoundError:
     import tomli as tomllib
 
+from app_binary import find_app
+
 ROOT = Path(__file__).resolve().parents[1]
-THEME = ROOT / "app/runtime/theme"
 RECONCILE = ROOT / "app/runtime/dotfiles-reconcile"
 MAPPING = {
     "rose-pine": "rose-pine",
@@ -95,14 +96,15 @@ with tempfile.TemporaryDirectory(prefix="herdr-theme-") as temporary:
     command = ["chezmoi", "--source", str(ROOT), "--destination", str(home),
                "--config", str(config), "--persistent-state", str(base / "state.boltdb")]
 
-    for variant, palette in MAPPING.items():
+    static_theme = None
+    for variant in MAPPING:
         config.write_text(f'[data]\nmachine = "workstation"\ntheme = "{variant}"\n')
         target.write_text(FIXTURE)
         subprocess.run(command + ["apply", "--exclude", "scripts", "--force", str(target)], check=True)
         first = target.read_text()
         assert "# User comment directly above [keys] must survive theme replacement." in first, variant
         settings = tomllib.loads(first)
-        assert settings["theme"] == {"name": palette, "auto_switch": False}, variant
+        assert settings["theme"] == BEFORE["theme"] and first.startswith(FIXTURE.split("[keys]")[0]), variant
         assert {k: v for k, v in settings.items() if k not in ("theme", "keys")} == OTHER_TOP_LEVEL, variant
         keys = settings["keys"]
         assert keys["prefix"] == "ctrl+a", variant
@@ -127,25 +129,20 @@ with tempfile.TemporaryDirectory(prefix="herdr-theme-") as temporary:
         subprocess.run(command + ["apply", "--exclude", "scripts", str(target)], check=True)
         assert target.read_text() == first, variant
 
-        # Local validation uses the real binary without contacting any server.
-        if herdr_check_bin:
-            subprocess.run([herdr_check_bin, "config", "check"], check=True,
-                           env={**os.environ, "HERDR_CONFIG_PATH": str(target)}, capture_output=True)
-
         theme = subprocess.check_output(
             command + ["execute-template", "--file", str(ROOT / "private_dot_config/nvim/lua/config/theme.lua.tmpl")],
             text=True,
         )
-        plugin = "catppuccin" if variant.startswith("catppuccin-") else "rose-pine"
-        scheme = "rose-pine-main" if variant == "rose-pine" else variant
-        assert f'plugin = "{plugin}"' in theme and f'scheme = "{scheme}"' in theme, theme
+        assert "current/metadata.json" in theme and "vim.json.decode" in theme
+        if static_theme is None:
+            static_theme = theme
+        assert theme == static_theme, variant
         assert [line.strip() for line in theme.splitlines() if "src =" in line] == [
             '{ name = "catppuccin", src = "https://github.com/catppuccin/nvim" },',
             '{ name = "rose-pine", src = "https://github.com/rose-pine/neovim" },',
         ], theme
 
-    script = subprocess.check_output(command + ["execute-template", "--file",
-        str(ROOT / "private_dot_config/herdr/modify_config.toml.tmpl")], text=True)
+    script = (ROOT / "private_dot_config/herdr/modify_config.toml").read_text()
 
     # Exotic valid TOML forms must merge cleanly rather than silently reverting.
     exotic_cases = [
@@ -163,7 +160,7 @@ with tempfile.TemporaryDirectory(prefix="herdr-theme-") as temporary:
         result = subprocess.run(["sh", "-c", script], input=raw, text=True, capture_output=True, check=True)
         assert "unchanged" not in result.stderr, (raw, result.stderr)
         parsed = tomllib.loads(result.stdout)
-        assert parsed["theme"] == {"name": "catppuccin-latte", "auto_switch": False}, raw
+        assert parsed.get("theme") == tomllib.loads(raw).get("theme"), raw
         if want_prefix:
             assert parsed["keys"]["prefix"] == want_prefix, (raw, parsed["keys"])
         for key_name, key_val in EXPECTED_MANAGED_KEYS.items():
@@ -288,119 +285,62 @@ command = "echo custom-global-up"
     # Exercise theme reload without contacting a user's running Herdr server.
     stubs = base / "bin"
     stubs.mkdir()
-    (stubs / "chezmoi").write_text('''#!/bin/sh
-while [ "$1" = "--config" ] || [ "$1" = "--config-format" ]; do
-    shift 2
-done
-case "$1" in
-execute-template) echo 'rose-pine catppuccin-mocha' ;;
-apply)
-    echo apply >> "$THEME_TEST_LOG"
-    if [ -n "${THEME_TEST_ENV_LOG:-}" ]; then
-        printf 'DOTFILES_NO_EXTERNALS=%s ARGS=%s\n' "${DOTFILES_NO_EXTERNALS:-}" "$*" >> "$THEME_TEST_ENV_LOG"
-    fi
-    ;;
-diff) echo diff >> "$THEME_TEST_LOG" ;;
-*) exit 1 ;;
-esac
-''')
-    (stubs / "herdr").write_text('''#!/bin/sh
-test "$*" = "server reload-config" || exit 2
-echo reload >> "$THEME_TEST_LOG"
-exit "${THEME_TEST_RELOAD_STATUS:-0}"
-''')
-    (stubs / "kitten").write_text('''#!/bin/sh
-printf 'kitten:%s\\n' "$*" >> "$THEME_TEST_LOG"
-exit 0
-''')
-    for stub in stubs.iterdir():
+    for name in ("kitten", "tmux", "herdr"):
+        stub = stubs / name
+        stub.write_text('#!/bin/sh\necho "${0##*/}:$*" >> "$THEME_TEST_LOG"\n'
+                        'if [ "$1" = server ]; then exit "${HERDR_STATUS:-0}"; fi\n')
         stub.chmod(0o755)
     log = base / "theme.log"
-    environment = {**os.environ, "HOME": str(home), "CHEZMOI_CONFIG_FILE": str(config),
-                   "PATH": str(stubs) + os.pathsep + os.environ["PATH"], "THEME_TEST_LOG": str(log)}
-    environment.pop("KITTY_WINDOW_ID", None)
-    environment.pop("KITTY_LISTEN_ON", None)
-    environment.pop("SSH_CONNECTION", None)
-    environment.pop("SSH_TTY", None)
-    for status in ("0", "1"):
-        config.write_text('[data]\ntheme = "rose-pine"\n')
+    environment = {"HOME": str(home), "XDG_RUNTIME_DIR": str(base), "PATH": str(stubs),
+                   "CHEZMOI_CONFIG_FILE": str(config), "THEME_TEST_LOG": str(log)}
+    seed = '[data]\nmachine = "workstation"\ntheme = "rose-pine"\n'
+    config.write_text(seed)
+    root = home / ".config/dotfiles/themes"
+    root.parent.mkdir(exist_ok=True)
+    current = root / "current"
+    subprocess.run(command + ["apply", "--exclude", "externals,scripts", str(root)], check=True)
+
+    def check_theme_reload(listener):
+        theme_cmd = [find_app(), "theme"]
+        address = f"unix:{base}/kitty-live.sock"
+        listener.bind(address.removeprefix("unix:"))
+        listener.listen(1)
+        (base / "dotfiles-kitty-socket").write_text(address + "\n")
+        subprocess.run([*theme_cmd, "--dry-run", "rose-pine"], env=environment, capture_output=True, check=True)
+        assert not log.exists() and not current.is_symlink() and target.read_text() == first
+        for variant, palette in MAPPING.items():
+            log.write_text("")
+            result = subprocess.check_output([*theme_cmd, variant], env=environment, text=True)
+            assert current.readlink() == Path("packs") / variant and config.read_text() == seed
+            updated = target.read_text()
+            parsed = tomllib.loads(updated)
+            block = tomllib.loads((current / "herdr-theme.toml").read_text())["theme"]
+            assert parsed["theme"] == block and block["name"] == palette
+            assert block["custom"]["panel_bg"] == "reset"
+            assert "# User comment directly above [keys]" in updated
+            assert {**parsed, "theme": BEFORE["theme"]} == settings
+            assert "herdr reloaded" in result and "kitty reloaded" in result and "tmux reloaded" in result, result
+            lines = log.read_text().splitlines()
+            assert "herdr:server reload-config" in lines
+            assert f"tmux:source-file {current}/tmux.conf" in lines
+            assert f"kitten:@ --to {address} set-colors --all --configured {current}/kitty.conf" in lines
+            if herdr_check_bin:
+                subprocess.run([herdr_check_bin, "config", "check"], check=True,
+                               env={"HOME": str(home), "HERDR_CONFIG_PATH": str(target)}, capture_output=True)
+            subprocess.run(command + ["apply", "--exclude", "scripts", str(target)], check=True)
+            assert target.read_text() == updated
+
+        # SSH wins over inherited Kitty variables; a failed reload is nonfatal.
         log.write_text("")
-        result = subprocess.run(["bash", str(THEME), "catppuccin-mocha"],
-                                env={**environment, "THEME_TEST_RELOAD_STATUS": status},
-                                text=True, capture_output=True, check=True)
-        assert log.read_text().splitlines() == ["apply", "reload"]
-        assert ("reloaded herdr" in result.stdout) == (status == "0")
+        result = subprocess.check_output([*theme_cmd, "--no-externals", "rose-pine"], text=True, env={
+            **environment, "SSH_CONNECTION": "127.0.0.1 1 127.0.0.1 22", "KITTY_WINDOW_ID": "1", "HERDR_STATUS": "1",
+        })
+        assert "kitten:" not in log.read_text() and "herdr failed" in result, result
 
-    # Running `dotfiles theme` inside Herdr (KITTY_WINDOW_ID unset) must still
-    # live-reload Kitty via the local socket pointer file, but never over SSH.
-    kitty_theme_file = home / ".config/kitty/current-theme.conf"
-    kitty_theme_file.parent.mkdir(parents=True, exist_ok=True)
-    kitty_theme_file.write_text("background #1e1e2e\n", encoding="utf-8")
-    fake_runtime = base / "xdg-runtime"
-    fake_runtime.mkdir()
-    live_kitty_sock_path = fake_runtime / "kitty-live.sock"
-    live_kitty_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    live_kitty_srv.bind(str(live_kitty_sock_path))
-    live_kitty_srv.listen(1)
-    try:
-        (fake_runtime / "dotfiles-kitty-socket").write_text(f"unix:{live_kitty_sock_path}\n", encoding="utf-8")
-        config.write_text('[data]\ntheme = "rose-pine"\n')
-        log.write_text("")
-        res_kitty = subprocess.run(
-            ["bash", str(THEME), "catppuccin-mocha"],
-            env={**environment, "XDG_RUNTIME_DIR": str(fake_runtime), "THEME_TEST_RELOAD_STATUS": "0"},
-            text=True, capture_output=True, check=True,
-        )
-        lines_kitty = log.read_text().splitlines()
-        assert f"kitten:@ --to unix:{live_kitty_sock_path} set-colors --all --configured {kitty_theme_file}" in lines_kitty, lines_kitty
-        assert "reloaded kitty" in res_kitty.stdout, res_kitty.stdout
-
-        # Over SSH without KITTY_WINDOW_ID, never probe local Kitty sockets.
-        config.write_text('[data]\ntheme = "rose-pine"\n')
-        log.write_text("")
-        res_ssh = subprocess.run(
-            ["bash", str(THEME), "catppuccin-mocha"],
-            env={
-                **environment,
-                "XDG_RUNTIME_DIR": str(fake_runtime),
-                "SSH_CONNECTION": "127.0.0.1 1 127.0.0.1 22",
-                "THEME_TEST_RELOAD_STATUS": "0",
-            },
-            text=True, capture_output=True, check=True,
-        )
-        assert not any(line.startswith("kitten:") for line in log.read_text().splitlines()), log.read_text()
-        assert "reloaded kitty" not in res_ssh.stdout, res_ssh.stdout
-    finally:
-        live_kitty_srv.close()
-        live_kitty_sock_path.unlink(missing_ok=True)
-    kitty_theme_file.unlink()
-
-    config.write_text('[data]\ntheme = "rose-pine"\n')
-    log.write_text("")
-    subprocess.run(["bash", str(THEME), "--dry-run", "catppuccin-mocha"],
-                   env=environment, text=True, capture_output=True, check=True)
-    assert log.read_text().splitlines() == ["diff"]
-    assert tomllib.loads(config.read_text())["data"]["theme"] == "rose-pine"
-
-    # Verify `theme --no-externals` exports DOTFILES_NO_EXTERNALS=1 for `chezmoi apply`,
-    # whereas normal `theme` leaves DOTFILES_NO_EXTERNALS unset.
-    env_log = base / "theme-env.log"
-    theme_env_check = {**environment, "THEME_TEST_ENV_LOG": str(env_log)}
-    theme_env_check.pop("DOTFILES_NO_EXTERNALS", None)
-    config.write_text('[data]\ntheme = "rose-pine"\n')
-    subprocess.run(
-        ["bash", str(THEME), "catppuccin-mocha"],
-        env=theme_env_check, text=True, capture_output=True, check=True,
-    )
-    config.write_text('[data]\ntheme = "rose-pine"\n')
-    subprocess.run(
-        ["bash", str(THEME), "--no-externals", "catppuccin-mocha"],
-        env=theme_env_check, text=True, capture_output=True, check=True,
-    )
-    assert env_log.read_text(encoding="utf-8").splitlines() == [
-        "DOTFILES_NO_EXTERNALS= ARGS=apply",
-        "DOTFILES_NO_EXTERNALS=1 ARGS=apply --exclude externals",
-    ], env_log.read_text(encoding="utf-8")
+    # CI also exercises the consumer configs in a Chezmoi-only smoke image.
+    if os.environ.get("SKIP_RUST_APP") != "1":
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            check_theme_reload(listener)
 
     # Exercise herdr-nav-plugin/executable_nav.sh and herdr-scrollback-pager offline.
     helper_stubs = base / "helper-bin"
@@ -1345,6 +1285,7 @@ assert(type(nav.setup) == "function")
     kitty_lines = [" ".join(line.split()) for line in kitty_conf.splitlines() if line.strip()]
     for setting in (
         "auto_reload_config -1",
+        "include ../dotfiles/themes/current/kitty.conf",
         "draw_minimal_borders yes",
         "window_border_width 0.5pt",
         "window_padding_width 4",
@@ -1377,7 +1318,8 @@ assert(type(nav.setup) == "function")
     # Sourcing a new tmux theme must not override the status bar layout.
     tmux_dir = ROOT / "private_dot_config/tmux"
     tmux_conf = (tmux_dir / "tmux.conf.tmpl").read_text(encoding="utf-8").strip().splitlines()
-    tmux_theme = (tmux_dir / "current-theme.conf.tmpl").read_text(encoding="utf-8")
+    assert 'source-file -q "{{ .chezmoi.homeDir }}/.config/dotfiles/themes/current/tmux.conf"' in tmux_conf
+    tmux_theme = (ROOT / ".chezmoitemplates/tmux-theme-conf").read_text(encoding="utf-8")
     theme_options = {line.split()[2] for line in tmux_theme.splitlines() if line.startswith("set ")}
     for setting in (
         "set -g status on",
@@ -1396,7 +1338,7 @@ assert(type(nav.setup) == "function")
 
     # Both plugin setups must run before applying the selected colorscheme.
     pack = (ROOT / "private_dot_config/nvim/lua/config/pack.lua").read_text(encoding="utf-8")
-    setup = pack[:pack.index("vim.cmd.colorscheme(")]
+    setup = pack[:pack.index("theme.apply(false)")]
     catppuccin = setup.split('require("catppuccin").setup({', 1)[1].split("})", 1)[0]
     assert "term_colors = true" in catppuccin and "auto_integrations = false" in catppuccin
     integrations = catppuccin.split("integrations = {", 1)[1]
