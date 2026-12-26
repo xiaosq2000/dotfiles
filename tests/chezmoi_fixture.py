@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def copy_source(source: Path) -> None:
     # Include local edits and new files, but not .git or ignored build artifacts.
     names = subprocess.check_output(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        ["git", "-c", f"safe.directory={ROOT}", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
         cwd=ROOT, env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
     )
     for name in os.fsdecode(names).removesuffix("\0").split("\0"):
