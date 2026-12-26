@@ -1,9 +1,11 @@
 //! Shared paths, tool lookup and chezmoi data access. No domain probes.
-use crate::model::ChezmoiData;
+use crate::model::{ChezmoiData, MachineSpec, VpnProfileSpec, WireguardDefaults};
 use crate::process::run_probe;
 use anyhow::{Context as _, Result, ensure};
+use std::collections::BTreeMap;
 use std::ffi::CStr;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
@@ -258,6 +260,52 @@ pub fn load_chezmoi_data() -> Result<ChezmoiData, String> {
     serde_json::from_str::<ChezmoiData>(&out).map_err(|e| format!("invalid chezmoi data: {e}"))
 }
 
+/// Only a missing directory entry counts as absent, never a dangling symlink.
+pub fn read_config_file(path: &Path, forbidden_mode: u32) -> Result<Option<Vec<u8>>> {
+    const LIMIT: u64 = 1024 * 1024;
+    let before = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(before.is_file(), "expected a regular file");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    // SAFETY: getuid takes no arguments.
+    let uid = unsafe { libc::getuid() };
+    ensure!(
+        meta.is_file()
+            && (meta.dev(), meta.ino()) == (before.dev(), before.ino())
+            && meta.uid() == uid
+            && meta.mode() & 0o400 != 0
+            && meta.mode() & forbidden_mode == 0,
+        "unsafe file type, owner or permissions"
+    );
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= LIMIT, "file exceeds 1 MiB");
+    Ok(Some(bytes))
+}
+
+#[derive(serde::Deserialize)]
+struct Fleet {
+    schema_version: u32,
+    machine: String,
+    machines: BTreeMap<String, MachineSpec>,
+    vpns: BTreeMap<String, VpnProfileSpec>,
+    wireguard: WireguardDefaults,
+}
+
+fn read_fleet(path: &Path, machine: &str) -> Option<Fleet> {
+    let bytes = read_config_file(path, 0o077).ok()??;
+    let fleet: Fleet = serde_json::from_slice(&bytes).ok()?;
+    (fleet.schema_version == 1 && fleet.machine == machine && fleet.machines.contains_key(machine))
+        .then_some(fleet)
+}
+
 #[derive(serde::Deserialize)]
 struct Context {
     schema_version: u32,
@@ -302,9 +350,17 @@ pub fn project_themes(home: &Path, data: &mut ChezmoiData) {
 // Only readers of the deployed configuration use the cache. Doctor, sync and
 // source editing commands must see undeployed changes via chezmoi data.
 pub fn deployed_context(home: &Path) -> (Option<String>, ChezmoiData) {
-    let path = xdg_config_home(home).join("dotfiles/context.json");
-    let (source, mut data) = if let Some(ctx) = read_context(&path) {
+    let dir = xdg_config_home(home).join("dotfiles");
+    let in_jail = env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1");
+    let (source, mut data) = if let Some(mut ctx) = read_context(&dir.join("context.json")) {
+        if !in_jail && let Some(fleet) = read_fleet(&dir.join("fleet.json"), &ctx.data.machine) {
+            ctx.data.machines = fleet.machines;
+            ctx.data.vpns = fleet.vpns;
+            ctx.data.wireguard = fleet.wireguard;
+        }
         (Some(ctx.source_dir), ctx.data)
+    } else if in_jail {
+        (None, ChezmoiData::default())
     } else {
         let source = xdg_data_home(home).join("chezmoi");
         (
@@ -334,7 +390,7 @@ pub fn active_machine_name_with_override(
 }
 
 /// Honor the explicit host override used by service commands and provisioning.
-pub fn current_machine() -> (String, Option<crate::model::MachineSpec>) {
+pub fn current_machine() -> (String, Option<MachineSpec>) {
     let (_, mut data) = deployed_context(&home_dir());
     let machine = active_machine_name(&data);
     let spec = data.machines.remove(&machine);

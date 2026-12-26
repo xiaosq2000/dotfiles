@@ -17,12 +17,16 @@ protected_source_dirs = [
 home_path_exceptions = [
     "private_dot_config/btop/modify_btop.conf",
 ]
-# Top-level ~/.config entries deployed by chezmoi that are intentionally NOT
+# ~/.config entries deployed by chezmoi that are intentionally NOT
 # exposed inside agent-jail (host GUI/desktop, systemd, or mux-control configs).
 # Every tracked private_dot_config/* target must be classified here or in
 # home_ro_dirs / home_ro_files / masked_dirs / masked_files.
 unexposed_config_dirs = [
     ".config/autostart",
+    ".config/dotfiles/downloads.json",
+    ".config/dotfiles/mosh-pixi-hosts",
+    ".config/dotfiles/reconcile.json",
+    ".config/dotfiles/zotero-user.js",
     ".config/environment.d",
     ".config/fcitx5",
     ".config/herdr",
@@ -43,11 +47,14 @@ ssh_public_names = [
 ]
 ssh_public_dirs = ["config.d"]
 # Protected secret directories masked by alma-server-sandbox and re-masked by
-# agent-jail whenever a parent directory (e.g. .cache or .config/dotfiles) is
+# agent-jail whenever a parent directory (e.g. .cache) is
 # allowlisted. Everything else under $HOME is already denied by default in
 # agent-jail's $HOME allowlist.
 masked_dirs = [
     ".secrets",
+    ".config/dotfiles/wireguard",
+    ".local/share/dotfiles/personal",
+    ".local/share/dotfiles-private",
     ".config/rbw",
     ".cache/rbw",
     ".local/share/rbw",
@@ -56,6 +63,10 @@ masked_dirs = [
 ]
 masked_files = [
     ".config/chezmoi/key.txt",
+    ".config/chezmoi/chezmoi.toml",
+    ".config/chezmoi/personal.key",
+    ".config/dotfiles/fleet.json",
+    ".config/dotfiles/local.toml",
     ".aws/credentials",
     ".netrc",
     ".git-credentials",
@@ -103,7 +114,7 @@ home_ro_dirs = [
     ".cargo/bin",
     ".rustup",
     ".config/btop",
-    ".config/dotfiles",
+    ".config/dotfiles/themes",
     ".config/fzf",
     ".config/git",
     ".config/lazygit",
@@ -128,7 +139,9 @@ home_ro_files = [
     ".latexmkrc",
     ".dircolors",
     ".config/starship.toml",
-    ".config/chezmoi/chezmoi.toml",
+    ".config/dotfiles/env.sh",
+    ".config/dotfiles/context.json",
+    ".config/dotfiles/policy.json",
 ]
 # Always writable caches/stores (host PATH bin dirs and shell startup caches
 # stay RO/hidden; nested secrets like .cache/rbw and .cache/huggingface/*tokens*

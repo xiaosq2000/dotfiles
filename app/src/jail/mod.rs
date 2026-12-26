@@ -322,7 +322,7 @@ fn launch(args: Args) -> Result<i32> {
         Some(path) => path,
         None => std::env::current_dir()?,
     };
-    let policy = policy::load_policy(args.policy.as_deref(), &env);
+    let policy = policy::load_policy(args.policy.as_deref(), &env)?;
     let setting = |on: bool, off: bool, key: &str, saved: bool| {
         if on || off || args.strict {
             return on;

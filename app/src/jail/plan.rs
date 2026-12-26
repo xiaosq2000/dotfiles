@@ -382,8 +382,8 @@ pub fn collect_plan(
         blocked_tcp_ports: jail.blocked_tcp_ports.clone(),
         ..Default::default()
     };
+    let secrets = protected_secret_roots(&home, policy, plan.runtime_dir.as_deref());
     if !extra_ro.is_empty() {
-        let secrets = protected_secret_roots(&home, policy, plan.runtime_dir.as_deref());
         for raw in extra_ro {
             let path = resolve(&expand_home(raw, &home))?;
             validate_ro_target(&path, "--ro", &home, &secrets)?;
@@ -407,8 +407,13 @@ pub fn collect_plan(
             .map(under_home)
             .filter(|p| p.is_dir()),
     );
-    plan.ro_files
-        .extend(jail.home_ro_files.iter().map(under_home).filter(non_dir));
+    for path in jail.home_ro_files.iter().map(under_home) {
+        validate_ro_target(&path, "home_ro_files", &home, &secrets)?;
+        if path.is_file() {
+            validate_ro_target(&resolve(&path)?, "home_ro_files", &home, &secrets)?;
+            plan.ro_files.push(path);
+        }
+    }
     if gh_agent_active {
         plan.ro_dirs.push(plan.gh_agent_dir.clone());
     }
@@ -458,6 +463,20 @@ pub fn collect_plan(
                 !cfg.is_some_and(|c| c.own_auth_files.iter().any(|rel| home.join(rel) == *p))
             }),
     );
+    // A bind of a descendant (or an alias) would escape masks on its parent.
+    for path in plan
+        .ro_dirs
+        .iter()
+        .chain(&plan.rw_dirs)
+        .chain(&plan.rw_files)
+    {
+        let target = resolve(path)?;
+        ensure!(
+            !secrets.iter().any(|root| target.starts_with(root)),
+            "bind overlaps protected path: {}",
+            path.display()
+        );
+    }
     plan.add_ssh(&policy.secrets);
     for (index, checkout) in checkouts.iter().enumerate() {
         let root = plan.add_checkout(checkout, &protected);
@@ -532,6 +551,11 @@ pub fn prepare_sandbox_env(
         "GITHUB_ENTERPRISE_TOKEN",
         "DBUS_SESSION_BUS_ADDRESS",
         "BW_SESSION",
+        "SOPS_AGE_KEY",
+        "SOPS_AGE_KEY_FILE",
+        "SOPS_AGE_RECIPIENTS",
+        "AGE_IDENTITIES",
+        "AGE_IDENTITY_FILE",
     ] {
         env.remove(key);
     }
@@ -628,6 +652,8 @@ pub fn build_bwrap_argv(
         plan.ro_dirs
             .iter()
             .chain(&plan.rw_dirs)
+            .chain(&plan.ro_files)
+            .chain(&plan.rw_files)
             .any(|root| path.starts_with(root))
     };
     for path in plan
@@ -659,6 +685,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn masks_apply_to_individual_file_binds() {
+        let files: Vec<PathBuf> = ["/fixture/read", "/fixture/write"]
+            .map(PathBuf::from)
+            .into();
+        let plan = JailPlan {
+            ro_files: vec![files[0].clone()],
+            rw_files: vec![files[1].clone()],
+            masked_files: files.clone(),
+            ..Default::default()
+        };
+        let argv = build_bwrap_argv(&plan, &[], &BTreeMap::new());
+        for file in files {
+            assert!(
+                argv.windows(3)
+                    .any(|args| args == ["--ro-bind", "/dev/null", file.to_str().unwrap()])
+            );
+        }
+    }
+
+    #[test]
     fn child_env_is_scoped_without_overwriting_agent_config() {
         let plan = JailPlan {
             home: "/fixture".into(),
@@ -669,6 +715,11 @@ mod tests {
         let base = [
             "GH_TOKEN",
             "BW_SESSION",
+            "SOPS_AGE_KEY",
+            "SOPS_AGE_KEY_FILE",
+            "SOPS_AGE_RECIPIENTS",
+            "AGE_IDENTITIES",
+            "AGE_IDENTITY_FILE",
             "SSH_AUTH_SOCK",
             "HERDR_SOCKET",
             "DISPLAY",

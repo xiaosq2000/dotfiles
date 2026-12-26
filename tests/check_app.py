@@ -136,6 +136,7 @@ assert bad_res.returncode == 2, bad_res
 with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     home = Path(tmp)
     base, env = apply_container(home)
+    env.pop("DOTFILES_AGENT_JAIL", None)
 
     # Wrapper so `chezmoi` inside `dotfiles doctor` sees the isolated config/state.
     wrapper_dir = home / "shim"
@@ -308,6 +309,24 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     assert defaults["status"] == report["checks"]["agents"]["jail_overrides"]["status"] == "strict"
     state = Path(defaults["path"])
     assert state == home / ".local/state/dotfiles/jail/overrides.json"
+    policy_path = home / ".config/dotfiles/policy.json"
+    original_policy = policy_path.read_text()
+
+    def check_policy_issue(issue, status, rc):
+        result = subprocess.run([*CMD, "doctor", "--json"], env=test_env, text=True, capture_output=True)
+        assert result.returncode == rc, result
+        secrets = json.loads(result.stdout)["checks"]["secrets"]
+        assert secrets["status"] == status, secrets
+        assert not secrets["policy_json_valid"] and any(issue in msg for msg in secrets["issues"]), secrets
+
+    policy_path.unlink()
+    check_policy_issue("not deployed", "warn", 0)
+    policy_path.write_text('{"secrets": {}, "jail": {"blocked_tcp_ports": [0]}}')
+    policy_path.chmod(0o644)
+    check_policy_issue("invalid policy.json", "error", 1)
+    assert "invalid policy.json" in jail_defaults("set", "--ssh", "on", reject=True)
+    assert not state.exists()
+    policy_path.write_text(original_policy)
     jail_defaults("set", reject=True)
     jail_defaults("set", "--ssh", "on", "--herdr", "on", "--gh", "off")
     ro, rw = home / "documents", home / "scratch"
@@ -356,20 +375,45 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     )
     assert json.loads(alma_res.stdout) is None, alma_res.stdout
 
-    # Use a host that exists only in the rendered context. An unsupported schema
-    # must fall back to live chezmoi data (the container has no Alma service).
     context_file = home / ".config/dotfiles/context.json"
     original_context = context_file.read_text()
-    ctx = json.loads(original_context)
-    ctx["machines"]["dev-host"] = {"alma": True, "almaAlwaysOn": True}
-    ctx["machine"] = "dev-host"
-    context_file.write_text(json.dumps(ctx))
+    fleet_file = context_file.with_name("fleet.json")
+    original_fleet = fleet_file.read_text()
+    assert fleet_file.stat().st_mode & 0o777 == 0o600
+    fleet = json.loads(original_fleet)
+    fleet["machines"]["dev-host"] = {"alma": True, "almaAlwaysOn": True}
+    fleet_file.write_text(json.dumps(fleet))
     alma_cmd = [*CMD, "network", "alma", "status", "--json"]
-    cached = json.loads(subprocess.check_output(alma_cmd, env=test_env))
+    host_env = {**test_env, "DOTFILES_MACHINE": "dev-host"}
+    jail_env = {**host_env, "DOTFILES_AGENT_JAIL": "1"}
+    cached = json.loads(subprocess.check_output(alma_cmd, env=host_env))
     assert cached["role"] == "always-on" and cached["enabled"]
-    ctx["schema_version"] += 1
-    context_file.write_text(json.dumps(ctx))
-    assert json.loads(subprocess.check_output(alma_cmd, env=test_env)) is None
+    assert json.loads(subprocess.check_output(alma_cmd, env=jail_env)) is None
+    for invalid in ({"schema_version": 2}, {"machine": "dev-host"}):
+        fleet_file.write_text(json.dumps({**fleet, **invalid}))
+        assert json.loads(subprocess.check_output(alma_cmd, env=host_env)) is None
+    fleet_file.write_text(json.dumps(fleet))
+    fleet_file.chmod(0o644)
+    assert json.loads(subprocess.check_output(alma_cmd, env=host_env)) is None
+    fleet_file.chmod(0o600)
+    target = fleet_file.with_suffix(".target")
+    fleet_file.rename(target)
+    fleet_file.symlink_to(target)
+    assert json.loads(subprocess.check_output(alma_cmd, env=host_env)) is None
+    fleet_file.unlink()
+    target.rename(fleet_file)
+    fleet_file.write_text(original_fleet)
+
+    # Only a host may consult live data if context.json is unusable.
+    context_file.write_text("{")
+    probe = home / "data-probe"
+    wrapper = chezmoi_shim.read_text()
+    chezmoi_shim.write_text(f'#!/bin/sh\n[ "$1" = data ] && touch "{probe}"\nexec {shlex.join(base)} "$@"\n')
+    assert json.loads(subprocess.check_output(alma_cmd, env=jail_env)) is None
+    assert not probe.exists()
+    assert json.loads(subprocess.check_output(alma_cmd, env=host_env)) is None
+    assert probe.exists()
+    chezmoi_shim.write_text(wrapper)
     context_file.write_text(original_context)
 
     # On workstation profile override, `dotfiles network alma status --json` emits structured report
@@ -876,13 +920,16 @@ exit 0
 
     campus_config = home / "campus-config"
     (campus_config / "dotfiles").mkdir(parents=True)
-    campus_context = {
-        **json.loads(original_context),
-        "machine": "demo",
+    campus_context = {**json.loads(original_context), "machine": "demo", "machines": {"demo": {}}}
+    campus_fleet = {
+        "machine": "demo", "schema_version": 1, "wireguard": {},
         "machines": {"demo": {"vpns": ["campus"]}},
         "vpns": {"campus": {"provider": "ivanti-nc", "portal": "https://vpn.example.edu"}},
     }
     (campus_config / "dotfiles/context.json").write_text(json.dumps(campus_context))
+    campus_file = campus_config / "dotfiles/fleet.json"
+    campus_file.write_text(json.dumps(campus_fleet))
+    campus_file.chmod(0o600)
     campus_env = {**vpn_env, "XDG_CONFIG_HOME": str(campus_config)}
     vpn_rep = json.loads(subprocess.check_output([*vpn_status, "--json"], env=campus_env))
     assert vpn_rep["entries"][0]["id"] == "campus" and vpn_rep["entries"][0]["state"] == "off", vpn_rep
@@ -910,6 +957,33 @@ exit 0
         check=True,
     )
     assert sync_dry.returncode == 0, sync_dry.stderr
+
+    # Preview the changed source even when the deployed manifest selects no network services.
+    template = home / ".local/share/chezmoi/private_dot_config/dotfiles/reconcile.json.tmpl"
+    original_template = template.read_text()
+    template.write_text(json.dumps({
+        "schema_version": 1, "machine": "{{ .machine }}", "bundles": ["core"], "vpns": ["campus"], "wg": True,
+        "digests": {"vpn_unit": "new", "vpns_config": "new", "wg_unit": "new"},
+    }))
+    topo = home / ".config/dotfiles/wireguard/topology.toml"
+    topo.parent.mkdir(parents=True, exist_ok=True)
+    topo.write_text('hub = "hub"\n')
+    rec_state_path.write_text(json.dumps({"schema_version": 1, "domains": {"user-services": {"state": {
+        "vpns": ["campus"], "wg": True,
+        "digests": {"vpn-unit": "old", "vpns-config": "old", "wg-unit": "old", "wg-topology": "old"},
+    }}}}))
+    systemctl = wrapper_dir / "systemctl"
+    systemctl.write_text('#!/bin/sh\ncase "$2" in show-environment|list-units|is-active) exit 0;; *) exit 1;; esac\n')
+    systemctl.chmod(0o755)
+    preview = subprocess.check_output([*CMD, "sync", "--dry-run", "--no-externals"],
+                                      env={**test_env, "TMPDIR": str(home)}, text=True)
+    assert "restart vpn@campus.service" in preview and "restart wg.service" in preview, preview
+    assert not list(home.glob("dotfiles-preview-*.json"))
+    template.write_text(original_template)
+    rec_state_path.write_text(orig_rec_state)
+    systemctl.unlink()
+    topo.unlink()
+    topo.parent.rmdir()
 
     # Offline parity check: `dotfiles update` delegates identically to `dotfiles sync --update`.
     update_stub_dir = home / "update-stubs"
@@ -973,7 +1047,7 @@ exit 0
     sync_cz = sync_env_stubs / "chezmoi"
     sync_cz_script = (
         f'#!/bin/sh\n'
-        f'if [ "$1" = "data" ]; then\n'
+        f'if [ "$1" = "data" ] || [ "$1" = "execute-template" ]; then\n'
         f'  exec "{real_chezmoi}" --source "{ROOT}" --destination "{sync_env_home}" --config "{sync_cfg}" --persistent-state "{sync_env_home}/state.boltdb" "$@"\n'
         f'fi\n'
         f'if [ "$1" = "source-path" ]; then printf "%s\\n" "{ROOT}"; exit 0; fi\n'
@@ -1450,6 +1524,11 @@ exit 0
     topo_path.chmod(0o600)
 
     dropin = home / ".ssh/config.d/10-dotfiles-wg.conf"
+    fleet_file.rename(target)
+    for action in ("on", "restart"):
+        missing = subprocess.run([*CMD, "network", "wg", action], env=wg_env, capture_output=True, text=True)
+        assert missing.returncode and "fleet.json" in missing.stderr and not dropin.exists(), missing
+    target.rename(fleet_file)
     subprocess.run([*CMD, "network", "wg", "on"], env=wg_env, text=True, capture_output=True, check=True)
     assert dropin.is_file(), "wg on must write L3 10-dotfiles-wg.conf"
     lap_txt = dropin.read_text()

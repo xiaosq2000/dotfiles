@@ -123,6 +123,9 @@ DEFAULT_POLICY = {
             ".local/share/dotfiles/wg",
             ALMA_OWN_DATA_REL,
             ".config/dotfiles/alma",
+            ".config/dotfiles/wireguard",
+            ".local/share/dotfiles/personal",
+            ".local/share/dotfiles-private",
             ".config/rbw",
             ".cache/rbw",
             ".local/share/rbw",
@@ -131,6 +134,10 @@ DEFAULT_POLICY = {
         ],
         "masked_files": [
             ".config/chezmoi/key.txt",
+            ".config/chezmoi/chezmoi.toml",
+            ".config/chezmoi/personal.key",
+            ".config/dotfiles/fleet.json",
+            ".config/dotfiles/local.toml",
             ".aws/credentials",
             ".netrc",
             ".git-credentials",
@@ -185,48 +192,85 @@ def redact_argv(argv: list[str]) -> list[str]:
     return out
 
 
-def load_policy(home: Path, raw_env: dict[str, str]) -> dict:
-    """Load ~/.config/dotfiles/policy.json and union-merge with embedded defaults.
+def _policy_object(pairs: list[tuple]) -> dict:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate policy field")
+    return obj
 
-    Merging guarantees an empty or partial policy file can never remove the
-    built-in secret protection lists.
-    """
-    merged = {
-        "secrets": {
-            "age_identity": DEFAULT_POLICY["secrets"]["age_identity"],
-            "safe_chezmoi_files": list(DEFAULT_POLICY["secrets"]["safe_chezmoi_files"]),
-            "ssh_public_names": list(DEFAULT_POLICY["secrets"]["ssh_public_names"]),
-            "ssh_public_dirs": list(DEFAULT_POLICY["secrets"]["ssh_public_dirs"]),
-            "masked_dirs": list(DEFAULT_POLICY["secrets"]["masked_dirs"]),
-            "masked_files": list(DEFAULT_POLICY["secrets"]["masked_files"]),
-        },
-        "jail": {
-            "hide_system_dirs": list(DEFAULT_POLICY["jail"]["hide_system_dirs"]),
-        },
+
+def _validate_policy(policy: dict) -> None:
+    if not isinstance(policy, dict) or not {"secrets", "jail"} <= policy.keys() <= {"secrets", "jail", "repo"}:
+        raise ValueError("expected secrets and jail sections")
+    sections = {
+        "repo": {"protected_source_dirs", "home_path_exceptions", "unexposed_config_dirs"},
+        "secrets": set(DEFAULT_POLICY["secrets"]),
+        "jail": {"hide_system_dirs", "hide_home_dirs", "blocked_tcp_ports", "gh_agent_dir",
+                 "home_ro_dirs", "home_ro_files", "common_rw_dirs", "machine_rw_dirs", "agents"},
     }
-    xdg_config = Path(raw_env.get("XDG_CONFIG_HOME") or (home / ".config"))
-    policy_path = xdg_config / "dotfiles/policy.json"
-    try:
-        loaded = json.loads(policy_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return merged
-    if not isinstance(loaded, dict):
-        return merged
 
-    sec = loaded.get("secrets")
-    if isinstance(sec, dict):
+    def validate_fields(obj: dict, allowed: set[str]) -> None:
+        if not isinstance(obj, dict) or not obj.keys() <= allowed:
+            raise ValueError("invalid policy fields")
+        for key, values in obj.items():
+            if key == "agents":
+                if not isinstance(values, dict):
+                    raise ValueError("expected agents object")
+                auth_files = {"claude": ".claude/.credentials.json", "codex": ".codex/auth.json", "pi": ".pi/agent/auth.json"}
+                for name, agent in values.items():
+                    validate_fields(agent, {"rw_dirs", "rw_files", "own_auth_files"})
+                    if any(path != auth_files.get(name) for path in agent.get("own_auth_files", [])):
+                        raise ValueError(f"invalid own_auth_files for {name}")
+                continue
+            if key in ("age_identity", "gh_agent_dir"):
+                values = [values]
+            if not isinstance(values, list):
+                raise ValueError(f"expected list for {key}")
+            for value in values:
+                if key == "blocked_tcp_ports":
+                    if type(value) is not int or not 1 <= value <= 65535:
+                        raise ValueError("invalid TCP port")
+                    continue
+                absolute = key in ("hide_system_dirs", "machine_rw_dirs")
+                if not isinstance(value, str) or "\x00" in value or not Path(value).name \
+                        or ".." in Path(value).parts or Path(value).is_absolute() != absolute:
+                    raise ValueError(f"invalid path for {key}")
+
+    for section, obj in policy.items():
+        validate_fields(obj, sections[section])
+
+
+def load_policy(home: Path, raw_env: dict[str, str]) -> dict:
+    """Only a missing default policy permits standalone defaults."""
+    path = Path(raw_env.get("XDG_CONFIG_HOME") or home / ".config") / "dotfiles/policy.json"
+    try:
+        try:
+            before = path.lstat()
+        except FileNotFoundError:
+            return DEFAULT_POLICY
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("expected a regular file")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            meta = os.fstat(stream.fileno())
+            if not os.path.samestat(before, meta) or meta.st_uid != os.getuid() or not meta.st_mode & 0o400 or meta.st_mode & 0o022:
+                raise ValueError("unsafe owner or permissions")
+            data = stream.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            raise ValueError("file exceeds 1 MiB")
+        loaded = json.loads(data.decode(), object_pairs_hook=_policy_object)
+        _validate_policy(loaded)
+        secrets = DEFAULT_POLICY["secrets"].copy()
         for key in ("masked_dirs", "masked_files"):
-            vals = sec.get(key)
-            if isinstance(vals, list):
-                merged["secrets"][key] = _dedupe_strs(merged["secrets"][key] + vals)
-    jail = loaded.get("jail")
-    if isinstance(jail, dict):
-        vals = jail.get("hide_system_dirs")
-        if isinstance(vals, list):
-            merged["jail"]["hide_system_dirs"] = _dedupe_strs(
-                merged["jail"]["hide_system_dirs"] + vals
-            )
-    return merged
+            secrets[key] = _dedupe_strs(secrets[key] + loaded["secrets"].get(key, []))
+        jail = loaded["jail"]
+        roots = [home / rel for rel in [*secrets["masked_dirs"], *secrets["masked_files"], ".ssh", ".config/gh"]]
+        for rel in jail.get("home_ro_files", []):
+            if any(_path_is_under(home / rel, root) or _path_is_under(root, home / rel) for root in roots):
+                raise ValueError(f"home_ro_files overlaps protected path: {rel}")
+        hidden = DEFAULT_POLICY["jail"]["hide_system_dirs"] + jail.get("hide_system_dirs", [])
+        return {"secrets": secrets, "jail": {"hide_system_dirs": _dedupe_strs(hidden)}}
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"alma-server-sandbox: invalid policy.json at {path}: {exc}") from exc
 
 
 def prepend_tool_paths(home: Path, current_path: str) -> str:

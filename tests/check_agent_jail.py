@@ -300,8 +300,19 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
 
     policy_with_machine = json.loads(json.dumps(POLICY))
     policy_with_machine["jail"]["machine_rw_dirs"] = [str(machine_pixi)]
-    (home / ".config/dotfiles").mkdir(parents=True, exist_ok=True)
-    (home / ".config/dotfiles/policy.json").write_text(json.dumps(policy_with_machine))
+    config = home / ".config/dotfiles"
+    (config / "themes").mkdir()
+    for name in ("env.sh", "context.json", "reconcile.json", "mosh-pixi-hosts", "downloads.json"):
+        (config / name).write_text(name)
+    protected_dirs = (config / "wireguard", home / ".local/share/dotfiles/personal", home / ".local/share/dotfiles-private")
+    protected_files = (config / "fleet.json", config / "local.toml", home / ".config/chezmoi/personal.key")
+    for directory in protected_dirs:
+        directory.mkdir()
+    for path in (*protected_files, *(directory / "secret" for directory in protected_dirs)):
+        path.write_text("HOST_ONLY")
+    policy_file = config / "policy.json"
+    policy_file.write_text(json.dumps(policy_with_machine))
+    policy_file.chmod(0o644)
     (home / "outside.txt").write_text("unlisted-home-file\n")
 
     env = {
@@ -363,7 +374,7 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
         ".config/yazi",
         ".config/lazygit",
         ".config/fzf",
-        ".config/dotfiles",
+        ".config/dotfiles/themes",
         ".config/tmux",
         ".config/btop",
     ):
@@ -373,7 +384,16 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
     assert str(home / ".ssh/id_ed25519") in plan["masked_files"]
     assert str(home / ".ssh/id_ed25519.pub") not in plan["ro_files"]
     assert str(home / ".config/chezmoi/key.txt") in plan["masked_files"]
-    assert str(home / ".config/chezmoi/chezmoi.toml") in plan["ro_files"]
+    assert str(config) not in plan["ro_dirs"]
+    assert {Path(path).name for path in plan["ro_files"] if Path(path).parent == config} == {
+        "env.sh", "context.json", "policy.json",
+    }
+    for path in (*protected_dirs, *protected_files, home / ".config/chezmoi/chezmoi.toml"):
+        assert str(path) not in plan["ro_files"] and str(path) not in plan["ro_dirs"]
+        assert str(path) in plan["masked_dirs" if path.is_dir() else "masked_files"]
+        for flag in ("--ro", "--rw"):
+            rejected = run_jail(flag, str(path), "--backend", "bwrap", "--dry-run", "--", "/bin/true")
+            assert rejected.returncode and "protected path" in rejected.stderr, rejected
     assert str(home / ".gitconfig") in plan["ro_files"]
     assert str(home / ".cargo/credentials.toml") in plan["masked_files"]
     assert str(home / ".cargo") not in plan["rw_dirs"]
@@ -430,12 +450,13 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
         assert bad_res.returncode != 0, (bad_rw, bad_res)
 
     # Empty allowlists override defaults, but a partial policy cannot remove
-    # the built-in secret masks or TCP block, even alongside invalid ports.
+    # the built-in secret masks or TCP block.
     partial = base / "jail-policy.json"
     partial.write_text(json.dumps({
         "secrets": {"masked_dirs": [], "masked_files": []},
-        "jail": {"home_ro_dirs": [], "blocked_tcp_ports": [22, 22, -1, True, 65536, "123"]},
+        "jail": {"home_ro_dirs": [], "blocked_tcp_ports": [22, 22]},
     }))
+    partial.chmod(0o644)
     dry_partial = run_jail("--policy", str(partial), "--backend", "bwrap", "--dry-run", "--", "/bin/true")
     assert dry_partial.returncode == 0, dry_partial.stderr
     partial_plan = json.loads(dry_partial.stdout)
@@ -444,6 +465,48 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
     assert str(home / ".cache") in partial_plan["rw_dirs"]
     assert str(home / ".config/dotfiles/alma") in partial_plan["masked_dirs"]
     assert str(home / ".cargo/credentials.toml") in partial_plan["masked_files"]
+
+    # The same invalid policy must block both launchers before any backend probes.
+    def reject_policy():
+        jail = run_jail("--backend", "bwrap", "--dry-run", "--", "/bin/true")
+        alma = subprocess.run([sys.executable, str(ALMA_SANDBOX), "--dry-run"], env=env, text=True, capture_output=True)
+        for result in (jail, alma):
+            assert result.returncode and "invalid policy.json" in result.stderr, result
+
+    policy_file.unlink()
+    flags = ("--backend", "bwrap", "--dry-run", "--", "/bin/true")
+    assert run_jail(*flags).returncode == 0
+    assert run_jail("--policy", str(policy_file), *flags).returncode != 0
+    os.mkfifo(policy_file)
+    reject_policy()
+    policy_file.unlink()
+    policy_file.symlink_to(config / "missing")
+    reject_policy()
+    policy_file.unlink()
+    policy_file.write_text('{"secrets": {}, "jail": {}}' + " " * (1024 * 1024))
+    policy_file.chmod(0o644)
+    reject_policy()
+    policy_file.write_text("{")
+    reject_policy()
+    for bad in (
+        {"unknown": []}, {"agents": {"pi": {"bad": True}}}, {"home_ro_dirs": ["/etc"]},
+        {"common_rw_dirs": ["a/../b"]}, {"blocked_tcp_ports": "22"},
+        *({"blocked_tcp_ports": [22, port]} for port in (0, -1, True, 65536, 2.5, "123")),
+        *({"home_ro_files": [str(path.relative_to(home))]} for path in (
+            *protected_files, home / ".config/chezmoi/chezmoi.toml", *(d / "secret" for d in protected_dirs),
+        )),
+    ):
+        policy_file.write_text(json.dumps({"secrets": {}, "jail": bad}))
+        reject_policy()
+    policy_file.write_text(json.dumps(policy_with_machine))
+    policy_file.chmod(0o666)
+    reject_policy()
+    policy_file.chmod(0o644)
+    (config / "env.sh").unlink()
+    (config / "env.sh").symlink_to("fleet.json")
+    assert run_jail(*flags).returncode != 0
+    (config / "env.sh").unlink()
+    (config / "env.sh").write_text("env.sh")
 
     # Also protect the destination of a dangling secret symlink, before first use.
     secret_target = base / "secret-target"
@@ -520,6 +583,7 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
     assert "protected path" in dry_plan("--strict", extra_env=relocated, reject=True)
     machine_policy = base / "state-policy.json"
     machine_policy.write_text(json.dumps({"secrets": {}, "jail": {"machine_rw_dirs": [str(state)]}}))
+    machine_policy.chmod(0o644)
     assert str(state) not in dry_plan("--policy", str(machine_policy))["rw_dirs"]
     inherited: dict[str, str] = {"DOTFILES_JAIL_" + k.upper(): "0" for k in keys}
     inherited.update(DOTFILES_JAIL_RO=str(alt_ws), DOTFILES_JAIL_RW=str(env_extra_dir))
@@ -829,6 +893,9 @@ pi uninstall demo
             # host zsh completion cache, uv/hf/cargo credentials, and private keys are invisible.
             for hidden_path, needle in (
                 (home / "outside.txt", "unlisted-home-file"),
+                (home / ".config/chezmoi/chezmoi.toml", 'machine = "test"'),
+                *((path, "HOST_ONLY") for path in protected_files),
+                *((d / "secret", "HOST_ONLY") for d in protected_dirs),
                 (home / ".ssh/id_ed25519", "SECRET_SSH_KEY"),
                 (home / ".ssh/id_ed25519.pub", "AAAAC3PUBLIC"),
                 (home / ".config/chezmoi/key.txt", "SECRET_AGE_KEY"),
@@ -901,8 +968,8 @@ pi uninstall demo
             # Allowlisted RO configs and scoped ~/.config/gh-agent remain readable.
             r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".gitconfig"))
             assert r.returncode == 0 and "Test" in r.stdout, r
-            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/chezmoi/chezmoi.toml"))
-            assert r.returncode == 0 and 'machine = "test"' in r.stdout, r
+            r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(config / "context.json"))
+            assert r.returncode == 0 and "context.json" in r.stdout, r
             r = run_jail("--backend", "bwrap", "--", "/bin/cat", str(home / ".config/gh-agent/hosts.yml"))
             assert r.returncode == 0 and "scoped-agent-pat" in r.stdout, r
             # Neovim and interactive CLI/TUI configs are readable RO inside agent-jail.
@@ -1237,8 +1304,9 @@ def check_alma(base, home, env, bwrap_ok, engine):
     partial_cfg = base / "partial-policy-cfg"
     (partial_cfg / "dotfiles").mkdir(parents=True)
     (partial_cfg / "dotfiles/policy.json").write_text(
-        json.dumps({"secrets": {"masked_dirs": [".custom-secret"]}})
+        json.dumps({"secrets": {"masked_dirs": [".custom-secret"]}, "jail": {}})
     )
+    (partial_cfg / "dotfiles/policy.json").chmod(0o644)
     merged_policy = alma_mod.load_policy(home, {"XDG_CONFIG_HOME": str(partial_cfg)})
     for entry in alma_mod.DEFAULT_POLICY["secrets"]["masked_dirs"]:
         assert entry in merged_policy["secrets"]["masked_dirs"], merged_policy

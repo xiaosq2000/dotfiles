@@ -1282,6 +1282,64 @@ def test_integrations_pnpm_herdr_git_and_zotero_isolation() -> None:
 # --- 7. User-Services Domain --------------------------------------------------------------------
 
 
+def test_network_service_plans() -> None:
+    with ReconcileEnv() as env:
+        log, df_log = env.home / "systemctl.log", env.home / "dotfiles.log"
+        env.stub_dotfiles(log=df_log)
+        units = ("vpn@campus.service", "wg.service")
+        env.stub_systemctl(log=log, list_units=units, active_units=units)
+        topo = env.home / ".config/dotfiles/wireguard/topology.toml"
+        topo.parent.mkdir(parents=True)
+        topo.write_text('hub = "hub"\n')
+        dropin = env.home / ".ssh/config.d/10-dotfiles-wg.conf"
+        dropin.parent.mkdir(parents=True)
+        dropin.write_text("# drop-in\n")
+        config = {"vpns": ["campus"], "wg": True, "digests": {"vpn_unit": "v1", "vpns_config": "c1", "wg_unit": "w1"}}
+        env.write_cfg(config)
+        args = ["--domain", "user-services"]
+        _, preview = env.run_json([*args, "--dry-run"])
+        assert preview["status"] == "deferred" and "refresh 10-dotfiles-wg.conf" in preview["actions"]
+        assert not env.state_path.exists() and not df_log.exists()
+        for _ in range(2):
+            _, result = env.run_json(args)
+            assert result["status"] == "deferred"
+            items = env.read_state()["domains"]["user-services"]["state"]["items"]
+            for group in ("vpns", "wg"):
+                assert items[group]["reason"] == "missing_service_digests"
+            assert "restart" not in log.read_text() and "stop " not in log.read_text()
+
+        env.stub_systemctl(log=log)
+        env.state_path.unlink()
+        log.write_text("")
+        _, cold = env.run_json(args)
+        assert cold["status"] == "ok"
+        assert not any(action in log.read_text() for action in ("enable ", "start ", "stop ", "disable "))
+        digests = env.read_state()["domains"]["user-services"]["state"]["digests"]
+        assert digests["vpn-unit"] == "v1" and digests["vpns-config"] == "c1"
+        assert digests["wg-unit"] == "w1" and digests["wg-topology"] == hashlib.sha256(topo.read_bytes()).hexdigest()
+
+        env.stub_systemctl(log=log, list_units=units, active_units=units)
+        env.write_cfg({**config, "digests": {"vpn_unit": "v2", "vpns_config": "c1", "wg_unit": "w2"}})
+        _, preview = env.run_json([*args, "--dry-run"])
+        for unit in units:
+            assert f"restart {unit}" in preview["actions"]
+        assert "restart" not in log.read_text()
+        _, applied = env.run_json(args)
+        assert applied["actions"] == preview["actions"]
+
+        wants = env.home / ".config/systemd/user/default.target.wants"
+        wants.mkdir(parents=True)
+        for unit in units:
+            (wants / unit).symlink_to(f"../{unit}")
+        env.write_cfg({"wg": False, "vpns": []})
+        _, preview = env.run_json([*args, "--dry-run"])
+        assert {"vpn off campus", "wg off"} <= set(preview["actions"])
+        for unit in units:
+            assert {f"stop {unit}", f"disable {unit}"} <= set(preview["actions"])
+            assert (wants / unit).is_symlink()
+        assert "stop " not in log.read_text() and " off" not in df_log.read_text()
+
+
 def test_user_services_scoping_bus_and_errors() -> None:
     # 1. Narrow hook preserves unrelated digests, bus_ok=False preserves wants/ while refreshing WG drop-in, restart error fails.
     with ReconcileEnv("dotfiles-rec-usvc-") as env:
@@ -1507,7 +1565,7 @@ def test_user_services_scoping_bus_and_errors() -> None:
         ssh_cfg.write_text("Host tunnel-dev\n")
         df_mode.write_text("ok")
         sc_mode.write_text("wg-fail")
-        env.write_state({"user-services": {"status": "ok", "state": {"tunnels": [], "vpns": [], "wg": False, "alma": False, "digests": {}}}})
+        env.write_state({"user-services": {"status": "ok", "state": {"tunnels": [], "vpns": [], "wg": True, "alma": False, "digests": {"wg-unit": "old", "wg-topology": "old"}}}})
         env.write_cfg({"tunnels": ["dev"], "vpns": [], "wg": True, "alma": False, "digests": {"tunnel_unit": "t1", "wg_unit": "w1"}})
         assert env.run(["--domain", "user-services", "--json"], check=False).returncode == 1
         st_a = env.read_state()["domains"]["user-services"]["state"]
@@ -1576,8 +1634,7 @@ def test_user_services_deployed_digests() -> None:
         _, r1c = env.run_json(["--domain", "user-services", "--config", str(cfg)], env=xdg_env)
         assert r1c["status"] == "deferred" and r1c["domains"]["user-services"]["state"]["digests"]["wg-topology"] == "absent"
 
-        # 2. Keyless-to-unlocked transition: deploying plaintext against actual absent-state ledger restarts
-        #    both active WG & tunnel, records deployed plaintext SHA-256 digests, and converges to a no-op.
+        # 2. Restoring plaintext restarts the tunnel, but "absent" is not a WG baseline.
         topo.write_text('hub = "peer-hub"\n')
         ssh_cfg.write_text("Host tunnel-demo\n  HostName 10.0.0.1\n")
         # Plant a DIFFERENT topology under custom_xdg to prove WG ignores XDG_CONFIG_HOME.
@@ -1590,11 +1647,20 @@ def test_user_services_deployed_digests() -> None:
         sc_log.write_text("")
         df_log.write_text("")
         _, r_unlock = env.run_json(["--domain", "user-services", "--config", str(cfg)], env=xdg_env)
-        assert r_unlock["status"] == "ok"
-        assert "restart --no-block wg.service" in sc_log.read_text()
+        assert r_unlock["status"] == "deferred"
+        state = r_unlock["domains"]["user-services"]["state"]
+        assert state["items"]["wg"]["reason"] == "missing_service_digests"
+        assert "wg-topology" not in state["digests"] and state["digests"]["ssh-config"] == want_ssh_sha
+        assert "restart --no-block wg.service" not in sc_log.read_text() and "stop wg.service" not in sc_log.read_text()
         assert "restart --no-block ssh-tunnel@demo.service" in sc_log.read_text()
-        st_unlock = r_unlock["domains"]["user-services"]["state"]["digests"]
-        assert st_unlock["wg-topology"] == want_topo_sha and st_unlock["ssh-config"] == want_ssh_sha
+
+        # Once WG is inactive, record the baseline without starting it.
+        env.stub_systemctl(log=sc_log)
+        sc_log.write_text("")
+        _, baseline = env.run_json(["--domain", "user-services", "--config", str(cfg)], env=xdg_env)
+        assert baseline["status"] == "ok" and baseline["domains"]["user-services"]["state"]["digests"]["wg-topology"] == want_topo_sha
+        assert "start " not in sc_log.read_text() and "enable " not in sc_log.read_text()
+        env.stub_systemctl(log=sc_log, list_units=("wg.service", "ssh-tunnel@demo.service"), active_units=("wg.service",))
         sc_log.write_text("")
         _, r_unlock_noop = env.run_json(["--domain", "user-services", "--config", str(cfg)], env=xdg_env)
         assert r_unlock_noop["status"] == "ok" and "restart" not in sc_log.read_text()
@@ -2164,6 +2230,7 @@ def main() -> int:
     test_handoff_apt_and_direct_contracts()
     test_skills_sync_and_cli()
     test_integrations_pnpm_herdr_git_and_zotero_isolation()
+    test_network_service_plans()
     test_user_services_scoping_bus_and_errors()
     test_user_services_deployed_digests()
     test_system_initramfs_and_disable_fail_closed()

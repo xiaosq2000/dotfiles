@@ -112,12 +112,20 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
     }
 
     let policy_path = xdg_config_home(home).join("dotfiles/policy.json");
-    let policy = fs::read_to_string(&policy_path)
-        .ok()
-        .and_then(|txt| serde_json::from_str::<PolicyFile>(&txt).ok());
-    let policy_ok = policy.is_some();
-
     let mut issues = Vec::new();
+    let policy = crate::jail::policy::inspect_policy(&policy_path);
+    let bad_policy = policy.is_err();
+    let policy = match policy {
+        Ok(Some(policy)) => Some(policy),
+        Ok(None) => {
+            issues.push("policy.json not deployed; using built-in defaults".to_string());
+            None
+        }
+        Err(err) => {
+            issues.push(format!("{err:#}"));
+            None
+        }
+    };
     let wg_perm_issues = crate::wg::check_wg_secret_permissions(home, in_jail);
     let bad_wg_mode = !wg_perm_issues.is_empty();
     let bad_age_mode = age_exists
@@ -136,23 +144,6 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
             loose_keys.len()
         ));
     }
-    if !policy_ok {
-        issues.push("policy.json missing or invalid".to_string());
-    } else if let Some(p) = &policy
-        && data
-            .and_then(|d| d.machines.get(&d.machine))
-            .is_some_and(|m| m.wg)
-        && !p
-            .secrets
-            .masked_dirs
-            .iter()
-            .any(|d| d == ".local/share/dotfiles/wg")
-    {
-        issues.push(
-            "policy.json masked_dirs missing .local/share/dotfiles/wg (run `dotfiles sync`)"
-                .to_string(),
-        );
-    }
     if age_exists && which("chezmoi").is_some() {
         let (rc, cfg_json, _) = run_probe("chezmoi", &["dump-config", "--format", "json"]);
         if rc == 0
@@ -166,7 +157,7 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
         }
     }
 
-    let status = if !loose_keys.is_empty() || bad_age_mode || bad_wg_mode {
+    let status = if !loose_keys.is_empty() || bad_age_mode || bad_wg_mode || bad_policy {
         "error"
     } else if !issues.is_empty() {
         "warn"
@@ -181,7 +172,7 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
             age_identity_present: age_exists,
             age_identity_mode: age_mode,
             loose_ssh_keys: loose_keys,
-            policy_json_valid: policy_ok,
+            policy_json_valid: policy.is_some(),
             issues,
         },
         policy,
@@ -543,11 +534,11 @@ fn check_agents(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> 
 
     let mut jail_backends = Vec::new();
     let backend_ready = || {
-        let policy = crate::jail::policy::load_policy(
-            Some(&xdg_config_home(home).join("dotfiles/policy.json")),
-            &BTreeMap::new(),
-        );
-        crate::jail::sandbox_backend_ready(!policy.jail.blocked_tcp_ports.is_empty())
+        crate::jail::policy::inspect_policy(&xdg_config_home(home).join("dotfiles/policy.json"))
+            .is_ok_and(|policy| {
+                let policy = policy.unwrap_or_else(crate::jail::policy::default_policy);
+                crate::jail::sandbox_backend_ready(!policy.jail.blocked_tcp_ports.is_empty())
+            })
     };
     if active_jail.as_deref() == Some("bwrap") || backend_ready() {
         jail_backends.push("bwrap".to_string());
@@ -2240,7 +2231,7 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
     let policy_part = if sec.policy_json_valid {
         format!("{} {}", u.dim("policy"), "valid")
     } else {
-        format!("{} {}", u.dim("policy"), u.yellow("missing"))
+        format!("{} {}", u.dim("policy"), u.yellow("see below"))
     };
     u.print_status_row(
         &sec.status,

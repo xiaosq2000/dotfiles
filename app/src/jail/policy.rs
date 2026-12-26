@@ -1,8 +1,9 @@
 use crate::model::{PolicyAgentJail, PolicyFile, PolicyJail, PolicySecrets};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -36,6 +37,9 @@ pub fn default_policy() -> PolicyFile {
                 ".local/share/dotfiles/wg",
                 ".local/share/dotfiles/alma",
                 ".config/dotfiles/alma",
+                ".config/dotfiles/wireguard",
+                ".local/share/dotfiles/personal",
+                ".local/share/dotfiles-private",
                 ".config/rbw",
                 ".cache/rbw",
                 ".local/share/rbw",
@@ -44,6 +48,10 @@ pub fn default_policy() -> PolicyFile {
             ]),
             masked_files: strings(&[
                 ".config/chezmoi/key.txt",
+                ".config/chezmoi/chezmoi.toml",
+                ".config/chezmoi/personal.key",
+                ".config/dotfiles/fleet.json",
+                ".config/dotfiles/local.toml",
                 ".aws/credentials",
                 ".netrc",
                 ".git-credentials",
@@ -78,7 +86,7 @@ pub fn default_policy() -> PolicyFile {
                 ".cargo/bin",
                 ".rustup",
                 ".config/btop",
-                ".config/dotfiles",
+                ".config/dotfiles/themes",
                 ".config/fzf",
                 ".config/git",
                 ".config/lazygit",
@@ -103,7 +111,9 @@ pub fn default_policy() -> PolicyFile {
                 ".latexmkrc",
                 ".dircolors",
                 ".config/starship.toml",
-                ".config/chezmoi/chezmoi.toml",
+                ".config/dotfiles/env.sh",
+                ".config/dotfiles/context.json",
+                ".config/dotfiles/policy.json",
             ]),
             common_rw_dirs: strings(&[
                 ".cache",
@@ -126,7 +136,10 @@ pub fn default_policy() -> PolicyFile {
     }
 }
 
-pub fn load_policy(policy_path: Option<&Path>, env: &BTreeMap<String, String>) -> PolicyFile {
+pub fn load_policy(
+    policy_path: Option<&Path>,
+    env: &BTreeMap<String, String>,
+) -> Result<PolicyFile> {
     let path = policy_path.map(Path::to_owned).unwrap_or_else(|| {
         env.get("XDG_CONFIG_HOME")
             .filter(|p| !p.is_empty())
@@ -139,11 +152,17 @@ pub fn load_policy(policy_path: Option<&Path>, env: &BTreeMap<String, String>) -
             })
             .join("dotfiles/policy.json")
     });
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .and_then(merge_policy)
-        .unwrap_or_else(default_policy)
+    match inspect_policy(&path)? {
+        Some(policy) => Ok(policy),
+        None if policy_path.is_none() => Ok(default_policy()),
+        None => bail!("missing policy file: {}", path.display()),
+    }
+}
+
+pub fn inspect_policy(path: &Path) -> Result<Option<PolicyFile>> {
+    crate::infra::read_config_file(path, 0o022)
+        .and_then(|bytes| bytes.as_deref().map(merge_policy).transpose())
+        .with_context(|| format!("invalid policy.json at {}", path.display()))
 }
 
 fn union(mut defaults: Vec<String>, extra: Vec<String>) -> Vec<String> {
@@ -155,24 +174,58 @@ fn union(mut defaults: Vec<String>, extra: Vec<String>) -> Vec<String> {
     defaults
 }
 
-fn merge_policy(mut raw: Value) -> Option<PolicyFile> {
-    raw.get("secrets")?.as_object()?;
-    let fields = raw.get_mut("jail")?.as_object_mut()?;
-    // One bad entry must not drop valid port restrictions.
-    let mut defaults = default_policy();
-    if let Some(Value::Array(ports)) = fields.remove("blocked_tcp_ports") {
-        defaults.jail.blocked_tcp_ports.extend(
-            ports
-                .iter()
-                .filter_map(Value::as_u64)
-                .filter_map(|n| u16::try_from(n).ok())
-                .filter(|&n| n != 0),
-        );
+fn validate_path(raw: &str, absolute: bool) -> Result<()> {
+    let path = Path::new(raw);
+    ensure!(
+        path.is_absolute() == absolute
+            && path.file_name().is_some()
+            && !raw.contains('\0')
+            && !raw.split('/').any(|part| part == ".."),
+        "invalid policy path: {raw:?}"
+    );
+    Ok(())
+}
+
+fn merge_policy(bytes: &[u8]) -> Result<PolicyFile> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DeployedPolicy {
+        secrets: PolicySecrets,
+        jail: PolicyJail,
+        #[serde(default)]
+        repo: BTreeMap<String, Vec<String>>,
     }
-    let PolicyFile {
+    let DeployedPolicy {
         mut secrets,
         mut jail,
-    } = PolicyFile::deserialize(&raw).ok()?;
+        repo,
+    } = serde_json::from_slice(bytes)?;
+    // Serde structs also accept positional sequences. Require named fields.
+    let raw: Value = serde_json::from_slice(bytes)?;
+    ensure!(
+        raw["secrets"].is_object()
+            && raw["jail"].is_object()
+            && raw["jail"]["agents"]
+                .as_object()
+                .is_none_or(|agents| agents.values().all(Value::is_object)),
+        "expected policy objects"
+    );
+    for (key, paths) in repo {
+        ensure!(
+            matches!(
+                key.as_str(),
+                "protected_source_dirs" | "home_path_exceptions" | "unexposed_config_dirs"
+            ),
+            "unknown policy.repo field {key}"
+        );
+        for path in paths {
+            validate_path(&path, false)?;
+        }
+    }
+    let defaults = default_policy();
+    ensure!(!jail.blocked_tcp_ports.contains(&0), "invalid TCP port 0");
+    jail.blocked_tcp_ports
+        .extend(defaults.jail.blocked_tcp_ports);
     secrets.masked_dirs = union(defaults.secrets.masked_dirs, secrets.masked_dirs);
     secrets.masked_files = union(defaults.secrets.masked_files, secrets.masked_files);
     if raw["secrets"].get("age_identity").is_none() {
@@ -187,10 +240,9 @@ fn merge_policy(mut raw: Value) -> Option<PolicyFile> {
     if secrets.ssh_public_dirs.is_empty() {
         secrets.ssh_public_dirs = defaults.secrets.ssh_public_dirs;
     }
-    jail.blocked_tcp_ports = defaults.jail.blocked_tcp_ports;
     jail.blocked_tcp_ports.sort_unstable();
     jail.blocked_tcp_ports.dedup();
-    if jail.gh_agent_dir.is_empty() {
+    if raw["jail"].get("gh_agent_dir").is_none() {
         jail.gh_agent_dir = defaults.jail.gh_agent_dir;
     }
     // Unlike the denylist, an explicitly empty allowlist must stay empty.
@@ -207,7 +259,55 @@ fn merge_policy(mut raw: Value) -> Option<PolicyFile> {
     if fields.get("common_rw_dirs").is_none() {
         jail.common_rw_dirs = defaults.jail.common_rw_dirs;
     }
-    Some(PolicyFile { secrets, jail })
+    for path in jail.hide_system_dirs.iter().chain(&jail.machine_rw_dirs) {
+        validate_path(path, true)?;
+    }
+    for path in [&secrets.age_identity, &jail.gh_agent_dir]
+        .into_iter()
+        .chain(&secrets.safe_chezmoi_files)
+        .chain(&secrets.ssh_public_names)
+        .chain(&secrets.ssh_public_dirs)
+        .chain(&secrets.masked_dirs)
+        .chain(&secrets.masked_files)
+        .chain(&jail.hide_home_dirs)
+        .chain(&jail.home_ro_dirs)
+        .chain(&jail.home_ro_files)
+        .chain(&jail.common_rw_dirs)
+    {
+        validate_path(path, false)?;
+    }
+    for (name, agent) in &jail.agents {
+        for path in agent
+            .rw_dirs
+            .iter()
+            .chain(&agent.rw_files)
+            .chain(&agent.own_auth_files)
+        {
+            validate_path(path, false)?;
+        }
+        ensure!(
+            agent.own_auth_files.iter().all(|file| defaults
+                .jail
+                .agents
+                .get(name)
+                .is_some_and(|a| a.own_auth_files.contains(file))),
+            "invalid own_auth_files for {name}"
+        );
+    }
+    for file in &jail.home_ro_files {
+        let path = Path::new(file);
+        ensure!(
+            !secrets
+                .masked_dirs
+                .iter()
+                .chain(&secrets.masked_files)
+                .map(Path::new)
+                .chain([Path::new(".ssh"), Path::new(".config/gh")])
+                .any(|root| path.starts_with(root) || root.starts_with(path)),
+            "home_ro_files overlaps protected path: {file}"
+        );
+    }
+    Ok(PolicyFile { secrets, jail })
 }
 
 pub fn detect_runtime_dir(env: &BTreeMap<String, String>) -> Option<PathBuf> {
@@ -441,19 +541,28 @@ mod tests {
     }
 
     #[test]
-    fn partial_policy_keeps_denials_but_respects_empty_lists() {
+    fn invalid_policy_fields_are_rejected() {
         for invalid in [
             json!([]),
             json!({"jail": {}}),
             json!({"jail": null, "secrets": {}}),
+            json!({"secrets": {}, "jail": {}, "extra": {}}),
+            json!({"secrets": {}, "jail": {"agents": {"pi": {"extra": []}}}}),
+            json!({"secrets": {}, "jail": {"blocked_tcp_ports": [22, 0]}}),
+            json!({"secrets": {"masked_dirs": ["../escape"]}, "jail": {}}),
+            json!({"secrets": {}, "jail": {"home_ro_files": [".config/dotfiles/fleet.json"]}}),
         ] {
-            assert!(merge_policy(invalid).is_none());
+            assert!(merge_policy(&serde_json::to_vec(&invalid).unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn partial_policy_keeps_denials_but_respects_empty_lists() {
         let policy = merge_policy(json!({
             "secrets": {"masked_dirs": ["custom", ".secrets"], "masked_files": [], "ssh_public_dirs": []},
-            "jail": {"home_ro_dirs": [], "common_rw_dirs": [], "gh_agent_dir": "",
-                "blocked_tcp_ports": [false, 0, -2, 22, 65535, 65536, 2.3, "123", 22]}
-        })).unwrap();
+            "jail": {"home_ro_dirs": [], "common_rw_dirs": [],
+                "blocked_tcp_ports": [22, 65535, 22]}
+        }).to_string().as_bytes()).unwrap();
         let mut expected = default_policy();
         expected.secrets.masked_dirs.push("custom".into());
         assert_eq!(policy.secrets, expected.secrets);

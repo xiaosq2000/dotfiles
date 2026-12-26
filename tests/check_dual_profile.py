@@ -27,6 +27,7 @@ from pathlib import Path
 
 from app_binary import find_app
 from check_release import VERSION, package_release
+from chezmoi_fixture import copy_source
 
 try:
     import tomllib
@@ -49,6 +50,7 @@ CLEAN_SOURCE_FILES = (
     "modify_dot_profile",
     "dot_pixi/manifests/pixi-global.toml.tmpl",
     "private_dot_config/dotfiles/context.json.tmpl",
+    "private_dot_config/dotfiles/private_fleet.json.tmpl",
     "private_dot_config/dotfiles/downloads.json.tmpl",
     "private_dot_config/dotfiles/env.sh",
     "private_dot_config/dotfiles/policy.json.tmpl",
@@ -166,22 +168,6 @@ def _assemble_clean_source(dest: Path) -> None:
     ):
         assert not (dest / excluded).exists(), f"excluded path leaked into clean sample: {excluded}"
     assert not list(dest.rglob("*.age")), "encrypted .age files must not exist in clean sample"
-
-
-def _copy_existing_source(dest: Path) -> None:
-    dest.mkdir(parents=True, exist_ok=True)
-    names = subprocess.check_output(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        cwd=ROOT,
-    )
-    for name in os.fsdecode(names).removesuffix("\0").split("\0"):
-        if not name:
-            continue
-        src = ROOT / name
-        if src.is_file() or src.is_symlink():
-            target = dest / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, target, follow_symlinks=False)
 
 
 def _setup_isolated_env(
@@ -613,6 +599,9 @@ def _run_clean_sample(rust_app: str, real_chezmoi: str, archive: Path) -> None:
         assert doc["checks"]["chezmoi"]["theme"] == "rose-pine", doc
         assert doc["checks"]["chezmoi"]["bundles"] == ["core", "dev"], doc
         assert doc["checks"]["system"]["skipped"] is True, doc["checks"]["system"]
+        fleet = home / ".config/dotfiles/fleet.json"
+        assert fleet.stat().st_mode & 0o777 == 0o600
+        assert json.loads(fleet.read_text())["machine"] == "lab-server"
         assert doc["checks"]["system"]["skip_reason"] == "rootless host", doc["checks"]["system"]
         assert doc["checks"]["agents"]["agent_tools_selected"] is False, doc["checks"]["agents"]
         assert doc["checks"]["agents"]["status"] == "ok", doc["checks"]["agents"]
@@ -756,7 +745,7 @@ def _run_existing_profile(rust_app: str, real_chezmoi: str, archive: Path) -> No
         home = root / "home"
         home.mkdir()
 
-        _copy_existing_source(source)
+        copy_source(source)
         env, chezmoi_base, tool_log, sudo_log, _host_svc_log = _setup_isolated_env(
             root, source, home, archive, real_chezmoi
         )
@@ -803,6 +792,10 @@ def _run_existing_profile(rust_app: str, real_chezmoi: str, archive: Path) -> No
         assert doc["checks"]["agents"]["agent_notify"] is True, doc["checks"]["agents"]
         assert doc["checks"].get("herdr") is not None, "herdr doctor check must stay active on workstation"
         assert doc["checks"]["secrets"]["policy_json_valid"] is True, doc["checks"]["secrets"]
+        config = home / ".config/dotfiles"
+        assert set(json.loads((config / "context.json").read_text())["machines"]) == {"workstation"}
+        assert (config / "fleet.json").stat().st_mode & 0o777 == 0o600
+        assert json.loads((config / "fleet.json").read_text())["machines"] == baseline_machines
         assert doc["checks"]["system"]["skipped"] is False, doc["checks"]["system"]
         assert doc["checks"]["system"]["managed_files"] > 0, doc["checks"]["system"]
 
@@ -831,6 +824,9 @@ def _run_existing_profile(rust_app: str, real_chezmoi: str, archive: Path) -> No
         assert jail_plan["gh_agent_active"] is False, jail_plan
         assert jail_plan["command"][:4] == ["codex", "-s", "danger-full-access", "--no-daemon"], jail_plan
         assert jail_plan["blocked_tcp_ports"] == [23001], jail_plan
+        assert str(config / "fleet.json") in jail_plan["masked_files"]
+        assert str(config) not in jail_plan["ro_dirs"]
+        assert str(config / "context.json") in jail_plan["ro_files"]
         assert str(home / ".netrc") in jail_plan["masked_files"], jail_plan
         assert str(home / ".secrets") in jail_plan["masked_dirs"], jail_plan
         assert str(home / ".config/rbw") in jail_plan["masked_dirs"], jail_plan
