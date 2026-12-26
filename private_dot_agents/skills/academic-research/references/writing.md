@@ -1,6 +1,6 @@
 # Scientific Writing, Theory, and Prose Cadence
 
-Checked on 2026-12-24.
+Checked on 2026-12-26.
 
 Synthesizes Paul Graham (*Write Simply*, 2021), Princeton ZLab (*Writing Guide*), and empirical Stage-1 lessons.
 
@@ -39,6 +39,10 @@ Synthesizes Paul Graham (*Write Simply*, 2021), Princeton ZLab (*Writing Guide*)
 
 - **Cut words ruthlessly (ZLab L.1)**: Prefer `"X does..."` over `"X is a method that does..."`, and `"to"` over `"in order to"`.
 - **Mix short and medium sentences freely (Paul Graham; ZLab L.4)**: Never force artificially long sentences. Avoid chaining `which`, `that`, `and`, or trailing `, -ing` participial clauses—start a new sentence instead. Avoid consecutive `A, B, or C` list enumerations and opening multi-citation bricks where one concrete example and 1–2 anchor citations carry the point cleanly.
+- **Spare, high-contrast cadence**:
+  - **Cut throat-clearing**: Drop wind-up announcements (*"To examine this mechanism, we write..."*, *"Two differences separate..."*); open directly with the claim, contrast, or definition.
+  - **Pair setup with a short verdict**: Follow a 15–20 word setup sentence with a 4–8 word verdict to land a contrast or takeaway (*"When the goal changes at test time, distributions fitted to past demonstrations quickly go stale. The physical constraint does not."*).
+  - **Prefer exact facts over dramatic modifiers**: Replace theatrical adjectives (*"unforgiving constraints"*, *"succeed remarkably"*) with exact physical or mathematical facts (*"a submanifold of measure zero"*), and never repeat in prose a list already shown in an adjacent figure or table.
 - **Plain, specific academic English (ZLab L.2, L.5–L.10)**:
   - Avoid promotional self-praise (`novel`, `critical`, `great`) and AI clichés (`delve`, `underscore`, `groundbreaking`, `tapestry`, `myriad`).
   - Never assert `"commonly assumed"` or `"widely believed"` without an explicit citation.
