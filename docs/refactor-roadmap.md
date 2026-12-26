@@ -1,6 +1,6 @@
 # One dotfiles for a new researcher and an existing installation
 
-Checked on 2026-12-26. Release baseline: `v0.21.0` (`a06ef96`; current `main` at `759d289`).
+Checked on 2026-12-26. Release baseline: `v0.21.0` (`a06ef96`; current `main` at `9d524c8`).
 
 **Target model:** one full-featured public `dotfiles` distribution (engine + generic Linux/researcher environment) that neither new users nor the maintainer ever fork. Single-machine users customize via `~/.config/dotfiles/local.toml`; multi-host maintainers attach one client-side encrypted private overlay (`dotfiles-private`) split into two cryptographic trust tiers (`shared/` and `personal/`).
 
@@ -79,37 +79,62 @@ Security boundaries follow who can read the host's RAM/disk, not `.chezmoiignore
 
 ### M6 — Zero-fork overlay, two-tier trust split, and publicization (next)
 
-Keep existing bundles unchanged during M6 so the public/private split stays isolated from bundle refactoring. Execute in three sequential, reversible PRs:
+Keep existing bundles unchanged during M6 so the public/private split stays isolated from bundle refactoring. Execute in five small, sequential, reversible PRs (**PR 1A / 1B / 1C**, then **PR 2** and **PR 3**):
 
-#### M6 PR 1 — Local overrides, `dotfiles overlay`, and agent context boundaries (in-place, zero breakage)
+#### M6 PR 1A — Truthful `dry-run`, sandbox boundaries, and fail-closed policy (in-place)
 
-1. **Additive/subtractive data hooks (forward-compatible schema):**
-   - Update [.chezmoi.toml.tmpl](../.chezmoi.toml.tmpl) to glob `.chezmoidata/*machines*.toml` (matching `themes-*.toml`). Ignore `.chezmoidata/90-private-*.toml` and `.chezmoidata/99-local.toml` in `.gitignore`.
-   - Extend [.chezmoitemplates/software-selection](../.chezmoitemplates/software-selection) and [.chezmoitemplates/agent-reconcile.py](../.chezmoitemplates/agent-reconcile.py) to support `extra_packages`, `extra_mise`, `exclude_mise`, `extra_downloads`, `exclude_downloads`, and `[agents.overlays.*]`.
-   - Design `~/.config/dotfiles/local.toml` so its schema stays forward-compatible with future M7 keys (such as `apps.<name> = "external"`).
-2. **`dotfiles overlay` command and `overlay` reconcile domain:**
-   - Implement `dotfiles overlay attach|status|edit` and an `overlay` reconcile step that links `~/.local/share/dotfiles-private/data/*.toml` and `~/.config/dotfiles/local.toml`, decrypts `shared/` with the `shared` Age key and `personal/` with the `personal` Age key (only on `personal`-tier hosts), and tracks deployed paths in `~/.local/state/dotfiles/overlay-manifest.json`.
-   - Missing keys or unavailable overlay repos must fail open without pruning existing deployed targets (`Pending`, never silent deletion).
-   - Extend [app/runtime/reconcile/system.py](../app/runtime/reconcile/system.py) to stack `system/` roots (`public/system/<bundle>` < `private/system/<bundle>` < `private/system/<machine>`) under one `/var/lib/dotfiles/managed-system-files` ledger.
-   - Support modular personal agent instructions (public `~/.agents/AGENTS.md` + optional private overlay snippet) without hardcoding personal network tools in the public base.
-3. **Minimal agent-visible context & tiered skill visibility:**
-   - Stop dumping the full multi-host `machines` / `vpns` / `wireguard` tables into agent-readable `~/.config/dotfiles/context.json` (project a minimal per-host view, or separate control-plane metadata from the agent RO mount).
-   - Enforce tiered skill visibility in [app/runtime/reconcile/skills.py](../app/runtime/reconcile/skills.py) and [app/src/jail/](../app/src/jail/) so `shared`-tier compute/path notes can stay readable to jailed agents while `personal/` recovery and ops docs remain invisible.
-   - Make `load_policy()` fail closed on corrupt policy files rather than silently falling back past user restrictions.
-4. **Tests:** add offline coverage for `base only`, `base + local.toml`, and `base + two-tier private overlay` (verifying that a `shared` host skips `personal/` cleanly without error or pruning).
+1. **Truthful `sync --dry-run` & connectivity safety:**
+   - Have [app/src/cli/commands.rs](../app/src/cli/commands.rs) always render a candidate `reconcile.json` for `dotfiles sync --dry-run` rather than reusing the old deployed file.
+   - Surface planned VPN/WireGuard `restart`/`stop`/`off` actions in [app/runtime/reconcile/user_services.py](../app/runtime/reconcile/user_services.py) dry-run output, and never auto-restart already-active network services when `reconcile-state.json` is missing or unreadable (`Pending` instead).
+2. **Narrow `.config/dotfiles` sandbox exposure & physically separate `personal/`:**
+   - Replace the broad `.config/dotfiles` entry in `policy.jail.home_ro_dirs` with `.config/dotfiles/themes` plus explicit `home_ro_files` (`env.sh`, `context.json`, `policy.json`), keeping `reconcile.json`, `mosh-pixi-hosts`, `downloads.json`, `wireguard/`, and host-only fleet data outside the agent mount.
+   - Remove `.config/chezmoi/chezmoi.toml` from `home_ro_files`, add `.config/dotfiles/wireguard`, `.config/dotfiles/fleet.json`, `.config/chezmoi/chezmoi.toml`, `.config/chezmoi/personal.key`, `.config/dotfiles/local.toml`, and `.local/share/dotfiles-private` to mandatory protected roots, and strip Age/SOPS credential env vars inside `agent-jail`.
+   - Place `personal/` recovery and ops docs under `~/.local/share/dotfiles/personal/` (outside `.agents/` and all sandbox mounts, preventing post-start directory leak windows); extend [app/src/tui/docs.rs](../app/src/tui/docs.rs) to also scan it for host TUI operators.
+3. **Isomorphic single-host `context.json` + `0600` `fleet.json`:**
+   - Trim `~/.config/dotfiles/context.json` to the active machine's sanitized spec plus theme/bundle catalogs (zero sibling hosts, `vpns`, or `wireguard`).
+   - Render full `machines` / `vpns` / `wireguard` to `0600` `~/.config/dotfiles/fleet.json`; have [app/src/infra.rs](../app/src/infra.rs) overlay readable `fleet.json` (only those fleet fields) onto the same `ChezmoiData` struct, and never fall back to live `chezmoi data` inside `agent-jail`.
+4. **Fail-closed `load_policy()`:**
+   - Return `Result<PolicyFile>` from `load_policy()` in [app/src/jail/policy.rs](../app/src/jail/policy.rs) (and align [app/runtime/alma-server-sandbox](../app/runtime/alma-server-sandbox)): fall back to defaults only when no `--policy` flag was passed and the default file is truly `ENOENT` (excluding dangling symlinks); reject corrupt JSON, invalid schema/ports, and `home_ro_files` paths overlapping protected roots. Keep `dotfiles doctor` distinguishing missing default policy from invalid policy.
+
+#### M6 PR 1B — Native `chezmoi.toml [data]` overlays, `local.toml`, and unified selection (in-place)
+
+1. **Zero-symlink data overlay via `.chezmoi.toml.tmpl` (`[data]`):**
+   - Have [.chezmoi.toml.tmpl](../.chezmoi.toml.tmpl) read optional `~/.local/share/dotfiles-private/data/*.toml` and `~/.config/dotfiles/local.toml` directly (`stat` + `include` + `deepCopy`/`mustMergeOverwrite`) and write the merged overlay tables into `0600` `~/.config/chezmoi/chezmoi.toml` (`[data]`). The public repo `.chezmoidata/` stays untouched (no symlinks, no dangling-symlink crashes in `agent-jail` or bare `chezmoi`, and `chezmoi.toml` retains last-known-good `[data]` when the private repo is offline).
+   - Enforce a strict allowlist on `~/.config/dotfiles/local.toml` before merging (`[local]`, `[agents.overlays.local.*]`, `[policy.overlays.local.*]` only — `local.toml` cannot alter `machines.*.trust`, `system_policy`, or `policy.jail`).
+2. **Forward-compatible `local.toml`, unified selection, and `effective_pixi`:**
+   - Support `[local]` (`extra_packages`, `exclude_packages`, `extra_mise`, `exclude_mise`, `extra_downloads`, `exclude_downloads`, `agent_instructions`), `[local.pixi]`, and M7-reserved `[local.apps]` (validated and passed through without side effects).
+   - Extend [.chezmoitemplates/software-selection](../.chezmoitemplates/software-selection) and consolidate Rust's duplicated bundle loops (`doctor.rs`, `herdr.rs`, `tui/software.rs`) into `ChezmoiData::effective_selection()` in [app/src/model.rs](../app/src/model.rs); reject excludes that break bootstrap or active service dependencies (`mise`, `dotfiles`, `chezmoi`, `alma-server` when `alma = true`).
+   - Compute one `effective_pixi` shared across [pixi/config.toml.tmpl](../private_dot_config/pixi/config.toml.tmpl), [policy.json.tmpl](../private_dot_config/dotfiles/policy.json.tmpl), [reconcile.json.tmpl](../private_dot_config/dotfiles/reconcile.json.tmpl), and [toolchain.py](../app/runtime/reconcile/toolchain.py).
+3. **Agent overlays, modular `AGENTS.md`, and authoritative `vpns_config` digest:**
+   - Extend [.chezmoitemplates/agent-reconcile.py](../.chezmoitemplates/agent-reconcile.py) to merge `[agents.overlays.*]` with `"local"` explicitly ordered last (`'l' < 'p'`).
+   - Convert `private_dot_agents/AGENTS.md` to `AGENTS.md.tmpl` concatenating plain-text agent-safe base + optional overlay/`local` instructions (no nested template execution).
+   - Hash the single authoritative `vpns.toml` file (private override when present, else public base) for `digests.vpns_config` in [reconcile.json.tmpl](../private_dot_config/dotfiles/reconcile.json.tmpl) and preserve `digests.system_tree` for raw `chezmoi apply` onchange triggers.
+
+#### M6 PR 1C — Native multi-source `chezmoi` `overlay` (2 keys) and stacked `system/` (in-place)
+
+1. **`dotfiles overlay` CLI & pre-apply refresh (`app/src/overlay.rs`):**
+   - Implement `dotfiles overlay attach|status|edit|add|chezmoi` as thin wrappers around `~/.local/share/dotfiles-private` and native `chezmoi -S <tier>` invocations.
+   - During `dotfiles sync`, refresh `chezmoi.toml` via `chezmoi init` when `local.toml` or an attached, readable private repo's `data/*.toml` changed (skipping `init` if an attached private repo is offline so last-known-good `[data]` is preserved). On `dotfiles sync --update`, `git pull --ff-only` the private repo (fail-open to `Pending` when offline).
+   - Route private write paths ([wg.rs](../app/src/wg.rs), TUI edit hints/actions) to the owning overlay source when attached instead of writing private files back to public `dotfiles`.
+2. **Native multi-source `overlay` reconcile domain & two-key bootstrap:**
+   - Keep `~/.config/chezmoi/key.txt` as the `shared` Age key and add `~/.config/chezmoi/personal.key` for `personal` (two keys total, zero transitional third identity). Only `personal` (`vault`) hosts bootstrap keys via `rbw`; `shared` hosts never sign into personal Bitwarden.
+   - Add `app/runtime/reconcile/overlay.py` (`secrets → overlay → system → toolchain → skills → integrations → user-services`), treating `dotfiles-private/shared/` and `dotfiles-private/personal/` as standard `chezmoi` source trees with generated per-tier config (`umask = 0o022`, minimal `[data]`, `useBuiltinAge = true`), independent `--persistent-state` (`~/.local/state/dotfiles/overlay/{shared,personal}.boltdb`), and `--less-interactive --error-on-conflict --no-tty`. Re-verify public `chezmoi verify` after overlay applies; skip missing repos or keys (`Not selected` / `Pending`) without pruning deployed targets.
+3. **Three-tier `system/` stacking with offline freeze:**
+   - Extend [app/runtime/reconcile/system.py](../app/runtime/reconcile/system.py) and [app/src/doctor.rs](../app/src/doctor.rs) to stack `public/system/<bundle>` < `private/system/bundles/<bundle>` < `private/system/machines/<machine>` under `/var/lib/dotfiles/managed-system-files` (avoiding bundle/machine name collisions), writing `# system-roots:` across manifest writes. If an attached private repo or its `system/` tree is unavailable/unreadable, freeze the entire `system` domain (`Pending`: no install, overwrite, prune, or reload).
+4. **Tests:** add offline coverage across `base only`, `base + local.toml`, and `base + two-tier private overlay` (verifying truthful `dry-run`, `shared` hosts skipping `personal/` cleanly, offline private repos preserving `~` and `/`, and corrupt `policy.json` failing closed).
 
 #### M6 PR 2 — Stand up `dotfiles-private` and migrate live machines
 
-1. Create private `dotfiles-private` with `gitleaks` and ciphertext hooks enforcing encryption under `shared/` and `personal/` (including double-wrapping external SOPS YAML inventories under `personal/` so YAML keys are hidden from the remote).
-2. Migrate personal `machines.toml`, personal VPN configs, `[policy.overlays.personal]`, personal model overrides, private `AGENTS` instructions, host-specific `system/<host>/` files, SSH/WireGuard configs, private `machines` skill (split into `shared/` compute notes vs `personal/` recovery/ops docs), and personal ops inventories.
-3. Cut over live hosts incrementally: solo personal hosts first (`dotfiles sync --dry-run` → byte-for-byte parity → `dotfiles sync`), then shared servers (read-only deploy key + `shared` key only), then public edge/VPS hosts (pure public profile, zero private repo or keys).
+1. Create private `dotfiles-private` with `gitleaks` and ciphertext hooks enforcing encryption under `shared/` and `personal/` (including double-wrapping external SOPS YAML inventories under `personal/`). Keep `personal`-only sensitive metadata out of plaintext `data/` (since `shared` hosts read `data/` via their read-only deploy key).
+2. Migrate personal `machines.toml`, personal VPN configs, `[policy.overlays.personal]`, personal model overrides, agent-safe private `AGENTS` instructions, host-specific `system/{bundles,machines}/` files, SSH/WireGuard configs, private `machines` skill (`shared/` compute notes under `~/.agents/skills/machines/references/` vs `personal/` recovery/ops docs under `~/.local/share/dotfiles/personal/`), and personal ops inventories.
+3. Cut over live hosts incrementally: solo personal hosts first (`dotfiles sync --dry-run` → zero unexpected network/system actions → `dotfiles sync`), then shared servers (read-only deploy key + `key.txt` only), then public edge/VPS hosts (pure public profile, zero private repo or keys).
 
-#### M6 PR 3 — De-personalize public `dotfiles`, tighten full-repo guard, and rotate `shared` key
+#### M6 PR 3 — De-personalize public `dotfiles`, tighten full-repo guard, and rotate credentials
 
 1. Replace personal machine entries in public `.chezmoidata/machines.toml` with generic presets (`minimal`, `server`, `desktop`, `laptop`).
 2. Remove all remaining personal coupling from public tracked files: personal model pins & `strict = true` default in `.chezmoidata/agents.toml`, personal proxy/VPN/IP literals in `AGENTS.md`, `app/src/` (`wg.rs`, `underlay.rs`, `upgrade/runner.rs`, `jail/policy.rs`), `system/`, `docs/`, and all `encrypted_*.age` files. Replace proxy-specific download checks with a generic network-cost hook.
 3. Upgrade [check_repo_invariants.py](../tests/check_repo_invariants.py) to scan all tracked public files (including `.toml`, `.md`, filenames, and tests) for personal identifiers, move personal-host assertions into `dotfiles-private`, and upgrade `mise run dual-profile` to validate the full public repo directly.
-4. Rotate the `shared` Age key after cutover so any archived copies of old public `.age` blobs become unusable.
+4. Rotate any exposed credentials and rotate the `shared` Age key for future ciphertexts (note: key rotation protects future blobs, while credential rotation invalidates previously archived copies).
 
 **Exit for M6:** public `dotfiles` contains zero private hosts, zero `.age` files, and works out of the box for a stranger on a rootless Linux server or desktop; all maintainer hosts run stably on `public dotfiles + dotfiles-private` for several weeks with zero regressions.
 
