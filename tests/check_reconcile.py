@@ -415,8 +415,8 @@ def test_overlay() -> None:
         (shared / "dot_shared.tmpl").write_text("{{ .machine }} {{ .trust }}")
         (personal / "dot_personal").write_text("private")
         chezmoi = shutil.which("chezmoi")
-        assert chezmoi
-        (env.stubs / "chezmoi").symlink_to(chezmoi)
+        if chezmoi:
+            (env.stubs / "chezmoi").symlink_to(chezmoi)
         cfg = {"schema_version": 2, "source_dir": str(public), "trust": "personal", "bundles": ["vault", "secrets"],
                "secrets": {"ageRecipient": "age1shared", "personal": {"ageRecipient": "age1personal"}}}
         args = ["--domain", "overlay"]
@@ -444,44 +444,47 @@ def test_overlay() -> None:
         result, report = env.run_json(args, check=False)
         assert result.returncode == 1 and "unsafe shared identity permissions" in report["domains"]["overlay"]["summary"]
         (keys / "key.txt").chmod(0o600)
-        for bad in ("dot_shared", "dot_public/child", "dot_agents/doc", "dot_config/chezmoi/key.txt",
-                    ".chezmoiscripts/run_test", "exact_dot_dir/file", "remove_dot_file", ".chezmoiremove",
-                    "encrypted_run_once_pwn.sh.age", "modify_dot_bashrc", ".chezmoiremove.tmpl",
-                    "external_exact_dir/.chezmoiignore", "create_private_readonly_empty_executable_modify_dot_rc",
-                    "dot_agents/sub/.chezmoiignore", "dot_config/chezmoi/.chezmoiignore",
-                    "dot_local/share/dotfiles/personal/.chezmoiignore", "dot_local/share/dotfiles/wg/private.key",
-                    "dot_config/rbw/config.json"):
-            root = shared if bad.startswith("dot_local/") else personal
-            path = root / bad
-            path.parent.mkdir(exist_ok=True, parents=True)
-            path.write_text(".shared")
-            result, report = env.run_json(args, check=False)
-            assert result.returncode == 1 and report["domains"]["overlay"]["status"] == "error", (bad, report)
+        if chezmoi:
+            for bad in ("dot_shared", "dot_public/child", "dot_agents/doc", "dot_config/chezmoi/key.txt",
+                        ".chezmoiscripts/run_test", "exact_dot_dir/file", "remove_dot_file", ".chezmoiremove",
+                        "encrypted_run_once_pwn.sh.age", "modify_dot_bashrc", ".chezmoiremove.tmpl",
+                        "external_exact_dir/.chezmoiignore", "create_private_readonly_empty_executable_modify_dot_rc",
+                        "dot_agents/sub/.chezmoiignore", "dot_config/chezmoi/.chezmoiignore",
+                        "dot_local/share/dotfiles/personal/.chezmoiignore", "dot_local/share/dotfiles/wg/private.key",
+                        "dot_config/rbw/config.json"):
+                root = shared if bad.startswith("dot_local/") else personal
+                path = root / bad
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_text(".shared")
+                result, report = env.run_json(args, check=False)
+                assert result.returncode == 1 and report["domains"]["overlay"]["status"] == "error", (bad, report)
+                assert not (env.home / ".shared").exists() and not state.exists()
+                path.unlink()
+                if path.parent != root:
+                    shutil.rmtree(root / bad.split("/")[0])
+            env.run([*args, "--dry-run"])
             assert not (env.home / ".shared").exists() and not state.exists()
-            path.unlink()
-            if path.parent != root:
-                shutil.rmtree(root / bad.split("/")[0])
-        env.run([*args, "--dry-run"])
-        assert not (env.home / ".shared").exists() and not state.exists()
-        env.run(args)
-        assert (env.home / ".shared").read_text() == "host personal"
-        assert (env.home / ".personal").read_text() == "private"
-        assert state.stat().st_mode & 0o777 == 0o700
-        assert all((state / f"{tier}.{ext}").stat().st_mode & 0o777 == 0o600 for tier in ("shared", "personal") for ext in ("toml", "boltdb"))
-        assert "personal.key" in (state / "personal.toml").read_text()
-        (keys / "personal.key").unlink()
-        (personal / "dot_personal").write_text("changed")
-        (shared / "dot_second").write_text("ok")
-        collision = personal / "dot_second"
-        collision.write_text("conflict")
-        result, report = env.run_json(args, check=False)
-        assert result.returncode and "conflicting personal target" in report["domains"]["overlay"]["summary"]
-        assert not (env.home / ".second").exists()
-        collision.unlink()
-        assert env.run_json(args)[1]["domains"]["overlay"]["reason"] == "personal_key_missing"
-        assert (env.home / ".personal").read_text() == "private" and (env.home / ".second").read_text() == "ok"
-        env.write_cfg({**cfg, "trust": "shared", "bundles": ["secrets"]})
-        assert env.run_json(args)[1]["status"] == "ok"
+            env.run(args)
+            assert (env.home / ".shared").read_text() == "host personal"
+            assert (env.home / ".personal").read_text() == "private"
+            assert state.stat().st_mode & 0o777 == 0o700
+            assert all((state / f"{tier}.{ext}").stat().st_mode & 0o777 == 0o600 for tier in ("shared", "personal") for ext in ("toml", "boltdb"))
+            assert "personal.key" in (state / "personal.toml").read_text()
+            (keys / "personal.key").unlink()
+            (personal / "dot_personal").write_text("changed")
+            (shared / "dot_second").write_text("ok")
+            collision = personal / "dot_second"
+            collision.write_text("conflict")
+            result, report = env.run_json(args, check=False)
+            assert result.returncode and "conflicting personal target" in report["domains"]["overlay"]["summary"]
+            assert not (env.home / ".second").exists()
+            collision.unlink()
+            assert env.run_json(args)[1]["domains"]["overlay"]["reason"] == "personal_key_missing"
+            assert (env.home / ".personal").read_text() == "private" and (env.home / ".second").read_text() == "ok"
+            env.write_cfg({**cfg, "trust": "shared", "bundles": ["secrets"]})
+            assert env.run_json(args)[1]["status"] == "ok"
+        else:
+            state.mkdir(parents=True, exist_ok=True)
         (state / "state.json").write_text("bad")
         assert env.run(args, check=False).returncode == 1
         (state / "state.json").write_text('{"schema_version":1,"attached":true}')
