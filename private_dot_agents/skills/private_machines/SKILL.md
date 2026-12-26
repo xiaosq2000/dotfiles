@@ -5,7 +5,7 @@ description: "Look up host-specific access, compute, storage, or service facts f
 
 # Machines
 
-Checked on 2026-12-25.
+Checked on 2026-12-26.
 
 Run `dotfiles machine` only if the current host is unknown. Do not infer it from the hostname.
 Read `references/<host>.md` for access, resources, or host-wide boundaries.
