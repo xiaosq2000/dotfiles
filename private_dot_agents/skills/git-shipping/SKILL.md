@@ -5,12 +5,14 @@ description: Draft commit messages, commit, push, create or remove worktrees, an
 
 # Git shipping
 
-A repository's `AGENTS.md` overrides these defaults, such as its base branch,
-scopes, checks or worktree location.
+A repository's `AGENTS.md` overrides these defaults, including base branch,
+scopes, checks, worktree location, and autonomous PR or merge cadence on
+integration branches.
 
-Do only the steps the user asked for. Creating a branch does not mean pushing
-it, and opening a PR does not mean merging it. A request for a message ends with
-the message.
+Unless repository `AGENTS.md` grants autonomous shipping on an integration
+branch, do only the steps the user asked for. Creating a branch does not mean
+pushing it, and opening a PR does not mean merging it. Never push to or merge
+into a protected release branch (such as `main`) without explicit approval.
 
 ## Commits
 
@@ -19,8 +21,10 @@ the message.
   `git log --oneline`, or leave it out for a change across the repository.
 - Keep the summary imperative, 72 characters or fewer, with no period. Add a
   body only for a reason the diff does not show.
+- Fold same-subject follow-up edits into an unpushed commit (`git commit --amend`)
+  when local history stays clean; never rewrite or amend pushed commits.
 - Let hooks run, and skip them only when the user asks. If a hook fails, fix
-  the cause and commit again rather than amending an older commit.
+  the cause and commit again.
 
 ## Worktrees
 
@@ -29,19 +33,30 @@ the message.
 | Create | `git worktree add .worktrees/<topic> -b <type>/<topic>` |
 | Remove | `git worktree remove .worktrees/<topic>`, then `git branch -d <type>/<topic>` |
 
-- Check that `.gitignore` lists `.worktrees/` before creating one.
-- Before removing one, check for uncommitted and untracked files. Force the
+- Place worktrees outside the repository (e.g., `../` or `/tmp`) when repo
+  `AGENTS.md` requires it; otherwise check that `.gitignore` lists `.worktrees/`.
+- Before removing a worktree, check for uncommitted and untracked files. Force
   removal only when git refuses because a submodule was initialized and
   `git status` in the worktree is clean.
-- After a squash merge, `git branch -d` refuses. Check that the PR merged and
-  the branch has no later commits, then use `git branch -D`.
+- After a squash merge, remove the worktree first, verify the PR merged and the
+  branch has no later commits, then delete the local branch with `git branch -D`.
 
 ## Push and PR
 
+- Keep one PR to one verified, reversible logical unit: iterate with multiple
+  commits and pushes on the topic branch until local checks, CI, and
+  target-environment validation pass, then squash-merge once.
+- Split into separate PRs only when changes are orthogonal and should be
+  independently revertible.
 - Push a new branch with `git push -u origin <branch>`.
-- Open the PR with `gh pr create` against the base branch, which is the
-  default branch unless `AGENTS.md` names another.
-- Merge by squash. Never force-push a shared branch.
+- Open the PR with `gh pr create` against the base branch (default branch unless
+  `AGENTS.md` names another) using a Conventional Commit title, a 1-2 sentence
+  TL;DR, and concrete verification results. Follow `.github/PULL_REQUEST_TEMPLATE.md`
+  when present.
+- Wait for required checks (`gh pr checks <n> --watch`) to pass before merging.
+- Merge by squash with `gh pr merge <n> --squash --delete-branch` (omit
+  `--delete-branch` if the branch is checked out in a separate worktree). Never
+  force-push a shared branch.
 
 Report the branch, the checks and their results, and the commit, PR URL or
 merge state.
