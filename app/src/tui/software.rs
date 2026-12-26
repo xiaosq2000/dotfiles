@@ -281,26 +281,23 @@ impl Inventory {
             row.ok = self.present.contains(&format!("{}:{}", row.layer, row.id));
             row.status = if row.ok { "present" } else { "not found" }.into();
         }
-        // A missing applied catalog should not hide a bundle's expected Pixi environments.
+        // A stale applied catalog must neither hide additions nor reselect excluded packages.
         if snapshot.report.checks.toolchain.status != "loading"
             && let Some(data) = &snapshot.data
         {
-            for bundle in &snapshot.report.checks.chezmoi.bundles {
-                let Some(spec) = data.bundles.get(bundle) else {
-                    continue;
-                };
-                for id in &spec.packages {
-                    if !rows.iter().any(|row| row.layer == "pixi" && row.id == *id) {
-                        rows.push(ToolchainRow {
-                            layer: "pixi",
-                            category: "uncatalogued",
-                            id: id.clone(),
-                            detail: "Selected by bundle; not in applied upgrade catalog".into(),
-                            status: "unverified".into(),
-                            ok: true,
-                            ..Default::default()
-                        });
-                    }
+            let packages = data.effective_selection(&crate::infra::active_machine_name(data)).packages;
+            rows.retain(|row| row.layer != "pixi" || row.category == "manager" || packages.contains(&row.id));
+            for id in packages {
+                if !rows.iter().any(|row| row.layer == "pixi" && row.id == id) {
+                    rows.push(ToolchainRow {
+                        layer: "pixi",
+                        category: "uncatalogued",
+                        id,
+                        detail: "Selected; not in applied upgrade catalog".into(),
+                        status: "unverified".into(),
+                        ok: true,
+                        ..Default::default()
+                    });
                 }
             }
         }

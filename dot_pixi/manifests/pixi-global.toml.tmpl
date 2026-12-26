@@ -33,8 +33,9 @@ version = 1
 {{-     end -}}
 {{-   end -}}
 {{- end }}
-[envs.{{ $pkg }}]
+{{- $key := ternary (quote $pkg) $pkg (contains "." $pkg) }}
+[envs.{{ $key }}]
 channels = ["conda-forge"]
-dependencies = { {{ $pkg }} = {{ $source }} }
-exposed = { {{ range $i, $bin := $exposed }}{{ if $i }}, {{ end }}{{ $bin }} = {{ $bin | quote }}{{ end }} }
+dependencies = { {{ $key }} = {{ $source }} }
+exposed = { {{ range $i, $bin := $exposed }}{{ if $i }}, {{ end }}{{ ternary (quote $bin) $bin (contains "." $bin) }} = {{ $bin | quote }}{{ end }} }
 {{ end -}}

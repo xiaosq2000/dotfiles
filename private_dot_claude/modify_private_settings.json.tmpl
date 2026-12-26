@@ -1,4 +1,5 @@
-{{- $spec := dict "agents" .agents "bundles" (index .machines .machine).bundles "claude_profile" (get . "claude_profile" | default .agents.privacy.claude_profile_default) | toJson -}}
+{{- $m := index .machines .machine -}}
+{{- $spec := dict "agents" .agents "bundles" $m.bundles "claude_profile" (get . "claude_profile" | default (get $m "claude_profile")) | toJson -}}
 #!/bin/sh
 # Thin shim delegating ~/.claude/settings.json reconciliation to agent-reconcile.py.
 if ! command -v python3 >/dev/null 2>&1; then

@@ -1,4 +1,4 @@
-{{- $pixi := get (index .machines .machine) "pixi" | default dict -}}
+{{- $pixi := includeTemplate "effective-pixi" . | fromJson -}}
 {{- $detached := get $pixi "detachedEnvironments" | default "" -}}
 {{- $repodata := get $pixi "repodataDir" | default "" -}}
 # pixi's global configuration, rendered from the `{{ .machine }}` entry of

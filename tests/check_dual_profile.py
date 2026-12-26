@@ -43,6 +43,7 @@ CLEAN_SOURCE_FILES = (
     ".chezmoiignore",
     ".chezmoiscripts/run_onchange_before_00-masked-dirs.sh.tmpl",
     ".chezmoiscripts/run_onchange_after_10-reconcile.sh.tmpl",
+    ".chezmoitemplates/effective-pixi",
     ".chezmoitemplates/software-selection",
     ".chezmoitemplates/theme-targets",
     "dot_bashrc",
@@ -608,7 +609,7 @@ def _run_clean_sample(rust_app: str, real_chezmoi: str, archive: Path) -> None:
         assert doc["checks"].get("herdr") is None, doc["checks"].get("herdr")
         assert doc["checks"]["secrets"]["policy_json_valid"] is True, doc["checks"]["secrets"]
         assert doc["checks"]["reconcile"]["status"] == "ok", doc["checks"]["reconcile"]
-        expected_mise = ["dotfiles", "starship", "fzf", "ripgrep", "uv", "ruff"]
+        expected_mise = ["dotfiles", "fzf", "ripgrep", "ruff", "starship", "uv"]
         assert doc["checks"]["toolchain"]["selected_mise_tools"] == expected_mise, doc["checks"]["toolchain"]
         assert doc["checks"]["toolchain"]["missing_mise_shims"] == [], doc["checks"]["toolchain"]
         lower_doc = doc_raw.lower()
@@ -733,11 +734,7 @@ def _run_existing_profile(rust_app: str, real_chezmoi: str, archive: Path) -> No
     baseline_tools = tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text(encoding="utf-8"))
     ws_spec = baseline_machines["workstation"]
     expected_bundles = list(ws_spec["bundles"])
-    expected_mise: list[str] = []
-    for b in expected_bundles:
-        for tid in baseline_tools["bundles"][b].get("mise", []):
-            if tid not in expected_mise:
-                expected_mise.append(tid)
+    expected_mise = sorted({tid for b in expected_bundles for tid in baseline_tools["bundles"][b].get("mise", [])})
 
     with tempfile.TemporaryDirectory(prefix="dotfiles-m1-existing-") as tmp:
         root = Path(tmp)

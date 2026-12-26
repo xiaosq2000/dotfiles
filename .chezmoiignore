@@ -44,6 +44,10 @@ tests
 # but ~/.config/chezmoi is a directory this repository does write to, so say so
 # explicitly.
 .config/chezmoi/key.txt
+.config/chezmoi/personal.key
+.config/dotfiles/local.toml
+.local/share/dotfiles/personal
+.local/share/dotfiles-private
 
 # ssh private keys, for the same reason. chezmoi does not manage them, and a
 # stray `chezmoi add ~/.ssh` must not start. With this entry chezmoi refuses the

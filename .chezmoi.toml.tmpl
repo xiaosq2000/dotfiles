@@ -33,11 +33,68 @@ so itself when the template no longer matches the generated config.
    keeps it the single source of truth rather than copying the hostname patterns
    into this file.
 */ -}}
+{{- /* Store only the overrides: chezmoi merges [data] into the source data at render time. */ -}}
+{{- $dataHome := env "XDG_DATA_HOME" | default (joinPath .chezmoi.homeDir ".local/share") -}}
+{{- $configHome := env "XDG_CONFIG_HOME" | default (joinPath .chezmoi.homeDir ".config") -}}
+{{- $overlay := dict -}}
+{{- range $path := glob (joinPath $dataHome "dotfiles-private/data/*.toml") | sortAlpha -}}
+{{-   $doc := include $path | fromToml -}}
+{{-   $overlay = mustMergeOverwrite (deepCopy $overlay) $doc -}}
+{{- end -}}
+{{- $localPath := joinPath $configHome "dotfiles/local.toml" -}}
+{{- if stat $localPath -}}
+{{-   $doc := include $localPath | fromToml -}}
+{{-   if omit $doc "local" "agents" "policy" -}}
+{{-     fail "local.toml: only local, agents and policy are allowed" -}}
+{{-   end -}}
+{{-   range $key, $table := omit $doc "local" -}}
+{{-     if or (not (kindIs "map" $table)) (omit $table "overlays") -}}
+{{-       fail (printf "local.toml: only %s.overlays is allowed" $key) -}}
+{{-     end -}}
+{{-     $overlays := get $table "overlays" -}}
+{{-     if or (not (kindIs "map" $overlays)) (omit $overlays "local") (not (kindIs "map" (get $overlays "local"))) -}}
+{{-       fail (printf "local.toml: only %s.overlays.local is allowed" $key) -}}
+{{-     end -}}
+{{-   end -}}
+{{-   if hasKey $doc "local" -}}
+{{-     if not (kindIs "map" $doc.local) -}}{{ fail "local must be a table" }}{{- end -}}
+{{-     $lists := list "extra_packages" "exclude_packages" "extra_mise" "exclude_mise" "extra_downloads" "exclude_downloads" -}}
+{{-     range $field, $value := $doc.local -}}
+{{-       if eq $field "apps" -}}
+{{-         if not (kindIs "map" $value) -}}{{ fail "local.apps must be a table" }}{{- end -}}
+{{-         range $name, $app := $value -}}
+{{-           if or (not (kindIs "string" $app)) (not $app) -}}
+{{-             fail (printf "local.apps.%s must be a non-empty string" $name) -}}
+{{-           end -}}
+{{-         end -}}
+{{-       else if eq $field "pixi" -}}
+{{-         if or (not (kindIs "map" $value)) (omit $value "cacheDir" "detachedEnvironments" "repodataDir") -}}
+{{-           fail "invalid local.pixi table" -}}
+{{-         end -}}
+{{-         $_ := includeTemplate "effective-pixi" $doc -}}
+{{-       else if eq $field "agent_instructions" -}}
+{{-         if not (kindIs "string" $value) -}}{{ fail "local.agent_instructions must be a string" }}{{- end -}}
+{{-       else if and (has $field $lists) (kindIs "slice" $value) -}}
+{{-         range $item := $value -}}
+{{-           if not (and (kindIs "string" $item) (ne $item "")) -}}
+{{-             fail (printf "local.%s entries must be non-empty strings" $field) -}}
+{{-           end -}}
+{{-         end -}}
+{{-       else -}}
+{{-         fail (printf "invalid local.%s" $field) -}}
+{{-       end -}}
+{{-     end -}}
+{{-   end -}}
+{{-   $overlay = mustMergeOverwrite (deepCopy $overlay) $doc -}}
+{{- end -}}
+{{- $overlay = omit $overlay "machine" "theme" -}}
 {{- $machines := (include ".chezmoidata/machines.toml" | fromToml).machines -}}
 {{- $secrets := dict -}}
 {{- if stat (joinPath .chezmoi.sourceDir ".chezmoidata/secrets.toml") -}}
 {{-   $secrets = get (include ".chezmoidata/secrets.toml" | fromToml) "secrets" | default dict -}}
 {{- end -}}
+{{- $machines = mustMergeOverwrite (deepCopy $machines) (get $overlay "machines" | default dict) -}}
+{{- $secrets = mustMergeOverwrite (deepCopy $secrets) (get $overlay "secrets" | default dict) -}}
 {{- /*
    Guess the machine from the hostname. Ranging over a map in a Go template
    visits keys in sorted order, so the result does not depend on file order, and
@@ -158,3 +215,6 @@ useBuiltinAge = true
     #
     # Currently: {{ (index $themes $theme).description }}
     theme = {{ $theme | quote }}
+{{- if $overlay }}
+{{ dict "data" $overlay | toToml | trimPrefix "[data]\n" | trimSuffix "\n" }}
+{{- end }}

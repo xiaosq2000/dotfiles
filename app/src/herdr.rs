@@ -532,18 +532,18 @@ pub fn resolve_saved_machine<'a>(
     }
 }
 
-fn machine_selects_herdr(spec: &crate::model::MachineSpec, data: &ChezmoiData) -> bool {
-    if !spec.herdr_machines.is_empty() {
-        return true;
+fn machine_selects_herdr(machine: &str, data: &ChezmoiData) -> bool {
+    let Some(spec) = data.machines.get(machine) else {
+        return false;
+    };
+    if spec.software.exclude_mise.contains("herdr")
+        || (machine == data.machine && data.local.exclude_mise.contains("herdr"))
+    {
+        return false;
     }
-    if data.bundles.is_empty() {
-        return spec.bundles.iter().any(|b| b == "dev");
-    }
-    spec.bundles.iter().any(|b| {
-        data.bundles
-            .get(b)
-            .is_some_and(|bs| bs.mise.iter().any(|t| t == "herdr"))
-    })
+    !spec.herdr_machines.is_empty()
+        || (data.bundles.is_empty() && spec.bundles.iter().any(|b| b == "dev"))
+        || data.effective_selection(machine).mise.contains("herdr")
 }
 
 fn current_machine_herdr_meta(data: Option<&ChezmoiData>) -> (String, bool, Vec<String>) {
@@ -551,7 +551,7 @@ fn current_machine_herdr_meta(data: Option<&ChezmoiData>) -> (String, bool, Vec<
         return (String::new(), false, Vec::new());
     };
     let spec = d.machines.get(&d.machine);
-    let dev_selected = spec.is_some_and(|m| machine_selects_herdr(m, d));
+    let dev_selected = machine_selects_herdr(&d.machine, d);
     let declared = spec.map(|m| m.herdr_machines.clone()).unwrap_or_default();
     (d.machine.clone(), dev_selected, declared)
 }
@@ -723,7 +723,7 @@ pub fn completion_candidates(data: Option<&ChezmoiData>) -> Vec<(String, String)
         for (name, spec) in &d.machines {
             if name != &d.machine
                 && !spec.is_virtual
-                && machine_selects_herdr(spec, d)
+                && machine_selects_herdr(name, d)
                 && seen.insert(name.clone())
             {
                 items.push((name.clone(), spec.description.clone()));
@@ -1293,10 +1293,14 @@ mod tests {
             bundles: vec!["core".to_string(), "dev".to_string()],
             ..Default::default()
         };
-        assert!(!super::machine_selects_herdr(&clean_spec, &data));
+        data.machine = "host".into();
+        data.machines.insert(data.machine.clone(), clean_spec);
+        assert!(!super::machine_selects_herdr("host", &data));
 
         data.bundles.get_mut("dev").unwrap().mise.push("herdr".to_string());
-        assert!(super::machine_selects_herdr(&clean_spec, &data));
+        assert!(super::machine_selects_herdr("host", &data));
+        data.local.exclude_mise.insert("herdr".into());
+        assert!(!super::machine_selects_herdr("host", &data));
 
         // Explicit herdrMachines also opts in even without herdr in bundles.
         data.bundles.get_mut("dev").unwrap().mise.clear();
@@ -1305,6 +1309,9 @@ mod tests {
             herdr_machines: vec!["peer-a".to_string()],
             ..Default::default()
         };
-        assert!(super::machine_selects_herdr(&peer_spec, &data));
+        data.machines.insert("peer".into(), peer_spec.clone());
+        assert!(super::machine_selects_herdr("peer", &data));
+        data.machines.insert("host".into(), peer_spec);
+        assert!(!super::machine_selects_herdr("host", &data));
     }
 }

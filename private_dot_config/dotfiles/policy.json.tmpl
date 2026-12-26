@@ -1,8 +1,4 @@
-{{- $m := index .machines .machine -}}
-{{- $pixi := dict -}}
-{{- if and $m (hasKey $m "pixi") -}}
-{{-   $pixi = $m.pixi -}}
-{{- end -}}
+{{- $pixi := includeTemplate "effective-pixi" . | fromJson -}}
 {{- $machineRw := list -}}
 {{- range $k := list "cacheDir" "detachedEnvironments" "repodataDir" -}}
 {{-   $v := get $pixi $k -}}
@@ -17,13 +13,14 @@
     "jail" (list "hide_home_dirs" "blocked_tcp_ports" "home_ro_dirs" "home_ro_files" "common_rw_dirs")
     "repo" (list "unexposed_config_dirs") -}}
 {{- $overlays := get .policy "overlays" | default dict -}}
+{{- $namespaces := append (keys (omit $overlays "local") | sortAlpha) "local" -}}
 {{- range $section, $names := $fields -}}
   {{- $base := get $out $section | default dict -}}
   {{- $_ := set $out $section $base -}}
   {{- range $field := $names -}}
     {{- $items := get $base $field | default list -}}
-    {{- range $key := keys $overlays | sortAlpha -}}
-      {{- $extra := get (get $overlays $key) $section | default dict -}}
+    {{- range $key := $namespaces -}}
+      {{- $extra := get (get $overlays $key | default dict) $section | default dict -}}
       {{- if hasKey $extra $field -}}
         {{- $items = concat $items (get $extra $field) -}}
       {{- end -}}

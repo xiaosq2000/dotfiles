@@ -34,6 +34,48 @@
 {{- if (get $m "alma" | default false) -}}
 {{-   $downloads = append $downloads "alma-server" -}}
 {{- end -}}
+{{- /* Apply all additions before either set of exclusions. */ -}}
+{{- $selected := dict "packages" $packages "mise" $mise "downloads" $downloads -}}
+{{- $excluded := dict "packages" list "mise" list "downloads" list -}}
+{{- range $source := list $m (get . "local" | default dict) -}}
+{{-   range $field := list "packages" "mise" "downloads" -}}
+{{-     range $prefix, $target := dict "extra" $selected "exclude" $excluded -}}
+{{-       $key := printf "%s_%s" $prefix $field -}}
+{{-       if hasKey $source $key -}}
+{{-         $ids := get $source $key -}}
+{{-         if not (kindIs "slice" $ids) -}}{{ fail (printf "%s must be a list" $key) }}{{- end -}}
+{{-         range $id := $ids -}}
+{{-           if or (not (kindIs "string" $id))
+                    (and (eq $field "packages") (not (regexMatch "^[A-Za-z0-9._-]+$" $id)))
+                    (and (eq $field "mise") (not (hasKey $miseCatalog $id)))
+                    (and (eq $field "downloads") (not (hasKey $downloadsCatalog $id))) -}}
+{{-             fail (printf "invalid %s entry %v" $key $id) -}}
+{{-           end -}}
+{{-         end -}}
+{{-         $_ := set $target $field (concat (get $target $field) $ids) -}}
+{{-       end -}}
+{{-     end -}}
+{{-   end -}}
+{{- end -}}
+{{- range $id := list "dotfiles" "chezmoi" -}}
+{{-   if and (has $id $mise) (has $id $excluded.mise) -}}
+{{-     fail (printf "exclude_mise cannot remove %s selected by a bundle" $id) -}}
+{{-   end -}}
+{{- end -}}
+{{- if and (get $m "alma") (has "alma-server" $excluded.downloads) -}}
+{{-   fail "exclude_downloads cannot remove alma-server while alma is enabled" -}}
+{{- end -}}
+{{- range $field, $ids := $selected -}}
+{{-   range $id := get $excluded $field -}}
+{{-     $ids = without $ids $id -}}
+{{-   end -}}
+{{-   $_ := set $selected $field ($ids | uniq | sortAlpha) -}}
+{{- end -}}
+{{- $mise = $selected.mise -}}
+{{- $downloads = $selected.downloads -}}
+{{- if and $mise (has "mise" $excluded.packages) -}}
+{{-   fail "exclude_packages cannot remove mise while mise tools are selected" -}}
+{{- end -}}
 {{- $versions := dict -}}
 {{- $hasCargo := stat (joinPath .chezmoi.sourceDir "app/Cargo.toml") -}}
 {{- if $hasCargo -}}
@@ -64,4 +106,4 @@
 {{-     fail (printf "a bundle selects system package %q, which is not in .chezmoidata/tools.toml" $id) -}}
 {{-   end -}}
 {{- end -}}
-{{- dict "packages" ($packages | uniq | sortAlpha) "mise" ($mise | uniq | sortAlpha) "mise_versions" $versions "downloads" ($downloads | uniq | sortAlpha) "system_packages" ($systemPackages | uniq | sortAlpha) "config" ($config | uniq | sortAlpha) | toJson -}}
+{{- dict "packages" $selected.packages "mise" $mise "mise_versions" $versions "downloads" $downloads "system_packages" ($systemPackages | uniq | sortAlpha) "config" ($config | uniq | sortAlpha) | toJson -}}

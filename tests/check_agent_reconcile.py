@@ -36,6 +36,53 @@ base_spec = {
     "claude_profile": "strict",
 }
 
+# Namespace order is lexical except for local. Only additive lists retain base entries.
+overlay_spec = {"agents": {**AGENTS, "overlays": {
+    "local": {
+        "privacy": {"claude_profile_default": "remote-control"},
+        "claude": {"deny": ["Read(local)"], "ask": []},
+        "pi": {
+            "packages": ["shared", "local"], "skills": ["extra"],
+            "enabledModels": ["local"], "defaultTools": ["+read"], "selfUpdateCommand": [],
+            "subagents": {
+                "modelScope": {"allow": ["local"]},
+                "agentOverrides": {"scout": {"model": "local"}},
+                "agentOverridesByProvider": {"openai-codex": {"reviewer": {"model": "local"}}},
+            },
+        },
+        "mcp": {"shared": {"command": "local-tool"}},
+    },
+    "personal": {
+        "privacy": {"claude_profile_default": "strict"},
+        "claude": {"deny": ["Read(personal)"], "ask": ["Read(extra)"]},
+        "pi": {"packages": ["shared"], "skills": ["extra"], "enabledModels": ["personal"]},
+        "mcp": {"shared": {"targets": ["pi"], "command": "shared-tool"}},
+    },
+    "a": {"claude": {"deny": ["Read(first)", "Read(personal)"]}},
+}}}
+claude = json.loads(run_reconcile("claude-settings", "", overlay_spec).stdout)
+assert claude["env"]["DISABLE_AUTOUPDATER"] == "1"
+assert claude["permissions"]["deny"] == [*AGENTS["claude"]["deny"], "Read(first)", "Read(personal)", "Read(local)"]
+assert claude["permissions"]["ask"] == [*AGENTS["claude"]["ask"], "Read(extra)"]
+strict = json.loads(run_reconcile("claude-settings", "", {**overlay_spec, "claude_profile": "strict"}).stdout)
+assert strict["env"]["DISABLE_TELEMETRY"] == "1"
+pi = json.loads(run_reconcile("pi-settings", json.dumps({"defaultTools": AGENTS["pi"]["defaultTools"]}), overlay_spec).stdout)
+assert json.loads(run_reconcile("pi-settings", '{"defaultTools":[]}', overlay_spec).stdout)["defaultTools"] == []
+assert pi["packages"] == [f"npm:{name}" for name in [*AGENTS["pi"]["packages"], "shared", "local"]]
+assert pi["skills"] == [*AGENTS["pi"]["skills"], "extra"]
+assert pi["enabledModels"] == ["local"] and pi["defaultTools"] == ["+read"] and pi["selfUpdateCommand"] == []
+assert pi["subagents"]["modelScope"] == {"allow": ["local"]}
+assert pi["subagents"]["agentOverrides"]["scout"] == {"model": "local"}
+assert pi["subagents"]["agentOverridesByProvider"]["openai-codex"]["reviewer"] == {"model": "local"}
+assert pi["subagents"]["agentOverrides"]["worker"] == AGENTS["pi"]["subagents"]["agentOverrides"]["worker"]
+assert json.loads(run_reconcile("pi-mcp", "", overlay_spec).stdout)["mcpServers"]["shared"]["command"] == "local-tool"
+
+assert run_reconcile("pi-settings", "", {"agents": {**AGENTS, "overlays": None}}).stdout == run_reconcile(
+    "pi-settings", "", base_spec
+).stdout
+invalid = run_reconcile("pi-settings", "{}", {"agents": {**AGENTS, "overlays": {"local": []}}})
+assert invalid.stdout == "{}" and "agents.overlays.local" in invalid.stderr
+
 # 1. Claude settings: strict vs remote-control privacy, gh deny/ask, Stop notification and custom hooks.
 claude_in = json.dumps({
     "theme": "dark",

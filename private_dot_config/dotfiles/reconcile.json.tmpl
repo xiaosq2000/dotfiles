@@ -1,6 +1,6 @@
 {{- /*
 Hermetic declarative manifest for dotfiles-reconcile.
-Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes).
+Digest the authoritative VPN source, including comments and whitespace.
 */ -}}
 {{- $m := index .machines .machine -}}
 {{- $selection := includeTemplate "software-selection" . | fromJson -}}
@@ -50,7 +50,6 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
       "refresh_helper" "dot_local/libexec/dotfiles/executable_refresh-rate-on-power"
       "tunnel_unit" "private_dot_config/systemd/user/ssh-tunnel@.service"
       "vpn_unit" "private_dot_config/systemd/user/vpn@.service"
-      "vpns_config" ".chezmoidata/vpns.toml"
       "wg_unit" "private_dot_config/systemd/user/wg.service"
       "alma_unit" "private_dot_config/systemd/user/alma-server.service"
       "alma_policy" ".chezmoidata/policy.toml"
@@ -58,6 +57,13 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
       "secret_hook" ".github/scripts/check-secrets.py"
 -}}
 {{- $digests := dict "system_tree" $systemTreeDigest -}}
+{{- $dataHome := env "XDG_DATA_HOME" | default (joinPath .chezmoi.homeDir ".local/share") -}}
+{{- $vpnPath := joinPath $dataHome "dotfiles-private/data/vpns.toml" -}}
+{{- if stat $vpnPath -}}
+{{-   $_ := set $digests "vpns_config" (include $vpnPath | sha256sum) -}}
+{{- else -}}
+{{-   $_ := set $staticDigests "vpns_config" ".chezmoidata/vpns.toml" -}}
+{{- end -}}
 {{- range $k, $entry := $tmplDigests -}}
 {{-   if or $entry.required (stat (joinPath $.chezmoi.sourceDir $entry.rel)) -}}
 {{-     $_ := set $digests $k (includeTemplate $entry.rel $ | sha256sum) -}}
@@ -326,7 +332,7 @@ Rendered purely from .chezmoidata/*.toml and source templates (zero $HOME probes
       "tunnels" (get $m "tunnels" | default list)
       "vpns" (get $m "vpns" | default list)
       "companions" (get $m "companions" | default list)
-      "pixi" (get $m "pixi" | default dict)
+      "pixi" (includeTemplate "effective-pixi" . | fromJson)
       "secrets" (get . "secrets" | default dict)
       "selection" $selection
       "mise_bins" $miseBins

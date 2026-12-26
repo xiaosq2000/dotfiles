@@ -1,6 +1,9 @@
 {{- /* Deployed context, not a dump of chezmoi's environment or secret values. */ -}}
-{{- $spec := pick (index .machines .machine) "description" "bundles" "hardware_providers" "sudo" "manageSystem" "pixi" "docs" -}}
-{{- dict
+{{- $m := index .machines .machine -}}
+{{- $spec := pick $m "description" "bundles" "hardware_providers" "sudo" "manageSystem" "pixi" "docs"
+    "extra_packages" "exclude_packages" "extra_mise" "exclude_mise" "extra_downloads" "exclude_downloads" -}}
+{{- $local := pick (get . "local" | default dict) "extra_packages" "exclude_packages" "extra_mise" "exclude_mise" "extra_downloads" "exclude_downloads" -}}
+{{- $context := dict
     "schema_version" 1
     "source_dir" .chezmoi.sourceDir
     "working_tree" .chezmoi.workingTree
@@ -11,4 +14,6 @@
     "schemes" (get . "schemes" | default dict)
     "bundles" (get . "bundles" | default dict)
     "secrets" (pick (get . "secrets" | default dict) "ageIdentity")
-    | toJson }}
+-}}
+{{- if $local -}}{{ $_ := set $context "local" $local }}{{- end -}}
+{{ $context | toJson }}
