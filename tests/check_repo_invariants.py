@@ -1095,14 +1095,16 @@ def check_rust_passive_ssh_calls() -> None:
 
 
 def check_config_jail_classification(tracked: list[tuple[str, str]], policy: dict) -> None:
-    """Require every tracked ~/.config/<entry> to be explicitly classified in policy.toml."""
+    """Require each config entry (including individual dotfiles targets) to be explicitly classified in policy.toml."""
     jail = policy["jail"]
     secrets = policy["secrets"]
     exposed = set(jail.get("home_ro_dirs") or []) | set(jail.get("home_ro_files") or [])
     masked = set(secrets.get("masked_dirs") or []) | set(secrets.get("masked_files") or [])
     unexposed = set(policy["repo"].get("unexposed_config_dirs") or [])
 
-    overlap = sorted(exposed & unexposed)
+    if ".config/dotfiles" in exposed:
+        fail("classify individual .config/dotfiles entries, not the whole directory")
+    overlap = sorted(exposed & (unexposed | masked))
     if overlap:
         fail(f"policy.toml classifies config path(s) as both exposed and unexposed: {overlap}")
 
@@ -1113,7 +1115,8 @@ def check_config_jail_classification(tracked: list[tuple[str, str]], policy: dic
             continue
         parts = Path(target).parts
         if len(parts) >= 2:
-            deployed_top.add(f".config/{parts[1]}")
+            depth = 3 if parts[1] == "dotfiles" else 2
+            deployed_top.add("/".join(parts[:depth]))
 
     classified = exposed | masked | unexposed
     missing = sorted(deployed_top - classified)

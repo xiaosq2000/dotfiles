@@ -244,7 +244,10 @@ fn preview_config() -> Result<Option<PathBuf>> {
         .stdin(fs::File::open(template)?)
         .output()?;
     if !rendered.status.success() || rendered.stdout.is_empty() {
-        return Ok(None);
+        bail!(
+            "cannot render reconcile.json: {}",
+            String::from_utf8_lossy(&rendered.stderr).trim()
+        );
     }
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let path = env::temp_dir().join(format!(
@@ -426,20 +429,18 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         {
             let mut rec_cmd = crate::provider_exec::reconcile_command(&reconcile_bin);
             rec_cmd.args(["--trigger", "sync", "--dry-run"]);
-            let mut temporary = None;
-            if !xdg_config_home(&home)
+            let temporary = preview_config()?;
+            if let Some(path) = &temporary {
+                rec_cmd.arg("--config").arg(path);
+            } else if !xdg_config_home(&home)
                 .join("dotfiles/reconcile.json")
                 .try_exists()?
             {
-                let Some(path) = preview_config()? else {
-                    uerr.print_note_stderr(
-                        "skipping reconcile preview: configuration not yet available",
-                        None,
-                    );
-                    return Ok(0);
-                };
-                rec_cmd.arg("--config").arg(&path);
-                temporary = Some(path);
+                uerr.print_note_stderr(
+                    "skipping reconcile preview: configuration not yet available",
+                    None,
+                );
+                return Ok(0);
             }
             if opts.no_sudo {
                 rec_cmd.arg("--no-sudo");

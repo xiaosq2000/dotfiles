@@ -314,6 +314,7 @@ pub struct PolicyFile {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicySecrets {
     #[serde(default)]
     pub age_identity: String,
@@ -330,6 +331,7 @@ pub struct PolicySecrets {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyJail {
     #[serde(default)]
     pub hide_system_dirs: Vec<String>,
@@ -352,6 +354,7 @@ pub struct PolicyJail {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyAgentJail {
     #[serde(default)]
     pub rw_dirs: Vec<String>,

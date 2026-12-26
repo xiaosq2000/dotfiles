@@ -23,6 +23,7 @@ import tempfile
 from pathlib import Path
 
 from app_binary import find_app
+from chezmoi_fixture import copy_source
 
 try:
     import tomllib
@@ -431,6 +432,7 @@ def main() -> int:
             ".chezmoidata/themes-rose-pine.toml",
             "dot_pixi/manifests/pixi-global.toml.tmpl",
             "private_dot_config/dotfiles/context.json.tmpl",
+            "private_dot_config/dotfiles/private_fleet.json.tmpl",
             "private_dot_config/dotfiles/downloads.json.tmpl",
             "private_dot_config/dotfiles/reconcile.json.tmpl",
             "private_dot_config/mise/config.toml.tmpl",
@@ -599,6 +601,10 @@ def main() -> int:
         subprocess.run(hook, env=min_env, check=True)
         assert current.readlink() == Path("packs/rose-pine")
 
+        # Keep destination symlinks out of chezmoi's source walk even with a repo-local TMPDIR.
+        source = Path(tmp) / "source"
+        copy_source(source)
+
         # 7. Negative .chezmoiignore tests:
         #    7a. Empty 0-byte key.txt (and directory at key.txt) keep encrypted targets ignored and apply cleanly.
         empty_key_home = Path(tmp) / "empty-key-home"
@@ -608,7 +614,7 @@ def main() -> int:
         empty_key.chmod(0o600)
         empty_ignore = subprocess.check_output(
             [
-                real_cz, "--source", str(ROOT), "--destination", str(empty_key_home),
+                real_cz, "--source", str(source), "--destination", str(empty_key_home),
                 "--config", str(config), "--no-tty",
                 "--override-data", json.dumps({"machine": "laptop"}),
                 "execute-template", "--file", str(ROOT / ".chezmoiignore"),
@@ -624,7 +630,7 @@ def main() -> int:
             assert pat in empty_ignore, (pat, empty_ignore)
         subprocess.run(
             [
-                real_cz, "--source", str(ROOT), "--destination", str(empty_key_home),
+                real_cz, "--source", str(source), "--destination", str(empty_key_home),
                 "--config", str(config), "--persistent-state", str(Path(tmp) / "empty-key.boltdb"),
                 "--no-tty", "--override-data", json.dumps({"machine": "laptop"}),
                 "apply", "--exclude", "externals,scripts",
@@ -640,7 +646,7 @@ def main() -> int:
         empty_key.mkdir(mode=0o700)
         dir_ignore = subprocess.check_output(
             [
-                real_cz, "--source", str(ROOT), "--destination", str(empty_key_home),
+                real_cz, "--source", str(source), "--destination", str(empty_key_home),
                 "--config", str(config), "--no-tty",
                 "--override-data", json.dumps({"machine": "laptop"}),
                 "execute-template", "--file", str(ROOT / ".chezmoiignore"),
@@ -657,7 +663,7 @@ def main() -> int:
         empty_key.symlink_to(real_key_target)
         sym_ignore = subprocess.check_output(
             [
-                real_cz, "--source", str(ROOT), "--destination", str(empty_key_home),
+                real_cz, "--source", str(source), "--destination", str(empty_key_home),
                 "--config", str(config), "--no-tty",
                 "--override-data", json.dumps({"machine": "laptop"}),
                 "execute-template", "--file", str(ROOT / ".chezmoiignore"),
@@ -673,7 +679,7 @@ def main() -> int:
             assert pat in sym_ignore, (pat, sym_ignore)
         subprocess.run(
             [
-                real_cz, "--source", str(ROOT), "--destination", str(empty_key_home),
+                real_cz, "--source", str(source), "--destination", str(empty_key_home),
                 "--config", str(config), "--persistent-state", str(Path(tmp) / "sym-key.boltdb"),
                 "--no-tty", "--override-data", json.dumps({"machine": "laptop"}),
                 "apply", "--exclude", "externals,scripts",
@@ -692,7 +698,7 @@ def main() -> int:
         nonsec_key.chmod(0o600)
         nonsec_ignore = subprocess.check_output(
             [
-                real_cz, "--source", str(ROOT), "--destination", str(nonsec_home),
+                real_cz, "--source", str(source), "--destination", str(nonsec_home),
                 "--config", str(config), "--no-tty",
                 "--override-data", json.dumps({"machine": "vps"}),
                 "execute-template", "--file", str(ROOT / ".chezmoiignore"),
@@ -708,7 +714,7 @@ def main() -> int:
             assert pat in nonsec_ignore, (pat, nonsec_ignore)
         nonsec_managed = subprocess.check_output(
             [
-                real_cz, "--source", str(ROOT), "--destination", str(nonsec_home),
+                real_cz, "--source", str(source), "--destination", str(nonsec_home),
                 "--config", str(config), "--no-tty",
                 "--override-data", json.dumps({"machine": "vps"}),
                 "managed", "--exclude", "externals",
@@ -720,7 +726,7 @@ def main() -> int:
         assert not any(t.startswith(".config/dotfiles/wireguard") for t in nonsec_managed), nonsec_managed
         subprocess.run(
             [
-                real_cz, "--source", str(ROOT), "--destination", str(nonsec_home),
+                real_cz, "--source", str(source), "--destination", str(nonsec_home),
                 "--config", str(config), "--persistent-state", str(Path(tmp) / "nonsec.boltdb"),
                 "--no-tty", "--override-data", json.dumps({"machine": "vps"}),
                 "apply", "--exclude", "externals,scripts",

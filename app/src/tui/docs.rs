@@ -21,124 +21,86 @@ pub enum MachineDocAvailability {
     EncryptedUnavailable,
 }
 
-/// Discover the primary and task-specific `machines` skill reference pages for `machine`.
-///
-/// Reads `~/.agents/skills/machines/SKILL.md` to preserve curated labels & order,
-/// then appends any additional `<machine>-*.md` files found in `references/`.
+/// Keep the curated order first, then append local task pages from both roots.
 pub fn discover_machine_docs(
     home: &Path,
     machine: &str,
     primary_doc_rel: &str,
 ) -> MachineDocAvailability {
-    let trimmed = primary_doc_rel.trim();
-    if trimmed.is_empty() {
-        return MachineDocAvailability::NoSkillDocs;
-    }
-    let primary_abs = home.join(trimmed);
-    if !primary_abs.is_file() {
-        return MachineDocAvailability::EncryptedUnavailable;
-    }
+    let skill = Path::new(".agents/skills/machines");
+    let refs = skill.join("references");
+    let personal = Path::new(".local/share/dotfiles/personal");
+    let primary = Path::new(primary_doc_rel.trim());
+    let mut pages = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut add = |rel: PathBuf, slug: String, label: String| {
+        let Some(root) = [&*refs, personal]
+            .into_iter()
+            .find(|root| rel.starts_with(root))
+        else {
+            return;
+        };
+        let Ok(abs_path) = home.join(&rel).canonicalize() else {
+            return;
+        };
+        if !abs_path.starts_with(home.join(root))
+            || !abs_path.is_file()
+            || !seen.insert(rel.clone())
+        {
+            return;
+        }
+        pages.push(MachineDocPage {
+            slug,
+            label,
+            rel_path: rel.to_string_lossy().into_owned(),
+            abs_path,
+        });
+    };
 
-    let mut pages = vec![MachineDocPage {
-        slug: "overview".to_string(),
-        label: "Overview".to_string(),
-        rel_path: trimmed.to_string(),
-        abs_path: primary_abs.clone(),
-    }];
-
-    let mut seen_files: BTreeSet<String> = BTreeSet::new();
-    if let Some(fname) = primary_abs.file_name().and_then(|s| s.to_str()) {
-        seen_files.insert(fname.to_string());
-    }
-
-    let refs_dir = primary_abs.parent();
-    let skill_dir = refs_dir.and_then(Path::parent);
-    let rel_prefix = Path::new(trimmed)
-        .parent()
-        .and_then(Path::parent)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| ".agents/skills/machines".to_string());
-
-    if let Some(sdir) = skill_dir {
-        let skill_md = sdir.join("SKILL.md");
-        if let Ok(content) = fs::read_to_string(&skill_md) {
-            for (raw_label, link_target) in parse_skill_table_links(&content, machine) {
-                let candidate = sdir.join(&link_target);
-                if !candidate.is_file() {
-                    continue;
-                }
-                let Some(fname) = candidate.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if !seen_files.insert(fname.to_string()) {
-                    continue;
-                }
-                let slug = slug_from_filename(fname, machine);
-                let label = format_tab_label(&raw_label);
-                let rel_path = if rel_prefix.is_empty() {
-                    link_target.clone()
-                } else {
-                    format!("{}/{}", rel_prefix.trim_end_matches('/'), link_target)
-                };
-                pages.push(MachineDocPage {
-                    slug,
-                    label,
-                    rel_path,
-                    abs_path: candidate,
-                });
+    add(primary.to_owned(), "overview".into(), "Overview".into());
+    let overview = format!("{machine}.md");
+    add(
+        personal.join(&overview),
+        "overview".into(),
+        "Personal".into(),
+    );
+    if let Ok(content) = fs::read_to_string(home.join(skill).join("SKILL.md")) {
+        for (label, target) in parse_skill_table_links(&content, machine) {
+            let rel = skill.join(target);
+            if let Some(name) = rel.file_name().and_then(|s| s.to_str()) {
+                let slug = slug_from_filename(name, machine);
+                add(rel, slug, format_tab_label(&label));
             }
         }
     }
 
-    if let Some(rdir) = refs_dir
-        && let Ok(entries) = fs::read_dir(rdir)
-    {
-        let prefix = format!("{machine}-");
-        let mut extras: Vec<(String, PathBuf)> = entries
+    let prefix = format!("{machine}-");
+    for root in [&*refs, personal] {
+        let Ok(entries) = fs::read_dir(home.join(root)) else {
+            continue;
+        };
+        let mut names: Vec<_> = entries
             .flatten()
-            .filter_map(|entry| {
-                let path = entry.path();
-                if !path.is_file() {
-                    return None;
-                }
-                let fname = path.file_name()?.to_str()?.to_string();
-                if fname.starts_with(&prefix) && fname.ends_with(".md") {
-                    Some((fname, path))
-                } else {
-                    None
-                }
-            })
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.starts_with(&prefix) && name.ends_with(".md"))
             .collect();
-        extras.sort_by(|a, b| a.0.cmp(&b.0));
-
-        let refs_rel_dir = Path::new(trimmed)
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| ".agents/skills/machines/references".to_string());
-        for (fname, path) in extras {
-            if !seen_files.insert(fname.clone()) {
-                continue;
-            }
-            let slug = slug_from_filename(&fname, machine);
+        names.sort();
+        for name in names {
+            let slug = slug_from_filename(&name, machine);
             let label = format_tab_label(&slug.replace('-', " "));
-            let rel_path = if refs_rel_dir.is_empty() {
-                fname
-            } else {
-                format!("{}/{}", refs_rel_dir.trim_end_matches('/'), fname)
-            };
-            pages.push(MachineDocPage {
-                slug,
-                label,
-                rel_path,
-                abs_path: path,
-            });
+            add(root.join(name), slug, label);
         }
     }
 
-    MachineDocAvailability::Available(pages)
+    if !pages.is_empty() {
+        MachineDocAvailability::Available(pages)
+    } else if primary.as_os_str().is_empty() {
+        MachineDocAvailability::NoSkillDocs
+    } else {
+        MachineDocAvailability::EncryptedUnavailable
+    }
 }
 
-/// Discover shared cross-machine network reference docs (`network.md`, `network-proxy.md`, `network-vpn.md`, ...).
 pub fn discover_shared_network_docs(home: &Path) -> MachineDocAvailability {
     let skill_dir = home.join(".agents/skills/machines");
     let refs_dir = skill_dir.join("references");
@@ -817,6 +779,34 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn personal_docs_work_without_overview_and_stay_inside_their_root() {
+        let home = tmp_dir("personal");
+        let personal = home.join(".local/share/dotfiles/personal");
+        fs::create_dir_all(&personal).unwrap();
+        fs::write(personal.join("node-recovery.md"), "notes").unwrap();
+        fs::write(home.join("outside"), "private").unwrap();
+        std::os::unix::fs::symlink(home.join("outside"), personal.join("node-link.md")).unwrap();
+        let primary = ".agents/skills/machines/references/node.md";
+        let MachineDocAvailability::Available(pages) =
+            discover_machine_docs(&home, "node", primary)
+        else {
+            panic!("missing personal docs");
+        };
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].label, "Recovery");
+        let refs = home.join(".agents/skills/machines/references");
+        fs::create_dir_all(&refs).unwrap();
+        fs::write(refs.join("node-recovery.md"), "shared").unwrap();
+        let MachineDocAvailability::Available(pages) = discover_machine_docs(&home, "node", "")
+        else {
+            panic!("missing task pages");
+        };
+        assert_eq!(pages.len(), 2);
+        assert_ne!(pages[0].rel_path, pages[1].rel_path);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

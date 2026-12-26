@@ -9,6 +9,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def copy_source(source: Path) -> None:
+    # Include local edits and new files, but not .git or ignored build artifacts.
+    names = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=ROOT, env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+    )
+    for name in os.fsdecode(names).removesuffix("\0").split("\0"):
+        path = ROOT / name
+        if path.is_file() or path.is_symlink():
+            dest = source / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, dest, follow_symlinks=False)
+
+
 def apply_container(home: Path) -> tuple[list[str], dict[str, str]]:
     # The source-repo integration updates Git configuration and hooks even when
     # the destination is a temporary HOME. Give chezmoi its own repository too.
@@ -25,16 +39,7 @@ def apply_container(home: Path) -> tuple[list[str], dict[str, str]]:
         env.pop(key, None)
 
     source = home / ".local/share/chezmoi"
-    # Include local edits and new files, but not .git or ignored build artifacts.
-    names = subprocess.check_output(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT, env=env,
-    )
-    for name in os.fsdecode(names).removesuffix("\0").split("\0"):
-        path = ROOT / name
-        if path.is_file() or path.is_symlink():
-            dest = source / name
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, dest, follow_symlinks=False)
+    copy_source(source)
 
     chezmoi = shutil.which("chezmoi")
     assert chezmoi

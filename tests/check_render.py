@@ -65,6 +65,12 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
     assert masks.index("first") < masks.index(".config/dotfiles/alma") < masks.index("last")
     assert len(masks) == len(set(masks)) and ".secrets" in masks and ".config/rbw" in masks
 
+    # An explicit opt-out must not fall back to bundle hardware providers.
+    probe = '{{ $_ := set (index .machines .machine) "hardware_providers" (list) }}'
+    probe += (ROOT / "private_dot_config/dotfiles/context.json.tmpl").read_text()
+    projected = json.loads(subprocess.check_output(command + ["execute-template", probe], env=environment))
+    assert projected["machines"]["container"]["hardware_providers"] == []
+
     baseline = effective_policy(ROOT)
     for section, fields in overlay["z"].items():
         for field, extra in fields.items():
@@ -113,9 +119,15 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
             assert starship_cfg.get("python", {}).get("detect_extensions") == [], starship_cfg.get("python")
         context = json.loads(entries[".config/dotfiles/context.json"]["contents"])
         assert context["schema_version"] == 1 and context["machine"] == machine
-        assert context["machines"] == machines and context["themes"] == themes
+        fields = {"description", "bundles", "hardware_providers", "sudo", "manageSystem", "pixi", "docs"}
+        assert context["machines"] == {machine: {k: v for k, v in machines[machine].items() if k in fields}}
+        assert context["themes"] == themes and "vpns" not in context and "wireguard" not in context
+        fleet = json.loads(entries[".config/dotfiles/fleet.json"]["contents"])
+        assert set(fleet) == {"schema_version", "machine", "machines", "vpns", "wireguard"}
+        assert fleet["schema_version"] == 1 and fleet["machine"] == machine
+        assert fleet["machines"] == machines and fleet["vpns"]
         assert context["source_dir"] == str(ROOT) and context["working_tree"]
-        assert context["theme"] in themes and context["bundles"] and context["vpns"]
+        assert context["theme"] in themes and context["bundles"]
         assert set(context["secrets"]) == {"ageIdentity"}
         policy = json.loads(entries[".config/dotfiles/policy.json"]["contents"])
         policy["jail"].pop("machine_rw_dirs")
@@ -129,7 +141,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         rec_cfg = json.loads(entries[".config/dotfiles/reconcile.json"]["contents"])
         assert rec_cfg["alma_always_on"] == (machine == "workstation")
         assert entries[".config/dotfiles/mosh-pixi-hosts"]["contents"].split() == ["sicc"]
-        assert context["wireguard"]["connection_name"] == "IMRL Mesh"
+        assert fleet["wireguard"]["connection_name"] == "IMRL Mesh"
         assert rec_cfg["machine"] == machine, f"reconcile.json machine mismatch on {machine}"
         downloads = json.loads(entries[".config/dotfiles/downloads.json"]["contents"])
         assert all("tags" not in spec for spec in downloads["resources"].values())

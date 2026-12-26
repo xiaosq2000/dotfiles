@@ -71,7 +71,9 @@ class _ServiceRun:
     user_unit_dir: Path
     wants_dir: Path
     actions: list[str]
-    df_bin: str | None = None
+    df_bin: str | None
+    prev_digests: dict[str, str]
+    pending: dict[str, list[str]]
 
 
 @dataclass
@@ -82,7 +84,6 @@ class _TemplatedPlan:
     prev_builtin: list[str] = field(default_factory=list)
     managed: bool = False
     changed: bool = False
-    template_claimed: bool = False
     removed_units: list[str] = field(default_factory=list)
     wants_to_remove: dict[str, Path] = field(default_factory=dict)
     missing_links: list[str] = field(default_factory=list)
@@ -92,6 +93,7 @@ class _TemplatedPlan:
 @dataclass
 class _SingleUnitPlan:
     selected: bool = False
+    previously_managed: bool = False
     changed: bool = False
     removed: bool = False
     wants_to_remove: bool = False
@@ -157,25 +159,35 @@ def _deployed_file_digest(path: Path) -> str:
     return _sha256_regular_fd(path, nofollow=True, require_nonempty=True) or "absent"
 
 
-def _systemctl_checked(
-    ctx: ReconcileContext,
-    systemctl: str,
-    args: list[str],
-    label: str,
-    issues: list[str],
-    *,
-    timeout: float = 15,
-    warn_prefix: str = "user-services",
-) -> bool:
-    return run_checked(ctx, [systemctl, "--user", *args], label, issues, warn_prefix=warn_prefix, timeout=timeout)
+def _change_unit(run: _ServiceRun, action: str, unit: str, issues: list[str], *flags: str, timeout: float = 15) -> bool:
+    if not run.ctx.dry_run and not run_checked(
+        run.ctx, [run.systemctl, "--user", action, *flags, unit], f"failed to {action} {unit}",
+        issues, warn_prefix="user-services", timeout=timeout,
+    ):
+        return False
+    run.actions.append(f"{action} {unit}")
+    return True
 
 
 def _stop_and_reset_unit(run: _ServiceRun, unit: str, issues: list[str]) -> bool:
-    if not _systemctl_checked(run.ctx, run.systemctl, ["stop", unit], f"failed to stop {unit}", issues):
+    if not _change_unit(run, "stop", unit, issues):
         return False
-    run_cmd([run.systemctl, "--user", "reset-failed", unit], env=run.ctx.env, timeout=10)
-    run.actions.append(f"stopped {unit}")
+    if not run.ctx.dry_run:
+        run_cmd([run.systemctl, "--user", "reset-failed", unit], env=run.ctx.env, timeout=10)
     return True
+
+
+def _reconcile_network_unit(run: _ServiceRun, unit: str, group: str, managed: bool, issues: list[str]) -> bool:
+    active = _unit_is_active(run.ctx, run.systemctl, unit, issues)
+    # VPN and WireGuard are started on demand, never by reconciliation.
+    if not active:
+        return False
+    keys = ("vpn-unit", "vpns-config") if group == "vpns" else ("wg-unit", "wg-topology")
+    digests = (run.prev_digests.get(key) for key in keys)
+    if managed and all(isinstance(digest, str) and digest not in ("", "absent") for digest in digests):
+        return _change_unit(run, "restart", unit, issues, "--no-block")
+    run.pending.setdefault(group, []).append(unit)
+    return False
 
 
 def _unit_is_active(ctx: ReconcileContext, systemctl: str, unit: str, issues: list[str]) -> bool | None:
@@ -299,7 +311,7 @@ def _plan_templated_units(
         u.startswith(prefix) and u.endswith(".service") for u in companion_owned
     )
     prev_builtin = [x for x in prev_all if _companion_owner_for_unit(companion_owned, f"{prefix}{x}.service") is None]
-    plan = _TemplatedPlan(prefix, template, current, prev_builtin, bool(current) or bool(prev_all), False, template_claimed)
+    plan = _TemplatedPlan(prefix, template, current, prev_builtin, bool(current) or bool(prev_all))
     if not plan.managed:
         return plan
     for old_name in prev_all:
@@ -339,48 +351,37 @@ def _reconcile_templated_units(
                 failed_stops.add(old_u)
                 continue
             if old_u in plan.wants_to_remove:
-                _remove_file_or_link(plan.wants_to_remove[old_u], False, run.actions)
+                run.actions.append(f"disable {old_u}")
+                _remove_file_or_link(plan.wants_to_remove[old_u], run.ctx.dry_run, run.actions)
         for name in plan.missing_links:
-            _ensure_symlink(run.wants_dir / f"{plan.prefix}{name}.service", f"../{plan.template}", False, run.actions)
-        if not plan.current and plan.removed_units and not failed_stops and not plan.template_claimed:
+            _ensure_symlink(run.wants_dir / f"{plan.prefix}{name}.service", f"../{plan.template}", run.ctx.dry_run, run.actions)
+        if plan.unit_to_remove and not failed_stops:
             other = any(u.startswith(plan.prefix) and u.endswith(".service") and u not in plan.removed_units for u in run.loaded_units) or (
                 run.wants_dir.is_dir()
                 and any(p.name.startswith(plan.prefix) and p.name.endswith(".service") and p.name not in plan.removed_units for p in run.wants_dir.iterdir())
             )
             if not other:
-                _remove_file_or_link(run.user_unit_dir / plan.template, False, run.actions)
+                _remove_file_or_link(run.user_unit_dir / plan.template, run.ctx.dry_run, run.actions)
         return
 
     for name in plan.current:
         unit = f"{plan.prefix}{name}.service"
         if restart_if_inactive:
             if plan.changed:
-                if _systemctl_checked(run.ctx, run.systemctl, ["restart", "--no-block", unit], f"failed to restart {unit}", issues, warn_prefix=""):
-                    run.actions.append(f"restarted {unit}")
-            elif name in plan.missing_links and _systemctl_checked(
-                run.ctx, run.systemctl, ["start", "--no-block", unit], f"failed to start {unit}", issues, warn_prefix=""
-            ):
-                run.actions.append(f"started {unit}")
-        elif (
-            plan.changed
-            and _unit_is_active(run.ctx, run.systemctl, unit, issues) is True
-            and _systemctl_checked(run.ctx, run.systemctl, ["restart", "--no-block", unit], f"failed to restart {unit}", issues, warn_prefix="")
-        ):
-            run.actions.append(f"restarted {unit}")
+                _change_unit(run, "restart", unit, issues, "--no-block")
+            elif name in plan.missing_links:
+                _change_unit(run, "start", unit, issues, "--no-block")
+        elif plan.changed:
+            _reconcile_network_unit(run, unit, "vpns", name in plan.prev_builtin, issues)
 
 
 # --- Core built-in service handlers -------------------------------------------------------------
 
 
 def _reconcile_refresh(run: _ServiceRun, changed: bool, issues: list[str]) -> None:
-    if (
-        changed
-        and _unit_is_active(run.ctx, run.systemctl, "refresh-rate-on-power.service", issues) is True
-        and _systemctl_checked(
-            run.ctx, run.systemctl, ["restart", "refresh-rate-on-power.service"], "failed to restart refresh-rate-on-power.service", issues, warn_prefix=""
-        )
-    ):
-        run.actions.append("restarted refresh-rate-on-power.service")
+    unit = "refresh-rate-on-power.service"
+    if changed and _unit_is_active(run.ctx, run.systemctl, unit, issues) is True:
+        _change_unit(run, "restart", unit, issues)
 
 
 def _reconcile_tunnels(run: _ServiceRun, plan: _TemplatedPlan, phase: str, issues: list[str]) -> None:
@@ -497,6 +498,9 @@ def _refresh_wg_dropin(ctx: ReconcileContext, actions: list[str], issues: list[s
     dropin = ctx.home / ".ssh/config.d/10-dotfiles-wg.conf"
     if not dropin.is_file():
         return True
+    if ctx.dry_run:
+        actions.append("refresh 10-dotfiles-wg.conf")
+        return True
     if df_bin := resolve_tool("dotfiles", ctx.env, ctx.home):
         if run_cmd([df_bin, "network", "wg", "refresh-ssh"], env=ctx.env, timeout=15).returncode == 0:
             actions.append("refreshed 10-dotfiles-wg.conf")
@@ -513,7 +517,8 @@ def _reconcile_vpns(run: _ServiceRun, plan: _TemplatedPlan, phase: str, issues: 
     def _vpn_off(vpn_id: str) -> bool:
         if not run.df_bin:
             return True
-        return run_checked(run.ctx, [run.df_bin, "network", "vpn", "off", vpn_id], f"failed to tear down vpn {vpn_id}", issues, warn_prefix="user-services", timeout=15)
+        run.actions.append(f"vpn off {vpn_id}")
+        return run.ctx.dry_run or run_checked(run.ctx, [run.df_bin, "network", "vpn", "off", vpn_id], f"failed to tear down vpn {vpn_id}", issues, warn_prefix="user-services", timeout=15)
 
     _reconcile_templated_units(run, plan, phase, issues, teardown=_vpn_off, restart_if_inactive=False)
 
@@ -530,57 +535,49 @@ def _reconcile_wg(run: _ServiceRun, plan: _SingleUnitPlan, phase: str, issues: l
         dropin = run.ctx.home / ".ssh/config.d/10-dotfiles-wg.conf"
         if wg_needs_off or dropin.exists():
             if run.df_bin:
-                if not run_checked(run.ctx, [run.df_bin, "network", "wg", "off"], "failed to run 'dotfiles network wg off'", issues, warn_prefix="user-services", timeout=15):
+                run.actions.append("wg off")
+                if not run.ctx.dry_run and not run_checked(run.ctx, [run.df_bin, "network", "wg", "off"], "failed to run 'dotfiles network wg off'", issues, warn_prefix="user-services", timeout=15):
                     return False
             else:
-                dropin.unlink(missing_ok=True)
+                _remove_file_or_link(dropin, run.ctx.dry_run, run.actions)
         if plan.wants_to_remove:
-            _remove_file_or_link(run.wants_dir / "wg.service", False, run.actions)
-        _remove_file_or_link(run.user_unit_dir / "wg.service", False, run.actions)
+            run.actions.append("disable wg.service")
+            _remove_file_or_link(run.wants_dir / "wg.service", run.ctx.dry_run, run.actions)
+        if plan.unit_to_remove:
+            _remove_file_or_link(run.user_unit_dir / "wg.service", run.ctx.dry_run, run.actions)
         return False
 
-    if (
-        plan.selected
-        and plan.changed
-        and _unit_is_active(run.ctx, run.systemctl, "wg.service", issues) is True
-        and _systemctl_checked(run.ctx, run.systemctl, ["restart", "--no-block", "wg.service"], "failed to restart wg.service", issues, warn_prefix="")
-    ):
-        run.actions.append("restarted wg.service")
-        return True
-    return False
+    return plan.selected and plan.changed and _reconcile_network_unit(run, "wg.service", "wg", plan.previously_managed, issues)
 
 
 def _reconcile_alma(run: _ServiceRun, plan: _SingleUnitPlan, phase: str, issues: list[str]) -> None:
+    unit = "alma-server.service"
     if phase == "pre":
-        if plan.removed and ("alma-server.service" not in run.loaded_units or _stop_and_reset_unit(run, "alma-server.service", issues)):
+        if plan.removed and (unit not in run.loaded_units or _stop_and_reset_unit(run, unit, issues)):
             if plan.wants_to_remove:
-                _remove_file_or_link(run.wants_dir / "alma-server.service", False, run.actions)
-            _remove_file_or_link(run.user_unit_dir / "alma-server.service", False, run.actions)
+                _remove_file_or_link(run.wants_dir / unit, run.ctx.dry_run, run.actions)
+            if plan.unit_to_remove:
+                _remove_file_or_link(run.user_unit_dir / unit, run.ctx.dry_run, run.actions)
         if plan.selected and plan.missing_link:
-            _ensure_symlink(run.wants_dir / "alma-server.service", "../alma-server.service", False, run.actions)
+            _ensure_symlink(run.wants_dir / unit, "../alma-server.service", run.ctx.dry_run, run.actions)
         return
 
     if not plan.selected:
         return
     if plan.enabled and plan.present and plan.runtime_version:
         if plan.changed:
-            active_now = _unit_is_active(run.ctx, run.systemctl, "alma-server.service", issues)
-            if active_now is True and _systemctl_checked(run.ctx, run.systemctl, ["restart", "alma-server.service"], "failed to restart alma-server.service", issues, timeout=20, warn_prefix=""):
-                run.actions.append("restarted alma-server.service")
-            elif active_now is False and _systemctl_checked(run.ctx, run.systemctl, ["start", "alma-server.service"], "failed to start alma-server.service", issues, timeout=20, warn_prefix=""):
-                run.actions.append("started alma-server.service")
-        elif plan.missing_link and _systemctl_checked(run.ctx, run.systemctl, ["start", "alma-server.service"], "failed to start alma-server.service", issues, timeout=20, warn_prefix=""):
-            run.actions.append("started alma-server.service")
+            active = _unit_is_active(run.ctx, run.systemctl, unit, issues)
+            if active is not None:
+                _change_unit(run, "restart" if active else "start", unit, issues, timeout=20)
+        elif plan.missing_link:
+            _change_unit(run, "start", unit, issues, timeout=20)
     elif not plan.enabled:
-        active_now = _unit_is_active(run.ctx, run.systemctl, "alma-server.service", issues)
-        disable_failed = active_now is None
-        if active_now is True:
-            if _systemctl_checked(run.ctx, run.systemctl, ["stop", "alma-server.service"], "failed to stop alma-server.service", issues, warn_prefix=""):
-                run.actions.append("stopped alma-server.service")
-            else:
-                disable_failed = True
-        if not disable_failed and plan.wants_to_remove:
-            _remove_file_or_link(run.wants_dir / "alma-server.service", False, run.actions)
+        active = _unit_is_active(run.ctx, run.systemctl, unit, issues)
+        if active is None or (active and not _change_unit(run, "stop", unit, issues)):
+            return
+        if plan.wants_to_remove:
+            run.actions.append(f"disable {unit}")
+            _remove_file_or_link(run.wants_dir / unit, run.ctx.dry_run, run.actions)
 
 
 # --- Orchestrator -------------------------------------------------------------------------------
@@ -730,6 +727,7 @@ def reconcile_user_services(
     removed_wg = do_wg and evaluate_service_handoff("wg.service", selected=has_wg, previously_managed=prev_wg, companion_owner=wg_owner).allowed
     wg_plan = _SingleUnitPlan(
         selected=has_wg,
+        previously_managed=prev_wg,
         changed=(
             do_wg and has_wg and not wg_topology_missing
             and (
@@ -773,6 +771,8 @@ def reconcile_user_services(
     ]
     sub_issues: dict[str, list[str]] = {k: [] for k in ("refresh", "tunnels", "vpns", "wg", "alma")}
 
+    pending: dict[str, list[str]] = {}
+
     def _update_in_scope_items(*, bus_deferred: bool = False, global_err: str | None = None) -> None:
         table = (
             ("refresh", do_refresh, refresh_changed, None, has_refresh),
@@ -790,6 +790,13 @@ def reconcile_user_services(
                 items[key] = error_item_record([global_err], reason="service_failed", plural_noun="service")
             elif bus_deferred and needs_bus:
                 items[key] = dict(_BUS_DEFERRED_REC)
+            elif key in pending:
+                summary = f"no previous digests; left active {', '.join(pending[key])} connected"
+                items[key] = {
+                    "status": "deferred", "reason": "missing_service_digests", "summary": summary,
+                    "retry_hint": "When safe, stop the listed services and run `dotfiles sync`",
+                    "issues": [summary],
+                }
             elif deferred_rec is not None:
                 items[key] = dict(deferred_rec)
             elif active:
@@ -798,10 +805,16 @@ def reconcile_user_services(
                 items.pop(key, None)
 
     def _deferred_missing(state_out: dict[str, Any]) -> DomainOutcome | None:
-        for flag, rec in ((ssh_config_missing, _SSH_MISSING_REC), (wg_topology_missing, _WG_MISSING_REC), (alma_binary_missing, _ALMA_MISSING_REC), (alma_runtime_missing, _ALMA_RUNTIME_REC)):
-            if flag:
-                return DomainOutcome("user-services", status="deferred", summary=rec["summary"], reason=rec["reason"], retry_hint=rec["retry_hint"], actions=actions, state=state_out)
-        return None
+        records = [
+            items[key] for key in sub_issues
+            if (only is None or key in only) and items.get(key, {}).get("status") == "deferred"
+        ]
+        if not records:
+            return None
+        summary = "; ".join(rec["summary"] for rec in records)
+        if ctx.dry_run and actions:
+            summary += "; " + ", ".join(actions)
+        return DomainOutcome("user-services", status="deferred", summary=summary, reason=records[0]["reason"], retry_hint=records[0]["retry_hint"], actions=actions, state=state_out)
 
     needs_systemd = bool(
         refresh_changed or tunnel_plan.removed_units or tunnel_plan.changed or tunnel_plan.missing_links
@@ -823,7 +836,6 @@ def reconcile_user_services(
     systemctl = resolve_tool("systemctl", ctx.env, ctx.home)
     bus_ok = bool(systemctl and run_cmd([systemctl, "--user", "show-environment"], env=ctx.env, timeout=5).returncode == 0)
 
-    alma_stale_reason: str | None = None
     if alma_plan.runtime_version and bus_ok and systemctl:
         alma_active = _unit_is_active(ctx, systemctl, "alma-server.service", sub_issues["alma"])
         if alma_active is True:
@@ -844,34 +856,6 @@ def reconcile_user_services(
         state_out = prev_state if ctx.dry_run else final_state
         return _deferred_missing(state_out) or DomainOutcome("user-services", status="ok", summary=", ".join(actions) if actions else "up to date", actions=actions, state=state_out)
 
-    if ctx.dry_run:
-        for d in private_dirs_needed:
-            _ensure_private_dir(d, True, actions)
-        for p in (*tunnel_plan.wants_to_remove.values(), *vpn_plan.wants_to_remove.values()):
-            _remove_file_or_link(p, True, actions)
-        for t in tunnel_plan.missing_links:
-            _ensure_symlink(wants_dir / f"ssh-tunnel@{t}.service", "../ssh-tunnel@.service", True, actions)
-        for flag, path in (
-            (wg_plan.wants_to_remove, wants_dir / "wg.service"),
-            (wg_plan.unit_to_remove, user_unit_dir / "wg.service"),
-            (alma_plan.wants_to_remove, wants_dir / "alma-server.service"),
-            (alma_plan.unit_to_remove, user_unit_dir / "alma-server.service"),
-            (tunnel_plan.unit_to_remove, user_unit_dir / "ssh-tunnel@.service"),
-            (vpn_plan.unit_to_remove, user_unit_dir / "vpn@.service"),
-        ):
-            if flag:
-                _remove_file_or_link(path, True, actions)
-        if alma_plan.missing_link:
-            _ensure_symlink(wants_dir / "alma-server.service", "../alma-server.service", True, actions)
-        if alma_stale_reason:
-            actions.append(f"restart alma-server.service ({alma_stale_reason})")
-        elif alma_plan.changed and has_alma and alma_enabled and alma_present:
-            actions.append("start/restart alma-server.service")
-        if wg_dropin_changed:
-            actions.append("refresh 10-dotfiles-wg.conf")
-        return _deferred_missing(prev_state) or DomainOutcome("user-services", status="ok", summary=", ".join(actions) if actions else "would reconcile user services", actions=actions, state=prev_state)
-
-    # 2. Live systemd reconciliation (deferred cleanly before disk mutations when bus is unavailable).
     wg_restarted = False
     if needs_systemd and not bus_ok:
         deferred_state = dict(prev_state)
@@ -881,10 +865,13 @@ def reconcile_user_services(
         ctx.warn(f"user-services: {msg}")
         _update_in_scope_items(bus_deferred=True)
         deferred_state["items"] = items
-        return DomainOutcome("user-services", status="deferred", summary="user systemd bus unavailable", reason="no_systemd_bus", retry_hint="Run `dotfiles sync` from an active user session", actions=actions, issues=[*sub_issues["wg"], msg], state=deferred_state)
+        summary = "user systemd bus unavailable"
+        if ctx.dry_run and actions:
+            summary += "; " + ", ".join(actions)
+        return DomainOutcome("user-services", status="deferred", summary=summary, reason="no_systemd_bus", retry_hint="Run `dotfiles sync` from an active user session", actions=actions, issues=[*sub_issues["wg"], msg], state=deferred_state)
 
     for d in private_dirs_needed:
-        _ensure_private_dir(d, False, actions)
+        _ensure_private_dir(d, ctx.dry_run, actions)
 
     if needs_systemd and systemctl:
         list_patterns = [
@@ -904,7 +891,7 @@ def reconcile_user_services(
             loaded_units = {line.split()[0] for line in (lu.stdout or "").splitlines() if line.strip()}
 
         df_bin = resolve_tool("dotfiles", ctx.env, ctx.home) if ((do_vpns and vpn_plan.managed) or wg_plan.removed) else None
-        run = _ServiceRun(ctx, systemctl, loaded_units, user_unit_dir, wants_dir, actions, df_bin)
+        run = _ServiceRun(ctx, systemctl, loaded_units, user_unit_dir, wants_dir, actions, df_bin, prev_digests, pending)
 
         if do_tunnels:
             _reconcile_tunnels(run, tunnel_plan, "pre", sub_issues["tunnels"])
@@ -915,12 +902,13 @@ def reconcile_user_services(
         if do_alma:
             _reconcile_alma(run, alma_plan, "pre", sub_issues["alma"])
 
-        dr = run_cmd([systemctl, "--user", "daemon-reload"], env=ctx.env, timeout=15)
-        if dr.returncode != 0:
-            msg = format_cmd_failure("systemctl --user daemon-reload failed", dr)
-            ctx.warn(msg)
-            _update_in_scope_items(global_err=msg)
-            return _err(msg, [*(i for errs in sub_issues.values() for i in errs), msg], hint="Run `dotfiles sync` from an active user session", state={**prev_state, "items": items})
+        if not ctx.dry_run:
+            dr = run_cmd([systemctl, "--user", "daemon-reload"], env=ctx.env, timeout=15)
+            if dr.returncode != 0:
+                msg = format_cmd_failure("systemctl --user daemon-reload failed", dr)
+                ctx.warn(msg)
+                _update_in_scope_items(global_err=msg)
+                return _err(msg, [*(i for errs in sub_issues.values() for i in errs), msg], hint="Run `dotfiles sync` from an active user session", state={**prev_state, "items": items})
 
         if do_refresh:
             _reconcile_refresh(run, refresh_changed, sub_issues["refresh"])
@@ -938,7 +926,11 @@ def reconcile_user_services(
 
     _update_in_scope_items()
     issues = [i for errs in sub_issues.values() for i in errs]
-    final_state = _build_final_state(prev_state, persisted_tunnels, vpns, persisted_wg, has_alma, _merge_digests(prev_digests, expected_digests, only), items, only)
+    # Do not claim the active service uses a configuration we did not apply.
+    if pending:
+        groups = set(pending)
+        expected_digests = {k: v for k, v in expected_digests.items() if not _key_in_only(k, groups)}
+    final_state = prev_state if ctx.dry_run else _build_final_state(prev_state, persisted_tunnels, vpns, persisted_wg, has_alma, _merge_digests(prev_digests, expected_digests, only), items, only)
     if issues:
         partial_state = _build_final_state(
             prev_state,

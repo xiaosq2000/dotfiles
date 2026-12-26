@@ -277,9 +277,12 @@ impl WgPaths {
     }
 }
 
-fn current_machine_and_vpns() -> (String, Vec<String>) {
+// Missing fleet data is not evidence that the initiator needs no VPN.
+fn current_machine_and_vpns() -> Result<(String, Vec<String>)> {
     let (machine, spec) = current_machine();
-    (machine, spec.map(|m| m.vpns).unwrap_or_default())
+    let spec = spec.filter(|m| m.wg)
+        .context("WireGuard not configured for this machine; check fleet.json or run `dotfiles sync`")?;
+    Ok((machine, spec.vpns))
 }
 
 fn connection_name(topo: Option<&WgTopology>) -> String {
@@ -2219,7 +2222,7 @@ pub fn sync_wg_for_campus_change(campus_available: bool) {
         return;
     }
     let paths = WgPaths::from_env();
-    let (machine, _) = current_machine_and_vpns();
+    let (machine, _) = current_machine();
     if machine.is_empty() {
         return;
     }
@@ -2989,7 +2992,7 @@ fn cmd_bootstrap(
     let u = Ui::stdout();
     let uerr = Ui::stderr();
     let paths = WgPaths::from_env();
-    let (machine, _) = current_machine_and_vpns();
+    let (machine, _) = current_machine();
     if machine.is_empty() {
         uerr.print_err_stderr("unable to determine machine name from chezmoi data", None);
         return Ok(1);
@@ -3305,7 +3308,7 @@ fn cmd_run() -> Result<i32> {
         bail!("another `dotfiles network wg run` instance is already running");
     };
 
-    let (machine, _) = current_machine_and_vpns();
+    let (machine, spec) = current_machine();
     if machine.is_empty() {
         bail!("unable to determine machine name for `dotfiles network wg run`");
     }
@@ -3327,7 +3330,7 @@ fn cmd_run() -> Result<i32> {
                 let _ = ensure_private_dir(&paths.state_dir);
                 let _ = write_atomic_private(&paths.enabled_file, "1\n");
                 let _ = write_initiator_ssh_dropin(&paths, &topo);
-                let (_, vpns) = current_machine_and_vpns();
+                let vpns = spec.map(|m| m.vpns).unwrap_or_default();
                 let campus_ok = (!vpns.is_empty() && underlay::active(&vpns))
                     || underlay::endpoint(&topo.hub)
                         .is_some_and(|ep| tcp_reachable(&ep, CAMPUS_PROBE_TIMEOUT));
@@ -3486,7 +3489,7 @@ fn disable_legacy_initiator_unit() {
 
 fn on_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
     let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
-    let (machine, vpns) = current_machine_and_vpns();
+    let (machine, vpns) = current_machine_and_vpns()?;
     if !paths.private_key.is_file() {
         return Err(op_err(
             "WireGuard private key missing",
@@ -3608,7 +3611,7 @@ fn cmd_on() -> Result<i32> {
 
 fn off_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
     let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
-    let (machine, _) = current_machine_and_vpns();
+    let (machine, _) = current_machine();
     let topo = load_topology(paths).ok();
     let role = topo.as_ref()
         .and_then(|t| t.peers.get(&machine).map(|p| p.role.clone()));
@@ -3655,7 +3658,7 @@ fn cmd_off() -> Result<i32> {
 
 fn cmd_toggle() -> Result<i32> {
     let paths = WgPaths::from_env();
-    let (machine, _) = current_machine_and_vpns();
+    let (machine, _) = current_machine();
     let role = load_topology(&paths)
         .ok()
         .and_then(|t| t.peers.get(&machine).map(|p| p.role.clone()));
@@ -3668,7 +3671,7 @@ fn cmd_toggle() -> Result<i32> {
 
 fn restart_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
     let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
-    let (machine, vpns) = current_machine_and_vpns();
+    let (machine, vpns) = current_machine_and_vpns()?;
     let topo = load_topology(paths)
         .map_err(|err| op_err("WireGuard topology unavailable", Some(err.to_string())))?;
     let role = topo
@@ -3737,7 +3740,9 @@ fn cmd_ensure() -> Result<i32> {
     if up && !paths.home.join(".config/systemd/user/vpn@.service").is_file() {
         return Ok(0);
     }
-    let (machine, vpns) = current_machine_and_vpns();
+    let Ok((machine, vpns)) = current_machine_and_vpns() else {
+        return Ok(0);
+    };
     if up && underlay::ready(&vpns) {
         return Ok(0);
     }
@@ -3809,7 +3814,7 @@ fn cmd_refresh_ssh() -> Result<i32> {
     if !paths.ssh_dropin.is_file() {
         return Ok(0);
     }
-    let (machine, _) = current_machine_and_vpns();
+    let (machine, _) = current_machine();
     match refresh_ssh_inner(&paths, &machine) {
         Ok(_) => Ok(0),
         Err(err) => {

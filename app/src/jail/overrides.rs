@@ -142,6 +142,7 @@ pub fn load_for_mutation(home: &Path) -> Result<JailOverrides> {
 }
 
 pub fn save(home: &Path, ov: &JailOverrides) -> Result<()> {
+    policy::inspect_policy(&crate::infra::xdg_config_home(home).join("dotfiles/policy.json"))?;
     validate(ov)?;
     let path = default_overrides_path(home);
     let dir = path.parent().unwrap();
@@ -172,6 +173,7 @@ pub fn save(home: &Path, ov: &JailOverrides) -> Result<()> {
 }
 
 pub fn reset(home: &Path) -> Result<bool> {
+    policy::inspect_policy(&crate::infra::xdg_config_home(home).join("dotfiles/policy.json"))?;
     let path = default_overrides_path(home);
     check_parent(&path)?;
     let Some(meta) = lstat(&path)? else {
@@ -258,7 +260,7 @@ pub fn validate_extra_path(
 
 pub fn validate_local_path(home: &Path, raw: &str, writable: bool) -> Result<String> {
     let env = super::environment();
-    validate_extra_path(raw, writable, home, &policy::load_policy(None, &env), &env)
+    validate_extra_path(raw, writable, home, &policy::load_policy(None, &env)?, &env)
 }
 
 fn entries(ov: &mut JailOverrides, writable: bool) -> &mut Vec<JailPathOverride> {

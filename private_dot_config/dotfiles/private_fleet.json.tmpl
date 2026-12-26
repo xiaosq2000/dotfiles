@@ -1,0 +1,7 @@
+{{- dict
+    "schema_version" 1
+    "machine" .machine
+    "machines" .machines
+    "vpns" (get . "vpns" | default dict)
+    "wireguard" (get . "wireguard" | default dict)
+    | toJson }}

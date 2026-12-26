@@ -12,11 +12,18 @@ ssh_public_names = ["config", "known_hosts", "authorized_keys"]
 ssh_public_dirs = ["config.d"]
 masked_dirs = [
     ".secrets",
+    ".config/dotfiles/wireguard",
+    ".local/share/dotfiles/personal",
+    ".local/share/dotfiles-private",
     ".config/sops",
     ".local/share/uv/credentials",
 ]
 masked_files = [
     ".config/chezmoi/key.txt",
+    ".config/chezmoi/chezmoi.toml",
+    ".config/chezmoi/personal.key",
+    ".config/dotfiles/fleet.json",
+    ".config/dotfiles/local.toml",
     ".aws/credentials",
     ".netrc",
     ".git-credentials",
@@ -32,7 +39,7 @@ home_ro_dirs = [
     ".local/share/mise",
     ".local/bin",
     ".local/libexec/dotfiles",
-    ".config/dotfiles",
+    ".config/dotfiles/themes",
     ".config/fzf",
     ".config/git",
     ".config/mise",
@@ -43,6 +50,9 @@ home_ro_files = [
     ".profile",
     ".zshenv",
     ".config/starship.toml",
+    ".config/dotfiles/env.sh",
+    ".config/dotfiles/context.json",
+    ".config/dotfiles/policy.json",
 ]
 common_rw_dirs = [
     ".cache",
