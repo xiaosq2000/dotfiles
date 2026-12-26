@@ -40,6 +40,7 @@ pub fn default_policy() -> PolicyFile {
                 ".config/dotfiles/wireguard",
                 ".local/share/dotfiles/personal",
                 ".local/share/dotfiles-private",
+                ".local/state/dotfiles/overlay",
                 ".config/rbw",
                 ".cache/rbw",
                 ".local/share/rbw",

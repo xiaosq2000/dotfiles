@@ -247,10 +247,14 @@ pub fn find_tool(home: &Path, name: &str) -> Option<String> {
 }
 
 pub fn load_chezmoi_data() -> Result<ChezmoiData, String> {
+    load_data_with(&[])
+}
+
+pub fn load_data_with(flags: &[&str]) -> Result<ChezmoiData, String> {
     if which("chezmoi").is_none() {
         return Err("chezmoi not found on PATH".to_string());
     }
-    let (rc, out, err) = run_probe("chezmoi", &["data", "--format", "json"]);
+    let (rc, out, err) = run_probe("chezmoi", &[flags, &["data", "--format", "json"]].concat());
     if rc != 0 {
         return Err(format!(
             "chezmoi data failed: {}",

@@ -3,6 +3,12 @@ Hermetic declarative manifest for dotfiles-reconcile.
 Digest the authoritative VPN source, including comments and whitespace.
 */ -}}
 {{- $m := index .machines .machine -}}
+{{- $trust := includeTemplate "effective-trust" $m -}}
+{{- $dataHome := env "XDG_DATA_HOME" | default (joinPath .chezmoi.homeDir ".local/share") -}}
+{{- $privDir := joinPath $dataHome "dotfiles-private" -}}
+{{- $overlay := get . "overlay" | default dict -}}
+{{- $offline := eq (env "DOTFILES_OVERLAY_OFFLINE") "1" -}}
+{{- $overlayAttached := or (get $overlay "attached") (and (not $offline) (not (empty (stat $privDir)))) -}}
 {{- $selection := includeTemplate "software-selection" . | fromJson -}}
 {{- $herdrManifest := dict -}}
 {{- if stat (joinPath .chezmoi.sourceDir "dot_local/libexec/dotfiles/herdr-nav-plugin/herdr-plugin.toml") -}}
@@ -13,19 +19,25 @@ Digest the authoritative VPN source, including comments and whitespace.
 {{-   $_ := set $systemPackages $id (omit $spec "tags") -}}
 {{- end -}}
 {{- $sysParts := list -}}
-{{- if and (get $m "sudo" | default false) (get $m "manageSystem" | default false) -}}
+{{- if and (not $offline) (get $m "sudo" | default false) (get $m "manageSystem" | default false) -}}
 {{-   $sysRoots := list -}}
 {{-   range $b := (get $m "bundles" | default list) -}}
 {{-     if ne $b $.machine -}}
-{{-       $sysRoots = append $sysRoots $b -}}
+{{-       $sysRoots = append $sysRoots (joinPath $.chezmoi.sourceDir "system" $b) -}}
 {{-     end -}}
 {{-   end -}}
-{{-   $sysRoots = append $sysRoots $.machine -}}
+{{-   $sysRoots = append $sysRoots (joinPath $.chezmoi.sourceDir "system" $.machine) -}}
+{{-   if stat (joinPath $privDir "system") -}}
+{{-     range $b := (get $m "bundles" | default list) -}}
+{{-       $sysRoots = append $sysRoots (joinPath $privDir "system/bundles" $b) -}}
+{{-     end -}}
+{{-     $sysRoots = append $sysRoots (joinPath $privDir "system/machines" $.machine) -}}
+{{-   end -}}
 {{-   range $root := $sysRoots -}}
-{{-     range $p := (glob (joinPath $.chezmoi.sourceDir "system" $root "**")) -}}
+{{-     range $p := (glob (joinPath $root "**")) -}}
 {{-       $st := stat $p -}}
 {{-       if and $st (not $st.isDir) -}}
-{{-         $rel := trimPrefix $.chezmoi.sourceDir $p -}}
+{{-         $rel := trimPrefix $.chezmoi.sourceDir $p | trimPrefix $dataHome -}}
 {{-         if and (not (contains "/__pycache__/" $rel)) (not (hasSuffix ".pyc" $rel)) (not (hasSuffix ".pyo" $rel)) -}}
 {{-           $exec := mod (div $st.mode 64) 2 -}}
 {{-           $sysParts = append $sysParts (printf "%s:%d:%s" $rel $exec (include $p | sha256sum)) -}}
@@ -57,10 +69,11 @@ Digest the authoritative VPN source, including comments and whitespace.
       "secret_hook" ".github/scripts/check-secrets.py"
 -}}
 {{- $digests := dict "system_tree" $systemTreeDigest -}}
-{{- $dataHome := env "XDG_DATA_HOME" | default (joinPath .chezmoi.homeDir ".local/share") -}}
-{{- $vpnPath := joinPath $dataHome "dotfiles-private/data/vpns.toml" -}}
-{{- if stat $vpnPath -}}
+{{- $vpnPath := joinPath $privDir "data/vpns.toml" -}}
+{{- if and (not $offline) (stat $vpnPath) -}}
 {{-   $_ := set $digests "vpns_config" (include $vpnPath | sha256sum) -}}
+{{- else if get $overlay "vpns_sha256" -}}
+{{-   $_ := set $digests "vpns_config" $overlay.vpns_sha256 -}}
 {{- else -}}
 {{-   $_ := set $staticDigests "vpns_config" ".chezmoidata/vpns.toml" -}}
 {{- end -}}
@@ -318,7 +331,9 @@ Digest the authoritative VPN source, including comments and whitespace.
 {{-   $zoteroPlugins = get . "zotero_plugins" | default dict -}}
 {{- end -}}
 {{- dict
-      "schema_version" 1
+      "schema_version" (ternary 2 1 $overlayAttached)
+      "trust" $trust
+      "overlay_attached" $overlayAttached
       "machine" .machine
       "bundles" (get $m "bundles" | default list)
       "source_dir" .chezmoi.sourceDir

@@ -18,10 +18,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-CONFIG_SCHEMA_VERSION = 1
 STATE_SCHEMA_VERSION = 1
 ALL_DOMAINS = (
     "secrets",
+    "overlay",
     "system",  # Install replacements before toolchain prunes retired Fetch entries.
     "toolchain",
     "skills",
@@ -85,6 +85,14 @@ class ReconcileContext:
     def bundles(self) -> list[str]:
         raw = self.config.get("bundles")
         return [str(b) for b in raw] if isinstance(raw, list) else []
+
+    @property
+    def trust(self) -> str:
+        return effective_trust(self.config)
+
+    @property
+    def private(self) -> Path:
+        return self.xdg_data / "dotfiles-private"
 
     def has_bundle(self, name: str) -> bool:
         return name in self.bundles
@@ -153,16 +161,55 @@ class ConfigError(ValueError):
     """Raised when reconcile.json is missing, unreadable, or malformed."""
 
 
+def effective_trust(data: dict[str, Any]) -> str:
+    bundles = data.get("bundles", [])
+    vault, keys = "vault" in bundles, "secrets" in bundles
+    if vault and not keys:
+        raise ConfigError("vault requires secrets")
+    if "trust" not in data:
+        return "personal" if vault else "shared" if keys else "public"
+    trust = data["trust"]
+    if (trust == "personal" and vault and keys) or (trust == "shared" and keys and not vault) or (trust == "public" and not vault):
+        return trust
+    raise ConfigError("invalid machine trust or inconsistent bundles")
+
+
+def age_key(data: dict[str, Any], tier: str) -> dict[str, str]:
+    keys = data.get("secrets") or {}
+    personal = tier == "personal"
+    if not isinstance(keys, dict):
+        raise ConfigError("invalid secrets")
+    key = (keys.get("personal") or {}) if personal else keys
+    fields = ("ageIdentity", "bitwardenItem", "ageRecipient", "bitwardenField")
+    if not isinstance(key, dict) or any(not isinstance(key.get(k, ""), str) for k in fields):
+        raise ConfigError(f"invalid {tier} age key configuration")
+    return {
+        "ageIdentity": key.get("ageIdentity") or (".config/chezmoi/personal.key" if personal else ".config/chezmoi/key.txt"),
+        "bitwardenItem": key.get("bitwardenItem") or ("chezmoi personal age identity" if personal else "chezmoi age identity"),
+        "ageRecipient": (key.get("ageRecipient") or "").strip(),
+        "bitwardenField": key.get("bitwardenField") or "",
+    }
+
+
 def validate_config(data: Any, path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ConfigError(f"{path}: expected JSON object")
-    if data.get("schema_version") != CONFIG_SCHEMA_VERSION:
-        raise ConfigError(f"{path}: unsupported or missing schema_version (expected {CONFIG_SCHEMA_VERSION})")
+    if type(data.get("schema_version")) is not int or data["schema_version"] not in (1, 2):
+        raise ConfigError(f"{path}: unsupported or missing schema_version (expected 1 or 2)")
     machine = data.get("machine")
     if not isinstance(machine, str) or not machine.strip():
         raise ConfigError(f"{path}: missing non-empty 'machine' field")
     if not isinstance(data.get("bundles"), list):
         raise ConfigError(f"{path}: missing list 'bundles' field")
+    if any(not isinstance(name, str) or not name or "/" in name or name in (".", "..") for name in [machine, *data["bundles"]]):
+        raise ConfigError(f"{path}: invalid machine or bundle name")
+    effective_trust(data)
+    shared, personal = (age_key(data, tier) for tier in ("shared", "personal"))
+    if (data.get("secrets") or {}).get("personal") is not None and (
+        Path(shared["ageIdentity"]) == Path(personal["ageIdentity"])
+        or (shared["ageRecipient"] and shared["ageRecipient"] == personal["ageRecipient"])
+    ):
+        raise ConfigError("shared and personal require distinct age recipients and identities")
     return data
 
 

@@ -484,6 +484,7 @@ class ChezmoiChecks(unittest.TestCase):
             self.assertNotEqual(crash_run.returncode, 0, "expected daemon-reload failure")
             self.assertTrue((crash_root / "etc/systemd/logind.conf.d/10-dotfiles-lid.conf").is_file())
             crash_manifest_txt = crash_manifest.read_text(encoding="utf-8")
+            self.assertEqual(crash_manifest_txt.splitlines()[1], "# system-roots: public")
             self.assertIn("# logind-sha256: pending\n", crash_manifest_txt)
             self.assertIn("/etc/systemd/logind.conf.d/10-dotfiles-lid.conf\n", crash_manifest_txt)
 
@@ -723,7 +724,8 @@ class ChezmoiChecks(unittest.TestCase):
                 encoding="utf-8",
             )
             (partial_stub / "sudo").chmod(0o755)
-            partial_env = {**base_env, "PATH": f"{partial_stub}{os.pathsep}{os.environ.get('PATH', '')}"}
+            (root / "data/dotfiles-private/system").mkdir(parents=True)
+            partial_env = {**base_env, "XDG_DATA_HOME": str(root / "data"), "PATH": f"{partial_stub}{os.pathsep}{os.environ.get('PATH', '')}"}
             partial_res = subprocess.run(
                 [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(partial_cfg), "--json"],
                 env=partial_env,
@@ -733,6 +735,7 @@ class ChezmoiChecks(unittest.TestCase):
             )
             self.assertEqual(partial_res.returncode, 1, partial_res.stdout)
             partial_txt = partial_manifest.read_text(encoding="utf-8")
+            self.assertEqual(partial_txt.splitlines()[1], "# system-roots: public,private")
             self.assertIn("/etc/sysctl.d/10-first.conf\n", partial_txt)
             self.assertNotIn("/etc/sysctl.d/20-second-fail.conf", partial_txt)
             self.assertNotIn("/etc/systemd/logind.conf.d/10-third.conf", partial_txt)

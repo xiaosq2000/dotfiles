@@ -3048,6 +3048,11 @@ fn cmd_bootstrap(
         return Ok(1);
     }
 
+    let overlay = crate::overlay::writable(crate::overlay::Tier::Shared)?
+        .map(|data| {
+            if data.secrets.shared.age_recipient.is_empty() { bail!("shared age recipient missing"); }
+            crate::overlay::Prepared::new(crate::overlay::Tier::Shared, &data, &[paths.topology.display().to_string()])
+        }).transpose()?;
     let (local_pub, _) = generate_or_load_keypair(&paths)?;
     u.print_step(&format!("local ({machine})"), Some("public key ready"));
 
@@ -3140,27 +3145,23 @@ fn cmd_bootstrap(
     write_atomic_private(&paths.topology, &toml_text)?;
     u.print_step("topology.toml", Some(&paths.topology.display().to_string()));
 
-    let (src_rc, src_out, _) = run_capture("chezmoi", &["source-path"]);
-    if src_rc != 0 || src_out.is_empty() {
-        bail!("unable to resolve `chezmoi source-path`");
-    }
-    let encrypted_src = PathBuf::from(&src_out)
-        .join("private_dot_config/dotfiles/private_wireguard/encrypted_private_topology.toml.age");
-    let topo_str = paths.topology.to_string_lossy().into_owned();
-    let cz_args: Vec<&str> = if encrypted_src.is_file() {
-        vec!["re-add", &topo_str]
+    let encrypted_src = if let Some(mut tier) = overlay {
+        tier.add(&paths.topology, false)?;
+        tier.source(&paths.topology)?
     } else {
-        vec!["add", "--encrypt", &topo_str]
+        let (rc, source, _) = run_capture("chezmoi", &["source-path"]);
+        if rc != 0 || source.is_empty() { bail!("unable to resolve chezmoi source-path"); }
+        let path = PathBuf::from(source)
+            .join("private_dot_config/dotfiles/private_wireguard/encrypted_private_topology.toml.age");
+        let topo = paths.topology.to_string_lossy();
+        let args = if path.is_file() { vec!["re-add", topo.as_ref()] } else { vec!["add", "--encrypt", topo.as_ref()] };
+        let (rc, _, err) = run_capture("chezmoi", &args);
+        if rc != 0 { bail!("chezmoi {} failed: {err}", args.join(" ")); }
+        path
     };
-    let (add_rc, _, add_err) = run_capture("chezmoi", &cz_args);
-    if add_rc != 0 {
-        bail!("chezmoi {} failed: {add_err}", cz_args.join(" "));
-    }
     let head_bytes = fs::read(&encrypted_src)
         .with_context(|| format!("verify encrypted file {}", encrypted_src.display()))?;
-    if !(head_bytes.starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----")
-        || head_bytes.starts_with(b"age-encryption.org/v1"))
-    {
+    if !crate::overlay::age_ciphertext(&head_bytes) {
         bail!(
             "{} does not start with a valid age ciphertext header",
             encrypted_src.display()
@@ -3168,7 +3169,7 @@ fn cmd_bootstrap(
     }
     u.print_step(
         "encrypted source",
-        Some("private_dot_config/dotfiles/private_wireguard/encrypted_private_topology.toml.age"),
+        Some(&encrypted_src.display().to_string()),
     );
 
     if !local_only {
@@ -3885,6 +3886,14 @@ mod tests {
     const SAMPLE_PUB_A: &str = "DCOyqJI2iEt7S/jFHow2QvzQozaWxF6rlbr0fkiAnlI=";
     const SAMPLE_PUB_B: &str = "ECPyqJI2iEt7S/jFHow2QvzQozaWxF6rlbr0fkiAnlI=";
     const SAMPLE_PUB_C: &str = "FCPyqJI2iEt7S/jFHow2QvzQozaWxF6rlbr0fkiAnlI=";
+
+    #[test]
+    fn topology_must_be_age_ciphertext() {
+        use crate::overlay::age_ciphertext;
+        assert!(age_ciphertext(b"age-encryption.org/v1\n"));
+        assert!(age_ciphertext(b"-----BEGIN AGE ENCRYPTED FILE-----\n"));
+        assert!(!age_ciphertext(serialize_topology_toml(&sample_topology()).as_bytes()));
+    }
 
     fn sample_topology() -> WgTopology {
         let mut peers = BTreeMap::new();

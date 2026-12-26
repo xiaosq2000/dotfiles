@@ -5,7 +5,8 @@ use crate::doctor::{
 use crate::infra::{
     ValidatedRuntime, home_dir, load_chezmoi_data, which, xdg_config_home, xdg_state_home,
 };
-use crate::model::{ChezmoiData, SetupState, SystemCheck, project_domain_state};
+use crate::overlay::{self, State};
+use crate::model::{Trust, SetupState, SystemCheck, project_domain_state};
 use crate::process::run_capture;
 use crate::theme::{
     catalog::load_catalog,
@@ -13,13 +14,13 @@ use crate::theme::{
     state::resolve_active_theme,
 };
 use crate::ui::{Spinner, Ui, format_duration};
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use std::env;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -149,98 +150,58 @@ pub fn cmd_doctor(json_out: bool) -> Result<i32> {
     Ok(if snap.report.status == "error" { 1 } else { 0 })
 }
 
-fn resolve_age_key_path(data: &ChezmoiData, home: &Path) -> Option<PathBuf> {
-    let age_rel = if data.secrets.age_identity.trim().is_empty() {
-        ".config/chezmoi/key.txt"
-    } else {
-        data.secrets.age_identity.trim()
-    };
-    let rel_path = Path::new(age_rel);
-    if rel_path.is_absolute()
-        || rel_path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
-        return None;
-    }
-    Some(home.join(rel_path))
+// chezmoi locates its BoltDB beside --config. Keep both private and temporary.
+struct SyncFiles(PathBuf);
+
+impl Drop for SyncFiles {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
 }
 
-fn is_nonempty_regular_key(path: &Path) -> bool {
-    matches!(
-        fs::symlink_metadata(path),
-        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0
-    )
+impl SyncFiles {
+    fn new() -> Result<Self> {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let dir = env::temp_dir().join(format!("dotfiles-sync-{}-{stamp}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+        let path = self.0.join(name);
+        OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(bytes)?;
+        Ok(path)
+    }
+
+    fn refresh(&self, home: &Path, dry: bool) -> Result<PathBuf> {
+        let real = xdg_config_home(home).join("chezmoi/chezmoi.toml");
+        let old = crate::infra::read_config_file(&real, 0o022)?;
+        let tmp = self.write("chezmoi.toml", old.as_deref().unwrap_or_default())?;
+        if dry {
+            let db = real.with_file_name("chezmoistate.boltdb");
+            if db.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                let mut src = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(db)?;
+                ensure!(src.metadata()?.is_file(), "unsafe chezmoi database");
+                let mut dst = OpenOptions::new().write(true).create_new(true).mode(0o600)
+                    .open(self.0.join("chezmoistate.boltdb"))?;
+                io::copy(&mut src, &mut dst)?;
+            }
+        }
+        let args = ["--no-tty", "init", "--promptDefaults"];
+        ensure!(Command::new("chezmoi").arg("--config").arg(&tmp).args(args).status()?.success(),
+            "cannot render candidate chezmoi.toml");
+        if !dry && old.as_ref() != Some(&fs::read(&tmp)?) {
+            ensure!(Command::new("chezmoi").args(args).status()?.success(), "chezmoi init failed");
+        }
+        Ok(tmp)
+    }
 }
 
-fn run_pre_apply_secrets_reconcile(
-    data: &ChezmoiData,
-    bundles: &[String],
-    home: &Path,
-    reconcile_bin: &Path,
-) {
-    let state_dir = xdg_state_home(home).join("dotfiles");
-    let base_dir = if !fs::symlink_metadata(&state_dir)
-        .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_dir())
-        && fs::create_dir_all(&state_dir).is_ok()
-    {
-        state_dir
-    } else {
-        env::temp_dir()
-    };
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let cfg_dir = base_dir.join(format!(".pre-apply-secrets.{}.{stamp}", std::process::id()));
-    if DirBuilder::new().mode(0o700).create(&cfg_dir).is_err() {
-        return;
-    }
-    let cfg_path = cfg_dir.join("reconcile.json");
-    let payload = serde_json::json!({
-        "schema_version": 1,
-        "machine": data.machine,
-        "bundles": bundles,
-        "secrets": {
-            "ageRecipient": data.secrets.age_recipient,
-            "ageIdentity": data.secrets.age_identity,
-            "bitwardenItem": data.secrets.bitwarden_item,
-            "bitwardenField": data.secrets.bitwarden_field,
-        },
-    });
-    let Ok(bytes) = serde_json::to_vec(&payload) else {
-        let _ = fs::remove_dir_all(&cfg_dir);
-        return;
-    };
-    let Ok(mut file) = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(&cfg_path)
-    else {
-        let _ = fs::remove_dir_all(&cfg_dir);
-        return;
-    };
-    if file.write_all(&bytes).is_ok() {
-        drop(file);
-        let _ = crate::provider_exec::reconcile_command(reconcile_bin)
-            .args(["--trigger", "sync", "--domain", "secrets", "--config"])
-            .arg(&cfg_path)
-            .env("DOTFILES_SYNC_KEYLESS", "1")
-            .status();
-    }
-    let _ = fs::remove_dir_all(&cfg_dir);
-}
-
-fn preview_config() -> Result<Option<PathBuf>> {
-    let (rc, source, _) = run_capture("chezmoi", &["source-path"]);
+fn preview_config(files: &SyncFiles, flags: &[&str], mut cmd: Command) -> Result<Option<PathBuf>> {
+    let (rc, source, _) = run_capture("chezmoi", &[flags, &["source-path"]].concat());
     let template = Path::new(&source).join("private_dot_config/dotfiles/reconcile.json.tmpl");
     if rc != 0 || !template.is_absolute() || !template.is_file() {
         return Ok(None);
     }
-    let rendered = Command::new("chezmoi")
-        .arg("execute-template")
+    let rendered = cmd.args(flags).arg("execute-template")
         .stdin(fs::File::open(template)?)
         .output()?;
     if !rendered.status.success() || rendered.stdout.is_empty() {
@@ -249,21 +210,7 @@ fn preview_config() -> Result<Option<PathBuf>> {
             String::from_utf8_lossy(&rendered.stderr).trim()
         );
     }
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let path = env::temp_dir().join(format!(
-        "dotfiles-preview-{}-{stamp}.json",
-        std::process::id()
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    if let Err(err) = file.write_all(&rendered.stdout) {
-        let _ = fs::remove_file(&path);
-        return Err(err.into());
-    }
-    Ok(Some(path))
+    Ok(Some(files.write("reconcile.json", &rendered.stdout)?))
 }
 
 pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
@@ -298,37 +245,8 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         None
     };
 
-    let mut chezmoi_data = load_chezmoi_data().ok();
-    let machine = chezmoi_data
-        .as_ref()
-        .map(|d| &d.machine)
-        .filter(|m| !m.is_empty());
-    let theme = resolve_active_theme(&home, chezmoi_data.as_ref().map(|d| d.theme.as_str()));
-
-    let mode_title = match (opts.update, opts.dry_run) {
-        (true, true) => "sync --update (dry-run)",
-        (true, false) => "sync --update",
-        (false, true) => "sync (dry-run)",
-        (false, false) => "sync",
-    };
-    let mut ctx_parts = Vec::new();
-    if let Some(m) = machine {
-        ctx_parts.push(u.bold_cyan(m));
-    }
-    if let Some(t) = &theme {
-        ctx_parts.push(u.magenta(t));
-    }
-    if ctx_parts.is_empty() {
-        u.print_step(mode_title, None);
-    } else {
-        println!(
-            "  {} {}  {}",
-            u.cyan(u.glyphs.step),
-            u.bold(mode_title),
-            ctx_parts.join(&u.sep())
-        );
-    }
-
+    let state = overlay::state()?;
+    let mut overlay_pull_pending = false;
     if opts.update {
         let (src_rc, src, _) = run_capture("chezmoi", &["source-path"]);
         if src_rc == 0 && !src.is_empty() && which("git").is_some() {
@@ -381,18 +299,73 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
 
         if !opts.dry_run {
             let pull_status = Command::new("chezmoi")
-                .args(["update", "--apply=false", "--init"])
+                .args(["update", "--apply=false", "--init=false"])
                 .status()?;
             if !pull_status.success() {
                 return Ok(pull_status.code().unwrap_or(1));
             }
-            chezmoi_data = load_chezmoi_data().ok();
+        } else {
+            uerr.print_note_stderr("Previewing local checkouts without fetching remotes", None);
+        }
+        overlay_pull_pending = state == State::Offline;
+        if state == State::Available && overlay::pull_pending(opts.dry_run) {
+            if opts.dry_run {
+                uerr.print_warn_stderr("dotfiles-private has uncommitted changes or cannot be inspected", None);
+            } else {
+                overlay_pull_pending = true;
+            }
         }
     }
 
-    // Compute the / system plan *after* `chezmoi update --apply=false --init` so
-    // newly pulled root-owned files or packages are included in display & sudo decisions.
-    let plan = inspect_system_plan().map(|(p, _, _)| p);
+    let offline = state == State::Offline || overlay_pull_pending;
+    let files = SyncFiles::new()?;
+    let candidate = if offline { None } else { Some(files.refresh(&home, opts.dry_run)?) };
+    if !opts.dry_run && state == State::Available && overlay::state()? == State::Available {
+        overlay::record()?;
+    }
+    let mut flags = Vec::new();
+    if let Some(path) = candidate.as_ref().filter(|_| opts.dry_run) {
+        flags.extend(["--config", path.to_str().ok_or_else(|| anyhow::anyhow!("invalid config path"))?]);
+    }
+    let data = crate::infra::load_data_with(&flags).map_err(anyhow::Error::msg)?;
+    data.secrets.validate()?;
+    let spec = data.machines.get(&data.machine);
+    let trust = spec.map(|m| m.effective_trust()).transpose()?.unwrap_or_default();
+    let theme = resolve_active_theme(&home, Some(&data.theme));
+
+    let mode_title = match (opts.update, opts.dry_run) {
+        (true, true) => "sync --update (dry-run)",
+        (true, false) => "sync --update",
+        (false, true) => "sync (dry-run)",
+        (false, false) => "sync",
+    };
+    let mut ctx_parts = Vec::new();
+    if !data.machine.is_empty() {
+        ctx_parts.push(u.bold_cyan(&data.machine));
+    }
+    if let Some(t) = &theme {
+        ctx_parts.push(u.magenta(t));
+    }
+    if ctx_parts.is_empty() {
+        u.print_step(mode_title, None);
+    } else {
+        println!(
+            "  {} {}  {}",
+            u.cyan(u.glyphs.step),
+            u.bold(mode_title),
+            ctx_parts.join(&u.sep())
+        );
+    }
+
+    let plan = inspect_system_plan(&data, &flags, offline);
+    // Don't let template digests read a partially updated or unreadable tree.
+    let public = || {
+        let mut cmd = Command::new("chezmoi");
+        if offline || matches!(&plan, Ok(p) if p.skipped && p.status == "warn") {
+            cmd.env("DOTFILES_OVERLAY_OFFLINE", "1");
+        }
+        cmd
+    };
     let system_pending = matches!(&plan, Ok(p) if p.has_pending_changes());
     if let Ok(p) = &plan
         && p.has_pending_changes()
@@ -401,17 +374,13 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
     }
 
     if opts.dry_run {
-        let mut args = vec![if opts.update { "update" } else { "apply" }];
-        if opts.update {
-            args.push("--init");
-        }
-        args.push("--dry-run");
-        args.push("--verbose");
+        let mut args = flags.clone();
+        args.extend(["apply", "--dry-run", "--verbose"]);
         if opts.no_externals {
             args.push("--exclude");
             args.push("externals");
         }
-        let status = Command::new("chezmoi")
+        let status = public()
             .args(&args)
             .env("DOTFILES_SYNC_MANAGED", "1")
             .env("DOTFILES_SKIP_SYSTEM", "1")
@@ -420,8 +389,7 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
             return Ok(status.code().unwrap_or(1));
         }
         if let Some(cat) = load_catalog(&home)? {
-            let seed = chezmoi_data.as_ref().map(|d| d.theme.as_str());
-            let plan = ThemePlan::ensure(&home, &cat, seed, Default::default())?;
+            let plan = ThemePlan::ensure(&home, &cat, Some(&data.theme), Default::default())?;
             if plan.changed() {
                 print!("{}", plan.preview());
             }
@@ -429,7 +397,9 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         {
             let mut rec_cmd = crate::provider_exec::reconcile_command(&reconcile_bin);
             rec_cmd.args(["--trigger", "sync", "--dry-run"]);
-            let temporary = preview_config()?;
+            if offline { rec_cmd.env("DOTFILES_OVERLAY_OFFLINE", "1"); }
+            if let Some(path) = &candidate { rec_cmd.env("DOTFILES_PREVIEW_CONFIG", path); }
+            let temporary = preview_config(&files, &flags, public())?;
             if let Some(path) = &temporary {
                 rec_cmd.arg("--config").arg(path);
             } else if !xdg_config_home(&home)
@@ -451,11 +421,7 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
             if opts.no_externals {
                 rec_cmd.arg("--no-externals");
             }
-            let status = rec_cmd.status();
-            if let Some(path) = temporary {
-                fs::remove_file(path)?;
-            }
-            let rec_status = status?;
+            let rec_status = rec_cmd.status()?;
             if !rec_status.success() {
                 return Ok(rec_status.code().unwrap_or(1));
             }
@@ -494,29 +460,23 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         }
     }
 
-    // Pre-apply secrets pass: if the host selects both `secrets` and `vault`,
-    // `ageRecipient` is configured, `key.txt` is absent/empty, and the deployed
-    // `dotfiles-reconcile` helper exists, delegate key fetch to its single-owner
-    // `secrets` domain using fresh ChezmoiData (so rotated recipients or newly
-    // enabled vault bundles never validate against a stale reconcile.json) and
-    // `DOTFILES_SYNC_KEYLESS=1` (so interrupted applies leave the ledger Pending
-    // rather than publishing a premature Ready state).
-
-    if let Some(ref data) = chezmoi_data
-        && let Some(machine) = data.machines.get(&data.machine)
-        && machine.bundles.iter().any(|b| b == "secrets")
-        && machine.bundles.iter().any(|b| b == "vault")
-        && !data.secrets.age_recipient.trim().is_empty()
-        && resolve_age_key_path(data, &home).is_some_and(|p| !is_nonempty_regular_key(&p))
-    {
-        run_pre_apply_secrets_reconcile(data, &machine.bundles, &home, &reconcile_bin);
-    }
-    let key_present_before_apply = match chezmoi_data.as_ref() {
-        Some(data) => resolve_age_key_path(data, &home).is_some_and(|p| is_nonempty_regular_key(&p)),
-        None => is_nonempty_regular_key(&home.join(".config/chezmoi/key.txt")),
+    let missing = |key: &crate::model::AgeKeyConfig| {
+        !key.age_recipient.is_empty() && !overlay::key_present(&home.join(key.identity()))
     };
+    let shared = &data.secrets.shared;
+    if trust == Trust::Personal && (missing(shared) || data.secrets.personal.as_ref().is_some_and(missing)) {
+        let payload = serde_json::json!({
+            "schema_version": 1, "machine": data.machine, "trust": trust,
+            "bundles": spec.map(|m| &m.bundles), "secrets": data.secrets,
+        });
+        let cfg = files.write("secrets.json", &serde_json::to_vec(&payload)?)?;
+        let _ = crate::provider_exec::reconcile_command(&reconcile_bin)
+            .args(["--trigger", "sync", "--domain", "secrets", "--config"])
+            .arg(cfg).env("DOTFILES_SYNC_KEYLESS", if missing(shared) { "1" } else { "0" }).status();
+    }
+    let key_present_before_apply = !missing(shared);
 
-    let mut apply_cmd = Command::new("chezmoi");
+    let mut apply_cmd = public();
     apply_cmd.arg("apply");
     apply_cmd.env("DOTFILES_SYNC_MANAGED", "1");
     if system_will_skip {
@@ -533,7 +493,7 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         return Ok(apply_status.code().unwrap_or(1));
     }
 
-    let mut verify_cmd = Command::new("chezmoi");
+    let mut verify_cmd = public();
     verify_cmd.arg("verify");
     if opts.no_externals {
         verify_cmd.args(["--exclude", "externals"]);
@@ -549,11 +509,10 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
 
     // Use the existing outer writer gate, before reconcile takes its own lock.
     if let Some(cat) = load_catalog(&home)? {
-        let seed = chezmoi_data.as_ref().map(|d| d.theme.as_str());
         let gate = writer_lock
             .as_ref()
             .expect("non-preview sync holds the writer gate");
-        let report = ensure_locked(&home, &cat, seed, gate)?;
+        let report = ensure_locked(&home, &cat, Some(&data.theme), gate)?;
         if report.changed() {
             u.print_detail("dim", &report.summary());
         }
@@ -562,6 +521,7 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
     let reconcile_exit_code = {
         let mut rec_cmd = crate::provider_exec::reconcile_command(&reconcile_bin);
         rec_cmd.args(["--trigger", "sync"]);
+        if offline { rec_cmd.env("DOTFILES_OVERLAY_OFFLINE", "1"); }
         if !key_present_before_apply {
             rec_cmd.env("DOTFILES_SYNC_KEYLESS", "1");
         } else {
@@ -584,6 +544,9 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         }
     };
 
+    if !offline && (state == State::Available || data.overlay.attached) {
+        ensure!(verify_cmd.status()?.success(), "public targets drifted after overlay reconcile");
+    }
     let elapsed = format_duration(started.elapsed());
     let state_dir = xdg_state_home(&home).join("dotfiles");
     let ledger = load_reconcile_ledger(&state_dir);
@@ -591,9 +554,9 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
     let system_outcome = if system_will_skip && system_pending {
         SystemSyncOutcome::SkippedPending
     } else if matches!(&plan, Ok(p) if !p.skipped) {
-        match inspect_system_plan() {
-            Ok((post, _, _)) if post.skipped => SystemSyncOutcome::SkippedClean,
-            Ok((post, _, _)) if post.has_pending_changes() => SystemSyncOutcome::StillPending,
+        match inspect_system_plan(&data, &flags, offline) {
+            Ok(post) if post.skipped => SystemSyncOutcome::SkippedClean,
+            Ok(post) if post.has_pending_changes() => SystemSyncOutcome::StillPending,
             Ok(_) => SystemSyncOutcome::Verified,
             Err(err) => SystemSyncOutcome::VerifyError(err),
         }
@@ -604,6 +567,7 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
     let summary = build_sync_summary(
         &ledger,
         upgrade_pending,
+        overlay_pull_pending,
         &system_outcome,
         reconcile_exit_code,
         &elapsed,
@@ -649,6 +613,7 @@ struct SyncFinalSummary {
 fn build_sync_summary(
     ledger: &ReconcileLedger,
     upgrade_pending: bool,
+    overlay_pull_pending: bool,
     system_outcome: &SystemSyncOutcome,
     reconcile_exit_code: Option<i32>,
     elapsed: &str,
@@ -679,6 +644,14 @@ fn build_sync_summary(
             });
         }
         ReconcileLedger::Missing => {}
+    }
+
+    if overlay_pull_pending {
+        pending_count += 1;
+        lines.push(SetupDetailLine {
+            severity: "warn",
+            text: "Pending · Private checkout not updated; check git status and retry dotfiles sync --update".into(),
+        });
     }
 
     if upgrade_pending {
@@ -1086,6 +1059,7 @@ mod tests {
         let res = build_sync_summary(
             &ReconcileLedger::Loaded(domains),
             false,
+            false,
             &SystemSyncOutcome::SkippedClean,
             None,
             "0.4s",
@@ -1117,6 +1091,7 @@ mod tests {
         let res = build_sync_summary(
             &ReconcileLedger::Loaded(domains),
             false,
+            false,
             &SystemSyncOutcome::Verified,
             None,
             "1.2s",
@@ -1138,6 +1113,7 @@ mod tests {
         let res = build_sync_summary(
             &ReconcileLedger::Missing,
             true,
+            false,
             &SystemSyncOutcome::Verified,
             None,
             "0.8s",
@@ -1184,6 +1160,7 @@ mod tests {
         let stale_fail = build_sync_summary(
             &ReconcileLedger::Loaded(domains.clone()),
             false,
+            false,
             &SystemSyncOutcome::SkippedClean,
             None,
             "2.0s",
@@ -1210,6 +1187,7 @@ mod tests {
         let post_fail = build_sync_summary(
             &ReconcileLedger::Loaded(domains),
             true,
+            false,
             &SystemSyncOutcome::SkippedClean,
             Some(2),
             "2.1s",
@@ -1230,6 +1208,7 @@ mod tests {
         let early_fail = build_sync_summary(
             &ReconcileLedger::Missing,
             true,
+            false,
             &SystemSyncOutcome::SkippedClean,
             Some(1),
             "0.2s",
@@ -1262,6 +1241,7 @@ mod tests {
 
         let res = build_sync_summary(
             &corrupt,
+            false,
             false,
             &SystemSyncOutcome::Verified,
             None,
@@ -1310,6 +1290,7 @@ mod tests {
         let dedup = build_sync_summary(
             &ReconcileLedger::Loaded(domains),
             false,
+            false,
             &SystemSyncOutcome::SkippedPending,
             None,
             "0.5s",
@@ -1322,6 +1303,7 @@ mod tests {
         // Even without reconcile-state.json, SkippedPending still blocks `converged`.
         let fallback = build_sync_summary(
             &ReconcileLedger::Missing,
+            false,
             false,
             &SystemSyncOutcome::SkippedPending,
             None,
@@ -1358,6 +1340,7 @@ mod tests {
 
         let res = build_sync_summary(
             &ReconcileLedger::Loaded(domains),
+            false,
             false,
             &SystemSyncOutcome::SkippedClean,
             None,

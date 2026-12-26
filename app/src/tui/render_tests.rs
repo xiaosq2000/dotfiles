@@ -635,6 +635,9 @@ fn control_cards_keep_all_controls_and_foreground_modes() {
         let panel = screen(&mut app).join("\n");
         assert!(panel.contains(&app.hardware_cards[i].heading));
         press(&mut app, Char(key));
+        if key == 'e' && super::tests::jailed_edit(&app) {
+            continue;
+        }
         match app.pending_action.take().unwrap() {
             PendingAction::RunProvider {
                 provider_id,
@@ -1661,11 +1664,11 @@ exit 1
         .unwrap()
         .to_string_lossy()
         .into_owned();
-    match app.pending_action.take() {
-        Some(PendingAction::RunCommand { args, .. }) => {
-            assert_eq!(args, vec![expected_edit]);
-        }
-        other => panic!("expected editor RunCommand, got {other:?}"),
+    if !super::tests::jailed_edit(&app) {
+        let Some(PendingAction::RunCommand { args, .. }) = app.pending_action.take() else {
+            panic!("expected editor RunCommand");
+        };
+        assert_eq!(args, vec![expected_edit]);
     }
     let orig_edit_action = app.hardware_cards[0].actions[2].clone();
     if let super::cards::Execution::Provider {
@@ -1677,10 +1680,8 @@ exit 1
     press(&mut app, KeyCode::Char('e'));
     assert!(app.pending_action.is_none());
     assert!(
-        app.status_msg
-            .as_deref()
-            .unwrap_or("")
-            .contains("escapes source tree"),
+        super::tests::jailed_edit(&app)
+            || app.status_msg.as_deref().unwrap_or("").contains("escapes source tree"),
         "{:?}",
         app.status_msg
     );

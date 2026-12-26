@@ -405,6 +405,133 @@ def test_cli_scoping_and_fail_closed() -> None:
 # --- 2. Secrets Domain --------------------------------------------------------------------------
 
 
+def test_overlay() -> None:
+    with ReconcileEnv() as env:
+        private = env.home / ".local/share/dotfiles-private"
+        shared, personal, public = private / "shared", private / "personal", env.home / ".local/share/chezmoi"
+        for root in (public, shared, personal):
+            root.mkdir(parents=True)
+        (public / "dot_public").write_text("base")
+        (shared / "dot_shared.tmpl").write_text("{{ .machine }} {{ .trust }}")
+        (personal / "dot_personal").write_text("private")
+        chezmoi = shutil.which("chezmoi")
+        assert chezmoi
+        (env.stubs / "chezmoi").symlink_to(chezmoi)
+        cfg = {"schema_version": 2, "source_dir": str(public), "trust": "personal", "bundles": ["vault", "secrets"],
+               "secrets": {"ageRecipient": "age1shared", "personal": {"ageRecipient": "age1personal"}}}
+        args = ["--domain", "overlay"]
+        env.write_cfg({"bundles": ["vault"]})
+        assert env.run(args, check=False).returncode == 1
+        for patch in ({"schema_version": 3}, {"trust": "unknown"}, {"trust": "public"}, {"trust": "shared"},
+                      {"bundles": ["vault"]}, {"secrets": {"ageRecipient": "same", "personal": {"ageRecipient": "same"}}}):
+            env.write_cfg({**cfg, **patch})
+            assert env.run(args, check=False).returncode == 1
+        env.write_cfg({**cfg, "secrets": {"ageRecipient": "shared", "ageIdentity": "../a",
+                                         "personal": {"ageRecipient": "personal", "ageIdentity": "../b"}}})
+        result, report = env.run_json(["--domain", "secrets"], check=False)
+        assert result.returncode and len(report["domains"]["secrets"]["issues"]) == 2
+        env.write_cfg(cfg)
+        assert env.run_json([*args, "--trigger", "chezmoi"])[1]["domains"]["overlay"]["reason"] == "sync_required"
+        env.stub_cmd("rbw", 'echo "$*" >> "$HOME/log"; [ "$1" = unlocked ] || echo "AGE-SECRET-KEY-$2"')
+        env.stub_cmd("age-keygen", 'case "$(cat "$2")" in *personal*) echo age1personal;; *) echo age1shared;; esac')
+        env.run(["--domain", "secrets"])
+        keys = env.home / ".config/chezmoi"
+        assert set(p.name for p in keys.iterdir()) == {"key.txt", "personal.key"}
+        assert (env.home / "log").read_text().splitlines() == [
+            "unlocked", "get chezmoi age identity", "unlocked", "get chezmoi personal age identity"]
+        state = env.state_path.parent / "overlay"
+        (keys / "key.txt").chmod(0o644)
+        result, report = env.run_json(args, check=False)
+        assert result.returncode == 1 and "unsafe shared identity permissions" in report["domains"]["overlay"]["summary"]
+        (keys / "key.txt").chmod(0o600)
+        for bad in ("dot_shared", "dot_public/child", "dot_agents/doc", "dot_config/chezmoi/key.txt",
+                    ".chezmoiscripts/run_test", "exact_dot_dir/file", "remove_dot_file", ".chezmoiremove",
+                    "encrypted_run_once_pwn.sh.age", "modify_dot_bashrc", ".chezmoiremove.tmpl",
+                    "external_exact_dir/.chezmoiignore", "create_private_readonly_empty_executable_modify_dot_rc",
+                    "dot_agents/sub/.chezmoiignore", "dot_config/chezmoi/.chezmoiignore",
+                    "dot_local/share/dotfiles/personal/.chezmoiignore", "dot_local/share/dotfiles/wg/private.key",
+                    "dot_config/rbw/config.json"):
+            root = shared if bad.startswith("dot_local/") else personal
+            path = root / bad
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_text(".shared")
+            result, report = env.run_json(args, check=False)
+            assert result.returncode == 1 and report["domains"]["overlay"]["status"] == "error", (bad, report)
+            assert not (env.home / ".shared").exists() and not state.exists()
+            path.unlink()
+            if path.parent != root:
+                shutil.rmtree(root / bad.split("/")[0])
+        env.run([*args, "--dry-run"])
+        assert not (env.home / ".shared").exists() and not state.exists()
+        env.run(args)
+        assert (env.home / ".shared").read_text() == "host personal"
+        assert (env.home / ".personal").read_text() == "private"
+        assert state.stat().st_mode & 0o777 == 0o700
+        assert all((state / f"{tier}.{ext}").stat().st_mode & 0o777 == 0o600 for tier in ("shared", "personal") for ext in ("toml", "boltdb"))
+        assert "personal.key" in (state / "personal.toml").read_text()
+        (keys / "personal.key").unlink()
+        (personal / "dot_personal").write_text("changed")
+        (shared / "dot_second").write_text("ok")
+        collision = personal / "dot_second"
+        collision.write_text("conflict")
+        result, report = env.run_json(args, check=False)
+        assert result.returncode and "conflicting personal target" in report["domains"]["overlay"]["summary"]
+        assert not (env.home / ".second").exists()
+        collision.unlink()
+        assert env.run_json(args)[1]["domains"]["overlay"]["reason"] == "personal_key_missing"
+        assert (env.home / ".personal").read_text() == "private" and (env.home / ".second").read_text() == "ok"
+        env.write_cfg({**cfg, "trust": "shared", "bundles": ["secrets"]})
+        assert env.run_json(args)[1]["status"] == "ok"
+        (state / "state.json").write_text("bad")
+        assert env.run(args, check=False).returncode == 1
+        (state / "state.json").write_text('{"schema_version":1,"attached":true}')
+        (state / "state.json").chmod(0o600)
+        private.rename(private.with_name("offline"))
+        for _ in range(2):
+            assert env.run_json(args)[1]["domains"]["overlay"]["reason"] == "overlay_unavailable"
+            private.mkdir(exist_ok=True)
+
+
+def test_private_system() -> None:
+    with ReconcileEnv() as env:
+        public, private = env.home / "source/system", env.home / ".local/share/dotfiles-private/system"
+        manifest, dest, log = env.home / "manifest", env.home / "dest", env.home / "sudo.log"
+        _write_sudo_stub(env.stubs, dest, log=log)
+        env.write_cfg({"machine": "host", "bundles": ["core", "host"], "sudo": True, "manage_system": True,
+                       "source_dir": str(public.parent), "system_policy": {"manifest_path": str(manifest), "test_root_prefix": str(dest)}})
+        args = ["--domain", "system"]
+        private.mkdir(parents=True)
+        for i, root in enumerate((public / "core", public / "host", private / "bundles/core",
+                                  private / "bundles/host", private / "machines/host")):
+            (root / "etc").mkdir(parents=True)
+            (root / "etc/demo").write_text(str(i))
+            env.run(args)
+            assert (dest / "etc/demo").read_text() == str(i)
+            assert manifest.read_text().splitlines()[1:] == ["# system-roots: public,private", "/etc/demo"]
+        before = manifest.read_bytes(), log.read_bytes()
+        marker = env.state_path.parent / "overlay/state.json"
+        marker.parent.mkdir()
+        marker.write_text("bad")
+        marker.chmod(0o600)
+        assert env.run_json(args, check=False)[1]["domains"]["system"]["status"] == "error"
+        marker.unlink()
+        manifest.chmod(0)
+        assert env.run_json(args, check=False)[1]["domains"]["system"]["status"] == "error"
+        manifest.chmod(0o644)
+
+        def frozen():
+            assert env.run_json(args)[1]["domains"]["system"]["reason"] == "private_system_unavailable"
+            assert before == (manifest.read_bytes(), log.read_bytes())
+
+        (public / "host/etc/demo").chmod(0)
+        frozen()
+        (public / "host/etc/demo").chmod(0o600)
+        private.rename(private.with_name("other"))
+        frozen()
+        private.parent.rename(env.home / "offline")
+        frozen()
+
+
 def test_secrets_bootstrap_and_hardening() -> None:
     secret_cfg = {
         "machine": "vault-host",
@@ -885,7 +1012,7 @@ def test_handoff_apt_and_direct_contracts() -> None:
     with ReconcileEnv("dotfiles-apt-handoff-") as env:
         (env.home / "system").mkdir()
         manifest = env.home / "managed-system-files"
-        manifest.write_text("# Managed by dotfiles (chezmoi system/)\n", encoding="utf-8")
+        manifest.write_text("# Managed by dotfiles (chezmoi system/)\n# system-roots: public\n", encoding="utf-8")
         manifest.chmod(0o644)
         config, state, store, fonts = (
             env.home / ".config/dotfiles",
@@ -2242,6 +2369,8 @@ def test_chezmoi_hooks_and_single_pass_verify() -> None:
 def main() -> int:
     test_cli_scoping_and_fail_closed()
     test_secrets_bootstrap_and_hardening()
+    test_overlay()
+    test_private_system()
     test_pixi_cache()
     test_toolchain_pixi_mise_order_and_guards()
     test_mise_self_upgrade_prune()

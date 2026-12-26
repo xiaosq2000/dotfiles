@@ -304,10 +304,11 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
     (config / "themes").mkdir()
     for name in ("env.sh", "context.json", "reconcile.json", "mosh-pixi-hosts", "downloads.json"):
         (config / name).write_text(name)
-    protected_dirs = (config / "wireguard", home / ".local/share/dotfiles/personal", home / ".local/share/dotfiles-private")
+    protected_dirs = (config / "wireguard", home / ".local/share/dotfiles/personal", home / ".local/share/dotfiles-private",
+                      home / ".local/state/dotfiles/overlay")
     protected_files = (config / "fleet.json", config / "local.toml", home / ".config/chezmoi/personal.key")
     for directory in protected_dirs:
-        directory.mkdir()
+        directory.mkdir(parents=True)
     for path in (*protected_files, *(directory / "secret" for directory in protected_dirs)):
         path.write_text("HOST_ONLY")
     policy_file = config / "policy.json"

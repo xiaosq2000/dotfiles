@@ -560,6 +560,15 @@ mod tests {
     use crate::network::ProbeUpdate;
     use app::UpgradeProbeUpdate;
 
+    pub(super) fn jailed_edit(app: &App) -> bool {
+        if std::env::var("DOTFILES_AGENT_JAIL").as_deref() != Ok("1") {
+            return false;
+        }
+        assert!(app.pending_action.is_none());
+        assert!(app.status_msg.as_deref().unwrap_or("").contains("overlay writes blocked"));
+        true
+    }
+
     #[test]
     fn safety_shortcuts_schedule_update_sync_jail_and_ctrl_u_scrolls() {
         let mut app = App::new(build_bootstrap_snapshot());
@@ -1441,6 +1450,10 @@ mod tests {
         assert!(!screen.contains("Herdr Federation"), "{screen}");
         assert!(screen.contains("Workstation Overview"), "{screen}");
         assert!(screen.contains("RTX 4080"), "{screen}");
+        app.snapshot.data.as_mut().unwrap().overlay.attached = true;
+        let attached = render_text(&mut app, 180, 40);
+        assert!(attached.contains("dotfiles overlay edit --tier shared"), "{attached}");
+        app.snapshot.data.as_mut().unwrap().overlay.attached = false;
         assert!(
             screen.contains("Overview") && screen.contains("Storage"),
             "{screen}"
@@ -1488,12 +1501,12 @@ mod tests {
         );
 
         handle_key(&mut app, KeyCode::Char('e'), KeyModifiers::NONE, &mut jobs);
-        match app.pending_action.take() {
-            Some(PendingAction::RunCommand { label, args, .. }) => {
-                assert!(label.contains("chezmoi re-add"), "{label}");
-                assert_eq!(args, vec![storage_doc.to_string_lossy().into_owned()]);
-            }
-            other => panic!("expected editor action, got {other:?}"),
+        if !jailed_edit(&app) {
+            let Some(PendingAction::RunCommand { label, args, .. }) = app.pending_action.take() else {
+                panic!("expected editor action");
+            };
+            assert!(label.contains("chezmoi re-add"), "{label}");
+            assert_eq!(args, vec![storage_doc.to_string_lossy().into_owned()]);
         }
 
         // Global `m` hides encrypted skill doc body.

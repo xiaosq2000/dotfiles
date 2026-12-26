@@ -1059,7 +1059,7 @@ def check_rust_module_boundaries() -> None:
 
     for path in [
         *(APP_SRC / "upgrade").rglob("*.rs"),
-        *(APP_SRC / f"{name}.rs" for name in ("vpn", "wg", "alma", "herdr", "network", "host", "hardware_providers", "infra")),
+        *(APP_SRC / f"{name}.rs" for name in ("vpn", "wg", "alma", "herdr", "network", "host", "hardware_providers", "infra", "overlay")),
     ]:
         rel = path.relative_to(ROOT).as_posix()
         if "crate::doctor" in path.read_text(encoding="utf-8"):
@@ -1148,7 +1148,7 @@ def check_reconcile_route_invariants(mise_catalog: dict) -> None:
         if added_path and runtime_dir in sys.path:
             sys.path.remove(runtime_dir)
 
-    forbidden_hook_domains = {"system", "toolchain", "secrets"}
+    forbidden_hook_domains = {"system", "toolchain", "secrets", "overlay"}
 
     for tool_id, spec in sorted(mise_catalog.items()):
         if not isinstance(spec, dict) or not spec.get("reconcile_on_change"):

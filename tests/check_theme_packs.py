@@ -88,7 +88,7 @@ def check_generator(dest, snapshot):
 def clean_source(dest):
     shutil.copytree(ROOT / "tests/fixtures/clean_sample", dest / ".chezmoidata")
     for rel in (".chezmoi.toml.tmpl", ".chezmoiignore", ".chezmoidata/themes-rose-pine.toml",
-                ".chezmoitemplates/software-selection", ".chezmoitemplates/theme-targets",
+                ".chezmoitemplates/effective-trust", ".chezmoitemplates/software-selection", ".chezmoitemplates/theme-targets",
                 ".chezmoitemplates/starship-theme",
                 ".chezmoitemplates/fzf-theme-opts", ".chezmoitemplates/tmux-theme-conf",
                 "private_dot_config/starship/base.toml"):

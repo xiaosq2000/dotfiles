@@ -393,9 +393,12 @@ pub fn resolve_profile(
     catalog: &BTreeMap<String, VpnProfileSpec>,
 ) -> Result<ResolvedVpnProfile, VpnError> {
     let spec = catalog.get(id).cloned().ok_or_else(|| {
-        VpnError::Message(format!(
-            "unknown VPN profile '{id}' (declare `[vpns.{id}]` in .chezmoidata/vpns.toml)"
-        ))
+        let path = if matches!(crate::overlay::state(), Ok(crate::overlay::State::Unattached)) {
+            ".chezmoidata/vpns.toml".to_owned()
+        } else {
+            crate::overlay::repo().join("data/vpns.toml").display().to_string()
+        };
+        VpnError::Message(format!("unknown VPN profile '{id}' (declare `[vpns.{id}]` in {path})"))
     })?;
     let portal = env::var("DOTFILES_VPN_PORTAL_URL")
         .ok()
@@ -707,6 +710,13 @@ pub fn parse_rbw_credentials(raw: &str) -> Result<(String, String), VpnError> {
             "could not extract username and password from rbw output".to_string(),
         )),
     }
+}
+
+fn require_personal(data: &crate::model::ChezmoiData) -> Result<(), VpnError> {
+    if data.machines.get(&data.machine).and_then(|m| m.effective_trust().ok()) != Some(crate::model::Trust::Personal) {
+        return Err(VpnError::Message("remember --rbw requires personal trust".into()));
+    }
+    Ok(())
 }
 
 fn fetch_rbw_sign_in(item: &str) -> Result<(String, String), VpnError> {
@@ -3906,6 +3916,7 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
         VpnAction::Remember { target, rbw } => {
             let profile = select_single_target(target.as_deref(), &configured, &catalog)?;
             let (user, password) = if let Some(item) = rbw {
+                require_personal(&deployed_context(&home_dir()).1)?;
                 fetch_rbw_sign_in(&item)?
             } else {
                 if !io::stdin().is_terminal() {
@@ -4137,6 +4148,16 @@ mod tests {
             decode_tty_password_bytes(utf8_pw.as_bytes().to_vec()).unwrap(),
             utf8_pw
         );
+    }
+
+    #[test]
+    fn rbw_needs_personal_active_machine() {
+        let mut data = crate::model::ChezmoiData::default();
+        assert!(require_personal(&data).is_err());
+        data.machines.entry(data.machine.clone()).or_default().bundles.push("secrets".into());
+        assert!(require_personal(&data).is_err());
+        data.machines.get_mut(&data.machine).unwrap().bundles.push("vault".into());
+        require_personal(&data).unwrap();
     }
 
     #[test]

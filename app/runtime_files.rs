@@ -1,10 +1,11 @@
-pub const RECONCILE_MODULES: [&str; 11] = [
+pub const RECONCILE_MODULES: [&str; 12] = [
     "__init__.py",
     "cli.py",
     "common.py",
     "fonts.py",
     "handoff.py",
     "integrations.py",
+    "overlay.py",
     "secrets.py",
     "skills.py",
     "system.py",

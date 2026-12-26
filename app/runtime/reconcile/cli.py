@@ -18,6 +18,7 @@ from .common import (
     ReconcileContext,
     build_env,
     load_config,
+    validate_config,
     load_state,
     merge_itemized_domain_entry,
     node_lock,
@@ -26,6 +27,7 @@ from .common import (
 )
 from .handoff import reconcile_companions
 from .integrations import reconcile_integrations
+from .overlay import prepare_overlay, reconcile_overlay
 from .secrets import reconcile_secrets
 from .skills import reconcile_skills
 from .system import reconcile_system
@@ -51,6 +53,7 @@ _ITEMIZED_DOMAIN_META: dict[str, tuple[tuple[str, ...], str, str, str]] = {
 }
 _DOMAIN_HANDLERS: dict[str, Callable[[ReconcileContext, dict[str, Any] | None, set[str] | None], DomainOutcome]] = {
     "secrets": lambda ctx, _prev, _sub: reconcile_secrets(ctx),
+    "overlay": lambda ctx, _prev, _sub: reconcile_overlay(ctx),
     "system": lambda ctx, _prev, _sub: reconcile_system(ctx),
     "toolchain": lambda ctx, prev, _sub: reconcile_toolchain(ctx, prev_entry=prev),
     "skills": lambda ctx, _prev, _sub: reconcile_skills(ctx),
@@ -117,10 +120,10 @@ def _merge_route_targets(
     for domain, sub_filter in targets:
         if domain not in allowed:
             allowed[domain] = None if sub_filter is None else set(sub_filter)
-        elif allowed[domain] is None or sub_filter is None:
+        elif (current := allowed[domain]) is None or sub_filter is None:
             allowed[domain] = None
         else:
-            allowed[domain].update(sub_filter)
+            current.update(sub_filter)
 
 
 def _plan_domains(ctx: ReconcileContext, explicit_domains: list[str] | None) -> list[tuple[str, set[str] | None]]:
@@ -221,6 +224,15 @@ def _run_skills_subcommand(argv: list[str]) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv[:1] == ["--prepare-overlay"] and len(raw_argv) >= 2:
+        try:
+            cfg = validate_config(json.load(sys.stdin), Path("<overlay>"))
+            ctx = _make_context(dict(os.environ), cfg, "manual")
+            print(json.dumps(prepare_overlay(ctx, raw_argv[1], raw_argv[2:])))
+            return 0
+        except (ValueError, OSError, KeyError) as exc:
+            print(f"overlay: {exc}", file=sys.stderr)
+            return 1
     if raw_argv and raw_argv[0] == "skills":
         return _run_skills_subcommand(raw_argv[1:])
 

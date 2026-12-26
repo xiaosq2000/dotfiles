@@ -28,4 +28,10 @@
     {{- $_ := set $base $field (uniq $items) -}}
   {{- end -}}
 {{- end -}}
+{{- $keys := get . "secrets" | default dict -}}
+{{- range $key := list $keys (get $keys "personal" | default dict) -}}
+  {{- with get $key "ageIdentity" -}}
+    {{- $_ := set $out.secrets "masked_files" (uniq (append $out.secrets.masked_files .)) -}}
+  {{- end -}}
+{{- end -}}
 {{ $out | toPrettyJson }}

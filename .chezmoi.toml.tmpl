@@ -87,7 +87,16 @@ so itself when the template no longer matches the generated config.
 {{-   end -}}
 {{-   $overlay = mustMergeOverwrite (deepCopy $overlay) $doc -}}
 {{- end -}}
-{{- $overlay = omit $overlay "machine" "theme" -}}
+{{- $overlay = omit $overlay "machine" "theme" "overlay" -}}
+{{- $privDir := joinPath $dataHome "dotfiles-private" -}}
+{{- if stat $privDir -}}
+{{-   $meta := dict "attached" true "shared" (not (empty (stat (joinPath $privDir "shared")))) -}}
+{{-   $privVpns := joinPath $privDir "data/vpns.toml" -}}
+{{-   if stat $privVpns -}}
+{{-     $_ := set $meta "vpns_sha256" (include $privVpns | sha256sum) -}}
+{{-   end -}}
+{{-   $_ := set $overlay "overlay" $meta -}}
+{{- end -}}
 {{- $machines := (include ".chezmoidata/machines.toml" | fromToml).machines -}}
 {{- $secrets := dict -}}
 {{- if stat (joinPath .chezmoi.sourceDir ".chezmoidata/secrets.toml") -}}
@@ -126,6 +135,7 @@ so itself when the template no longer matches the generated config.
 {{-   fail (printf "unknown machine %q; known machines are:%s. Add an entry to .chezmoidata/machines.toml first." $machine $known) -}}
 {{- end -}}
 {{- $m := index $machines $machine -}}
+{{- $_ := includeTemplate "effective-trust" $m -}}
 {{- /*
    Collect every variant the same way, by globbing the scheme files rather than
    naming them, so adding a scheme stays a matter of adding one file.
@@ -168,6 +178,14 @@ umask = 0o022
 
 {{- $ageRecipient := get $secrets "ageRecipient" | default "" -}}
 {{- $ageIdentity := get $secrets "ageIdentity" | default ".config/chezmoi/key.txt" -}}
+{{- $personal := get $secrets "personal" | default dict -}}
+{{- $personalId := get $personal "ageIdentity" | default ".config/chezmoi/personal.key" -}}
+{{- range $id := list $ageIdentity $personalId -}}
+{{-   if or (isAbs $id) (has ".." (splitList "/" $id)) -}}{{ fail "invalid age identity path" }}{{- end -}}
+{{- end -}}
+{{- if and (hasKey $secrets "personal") (or (eq (clean $ageIdentity) (clean $personalId)) (and $ageRecipient (eq $ageRecipient (get $personal "ageRecipient")))) -}}
+{{-   fail "shared and personal require distinct age recipients and identities" -}}
+{{- end -}}
 {{ if $ageRecipient -}}
 # Decrypt the encrypted_ files in this repository with age.
 #

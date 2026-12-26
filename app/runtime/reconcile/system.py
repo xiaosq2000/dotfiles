@@ -5,12 +5,14 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import stat
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .overlay import attachment
 from .common import (
     DomainOutcome,
     ReconcileContext,
@@ -78,7 +80,7 @@ def _classify_system_path(
     dst: str,
     *,
     is_prune: bool,
-    src: Path | None = None,
+    content: bytes = b"",
     has_desired_sshd: bool = False,
     test_root_prefix: str = "",
 ) -> None:
@@ -119,7 +121,7 @@ def _classify_system_path(
             tr.dropin_dirs.add(str(Path(dst).parent))
         return
 
-    if UNIT_NAME_RE.match(dst) and "@." not in Path(dst).name and src is not None and "[Install]" in src.read_text(encoding="utf-8", errors="replace"):
+    if UNIT_NAME_RE.match(dst) and "@." not in Path(dst).name and b"[Install]" in content:
         tr.units.append(Path(dst).name)
         if dst.endswith(".timer"):
             tr.timers.append(Path(dst).name)
@@ -277,19 +279,22 @@ def _raise_walk_error(exc: OSError) -> None:
     raise exc
 
 
-def _collect_desired_system_files(source_dir: Path, machine: str, bundles: list[str]) -> dict[str, tuple[Path, int]]:
-    if not source_dir.is_dir():
-        raise OSError(f"chezmoi source directory unavailable: {source_dir}")
+def _collect_desired_system_files(source_dir: Path, machine: str, bundles: list[str], private: Path | None):
     sys_root = source_dir / "system"
-    if not sys_root.is_dir():
-        raise OSError(f"system source directory unavailable: {sys_root}")
-    list(sys_root.iterdir())  # Fail closed on permission/mount errors.
-
-    by_dst: dict[str, tuple[Path, int]] = {}
-    for root in [*[sys_root / b for b in bundles if b != machine], sys_root / machine]:
-        if not root.exists():
+    roots = [sys_root / b for b in bundles if b != machine] + [sys_root / machine]
+    if private:
+        for folder in ("bundles", "machines"):
+            if (private / folder).is_symlink():
+                raise OSError("symlinked private system directory")
+        roots.extend(private / "bundles" / b for b in bundles)
+        roots.append(private / "machines" / machine)
+    by_dst = {}
+    for root in roots:
+        try:
+            mode = root.lstat().st_mode
+        except FileNotFoundError:
             continue
-        if not root.is_dir():
+        if not stat.S_ISDIR(mode):
             raise OSError(f"expected directory at {root}")
         for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_walk_error):
             dirnames[:] = sorted(d for d in dirnames if d != "__pycache__" and not (Path(dirpath) / d).is_symlink())
@@ -297,28 +302,31 @@ def _collect_desired_system_files(source_dir: Path, machine: str, bundles: list[
                 if fname.endswith((".pyc", ".pyo")):
                     continue
                 src = Path(dirpath) / fname
-                if src.is_symlink():
-                    continue
-                by_dst[f"/{src.relative_to(root).as_posix()}"] = (src, 0o755 if (src.stat().st_mode & 0o100) else 0o644)
+                mode = src.lstat().st_mode
+                if stat.S_ISREG(mode):
+                    by_dst[f"/{src.relative_to(root).as_posix()}"] = (src, 0o755 if mode & 0o100 else 0o644, src.read_bytes())
     return by_dst
 
 
-def _parse_manifest(text: str) -> tuple[list[str], str, str]:
+def _parse_manifest(text: str) -> tuple[list[str], str, str, bool]:
+    private = False
     entries: list[str] = []
     logind_sha = initramfs_sha = ""
     for raw in text.splitlines():
         line = raw.strip()
-        if line.startswith("# logind-sha256:"):
+        if line.startswith("# system-roots:"):
+            private |= "private" in (part.strip() for part in line.partition(":")[2].split(","))
+        elif line.startswith("# logind-sha256:"):
             logind_sha = line.removeprefix("# logind-sha256:").strip()
         elif line.startswith("# initramfs-sha256:"):
             initramfs_sha = line.removeprefix("# initramfs-sha256:").strip()
         elif line and not line.startswith("#"):
             entries.append(line)
-    return entries, logind_sha, initramfs_sha
+    return entries, logind_sha, initramfs_sha, private
 
 
-def _build_manifest_text(desired_paths: list[str], logind_sha: str | None, initramfs_sha: str | None = None) -> str:
-    lines = ["# Managed by dotfiles (chezmoi system/)"]
+def _build_manifest_text(desired_paths: list[str], logind_sha: str | None, initramfs_sha: str | None, private: bool) -> str:
+    lines = ["# Managed by dotfiles (chezmoi system/)", "# system-roots: public" + (",private" if private else "")]
     if logind_sha:
         lines.append(f"# logind-sha256: {logind_sha}")
     if initramfs_sha:
@@ -372,36 +380,47 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
     superseded = policy.get("superseded_files") or []
     test_root_prefix = str(policy.get("test_root_prefix") or "").rstrip("/")
 
+    manifest_file = Path(manifest_path)
     try:
-        by_dst = _collect_desired_system_files(source_dir, ctx.machine, ctx.bundles)
+        try:
+            cur_text = manifest_file.read_text(encoding="utf-8")
+            published_manifest_text = cur_text if manifest_file.stat().st_mode & 0o777 == 0o644 else None
+        except FileNotFoundError:
+            cur_text, published_manifest_text = "", None
+        manifest_entries, cur_logind_sha, cur_initramfs_sha, recorded = _parse_manifest(cur_text)
+        state = attachment(ctx, recorded)
+    except (OSError, ValueError) as exc:
+        return DomainOutcome("system", status="error", summary=str(exc), issues=[str(exc)])
+    private = state != "unattached"
+    try:
+        root = ctx.private / "system"
+        if private and (state == "offline" or root.is_symlink() or not root.is_dir()):
+            raise OSError("private system/ unavailable")
+        if private:
+            list(root.iterdir())
+        public = source_dir / "system"
+        if public.is_symlink():
+            raise OSError("symlinked system directory")
+        empty = not list(public.iterdir())
+        by_dst = _collect_desired_system_files(source_dir, ctx.machine, ctx.bundles, root if private else None)
     except OSError as exc:
         msg = f"system-files: source scan failed ({exc}); refusing to reconcile or prune"
         ctx.warn(msg)
+        if private:
+            return DomainOutcome("system", "deferred", msg, "private_system_unavailable", "Restore private system/ and run dotfiles sync")
         return DomainOutcome("system", status="error", summary=msg, reason="source_unavailable", issues=[msg])
     desired_paths = sorted(by_dst)
 
     def _prefix_digest(prefixes: str | tuple[str, ...]) -> str:
-        parts = [f"{dst}={sha256_bytes(by_dst[dst][0].read_bytes())}" for dst in desired_paths if dst.startswith(prefixes)]
+        parts = [f"{dst}={sha256_bytes(by_dst[dst][2])}" for dst in desired_paths if dst.startswith(prefixes)]
         return sha256_bytes(",".join(parts).encode("utf-8")) if parts else ""
 
     expected_logind_sha = _prefix_digest("/etc/systemd/logind.conf.d/")
     expected_initramfs_sha = _prefix_digest(INITRAMFS_PREFIXES)
-    expected_manifest = _build_manifest_text(desired_paths, expected_logind_sha or None, expected_initramfs_sha or None)
+    expected_manifest = _build_manifest_text(desired_paths, expected_logind_sha, expected_initramfs_sha, private)
+    manifest_needs_write = published_manifest_text != expected_manifest
 
-    manifest_file = Path(manifest_path)
-    manifest_needs_write = True
-    manifest_entries: list[str] = []
-    cur_logind_sha = cur_initramfs_sha = ""
-    published_manifest_text: str | None = None
-    if manifest_file.is_file():
-        with contextlib.suppress(OSError):
-            cur_text = manifest_file.read_text(encoding="utf-8")
-            if (manifest_file.stat().st_mode & 0o777) == 0o644:
-                published_manifest_text = cur_text
-                manifest_needs_write = cur_text != expected_manifest
-            manifest_entries, cur_logind_sha, cur_initramfs_sha = _parse_manifest(cur_text)
-
-    if manifest_entries and not any((source_dir / "system").iterdir()):
+    if manifest_entries and empty:
         msg = f"system-files: {source_dir / 'system'} is empty while manifest has {len(manifest_entries)} entry(ies); refusing to prune"
         ctx.warn(msg)
         return DomainOutcome("system", status="error", summary=msg, reason="source_empty", issues=[msg])
@@ -421,15 +440,15 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
 
     files_to_install: list[tuple[Path, str, int]] = []
     for dst in desired_paths:
-        src, expected_mode = by_dst[dst]
+        src, expected_mode, content = by_dst[dst]
         probe = _probe(dst)
         matches = False
         if probe.is_file():
             with contextlib.suppress(OSError):
-                matches = (probe.stat().st_mode & 0o777) == expected_mode and probe.read_bytes() == src.read_bytes()
+                matches = (probe.stat().st_mode & 0o777) == expected_mode and probe.read_bytes() == content
         if not matches:
             files_to_install.append((src, dst, expected_mode))
-            _classify_system_path(tr, dst, is_prune=False, src=src, has_desired_sshd=has_desired_sshd)
+            _classify_system_path(tr, dst, is_prune=False, content=content, has_desired_sshd=has_desired_sshd)
 
     if "/usr/share/dotfiles/openconnect-keepalive.c" in by_dst:
         so_probe, src_probe = _probe("/usr/lib/dotfiles/libopenconnect-keepalive.so"), _probe("/usr/share/dotfiles/openconnect-keepalive.c")
@@ -528,7 +547,7 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
 
     def _sync_manifest(paths: list[str], logind_sha: str | None, initramfs_sha: str | None) -> tuple[bool, bool]:
         nonlocal published_manifest_text
-        text = _build_manifest_text(paths, logind_sha, initramfs_sha)
+        text = _build_manifest_text(paths, logind_sha, initramfs_sha, private)
         if published_manifest_text == text:
             return True, False
         if not _publish_manifest(ctx, sudo, manifest_path, text):

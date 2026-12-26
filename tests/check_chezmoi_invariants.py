@@ -48,6 +48,7 @@ FORBIDDEN_MANAGED_PREFIXES = (
     ".config/dotfiles/local.toml",
     ".local/share/dotfiles/personal",
     ".local/share/dotfiles-private",
+    ".local/state/dotfiles/overlay",
     ".ssh/id_ed25519",
     ".ssh/id_rsa",
     ".ssh/config",
@@ -132,6 +133,23 @@ def main() -> int:
             )
             assert result.returncode and key.encode() in result.stderr, (key, value, result.stderr)
         local.unlink()
+        subprocess.run(base_cmd + ["init", "--promptDefaults"], env=env, check=True)
+        assert config.read_bytes() == original
+
+        private = home / ".local/share/dotfiles-private"
+        (private / "data").mkdir(parents=True)
+        (private / "shared").mkdir()
+        for invalid in ("machines.container.bundles = ['vault']", 'secrets.personal.ageIdentity = ".config/chezmoi/key.txt"',
+                        "machines.container.trust = 'unknown'", "machines.container.trust = 'shared'",
+                        "machines.container.trust = 'personal'", "secrets.personal.ageRecipient = " + json.dumps(secrets["ageRecipient"]),
+                        'secrets.personal.ageRecipient = "other"\nsecrets.personal.ageIdentity = ".config/chezmoi/key.txt"'):
+            (private / "data/test.toml").write_text(invalid)
+            assert subprocess.run(base_cmd + ["init", "--promptDefaults"], env=env, capture_output=True).returncode
+            assert config.read_bytes() == original
+        (private / "data/test.toml").unlink()
+        subprocess.run(base_cmd + ["init", "--promptDefaults"], env=env, check=True)
+        assert tomllib.loads(config.read_text())["data"]["overlay"] == {"attached": True, "shared": True}
+        private.rename(home / "offline")
         subprocess.run(base_cmd + ["init", "--promptDefaults"], env=env, check=True)
         assert config.read_bytes() == original
 
@@ -470,6 +488,7 @@ def main() -> int:
         for rel in (
             ".chezmoi.toml.tmpl",
             ".chezmoiignore",
+            ".chezmoitemplates/effective-trust",
             ".chezmoitemplates/effective-pixi",
             ".chezmoitemplates/software-selection",
             ".chezmoitemplates/theme-targets",

@@ -43,6 +43,7 @@ CLEAN_SOURCE_FILES = (
     ".chezmoiignore",
     ".chezmoiscripts/run_onchange_before_00-masked-dirs.sh.tmpl",
     ".chezmoiscripts/run_onchange_after_10-reconcile.sh.tmpl",
+    ".chezmoitemplates/effective-trust",
     ".chezmoitemplates/effective-pixi",
     ".chezmoitemplates/software-selection",
     ".chezmoitemplates/theme-targets",
