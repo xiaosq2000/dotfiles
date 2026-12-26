@@ -1,16 +1,10 @@
 # One dotfiles for a new researcher and an existing installation
 
-**Next demonstration:** run the same build twice. A new researcher gets a useful
-Linux environment without the maintainer's data. An existing user keeps their
-shortcuts, hardware controls, network, credentials and agent protections.
-Neither user maintains a second copy of the app.
+Checked on 2026-12-26. Release baseline: `v0.21.0` (`a06ef96`; current `main` at `759d289`).
 
-This is a working plan, not installation instructions. Update it as milestones
-land; archive or remove it once the public split finishes. Release baseline:
-app `v0.19.0` (`dbae717`). Follow [App direction](../README.md#app-direction)
-and [repository rules](../AGENTS.md). Keep the current name and one CLI/TUI.
-Do not split repositories, publish a release or move live resources to run the
-first demo.
+**Target model:** one full-featured public `dotfiles` distribution (engine + generic Linux/researcher environment) that neither new users nor the maintainer ever fork. Single-machine users customize via `~/.config/dotfiles/local.toml`; multi-host maintainers attach one client-side encrypted private overlay (`dotfiles-private`) split into two cryptographic trust tiers (`shared/` and `personal/`).
+
+This is a working plan, not installation instructions. Update it as milestones land. Follow [App direction](../README.md#app-direction) and [repository rules](../AGENTS.md).
 
 ## Implementation status
 
@@ -20,280 +14,132 @@ first demo.
 | TUI cards & topology | `#42`, `#43` | `ControlCard`, dynamic `Hardware` tab (hidden when empty), 3-tier `topology.rs`, fleet-name check on `ui.rs` and `topology.rs`. |
 | Software & plugins | `#45`, `#46`, `#47` | Consolidated `mise` catalog, native Neovim `vim.pack`, Software collections and a separate `Agents` tab. |
 | Dual-profile baseline | `#49`, M1 | Templates and runtime decoupled from personal/repo-dev files; `tests/fixtures/clean_sample/` and `mise run dual-profile` verify the same binary on a rootless clean sample and an isolated existing profile. |
-| Hardware providers | `#52` (M2 PR 1) | External `hardware.d/` v1 provider engine and five standalone providers (`battery`, `dgpu`, `refresh`, `keymap`, `logid`). |
-| Hardware cutover | `#53` (M2 PR 2) | Built-in hardware fallbacks and `DOTFILES_HARDWARE_BUILTIN` retired, `hardware status --json` converged to `{ cards, system }`, and `LEGACY_PERSONAL_FILES` shrunk from 8 to 5. |
-| Sync scoping & UX | `#54` (M3 PR 1) | Scoped reconcile routing/isolation (`effective_scope = trigger ∩ requested`), Fetch/Mise & integration bugfixes, non-activating `wg refresh-ssh`, presentation-layer 5-state UX without `reconcile` jargon, and `user_services.py` removed from `LEGACY_PERSONAL_FILES` (5 → 4). |
-| Keyless sync & locks | `#55` (M3 PR 2) | Single-pass keyless/unlock sync with fail-closed pre-apply key fetch, unidirectional outer Writer Gate lock (`U → R → D`), hardened `node_lock` & `.chezmoiignore` (`lstat` + `secrets` gate + `machines/**`), deployed-target WG/SSH digests, hook guards, and `upgrade --recover` crash/lock/ack-isolation tests. |
-| Handoff & companions | `#56`, `#57` (M3, `v0.18.1`) | Proof-based handoffs, `initramfs` recovery, declarative companion ownership, and simplified reconcile and key-fetch paths. |
-| Shared provider execution | `#58` (M4 PR 1) | One Cargo package, `LEGACY_PERSONAL_FILES` at zero, passive SSH guards, and one Rust executor for hardware and companions. |
-| Matched release archive | `#59` (M4 PR 2, `v0.19.0`) | Binary and versioned runtime installed together; thin sources bootstrap the exact pin without deploying helpers into the home directory. |
+| Hardware providers | `#52`, `#53` (M2) | External `hardware.d/` v1 provider engine and five standalone providers (`battery`, `dgpu`, `refresh`, `keymap`, `logid`); built-in fallbacks retired. |
+| Sync, locks & handoff | `#54`–`#57` (M3, `v0.18.1`) | Scoped reconcile, 5-state user UX, single-pass keyless/unlock sync, Writer Gate lock (`U → R → D`), proof-based handoffs, `initramfs` recovery, companion boundary. |
+| Shared runtime & archive | `#58`, `#59` (M4, `v0.19.0`) | One Cargo package, `provider_exec.rs`, passive SSH guards, matched `dotfiles` + `libexec/dotfiles/` release archives with fail-closed cold-start verification. |
+| Native jail & modular TUI | `#64`–`#67` (M5, `v0.20.0`–`v0.21.0`) | Offline theme packs + Rust activator, native Rust `agent-jail` (`bwrap` + Landlock), modular TUI page/widget architecture, persistent jail defaults CLI/TUI control plane. |
+| Overlay & public split | **M6 (next)** | `local.toml` + `dotfiles overlay`, `shared/` vs `personal/` two-tier encryption, minimal per-host `context.json` & tiered skill visibility, full de-personalization of public `dotfiles`. |
+| Post-split hardening | **M7 (planned)** | Orthogonal machine trust vs software bundles, clean-epoch history decision, single-app opt-out (`apps.<name> = "external"`), signed release manifests, `dotfiles init`/`demo`. |
 
-## What users must be able to do
+## Architecture decisions (settled)
 
-| User | What they do | What must not happen |
-| --- | --- | --- |
-| New Linux user | Preview planned changes before writes, select tools, apply, open Software, change theme and inspect an upgrade plan. | No personal machine names, credentials, private assets or lab connections required. Existing file conflicts are visible before writes. |
-| Researcher on a shared server | Install user tools without administrator rights or a desktop session. See what was skipped and why. | No password prompt for system work; a missing desktop or user service manager does not block shell setup. |
-| Existing laptop or workstation user | Use the same keys, hardware controls, topology, VPN, remote access, agent isolation and upgrade recovery. | No silent removal of software, services or profiles. No extra login just for opening a page. |
-| Returning user on another machine | Install the public version, supply their own profile, authorize private access and sync. | No engine edits, copied application code or requirement to adopt the maintainer's network. |
+- **Two dotfiles repositories, zero forks (no `Starter` repo):** keep `app/` and the full generic environment in one public `dotfiles` repo so engine/template contracts stay atomic and every user upgrades cleanly via `git pull --ff-only` / `dotfiles update`. Personal data lives in a separate private overlay repo (`dotfiles-private`).
+- **Keep generic hardware and networking in public `dotfiles`:** `wg`, `vpn`, `alma`, and the five `hardware.d/` providers stay in public `dotfiles` as data-activated optional capabilities after removing personal constants (no `ext-labnet` repo and no speculative `fleet.d/` / `doctor.d/` / `ext/` IPC splits).
+- **Keep external ops tools independent:** external VPN/proxy/VPS managers remain separate repositories; `dotfiles` removes hardcoded references to their internal paths or route names.
+- **Zero-trust remote, two cryptographic tiers:** treat even a private GitHub repo as untrusted for plaintext secrets. Never commit root private keys (`shared` Age key, `personal`/SOPS Age keys, signing keys, SSH private keys) to any Git repo; store them in a password manager (e.g., `rbw`) and `0600` local files on authorized solo devices.
 
 ## What belongs where
 
-| Part | Provides | Can change without |
-| --- | --- | --- |
-| Engine | One CLI/TUI, sync, upgrade, recovery, diagnostics, sandbox mechanisms, platform adapters and matching runtime. | Replacing personal settings. |
-| Starter | A small, forkable Chezmoi template, sample profiles, themes and recommended software bundles. | Rebuilding the engine. |
-| Optional capabilities | Application integrations, hardware support and the optional Linux lab network add-on (`ext-labnet`: WireGuard and Alma). | Making every user install them. |
-| Personal layer | Private inventory, encrypted data, policy overrides, custom system files and the user's own VPN/device companion (`ops`). | Forking the CLI/TUI or publishing personal data. |
+| Layer | Location | Provides | Can change without |
+| --- | --- | --- | --- |
+| **Public `dotfiles`** | `~/.local/share/chezmoi` (public Git, unmodified `main`) | Rust CLI/TUI engine (`app/`), matched runtime, full generic shell/Neovim/terminal/theme/skill environment, generic `agent-jail`, de-personalized optional `hardware.d/` & networking, generic host profiles (`minimal`, `server`, `desktop`, `laptop`). | Touching any user's personal inventory or secrets. |
+| **Local overrides** | `~/.config/dotfiles/local.toml` + native drop-ins (`~/.zshrc.local`, `kitty.local.conf`, `tmux.local.conf`) | Single-machine customization (`extra_*`/`exclude_*` tools, custom `pixi` paths, personal model routing) with zero Git fork or second repo. | Creating merge conflicts on `dotfiles update`. |
+| **Private overlay (`dotfiles-private`)** | `~/.local/share/dotfiles-private` (private Git + client-side encryption) | Personal `data/*.toml` overlays (machine table, policy/model overrides, private `AGENTS` snippet), host-specific `system/<host>/`, plus two encrypted tiers: `shared/` and `personal/`. | Forking `dotfiles` or leaking private topology publicly. |
+| **Root keys & external ops code** | Password manager (`rbw`) + local `0600` files; separate project repos | Root private keys and standalone infrastructure tools (e.g., VPS/proxy managers). Encrypted ops inventories (such as SOPS YAML) sync via `dotfiles-private/personal/` double-wrapped with the `personal` Age key. | Coupling shell dotfiles to infrastructure releases or exposing root keys to Git. |
 
-These are product responsibilities, not four repositories. A bundle selects
-what to install; a collection helps users find it; an approved upgrade plan
-determines what may change. Editing tags or a theme must not grant upgrade
-permission.
+## Four trust zones
 
-Keep the current six bundles (`core`, `secrets`, `vault`, `dev`, `desktop`,
-`laptop`) on existing machine profiles through M1–M4. For the clean sample and
-future Starter, start with `core` and `dev`; candidate bundles for later are
-`agents`, `research`, `desktop`, `cjk`, `secrets` and `labnet`. Selecting
-`secrets` must not implicitly opt a shared host into a personal `vault`.
+Security boundaries follow who can read the host's RAM/disk, not `.chezmoiignore` alone:
 
-## Delivery order and acceptance tests
+| Trust zone | Hosts / context | Keys held | Sync path | Visible assets |
+| --- | --- | --- | --- | --- |
+| **`public`** | Public edge / VPS | None | Public `dotfiles` only | Base generic terminal environment only. |
+| **`shared`** | Multi-tenant / shared servers (third-party root exists) | `shared` Age key only | Read-only deploy key; `dotfiles update` | Public base + `shared/` (SSH aliases, lab storage/scheduler notes). Mathematically unable to decrypt `personal/`. |
+| **`personal`** | Solo owned devices (full-disk encryption, sole root) | `shared` + `personal` Age keys (backed up in `rbw`) | Read-write; `dotfiles update` | Everything, including `personal/` (double-wrapped SOPS ops inventories, VPS recovery runbooks, host-specific `system/`). |
+| **`agent-jail`** | Sandboxed coding agents (`bwrap` + Landlock) | None | Read-only minimal projection | Workspace + allowlisted toolchains + minimal per-host `context.json` + `shared`-tier compute notes only. Never sees `personal/` recovery/ops docs or full multi-host topology. |
 
-### M1 — Show a clean environment alongside the current one (completed)
+## Completed milestones (M1–M5)
 
-1. Build a **small, clean sample source** by assembling an explicit allowlist of
-   files into a temporary directory during tests. Store sample TOML data under
-   `tests/fixtures/` without using a nested `.chezmoidata/` directory inside
-   this repository, so [check_repo_invariants.py](../tests/check_repo_invariants.py)
-   keeps preventing template data leaks. Use a fictional profile, a theme and a
-   useful set of tools. Exclude personal overlays, encrypted files, `system/`,
-   companion binaries and repository development trees (`app/`, `tests/`,
-   `.github/`). An empty home backed by the full personal repository is not this
-   test.
-2. Keep `app/` and `dot_local/libexec/dotfiles/` out of the sample. The test
-   copies the Cargo version into the sample's `[mise.dotfiles]` pin before
-   rendering. Templates need only the pin, not a checkout of the engine.
-3. Reuse the isolation pattern in [the container fixture](../tests/chezmoi_fixture.py):
-   separate home, configuration, state, cache and disposable source repository.
-   Keep the caller's Git hooks, login files and services untouched. Use offline
-   fixtures in CI; distinguish simulated installs from a real container smoke
-   test. Include a rootless server case (no `sudo`, no desktop, no user systemd
-   bus).
-4. Reuse existing dry-run commands (`chezmoi diff` / `chezmoi apply --dry-run`
-   and `dotfiles sync --dry-run`) to show planned file changes, conflicts and
-   system work before writes. Seed an existing user file and verify dry-run
-   leaves it unchanged. Apply, open the dashboard, preview an upgrade, change
-   only the theme and repeat sync. The second unchanged sync should do no
-   additional managed work.
-5. Run that **same binary** against a representative existing profile in
-   isolation. Compare selected tools, visible actions, shortcuts, privacy
-   masking, agent restrictions and topology with the baseline. Use synthetic
-   data for public tests; check real devices privately before removing old paths.
+### M1 — Dual-profile baseline (completed, `#49`)
 
-**Exit:** `mise run dual-profile` runs the same binary against both
-`tests/fixtures/clean_sample/` (rootless server) and an isolated copy of the
-existing profile, backed by Rust dual-snapshot TUI tests.
+- `tests/fixtures/clean_sample/` and `mise run dual-profile` run the same compiled `dotfiles` binary against a rootless clean profile (no `sudo`, no desktop, no user systemd bus, no `app/` checkout) and an isolated copy of an existing profile, backed by Rust dual-snapshot TUI tests.
+- `LEGACY_PERSONAL_FILES` in [check_repo_invariants.py](../tests/check_repo_invariants.py) is empty for production Rust/runtime code.
 
-`LEGACY_PERSONAL_FILES` in [check_repo_invariants.py](../tests/check_repo_invariants.py)
-is empty. Keep personal inventory and policy in data, not shared code.
+### M2 — External hardware providers (completed, `#52`–`#53`)
 
-### M2 — Move one hardware control without changing its use (completed)
+- All five hardware controls (`battery`, `dgpu`, `refresh`, `keymap`, `logid`) run through external `hardware.d/` v1 providers; built-in fallbacks and `DOTFILES_HARDWARE_BUILTIN` are retired.
+- CLI and TUI share action dispatch via [provider_exec.rs](../app/src/provider_exec.rs) and [ControlCard](../app/src/tui/cards.rs) with 2 s probe deadlines, strict permission checks, and passive/write separation, verified by [check_hardware_providers.py](../tests/check_hardware_providers.py).
 
-All five hardware controls (`battery`, `dgpu`, `refresh`, `keymap`, `logid`)
-now run through external `hardware.d/` v1 providers, and the built-in Rust
-hardware fallbacks have been removed. A supported laptop or desktop keeps the
-same controls and shortcuts; a server with no declared providers hides Hardware
-and fails closed on dedicated `dotfiles hardware <provider>` subcommands.
-Changing a device implementation does not require an engine rebuild.
+### M3 — Interrupt-safe sync and recovery (completed, `#54`–`#57`, `v0.18.1`)
 
-- CLI subcommands (`dotfiles hardware <provider>`, `dotfiles hardware run`) and
-  the Hardware tab share the same provider action dispatch, with no separate
-  built-in or `sudo sh -c` path in
-  [actions.rs](../app/src/tui/adapters/actions.rs).
-- The external v1 JSON contract adapts to
-  [ControlCard](../app/src/tui/cards.rs) internally and exposes stable action
-  IDs rather than internal Rust enums or arbitrary commands.
-- Providers run as short-lived processes with shared discovery, schema checks,
-  output limits, error cards, and 2 s probe deadlines in
-  [background jobs](../app/src/tui/jobs.rs), never during rendering.
-- Passive probes stay separate from authorized writes. Help discovery does not
-  execute providers, only explicitly declared `hardware_providers` under a
-  non-group/world-writable `hardware.d/` tree execute, secrets are not
-  forwarded by default, and interactive authentication runs in an explicit
-  foreground action. Verified by
-  [check_hardware_providers.py](../tests/check_hardware_providers.py).
-- Migration and CLI contract: existing installations run `dotfiles sync` to
-  deploy `hardware_providers` into `context.json` and `hardware.d/`
-  executables; `DOTFILES_HARDWARE_BUILTIN` is retired,
-  `dotfiles hardware status --json` always emits `{ cards, system }`, and
-  `dotfiles hardware dgpu status` exits `1` when the helper is absent or
-  reports `error`.
+- All user surfaces (`dotfiles sync`, `dotfiles doctor`, TUI Safety) project domain state into five user-facing states (`Ready`, `Pending`, `Not selected`, `Unsupported`, `Failed`) with no `reconcile` jargon.
+- Enforces scoped execution (`effective_scope = trigger ∩ requested`), Writer Gate lock ordering (`U → R → D`), single-pass keyless/unlock key fetch, proof-based handoffs (`Deselect`/`Replace`/`Transfer`), `# initramfs-sha256:` tracking, and declarative companion ownership.
 
-Candidate entry points, **not a frozen API**:
+### M4 — Matched engine and runtime archive (completed, `#58`–`#59`, `v0.19.0`)
 
-| Entry | First acceptance test |
-| --- | --- |
-| `ext/dotfiles-<cmd>` | Help lists the command; explicit invocation preserves arguments and exit status without shadowing built-ins. |
-| `hardware.d/` | A provider adds a card; missing, malformed or slow output does not stall other pages. Target a two-second probe deadline. |
-| `fleet.d/` | Synthetic nodes and edges render at all supported widths, including local-only fallback. Privacy mode hides sensitive details. |
-| `doctor.d/` | CLI and Safety report the same finding; querying does not start a connection or request credentials. |
-| `reconcile.d/` | A missing declared companion reports `Pending` without running unrelated domains or deleting owned resources. Rust validates and runs it through the same executor as `hardware.d/`. |
+- Single Cargo package staging `<prefix>/dotfiles` + `<prefix>/libexec/dotfiles/` + `RUNTIME_VERSION`; verified by [check_release.py](../tests/check_release.py).
+- Missing, unsafe, or version-mismatched runtimes fail closed before writes; thin non-root installs bootstrap the exact pinned archive via `SHA256SUMS` in private temporary storage.
 
-The hardware path is now proven. Add the other entry points as real consumers
-need them, rather than implementing five separate execution systems.
+### M5 — Native Rust sandbox and modular TUI (completed, `#64`–`#67`, `v0.20.0`–`v0.21.0`)
 
-### M3 — Make sync safe to interrupt and easy to resume (completed)
+- [app/src/jail/](../app/src/jail/) replaces Python `agent-jail` with native Rust `bwrap` + Landlock enforcement, verified by [check_agent_jail.py](../tests/check_agent_jail.py).
+- [app/src/tui/pages/](../app/src/tui/pages/) and [app/src/tui/widgets/](../app/src/tui/widgets/) modularize the TUI; [app/src/jail/overrides.rs](../app/src/jail/overrides.rs) shares persistent jail defaults across CLI, doctor, and TUI.
 
-Sync, upgrade recovery, root activation, and cross-manager handoffs now
-converge safely after interruptions, unmet prerequisites, or concurrent
-invocations without deleting working files, tools, or services. All user
-surfaces (`dotfiles sync`, `dotfiles doctor`, and TUI Safety → Drift) project
-machine-readable domain state into the five user-facing states below with no
-`reconcile` jargon:
+## Active & upcoming milestones (M6–M7)
 
-| User sees | Meaning | Next step |
-| --- | --- | --- |
-| Ready | The requested result was verified. | None. |
-| Pending | A selected task needs a prerequisite, permission or credential. | Name the missing condition and how to retry. |
-| Not selected | The user did not request this capability. | No action and no warning. |
-| Unsupported | This machine cannot provide it. | Explain the limitation; never silently bypass isolation. |
-| Failed | An attempted operation failed. | Identify the affected item and a safe recovery action. |
+### M6 — Zero-fork overlay, two-tier trust split, and publicization (next)
 
-- **Scoped routing & non-interference (`#54`):** trigger execution enforces
-  `effective_scope = trigger_allowed_scope ∩ requested_scope`, guards every
-  plan/stop/prune branch in [user_services.py](../app/runtime/reconcile/user_services.py)
-  and [integrations.py](../app/runtime/reconcile/integrations.py),
-  separates pure SSH drop-in rendering (`wg refresh-ssh`) from VPN activation,
-  records per-operation toolchain receipts (`pixi`/`mise`/`sheldon`/`fetch`),
-  and removes `user_services.py` from `LEGACY_PERSONAL_FILES` (`5 → 4`).
-- **Single-pass keyless/unlock sync & Writer Gate lock (`#55`):**
-  [commands.rs](../app/src/cli/commands.rs) performs fail-closed pre-apply key
-  acquisition when `rbw` is unlocked and eliminates the redundant full second
-  apply/reconcile pass. Non-dry-run `sync` and `upgrade` share the outer Writer
-  Gate lock (`U → R → D`), hardened Python `node_lock`, gated `.chezmoiignore`
-  (`lstat` + `secrets` + `machines/**`), deployed-target WG/SSH digests, and
-  hook recursion/flag guards. Verified by first-boot and crash/lock/ack-isolation
-  recovery tests in [check_reconcile.py](../tests/check_reconcile.py),
-  [check_app.py](../tests/check_app.py), and [check_upgrade.py](../tests/check_upgrade.py).
-- **Proof-based handoffs, `initramfs` recovery & companion boundary (M3 PR 3):**
-  explicit `Deselect` / `Replace` / `Transfer` helpers in `reconcile/handoff.py`
-  protect APT ↔ Fetch and Pixi/Fetch ↔ Mise transitions; `/var/lib/dotfiles/managed-system-files`
-  tracks `# initramfs-sha256:` across both Python [system.py](../app/runtime/reconcile/system.py)
-  and Rust [doctor.rs](../app/src/doctor.rs) so skipped or failed rebuilds
-  retry reliably; declarative `companions` in `reconcile.json` report absent
-  companions as `Pending` (`Companion (<id>)`) while blocking built-in
-  `user-services` from stopping or pruning transferred units.
+Keep existing bundles unchanged during M6 so the public/private split stays isolated from bundle refactoring. Execute in three sequential, reversible PRs:
 
-### M4 — Deliver the engine and runtime together (completed)
+#### M6 PR 1 — Local overrides, `dotfiles overlay`, and agent context boundaries (in-place, zero breakage)
 
-**Execution boundary (#58).** Keep one Cargo package. Hardware and companions
-share [provider_exec.rs](../app/src/provider_exec.rs). The companion call is
-inverted: Python passes a declared ID and flags to the hidden `dotfiles
-__companion` filter and consumes its JSON result. Rust validates the provider
-path, restricts its environment and bounds execution. Passive SSH sets
-`DOTFILES_PASSIVE_PROBE=1` and `DOTFILES_VPN_AUTO=0`; [underlay setup](../app/src/underlay.rs)
-precedes the [WireGuard lifecycle lock](../app/src/wg.rs).
+1. **Additive/subtractive data hooks (forward-compatible schema):**
+   - Update [.chezmoi.toml.tmpl](../.chezmoi.toml.tmpl) to glob `.chezmoidata/*machines*.toml` (matching `themes-*.toml`). Ignore `.chezmoidata/90-private-*.toml` and `.chezmoidata/99-local.toml` in `.gitignore`.
+   - Extend [.chezmoitemplates/software-selection](../.chezmoitemplates/software-selection) and [.chezmoitemplates/agent-reconcile.py](../.chezmoitemplates/agent-reconcile.py) to support `extra_packages`, `extra_mise`, `exclude_mise`, `extra_downloads`, `exclude_downloads`, and `[agents.overlays.*]`.
+   - Design `~/.config/dotfiles/local.toml` so its schema stays forward-compatible with future M7 keys (such as `apps.<name> = "external"`).
+2. **`dotfiles overlay` command and `overlay` reconcile domain:**
+   - Implement `dotfiles overlay attach|status|edit` and an `overlay` reconcile step that links `~/.local/share/dotfiles-private/data/*.toml` and `~/.config/dotfiles/local.toml`, decrypts `shared/` with the `shared` Age key and `personal/` with the `personal` Age key (only on `personal`-tier hosts), and tracks deployed paths in `~/.local/state/dotfiles/overlay-manifest.json`.
+   - Missing keys or unavailable overlay repos must fail open without pruning existing deployed targets (`Pending`, never silent deletion).
+   - Extend [app/runtime/reconcile/system.py](../app/runtime/reconcile/system.py) to stack `system/` roots (`public/system/<bundle>` < `private/system/<bundle>` < `private/system/<machine>`) under one `/var/lib/dotfiles/managed-system-files` ledger.
+   - Support modular personal agent instructions (public `~/.agents/AGENTS.md` + optional private overlay snippet) without hardcoding personal network tools in the public base.
+3. **Minimal agent-visible context & tiered skill visibility:**
+   - Stop dumping the full multi-host `machines` / `vpns` / `wireguard` tables into agent-readable `~/.config/dotfiles/context.json` (project a minimal per-host view, or separate control-plane metadata from the agent RO mount).
+   - Enforce tiered skill visibility in [app/runtime/reconcile/skills.py](../app/runtime/reconcile/skills.py) and [app/src/jail/](../app/src/jail/) so `shared`-tier compute/path notes can stay readable to jailed agents while `personal/` recovery and ops docs remain invisible.
+   - Make `load_policy()` fail closed on corrupt policy files rather than silently falling back past user restrictions.
+4. **Tests:** add offline coverage for `base only`, `base + local.toml`, and `base + two-tier private overlay` (verifying that a `shared` host skips `personal/` cleanly without error or pruning).
 
-**Distribution (#59).** [Cargo staging](../app/build.rs) and the
-[Linux archive](../app/package_release.py) use the same layout:
-`<prefix>/dotfiles` plus `<prefix>/libexec/dotfiles/` containing Reconcile,
-Fetch, Alma sandbox, machine and `RUNTIME_VERSION`. Only `dotfiles`
-is exposed at the root. The canonical executable selects the prefix. Missing,
-unsafe or version-mismatched runtimes stop sync and upgrade before writes;
-neither `PATH` nor home-directory helpers are fallbacks. The Chezmoi modifier
-[agent-reconcile.py](../.chezmoitemplates/agent-reconcile.py) is source-only,
-not an installed runtime entrypoint.
+#### M6 PR 2 — Stand up `dotfiles-private` and migrate live machines
 
-**Cold start.** Direct Chezmoi apply prefers a validated exact-pin mise shim.
-A full checkout can run the source reconciler. On a thin non-root install the
-hook verifies the pinned platform archive against `SHA256SUMS`, unpacks it in
-private temporary storage, checks the runtime and runs reconciliation once.
-The stage is discarded on exit; mise owns the persistent install. Managed sync
-skips the hook to avoid a second pass.
+1. Create private `dotfiles-private` with `gitleaks` and ciphertext hooks enforcing encryption under `shared/` and `personal/` (including double-wrapping external SOPS YAML inventories under `personal/` so YAML keys are hidden from the remote).
+2. Migrate personal `machines.toml`, personal VPN configs, `[policy.overlays.personal]`, personal model overrides, private `AGENTS` instructions, host-specific `system/<host>/` files, SSH/WireGuard configs, private `machines` skill (split into `shared/` compute notes vs `personal/` recovery/ops docs), and personal ops inventories.
+3. Cut over live hosts incrementally: solo personal hosts first (`dotfiles sync --dry-run` → byte-for-byte parity → `dotfiles sync`), then shared servers (read-only deploy key + `shared` key only), then public edge/VPS hosts (pure public profile, zero private repo or keys).
 
-**Cutover and rollback.** Keep the previous mise installation. To try an older
-installed packaged version, set `previous` to its exact version and run
-`mise exec "github:xiaosq2000/dotfiles@$previous" -- dotfiles __runtime-check`,
-then repeat with `doctor --json`. For a persistent rollback restore the matching
-source revision and pin before applying. Never mix helpers across versions.
-Pre-archive releases need their matching Chezmoi source and legacy scripts.
+#### M6 PR 3 — De-personalize public `dotfiles`, tighten full-repo guard, and rotate `shared` key
 
-### M5 — Native sandbox engine and modular TUI control plane
+1. Replace personal machine entries in public `.chezmoidata/machines.toml` with generic presets (`minimal`, `server`, `desktop`, `laptop`).
+2. Remove all remaining personal coupling from public tracked files: personal model pins & `strict = true` default in `.chezmoidata/agents.toml`, personal proxy/VPN/IP literals in `AGENTS.md`, `app/src/` (`wg.rs`, `underlay.rs`, `upgrade/runner.rs`, `jail/policy.rs`), `system/`, `docs/`, and all `encrypted_*.age` files. Replace proxy-specific download checks with a generic network-cost hook.
+3. Upgrade [check_repo_invariants.py](../tests/check_repo_invariants.py) to scan all tracked public files (including `.toml`, `.md`, filenames, and tests) for personal identifiers, move personal-host assertions into `dotfiles-private`, and upgrade `mise run dual-profile` to validate the full public repo directly.
+4. Rotate the `shared` Age key after cutover so any archived copies of old public `.age` blobs become unusable.
 
-| Change | Status | Scope |
-| --- | --- | --- |
-| PR 1 | Completed (#65) | [Native Rust jail](../app/src/jail/) powers `dotfiles jail` and the doctor backend check. Retire `app/runtime/agent-jail` from the source and archive. Verify plans and live enforcement with [check_agent_jail.py](../tests/check_agent_jail.py). |
-| PR 2 | Completed (#66) | Each [TUI page](../app/src/tui/pages/) owns its rendering, shortcuts and footer hints. [Shared widgets](../app/src/tui/widgets/) provide layout, text formatting and checklist navigation. |
-| PR 3 | Completed | [app/src/jail/overrides.rs](../app/src/jail/overrides.rs) shares persistent defaults and policy validation across the launcher, `dotfiles agent jail`, doctor and the Agents/Safety TUI panels. |
+**Exit for M6:** public `dotfiles` contains zero private hosts, zero `.age` files, and works out of the box for a stranger on a rootless Linux server or desktop; all maintainer hosts run stably on `public dotfiles + dotfiles-private` for several weeks with zero regressions.
+
+### M7 — Post-split hardening (after M6 stabilizes)
+
+1. **Orthogonal bundles redesign:** separate machine trust level (`public` / `shared` / `personal`) from pure software bundles—retire the conflated `secrets`/`vault` bundle roles and split `dev` into focused bundles (e.g., `dev`, `agents`, `research`, `desktop`, `cjk`).
+2. **Clean history epoch & adoption polish:** archive legacy history privately and decide whether to publish a clean-history public epoch (zero legacy hostnames or `.age` blobs), paired with a disposable container trial and `AI_ADOPT.md`.
+3. **Productization upgrades (building on M6 `local.toml`):** add single-app opt-out (`apps.<name> = "external"` via proof-based handoff), signed release manifest verification (in addition to `SHA256SUMS`), an interactive `dotfiles init` profile wizard, and `dotfiles demo` isolated preview.
 
 ## Review table for independence
 
-Use this table when reviewing a change. Each row names a user goal, the
-mechanism that owns it, and a concrete check that other behavior stays
-untouched.
+Use this table when reviewing a change. Each row names a user goal, the mechanism that owns it, and a concrete check that other behavior stays untouched.
 
 | User goal | Owning mechanism | Change one thing; check what stays unchanged |
 | --- | --- | --- |
-| 1. Run a compatible version | Versioned engine and runtime | Upgrade the engine; personal files survive. |
-| 2. Choose the desired environment | Profile and bundle selection | Edit tags; install targets and upgrade eligibility stay fixed. |
-| 3. Establish a usable base | Ordinary files and tool installation | Remove credentials; shell and selected user tools still work. |
-| 4. Protect private resources | Identity, protected files and sandbox policy | Remove a sandbox backend; the agent never runs unprotected. |
+| 1. Run a compatible version | Versioned engine and runtime | Upgrade the engine; personal files and `local.toml` survive. |
+| 2. Choose the desired environment | Profile, bundles, and `local.toml` | Edit tags or `local.toml`; upstream updates stay `ff-only` and upgrade authorization stays explicit. |
+| 3. Establish a usable base | Public base files and toolchains | Remove all credentials and overlays; shell and selected user tools still work. |
+| 4. Protect private resources | Trust zones (`shared`/`personal`), encrypted overlay, and sandbox policy | Compromise a `shared` host or remove a sandbox backend; `personal/` stays undecryptable and agents never run unprotected. |
 | 5. Apply only authorized changes | Approved plan and executor | Change the catalog after approval; no stale operation runs. |
-| 6. Add optional capabilities | Provider contracts and adapters | Remove lab networking; generic SSH and local controls remain. |
-| 7. Finish or recover a change | Ownership checks and completion records | Interrupt a handoff; the existing resource remains usable. |
-| 8. Inspect the environment | Passive probes and diagnostics | Refresh status; no login, service start or package change. |
+| 6. Add optional capabilities | Data-gated modules and `hardware.d/` contracts | Disable networking or hardware; generic SSH and local controls remain. |
+| 7. Finish or recover a change | Ownership checks and completion records | Interrupt a handoff or lose overlay access; existing resources remain usable and unpruned. |
+| 8. Inspect the environment | Passive probes and diagnostics | Refresh status; no login, service start, or package change. |
 | 9. Operate through one interface | CLI/TUI and action dispatch | Remove hardware cards; other pages and shortcuts still work. |
-
-Later choices (optional add-ons, hardware controls, or UI layout) must not force
-earlier foundations (version checks, bundle selection, keyless setup, sandboxing,
-or upgrade locks) to be redesigned. Two splits matter most: ordinary vs protected
-files, and running an approved change vs confirming its completion. Prove each
-split with tests; moving code into crates does not prove independence on its own.
-Track first-run success, unchanged second syncs and recovery separately for each
-user scenario.
-
-## Test harness updates
-
-Already in place:
-
-- `mise run check` always builds and tests the local checkout binary unless
-  `DOTFILES_USE_EXTERNAL_APP_BIN=1` and `DOTFILES_APP_BIN` are both set.
-- `mise run dual-profile` (also wired into `mise run check` and CI `app`) runs
-  the same binary against the assembled clean sample (rootless server) and an
-  isolated copy of a representative existing profile.
-- `mise run app:check` and CI run `tui::` tests (including dual-profile TUI
-  snapshots) with an empty temporary `HOME` and isolated `XDG_*` paths
-  automatically.
-- [check_repo_invariants.py](../tests/check_repo_invariants.py) enforces both
-  passive SSH guards and separates shared-code checks from fleet checks.
-- [check_release.py](../tests/check_release.py) verifies archive membership,
-  permissions and architecture, then runs the unpacked engine outside the
-  checkout. The clean profile tests a rejected checksum and a successful
-  offline bootstrap through the real Chezmoi hook.
-
-## After the four demonstrations
-
-- Split into a public engine and a thin Starter only after checking the
-  exported trees and history for private data. Keep personal policy additions
-  in namespaced overlays: Chezmoi replaces same-name arrays. Preserve the
-  [software collection rules](../README.md#dashboard) and native Neovim
-  plugin ownership. Do not hard-code tab counts or fleet names.
-- Add a disposable container trial, adoption guide (`AI_ADOPT.md`) and short
-  recordings of the dashboard, agent isolation and rootless setup. Do not
-  advertise live platform support based only on fixture tests.
-- Verify Linux amd64/arm64 archives. Prepare macOS compilation separately
-  from device testing of services, process/network probes, downloads, fonts
-  and sandbox enforcement. Never fall back to unisolated agent execution.
 
 ## Verification for each implementation PR
 
-Use an isolated worktree outside this source tree. Record the tested commit,
-profile, checks and any skipped live tests. Keep personal outputs out of PRs.
+Use an isolated worktree outside this source tree. Record the tested commit, profile, checks, and any skipped live tests. Keep personal outputs out of PRs.
 
 ```sh
 mise run app:check
 mise run check
 ```
-
-Run the milestone-specific fixtures above as they land. Repository checks alone
-do not prove that a clean install or a live migration works.
