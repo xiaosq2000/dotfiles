@@ -1,0 +1,31 @@
+machine = "sample"
+
+[machines.sample]
+bundles = ["sample"]
+alma = true
+extra_packages = ["git", "sqlite"]
+exclude_packages = ["zsh"]
+extra_mise = ["herdr", "uv"]
+exclude_mise = ["ripgrep"]
+extra_downloads = ["kitty", "fira"]
+exclude_downloads = ["newsreader"]
+
+[bundles.sample]
+packages = ["git", "mise", "zsh"]
+mise = ["chezmoi", "dotfiles", "ripgrep"]
+downloads = ["newsreader"]
+system_packages = ["libsecret-tools"]
+
+[local]
+extra_packages = ["curl", "zsh"]
+exclude_packages = ["git"]
+extra_mise = ["ripgrep", "jq"]
+exclude_mise = ["herdr"]
+extra_downloads = ["newsreader", "libertinus"]
+exclude_downloads = ["kitty"]
+
+[expected]
+packages = ["curl", "mise", "sqlite"]
+mise = ["chezmoi", "dotfiles", "jq", "uv"]
+downloads = ["alma-server", "fira", "libertinus"]
+system_packages = ["libsecret-tools"]

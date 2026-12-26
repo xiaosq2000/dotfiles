@@ -8,3 +8,10 @@ Applies across all projects and machines (edit in `chezmoi source-path`, never `
 - **Reversibility & retention**: prefer reversible changes (disable over uninstall). Never delete datasets, run directories, checkpoints, or worktrees unasked; move superseded outputs aside (`runs/aside-<date>/`). Before building further on a long branch or research line, propose a clean-slate cut list and wait.
 - **Commits & docs**: fold edits into an unpushed commit on the same subject; never rewrite pushed commits. State current facts concisely in tables/short sentences without historical narration or coined slang; date facts that can go stale.
 - **Research**: evaluate fair baselines under equalized budgets, report negative results honestly, stamp artifacts with `git_sha`/`git_dirty`/hyperparameters, and load `academic-research` for experiments, audits, figures, or manuscripts.
+{{- $overlays := get (get . "agents" | default dict) "overlays" | default dict -}}
+{{- range $name := append (keys (omit $overlays "local") | sortAlpha) "local" -}}
+{{-   with get $overlays $name -}}
+{{-     with get . "instructions" }}{{ printf "\n\n%s" . }}{{ end -}}
+{{-   end -}}
+{{- end -}}
+{{- with get (get . "local" | default dict) "agent_instructions" }}{{ printf "\n\n%s" . }}{{ end }}

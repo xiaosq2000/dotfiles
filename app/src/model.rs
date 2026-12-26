@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct WireguardDefaults {
@@ -26,6 +26,8 @@ pub struct ChezmoiData {
     #[serde(default)]
     pub machines: BTreeMap<String, MachineSpec>,
     #[serde(default)]
+    pub local: SoftwareOverrides,
+    #[serde(default)]
     pub bundles: BTreeMap<String, BundleSpec>,
     #[serde(default)]
     pub mise: BTreeMap<String, MiseToolSpec>,
@@ -46,6 +48,56 @@ pub struct ChezmoiData {
     pub vpns: BTreeMap<String, VpnProfileSpec>,
     #[serde(default)]
     pub secrets: SecretsConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SoftwareOverrides {
+    pub extra_packages: BTreeSet<String>,
+    pub exclude_packages: BTreeSet<String>,
+    pub extra_mise: BTreeSet<String>,
+    pub exclude_mise: BTreeSet<String>,
+    pub extra_downloads: BTreeSet<String>,
+    pub exclude_downloads: BTreeSet<String>,
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq)]
+pub struct EffectiveSelection {
+    pub packages: BTreeSet<String>,
+    pub mise: BTreeSet<String>,
+    pub downloads: BTreeSet<String>,
+    pub system_packages: BTreeSet<String>,
+}
+
+impl ChezmoiData {
+    /// Mirror software-selection for validated data. Local choices never apply to peers.
+    pub fn effective_selection(&self, machine: &str) -> EffectiveSelection {
+        let mut selected = EffectiveSelection::default();
+        let Some(spec) = self.machines.get(machine) else {
+            return selected;
+        };
+        for bundle in spec.bundles.iter().filter_map(|id| self.bundles.get(id)) {
+            selected.packages.extend(bundle.packages.iter().cloned());
+            selected.mise.extend(bundle.mise.iter().cloned());
+            selected.downloads.extend(bundle.downloads.iter().cloned());
+            selected.system_packages.extend(bundle.system_packages.iter().cloned());
+        }
+        if spec.alma {
+            selected.downloads.insert("alma-server".into());
+        }
+        let sources = std::iter::once(&spec.software).chain((machine == self.machine).then_some(&self.local));
+        for source in sources.clone() {
+            selected.packages.extend(source.extra_packages.iter().cloned());
+            selected.mise.extend(source.extra_mise.iter().cloned());
+            selected.downloads.extend(source.extra_downloads.iter().cloned());
+        }
+        for source in sources {
+            selected.packages.retain(|id| !source.exclude_packages.contains(id));
+            selected.mise.retain(|id| !source.exclude_mise.contains(id));
+            selected.downloads.retain(|id| !source.exclude_downloads.contains(id));
+        }
+        selected
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -88,6 +140,8 @@ pub struct MachineSpec {
     pub description: String,
     #[serde(default)]
     pub bundles: Vec<String>,
+    #[serde(flatten)]
+    pub software: SoftwareOverrides,
     #[serde(default)]
     pub hardware_providers: Option<Vec<String>>,
     #[serde(default)]
@@ -758,6 +812,19 @@ pub struct FullSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_selection_matches_template_fixture() {
+        #[derive(Deserialize)]
+        struct Fixture {
+            #[serde(flatten)]
+            data: ChezmoiData,
+            expected: EffectiveSelection,
+        }
+        let Fixture { data, expected } =
+            basic_toml::from_str(include_str!("../../tests/fixtures/selection.toml")).unwrap();
+        assert_eq!(data.effective_selection(&data.machine), expected);
+    }
 
     #[test]
     fn domain_display_name_formats_builtin_and_companion_domains() {

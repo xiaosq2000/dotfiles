@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use crate::infra::{deployed_context, find_tool, home_dir, is_executable, load_chezmoi_data,
+use crate::infra::{active_machine_name, deployed_context, find_tool, home_dir, is_executable, load_chezmoi_data,
     sha256_hex, which, xdg_config_home, xdg_data_home, xdg_state_home};
 
 pub fn find_nested_chezmoidata(source_root: &Path) -> Vec<String> {
@@ -179,7 +179,7 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
     )
 }
 
-fn check_toolchain(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> ToolchainCheck {
+fn check_toolchain(home: &Path, data: Option<&ChezmoiData>) -> ToolchainCheck {
     let pixi_bin = which("pixi")
         .map(|p| p.to_string_lossy().into_owned())
         .or_else(|| {
@@ -193,18 +193,9 @@ fn check_toolchain(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) 
             p.is_file().then(|| p.to_string_lossy().into_owned())
         });
 
-    let mut selected_mise = Vec::new();
-    if let Some(d) = data {
-        for b in bundles {
-            if let Some(spec) = d.bundles.get(b) {
-                for tool_id in &spec.mise {
-                    if !selected_mise.contains(tool_id) {
-                        selected_mise.push(tool_id.clone());
-                    }
-                }
-            }
-        }
-    }
+    let selection = data.map(|d| d.effective_selection(&active_machine_name(d))).unwrap_or_default();
+    let needs_pixi = !selection.packages.is_empty();
+    let selected_mise: Vec<_> = selection.mise.into_iter().collect();
 
     let shims_dir = home.join(".local/share/mise/shims");
     let missing_mise: Vec<String> = selected_mise
@@ -234,7 +225,7 @@ fn check_toolchain(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) 
     };
 
     let mut issues = Vec::new();
-    if !bundles.is_empty() && pixi_bin.is_none() {
+    if needs_pixi && pixi_bin.is_none() {
         issues.push("pixi missing".to_string());
     }
     if !selected_mise.is_empty() && mise_bin.is_none() {
@@ -254,7 +245,7 @@ fn check_toolchain(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) 
     }
 
     let status =
-        if (!selected_mise.is_empty() && mise_bin.is_none()) || (!bundles.is_empty() && pixi_bin.is_none()) {
+        if (!selected_mise.is_empty() && mise_bin.is_none()) || (needs_pixi && pixi_bin.is_none()) {
             "error"
         } else if !issues.is_empty() {
             "warn"
@@ -471,19 +462,15 @@ fn check_pi_shadow_bins(home: &Path) -> Vec<String> {
 
 fn has_selected_coding_agents(bundles: &[String], data: Option<&ChezmoiData>) -> bool {
     const AGENT_IDS: &[&str] = &["agy", "codex", "claude-code", "claude", "pi"];
-    if let Some(d) = data
-        && !d.bundles.is_empty()
-    {
-        return bundles.iter().any(|b| {
-            d.bundles.get(b).is_some_and(|spec| {
-                spec.mise
-                    .iter()
-                    .chain(spec.downloads.iter())
-                    .any(|id| AGENT_IDS.contains(&id.as_str()))
-            })
-        });
-    }
-    bundles.iter().any(|b| b == "dev")
+    let has_dev = || bundles.iter().any(|b| b == "dev");
+    let Some(d) = data else {
+        return has_dev();
+    };
+    let selected = d.effective_selection(&active_machine_name(d));
+    (d.bundles.is_empty() && has_dev())
+        || AGENT_IDS
+            .iter()
+            .any(|&id| selected.mise.contains(id) || selected.downloads.contains(id))
 }
 
 fn jail_issue(issue: &str) -> bool {
@@ -632,27 +619,10 @@ fn check_agents(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> 
     checks
 }
 
-fn load_fetch_items(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> Vec<FetchItemStatus> {
-    let mut selected_ids = BTreeSet::new();
-    if let Some(d) = data {
-        for b in bundles {
-            if let Some(spec) = d.bundles.get(b) {
-                for id in &spec.downloads {
-                    selected_ids.insert(id.clone());
-                }
-            }
-        }
-        let active_machine = env::var("DOTFILES_MACHINE")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| d.machine.clone());
-        if d.machines
-            .get(active_machine.trim())
-            .is_some_and(|m| m.alma)
-        {
-            selected_ids.insert("alma-server".to_string());
-        }
-    }
+fn load_fetch_items(home: &Path, data: Option<&ChezmoiData>) -> Vec<FetchItemStatus> {
+    let selected_ids = data
+        .map(|d| d.effective_selection(&active_machine_name(d)).downloads)
+        .unwrap_or_default();
     let opt_root = home.join(".local/opt/dotfiles");
     let font_root = home.join(".local/share/fonts/dotfiles");
     let mut items = Vec::new();
@@ -1137,15 +1107,7 @@ pub fn check_reconcile_with_xdg(
 
     // Physical audit 2: live alma-server.service cgroup /proc/<pid>/exe vs current release.
     let mut alma_running_stale = false;
-    let alma_enabled_host = data.is_some_and(|d| {
-        let active_machine = env::var("DOTFILES_MACHINE")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| d.machine.clone());
-        d.machines
-            .get(active_machine.trim())
-            .is_some_and(|m| m.alma)
-    });
+    let alma_enabled_host = data.is_some_and(|d| d.machines.get(&active_machine_name(d)).is_some_and(|m| m.alma));
     if alma_enabled_host && let Some(msg) = check_alma_running_stale(home) {
         alma_running_stale = true;
         issues.push(msg);
@@ -1154,17 +1116,9 @@ pub fn check_reconcile_with_xdg(
     // Physical audit 3: generalized ~/.local/opt/dotfiles/bin/* shadowing selected mise tools.
     let mut selected_mise_bins = BTreeSet::new();
     if let Some(d) = data {
-        for b in bundles {
-            if let Some(spec) = d.bundles.get(b) {
-                for tool_id in &spec.mise {
-                    let bin_name = d
-                        .mise
-                        .get(tool_id.as_str())
-                        .and_then(|s| s.bin.as_deref())
-                        .unwrap_or(tool_id.as_str());
-                    selected_mise_bins.insert(bin_name.to_string());
-                }
-            }
+        for id in d.effective_selection(&active_machine_name(d)).mise {
+            let bin_name = d.mise.get(&id).and_then(|s| s.bin.as_deref()).unwrap_or(&id);
+            selected_mise_bins.insert(bin_name.to_string());
         }
     }
     let mut shadowed_mise_bins = Vec::new();
@@ -1347,17 +1301,9 @@ fn check_system_with_root(
         }
     }
 
-    let mut selected_set = BTreeSet::new();
-    if let Some(d) = data {
-        for b in &chezmoi.bundles {
-            if let Some(spec) = d.bundles.get(b) {
-                for pkg in &spec.system_packages {
-                    selected_set.insert(pkg.clone());
-                }
-            }
-        }
-    }
-    let selected_system_packages: Vec<String> = selected_set.into_iter().collect();
+    let selected_system_packages: Vec<_> = data
+        .map(|d| d.effective_selection(&active_machine_name(d)).system_packages.into_iter().collect())
+        .unwrap_or_default();
 
     let mut missing_packages = Vec::new();
     if let Some(d) = data {
@@ -1788,11 +1734,11 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
 
         let h_sec_tc = scope.spawn(move || {
             let sec_pol = check_secrets(home_ref, data_ref);
-            let tc = check_toolchain(home_ref, bundles_ref, data_ref);
+            let tc = check_toolchain(home_ref, data_ref);
             let fetch = if for_doctor_cli {
                 Vec::new()
             } else {
-                load_fetch_items(home_ref, bundles_ref, data_ref)
+                load_fetch_items(home_ref, data_ref)
             };
             (sec_pol, tc, fetch)
         });
@@ -2935,7 +2881,7 @@ mod tests {
             },
         );
         let tmp = std::env::temp_dir();
-        let ws_items = load_fetch_items(&tmp, &[], Some(&data));
+        let ws_items = load_fetch_items(&tmp, Some(&data));
         let alma_ws = ws_items
             .iter()
             .find(|i| i.id == "alma-server")
@@ -2943,7 +2889,7 @@ mod tests {
         assert!(alma_ws.selected);
 
         data.machine = "vps".to_string();
-        let vps_items = load_fetch_items(&tmp, &[], Some(&data));
+        let vps_items = load_fetch_items(&tmp, Some(&data));
         let alma_vps = vps_items
             .iter()
             .find(|i| i.id == "alma-server")
@@ -3429,6 +3375,10 @@ mod tests {
             },
         );
         let bundles = vec!["dev".to_string(), "desktop".to_string()];
+        data.machines.insert(data.machine.clone(), MachineSpec {
+            bundles: bundles.clone(),
+            ..Default::default()
+        });
         let xdg_state = base.join(".local/state");
         let xdg_data = base.join(".local/share");
 
@@ -3543,13 +3493,24 @@ mod tests {
             },
         );
         let dev = vec!["core".to_string(), "dev".to_string()];
+        clean.machines.insert(clean.machine.clone(), MachineSpec {
+            bundles: dev.clone(),
+            ..Default::default()
+        });
         assert!(!super::has_selected_coding_agents(&dev, Some(&clean)));
 
         clean.bundles.get_mut("dev").unwrap().mise.push("codex".to_string());
         assert!(super::has_selected_coding_agents(&dev, Some(&clean)));
+        clean.local.exclude_mise.insert("codex".into());
+        assert!(!super::has_selected_coding_agents(&dev, Some(&clean)));
+        clean.local.extra_downloads.insert("claude".into());
+        assert!(super::has_selected_coding_agents(&dev, Some(&clean)));
 
         // Without bundle metadata, preserve legacy fallback to `"dev"`.
         assert!(super::has_selected_coding_agents(&dev, None));
+        assert!(super::has_selected_coding_agents(&dev, Some(&ChezmoiData::default())));
+        clean.bundles.clear();
+        assert!(super::has_selected_coding_agents(&["core".into()], Some(&clean)));
         assert!(!super::has_selected_coding_agents(&["core".to_string()], None));
 
         // Unsafe existing ~/.config/gh-agent/hosts.yml must still warn when agents are unselected.
@@ -3558,6 +3519,10 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         let clean_only = {
             let mut d = ChezmoiData::default();
+            d.machines.insert(d.machine.clone(), MachineSpec {
+                bundles: dev.clone(),
+                ..Default::default()
+            });
             d.bundles.insert(
                 "dev".to_string(),
                 crate::model::BundleSpec {

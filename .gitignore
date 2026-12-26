@@ -43,3 +43,4 @@ app/target/
 
 # the chezmoi age identity, which decrypts every .age file here
 **/chezmoi/*key.txt
+**/chezmoi/*.key

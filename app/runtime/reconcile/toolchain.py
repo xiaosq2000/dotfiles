@@ -26,11 +26,16 @@ from .handoff import verify_independent_replacement, verify_mise_replacement
 _FETCH_OWNER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
-def _reconcile_pixi_cache(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> bool:
-    cache_dir_raw = str((ctx.config.get("pixi") or {}).get("cacheDir") or "").strip()
+def _reconcile_pixi_cache(ctx: ReconcileContext, cache_dir_raw: object, actions: list[str], issues: list[str]) -> bool:
+    if not isinstance(cache_dir_raw, str):
+        issues.append("pixi.cacheDir must be a string")
+        return False
     if not cache_dir_raw:
         return True
     cache_dir = Path(cache_dir_raw)
+    if not cache_dir.is_absolute() or not cache_dir.name or ".." in cache_dir_raw or "\x00" in cache_dir_raw:
+        issues.append("pixi.cacheDir must be a non-root absolute path without .. or NUL")
+        return False
     link = ctx.xdg_cache / "rattler"
     if link.is_symlink() and os.readlink(link) == cache_dir_raw:
         return True
@@ -434,10 +439,10 @@ def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict[str, Any] | None
     selected_mise = selection.get("mise") or []
     downloads = selection.get("downloads") or []
     has_sheldon = "sheldon" in selected_mise
-    has_pixi_cache = bool(str((ctx.config.get("pixi") or {}).get("cacheDir") or "").strip())
+    cache_dir = (ctx.config.get("pixi") or {}).get("cacheDir", "")
     has_fetch_cleanup = (ctx.state_dir / "downloads.lock.json").is_file() and _fetch_pending(ctx, downloads)
 
-    if not (packages or selected_mise or downloads or has_sheldon or has_pixi_cache or has_fetch_cleanup):
+    if not (packages or selected_mise or downloads or has_sheldon or cache_dir != "" or has_fetch_cleanup):
         if not ctx.no_externals:
             _cleanup_shadow_fetch_bins(ctx, actions)
         state_out = {"digests": new_digests, "items": {}}
@@ -460,7 +465,7 @@ def reconcile_toolchain(ctx: ReconcileContext, prev_entry: dict[str, Any] | None
         return _reconcile_pixi(ctx, prev_digests, prev_pixi_ok, digests, actions, issues)
 
     pixi_mise_missing = "mise" in packages and not ((ctx.pixi_home / "bin/mise").is_file() and os.access(ctx.pixi_home / "bin/mise", os.X_OK))
-    cache_ok = _reconcile_pixi_cache(ctx, actions, issues)
+    cache_ok = _reconcile_pixi_cache(ctx, cache_dir, actions, issues)
     if (not pixi_mise_missing and resolve_tool("mise", ctx.env, ctx.home)) or (not ctx.dry_run and _pixi_would_drop_uninstalled_mise_tools(ctx)):
         mise_ok = _reconcile_mise(ctx, prev_digests, prev_mise_ok, digests, actions, issues)
         pixi_ok = _run_pixi_guarded()

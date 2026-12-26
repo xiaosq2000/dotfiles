@@ -44,6 +44,10 @@ FORBIDDEN_MANAGED_PREFIXES = (
     ".local/share/fonts/dotfiles",
     ".secrets",
     ".config/chezmoi/key.txt",
+    ".config/chezmoi/personal.key",
+    ".config/dotfiles/local.toml",
+    ".local/share/dotfiles/personal",
+    ".local/share/dotfiles-private",
     ".ssh/id_ed25519",
     ".ssh/id_rsa",
     ".ssh/config",
@@ -91,6 +95,45 @@ def main() -> int:
         assert cfg.get("age", {}).get("recipient") == secrets["ageRecipient"]
         assert "encryption" not in cfg.get("data", {}), "encryption accidentally landed under [data]"
         assert "useBuiltinAge" not in cfg.get("data", {}), "useBuiltinAge accidentally landed under [data]"
+
+        assert cfg["data"] == {"machine": "container", "theme": "rose-pine"}
+        assert config.stat().st_mode & 0o777 == 0o600
+        original = config.read_bytes()
+        local = home / ".config/dotfiles/local.toml"
+        local.parent.mkdir(parents=True, exist_ok=True)
+        for invalid in (
+            "machines.generic.trust = 'personal'", "secrets.ageIdentity = 'other'",
+            "system_policy.allowed_prune_prefixes = ['/']", "policy.jail.masked_dirs = []",
+            "agents.overlays.personal.instructions = 'text'", "policy.overlays.personal.jail = {}",
+            "agents.pi.enabledModels = []", "local.unknown = []", "local.apps.demo = ''",
+            "local.apps.demo = 42", "local.pixi.cacheDir = 'relative'", "local.pixi.repodataDir = '/a/../b'",
+            "local.pixi.cacheDir = '/'", "local.pixi.cacheDir = '/./'", r'local.pixi.cacheDir = "/tmp/\u0000cache"',
+            "local.pixi.detachedEnvironments = false", "local.pixi.other = '/tmp'",
+            "local.extra_packages = 'git'", "local.extra_packages = [123]", "local.exclude_mise = ['uv', '']",
+            "local.agent_instructions = []",
+        ):
+            local.write_text(invalid)
+            result = subprocess.run(base_cmd + ["init", "--promptDefaults"], env=env, capture_output=True)
+            assert result.returncode and b"local" in result.stderr, (invalid, result.stderr)
+            assert config.read_bytes() == original
+
+        for key, value in (
+            ("exclude_mise", "dotfiles"), ("exclude_mise", "chezmoi"), ("exclude_packages", "mise"),
+            ("exclude_downloads", "alma-server"), ("extra_packages", "bad]"), ("exclude_packages", "bad name"),
+            ("extra_mise", "missing"), ("exclude_mise", "missing"),
+            ("extra_downloads", "missing"), ("exclude_downloads", "missing"),
+        ):
+            local.write_text(f'local.{key} = ["{value}"]')
+            subprocess.run(base_cmd + ["init", "--promptDefaults"], env=env, check=True)
+            result = subprocess.run(
+                base_cmd + ["--override-data", '{"machine":"workstation"}', "execute-template",
+                            '{{ includeTemplate "software-selection" . }}'],
+                env=env, capture_output=True,
+            )
+            assert result.returncode and key.encode() in result.stderr, (key, value, result.stderr)
+        local.unlink()
+        subprocess.run(base_cmd + ["init", "--promptDefaults"], env=env, check=True)
+        assert config.read_bytes() == original
 
         # 2. Verify keyless `chezmoi managed` across every machine:
         #    - succeeds without an age key (all encrypted_* targets ignored)
@@ -427,6 +470,7 @@ def main() -> int:
         for rel in (
             ".chezmoi.toml.tmpl",
             ".chezmoiignore",
+            ".chezmoitemplates/effective-pixi",
             ".chezmoitemplates/software-selection",
             ".chezmoitemplates/theme-targets",
             ".chezmoidata/themes-rose-pine.toml",

@@ -534,6 +534,24 @@ def _setup_pixi_fixture(env: ReconcileEnv, mise_bins: dict[str, str], *, package
     return {"HOME": str(env.home), "PATH": f"{pixi}/bin:{env.home}/other"}
 
 
+def test_pixi_cache() -> None:
+    with ReconcileEnv() as env:
+        link = env.home / ".cache/rattler"
+        cache = env.home / "custom cache"
+        for path in ("relative", "/tmp/../cache", "/", "/./", "/tmp/\x00cache", 123, False):
+            env.write_cfg({"pixi": {"cacheDir": path}})
+            result, report = env.run_json(["--domain", "toolchain"], check=False)
+            assert result.returncode and "pixi.cacheDir" in report["domains"]["toolchain"]["issues"][0]
+        env.write_cfg({"pixi": {"cacheDir": ""}})
+        env.run_json(["--domain", "toolchain"])
+        assert not link.is_symlink()
+        env.write_cfg({"pixi": {"cacheDir": str(cache)}})
+        env.run_json(["--domain", "toolchain"])
+        assert link.readlink() == cache and cache.is_dir()
+        _, result = env.run_json(["--domain", "toolchain"])
+        assert not result["actions"]
+
+
 def test_toolchain_pixi_mise_order_and_guards() -> None:
     # 1. Fresh vs existing mise ordering, chezmoi handoff, idempotency.
     for fresh in (False, True):
@@ -2224,6 +2242,7 @@ def test_chezmoi_hooks_and_single_pass_verify() -> None:
 def main() -> int:
     test_cli_scoping_and_fail_closed()
     test_secrets_bootstrap_and_hardening()
+    test_pixi_cache()
     test_toolchain_pixi_mise_order_and_guards()
     test_mise_self_upgrade_prune()
     test_toolchain_fetch_handoff_shadow_and_no_externals()

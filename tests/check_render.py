@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Render every machine and theme without downloads or installation, then check shell syntax."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -46,6 +47,17 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
                    "--promptString", "theme=rose-pine"],
         env=environment, check=True,
     )
+
+    fixture = tomllib.loads((ROOT / "tests/fixtures/selection.toml").read_text())
+    expected = fixture.pop("expected")
+    selection = json.loads(subprocess.check_output(
+        command + ["--override-data", json.dumps(fixture), "execute-template",
+                   '{{ includeTemplate "software-selection" . }}'], env=environment,
+    ))
+    assert {key: selection[key] for key in expected} == expected
+    base_agents = (ROOT / "private_dot_agents/AGENTS.md.tmpl").read_bytes().split(b"{{-", 1)[0]
+    assert subprocess.check_output(command + ["execute-template", "--file", "private_dot_agents/AGENTS.md.tmpl"],
+                                   cwd=ROOT, env=environment) == base_agents
 
     # Deliberately supply namespaces out of order, including duplicate base masks.
     overlay = {
@@ -119,7 +131,10 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
             assert starship_cfg.get("python", {}).get("detect_extensions") == [], starship_cfg.get("python")
         context = json.loads(entries[".config/dotfiles/context.json"]["contents"])
         assert context["schema_version"] == 1 and context["machine"] == machine
-        fields = {"description", "bundles", "hardware_providers", "sudo", "manageSystem", "pixi", "docs"}
+        fields = {
+            "description", "bundles", "hardware_providers", "sudo", "manageSystem", "pixi", "docs",
+            "extra_packages", "exclude_packages", "extra_mise", "exclude_mise", "extra_downloads", "exclude_downloads",
+        }
         assert context["machines"] == {machine: {k: v for k, v in machines[machine].items() if k in fields}}
         assert context["themes"] == themes and "vpns" not in context and "wireguard" not in context
         fleet = json.loads(entries[".config/dotfiles/fleet.json"]["contents"])
@@ -142,6 +157,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         assert rec_cfg["alma_always_on"] == (machine == "workstation")
         assert entries[".config/dotfiles/mosh-pixi-hosts"]["contents"].split() == ["sicc"]
         assert fleet["wireguard"]["connection_name"] == "IMRL Mesh"
+        assert rec_cfg["digests"]["vpns_config"] == hashlib.sha256((ROOT / ".chezmoidata/vpns.toml").read_bytes()).hexdigest()
         assert rec_cfg["machine"] == machine, f"reconcile.json machine mismatch on {machine}"
         downloads = json.loads(entries[".config/dotfiles/downloads.json"]["contents"])
         assert all("tags" not in spec for spec in downloads["resources"].values())
@@ -219,6 +235,117 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
                 ["shellcheck", "--severity=warning", "-"],
                 input=rendered_script, text=True, check=True,
             )
+
+    # Read both overlay sources through init, not --override-data.
+    environment.update(XDG_CONFIG_HOME=str(home / "config"), XDG_DATA_HOME=str(home / "data"))
+    local = home / "config/dotfiles/local.toml"
+    local.parent.mkdir(parents=True)
+    local.write_text("""
+[local]
+extra_packages = ["curl", "tool.v2"]
+exclude_packages = ["sqlite"]
+extra_mise = ["herdr"]
+exclude_mise = ["ripgrep"]
+extra_downloads = ["kitty", "fira"]
+exclude_downloads = ["kitty"]
+agent_instructions = "Literal {{ .machine }}"
+[local.pixi]
+cacheDir = ""
+detachedEnvironments = "/envs"
+[local.apps]
+editor = "demo"
+[agents.overlays.local]
+instructions = "Last"
+[agents.overlays.local.privacy]
+claude_profile_default = "remote-control"
+[agents.overlays.local.pi]
+enabledModels = ["local"]
+[policy.overlays.local.secrets]
+masked_dirs = [".extra-mask"]
+""")
+
+    def render(path):
+        return subprocess.check_output(command + ["execute-template", "--file", str(ROOT / path)], env=environment)
+
+    def settings(path):
+        return json.loads(subprocess.check_output(["sh", "-c", render(path)], env=environment, input=b""))
+
+    config.unlink()
+    subprocess.run(command + ["init", "--promptString", "machine=generic", "--promptDefaults"], env=environment, check=True)
+    data = tomllib.loads(config.read_text())["data"]
+    assert data["local"]["apps"] == {"editor": "demo"}
+    assert render("private_dot_agents/AGENTS.md.tmpl") == base_agents + b"\nLast\n\nLiteral {{ .machine }}\n"
+    rec = json.loads(render("private_dot_config/dotfiles/reconcile.json.tmpl"))
+    selected = rec["selection"]
+    assert "curl" in selected["packages"] and "sqlite" not in selected["packages"]
+    assert "herdr" in selected["mise"] and "ripgrep" not in selected["mise"]
+    assert selected["downloads"] == ["fira"]
+    assert set(tomllib.loads(render("dot_pixi/manifests/pixi-global.toml.tmpl").decode())["envs"]) == set(selected["packages"])
+    context = json.loads(render("private_dot_config/dotfiles/context.json.tmpl"))
+    assert context["local"] == {k: v for k, v in data["local"].items() if k.startswith(("extra_", "exclude_"))}
+    policy = json.loads(render("private_dot_config/dotfiles/policy.json.tmpl"))
+    assert policy["secrets"]["masked_dirs"] == [*baseline["secrets"]["masked_dirs"], ".extra-mask"]
+    assert settings("private_dot_claude/modify_private_settings.json.tmpl")["env"]["DISABLE_AUTOUPDATER"] == "1"
+
+    private = home / "data/dotfiles-private/data"
+    private.mkdir(parents=True)
+    (private / "10-base.toml").write_text("""
+machine = "ignored"
+theme = "ignored"
+[machines.generic]
+description = "First"
+extra_mise = ["uv"]
+[machines.generic.pixi]
+cacheDir = "/cache"
+detachedEnvironments = "/old"
+repodataDir = "/index"
+[secrets]
+ageIdentity = ".config/chezmoi/other.key"
+[agents.overlays.personal]
+instructions = "Personal {{ .theme }}"
+[agents.overlays.personal.pi]
+enabledModels = ["personal"]
+""")
+    (private / "20-extra.toml").write_text("""
+[machines.generic]
+description = "Second"
+claude_profile = "strict"
+[agents.overlays.a]
+instructions = "First"
+[local.apps]
+editor = "other"
+[local.pixi]
+cacheDir = "/other"
+""")
+    vpn = private / "vpns.toml"
+    vpn.write_bytes(b"# Raw bytes matter\r\n[vpns.example]\r\nname = 'Demo'  \r\n")
+    subprocess.run(command + ["init", "--promptDefaults"], env=environment, check=True)
+    cfg = tomllib.loads(config.read_text())
+    assert cfg["age"]["identity"] == str(home / ".config/chezmoi/other.key")
+    assert cfg["data"]["machine"] == "generic" and cfg["data"]["theme"] == "rose-pine"
+    assert cfg["data"]["local"]["apps"] == {"editor": "demo"}
+    assert "# Currently: Second" in config.read_text()
+    merged = json.loads(subprocess.check_output(command + ["data"], env=environment))
+    assert merged["machines"]["generic"]["bundles"] == machines["generic"]["bundles"]
+    assert merged["machines"]["generic"]["description"] == "Second"
+    assert settings("private_dot_claude/modify_private_settings.json.tmpl")["env"]["DISABLE_TELEMETRY"] == "1"
+    assert settings("private_dot_pi/private_agent/modify_private_settings.json.tmpl")["enabledModels"] == ["local"]
+    assert render("private_dot_agents/AGENTS.md.tmpl") == (
+        base_agents + b"\nFirst\n\nPersonal {{ .theme }}\n\nLast\n\nLiteral {{ .machine }}\n"
+    )
+    rec = json.loads(render("private_dot_config/dotfiles/reconcile.json.tmpl"))
+    assert rec["digests"]["vpns_config"] == hashlib.sha256(vpn.read_bytes()).hexdigest()
+    assert "uv" in rec["selection"]["mise"] and "herdr" in rec["selection"]["mise"]
+    assert rec["pixi"] == {"cacheDir": "", "detachedEnvironments": "/envs", "repodataDir": "/index"}
+    policy = json.loads(render("private_dot_config/dotfiles/policy.json.tmpl"))
+    assert policy["jail"]["machine_rw_dirs"] == ["/envs", "/index"]
+    pixi = tomllib.loads(render("private_dot_config/pixi/config.toml.tmpl").decode())
+    assert pixi["detached-environments"] == "/envs" and pixi["cache"]["repodata"].startswith("/index-")
+
+    (private / "30-machine.toml").write_text('[machines.zz-sample]\nhostnamePattern = ".*"\nbundles = []\n')
+    config.unlink()
+    subprocess.run(command + ["init", "--promptDefaults"], env=environment, check=True)
+    assert tomllib.loads(config.read_text())["data"]["machine"] == "zz-sample"
 
 print(
     f"All {len(machines)} machine profiles, {len(themes)} themes, "

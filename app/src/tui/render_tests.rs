@@ -366,10 +366,14 @@ fn software_merges_managed_sources_without_expanding_upgrade_scope() {
     data.bundles.insert(
         "core".into(),
         BundleSpec {
-            packages: vec!["git".into()],
+            packages: vec!["git".into(), "sqlite".into()],
             ..Default::default()
         },
     );
+    data.machine = "host".into();
+    data.machines.entry("host".into()).or_default().bundles = vec!["core".into()];
+    data.local.exclude_packages.insert("sqlite".into());
+    data.local.extra_packages.insert("curl".into());
     snapshot.data = Some(data);
     snapshot.report.checks.chezmoi.bundles = vec!["core".into()];
     snapshot.report.checks.toolchain.status = "warn".into();
@@ -388,6 +392,8 @@ fn software_merges_managed_sources_without_expanding_upgrade_scope() {
     app.software.query = "font".into();
     assert_eq!(app.filtered_tool_items().len(), 2);
     assert!(!app.toolchain_rows.iter().any(|r| r.id == "pingfang"));
+    assert!(!app.toolchain_rows.iter().any(|r| r.id == "sqlite"));
+    assert!(app.toolchain_rows.iter().any(|r| r.id == "curl"));
     let git = app.toolchain_rows.iter().find(|r| r.id == "git").unwrap();
     assert_eq!(git.status, "unverified");
     assert!(git.managed_by_sync());
@@ -1362,6 +1368,9 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
     clean_snap.report.checks.agents.agents.clear();
     clean_snap.report.checks.secrets.age_identity_present = false;
     clean_snap.report.checks.secrets.policy_json_valid = true;
+    clean_snap.report.checks.secrets.issues.clear();
+    clean_snap.report.checks.secrets.loose_ssh_keys.clear();
+    clean_snap.report.checks.secrets.status = "ok".into();
     clean_snap.report.checks.shell_git.sbc_route = None;
     clean_snap.report.checks.toolchain.status = "ok".into();
     clean_snap.report.checks.toolchain.selected_mise_tools =

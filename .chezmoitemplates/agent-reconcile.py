@@ -347,15 +347,34 @@ def _deep_merge_dict(target, patch, path=""):
     for key, value in patch.items():
         key_path = f"{path}.{key}" if path else key
         existing = target.get(key)
-        if isinstance(value, dict):
+        if key_path in ("agents.claude.deny", "agents.claude.ask", "agents.pi.packages", "agents.pi.skills"):
+            if not isinstance(value, list):
+                raise ValueError(f"'{key_path}' must be an array")
+            _ensure_list_entries(target, key, value)
+        elif isinstance(value, dict) and key_path != "agents.pi.subagents.modelScope":
             if existing is None:
                 target[key] = copy.deepcopy(value)
             elif isinstance(existing, dict):
-                _deep_merge_dict(existing, value, key_path)
+                if key_path == "agents.pi.subagents.agentOverrides" or path == "agents.pi.subagents.agentOverridesByProvider":
+                    _merge_role_overrides(existing, value, key_path)
+                else:
+                    _deep_merge_dict(existing, value, key_path)
             else:
                 raise ValueError(f"'{key_path}' must be a JSON object")
         else:
             target[key] = copy.deepcopy(value)
+
+
+def merge_agent_overlays(spec):
+    agents = spec["agents"]
+    overlays = agents.pop("overlays", None) or {}
+    for name in sorted(overlays, key=lambda k: (k == "local", k)):
+        overlay = overlays[name]
+        if not isinstance(overlay, dict):
+            raise ValueError(f"'agents.overlays.{name}' must be a JSON object")
+        if "defaultTools" in overlay.get("pi", {}):
+            spec["replace_default_tools"] = True
+        _deep_merge_dict(agents, overlay, "agents")
 
 
 def _merge_role_overrides(target, managed_roles, path):
@@ -383,7 +402,7 @@ def reconcile_pi_settings(raw, spec):
     packages = before.get("packages", [])
     if not isinstance(packages, list):
         raise ValueError("packages must be an array")
-    after = copy.deepcopy(before)
+    after: dict = copy.deepcopy(before)
 
     if "$schema" not in after:
         after = {"$schema": PI_SETTINGS_SCHEMA, **after}
@@ -416,8 +435,11 @@ def reconcile_pi_settings(raw, spec):
 
     # Preserve explicit empty defaultTools opt-out ([] disables built-in tools;
     # adding "+codemode" would silently re-enable bash/edit/write).
-    if pi_cfg.get("defaultTools") and after.get("defaultTools") != []:
-        _ensure_list_entries(after, "defaultTools", pi_cfg["defaultTools"])
+    if after.get("defaultTools") != []:
+        if spec.get("replace_default_tools"):
+            after["defaultTools"] = list(pi_cfg["defaultTools"])
+        else:
+            _ensure_list_entries(after, "defaultTools", pi_cfg.get("defaultTools"))
     _ensure_list_entries(after, "skills", pi_cfg.get("skills") or [])
     for replace_key in ("selfUpdateCommand", "enabledModels"):
         if replace_key in pi_cfg:
@@ -531,6 +553,7 @@ def main():
                 spec = json.load(fh)
         else:
             spec = json.loads(args.spec)
+        merge_agent_overlays(spec)
         output = HANDLERS[args.target](raw, spec)
     except Exception as error:  # noqa: BLE001 - preserve input on any modifier failure
         warn(args.target, f"left file unchanged: {error}")
