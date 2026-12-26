@@ -39,6 +39,7 @@ pub fn default_policy() -> PolicyFile {
                 ".config/rbw",
                 ".cache/rbw",
                 ".local/share/rbw",
+                ".config/sops",
                 ".local/share/uv/credentials",
             ]),
             masked_files: strings(&[

@@ -12,6 +12,7 @@ ssh_public_names = ["config", "known_hosts", "authorized_keys"]
 ssh_public_dirs = ["config.d"]
 masked_dirs = [
     ".secrets",
+    ".config/sops",
     ".local/share/uv/credentials",
 ]
 masked_files = [

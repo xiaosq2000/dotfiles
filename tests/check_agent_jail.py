@@ -177,6 +177,8 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     (home / ".config/gh-agent/hosts.yml").write_text("github.com:\n  user: scoped-agent-pat\n")
     (home / ".config/rbw").mkdir(parents=True)
     (home / ".config/rbw/config.json").write_text('{"email":"rbw-secret"}\n')
+    (home / ".config/sops/age").mkdir(parents=True)
+    (home / ".config/sops/age/keys.txt").write_text("SOPS_AGE_KEY_SECRET\n")
     (home / ".cache/rbw").mkdir(parents=True)
     (home / ".cache/rbw/db.json").write_text('{"vault":"RBW_CACHE_SECRET"}\n')
     (home / ".cache/zsh").mkdir(parents=True)
@@ -345,6 +347,7 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
     assert str(home / ".config/gh") in plan["masked_dirs"]
     assert str(home / ".config/rbw") in plan["masked_dirs"]
     assert str(home / ".cache/rbw") in plan["masked_dirs"]
+    assert str(home / ".config/sops") in plan["masked_dirs"]
     assert str(home / ".cache/zsh") in plan["hide_home_dirs"]
     assert str(home / ".cache/pre-commit") in plan["hide_home_dirs"]
     assert str(home / ".cache/nvim") in plan["hide_home_dirs"]

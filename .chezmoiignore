@@ -76,9 +76,11 @@ tests
 .local/share/dotfiles/alma
 .config/dotfiles/alma
 
-# Local-only personal vault (rbw) and scoped agent GitHub CLI credentials.
+# Local-only personal vault (rbw), SOPS keys, and scoped agent GitHub CLI credentials.
 .config/rbw
 .config/rbw/**
+.config/sops
+.config/sops/**
 .config/gh
 .config/gh/**
 .config/gh-agent

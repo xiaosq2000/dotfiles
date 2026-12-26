@@ -126,6 +126,7 @@ DEFAULT_POLICY = {
             ".config/rbw",
             ".cache/rbw",
             ".local/share/rbw",
+            ".config/sops",
             ".local/share/uv/credentials",
         ],
         "masked_files": [

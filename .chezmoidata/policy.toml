@@ -3,7 +3,7 @@
 #   - alma-server-sandbox (app/runtime/alma-server-sandbox)
 #   - Git secret hooks (.github/scripts/check-encrypted.sh and check-secrets.py)
 #
-# Checked on 2026-12-10.
+# Checked on 2026-12-26.
 
 [policy.repo]
 # Source paths (relative to chezmoi source root) where every tracked file MUST
@@ -51,6 +51,7 @@ masked_dirs = [
     ".config/rbw",
     ".cache/rbw",
     ".local/share/rbw",
+    ".config/sops",
     ".local/share/uv/credentials",
 ]
 masked_files = [
