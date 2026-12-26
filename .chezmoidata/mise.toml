@@ -245,6 +245,11 @@ tags = { roles = ["model-hub"] }
 tool = "pypi:huggingface-hub"
 bin = "hf"
 
+[mise.google-colab-cli]
+tags = { roles = ["remote-access"], ecosystems = ["python"], features = ["remote"] }
+tool = "pypi:google-colab-cli"
+bin = "colab"
+
 [mise.speedtest-cli]
 tags = { roles = ["network-diagnostic"] }
 tool = "pypi:speedtest-cli"

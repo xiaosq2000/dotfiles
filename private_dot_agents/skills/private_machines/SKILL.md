@@ -5,7 +5,7 @@ description: "Look up host-specific access, compute, storage, or service facts f
 
 # Machines
 
-Checked on 2026-12-09.
+Checked on 2026-12-25.
 
 Run `dotfiles machine` only if the current host is unknown. Do not infer it from the hostname.
 Read `references/<host>.md` for access, resources, or host-wide boundaries.
@@ -27,6 +27,7 @@ Choose task references directly. Links are lookup choices, not required reading.
 | SSH routes, WireGuard mesh, Alma relay, tunnels, transfers | [network.md](references/network.md) |
 | AI proxy or direct downloads | [network-proxy.md](references/network-proxy.md) |
 | Off-campus university VPN | [network-vpn.md](references/network-vpn.md) |
+| Google Colab GPU/TPU runtimes (`colab` CLI) | [colab.md](references/colab.md) |
 
 If no topic fits, use that host's page. Do not load another host's references.
 Cross-machine work needs only facts that affect the route or operation, not every source and destination page.

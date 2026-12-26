@@ -107,6 +107,7 @@ mise = [
     # Diagnostics and convenience
     "git-filter-repo",
     "huggingface-hub",
+    "google-colab-cli",
     "speedtest-cli",
     "tre",
     "fastfetch",
