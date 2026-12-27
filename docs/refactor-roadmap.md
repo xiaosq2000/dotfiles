@@ -1,6 +1,6 @@
 # One dotfiles for a new researcher and an existing installation
 
-Checked on 2026-12-26. Release baseline: `v0.21.0` (`a06ef96`; current `main` at `9d524c8`).
+Checked on 2026-12-27. Release baseline: `v0.22.0` (M6 Phase 1 `#68`–`#70`).
 
 **Target model:** one full-featured public `dotfiles` distribution (engine + generic Linux/researcher environment) that neither new users nor the maintainer ever fork. Single-machine users customize via `~/.config/dotfiles/local.toml`; multi-host maintainers attach one client-side encrypted private overlay (`dotfiles-private`) split into two cryptographic trust tiers (`shared/` and `personal/`).
 
@@ -18,7 +18,7 @@ This is a working plan, not installation instructions. Update it as milestones l
 | Sync, locks & handoff | `#54`–`#57` (M3, `v0.18.1`) | Scoped reconcile, 5-state user UX, single-pass keyless/unlock sync, Writer Gate lock (`U → R → D`), proof-based handoffs, `initramfs` recovery, companion boundary. |
 | Shared runtime & archive | `#58`, `#59` (M4, `v0.19.0`) | One Cargo package, `provider_exec.rs`, passive SSH guards, matched `dotfiles` + `libexec/dotfiles/` release archives with fail-closed cold-start verification. |
 | Native jail & modular TUI | `#64`–`#67` (M5, `v0.20.0`–`v0.21.0`) | Offline theme packs + Rust activator, native Rust `agent-jail` (`bwrap` + Landlock), modular TUI page/widget architecture, persistent jail defaults CLI/TUI control plane. |
-| Overlay & public split | **M6 (next)** | `local.toml` + `dotfiles overlay`, `shared/` vs `personal/` two-tier encryption, minimal per-host `context.json` & tiered skill visibility, full de-personalization of public `dotfiles`. |
+| Overlay & public split | **M6 (in progress)** | Phase 1 (`#68`–`#70`, `v0.22.0`): `fleet.json`, `local.toml`, `chezmoi.toml [data]` overlays, native two-tier `dotfiles overlay`, dual Age keys, stacked `system/` with offline freeze. Next: Phase 2 (`dotfiles-private` cutover) & PR 3 (public de-personalization). |
 | Post-split hardening | **M7 (planned)** | Orthogonal machine trust vs software bundles, clean-epoch history decision, single-app opt-out (`apps.<name> = "external"`), signed release manifests, `dotfiles init`/`demo`. |
 
 ## Architecture decisions (settled)
@@ -77,11 +77,11 @@ Security boundaries follow who can read the host's RAM/disk, not `.chezmoiignore
 
 ## Active & upcoming milestones (M6–M7)
 
-### M6 — Zero-fork overlay, two-tier trust split, and publicization (next)
+### M6 — Zero-fork overlay, two-tier trust split, and publicization (in progress)
 
-Keep existing bundles unchanged during M6 so the public/private split stays isolated from bundle refactoring. Execute in five small, sequential, reversible PRs (**PR 1A / 1B / 1C**, then **PR 2** and **PR 3**):
+Keep existing bundles unchanged during M6 so the public/private split stays isolated from bundle refactoring. Execute in five small, sequential, reversible PRs (**PR 1A / 1B / 1C** completed in `#68`–`#70`, then **PR 2** and **PR 3**):
 
-#### M6 PR 1A — Truthful `dry-run`, sandbox boundaries, and fail-closed policy (in-place)
+#### M6 PR 1A — Truthful `dry-run`, sandbox boundaries, and fail-closed policy (completed, `#68`)
 
 1. **Truthful `sync --dry-run` & connectivity safety:**
    - Have [app/src/cli/commands.rs](../app/src/cli/commands.rs) always render a candidate `reconcile.json` for `dotfiles sync --dry-run` rather than reusing the old deployed file.
@@ -96,7 +96,7 @@ Keep existing bundles unchanged during M6 so the public/private split stays isol
 4. **Fail-closed `load_policy()`:**
    - Return `Result<PolicyFile>` from `load_policy()` in [app/src/jail/policy.rs](../app/src/jail/policy.rs) (and align [app/runtime/alma-server-sandbox](../app/runtime/alma-server-sandbox)): fall back to defaults only when no `--policy` flag was passed and the default file is truly `ENOENT` (excluding dangling symlinks); reject corrupt JSON, invalid schema/ports, and `home_ro_files` paths overlapping protected roots. Keep `dotfiles doctor` distinguishing missing default policy from invalid policy.
 
-#### M6 PR 1B — Native `chezmoi.toml [data]` overlays, `local.toml`, and unified selection (in-place)
+#### M6 PR 1B — Native `chezmoi.toml [data]` overlays, `local.toml`, and unified selection (completed, `#69`)
 
 1. **Zero-symlink data overlay via `.chezmoi.toml.tmpl` (`[data]`):**
    - Have [.chezmoi.toml.tmpl](../.chezmoi.toml.tmpl) read optional `~/.local/share/dotfiles-private/data/*.toml` and `~/.config/dotfiles/local.toml` directly (`stat` + `include` + `deepCopy`/`mustMergeOverwrite`) and write the merged overlay tables into `0600` `~/.config/chezmoi/chezmoi.toml` (`[data]`). The public repo `.chezmoidata/` stays untouched (no symlinks, no dangling-symlink crashes in `agent-jail` or bare `chezmoi`, and `chezmoi.toml` retains last-known-good `[data]` when the private repo is offline).
@@ -110,7 +110,7 @@ Keep existing bundles unchanged during M6 so the public/private split stays isol
    - Convert `private_dot_agents/AGENTS.md` to `AGENTS.md.tmpl` concatenating plain-text agent-safe base + optional overlay/`local` instructions (no nested template execution).
    - Hash the single authoritative `vpns.toml` file (private override when present, else public base) for `digests.vpns_config` in [reconcile.json.tmpl](../private_dot_config/dotfiles/reconcile.json.tmpl) and preserve `digests.system_tree` for raw `chezmoi apply` onchange triggers.
 
-#### M6 PR 1C — Native multi-source `chezmoi` `overlay` (2 keys) and stacked `system/` (in-place)
+#### M6 PR 1C — Native multi-source `chezmoi` `overlay` (2 keys) and stacked `system/` (completed, `#70`)
 
 1. **`dotfiles overlay` CLI & pre-apply refresh (`app/src/overlay.rs`):**
    - Implement `dotfiles overlay attach|status|edit|add|chezmoi` as thin wrappers around `~/.local/share/dotfiles-private` and native `chezmoi -S <tier>` invocations.
