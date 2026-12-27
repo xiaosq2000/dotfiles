@@ -19,7 +19,7 @@ This is a working plan, not installation instructions. Update it as milestones l
 | Shared runtime & archive | `#58`, `#59` (M4, `v0.19.0`) | One Cargo package, `provider_exec.rs`, passive SSH guards, matched `dotfiles` + `libexec/dotfiles/` release archives with fail-closed cold-start verification. |
 | Native jail & modular TUI | `#64`–`#67` (M5, `v0.20.0`–`v0.21.0`) | Offline theme packs + Rust activator, native Rust `agent-jail` (`bwrap` + Landlock), modular TUI page/widget architecture, persistent jail defaults CLI/TUI control plane. |
 | Overlay & public split | `#68`–`#71` (M6, `v0.23.0`) | `fleet.json`, `local.toml`, `chezmoi.toml [data]` overlays, native two-tier `dotfiles overlay`, dual Age keys, stacked `system/` with offline freeze, three public profiles (`minimal`, `server`, `desktop`), generic `shell.d` + `network-cost` hook, and full-repo leak/ciphertext guards. |
-| Post-split hardening | **M7 (planned)** | Orthogonal machine trust vs software bundles, clean-epoch history decision, single-app opt-out (`apps.<name> = "external"`), signed release manifests, `dotfiles init`/`demo`. |
+| Post-split hardening | **M7 (planned)** | Orthogonal data model (`profiles` / `bundles` / `trust` / `hosts`), clean-epoch history decision, single-app opt-out (`apps.<name> = "external"`), signed release manifests, `dotfiles init`/`demo`. |
 
 ## Architecture decisions (settled)
 
@@ -141,7 +141,11 @@ verify live migrations or access to the private repository.
 
 ### M7 — Post-split hardening (after M6 stabilizes)
 
-1. **Orthogonal bundles redesign:** separate machine trust level (`public` / `shared` / `personal`) from pure software bundles—retire the conflated `secrets`/`vault` bundle roles and split `dev` into focused bundles (e.g., `dev`, `agents`, `research`, `desktop`, `cjk`).
+1. **Orthogonal data model (`profiles` / `bundles` / `trust` / `hosts`):**
+   - **Decouple `trust` from `bundles`:** keep `trust` (`public` / `shared` / `personal`) strictly as the key and overlay access boundary; retire the conflated `secrets` and `vault` bundle roles so software selection never implies or contradicts host trust.
+   - **Separate public `profiles` from concrete `hosts`:** model `minimal`, `server`, and `desktop` as reusable presets (`bundles` + default system-management policy) that concrete private hosts inherit and layer host-only facts on top of (hostname pattern, `pixi` storage paths, network topology), avoiding copied bundle lists and shrinking `MachineSpec`.
+   - **Unify capabilities and split coarse bundles:** split `dev` into focused capability bundles (e.g., `dev`, `agents`, `research`, `desktop`, `cjk`), name bundles by capability rather than device form factor, remove duplicated `hardware_providers` declarations between machines and bundles, and express optional service payloads (such as `alma`) through the same capability model rather than special-case machine booleans.
+   - **Simplify root-management gating:** treat `manageSystem` as the single operational gate for `/` writes instead of maintaining overlapping `sudo` and `manageSystem` host flags.
 2. **Clean history epoch & adoption polish:** archive legacy history privately and decide whether to publish a clean-history public epoch (zero legacy hostnames or `.age` blobs), paired with a disposable container trial and `AI_ADOPT.md`.
 3. **Productization upgrades (building on M6 `local.toml`):** add single-app opt-out (`apps.<name> = "external"` via proof-based handoff), signed release manifest verification (in addition to `SHA256SUMS`), an interactive `dotfiles init` profile wizard, and `dotfiles demo` isolated preview.
 
