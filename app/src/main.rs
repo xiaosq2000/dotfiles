@@ -9,6 +9,7 @@ mod host;
 mod jail;
 mod model;
 mod network;
+mod overlay;
 mod process;
 mod provider_exec;
 mod theme;

@@ -1,4 +1,5 @@
-use crate::model::{
+use crate::overlay::{self, State};
+use crate::model::{Trust,
     AgentEntry, AgentsCheck, ChezmoiCheck, ChezmoiData, DEFAULT_SYSTEM_MANIFEST_PATH,
     DoctorChecks, DoctorReport, FetchItemStatus, FullSnapshot, LooseKey, PolicyFile,
     ReconcileCheck, ReconcileDomainSummary, SecretsCheck, SetupState, ShellGitCheck, SystemCheck,
@@ -54,19 +55,17 @@ pub fn find_nested_chezmoidata(source_root: &Path) -> Vec<String> {
 fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Option<PolicyFile>) {
     let in_jail = env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1");
     let age_rel = data
-        .map(|d| d.secrets.age_identity.as_str())
+        .map(|d| d.secrets.shared.identity())
         .filter(|s| !s.is_empty())
         .unwrap_or(".config/chezmoi/key.txt");
     let age_path = home.join(age_rel);
 
     // Only stat metadata (existence and mode); never open or read private keys.
     let mut age_exists = false;
-    let mut age_masked = false;
     let mut age_mode = None;
-    if let Ok(meta) = fs::metadata(&age_path) {
+    if let Ok(meta) = fs::symlink_metadata(&age_path) {
         age_exists = true;
         if in_jail && meta.file_type().is_char_device() {
-            age_masked = true;
             age_mode = Some("masked".to_string());
         } else {
             let mode = meta.mode() & 0o7777;
@@ -128,15 +127,29 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
     };
     let wg_perm_issues = crate::wg::check_wg_secret_permissions(home, in_jail);
     let bad_wg_mode = !wg_perm_issues.is_empty();
-    let bad_age_mode = age_exists
-        && !age_masked
-        && !matches!(age_mode.as_deref(), Some("0o600") | Some("0o400"));
-    if bad_age_mode {
-        issues.push(format!(
-            "age identity permissions {} (expected 0o600)",
-            age_mode.as_deref().unwrap_or("?")
-        ));
+    let before = issues.len();
+    if let Err(err) = overlay::state() {
+        issues.push(format!("{err:#}"));
     }
+    if let Some(data) = data && let Err(err) = data.secrets.validate() {
+        issues.push(err.to_string());
+    }
+    let trust = data.and_then(|d| d.machines.get(&d.machine)).and_then(|m| {
+        m.effective_trust().map_err(|err| issues.push(err.to_string())).ok()
+    });
+    let personal = data.and_then(|d| d.secrets.personal.as_ref()).map_or(".config/chezmoi/personal.key", |k| k.identity());
+    for (path, required) in BTreeSet::from([
+        (age_rel, Trust::Shared), (".config/chezmoi/key.txt", Trust::Shared),
+        (personal, Trust::Personal), (".config/chezmoi/personal.key", Trust::Personal),
+    ]) {
+        if let Ok(meta) = home.join(path).symlink_metadata()
+            && !(in_jail && meta.file_type().is_char_device())
+            && (trust.is_some_and(|t| t < required) || !meta.is_file() || !matches!(meta.mode() & 0o7777, 0o400 | 0o600))
+        {
+            issues.push(format!("unsafe permissions or unauthorized age identity: {path}"));
+        }
+    }
+    let bad_secrets = issues.len() != before;
     issues.extend(wg_perm_issues);
     if !loose_keys.is_empty() {
         issues.push(format!(
@@ -157,7 +170,7 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
         }
     }
 
-    let status = if !loose_keys.is_empty() || bad_age_mode || bad_wg_mode || bad_policy {
+    let status = if !loose_keys.is_empty() || bad_secrets || bad_wg_mode || bad_policy {
         "error"
     } else if !issues.is_empty() {
         "warn"
@@ -689,6 +702,7 @@ pub fn is_prune_path_allowed(path: &str, allowed_prefixes: &[String]) -> bool {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedManifest {
+    pub private: bool,
     pub entries: Vec<String>,
     pub logind_sha256: Option<String>,
     pub initramfs_sha256: Option<String>,
@@ -698,7 +712,9 @@ pub fn parse_manifest(contents: &str) -> ParsedManifest {
     let mut out = ParsedManifest::default();
     for raw in contents.lines() {
         let line = raw.trim();
-        if let Some(rest) = line.strip_prefix("# logind-sha256:") {
+        if let Some(rest) = line.strip_prefix("# system-roots:") {
+            out.private |= rest.split(',').any(|s| s.trim() == "private");
+        } else if let Some(rest) = line.strip_prefix("# logind-sha256:") {
             let val = rest.trim();
             out.logind_sha256 = (!val.is_empty()).then(|| val.to_string());
         } else if let Some(rest) = line.strip_prefix("# initramfs-sha256:") {
@@ -782,9 +798,11 @@ pub fn format_expected_manifest_with_digests(
     desired_paths: &[String],
     logind_sha256: Option<&str>,
     initramfs_sha256: Option<&str>,
+    private: bool,
 ) -> String {
     let mut lines = Vec::with_capacity(desired_paths.len() + 3);
     lines.push("# Managed by dotfiles (chezmoi system/)".to_string());
+    lines.push(format!("# system-roots: public{}", if private { ",private" } else { "" }));
     if let Some(hex) = logind_sha256.filter(|s| !s.is_empty()) {
         lines.push(format!("# logind-sha256: {hex}"));
     }
@@ -800,7 +818,7 @@ pub fn format_expected_manifest_with_logind(
     desired_paths: &[String],
     logind_sha256: Option<&str>,
 ) -> String {
-    format_expected_manifest_with_digests(desired_paths, logind_sha256, None)
+    format_expected_manifest_with_digests(desired_paths, logind_sha256, None, false)
 }
 
 #[cfg(test)]
@@ -850,15 +868,11 @@ where
         .collect()
 }
 
-fn walk_system_root(root: &Path, cur: &Path, out: &mut BTreeMap<String, (PathBuf, u32)>) {
-    let Ok(entries) = fs::read_dir(cur) else {
-        return;
-    };
-    for entry in entries.flatten() {
+fn walk_system_root(root: &Path, cur: &Path, out: &mut BTreeMap<String, (PathBuf, u32)>) -> std::io::Result<()> {
+    for entry in cur.read_dir()? {
+        let entry = entry?;
         let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
+        let meta = entry.metadata()?;
         if meta.file_type().is_symlink() {
             continue;
         }
@@ -866,7 +880,7 @@ fn walk_system_root(root: &Path, cur: &Path, out: &mut BTreeMap<String, (PathBuf
             if entry.file_name() == "__pycache__" {
                 continue;
             }
-            walk_system_root(root, &path, out);
+            walk_system_root(root, &path, out)?;
         } else if meta.is_file() {
             let Ok(rel) = path.strip_prefix(root) else {
                 continue;
@@ -881,9 +895,39 @@ fn walk_system_root(root: &Path, cur: &Path, out: &mut BTreeMap<String, (PathBuf
             } else {
                 0o644
             };
+            fs::read(&path)?;
             out.insert(dst, (path, mode));
         }
     }
+    Ok(())
+}
+
+fn system_sources(chezmoi: &ChezmoiCheck, private: Option<&Path>) -> std::io::Result<BTreeMap<String, (PathBuf, u32)>> {
+    use std::io::Error;
+    let machine = chezmoi.machine.as_ref().ok_or_else(|| Error::other("missing machine"))?;
+    let public = Path::new(chezmoi.source_path.as_ref().ok_or_else(|| Error::other("missing source"))?).join("system");
+    let mut roots: Vec<_> = chezmoi.bundles.iter().filter(|b| *b != machine).map(|b| public.join(b)).collect();
+    roots.push(public.join(machine));
+    for base in std::iter::once(public.as_path()).chain(private) {
+        if !base.symlink_metadata()?.is_dir() { return Err(Error::other("invalid system directory")); }
+        for entry in base.read_dir()? { entry?; }
+    }
+    if let Some(root) = private {
+        if root.join("bundles").is_symlink() || root.join("machines").is_symlink() {
+            return Err(Error::other("symlinked private system directory"));
+        }
+        roots.extend(chezmoi.bundles.iter().map(|b| root.join("bundles").join(b)));
+        roots.push(root.join("machines").join(machine));
+    }
+    let mut merged = BTreeMap::new();
+    for root in roots {
+        match root.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(m) if m.is_dir() => walk_system_root(&root, &root, &mut merged)?,
+            _ => return Err(Error::other("unavailable system source")),
+        }
+    }
+    Ok(merged)
 }
 
 fn find_zotero_cli_packaged_skill(home: &Path, xdg_data: &Path) -> Option<PathBuf> {
@@ -1170,13 +1214,14 @@ fn resolve_system_target(root_prefix: Option<&Path>, dst: &str) -> PathBuf {
 }
 
 fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemCheck {
-    check_system_with_root(chezmoi, data, None)
+    check_system_with_root(chezmoi, data, None, false)
 }
 
 fn check_system_with_root(
     chezmoi: &ChezmoiCheck,
     data: Option<&ChezmoiData>,
     root_prefix: Option<&Path>,
+    offline: bool,
 ) -> SystemCheck {
     let default_policy = SystemPolicy::default();
     let policy = data.map(|d| &d.system_policy).unwrap_or(&default_policy);
@@ -1186,46 +1231,35 @@ fn check_system_with_root(
         policy.manifest_path.clone()
     };
 
+    let skip = |status: &str, reason: &str| SystemCheck {
+        status: status.into(), skipped: true, skip_reason: Some(reason.into()),
+        manifest_path: manifest_path.clone(), ..Default::default()
+    };
     if !chezmoi.sudo || !chezmoi.manage_system {
-        let reason = if !chezmoi.sudo {
-            "rootless host"
-        } else {
-            "personal ~ only (manageSystem=false)"
-        };
-        return SystemCheck {
-            status: "ok".to_string(),
-            skipped: true,
-            skip_reason: Some(reason.to_string()),
-            managed_files: 0,
-            drifted_files: Vec::new(),
-            selected_system_packages: Vec::new(),
-            missing_packages: Vec::new(),
-            stale_sbin_files: Vec::new(),
-            stale_system_files: Vec::new(),
-            prune_files: Vec::new(),
-            manifest_path,
-            manifest_needs_update: false,
-            needs_initramfs: false,
-            issues: Vec::new(),
-        };
+        return skip("ok", if !chezmoi.sudo { "rootless host" } else { "personal ~ only (manageSystem=false)" });
     }
-
-    let mut merged: BTreeMap<String, (PathBuf, u32)> = BTreeMap::new();
-    if let (Some(src_root), Some(machine)) = (&chezmoi.source_path, &chezmoi.machine) {
-        let sys_dir = Path::new(src_root).join("system");
-        for b in &chezmoi.bundles {
-            if b != machine {
-                let root = sys_dir.join(b);
-                if root.is_dir() {
-                    walk_system_root(&root, &root, &mut merged);
-                }
-            }
-        }
-        let machine_root = sys_dir.join(machine);
-        if machine_root.is_dir() {
-            walk_system_root(&machine_root, &machine_root, &mut merged);
-        }
+    let current = match fs::read_to_string(&manifest_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return skip("warn", "system manifest unreadable"),
+    };
+    let parsed_manifest = parse_manifest(&current);
+    let repo = root_prefix.map_or_else(overlay::repo, |root| root.join("private"));
+    let state = match root_prefix.map_or_else(overlay::state, |root| overlay::probe(&root.join("overlay"), &repo)) {
+        Ok(s) => s,
+        Err(_) => return skip("error", "invalid overlay state"),
+    };
+    let private = state != State::Unattached || parsed_manifest.private || data.is_some_and(|d| d.overlay.attached);
+    let frozen = || skip("warn", "frozen (private overlay system/ unavailable)");
+    if offline || state == State::Offline || (private && state == State::Unattached) {
+        return frozen();
     }
+    let root = repo.join("system");
+    let merged = match system_sources(chezmoi, private.then_some(root.as_path())) {
+        Ok(files) => files,
+        Err(_) if private => return frozen(),
+        Err(_) => return skip("error", "system source unavailable"),
+    };
 
     let desired_paths: Vec<String> = merged.keys().cloned().collect();
     let desired_set: BTreeSet<String> = desired_paths.iter().cloned().collect();
@@ -1249,21 +1283,14 @@ fn check_system_with_root(
             &desired_paths,
             logind.as_deref(),
             initramfs.as_deref(),
+            private,
         )),
         _ => None,
     };
 
-    let (manifest_needs_update, parsed_manifest) =
-        match (fs::metadata(&manifest_path), fs::read_to_string(&manifest_path)) {
-            (Ok(meta), Ok(cur)) if meta.is_file() => {
-                let needs = expected_manifest
-                    .as_deref()
-                    .is_some_and(|exp| cur != exp)
-                    || (meta.permissions().mode() & 0o777) != 0o644;
-                (needs, parse_manifest(&cur))
-            }
-            _ => (expected_manifest.is_some(), ParsedManifest::default()),
-        };
+    if private && !source_read_errors.is_empty() { return frozen(); }
+    let manifest_needs_update = expected_manifest.as_ref().is_some_and(|exp| exp != &current)
+        || !fs::metadata(&manifest_path).is_ok_and(|m| m.mode() & 0o777 == 0o644);
     let manifest_entries = parsed_manifest.entries;
     let cur_initramfs_sha = parsed_manifest.initramfs_sha256;
 
@@ -1271,6 +1298,7 @@ fn check_system_with_root(
     for (dst, (src, expected_mode)) in &merged {
         let dst_path = resolve_system_target(root_prefix, dst);
         let matches = match (fs::metadata(&dst_path), fs::read(&dst_path), fs::read(src)) {
+            (_, _, Err(_)) if private => return frozen(),
             (Ok(meta), Ok(dst_bytes), Ok(src_bytes)) => {
                 (meta.permissions().mode() & 0o777) == *expected_mode && dst_bytes == src_bytes
             }
@@ -1405,30 +1433,28 @@ fn check_system_with_root(
     }
 }
 
-pub fn inspect_system_plan() -> Result<(SystemCheck, Option<String>, Option<String>), String> {
-    let data = load_chezmoi_data()?;
+pub fn inspect_system_plan(data: &ChezmoiData, flags: &[&str], offline: bool) -> Result<SystemCheck, String> {
     let m_info = data.machines.get(&data.machine);
     let bundles = m_info.map(|m| m.bundles.clone()).unwrap_or_default();
     let sudo = m_info.map(|m| m.sudo).unwrap_or(false);
     let manage_system = m_info.map(|m| m.manage_system).unwrap_or(false);
-    let (src_rc, src_out, _) = run_probe("chezmoi", &["source-path"]);
-    let machine = (!data.machine.is_empty()).then(|| data.machine.clone());
-    let theme = crate::theme::state::resolve_active_theme(&home_dir(), Some(&data.theme));
+    let (src_rc, src_out, _) = run_probe("chezmoi", &[flags, &["source-path"]].concat());
+    if src_rc != 0 || src_out.is_empty() { return Err("cannot resolve public source".into()); }
     let chezmoi = ChezmoiCheck {
         status: "ok".to_string(),
         detail: None,
-        machine: machine.clone(),
+        machine: Some(data.machine.clone()),
         description: None,
-        theme: theme.clone(),
+        theme: None,
         bundles,
         sudo,
         manage_system,
-        source_path: (src_rc == 0 && !src_out.is_empty()).then_some(src_out),
+        source_path: Some(src_out),
         drifted_count: 0,
         drifted: Vec::new(),
         nested_chezmoidata: Vec::new(),
     };
-    Ok((check_system(&chezmoi, Some(&data)), machine, theme))
+    Ok(check_system_with_root(&chezmoi, Some(data), None, offline))
 }
 
 fn load_fast_chezmoi_bootstrap(home: &Path) -> (ChezmoiCheck, Option<ChezmoiData>) {
@@ -2953,12 +2979,13 @@ mod tests {
         let with_both = super::format_expected_manifest_with_digests(
             &desired,
             Some("aaa111"),
-            Some("bbb222"),
+            Some("bbb222"), true,
         );
         assert_eq!(
             with_both,
             concat!(
                 "# Managed by dotfiles (chezmoi system/)\n",
+                "# system-roots: public,private\n",
                 "# logind-sha256: aaa111\n",
                 "# initramfs-sha256: bbb222\n",
                 "/etc/initramfs-tools/conf.d/resume\n",
@@ -2975,22 +3002,23 @@ mod tests {
         let empty_digests = super::format_expected_manifest_with_digests(
             &["/etc/foo".to_string()],
             Some(""),
-            Some(""),
+            Some(""), false,
         );
         assert_eq!(
             empty_digests,
-            "# Managed by dotfiles (chezmoi system/)\n/etc/foo\n"
+            "# Managed by dotfiles (chezmoi system/)\n# system-roots: public\n/etc/foo\n"
         );
 
         let initramfs_only = super::format_expected_manifest_with_digests(
             &["/etc/modprobe.d/nvidia-pm.conf".to_string()],
             None,
-            Some("ccc333"),
+            Some("ccc333"), false,
         );
         assert_eq!(
             initramfs_only,
             concat!(
                 "# Managed by dotfiles (chezmoi system/)\n",
+                "# system-roots: public\n",
                 "# initramfs-sha256: ccc333\n",
                 "/etc/modprobe.d/nvidia-pm.conf\n",
             )
@@ -3124,7 +3152,7 @@ mod tests {
             &src_root.join("system/laptop"),
             &src_root.join("system/laptop"),
             &mut walked,
-        );
+        ).unwrap();
         let keys: Vec<&String> = walked.keys().collect();
         assert_eq!(keys, vec!["/etc/modprobe.d/nvidia-pm.conf"]);
 
@@ -3140,7 +3168,7 @@ mod tests {
         let manifest = super::format_expected_manifest_with_digests(
             &["/etc/modprobe.d/nvidia-pm.conf".to_string()],
             None,
-            Some(&expected_sha),
+            Some(&expected_sha), false,
         );
         fs::write(&manifest_path, manifest).unwrap();
         fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o644)).unwrap();
@@ -3161,13 +3189,37 @@ mod tests {
             drifted: vec![],
             nested_chezmoidata: vec![],
         };
-        let res = super::check_system_with_root(&chezmoi, Some(&data), Some(&fake_root));
+        let res = super::check_system_with_root(&chezmoi, Some(&data), Some(&fake_root), false);
         assert_eq!(res.status, "ok", "{res:?}");
         assert_eq!(res.managed_files, 1);
         assert!(res.drifted_files.is_empty());
         assert!(!res.manifest_needs_update);
         assert!(!res.needs_initramfs);
 
+        let private = fake_root.join("private/system");
+        let plan = || super::check_system_with_root(&chezmoi, Some(&data), Some(&fake_root), false);
+        for path in ["bundles/core", "bundles/laptop", "machines/laptop"] {
+            let file = private.join(path).join(real_rel);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, path).unwrap();
+            let merged = super::system_sources(&chezmoi, Some(&private)).unwrap();
+            assert_eq!(merged["/etc/modprobe.d/nvidia-pm.conf"].0, file);
+        }
+        let manifest = super::format_expected_manifest_with_digests(&["/etc/modprobe.d/nvidia-pm.conf".into()], None, None, true);
+        fs::write(&manifest_path, manifest).unwrap();
+        assert!(!plan().skipped);
+        let assert_frozen = || {
+            let res = plan();
+            assert!(res.skipped && !res.has_pending_changes() && res.prune_files.is_empty());
+            assert_eq!(res.status, "warn");
+            assert_eq!(res.skip_reason.as_deref(), Some("frozen (private overlay system/ unavailable)"));
+        };
+        fs::set_permissions(private.join("bundles/core").join(real_rel), fs::Permissions::from_mode(0o000)).unwrap();
+        assert_frozen();
+        fs::rename(&private, fake_root.join("offline")).unwrap();
+        assert_frozen();
+        fs::remove_dir(fake_root.join("private")).unwrap();
+        assert_frozen();
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -3239,11 +3291,11 @@ mod tests {
         let clean_manifest = super::format_expected_manifest_with_digests(
             &desired,
             None,
-            Some(&expected_sha),
+            Some(&expected_sha), false,
         );
         fs::write(&manifest_path, &clean_manifest).unwrap();
         fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o644)).unwrap();
-        let ok_res = super::check_system_with_root(&chezmoi, Some(&data), Some(&fake_root));
+        let ok_res = super::check_system_with_root(&chezmoi, Some(&data), Some(&fake_root), false);
         assert_eq!(ok_res.status, "ok", "{ok_res:?}");
         assert!(ok_res.drifted_files.is_empty());
         assert!(ok_res.prune_files.is_empty());
@@ -3253,9 +3305,9 @@ mod tests {
 
         // 2. Pending marker (`# initramfs-sha256: pending`) while files match -> pending initramfs reported.
         let pending_manifest =
-            super::format_expected_manifest_with_digests(&desired, None, Some("pending"));
+            super::format_expected_manifest_with_digests(&desired, None, Some("pending"), false);
         fs::write(&manifest_path, &pending_manifest).unwrap();
-        let pending_res = super::check_system_with_root(&chezmoi, Some(&data), Some(&fake_root));
+        let pending_res = super::check_system_with_root(&chezmoi, Some(&data), Some(&fake_root), false);
         assert_eq!(pending_res.status, "warn", "{pending_res:?}");
         assert!(pending_res.drifted_files.is_empty());
         assert!(pending_res.prune_files.is_empty());
@@ -3273,9 +3325,9 @@ mod tests {
 
         // 3. Stale hash while files match -> pending initramfs reported.
         let stale_manifest =
-            super::format_expected_manifest_with_digests(&desired, None, Some("deadbeef"));
+            super::format_expected_manifest_with_digests(&desired, None, Some("deadbeef"), false);
         fs::write(&manifest_path, &stale_manifest).unwrap();
-        let stale_res = super::check_system_with_root(&chezmoi, Some(&data), Some(&fake_root));
+        let stale_res = super::check_system_with_root(&chezmoi, Some(&data), Some(&fake_root), false);
         assert_eq!(stale_res.status, "warn", "{stale_res:?}");
         assert!(stale_res.drifted_files.is_empty());
         assert!(stale_res.needs_initramfs);

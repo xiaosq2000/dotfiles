@@ -222,8 +222,10 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
                 .as_deref()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home_dir().join(".local/share/chezmoi"));
-            let cfg_src = source_root.join(".chezmoidata/vpns.toml");
-            app.pending_action = Some(edit_config(cfg_src));
+            match crate::overlay::edit_path(&source_root, ".chezmoidata/vpns.toml") {
+                Ok(path) => app.pending_action = Some(edit_config(path)),
+                Err(err) => app.status_msg = Some(format!("VPN edit rejected: {err}")),
+            }
         }
         (_, Sync | Pair) => {
             let args = if key == Sync {
@@ -328,7 +330,7 @@ pub fn dispatch_provider(
                 .as_deref()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home_dir().join(".local/share/chezmoi"));
-            match hardware_providers::resolve_edit_path(&source_root, &rel) {
+            match crate::overlay::edit_path(&source_root, &rel) {
                 Ok(resolved) => app.pending_action = Some(edit_config(resolved)),
                 Err(err) => {
                     app.status_msg = Some(if app.mask_ips {

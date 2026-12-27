@@ -132,7 +132,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         context = json.loads(entries[".config/dotfiles/context.json"]["contents"])
         assert context["schema_version"] == 1 and context["machine"] == machine
         fields = {
-            "description", "bundles", "hardware_providers", "sudo", "manageSystem", "pixi", "docs",
+            "description", "trust", "bundles", "hardware_providers", "sudo", "manageSystem", "pixi", "docs",
             "extra_packages", "exclude_packages", "extra_mise", "exclude_mise", "extra_downloads", "exclude_downloads",
         }
         assert context["machines"] == {machine: {k: v for k, v in machines[machine].items() if k in fields}}
@@ -149,7 +149,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         assert policy == effective_policy(ROOT)
         assert {".secrets", ".config/rbw", ".local/share/dotfiles/vpn",
                 ".local/share/um-vpn", ".local/share/dotfiles/wg", ".local/share/dotfiles/alma",
-                ".config/dotfiles/alma"} <= set(policy["secrets"]["masked_dirs"])
+                ".config/dotfiles/alma", ".local/state/dotfiles/overlay"} <= set(policy["secrets"]["masked_dirs"])
         assert ".config/chezmoi/key.txt" in policy["secrets"]["masked_files"]
         assert 23001 in policy["jail"]["blocked_tcp_ports"]
         assert ".local/share/sbc" in policy["jail"]["home_ro_dirs"]
@@ -158,6 +158,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         assert entries[".config/dotfiles/mosh-pixi-hosts"]["contents"].split() == ["sicc"]
         assert fleet["wireguard"]["connection_name"] == "IMRL Mesh"
         assert rec_cfg["digests"]["vpns_config"] == hashlib.sha256((ROOT / ".chezmoidata/vpns.toml").read_bytes()).hexdigest()
+        assert rec_cfg["schema_version"] == 1 and not rec_cfg["overlay_attached"]
+        assert rec_cfg["trust"] == ("personal" if "vault" in rec_cfg["bundles"] else "shared" if "secrets" in rec_cfg["bundles"] else "public")
         assert rec_cfg["machine"] == machine, f"reconcile.json machine mismatch on {machine}"
         downloads = json.loads(entries[".config/dotfiles/downloads.json"]["contents"])
         assert all("tags" not in spec for spec in downloads["resources"].values())
@@ -301,6 +303,8 @@ detachedEnvironments = "/old"
 repodataDir = "/index"
 [secrets]
 ageIdentity = ".config/chezmoi/other.key"
+[secrets.personal]
+ageIdentity = ".config/custom/personal.key"
 [agents.overlays.personal]
 instructions = "Personal {{ .theme }}"
 [agents.overlays.personal.pi]
@@ -334,7 +338,13 @@ cacheDir = "/other"
         base_agents + b"\nFirst\n\nPersonal {{ .theme }}\n\nLast\n\nLiteral {{ .machine }}\n"
     )
     rec = json.loads(render("private_dot_config/dotfiles/reconcile.json.tmpl"))
+    assert rec["schema_version"] == 2 and rec["overlay_attached"]
+    masked = json.loads(render("private_dot_config/dotfiles/policy.json.tmpl"))["secrets"]["masked_files"]
+    assert masked.count(".config/chezmoi/other.key") == masked.count(".config/custom/personal.key") == 1
     assert rec["digests"]["vpns_config"] == hashlib.sha256(vpn.read_bytes()).hexdigest()
+    vpn.rename(private / "offline")
+    frozen = json.loads(render("private_dot_config/dotfiles/reconcile.json.tmpl"))
+    assert frozen["digests"]["vpns_config"] == rec["digests"]["vpns_config"]
     assert "uv" in rec["selection"]["mise"] and "herdr" in rec["selection"]["mise"]
     assert rec["pixi"] == {"cacheDir": "", "detachedEnvironments": "/envs", "repodataDir": "/index"}
     policy = json.loads(render("private_dot_config/dotfiles/policy.json.tmpl"))

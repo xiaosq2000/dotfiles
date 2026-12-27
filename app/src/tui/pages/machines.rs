@@ -1,3 +1,4 @@
+use crate::overlay::{self, Tier};
 use crate::tui::app::{App, ClickTarget, MachineListEntry, PauseMode, PendingAction};
 use crate::tui::docs::{MachineDocAvailability, MachineDocPage, render_markdown_lines};
 use crate::tui::theme::TuiTheme;
@@ -328,10 +329,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 }
                 doc_lines.push(Line::raw(""));
                 doc_lines.push(Line::from(Span::styled(
-                    format!(
-                        "Source: ~/{}  (edit with `e`, then `chezmoi re-add`)",
-                        active_page.rel_path
-                    ),
+                    if app.snapshot.data.as_ref().is_some_and(|d| d.overlay.attached) {
+                        format!("Source: ~/{}  (dotfiles overlay edit --tier {})", active_page.rel_path, Tier::for_doc(&active_page.rel_path).name())
+                    } else {
+                        format!("Source: ~/{}  (edit with `e`, then `chezmoi re-add`)", active_page.rel_path)
+                    },
                     Style::default().fg(p.fg_muted),
                 )));
             }
@@ -441,6 +443,20 @@ fn edit_machine_doc_in_tui(app: &mut App) {
         app.status_msg = Some("No local skill doc available to edit for this machine.".to_string());
         return;
     };
+    let tier = Tier::for_doc(&page.rel_path);
+    match overlay::writable(tier) {
+        Err(err) => { app.status_msg = Some(err.to_string()); return; }
+        Ok(Some(_)) => {
+            app.pending_action = Some(PendingAction::RunCommand {
+                label: format!("dotfiles overlay edit --tier {} --apply ~/{}", tier.name(), page.rel_path),
+                prog: crate::tui::current_dotfiles_exe(),
+                args: vec!["overlay".into(), "edit".into(), "--tier".into(), tier.name().into(), "--apply".into(), page.abs_path.display().to_string()],
+                pause: PauseMode::Never,
+            });
+            return;
+        }
+        Ok(None) => {}
+    }
     let editor = env::var("EDITOR")
         .ok()
         .filter(|v| !v.trim().is_empty())

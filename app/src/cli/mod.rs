@@ -34,6 +34,12 @@ enum Commands {
         json: bool,
     },
 
+    /// Manage private chezmoi sources
+    Overlay {
+        #[command(subcommand)]
+        action: Option<OverlayAction>,
+    },
+
     /// Describe this machine or list known machines
     Machine {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -150,6 +156,31 @@ enum Commands {
     #[command(name = "__complete", hide = true)]
     InternalComplete {
         kind: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum OverlayAction {
+    /// Show attachment, trust, and key availability.
+    Status { #[arg(long)] json: bool },
+    /// Clone or register the private checkout.
+    Attach { source: String },
+    /// Edit targets in a private tier.
+    Edit {
+        #[arg(long)] tier: crate::overlay::Tier,
+        #[arg(long)] apply: bool,
+        #[arg(required = true)] targets: Vec<String>,
+    },
+    /// Add or re-add individual files, encrypted by default.
+    Add {
+        #[arg(long)] tier: crate::overlay::Tier,
+        #[arg(long)] plain: bool,
+        #[arg(required = true)] targets: Vec<String>,
+    },
+    /// Inspect or forget private targets with chezmoi.
+    Chezmoi {
+        #[arg(long, default_value = "shared")] tier: crate::overlay::Tier,
+        #[arg(last = true, required = true)] args: Vec<String>,
     },
 }
 
@@ -412,6 +443,7 @@ _dotfiles_dynamic_reconcile() {
     )
     domains=(
         'secrets:Bitwarden age identity bootstrap'
+        'overlay:Private chezmoi sources'
         'toolchain:pixi, mise, sheldon, and dotfiles-fetch'
         'skills:zotero-cli skill sync and shared ~/.agents/skills symlinks'
         'integrations:pnpm, herdr, source repo, and Zotero profile'
@@ -514,6 +546,7 @@ pub fn run() -> anyhow::Result<i32> {
             AgentAction::Jail { action } => commands::cmd_agent_jail(action),
             AgentAction::Status { json } => commands::cmd_agent_status(json),
         },
+        Some(Commands::Overlay { action }) => crate::overlay::run(action.unwrap_or(OverlayAction::Status { json: false })),
         Some(Commands::Hardware { action }) => hardware::cmd_host(action),
         Some(Commands::Network { action }) => network::cmd_network(action),
         Some(Commands::Herdr { action }) => herdr::cmd_herdr(action),

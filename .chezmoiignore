@@ -48,6 +48,7 @@ tests
 .config/dotfiles/local.toml
 .local/share/dotfiles/personal
 .local/share/dotfiles-private
+.local/state/dotfiles/overlay
 
 # ssh private keys, for the same reason. chezmoi does not manage them, and a
 # stray `chezmoi add ~/.ssh` must not start. With this entry chezmoi refuses the
@@ -121,7 +122,9 @@ tests
 {{     end -}}
 {{   end -}}
 {{ end -}}
-{{ if not $ageReady -}}
+{{ $trust := includeTemplate "effective-trust" $m -}}
+{{ $overlayShared := get (get . "overlay" | default dict) "shared" | default false -}}
+{{ if or (not $ageReady) (eq $trust "public") $overlayShared -}}
 # Encrypted targets stay ignored unless this host selects the `secrets` bundle,
 # declares a non-empty ageRecipient, and has a non-empty regular age key file.
 #

@@ -48,6 +48,8 @@ pub struct ChezmoiData {
     pub vpns: BTreeMap<String, VpnProfileSpec>,
     #[serde(default)]
     pub secrets: SecretsConfig,
+    #[serde(default)]
+    pub overlay: OverlayData,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -115,27 +117,104 @@ pub struct VpnProfileSpec {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct OverlayData {
+    #[serde(default)]
+    pub attached: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct SecretsConfig {
-    #[serde(rename = "ageRecipient", default)]
+    #[serde(flatten)]
+    pub shared: AgeKeyConfig,
+    #[serde(default, deserialize_with = "personal_key", skip_serializing_if = "Option::is_none")]
+    pub personal: Option<AgeKeyConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AgeKeyConfig {
     pub age_recipient: String,
-    #[serde(rename = "ageIdentity", default = "default_age_identity")]
     pub age_identity: String,
-    #[serde(rename = "bitwardenItem", default = "default_bitwarden_item")]
     pub bitwarden_item: String,
-    #[serde(rename = "bitwardenField", default)]
     pub bitwarden_field: String,
 }
 
-fn default_age_identity() -> String {
-    ".config/chezmoi/key.txt".to_string()
+impl Default for AgeKeyConfig {
+    fn default() -> Self {
+        Self {
+            age_identity: ".config/chezmoi/key.txt".into(),
+            bitwarden_item: "chezmoi age identity".into(),
+            age_recipient: String::new(),
+            bitwarden_field: String::new(),
+        }
+    }
 }
 
-fn default_bitwarden_item() -> String {
-    "chezmoi age identity".to_string()
+fn personal_key<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<AgeKeyConfig>, D::Error> {
+    let Some(mut fields) = Option::<serde_json::Map<_, _>>::deserialize(d)? else {
+        return Ok(None);
+    };
+    for (name, default) in [("ageIdentity", ".config/chezmoi/personal.key"), ("bitwardenItem", "chezmoi personal age identity")] {
+        if fields.get(name).is_none_or(|v| v == "") {
+            fields.insert(name.into(), default.into());
+        }
+    }
+    serde_json::from_value(fields.into()).map_err(serde::de::Error::custom)
+}
+
+impl AgeKeyConfig {
+    pub fn identity(&self) -> &str {
+        if self.age_identity.is_empty() { ".config/chezmoi/key.txt" } else { &self.age_identity }
+    }
+}
+
+impl SecretsConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        use std::path::{Component, Path};
+        for key in std::iter::once(&self.shared).chain(&self.personal) {
+            let path = Path::new(key.identity());
+            anyhow::ensure!(!path.is_absolute() && !path.components().any(|c| c == Component::ParentDir),
+                "invalid age identity path");
+        }
+        if let Some(key) = &self.personal {
+            anyhow::ensure!((key.age_recipient.is_empty() || key.age_recipient != self.shared.age_recipient) &&
+                Path::new(key.identity()) != Path::new(self.shared.identity()),
+                "shared and personal require distinct age recipients and identities");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Trust {
+    #[default]
+    Public,
+    Shared,
+    Personal,
+}
+
+impl MachineSpec {
+    pub fn effective_trust(&self) -> anyhow::Result<Trust> {
+        let vault = self.bundles.iter().any(|b| b == "vault");
+        let keys = self.bundles.iter().any(|b| b == "secrets");
+        anyhow::ensure!(!vault || keys, "vault requires secrets");
+        match self.trust {
+            None if vault => Ok(Trust::Personal),
+            None if keys => Ok(Trust::Shared),
+            None => Ok(Trust::Public),
+            Some(Trust::Personal) if vault && keys => Ok(Trust::Personal),
+            Some(Trust::Shared) if !vault && keys => Ok(Trust::Shared),
+            Some(Trust::Public) if !vault => Ok(Trust::Public),
+            _ => anyhow::bail!("machine trust contradicts bundles"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct MachineSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<Trust>,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -500,6 +579,7 @@ pub fn project_domain_state(dom: &ReconcileDomainSummary) -> SetupState {
 pub fn domain_display_name(domain: &str) -> Cow<'_, str> {
     match domain {
         "secrets" => Cow::Borrowed("Secrets"),
+        "overlay" => Cow::Borrowed("Overlay"),
         "system" => Cow::Borrowed("System (/)"),
         "toolchain" => Cow::Borrowed("Tools"),
         "skills" => Cow::Borrowed("Agent skills"),
@@ -517,6 +597,7 @@ pub fn domain_display_name(domain: &str) -> Cow<'_, str> {
 
 pub const DOMAIN_DISPLAY_ORDER: &[&str] = &[
     "secrets",
+    "overlay",
     "system",
     "toolchain",
     "skills",
@@ -759,7 +840,7 @@ pub struct AgentsCheck {
     pub issues: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SystemCheck {
     pub status: String,
     pub skipped: bool,
@@ -812,6 +893,30 @@ pub struct FullSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trust_and_key_defaults_are_independent() {
+        let mut spec = MachineSpec::default();
+        spec.bundles.push("vault".into());
+        assert!(spec.effective_trust().is_err());
+        spec.bundles.clear();
+        assert!(serde_json::from_str::<SecretsConfig>(r#"{"personal":null}"#).unwrap().personal.is_none());
+        for (bundle, expected) in [("", Trust::Public), ("secrets", Trust::Shared), ("vault", Trust::Personal)] {
+            spec.bundles.push(bundle.into());
+            assert_eq!(spec.effective_trust().unwrap(), expected);
+        }
+        spec.trust = Some(Trust::Shared);
+        assert!(spec.effective_trust().is_err());
+        let mut keys: SecretsConfig = serde_json::from_str(r#"{"ageRecipient":"a","personal":{"ageRecipient":"b"}}"#).unwrap();
+        keys.validate().unwrap();
+        assert_eq!(keys.shared.bitwarden_item, "chezmoi age identity");
+        let personal = keys.personal.as_mut().unwrap();
+        assert_eq!(personal.identity(), ".config/chezmoi/personal.key");
+        assert_eq!(personal.bitwarden_item, "chezmoi personal age identity");
+        personal.age_recipient.clear();
+        personal.age_identity = keys.shared.age_identity.clone();
+        assert!(keys.validate().is_err());
+    }
 
     #[test]
     fn effective_selection_matches_template_fixture() {

@@ -9,7 +9,7 @@ import secrets as pysecrets
 import stat
 from pathlib import Path
 
-from .common import DomainOutcome, ReconcileContext, resolve_tool, run_cmd
+from .common import DomainOutcome, ReconcileContext, age_key, resolve_tool, run_cmd
 
 
 def _unsafe_identity_outcome(ctx: ReconcileContext, detail: str) -> DomainOutcome:
@@ -153,15 +153,21 @@ def _unlink_empty_regular(name: str, identity: Path, *, dir_fd: int) -> str | No
 
 
 def reconcile_secrets(ctx: ReconcileContext) -> DomainOutcome:
-    """Fetch age identity via rbw on vault-enabled hosts; fail-open otherwise."""
-    secrets = ctx.config.get("secrets") or {}
-    recipient = str(secrets.get("ageRecipient") or "").strip()
-    identity_rel = str(secrets.get("ageIdentity") or ".config/chezmoi/key.txt").strip()
-    item = str(secrets.get("bitwardenItem") or "chezmoi age identity").strip()
-    field = str(secrets.get("bitwardenField") or "").strip()
+    tiers = {"public": (), "shared": ("shared",), "personal": ("shared", "personal")}[ctx.trust]
+    outcomes = [_ensure_identity(ctx, key, tier) for tier in tiers if (key := age_key(ctx.config, tier))["ageRecipient"]]
+    if not outcomes:
+        return DomainOutcome("secrets", summary="not required on this host", reason="not_selected")
+    result = max(outcomes, key=lambda out: ("ok", "deferred", "error").index(out.status))
+    result.actions = [action for out in outcomes for action in out.actions]
+    result.issues = [issue for out in outcomes for issue in out.issues]
+    return result
 
-    if not recipient or not ctx.has_bundle("secrets"):
-        return DomainOutcome("secrets", status="ok", summary="not required on this host", reason="not_selected")
+
+def _ensure_identity(ctx: ReconcileContext, secrets: dict[str, str], tier: str) -> DomainOutcome:
+    recipient = secrets["ageRecipient"]
+    identity_rel = secrets["ageIdentity"]
+    item = secrets["bitwardenItem"]
+    field = secrets["bitwardenField"]
 
     rel_parts = _parse_relative_identity(identity_rel)
     if rel_parts is None:
@@ -172,11 +178,11 @@ def reconcile_secrets(ctx: ReconcileContext) -> DomainOutcome:
     if err_detail is not None:
         return _unsafe_identity_outcome(ctx, err_detail)
 
-    sync_keyless = ctx.trigger == "sync" and ctx.env.get("DOTFILES_SYNC_KEYLESS") == "1"
+    sync_keyless = tier == "shared" and ctx.trigger == "sync" and ctx.env.get("DOTFILES_SYNC_KEYLESS") == "1"
     if path_state == "present":
         return _present_outcome(sync_keyless=sync_keyless)
 
-    if not ctx.has_bundle("vault"):
+    if ctx.trust != "personal":
         copy_hint = (
             f'Copy ~/{identity_rel} once from a personal vault host: '
             f'key="$(rbw get "{item}")" && printf "%s\\n" "$key" | grep -q "^AGE-SECRET-KEY-" && '

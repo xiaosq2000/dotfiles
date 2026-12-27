@@ -132,6 +132,133 @@ for sub in ("status", "on", "off", "restart", "toggle", "relay", "pair", "unpair
 bad_res = subprocess.run([*CMD, "no-such-cmd"], text=True, capture_output=True, check=False)
 assert bad_res.returncode == 2, bad_res
 
+# Native overlay commands use disposable sources and an ephemeral Age identity.
+with tempfile.TemporaryDirectory(prefix="dotfiles-overlay-") as tmp:
+    home = Path(tmp)
+    _, env = apply_container(home)
+    env.pop("DOTFILES_AGENT_JAIL", None)
+    private = home / ".local/share/dotfiles-private"
+    state = home / ".local/state/dotfiles/overlay/state.json"
+    config = home / ".config/chezmoi/chezmoi.toml"
+    original = config.read_bytes()
+    local = home / ".config/dotfiles/local.toml"
+    local.write_text("local.agent_instructions = 'preview-only-marker'")
+    preview = subprocess.check_output([*CMD, "sync", "--dry-run", "--no-externals"], env=env, text=True)
+    assert "preview-only-marker" in preview and config.read_bytes() == original and not state.exists()
+
+    def overlay(*args, fail=False, **extra):
+        res = subprocess.run([*CMD, "overlay", *args], env={**env, **extra}, capture_output=True, text=True)
+        assert res.returncode == int(fail), (args, res.stdout, res.stderr)
+        return res.stdout
+
+    assert json.loads(overlay("status", "--json"))["state"] == "unattached"
+    bootstrap = [*CMD, "network", "wg", "bootstrap", "--local-only", "--hub", "a", "--responder", "b"]
+    blocked = subprocess.run(bootstrap, env={**env, "DOTFILES_AGENT_JAIL": "1"}, capture_output=True, text=True)
+    assert blocked.returncode and "overlay writes blocked" in blocked.stderr, blocked
+    (private / "data").mkdir(parents=True)
+    key = config.with_name("key.txt")
+    subprocess.run(["chezmoi", "age-keygen", "-o", key], env=env, capture_output=True, check=True)
+    key.chmod(0o600)
+    recipient = next(line.split()[-1] for line in key.read_text().splitlines() if line.startswith("# public key:"))
+    (private / "data/site.toml").write_text(
+        "machines.container.bundles = ['secrets']\nmachines.container.trust = 'shared'\n"
+        f"secrets.ageRecipient = '{recipient}'\n")
+    overlay("attach", private, fail=True, DOTFILES_AGENT_JAIL="1")
+    assert not state.exists()
+    overlay("attach", private)
+    assert state.stat().st_mode & 0o777 == 0o600 and private.stat().st_mode & 0o777 == 0o700
+    assert json.loads(state.read_text()) == {"schema_version": 1, "attached": True}
+    assert "preview-only-marker" in config.read_text() and "preview-only-marker" not in (home / ".agents/AGENTS.md").read_text()
+    assert not (private / "shared").exists()
+    ssh = home / ".ssh/config"
+    ssh.parent.mkdir(mode=0o700, exist_ok=True)
+    ssh.write_text("# shared")
+    ssh.chmod(0o600)
+    overlay("add", "--tier", "shared", ssh)
+    assert json.loads(subprocess.check_output(["chezmoi", "data"], env=env))["overlay"]["shared"]
+    assert overlay("chezmoi", "--", "cat", ssh) == "# shared"
+    status = json.loads(overlay("status", "--json"))
+    assert status["state"] == "available" and status["trust"] == "shared"
+    assert all(status["tiers"]["shared"].values()) and not status["tiers"]["personal"]["selected"]
+    overlay("attach", home, fail=True)
+    for command in ("add", "update", "apply", "init", "edit", "git", "purge"):
+        overlay("chezmoi", "--", command, fail=True)
+    for flag in ("-S", "-cfile", "-W", "-f", "-vWother", "--force", "--destination=other",
+                 "--persistent-state", "--config", "--override-data={}", "--working-tree=other"):
+        overlay("chezmoi", "--", "managed", flag, fail=True)
+    assert ".ssh/config" in overlay("chezmoi", "--", "managed", "-ifiles")
+    overlay("edit", "--tier", "personal", home / ".doc", fail=True)
+    for path in (key, config, local, home / ".ssh/id_test", home / ".local/share/dotfiles/personal/demo", home / ".bashrc"):
+        overlay("add", "--tier", "shared", path, fail=True)
+    target = home / ".example"
+    for value in ("first", "second"):
+        target.write_text(value)
+        target.chmod(0o664)
+        overlay("add", "--tier", "shared", target)
+        source = Path(overlay("chezmoi", "--", "source-path", target).strip())
+        assert source.is_relative_to(private / "shared") and source.read_bytes().startswith(b"-----BEGIN AGE")
+        assert overlay("chezmoi", "--", "cat", target) == value
+    overlay("edit", "--tier", "shared", "--apply", target, EDITOR="true")
+    plain = home / ".plain"
+    plain.write_text("plain")
+    overlay("add", "--tier", "shared", "--plain", plain)
+    assert (private / "shared/dot_plain").read_text() == "plain"
+    overlay("add", "--tier", "shared", plain, fail=True)
+    personal = config.with_name("personal.key")
+    personal.write_text("unauthorized")
+    personal.chmod(0o600)
+    diag = subprocess.run([*CMD, "doctor", "--json"], env=env, capture_output=True)
+    assert json.loads(diag.stdout)["checks"]["secrets"]["status"] == "error"
+    personal.unlink()
+    dry = [*CMD, "sync", "--dry-run", "--no-externals"]
+    # The fixture normally keeps public scriptState outside the config directory.
+    db = config.with_name("chezmoistate.boltdb")
+    (home / "state.boltdb").replace(db)
+    subprocess.run(["chezmoi", "--no-tty", "apply", "--exclude=externals"], check=True,
+                   env={**env, "DOTFILES_SYNC_MANAGED": "1"})
+    overlay_db = state.with_name("shared.boltdb")
+    assert target.stat().st_mode & 0o777 == 0o664
+    before_dbs = db.read_bytes(), overlay_db.read_bytes()
+    (private / "shared/dot_plain").write_text("updated-overlay")
+    preview = subprocess.check_output(dry, env=env, text=True, umask=0o002)
+    assert "+updated-overlay" in preview and plain.read_text() == "plain", preview
+    assert (db.read_bytes(), overlay_db.read_bytes()) == before_dbs
+    subprocess.run(["git", "init", "-q", private], env=env, check=True)
+    dirty = subprocess.run([*dry, "--update"], env=env, text=True, capture_output=True, check=True)
+    assert "dotfiles-private has uncommitted" in dirty.stderr and "+updated-overlay" in dirty.stdout
+    subprocess.run([ROOT / "app/runtime/dotfiles-reconcile", "--domain", "overlay"], env=env, check=True)
+    assert plain.read_text() == "updated-overlay" and target.stat().st_mode & 0o777 == 0o644
+    preview = subprocess.check_output(dry, env=env, text=True)
+    assert not any(s in preview for s in ("run_onchange_", "10-reconcile.sh", "00-masked-dirs.sh", "+updated-overlay")), preview
+
+    jailed = json.loads(overlay("status", "--json", DOTFILES_AGENT_JAIL="1", PATH="/nonexistent"))
+    assert jailed["machine"] == "container" and jailed["trust"] == "shared", jailed
+    before = config.read_bytes()
+    private.rename(home / "offline")
+    assert json.loads(overlay("status", "--json"))["state"] == "offline"
+    overlay("add", "--tier", "shared", target, fail=True)
+    blocked = subprocess.run(bootstrap, env=env, capture_output=True, text=True)
+    assert blocked.returncode and "overlay unavailable" in blocked.stderr and not (home / ".local/share/dotfiles/wg/private.key").exists(), blocked
+    subprocess.run([*CMD, "sync", "--dry-run", "--no-externals"], env=env, capture_output=True, check=True)
+    assert config.read_bytes() == before
+    state.unlink()
+    context = home / ".config/dotfiles/context.json"
+    assert json.loads(context.read_text())["overlay"]["attached"]
+    assert json.loads(overlay("status", "--json", DOTFILES_AGENT_JAIL="1"))["state"] == "offline"
+    context.rename(home / "saved-context")
+    assert json.loads(overlay("status", "--json"))["state"] == "offline"
+    (home / "saved-context").rename(context)
+    subprocess.run(dry, env=env, capture_output=True, check=True)
+    assert config.read_bytes() == before
+    state.write_text("bad")
+    state.chmod(0o600)
+    diag = subprocess.run([*CMD, "doctor", "--json"], env=env, capture_output=True)
+    secrets = json.loads(diag.stdout)["checks"]["secrets"]
+    assert secrets["status"] == "error" and any("state.json" in issue for issue in secrets["issues"]), secrets
+    state.chmod(0o644)
+    assert json.loads(overlay("status", "--json", fail=True))["state"] == "error"
+    assert subprocess.run([*CMD, "sync", "--dry-run"], env=env, capture_output=True).returncode == 1
+
 # 3. Run `dotfiles doctor --json` inside a disposable applied container home.
 with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     home = Path(tmp)
@@ -923,7 +1050,7 @@ exit 0
     campus_context = {**json.loads(original_context), "machine": "demo", "machines": {"demo": {}}}
     campus_fleet = {
         "machine": "demo", "schema_version": 1, "wireguard": {},
-        "machines": {"demo": {"vpns": ["campus"]}},
+        "machines": {"demo": {"vpns": ["campus"], "trust": "shared", "bundles": ["secrets"]}},
         "vpns": {"campus": {"provider": "ivanti-nc", "portal": "https://vpn.example.edu"}},
     }
     (campus_config / "dotfiles/context.json").write_text(json.dumps(campus_context))
@@ -933,6 +1060,12 @@ exit 0
     campus_env = {**vpn_env, "XDG_CONFIG_HOME": str(campus_config)}
     vpn_rep = json.loads(subprocess.check_output([*vpn_status, "--json"], env=campus_env))
     assert vpn_rep["entries"][0]["id"] == "campus" and vpn_rep["entries"][0]["state"] == "off", vpn_rep
+
+    (vpn_stub_dir / "rbw").write_text('#!/bin/sh\ntouch "$HOME/rbw-called"\n')
+    (vpn_stub_dir / "rbw").chmod(0o755)
+    denied = subprocess.run([*CMD, "network", "vpn", "remember", "campus", "--rbw", "item"],
+                            env=campus_env, capture_output=True, text=True)
+    assert denied.returncode and "personal trust" in denied.stderr and not (home / "rbw-called").exists(), denied
 
     # `dotfiles sync --dry-run --no-externals` succeeds cleanly without prompting.
     sync_help = subprocess.run([*CMD, "sync", "--help"], env=test_env, text=True, capture_output=True, check=True)
@@ -992,6 +1125,7 @@ exit 0
     stub_chezmoi = update_stub_dir / "chezmoi"
     stub_chezmoi.write_text(
         f'#!/bin/sh\n'
+        'if [ "$1" = "--config" ]; then shift 2; fi\n'
         f'if [ "$1" = "data" ]; then\n'
         f'  exec "{chezmoi_shim}" "$@"\n'
         f'fi\n'
@@ -1022,9 +1156,8 @@ exit 0
     assert "sync --update (dry-run)" in update_dry.stdout, update_dry.stdout
     assert update_dry.stdout == sync_update_dry.stdout, (update_dry.stdout, sync_update_dry.stdout)
     assert chezmoi_log.read_text(encoding="utf-8").splitlines() == [
-        "update --init --dry-run --verbose --exclude externals",
-        "update --init --dry-run --verbose --exclude externals",
-    ], chezmoi_log.read_text(encoding="utf-8")
+        "--no-tty init --promptDefaults", "apply --dry-run --verbose --exclude externals",
+    ] * 2, chezmoi_log.read_text(encoding="utf-8")
 
     # Live `dotfiles sync --no-sudo --no-initramfs --no-externals`:
     # - Single-owner pre-apply key fetch on a vault host (`workstation`) delegates to
@@ -1044,9 +1177,12 @@ exit 0
     sync_cfg.parent.mkdir(parents=True, exist_ok=True)
     sync_cfg.write_text('[data]\nmachine = "workstation"\ntheme = "rose-pine"\n', encoding="utf-8")
 
+    sync_cfg.chmod(0o600)
     sync_cz = sync_env_stubs / "chezmoi"
     sync_cz_script = (
         f'#!/bin/sh\n'
+        'if [ "$1" = "--config" ]; then shift 2; fi\n'
+        'if [ "$1" = "--no-tty" ]; then exit 0; fi\n'
         f'if [ "$1" = "data" ] || [ "$1" = "execute-template" ]; then\n'
         f'  exec "{real_chezmoi}" --source "{ROOT}" --destination "{sync_env_home}" --config "{sync_cfg}" --persistent-state "{sync_env_home}/state.boltdb" "$@"\n'
         f'fi\n'
@@ -1126,6 +1262,38 @@ exit 0
         "chezmoi:verify --exclude externals:skip_sys=:skip_init=:key=1",
         "reconcile:--trigger sync --no-sudo --no-initramfs --no-externals:keyless=",
     ]
+
+    # A manually placed checkout gets recorded. Neither a dirty tree nor a failed
+    # pull may re-init from stale data, prompt, or claim convergence.
+    checkout = sync_env_home / ".local/share/dotfiles-private"
+    (checkout / ".git").mkdir(parents=True)
+    git_stub = sync_env_stubs / "git"
+    git_stub.write_text(
+        '#!/bin/sh\ncase "$2" in */dotfiles-private) ;; *) exit 1;; esac\n'
+        'case "$3" in status) [ "$MODE" != dirty ] || echo dirty;;\n'
+        f'pull) echo "pull:$4:$GIT_TERMINAL_PROMPT" >> "{sync_log}"; [ "$MODE" = clean ];; esac\n')
+    git_stub.chmod(0o755)
+    sync_cz.write_text(sync_cz_script.replace('then exit 0;', f'then echo init >> "{sync_log}"; exit 0;'))
+    fake_sync_rec.write_text(fake_sync_rec_script.replace('else\n', f'else\n  echo offline:$DOTFILES_OVERLAY_OFFLINE >> "{sync_log}"\n'))
+    for mode in ("clean", "dirty", "failed"):
+        sync_log.write_text("")
+        result = subprocess.run([*sync_cmd, "--update"], env={**sync_age_env, "MODE": mode}, check=True, capture_output=True, text=True)
+        trace = sync_log.read_text()
+        assert trace.startswith("chezmoi:update --apply=false --init=false"), trace
+        assert ("pull:--ff-only:0" in trace) == (mode != "dirty"), trace
+        if mode == "clean":
+            assert trace.index("pull:") < trace.index("\ninit\n") < trace.index("chezmoi:apply"), trace
+            assert trace.count("chezmoi:verify") == 2, trace
+        else:
+            assert "\ninit\n" not in trace and "offline:1" in trace, trace
+            assert "Pending" in result.stdout and "converged" not in result.stdout + result.stderr
+    marker = sync_env_home / ".local/state/dotfiles/overlay/state.json"
+    assert json.loads(marker.read_text())["attached"]
+    marker.unlink()
+    checkout.rename(sync_env_home / "aside")
+    git_stub.unlink()
+    sync_cz.write_text(sync_cz_script)
+    fake_sync_rec.write_text(fake_sync_rec_script)
 
     # 2) Locked vault: pre-apply leaves key.txt absent; single pass fail-open forwards DOTFILES_SYNC_KEYLESS=1.
     sync_key.unlink()
