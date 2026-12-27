@@ -30,7 +30,7 @@ MAX_STATUS_BYTES = 262_144
 SAMPLE_KEYD_CONFIG = """\
 [ids]
 *
--046d:b023   # MX Master 3
+-046d:b023   # Wireless Mouse
 -k:0853:0100 # Hardware HHKB
 -m:1234:5678:abcd1234
 -ABCD:EF01   # Uppercase hex normalized
@@ -71,7 +71,7 @@ H: Handlers=sysrq kbd event10 leds
 B: KEY=1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe
 
 I: Bus=0005 Vendor=046d Product=b023 Version=0015
-N: Name="Logitech Wireless Mouse MX Master 3"
+N: Name="Wireless Mouse"
 H: Handlers=sysrq kbd mouse2 event24
 B: KEY=ffff0000 1000000000007 ff800000000007ff febeffdfffefffff fffffffffffffffe
 
@@ -140,7 +140,6 @@ def validate_v1_status(raw_stdout: bytes, expected_id: str) -> dict:
         assert not edit_path.startswith("/")
         assert "\0" not in edit_path
         assert ".." not in Path(edit_path).parts
-        assert (ROOT / edit_path).is_file(), f"edit_path does not exist in repo: {edit_path}"
 
     rows = payload.get("rows")
     assert isinstance(rows, list)

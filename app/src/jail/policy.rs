@@ -78,7 +78,7 @@ pub fn default_policy() -> PolicyFile {
                 ".local/bin",
                 ".local/libexec/dotfiles",
                 ".local/texlive",
-                ".local/share/sbc",
+
                 ".local/share/sheldon",
                 ".local/share/pnpm",
                 ".local/share/uv/python",
@@ -186,6 +186,13 @@ fn validate_path(raw: &str, absolute: bool) -> Result<()> {
     );
     Ok(())
 }
+
+const HOST_EXEC_PATHS: [&str; 4] = [
+    ".config/dotfiles/hooks",
+    ".config/dotfiles/shell.d",
+    ".zshrc.local",
+    ".bashrc.local",
+];
 
 fn merge_policy(bytes: &[u8]) -> Result<PolicyFile> {
     #[derive(Deserialize)]
@@ -295,6 +302,17 @@ fn merge_policy(bytes: &[u8]) -> Result<PolicyFile> {
             "invalid own_auth_files for {name}"
         );
     }
+    let host_exec = HOST_EXEC_PATHS.map(PathBuf::from);
+    for path in jail.common_rw_dirs.iter().chain(
+        jail.agents
+            .values()
+            .flat_map(|agent| agent.rw_dirs.iter().chain(&agent.rw_files)),
+    ) {
+        ensure!(
+            overlap(Path::new(path), &host_exec).is_none(),
+            "writable policy overlaps host execution path: {path}"
+        );
+    }
     for file in &jail.home_ro_files {
         let path = Path::new(file);
         ensure!(
@@ -399,10 +417,18 @@ pub fn protected_secret_roots(
     roots
 }
 
-pub(super) fn protected_state_roots(home: &Path, env: &BTreeMap<String, String>) -> Vec<PathBuf> {
+pub(super) fn protected_write_roots(home: &Path, env: &BTreeMap<String, String>) -> Vec<PathBuf> {
     let state = super::overrides::overrides_path(home, env);
     let mut roots = Vec::new();
     add_root(&mut roots, state.parent().unwrap().to_owned());
+    for rel in HOST_EXEC_PATHS {
+        add_root(&mut roots, home.join(rel));
+    }
+    if let Some(cfg) = env.get("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+        for rel in ["dotfiles/hooks", "dotfiles/shell.d"] {
+            add_root(&mut roots, Path::new(cfg).join(rel));
+        }
+    }
     roots
 }
 
@@ -423,7 +449,7 @@ pub fn protected_nonwritable_roots(
         add_root(&mut roots, home.join(rel));
     }
     add_root(&mut roots, home.join(&jail.gh_agent_dir));
-    roots.extend(protected_state_roots(home, env));
+    roots.extend(protected_write_roots(home, env));
     roots
 }
 
@@ -490,25 +516,8 @@ mod tests {
             policy: PolicyFile,
         }
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.chezmoidata/policy.toml");
-        let Source { mut policy } =
+        let Source { policy } =
             basic_toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-        // The source puts these standalone Python defaults in an optional overlay.
-        // Keep the exact fallback (including order) even on a thin installation.
-        assert!(policy.jail.blocked_tcp_ports.is_empty());
-        policy.jail.blocked_tcp_ports.push(23001);
-        policy.secrets.masked_dirs.splice(
-            1..1,
-            strings(&[
-                ".local/share/dotfiles/vpn",
-                ".local/share/dotfiles/wg",
-                ".local/share/dotfiles/alma",
-                ".config/dotfiles/alma",
-            ]),
-        );
-        policy
-            .jail
-            .home_ro_dirs
-            .insert(6, ".local/share/sbc".into());
         assert_eq!(default_policy(), policy);
     }
 

@@ -70,7 +70,7 @@ description = "Publish a reviewed release commit and fast-forward origin/main"
 run = "python3 app/release.py"
 
 [tasks."dual-profile"]
-description = "Run the M1 dual-profile check (clean sample, isolated existing profile, and dual-snapshot TUI tests)"
+description = "Check the public profiles and a synthetic private overlay"
 run = """
 set -eu
 if [ "${DOTFILES_USE_EXTERNAL_APP_BIN:-0}" != "1" ] || [ -z "${DOTFILES_APP_BIN:-}" ]; then

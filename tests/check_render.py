@@ -70,11 +70,11 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         },
         "a": {"secrets": {"masked_dirs": [".config/rbw", "first", "first"]}},
     }
-    probe = '{{ $_ := set .policy "overlays" (merge .policy.overlays (fromJson `' + json.dumps(overlay) + '`)) }}'
+    probe = '{{ $_ := set .policy "overlays" (fromJson `' + json.dumps(overlay) + '`) }}'
     probe += (ROOT / "private_dot_config/dotfiles/policy.json.tmpl").read_text()
     merged = json.loads(subprocess.check_output(command + ["execute-template", probe], env=environment))
     masks = merged["secrets"]["masked_dirs"]
-    assert masks.index("first") < masks.index(".config/dotfiles/alma") < masks.index("last")
+    assert masks.index(".config/dotfiles/alma") < masks.index("first") < masks.index("last")
     assert len(masks) == len(set(masks)) and ".secrets" in masks and ".config/rbw" in masks
 
     # An explicit opt-out must not fall back to bundle hardware providers.
@@ -140,7 +140,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         fleet = json.loads(entries[".config/dotfiles/fleet.json"]["contents"])
         assert set(fleet) == {"schema_version", "machine", "machines", "vpns", "wireguard"}
         assert fleet["schema_version"] == 1 and fleet["machine"] == machine
-        assert fleet["machines"] == machines and fleet["vpns"]
+        assert fleet["machines"] == machines and not fleet["vpns"]
         assert context["source_dir"] == str(ROOT) and context["working_tree"]
         assert context["theme"] in themes and context["bundles"]
         assert set(context["secrets"]) == {"ageIdentity"}
@@ -148,15 +148,13 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         policy["jail"].pop("machine_rw_dirs")
         assert policy == effective_policy(ROOT)
         assert {".secrets", ".config/rbw", ".local/share/dotfiles/vpn",
-                ".local/share/um-vpn", ".local/share/dotfiles/wg", ".local/share/dotfiles/alma",
+                ".local/share/dotfiles/wg", ".local/share/dotfiles/alma",
                 ".config/dotfiles/alma", ".local/state/dotfiles/overlay"} <= set(policy["secrets"]["masked_dirs"])
         assert ".config/chezmoi/key.txt" in policy["secrets"]["masked_files"]
         assert 23001 in policy["jail"]["blocked_tcp_ports"]
-        assert ".local/share/sbc" in policy["jail"]["home_ro_dirs"]
         rec_cfg = json.loads(entries[".config/dotfiles/reconcile.json"]["contents"])
-        assert rec_cfg["alma_always_on"] == (machine == "workstation")
-        assert entries[".config/dotfiles/mosh-pixi-hosts"]["contents"].split() == ["sicc"]
-        assert fleet["wireguard"]["connection_name"] == "IMRL Mesh"
+        assert not rec_cfg["alma_always_on"] and not fleet["wireguard"]
+        assert not entries.get(".config/dotfiles/mosh-pixi-hosts", {}).get("contents", "").strip()
         assert rec_cfg["digests"]["vpns_config"] == hashlib.sha256((ROOT / ".chezmoidata/vpns.toml").read_bytes()).hexdigest()
         assert rec_cfg["schema_version"] == 1 and not rec_cfg["overlay_attached"]
         assert rec_cfg["trust"] == ("personal" if "vault" in rec_cfg["bundles"] else "shared" if "secrets" in rec_cfg["bundles"] else "public")
@@ -168,7 +166,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         assert replacements.keys().isdisjoint(downloads["resources"]), machine
         desktop = ".local/share/applications/zotero.desktop"
         legacy = ".local/share/applications/dotfiles-zotero.desktop"
-        if machine in {"workstation", "laptop"}:
+        if machine == "desktop":
             assert {old: new["package"] for old, new in replacements.items()} == {
                 "tex-gyre-pagella": "fonts-texgyre", "source-sans": "fonts-adobe-sourcesans3",
                 "noto-color-emoji": "fonts-noto-color-emoji", "inter": "fonts-inter",
@@ -179,7 +177,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
             groups = rec_cfg["upgrade_catalog"]["groups"]
             assert groups["zotero"]["members"] == ["mise:zotero-mcp-server"]
             assert "plugins" not in groups and len(groups["fonts"]["members"]) == 8
-            assert len(downloads["resources"]) == len(groups["fetch"]["members"]) == 10
+            assert len(downloads["resources"]) == len(groups["fetch"]["members"]) == 9
             assert not {"better-bibtex", "extra-meta", "arxiv-workflow"} & downloads["resources"].keys()
             assert set(rec_cfg["zotero_plugins"]) == {
                 "better-bibtex@iris-advies.com", "extra-meta@dotfiles.local", "arxiv@allanchain.github.com",
@@ -190,6 +188,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         if ".config/mise/config.toml" in entries:
             mise_cfg = tomllib.loads(entries[".config/mise/config.toml"]["contents"])
             tools_tbl = mise_cfg.get("tools", {})
+            assert ("gh" in rec_cfg["selection"]["mise"]) == (machine in {"server", "desktop"}), machine
             if "rust" in tools_tbl:
                 rust = tools_tbl["rust"]
                 assert isinstance(rust, dict) and {"rust-analyzer", "rust-src"} <= set(rust["components"]), machine
@@ -220,7 +219,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
     # Render every theme variant on the fullest machine and check modify_*.tmpl scripts.
     for theme in sorted(themes):
         print(f"Rendering theme={theme}", flush=True)
-        override = json.dumps({"machine": "laptop", "theme": theme})
+        override = json.dumps({"machine": "desktop", "theme": theme})
         subprocess.check_output(
             command + ["--override-data", override,
                        "dump", "--exclude", "externals", "--format", "json"],
@@ -262,6 +261,10 @@ instructions = "Last"
 claude_profile_default = "remote-control"
 [agents.overlays.local.pi]
 enabledModels = ["local"]
+[agents.overlays.local.pi.web_search]
+summaryModel = "local"
+[agents.overlays.local.pi.web_search.pdf]
+enabled = false
 [policy.overlays.local.secrets]
 masked_dirs = [".extra-mask"]
 """)
@@ -272,8 +275,15 @@ masked_dirs = [".extra-mask"]
     def settings(path):
         return json.loads(subprocess.check_output(["sh", "-c", render(path)], env=environment, input=b""))
 
+    web_search = "private_dot_pi/private_agent/web-search.json.tmpl"
+    defaults = json.loads(render(web_search))
+    assert defaults["summaryModel"] == defaults["queryRewriteModel"] == "current"
+    assert defaults["pdf"] == {"enabled": True, "provider": "unpdf"}
+    assert defaults["searchRouting"]["providers"] == defaults["webSearch"]["allowedProviders"] == ["openai", "exa"]
+    assert not any(defaults[key]["enabled"] for key in ("githubClone", "video", "youtube"))
+
     config.unlink()
-    subprocess.run(command + ["init", "--promptString", "machine=generic", "--promptDefaults"], env=environment, check=True)
+    subprocess.run(command + ["init", "--promptString", "machine=minimal", "--promptDefaults"], env=environment, check=True)
     data = tomllib.loads(config.read_text())["data"]
     assert data["local"]["apps"] == {"editor": "demo"}
     assert render("private_dot_agents/AGENTS.md.tmpl") == base_agents + b"\nLast\n\nLiteral {{ .machine }}\n"
@@ -294,24 +304,33 @@ masked_dirs = [".extra-mask"]
     (private / "10-base.toml").write_text("""
 machine = "ignored"
 theme = "ignored"
-[machines.generic]
+[machines.minimal]
 description = "First"
 extra_mise = ["uv"]
-[machines.generic.pixi]
+[machines.minimal.pixi]
 cacheDir = "/cache"
 detachedEnvironments = "/old"
 repodataDir = "/index"
 [secrets]
+ageRecipient = "age1demo"
 ageIdentity = ".config/chezmoi/other.key"
 [secrets.personal]
 ageIdentity = ".config/custom/personal.key"
 [agents.overlays.personal]
 instructions = "Personal {{ .theme }}"
+[agents.pi.web_search]
+queryRewriteModel = "shared"
 [agents.overlays.personal.pi]
 enabledModels = ["personal"]
+[agents.overlays.personal.pi.web_search]
+summaryModel = "personal"
+[agents.overlays.personal.pi.web_search.pdf]
+provider = "custom"
+[agents.overlays.personal.pi.web_search.custom]
+enabled = true
 """)
     (private / "20-extra.toml").write_text("""
-[machines.generic]
+[machines.minimal]
 description = "Second"
 claude_profile = "strict"
 [agents.overlays.a]
@@ -326,12 +345,16 @@ cacheDir = "/other"
     subprocess.run(command + ["init", "--promptDefaults"], env=environment, check=True)
     cfg = tomllib.loads(config.read_text())
     assert cfg["age"]["identity"] == str(home / ".config/chezmoi/other.key")
-    assert cfg["data"]["machine"] == "generic" and cfg["data"]["theme"] == "rose-pine"
+    assert cfg["data"]["machine"] == "minimal" and cfg["data"]["theme"] == "rose-pine"
     assert cfg["data"]["local"]["apps"] == {"editor": "demo"}
     assert "# Currently: Second" in config.read_text()
     merged = json.loads(subprocess.check_output(command + ["data"], env=environment))
-    assert merged["machines"]["generic"]["bundles"] == machines["generic"]["bundles"]
-    assert merged["machines"]["generic"]["description"] == "Second"
+    assert merged["machines"]["minimal"]["bundles"] == machines["minimal"]["bundles"]
+    assert merged["machines"]["minimal"]["description"] == "Second"
+    assert json.loads(render(web_search)) == {
+        **defaults, "summaryModel": "local", "queryRewriteModel": "shared",
+        "pdf": {"enabled": False, "provider": "custom"}, "custom": {"enabled": True},
+    }
     assert settings("private_dot_claude/modify_private_settings.json.tmpl")["env"]["DISABLE_TELEMETRY"] == "1"
     assert settings("private_dot_pi/private_agent/modify_private_settings.json.tmpl")["enabledModels"] == ["local"]
     assert render("private_dot_agents/AGENTS.md.tmpl") == (

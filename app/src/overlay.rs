@@ -255,30 +255,85 @@ pub fn writable(tier: Tier) -> Result<Option<ChezmoiData>> {
 }
 
 pub fn edit_path(public: &Path, rel: &str) -> Result<PathBuf> {
-    let resolve = |root: &Path, path: &str| {
-        crate::hardware_providers::resolve_edit_path(root, path).map_err(anyhow::Error::msg)
-    };
-    if let Some(data) = writable(Tier::Shared)? {
-        let root = repo();
+    let data = writable(Tier::Shared)?;
+    edit_path_in(public, rel, &repo(), data.as_ref())
+}
+
+fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
+    crate::hardware_providers::resolve_edit_path(root, rel).map_err(anyhow::Error::msg)
+}
+
+fn edit_path_in(
+    public: &Path,
+    rel: &str,
+    root: &Path,
+    data: Option<&ChezmoiData>,
+) -> Result<PathBuf> {
+    if let Some(data) = data {
         if rel == ".chezmoidata/vpns.toml" {
             secure_dir(&root.join("data"))?;
-            return resolve(&root, "data/vpns.toml");
+            return resolve(root, "data/vpns.toml");
         }
-        if let ["system", bundle, rest] = rel.splitn(3, '/').collect::<Vec<_>>()[..] {
-            for path in
-                [format!("system/machines/{}/{rest}", data.machine), format!("system/bundles/{bundle}/{rest}")]
-            {
-                let candidate = resolve(&root, &path)?;
-                if candidate.try_exists()? {
-                    return Ok(candidate);
-                }
-            }
+        if let Some((bundle, rest)) = rel.strip_prefix("system/").and_then(|s| s.split_once('/')) {
+            return system_edit_path(public, root, data, bundle, rest);
         }
-    }
-    if rel == ".chezmoidata/vpns.toml" {
-        return Ok(public.join(rel));
     }
     resolve(public, rel)
+}
+
+// Unlike ordinary edit paths, system sources must not traverse even contained symlinks.
+fn system_file(root: &Path, rel: &str) -> Result<bool> {
+    ensure!(crate::hardware_providers::valid_edit_path(rel), "invalid system edit path");
+    let target = root.join(rel);
+    let mut candidate = root.to_owned();
+    for component in Path::new(rel).components() {
+        candidate.push(component);
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(!meta.is_symlink(), "symlink in system edit path: {rel}");
+        if candidate == target {
+            ensure!(meta.is_file(), "not a regular system file: {rel}");
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn system_edit_path(
+    public: &Path,
+    root: &Path,
+    data: &ChezmoiData,
+    bundle: &str,
+    rest: &str,
+) -> Result<PathBuf> {
+    let spec = data.machines.get(&data.machine).context("unknown machine")?;
+    let system = root.join("system");
+    ensure!(
+        !system.is_symlink()
+            && !system.join("bundles").is_symlink()
+            && !system.join("machines").is_symlink(),
+        "symlinked private system directory"
+    );
+    let machine = format!("system/machines/{}/{rest}", data.machine);
+    if system_file(root, &machine)? {
+        return resolve(root, &machine);
+    }
+    for selected in spec.bundles.iter().rev() {
+        let candidate = format!("system/bundles/{selected}/{rest}");
+        if system_file(root, &candidate)? {
+            return resolve(root, &candidate);
+        }
+    }
+    if bundle == data.machine || spec.bundles.iter().any(|b| b == bundle) {
+        let rel = format!("system/{bundle}/{rest}");
+        if system_file(public, &rel)? {
+            return resolve(public, &rel);
+        }
+    }
+    resolve(root, &machine)
 }
 
 fn refresh_config() -> Result<()> {
@@ -449,6 +504,67 @@ pub fn run(action: OverlayAction) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_vpn_edits_reject_escape() {
+        let base = std::env::temp_dir().join(format!("dotfiles-vpn-edit-{}", std::process::id()));
+        let public = base.join("public");
+        fs::create_dir_all(public.join(".chezmoidata")).unwrap();
+        let rel = ".chezmoidata/vpns.toml";
+        fs::write(base.join("outside"), "").unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), public.join(rel)).unwrap();
+        assert!(edit_path_in(&public, rel, &base, None).is_err());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn system_edits_follow_stack_precedence() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("dotfiles-edit-{}", std::process::id()));
+        let root = base.join("private");
+        let public = base.join("public");
+        let data: ChezmoiData = serde_json::from_value(json!({
+            "machine": "host-a",
+            "machines": {"host-a": {"bundles": ["core", "peripherals"]}}
+        })).unwrap();
+        let rest = "etc/keyd/default.conf";
+        let rel = format!("system/core/{rest}");
+        let edit = || edit_path_in(&public, &rel, &root, Some(&data));
+        let machine = root.join("system/machines/host-a").join(rest);
+        let unselected = root.join("system/bundles/desktop").join(rest);
+        fs::create_dir_all(unselected.parent().unwrap()).unwrap();
+        fs::write(&unselected, "").unwrap();
+        fs::create_dir_all(public.join(&rel).parent().unwrap()).unwrap();
+        let other = format!("system/desktop/{rest}");
+        fs::create_dir_all(public.join(&other).parent().unwrap()).unwrap();
+        fs::write(public.join(&other), "").unwrap();
+        assert_eq!(edit_path_in(&public, &other, &root, Some(&data)).unwrap(), machine);
+        assert_eq!(edit().unwrap(), machine);
+        fs::write(public.join(&rel), "").unwrap();
+        assert_eq!(edit().unwrap(), public.join(&rel));
+
+        for layer in ["bundles/core", "bundles/peripherals", "machines/host-a"] {
+            let target = root.join("system").join(layer).join(rest);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&target, "").unwrap();
+            assert_eq!(edit().unwrap(), target);
+        }
+        fs::remove_file(&machine).unwrap();
+        symlink(&unselected, &machine).unwrap();
+        assert!(edit().is_err());
+        fs::remove_file(&machine).unwrap();
+        for layer in ["machines", "bundles"] {
+            let path = root.join("system").join(layer);
+            let saved = root.join(layer);
+            fs::rename(&path, &saved).unwrap();
+            symlink(&saved, &path).unwrap();
+            assert!(edit().is_err());
+            fs::remove_file(&path).unwrap();
+            fs::rename(&saved, &path).unwrap();
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn only_absent_state_and_repo_are_unattached() {

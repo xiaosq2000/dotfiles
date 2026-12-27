@@ -98,7 +98,7 @@ with tempfile.TemporaryDirectory(prefix="herdr-theme-") as temporary:
 
     static_theme = None
     for variant in MAPPING:
-        config.write_text(f'[data]\nmachine = "workstation"\ntheme = "{variant}"\n')
+        config.write_text(f'[data]\nmachine = "desktop"\ntheme = "{variant}"\n')
         target.write_text(FIXTURE)
         subprocess.run(command + ["apply", "--exclude", "scripts", "--force", str(target)], check=True)
         first = target.read_text()
@@ -142,7 +142,7 @@ with tempfile.TemporaryDirectory(prefix="herdr-theme-") as temporary:
             '{ name = "rose-pine", src = "https://github.com/rose-pine/neovim" },',
         ], theme
 
-    script = (ROOT / "private_dot_config/herdr/modify_config.toml").read_text()
+    script = (ROOT / "private_dot_config/herdr/modify_private_config.toml").read_text()
 
     # Exotic valid TOML forms must merge cleanly rather than silently reverting.
     exotic_cases = [
@@ -252,7 +252,7 @@ command = "echo custom-global-up"
     (plugin_src_dir / "herdr-plugin.toml").write_text('name = "herdr-nav"\n', encoding="utf-8")
     herdr_rec_cfg = base / "reconcile-herdr.json"
     herdr_rec_cfg.write_text(
-        json.dumps({"schema_version": 1, "machine": "workstation", "bundles": ["dev"]}),
+        json.dumps({"schema_version": 1, "machine": "desktop", "bundles": ["dev"]}),
         encoding="utf-8",
     )
     subprocess.run(
@@ -293,7 +293,7 @@ command = "echo custom-global-up"
     log = base / "theme.log"
     environment = {"HOME": str(home), "XDG_RUNTIME_DIR": str(base), "PATH": str(stubs),
                    "CHEZMOI_CONFIG_FILE": str(config), "THEME_TEST_LOG": str(log)}
-    seed = '[data]\nmachine = "workstation"\ntheme = "rose-pine"\n'
+    seed = '[data]\nmachine = "desktop"\ntheme = "rose-pine"\n'
     config.write_text(seed)
     root = home / ".config/dotfiles/themes"
     root.parent.mkdir(exist_ok=True)
@@ -476,7 +476,7 @@ printf 'UNWRAPPED:%s\\n' "${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}" >> "$HELPER_LOG"
             "PATH": os.environ["PATH"],
         }
         plug_cfg = base / "plug-chezmoi.toml"
-        plug_cfg.write_text('[data]\nmachine = "workstation"\ntheme = "rose-pine"\n')
+        plug_cfg.write_text('[data]\nmachine = "desktop"\ntheme = "rose-pine"\n')
         plug_cz = ["chezmoi", "--source", str(ROOT), "--destination", str(plug_home),
                    "--config", str(plug_cfg), "--persistent-state", str(base / "plug-state.boltdb")]
         plug_rec_cfg = plug_home / ".config/dotfiles/reconcile.json"
@@ -765,7 +765,7 @@ printf 'UNWRAPPED:%s\\n' "${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}" >> "$HELPER_LOG"
 
             fake_state = base / "herdr-state"
             assert not bridge.herdr_uses_non_default_target(["herdr"], state_home=fake_state)
-            assert bridge.herdr_uses_non_default_target(["herdr", "--remote", "workstation"], state_home=fake_state)
+            assert bridge.herdr_uses_non_default_target(["herdr", "--remote", "desktop"], state_home=fake_state)
             assert bridge.herdr_uses_non_default_target(["herdr", "--session=dev"], state_home=fake_state)
             assert bridge.herdr_uses_non_default_target(["herdr", "session", "attach", "dev"], state_home=fake_state)
 
@@ -782,7 +782,7 @@ printf 'UNWRAPPED:%s\\n' "${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}" >> "$HELPER_LOG"
             # Federated remote machine selected -> never false-exit via local Herdr socket.
             sel_path = fake_state / "herdr/client/endpoint-selection.json"
             sel_path.parent.mkdir(parents=True, exist_ok=True)
-            sel_path.write_text('{"version": 1, "ssh": "workstation"}\n', encoding="utf-8")
+            sel_path.write_text('{"version": 1, "ssh": "desktop"}\n', encoding="utf-8")
             assert not bridge.should_exit_herdr_to_kitty("left", ["herdr"], True, sock_path=sock_path, state_home=fake_state)
             sel_path.write_text('{"version": 1, "ssh": null}\n', encoding="utf-8")
             assert bridge.should_exit_herdr_to_kitty("left", ["herdr"], True, sock_path=sock_path, state_home=fake_state)
@@ -931,7 +931,7 @@ assert(found[5] == "deadbeef1234", found[5])
 assert(found[6] == "100.64.0.2:8080", found[6])
 
 -- OSC 52 is always used inside Herdr even when DISPLAY/WAYLAND_DISPLAY are set
--- and SSH_CONNECTION is nil (e.g. desktop workstation server viewed from laptop
+-- and SSH_CONNECTION is nil (e.g. desktop server viewed from a client
 -- via Herdr multi-machine federation).
 vim.env.SSH_CONNECTION = nil
 vim.env.SSH_TTY = nil

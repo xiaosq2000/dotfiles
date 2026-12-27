@@ -39,10 +39,7 @@ tests
 # this tree: ignoring them does not stop chezmoi loading their template data.
 .worktrees
 
-# The age identity: the one file that must never be committed, since it decrypts
-# every encrypted_ file in this repository. chezmoi would not add it on its own,
-# but ~/.config/chezmoi is a directory this repository does write to, so say so
-# explicitly.
+# Keys, local settings and private overlay state are never public targets.
 .config/chezmoi/key.txt
 .config/chezmoi/personal.key
 .config/dotfiles/local.toml
@@ -61,7 +58,11 @@ tests
 .ssh/config.d/10-dotfiles-wg.conf
 .local/bin/herdr
 
-# Machine-local terminal and multiplexer overrides.
+# Machine-local shell, terminal and multiplexer overrides.
+.zshrc.local
+.bashrc.local
+.config/dotfiles/shell.d
+.config/dotfiles/hooks
 .config/kitty/kitty.local.conf
 .config/tmux/tmux.local.conf
 
@@ -125,32 +126,10 @@ tests
 {{ $trust := includeTemplate "effective-trust" $m -}}
 {{ $overlayShared := get (get . "overlay" | default dict) "shared" | default false -}}
 {{ if or (not $ageReady) (eq $trust "public") $overlayShared -}}
-# Encrypted targets stay ignored unless this host selects the `secrets` bundle,
-# declares a non-empty ageRecipient, and has a non-empty regular age key file.
-#
-# Without this, chezmoi tries to decrypt them, fails, and stops the apply where
-# it stood. That is worse than it sounds, because it aborts rather than skips:
-# every target sorting after the failed one is left untouched, and .ssh/config
-# sorts before .zshrc. A machine whose vault happens to be locked would quietly
-# stop updating its shell config, with the error naming only ~/.ssh/config.
-#
-# Ignoring them instead means the machine applies everything it can have and
-# simply does not have these. The identity arrives via `rbw unlock && dotfiles sync`
-# (or `rbw get "chezmoi age identity"`).
-#
-# Add an entry here for every new encrypted_ file. CI checks the result rather
-# than the list: a keyless machine has to apply cleanly, which fails the moment
-# an encrypted target is not covered.
+# Do not manage or remove private targets while keyless or owned by an overlay.
 .ssh/config
-
-# The machines skill goes whole rather than just its encrypted pages. Its
-# SKILL.md is plaintext and could deploy, but it tells an agent to read pages
-# that would not be there. Ignore descendants too so .chezmoiremove cannot
-# delete retired machine reference files while keyless.
 .agents/skills/machines
 .agents/skills/machines/**
-
-# Encrypted WireGuard mesh topology (peer /32 addresses, port, public keys).
 .config/dotfiles/wireguard
 .config/dotfiles/wireguard/**
 {{ end -}}
@@ -184,6 +163,20 @@ tests
 {{ range $path := $selection.config -}}
 {{   if or (eq $path ".local/libexec/dotfiles") (hasPrefix ".local/libexec/dotfiles/" $path) -}}{{ $hasLibexec = true }}{{- end -}}
 {{   if or (eq $path ".local/libexec/dotfiles/hardware.d") (hasPrefix ".local/libexec/dotfiles/hardware.d/" $path) -}}{{ $hasHardwareD = true }}{{- end -}}
+{{ end -}}
+# Optional files may be selected by bundles defined only in private data.
+{{ range $path := list
+    ".local/libexec/dotfiles/refresh-rate-on-power"
+    ".config/systemd/user/refresh-rate-on-power.service"
+    ".config/systemd/user/graphical-session.target.wants/refresh-rate-on-power.service"
+    ".local/libexec/dotfiles/hardware.d/keymap"
+    ".local/libexec/dotfiles/hardware.d/logid"
+    ".local/libexec/dotfiles/hardware.d/dgpu"
+    ".local/libexec/dotfiles/hardware.d/battery"
+    ".local/libexec/dotfiles/hardware.d/refresh" -}}
+{{   if not (has $path $selection.config) -}}
+{{ $path }}
+{{   end -}}
 {{ end -}}
 {{ if not $hasLibexec -}}
 .local/libexec/dotfiles

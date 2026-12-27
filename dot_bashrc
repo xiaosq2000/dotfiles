@@ -124,10 +124,16 @@ codex() { _dotfiles_run_jailed codex "$@"; }
 agy() { _dotfiles_run_jailed agy "$@"; }
 pi() { _dotfiles_run_jailed pi "$@"; }
 
-# Proxy client
-_sbc="${XDG_DATA_HOME:-$HOME/.local/share}/sbc/cli/sbc"
-if [ -x "$_sbc" ]; then
-    eval "$("$_sbc" init bash)"
+# Optional machine-local or private-overlay shell extensions.
+for _df_rc in "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/shell.d"/*.bash; do
+    if [ -r "$_df_rc" ]; then
+        # shellcheck source=/dev/null
+        . "$_df_rc"
+    fi
+done
+unset _df_rc
+if [ -r "$HOME/.bashrc.local" ]; then
+    # shellcheck source=/dev/null
+    . "$HOME/.bashrc.local"
 fi
-unset _sbc
 unset -f _has

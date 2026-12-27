@@ -19,6 +19,7 @@ machine flags (zero $HOME lstat probes). Idempotent and hermetic.
 # Pre-create 0700 dotfiles secret directories declared for machine {{ .machine }}.
 # dirs: {{ join "," $dirs }}
 set -eu
+umask 022
 {{-   range $rel := $dirs }}
 
 dir={{ joinPath $.chezmoi.homeDir $rel | squote }}

@@ -13,6 +13,11 @@ import threading
 import time
 from pathlib import Path
 
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
 from app_binary import find_app
 from check_release import stage_test_engine
 from chezmoi_fixture import apply_container
@@ -293,6 +298,18 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     assert report["checks"]["reconcile"]["state_present"] is True, report
     assert report["checks"]["toolchain"].get("shadow_dotfiles_bin") is None, report
 
+    shell = report["checks"]["shell_git"]
+    assert shell["network_route"] is None and not any("network-cost" in issue for issue in shell["issues"])
+    hook = home / ".config/dotfiles/hooks/network-cost"
+    hook.parent.mkdir(mode=0o755)
+    hook.write_text("#!/bin/sh\necho invalid\n")
+    hook.chmod(0o755)
+    result = json.loads(subprocess.check_output([*CMD, "doctor", "--json"], env=test_env))
+    shell = result["checks"]["shell_git"]
+    assert shell["network_route"] is None
+    assert any("network-cost hook ignored: invalid JSON" in issue for issue in shell["issues"]), shell
+    hook.unlink()
+
     # `dotfiles reconcile --help` / `-- --help` and `dotfiles agent skills --dry-run` route through dotfiles-reconcile.
     rec_clap_help = subprocess.run([*CMD, "reconcile", "--help"], env=test_env, text=True, capture_output=True, check=True)
     assert "Reconcile" in rec_clap_help.stdout, rec_clap_help.stdout
@@ -354,6 +371,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
 
     # Loose SSH private key permissions trigger an error exit code.
     bad_key = home / ".ssh/id_test_loose"
+    bad_key.parent.mkdir(mode=0o700, exist_ok=True)
     bad_key.write_text("dummy\n")
     bad_key.chmod(0o644)
     loose_res = subprocess.run(
@@ -543,14 +561,22 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     chezmoi_shim.write_text(wrapper)
     context_file.write_text(original_context)
 
-    # On workstation profile override, `dotfiles network alma status --json` emits structured report
+    fixture = (ROOT / "tests/fixtures/fleet.toml").read_text()
+    (home / ".local/share/chezmoi/.chezmoidata/fleet.toml").write_text(fixture)
+    fleet_data = tomllib.loads(fixture)
+    fleet_data["machines"].update(json.loads(original_fleet)["machines"])
+    fleet_file.write_text(json.dumps({**json.loads(original_fleet), **fleet_data}))
+    fixture_config = "\n".join(f"[data.{line[1:]}" if line.startswith("[") else line
+                               for line in fixture.splitlines())
+
+    # On host-a profile override, `dotfiles network alma status --json` emits structured report
     # and `relay` subcommand persists/clears `~/.config/dotfiles/alma/relay.url` (mode 0600, symlink-safe).
     ws_env = {
         k: v
         for k, v in test_env.items()
         if k not in ("HERDR_SOCKET_PATH", "HERDR_SOCKET")
     }
-    ws_env["DOTFILES_MACHINE"] = "workstation"
+    ws_env["DOTFILES_MACHINE"] = "host-a"
     # Must always land in canonical ~/.config/dotfiles/alma/relay.url even under custom XDG_CONFIG_HOME.
     alt_xdg_cfg = home / "alt-xdg-config"
     ws_set_relay = subprocess.run(
@@ -850,7 +876,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     dyn_res = subprocess.run([*CMD, "__complete", "themes"], env=test_env, text=True, capture_output=True, check=True)
     assert "rose-pine:" in dyn_res.stdout
     vpn_dyn = subprocess.run([*CMD, "__complete", "vpns"], env=test_env, text=True, capture_output=True, check=True)
-    assert "um:" in vpn_dyn.stdout, vpn_dyn.stdout
+    assert "campus:" in vpn_dyn.stdout, vpn_dyn.stdout
     # `test_env` is initialized with `machine=container` (bundles = []), so compiled
     # `reconcile.json` honestly emits 0 upgrade targets instead of phantom tools.
     upg_dyn = subprocess.run(
@@ -858,8 +884,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     )
     assert upg_dyn.stdout.strip() == "", f"container should emit 0 upgrade targets, got:\n{upg_dyn.stdout}"
 
-    # Compiled `reconcile.json` fast-path completion parity (workstation vs container, zero `chezmoi` needed)
-    for prof_name, expect_alma, expect_empty in (("workstation", True, False), ("container", False, True)):
+    # Compiled `reconcile.json` fast-path completion parity (host-a vs container, zero `chezmoi` needed)
+    for prof_name, expect_alma, expect_empty in (("host-a", True, False), ("container", False, True)):
         prof_xdg = home / f"xdg-{prof_name}"
         rec_file = prof_xdg / "dotfiles/reconcile.json"
         rec_file.parent.mkdir(parents=True, exist_ok=True)
@@ -870,7 +896,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
                 "--source",
                 str(ROOT),
                 "--override-data",
-                json.dumps({"machine": prof_name, "theme": "rose-pine"}),
+                json.dumps({**fleet_data, "machine": prof_name, "theme": "rose-pine"}),
             ],
             input=(ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl").read_text(encoding="utf-8"),
             text=True,
@@ -937,10 +963,10 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
 
     # Offline Herdr federation CLI tests (`status`, `--probe`, `sync --dry-run`,
     # label->profile_id resolution for `enable`/`disable`/`remove`, and completion).
-    herdr_home = home / "herdr-laptop"
+    herdr_home = home / "herdr-host-b"
     herdr_cfg = herdr_home / ".config/chezmoi/chezmoi.toml"
     herdr_cfg.parent.mkdir(parents=True, exist_ok=True)
-    herdr_cfg.write_text('[data]\nmachine = "laptop"\ntheme = "rose-pine"\n', encoding="utf-8")
+    herdr_cfg.write_text('[data]\nmachine = "host-b"\ntheme = "rose-pine"\n' + fixture_config, encoding="utf-8")
     herdr_stub_dir = herdr_home / "stubs"
     herdr_stub_dir.mkdir(parents=True, exist_ok=True)
     herdr_log = herdr_home / "herdr.log"
@@ -955,11 +981,11 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     stub_herdr.write_text(
         f'''#!/bin/sh
 if [ "$1" = "machine" ] && [ "$2" = "list" ]; then
-  printf '%s\\n' '[{{"id":"ssh:ws","label":"workstation","target":"workstation","session":"default","enabled":true,"selected":true}},{{"id":"ssh:ws-alt","label":"workstation-imrl","target":"workstation-imrl","session":"default","enabled":false,"selected":false}}]'
+  printf '%s\\n' '[{{"id":"ssh:ws","label":"host-a","target":"host-a","session":"default","enabled":true,"selected":true}},{{"id":"ssh:ws-alt","label":"host-a-mesh-hub","target":"host-a-mesh-hub","session":"default","enabled":false,"selected":false}}]'
   exit 0
 fi
 if [ "$1" = "machine" ] && [ "$2" = "status" ]; then
-  printf '%s\\n' '[{{"id":"ssh:ws","label":"workstation","target":"workstation","session":"default","enabled":true,"status":"ready","error":""}},{{"id":"ssh:ws-alt","label":"workstation-imrl","target":"workstation-imrl","session":"default","enabled":false,"status":"disabled","error":""}}]'
+  printf '%s\\n' '[{{"id":"ssh:ws","label":"host-a","target":"host-a","session":"default","enabled":true,"status":"ready","error":""}},{{"id":"ssh:ws-alt","label":"host-a-mesh-hub","target":"host-a-mesh-hub","session":"default","enabled":false,"status":"disabled","error":""}}]'
   exit 0
 fi
 printf '%s\\n' "$*" >> "{herdr_log}"
@@ -993,9 +1019,9 @@ exit 0
 
     hs_res = subprocess.run([*CMD, "network", "herdr", "status", "--json"], env=herdr_env, text=True, capture_output=True, check=True)
     hs_rep = json.loads(hs_res.stdout)
-    assert hs_rep["machine"] == "laptop" and hs_rep["probed"] is False, hs_rep
-    assert hs_rep["declared"] == ["workstation", "imrl"], hs_rep
-    assert [e["name"] for e in hs_rep["entries"]] == ["workstation", "imrl", "workstation-imrl"], hs_rep
+    assert hs_rep["machine"] == "host-b" and hs_rep["probed"] is False, hs_rep
+    assert hs_rep["declared"] == ["host-a", "mesh-hub"], hs_rep
+    assert [e["name"] for e in hs_rep["entries"]] == ["host-a", "mesh-hub", "host-a-mesh-hub"], hs_rep
     assert hs_rep["entries"][0]["saved"] is True and hs_rep["entries"][0]["enabled"] is True
     assert hs_rep["entries"][1]["saved"] is False and hs_rep["entries"][1]["declared"] is True
     assert hs_rep["entries"][2]["saved"] is True and hs_rep["entries"][2]["declared"] is False
@@ -1010,13 +1036,13 @@ exit 0
     assert hp_rep["probed"] is True and hp_rep["entries"][0]["probe_status"] == "ready", hp_rep
 
     hsync_dry = subprocess.run([*CMD, "network", "herdr", "sync", "--dry-run"], env=herdr_env, text=True, capture_output=True, check=True)
-    assert "imrl" in hsync_dry.stdout and "herdr machine add imrl --label imrl" in hsync_dry.stdout, hsync_dry.stdout
+    assert "mesh-hub" in hsync_dry.stdout and "herdr machine add mesh-hub --label mesh-hub" in hsync_dry.stdout, hsync_dry.stdout
 
     herdr_log.write_text("", encoding="utf-8")
-    subprocess.run([*CMD, "network", "herdr", "enable", "workstation-imrl"], env=herdr_env, text=True, capture_output=True, check=True)
-    subprocess.run([*CMD, "network", "herdr", "disable", "workstation"], env=herdr_env, text=True, capture_output=True, check=True)
+    subprocess.run([*CMD, "network", "herdr", "enable", "host-a-mesh-hub"], env=herdr_env, text=True, capture_output=True, check=True)
+    subprocess.run([*CMD, "network", "herdr", "disable", "host-a"], env=herdr_env, text=True, capture_output=True, check=True)
     rm_no_yes = subprocess.run(
-        [*CMD, "network", "herdr", "remove", "workstation"],
+        [*CMD, "network", "herdr", "remove", "host-a"],
         env=herdr_env,
         stdin=subprocess.DEVNULL,
         text=True,
@@ -1024,7 +1050,7 @@ exit 0
         check=False,
     )
     assert rm_no_yes.returncode != 0 and "--yes" in rm_no_yes.stderr, rm_no_yes
-    subprocess.run([*CMD, "network", "herdr", "remove", "workstation", "-y"], env=herdr_env, text=True, capture_output=True, check=True)
+    subprocess.run([*CMD, "network", "herdr", "remove", "host-a", "-y"], env=herdr_env, text=True, capture_output=True, check=True)
     assert herdr_log.read_text(encoding="utf-8").splitlines() == [
         "machine enable ssh:ws-alt",
         "machine disable ssh:ws",
@@ -1032,7 +1058,7 @@ exit 0
     ], herdr_log.read_text(encoding="utf-8")
 
     hcomp = subprocess.run([*CMD, "__complete", "herdr-machines"], env=herdr_env, text=True, capture_output=True, check=True)
-    assert "workstation:" in hcomp.stdout and "imrl:" in hcomp.stdout, hcomp.stdout
+    assert "host-a:" in hcomp.stdout and "mesh-hub:" in hcomp.stdout, hcomp.stdout
     vpn_stub_dir = home / "vpn-stubs"
     vpn_stub_dir.mkdir()
     (vpn_stub_dir / "nmcli").write_text("#!/bin/sh\nexit 1\n")
@@ -1082,12 +1108,14 @@ exit 0
     bad_update = subprocess.run([*CMD, "update", "--update"], env=test_env, text=True, capture_output=True, check=False)
     assert bad_update.returncode == 2, bad_update
 
+    (home / ".local/share/chezmoi/.chezmoidata/fleet.toml").unlink()
+    fleet_file.write_text(original_fleet)
     sync_dry = subprocess.run(
         [*CMD, "sync", "--dry-run", "--no-externals"],
         env=test_env,
         text=True,
         capture_output=True,
-        check=True,
+        check=False,
     )
     assert sync_dry.returncode == 0, sync_dry.stderr
 
@@ -1160,7 +1188,7 @@ exit 0
     ] * 2, chezmoi_log.read_text(encoding="utf-8")
 
     # Live `dotfiles sync --no-sudo --no-initramfs --no-externals`:
-    # - Single-owner pre-apply key fetch on a vault host (`workstation`) delegates to
+    # - Single-owner pre-apply key fetch on a vault host (`host-a`) delegates to
     #   `dotfiles-reconcile --trigger sync --domain secrets` BEFORE `chezmoi apply`, then runs
     #   single-pass `chezmoi apply`, `chezmoi verify`, and post-apply `dotfiles-reconcile --trigger sync`.
     # - Unlocked vault -> pre-apply creates `key.txt`, post-apply runs with `DOTFILES_SYNC_KEYLESS` unset.
@@ -1175,8 +1203,10 @@ exit 0
     sync_key = sync_env_home / ".config/chezmoi/key.txt"
     sync_cfg = sync_env_home / ".config/chezmoi/chezmoi.toml"
     sync_cfg.parent.mkdir(parents=True, exist_ok=True)
-    sync_cfg.write_text('[data]\nmachine = "workstation"\ntheme = "rose-pine"\n', encoding="utf-8")
+    sync_cfg.write_text('[data]\nmachine = "host-a"\ntheme = "rose-pine"\n' + fixture_config, encoding="utf-8")
 
+    with sync_cfg.open("a") as stream:
+        stream.write('\n[data.secrets]\nageRecipient = "age1synthetic"\n')
     sync_cfg.chmod(0o600)
     sync_cz = sync_env_stubs / "chezmoi"
     sync_cz_script = (
@@ -1356,7 +1386,7 @@ exit 0
     deployed_rec_cfg.write_text(
         json.dumps({
             "schema_version": 1,
-            "machine": "workstation",
+            "machine": "host-a",
             "bundles": ["core", "secrets", "vault"],
             "secrets": {
                 "ageRecipient": "age1staleoldrecipient00000000000000000000000000000000000000",
@@ -1576,7 +1606,7 @@ exit 0
         f'  *AddConnection*|*Settings.Connection.Update*)\n'
         f'    touch "{nm_conn_created}"\n'
         f'    case "$*" in\n'
-        f'      *"\x27id\x27: <\x27IMRL Mesh\x27>"*) printf "IMRL Mesh\\n" > "{nm_conn_name_file}" ;;\n'
+        f'      *"\x27id\x27: <\x27Test Mesh\x27>"*) printf "Test Mesh\\n" > "{nm_conn_name_file}" ;;\n'
         f'      *"\x27id\x27: <\x27wg0\x27>"*) printf "wg0\\n" > "{nm_conn_name_file}" ;;\n'
         f'    esac\n'
         f'    echo wireguard > "{nm_conn_type_file}"\n'
@@ -1621,12 +1651,13 @@ exit 0
         f'exit 1\n'
     )
     stub_nmcli.chmod(0o755)
+    fleet_file.write_text(json.dumps({**json.loads(original_fleet), **fleet_data}))
     alt_xdg_data = home / "alt-xdg-data"
     wg_env = {
         **test_env,
         "PATH": f"{wg_stub_dir}{os.pathsep}{test_env['PATH']}",
         "XDG_DATA_HOME": str(alt_xdg_data),
-        "DOTFILES_MACHINE": "laptop",
+        "DOTFILES_MACHINE": "host-b",
         "DOTFILES_SING_BOX_BIN": str(stub_sb),
         "DOTFILES_WG_SSH_USER": "testuser",
         "DOTFILES_WG_SYS_NET": str(nm_sys_net),
@@ -1666,7 +1697,7 @@ exit 0
     # Bootstrapping initial topology from hub/responder must refuse without writing topology.toml.
     hub_boot = subprocess.run(
         [*CMD, "network", "wg", "bootstrap"],
-        env={**wg_env, "DOTFILES_MACHINE": "imrl"},
+        env={**wg_env, "DOTFILES_MACHINE": "mesh-hub"},
         text=True,
         capture_output=True,
         check=False,
@@ -1679,14 +1710,14 @@ exit 0
     topo_path = home / ".config/dotfiles/wireguard/topology.toml"
     topo_path.parent.mkdir(parents=True, exist_ok=True)
     topo_path.write_text(
-        'hub = "imrl"\nlisten_port = 28518\nmtu = 1280\n\n'
-        '[peers.imrl]\nrole = "hub"\naddress = "100.64.0.1/32"\n'
+        'hub = "mesh-hub"\nlisten_port = 28518\nmtu = 1280\n\n'
+        '[peers.mesh-hub]\nrole = "hub"\naddress = "100.64.0.1/32"\n'
         'public_key = "ECPyqJI2iEt7S/jFHow2QvzQozaWxF6rlbr0fkiAnlI="\n'
         'endpoint = "127.0.0.1:28518"\n\n'
-        '[peers.workstation]\nrole = "responder"\naddress = "100.64.0.2/32"\n'
+        '[peers.host-a]\nrole = "responder"\naddress = "100.64.0.2/32"\n'
         'public_key = "FCPyqJI2iEt7S/jFHow2QvzQozaWxF6rlbr0fkiAnlI="\n'
         'ssh_port = 22\npersistent_keepalive = 25\n\n'
-        '[peers.laptop]\nrole = "initiator"\naddress = "100.64.0.3/32"\n'
+        '[peers.host-b]\nrole = "initiator"\naddress = "100.64.0.3/32"\n'
         f'public_key = "{gen_pub}"\n'
     )
     topo_path.chmod(0o600)
@@ -1707,23 +1738,23 @@ exit 0
     subprocess.run([*CMD, "network", "wg", "ensure"], env=passive, check=True)
     assert flags.read_text().strip() == "0x0"
     flags.write_text("0x91\n")
-    assert "Host workstation workstation-wg\n" in lap_txt
+    assert "Host host-a host-a-wg\n" in lap_txt
     assert "HostName 100.64.0.2\n" in lap_txt
-    assert "Host workstation-bulk\n" in lap_txt
-    assert "Host imrl-wg\n" in lap_txt and "HostName 100.64.0.1\n" in lap_txt
+    assert "Host host-a-bulk\n" in lap_txt
+    assert "Host mesh-hub-wg\n" in lap_txt and "HostName 100.64.0.1\n" in lap_txt
     assert (nm_sys_net / "wg0").is_dir(), "wg on must activate kernel wg0 via nmcli"
     assert gen_priv not in nm_up_argv.read_text(), "private key must never appear in nmcli argv"
     assert nm_up_secret.read_text() == f"wireguard.private-key:{gen_priv}\n"
     gdbus_txt = gdbus_log.read_text()
     assert "AddConnection" in gdbus_txt
-    assert "'id': <'IMRL Mesh'>" in gdbus_txt and "'interface-name': <'wg0'>" in gdbus_txt
-    assert nm_conn_name_file.read_text().strip() == "IMRL Mesh"
+    assert "'id': <'Test Mesh'>" in gdbus_txt and "'interface-name': <'wg0'>" in gdbus_txt
+    assert nm_conn_name_file.read_text().strip() == "Test Mesh"
 
     subprocess.run([*CMD, "network", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
     assert not dropin.exists(), "wg off must remove 10-dotfiles-wg.conf"
     assert not (nm_sys_net / "wg0").exists(), "wg off must bring wg0 down"
 
-    # Legacy user-owned `wg0` NM profile is renamed in-place to `IMRL Mesh` preserving its UUID.
+    # Legacy user-owned `wg0` NM profile is renamed in-place to `Test Mesh` preserving its UUID.
     gdbus_log.write_text("", encoding="utf-8")
     nm_conn_created.touch()
     nm_conn_name_file.write_text("wg0\n", encoding="utf-8")
@@ -1733,25 +1764,25 @@ exit 0
     mig_log = gdbus_log.read_text()
     assert "AddConnection" not in mig_log, f"legacy wg0 should update in-place, not add duplicate: {mig_log}"
     assert "GetConnectionByUuid" in mig_log and "Settings.Connection.Update" in mig_log
-    assert "'id': <'IMRL Mesh'>" in mig_log and "'interface-name': <'wg0'>" in mig_log
-    assert nm_conn_name_file.read_text().strip() == "IMRL Mesh"
+    assert "'id': <'Test Mesh'>" in mig_log and "'interface-name': <'wg0'>" in mig_log
+    assert nm_conn_name_file.read_text().strip() == "Test Mesh"
     subprocess.run([*CMD, "network", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
 
-    # Responder (`workstation`) `wg on` installs `Host laptop laptop-wg` (100.64.0.3) + `Host imrl-wg`.
-    ws_wg_env = {**wg_env, "DOTFILES_MACHINE": "workstation"}
+    # Responder (`host-a`) `wg on` installs `Host host-b host-b-wg` (100.64.0.3) + `Host mesh-hub-wg`.
+    ws_wg_env = {**wg_env, "DOTFILES_MACHINE": "host-a"}
     subprocess.run([*CMD, "network", "wg", "on"], env=ws_wg_env, text=True, capture_output=True, check=True)
     ws_dropin_txt = dropin.read_text()
     assert "dotfiles network wg ensure" in ws_dropin_txt
-    assert "Host laptop laptop-wg\n" in ws_dropin_txt and "Host laptop-bulk\n" in ws_dropin_txt
+    assert "Host host-b host-b-wg\n" in ws_dropin_txt and "Host host-b-bulk\n" in ws_dropin_txt
     assert "HostName 100.64.0.3\n" in ws_dropin_txt
     assert "ConnectTimeout 4\n" in ws_dropin_txt
-    assert "Host imrl-wg\n" in ws_dropin_txt
+    assert "Host mesh-hub-wg\n" in ws_dropin_txt
     subprocess.run([*CMD, "network", "wg", "off"], env=ws_wg_env, text=True, capture_output=True, check=True)
     assert not dropin.exists(), "responder wg off must remove 10-dotfiles-wg.conf"
 
-    # Unrelated NM profile named `IMRL Mesh` must be refused instead of overwritten.
+    # Unrelated NM profile named `Test Mesh` must be refused instead of overwritten.
     nm_conn_created.touch()
-    nm_conn_name_file.write_text("IMRL Mesh\n", encoding="utf-8")
+    nm_conn_name_file.write_text("Test Mesh\n", encoding="utf-8")
     nm_conn_type_file.write_text("802-3-ethernet\n", encoding="utf-8")
     collide_res = subprocess.run([*CMD, "network", "wg", "on"], env=wg_env, text=True, capture_output=True, check=False)
     assert collide_res.returncode != 0, collide_res
@@ -1764,14 +1795,14 @@ exit 0
     legacy_collide = subprocess.run([*CMD, "network", "wg", "on"], env=wg_env, text=True, capture_output=True, check=False)
     assert legacy_collide.returncode != 0, legacy_collide
     assert "unrelated NetworkManager profile" in legacy_collide.stderr, legacy_collide.stderr
-    nm_conn_name_file.write_text("IMRL Mesh\n", encoding="utf-8")
+    nm_conn_name_file.write_text("Test Mesh\n", encoding="utf-8")
     nm_conn_iface_file.write_text("wg0\n", encoding="utf-8")
 
-# 4. Live 3-node loopback test of the 2-rule `imrl` sing-box subnet hub (`dotfiles network wg run`)
+# 4. Live 3-node loopback test of the 2-rule `mesh-hub` sing-box subnet hub (`dotfiles network wg run`)
 #    verifying bidirectional TCP + UDP peer relay (SSH + Mosh), hub SSH self-ingress (100.64.0.1),
 #    and rejection of unrelated loopback ports on the hub when sing-box 1.14+ is present locally.
-real_sb = Path.home() / ".local/share/sbc/bin/sing-box"
-if real_sb.is_file() and os.access(real_sb, os.X_OK):
+real_sb = os.environ.get("DOTFILES_SING_BOX_BIN") or shutil.which("sing-box")
+if real_sb and os.access(real_sb, os.X_OK):
 
     def free_port_lb(kind=socket.SOCK_STREAM):
         with socket.socket(socket.AF_INET, kind) as s:
@@ -1833,10 +1864,16 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
             node_privs = {}
             node_pubs = {}
             hub_env = None
-            for role_name in ("imrl", "workstation", "laptop"):
+            for role_name in ("mesh-hub", "host-a", "host-b"):
                 nh = lb_root / role_name
                 nh.mkdir()
                 node_homes[role_name] = nh
+                config_dir = nh / ".config/dotfiles"
+                config_dir.mkdir(parents=True)
+                (config_dir / "context.json").write_text(json.dumps({
+                    "schema_version": 1, "machine": role_name, **fleet_data,
+                    "source_dir": str(ROOT), "working_tree": str(ROOT),
+                }))
                 nenv = {
                     **os.environ,
                     "HOME": str(nh),
@@ -1846,22 +1883,22 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
                     "DOTFILES_MACHINE": role_name,
                     "DOTFILES_SING_BOX_BIN": str(real_sb),
                 }
-                if role_name == "imrl":
+                if role_name == "mesh-hub":
                     hub_env = nenv
                 r = subprocess.run([*CMD, "network", "wg", "init", "--quiet"], env=nenv, text=True, capture_output=True, check=True)
                 node_pubs[role_name] = r.stdout.strip()
                 node_privs[role_name] = (nh / ".local/share/dotfiles/wg/private.key").read_text().strip()
 
             topo_text = (
-                f'hub = "imrl"\nlisten_port = {hub_udp}\nmtu = 1280\n\n'
-                f'[peers.imrl]\nrole = "hub"\naddress = "100.64.0.1/32"\npublic_key = "{node_pubs["imrl"]}"\n'
+                f'hub = "mesh-hub"\nlisten_port = {hub_udp}\nmtu = 1280\n\n'
+                f'[peers.mesh-hub]\nrole = "hub"\naddress = "100.64.0.1/32"\npublic_key = "{node_pubs["mesh-hub"]}"\n'
                 f'ssh_port = {hub_tcp_port}\nendpoint = "127.0.0.1:{hub_udp}"\n\n'
-                f'[peers.workstation]\nrole = "responder"\naddress = "100.64.0.2/32"\npublic_key = "{node_pubs["workstation"]}"\n'
+                f'[peers.host-a]\nrole = "responder"\naddress = "100.64.0.2/32"\npublic_key = "{node_pubs["host-a"]}"\n'
                 f'persistent_keepalive = 5\n\n'
-                f'[peers.laptop]\nrole = "initiator"\naddress = "100.64.0.3/32"\npublic_key = "{node_pubs["laptop"]}"\n'
+                f'[peers.host-b]\nrole = "initiator"\naddress = "100.64.0.3/32"\npublic_key = "{node_pubs["host-b"]}"\n'
                 f'persistent_keepalive = 5\n'
             )
-            hub_topo = node_homes["imrl"] / ".config/dotfiles/wireguard/topology.toml"
+            hub_topo = node_homes["mesh-hub"] / ".config/dotfiles/wireguard/topology.toml"
             hub_topo.parent.mkdir(parents=True, exist_ok=True)
             hub_topo.write_text(topo_text)
             hub_topo.chmod(0o600)
@@ -1870,8 +1907,8 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
                 "log": {"level": "error"},
                 "endpoints": [{
                     "type": "wireguard", "tag": "wg", "system": False, "mtu": 1280,
-                    "address": ["100.64.0.2/32"], "private_key": node_privs["workstation"],
-                    "peers": [{"address": "127.0.0.1", "port": hub_udp, "public_key": node_pubs["imrl"], "allowed_ips": ["100.64.0.0/24"], "persistent_keepalive_interval": 5}],
+                    "address": ["100.64.0.2/32"], "private_key": node_privs["host-a"],
+                    "peers": [{"address": "127.0.0.1", "port": hub_udp, "public_key": node_pubs["mesh-hub"], "allowed_ips": ["100.64.0.0/24"], "persistent_keepalive_interval": 5}],
                 }],
                 "outbounds": [{"type": "direct", "tag": "direct"}],
                 "route": {"auto_detect_interface": False, "final": "direct", "rules": [
@@ -1888,8 +1925,8 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
                 ],
                 "endpoints": [{
                     "type": "wireguard", "tag": "wg", "system": False, "mtu": 1280,
-                    "address": ["100.64.0.3/32"], "private_key": node_privs["laptop"],
-                    "peers": [{"address": "127.0.0.1", "port": hub_udp, "public_key": node_pubs["imrl"], "allowed_ips": ["100.64.0.0/24"], "persistent_keepalive_interval": 5}],
+                    "address": ["100.64.0.3/32"], "private_key": node_privs["host-b"],
+                    "peers": [{"address": "127.0.0.1", "port": hub_udp, "public_key": node_pubs["mesh-hub"], "allowed_ips": ["100.64.0.0/24"], "persistent_keepalive_interval": 5}],
                 }],
                 "outbounds": [{"type": "direct", "tag": "direct"}],
                 "route": {"auto_detect_interface": False, "final": "direct", "rules": [
@@ -1950,14 +1987,14 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
                 # Duplicate `wg run` on hub must fail cleanly without unlinking live config.
                 dup_run = subprocess.run([*CMD, "network", "wg", "run"], env=hub_env, text=True, capture_output=True, check=False)
                 assert dup_run.returncode != 0, dup_run
-                assert (node_homes["imrl"] / ".local/share/dotfiles/wg/runtime-config.json").is_file()
+                assert (node_homes["mesh-hub"] / ".local/share/dotfiles/wg/runtime-config.json").is_file()
             finally:
                 for p in (lap_proc, ws_proc, hub_proc):
                     p.terminate()
                 lap_proc.wait(timeout=5)
                 ws_proc.wait(timeout=5)
                 hub_out, _ = hub_proc.communicate(timeout=5)
-            assert not (node_homes["imrl"] / ".local/share/dotfiles/wg/runtime-config.json").exists()
+            assert not (node_homes["mesh-hub"] / ".local/share/dotfiles/wg/runtime-config.json").exists()
             assert "FATAL" not in (hub_out or ""), hub_out
     finally:
         ws_tcp_srv.close()
@@ -1965,128 +2002,4 @@ if real_sb.is_file() and os.access(real_sb, os.X_OK):
         hub_blocked_srv.close()
         ws_udp_srv.close()
 
-# 10. Managed `/usr/bin/openconnect` wrapper injects `clientCapabilities={}` only for
-#     unpatched `pulse` invocations, loads keepalive preload strictly for Ivanti (`pulse`/`nc`),
-#     refuses self-recursion, and never honors env overrides in production.
-oc_wrapper = ROOT / "system/laptop/usr/bin/openconnect"
-assert oc_wrapper.is_file() and os.access(oc_wrapper, os.X_OK), f"missing executable wrapper: {oc_wrapper}"
-oc_wrapper_src = oc_wrapper.read_text(encoding="utf-8")
-assert "DOTFILES_OPENCONNECT_" not in oc_wrapper_src, "production wrapper must not honor env path overrides"
-with tempfile.TemporaryDirectory(prefix="dotfiles-oc-wrap-") as oc_tmp_str:
-    oc_tmp = Path(oc_tmp_str)
-    fake_real = oc_tmp / "fake-openconnect"
-    fake_real.write_text("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n", encoding="utf-8")
-    fake_real.chmod(0o755)
-    unpatched_so = oc_tmp / "libopenconnect-old.so.5"
-    unpatched_so.write_bytes(b"\x7fELFclientHostName=%s\x00clientIp=%s\x00")
-    patched_so = oc_tmp / "libopenconnect-new.so.5"
-    patched_so.write_bytes(b"\x7fELFclientHostName=%s\x00 clientCapabilities={}\x00")
-
-    def make_fixture_wrapper(name, real_bin, lib_so, keepalive_so):
-        dst = oc_tmp / name
-        txt = (
-            oc_wrapper_src
-            .replace('REAL_BIN="/usr/sbin/openconnect"', f'REAL_BIN="{real_bin}"')
-            .replace('LIB_SO="/usr/lib/x86_64-linux-gnu/libopenconnect.so.5"', f'LIB_SO="{lib_so}"')
-            .replace('KEEPALIVE_SO="/usr/lib/dotfiles/libopenconnect-keepalive.so"', f'KEEPALIVE_SO="{keepalive_so}"')
-        )
-        dst.write_text(txt, encoding="utf-8")
-        dst.chmod(0o755)
-        return dst
-
-    def run_oc(lib_path, args):
-        w = make_fixture_wrapper(f"wrap-{lib_path.name}", fake_real, lib_path, oc_tmp / "absent-keepalive.so")
-        res = subprocess.run([str(w), *args], text=True, capture_output=True, check=True)
-        return res.stdout.splitlines()
-
-    pulse_split = run_oc(unpatched_so, ["--protocol", "pulse", "--cookie-on-stdin", "sslvpn.example"])
-    assert len(pulse_split) == 5, pulse_split
-    assert pulse_split[0].startswith("--local-hostname=") and pulse_split[0].endswith(" clientCapabilities={}"), pulse_split
-    assert pulse_split[1:] == ["--protocol", "pulse", "--cookie-on-stdin", "sslvpn.example"], pulse_split
-
-    pulse_eq = run_oc(unpatched_so, ["--protocol=pulse", "sslvpn.example"])
-    assert len(pulse_eq) == 3 and pulse_eq[0].endswith(" clientCapabilities={}"), pulse_eq
-    assert pulse_eq[1:] == ["--protocol=pulse", "sslvpn.example"], pulse_eq
-
-    pulse_patched = run_oc(patched_so, ["--protocol", "pulse", "sslvpn.example"])
-    assert pulse_patched == ["--protocol", "pulse", "sslvpn.example"], pulse_patched
-
-    nc_args = run_oc(unpatched_so, ["--protocol", "nc", "sslvpn.example"])
-    assert nc_args == ["--protocol", "nc", "sslvpn.example"], nc_args
-
-    custom_lh = run_oc(unpatched_so, ["--protocol", "pulse", "--local-hostname=myhost", "sslvpn.example"])
-    assert custom_lh == ["--protocol", "pulse", "--local-hostname=myhost", "sslvpn.example"], custom_lh
-
-    # Self-exec recursion guard refuses to exec itself if /usr/bin and /usr/sbin ever merge.
-    self_wrap = oc_tmp / "self-wrap"
-    make_fixture_wrapper("self-wrap", self_wrap, patched_so, oc_tmp / "absent-keepalive.so")
-    rec_res = subprocess.run([str(self_wrap), "--protocol", "pulse", "sslvpn.example"], text=True, capture_output=True, check=False)
-    assert rec_res.returncode == 126 and "recursive exec" in rec_res.stderr, rec_res
-
-    # Compile openconnect-keepalive.c and verify live TCP socket options, protocol scoping, + LD_PRELOAD stripping.
-    ka_src = ROOT / "system/laptop/usr/share/dotfiles/openconnect-keepalive.c"
-    assert ka_src.is_file(), f"missing keepalive shim source: {ka_src}"
-    if shutil.which("cc"):
-        ka_so = oc_tmp / "libopenconnect-keepalive.so"
-        subprocess.run(
-            ["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", str(ka_src), "-o", str(ka_so), "-ldl"],
-            check=True,
-        )
-        probe_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        probe_srv.bind(("127.0.0.1", 0))
-        probe_srv.listen(4)
-        probe_port = probe_srv.getsockname()[1]
-        probe_bin = oc_tmp / "fake-oc-tcp"
-        py_bin = shutil.which("python3") or "/usr/bin/python3"
-        probe_bin.write_text(
-            f"#!{py_bin}\n"
-            "import json, os, socket, subprocess, sys\n"
-            f"s = socket.create_connection(('127.0.0.1', {probe_port}), timeout=3)\n"
-            "TCP_USER_TIMEOUT = getattr(socket, 'TCP_USER_TIMEOUT', 18)\n"
-            "child_ld = subprocess.check_output(['/bin/sh', '-c', 'printf \"%s\" \"${LD_PRELOAD:-}\"'], text=True)\n"
-            "print(json.dumps({\n"
-            "    'keepalive': s.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE),\n"
-            "    'keepidle': s.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE),\n"
-            "    'keepintvl': s.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL),\n"
-            "    'keepcnt': s.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT),\n"
-            "    'user_timeout': s.getsockopt(socket.IPPROTO_TCP, TCP_USER_TIMEOUT),\n"
-            "    'child_ld_preload': child_ld,\n"
-            "}))\n"
-            "s.close()\n",
-            encoding="utf-8",
-        )
-        probe_bin.chmod(0o755)
-        ka_wrap = make_fixture_wrapper("ka-wrap", probe_bin, patched_so, ka_so)
-        try:
-            ka_env = dict(os.environ)
-            ka_env.pop("LD_PRELOAD", None)
-            for proto in ("nc", "pulse"):
-                ka_res = subprocess.run(
-                    [str(ka_wrap), "--protocol", proto, "sslvpn.example"],
-                    env=ka_env,
-                    text=True,
-                    capture_output=True,
-                    check=True,
-                )
-                ka_data = json.loads(ka_res.stdout)
-                assert ka_data["keepalive"] != 0, (proto, ka_data)
-                assert ka_data["keepidle"] == 25, (proto, ka_data)
-                assert ka_data["keepintvl"] == 5, (proto, ka_data)
-                assert ka_data["keepcnt"] == 3, (proto, ka_data)
-                assert ka_data["user_timeout"] == 40000, (proto, ka_data)
-                assert ka_data["child_ld_preload"] == "", (proto, ka_data)
-
-            # Non-Ivanti protocols (e.g. GlobalProtect) must not load the keepalive shim.
-            gp_res = subprocess.run(
-                [str(ka_wrap), "--protocol", "gp", "vpn.example"],
-                env=ka_env,
-                text=True,
-                capture_output=True,
-                check=True,
-            )
-            gp_data = json.loads(gp_res.stdout)
-            assert gp_data["keepalive"] == 0, gp_data
-        finally:
-            probe_srv.close()
-
-print(f"ok       Rust dotfiles app ({RUST_APP}): help, doctor --json, loose-key detection, agent status, wg mesh, openconnect wrapper, and completion pass")
+print(f"ok       Rust dotfiles app ({RUST_APP}): help, doctor --json, loose-key detection, agent status, wg mesh, and completion pass")

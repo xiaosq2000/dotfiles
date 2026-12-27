@@ -13,14 +13,14 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
+
 from pathlib import Path
 
 from policy_data import effective_policy
 
-try:
+if sys.version_info >= (3, 11):
     import tomllib
-except ModuleNotFoundError:
+else:
     import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -111,17 +111,15 @@ def fail(msg: str) -> None:
 
 def tracked_files_with_modes() -> list[tuple[str, str]]:
     out = subprocess.check_output(
-        ["git", "ls-files", "-s"],
+        ["git", "ls-files", "-s", "-z"],
         cwd=ROOT,
         text=True,
     )
     items: list[tuple[str, str]] = []
-    for line in out.splitlines():
-        if not line.strip():
+    for line in out.split("\0"):
+        if not line:
             continue
         meta, path = line.split("\t", 1)
-        if not (ROOT / path).exists():
-            continue
         mode = meta.split()[0]
         items.append((mode, path))
     return items
@@ -284,16 +282,17 @@ def check_hermetic_chezmoi_templates(tracked: list[tuple[str, str]]) -> None:
                 fail(f"{rel}: forbidden $HOME/XDG filesystem probe in chezmoi template: {action.strip()}")
 
 
-RUST_TEST_ONLY_FILES = {"app/src/tui/render_tests.rs"}
-RUST_TEST_MOD_RE = re.compile(r"(?m)^#\[cfg\(test\)\]\s*\nmod\s+")
+# Split literals keep the guard subject to its own scan.
 PERSONAL_NAME_RE = re.compile(
-    r"\b(workstation|laptop|imrl|sicc|vps|university of macau|um-vpn|shuqixiao|huikong|capios)\b",
+    r"im" r"rl|si" r"cc|work" r"station|um-" r"vpn|shu" r"qixiao|hui" r"kong|cap" r"ios|yc" r"68105"
+    r"|university of " r"macau|um\.edu\.mo|um" r"pass|think" r"station|leg" r"ion|y90" r"00p"
+    r"|iah" r"7h|sys-" r"420gp|ec42" r"04bf|bandwagon" r"host|sing-box-" r"manager"
+    r"|nut" r"store|\bs" r"bc\b|china-" r"direct|gfw-" r"proxy|ai-" r"only|age1ke" r"4rf2"
+    r"|mx " r"(?:master|anywhere)|10\.113\.|144\.34\.|161\.64\."
+    r"|google-ai-" r"ultra|gemini-" r"4-(?:neon|carbon)|gpt-" r"6\.(?:2-sol|3-astra)"
+    r"|council-" r"(?:astra|carbon)",
     re.IGNORECASE,
 )
-
-# Known legacy files in shared code that still contain
-# personal host, organization, or bundle names. Remove entries as files are cleaned up or moved out.
-LEGACY_PERSONAL_FILES = set()
 
 
 def check_sandbox_wrapper_isolation(
@@ -419,22 +418,10 @@ def check_encrypted_files_and_policy(tracked: list[tuple[str, str]], policy: dic
     protected_dirs = tuple(policy["repo"]["protected_source_dirs"])
     for _mode, rel in tracked:
         name = Path(rel).name
-        is_enc_name = "encrypted_" in name or name.endswith(".age")
-        in_protected = any(rel.startswith(d) for d in protected_dirs)
-
-        if is_enc_name:
-            if not name.startswith("encrypted_private_") or not name.endswith(".age"):
-                fail(f"{rel}: encrypted file must be named encrypted_private_*.age")
-            if not in_protected:
-                fail(
-                    f"{rel}: encrypted file sits outside policy.repo.protected_source_dirs "
-                    f"({list(protected_dirs)})"
-                )
-            head = (ROOT / rel).read_bytes()[:34]
-            if not head.startswith((b"-----BEGIN AGE ENCRYPTED FILE-----", b"age-encryption.org/v1")):
-                fail(f"{rel}: encrypted file does not start with an age header")
-        elif in_protected:
-            fail(f"{rel}: plaintext file under protected_source_dirs; use chezmoi add --encrypt")
+        if name.lower().endswith(".age") or "encrypted_" in name:
+            fail(f"{rel}: encrypted files belong in a private overlay")
+        if rel.startswith(protected_dirs):
+            fail(f"{rel}: protected source directories must stay empty in the public repo")
         if _is_forbidden_alma_target(rel):
             fail(f"{rel}: Alma runtime/operator state must never be tracked in this public repository")
 
@@ -580,34 +567,8 @@ SYSTEMD_POST_249_DIRECTIVES = {
 }
 
 
-MODERN_SYSTEMD_254_HOSTS = {"workstation", "laptop"}
-
-
-def _systemd_unit_target_hosts(rel: str, machines: dict) -> set[str]:
-    if rel == "private_dot_config/systemd/user/wg.service":
-        return {m for m, s in machines.items() if s.get("wg")}
-    if rel == "private_dot_config/systemd/user/alma-server.service":
-        return {m for m, s in machines.items() if s.get("alma")}
-    if rel == "private_dot_config/systemd/user/ssh-tunnel@.service":
-        return {m for m, s in machines.items() if s.get("tunnels")}
-    if rel == "private_dot_config/systemd/user/vpn@.service":
-        return {m for m, s in machines.items() if s.get("vpns")}
-    if rel == "private_dot_config/systemd/user/refresh-rate-on-power.service":
-        return {m for m, s in machines.items() if "laptop" in s.get("bundles", [])}
-    if rel == "private_dot_config/systemd/user/wayland-xhost.service":
-        return {m for m, s in machines.items() if "desktop" in s.get("bundles", [])}
-    if rel.startswith("system/"):
-        root = Path(rel).parts[1]
-        return {
-            m
-            for m, s in machines.items()
-            if s.get("manageSystem") and (m == root or root in s.get("bundles", []))
-        }
-    return set(machines)
-
-
-def check_systemd_unit_compatibility(tracked: list[tuple[str, str]], machines: dict) -> None:
-    """Reject systemd directives newer than 249 on units targeting Ubuntu 22.04 / non-254+ hosts."""
+def check_systemd_unit_compatibility(tracked: list[tuple[str, str]]) -> None:
+    """All public units must work on systemd 249."""
     for _mode, rel in tracked:
         name = Path(rel).name
         if name.startswith("symlink_"):
@@ -618,9 +579,7 @@ def check_systemd_unit_compatibility(tracked: list[tuple[str, str]], machines: d
         )
         if not is_unit or Path(rel).suffix not in {".service", ".socket", ".timer", ".conf"}:
             continue
-        legacy_hosts = sorted(_systemd_unit_target_hosts(rel, machines) - MODERN_SYSTEMD_254_HOSTS)
-        if not legacy_hosts:
-            continue
+
         for lineno, raw in enumerate((ROOT / rel).read_text(encoding="utf-8").splitlines(), start=1):
             stripped = raw.strip()
             if not stripped or stripped.startswith(("#", ";", "[")) or "=" not in stripped:
@@ -630,73 +589,8 @@ def check_systemd_unit_compatibility(tracked: list[tuple[str, str]], machines: d
             if min_ver is not None:
                 fail(
                     f"{rel}:{lineno}: systemd directive {key!r} requires systemd {min_ver}+ "
-                    f"(incompatible with systemd 249 baseline on {legacy_hosts})"
+                    "(incompatible with systemd 249)"
                 )
-
-
-def check_laptop_sshd_loopback_policy() -> None:
-    """Semantically verify laptop sshd_config.d drop-ins via offline non-root `sshd -T`."""
-    sshd_dropin = ROOT / "system/laptop/etc/ssh/sshd_config.d/10-dotfiles-loopback.conf"
-    socket_dropin = ROOT / "system/laptop/etc/systemd/system/ssh.socket.d/zz-dotfiles-loopback.conf"
-    if not sshd_dropin.is_file():
-        fail(f"missing laptop loopback sshd policy: {sshd_dropin.relative_to(ROOT)}")
-        return
-    if not socket_dropin.is_file():
-        fail(f"missing laptop loopback ssh.socket policy: {socket_dropin.relative_to(ROOT)}")
-        return
-
-    sshd_bin = shutil.which("sshd") or ("/usr/sbin/sshd" if Path("/usr/sbin/sshd").is_file() else None)
-    keygen_bin = shutil.which("ssh-keygen")
-    if not sshd_bin or not keygen_bin:
-        return
-
-    with tempfile.TemporaryDirectory(prefix="dotfiles-sshd-check-") as tmp:
-        tdir = Path(tmp)
-        host_key = tdir / "ssh_host_ed25519_key"
-        subprocess.run(
-            [keygen_bin, "-q", "-t", "ed25519", "-N", "", "-f", str(host_key)],
-            check=True,
-        )
-        cfg = tdir / "sshd_config"
-        cfg.write_text(
-            f"Include {sshd_dropin.parent}/*.conf\n"
-            "KbdInteractiveAuthentication no\n"
-            "UsePAM yes\n"
-            f"HostKey {host_key}\n"
-            f"PidFile {tdir / 'sshd.pid'}\n",
-            encoding="utf-8",
-        )
-        res = subprocess.run(
-            [sshd_bin, "-T", "-f", str(cfg), "-C", "user=nobody,host=localhost,addr=127.0.0.1"],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        if res.returncode != 0:
-            fail(f"laptop sshd_config.d failed `sshd -T`: {res.stderr.strip()}")
-            return
-        effective: dict[str, list[str]] = {}
-        for line in res.stdout.splitlines():
-            parts = line.strip().split(None, 1)
-            if len(parts) == 2:
-                effective.setdefault(parts[0].lower(), []).append(parts[1])
-        expected = {
-            "listenaddress": ["127.0.0.1:22", "100.64.0.3:22"],
-            "port": ["22"],
-            "addressfamily": ["inet"],
-            "pubkeyauthentication": ["yes"],
-            "authenticationmethods": ["publickey"],
-            "passwordauthentication": ["no"],
-            "kbdinteractiveauthentication": ["no"],
-            "gssapiauthentication": ["no"],
-            "hostbasedauthentication": ["no"],
-            "permitrootlogin": ["no"],
-            "allowusers": ["*@127.0.0.1", "*@100.64.0.0/24"],
-        }
-        for key, want in expected.items():
-            got = effective.get(key)
-            if got != want:
-                fail(f"laptop sshd -T effective {key}={got!r}, expected {want!r}")
 
 
 def _unescape_rust_string(raw: str) -> str:
@@ -810,12 +704,8 @@ def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, v
                 f"machines.{m_name}.pixi: cacheDir and detachedEnvironments must be set together "
                 "or both empty so rattler hardlinks stay on one filesystem"
             )
-        docs_path = spec.get("docs", "").strip()
-        if docs_path:
-            stem = Path(docs_path).name
-            expected = ROOT / "private_dot_agents/skills/private_machines/references" / f"encrypted_private_{stem}.age"
-            if not expected.is_file():
-                fail(f"machines.{m_name}.docs={docs_path!r} missing encrypted source {expected.relative_to(ROOT)}")
+        if spec.get("docs"):
+            fail(f"machines.{m_name}: private documentation belongs in an overlay")
 
     # Downloads catalog & bundle references.
     dl_catalog = downloads.get("downloads", {})
@@ -937,17 +827,6 @@ def check_skills_and_agent_links() -> None:
         if not openai_yaml.is_file() or "allow_implicit_invocation: false" not in openai_yaml.read_text(encoding="utf-8"):
             fail("asd-ste100 agents/openai.yaml must keep allow_implicit_invocation: false")
 
-    # private_machines must stay private_ with encrypted references.
-    if (skills_dir / "machines").exists():
-        fail("machines skill directory must carry private_ prefix (private_machines)")
-    pm_skill = skills_dir / "private_machines/SKILL.md"
-    if pm_skill.is_file():
-        text = pm_skill.read_text(encoding="utf-8")
-        for target in re.findall(r"\]\((references/[^)#]+)\)", text):
-            enc = skills_dir / "private_machines/references" / f"encrypted_private_{Path(target).name}.age"
-            if not enc.is_file():
-                fail(f"private_machines/SKILL.md links to {target!r} but {enc.relative_to(ROOT)} does not exist")
-
     # Global AGENTS.md symlink wiring for all four agents.
     expected_symlinks = {
         "private_dot_claude/symlink_CLAUDE.md": "../.agents/AGENTS.md",
@@ -992,9 +871,7 @@ def check_markdown_links(tracked: list[tuple[str, str]]) -> None:
                 target_path = target.split("#", 1)[0]
                 if not target_path:
                     continue
-                # Deployed encrypted machine references are validated separately above.
-                if rel == "private_dot_agents/skills/private_machines/SKILL.md" and target_path.startswith("references/"):
-                    continue
+
                 resolved = (path.parent / target_path).resolve()
                 # Also accept executable_ source-tree name for deployed skill scripts.
                 alt_exec = resolved.parent / f"executable_{resolved.name}"
@@ -1002,60 +879,48 @@ def check_markdown_links(tracked: list[tuple[str, str]]) -> None:
                     fail(f"{rel}:{lineno}: broken relative markdown link {raw_target!r}")
 
 
-def check_personal_fleet_chezmoidata(machines: dict) -> None:
-    """Personal fleet trust boundaries for vps, imrl, and sicc."""
-    vps = machines.get("vps", {})
-    if "secrets" in vps.get("bundles", []):
-        fail("machines.vps must never select the 'secrets' bundle")
-    if "vault" in vps.get("bundles", []):
-        fail("machines.vps must never select the 'vault' bundle")
-    for shared_host in ("imrl", "sicc"):
-        if "vault" in machines.get(shared_host, {}).get("bundles", []):
-            fail(f"machines.{shared_host} is a shared host and must never select the personal 'vault' bundle")
-    if vps.get("manageSystem", False):
-        fail("machines.vps must not enable manageSystem")
-    if vps.get("wg", False):
-        fail("machines.vps must not enable wg")
-    if vps.get("alma", False):
-        fail("machines.vps must not enable alma")
+def check_public_repo_independence(tracked: list[tuple[str, str]]) -> None:
+    def scan(rel: str, content: str, source: str) -> None:
+        if match := PERSONAL_NAME_RE.search(content):
+            line = content.count("\n", 0, match.start()) + 1
+            fail(f"{rel}:{line}: personal identifier in public source ({source})")
 
+    for _, rel in tracked:
+        if PERSONAL_NAME_RE.search(rel):
+            fail(f"{rel}: personal identifier in tracked path")
+        staged = subprocess.check_output(["git", "cat-file", "blob", f":{rel}"], cwd=ROOT)
+        scan(rel, staged.decode("utf-8", errors="replace"), "index")
+        path = ROOT / rel
+        if path.is_symlink():
+            scan(rel, os.readlink(path), "working tree")
+        elif path.is_file():
+            scan(rel, path.read_text(encoding="utf-8", errors="replace"), "working tree")
 
-def check_shared_code_independence() -> None:
-    """Block new personal host, org, or account names in production Rust and runtime scripts."""
-    matched_files: set[str] = set()
-    candidates = [p for p in sorted(APP_SRC.rglob("*.rs")) if p.relative_to(ROOT).as_posix() not in RUST_TEST_ONLY_FILES]
-    candidates.extend(ROOT / rel for rel in sorted(SHARED_PYTHON))
-    for directory in (RUNTIME, ROOT / "dot_local/libexec/dotfiles"):
-        candidates.extend(
-            p for p in sorted(directory.rglob("*"))
-            if p.is_file() and "__pycache__" not in p.parts and p.suffix not in {".pyc", ".pyo"}
-        )
-
-    for path in candidates:
-        rel = path.relative_to(ROOT).as_posix()
-        text = path.read_text(encoding="utf-8", errors="replace")
-        if rel.endswith(".rs"):
-            text = RUST_TEST_MOD_RE.split(text, maxsplit=1)[0]
-        match = PERSONAL_NAME_RE.search(text)
-        if not match:
-            continue
-        matched_files.add(rel)
-        if rel not in LEGACY_PERSONAL_FILES:
-            lineno = text[: match.start()].count("\n") + 1
-            fail(
-                f"{rel}:{lineno}: personal host/org name {match.group()!r} in shared code "
-                "(keep shared code free of personal names)"
-            )
-
-    for stale in sorted(LEGACY_PERSONAL_FILES - matched_files):
-        fail(f"{stale}: no longer contains personal names; remove it from LEGACY_PERSONAL_FILES")
+    data = tomllib.loads((ROOT / ".chezmoidata/machines.toml").read_text())
+    profiles = {
+        "minimal": ["core"],
+        "server": ["core", "dev"],
+        "desktop": ["core", "dev", "desktop"],
+        "container": [],
+    }
+    machines = data.get("machines", {})
+    if set(data) != {"machines"} or machines.keys() != profiles.keys():
+        fail("machines.toml must contain only the four public profiles")
+    for name, spec in machines.items():
+        if spec.get("bundles") != profiles.get(name) or spec.get("trust", "public") != "public":
+            fail(f"machines.{name}: unexpected public bundles or trust")
+        if spec.get("sudo") != (name in {"desktop", "container"}) or spec.get("manageSystem", False) != (name == "desktop"):
+            fail(f"machines.{name}: unexpected system privileges")
+    secrets = tomllib.loads((ROOT / ".chezmoidata/secrets.toml").read_text())
+    if secrets.get("secrets", {}).get("ageRecipient") != "":
+        fail("public ageRecipient must be empty")
 
 
 def check_rust_module_boundaries() -> None:
     """Prevent circular or personal-module imports between Rust domains."""
     wg = (APP_SRC / "wg.rs").read_text(encoding="utf-8")
-    if "crate::vpn" in wg or 'Some("um")' in wg:
-        fail('app/src/wg.rs must not reference crate::vpn or hardcoded "um" profile')
+    if "crate::vpn" in wg:
+        fail("app/src/wg.rs must use the underlay interface, not crate::vpn")
 
     for path in [
         *(APP_SRC / "upgrade").rglob("*.rs"),
@@ -1191,19 +1056,13 @@ def run_generic_invariants(
     check_system_invariants(tracked, machines, tools["bundles"])
     check_rust_module_boundaries()
     check_rust_remote_shell_snippets()
-    check_shared_code_independence()
+    check_public_repo_independence(tracked)
+    check_systemd_unit_compatibility(tracked)
     check_rust_passive_ssh_calls()
     check_dot_local_scripts(tracked)
     check_chezmoidata_invariants(machines, tools, downloads, vpns)
     check_skills_and_agent_links()
     check_markdown_links(tracked)
-
-
-def run_personal_fleet_invariants(tracked: list[tuple[str, str]], machines: dict) -> None:
-    """Regression checks specific to the maintainer's personal fleet."""
-    check_systemd_unit_compatibility(tracked, machines)
-    check_laptop_sshd_loopback_policy()
-    check_personal_fleet_chezmoidata(machines)
 
 
 def main() -> int:
@@ -1216,7 +1075,6 @@ def main() -> int:
     vpns = tomllib.loads((ROOT / ".chezmoidata/vpns.toml").read_text(encoding="utf-8")).get("vpns", {})
 
     run_generic_invariants(tracked, policy, machines, tools, downloads, mise_catalog, vpns)
-    run_personal_fleet_invariants(tracked, machines)
 
     if ERRORS:
         for err in ERRORS:

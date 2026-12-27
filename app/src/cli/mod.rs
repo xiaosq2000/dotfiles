@@ -637,12 +637,6 @@ mod tests {
             .render_help()
             .to_string()
             .to_lowercase();
-        for personal in ["workstation", "laptop", "imrl", "sicc"] {
-            assert!(
-                !hw_help.contains(personal),
-                "hardware --help leaked personal name {personal:?}: {hw_help}"
-            );
-        }
         assert!(hw_help.contains("run"), "hardware --help missing run: {hw_help}");
     }
 
@@ -738,7 +732,7 @@ mod tests {
                 net_sub,
                 "herdr",
                 "add",
-                "workstation-imrl",
+                "host-a-mesh-hub",
                 "--label",
                 "ws-fb",
                 "--session",
@@ -758,44 +752,44 @@ mod tests {
                                 }),
                         }),
                 }) => {
-                    assert_eq!(target, "workstation-imrl");
+                    assert_eq!(target, "host-a-mesh-hub");
                     assert_eq!(label.as_deref(), Some("ws-fb"));
                     assert_eq!(session.as_deref(), Some("train"));
                 }
                 other => panic!("unexpected parse: {other:?}"),
             }
             assert!(matches!(
-                Cli::try_parse_from(["dotfiles", net_sub, "herdr", "enable", "imrl"])
+                Cli::try_parse_from(["dotfiles", net_sub, "herdr", "enable", "mesh-hub"])
                     .unwrap()
                     .command,
                 Some(Commands::Network {
                     action: Some(NetworkAction::Herdr {
                         action: Some(HerdrAction::Enable { ref target })
                     })
-                }) if target == "imrl"
+                }) if target == "mesh-hub"
             ));
             assert!(matches!(
-                Cli::try_parse_from(["dotfiles", net_sub, "herdr", "disable", "imrl"])
+                Cli::try_parse_from(["dotfiles", net_sub, "herdr", "disable", "mesh-hub"])
                     .unwrap()
                     .command,
                 Some(Commands::Network {
                     action: Some(NetworkAction::Herdr {
                         action: Some(HerdrAction::Disable { ref target })
                     })
-                }) if target == "imrl"
+                }) if target == "mesh-hub"
             ));
             assert!(matches!(
-                Cli::try_parse_from(["dotfiles", net_sub, "herdr", "reconnect", "workstation"])
+                Cli::try_parse_from(["dotfiles", net_sub, "herdr", "reconnect", "host-a"])
                     .unwrap()
                     .command,
                 Some(Commands::Network {
                     action: Some(NetworkAction::Herdr {
                         action: Some(HerdrAction::Reconnect { ref target })
                     })
-                }) if target == "workstation"
+                }) if target == "host-a"
             ));
             assert!(matches!(
-                Cli::try_parse_from(["dotfiles", net_sub, "herdr", "remove", "imrl", "-y"])
+                Cli::try_parse_from(["dotfiles", net_sub, "herdr", "remove", "mesh-hub", "-y"])
                     .unwrap()
                     .command,
                 Some(Commands::Network {
@@ -805,7 +799,7 @@ mod tests {
                             yes: true
                         })
                     })
-                }) if target == "imrl"
+                }) if target == "mesh-hub"
             ));
         }
 

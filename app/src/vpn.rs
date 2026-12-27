@@ -4162,7 +4162,7 @@ mod tests {
 
     #[test]
     fn rbw_credential_parser_handles_raw_json_and_full_text() {
-        let raw_json = r#"{"id":"1","name":"UMPASS","data":{"username":"s1234567","password":"p a$s\"wörd"}}"#;
+        let raw_json = r#"{"id":"1","name":"Campus","data":{"username":"s1234567","password":"p a$s\"wörd"}}"#;
         let (u, p) = parse_rbw_credentials(raw_json).expect("parse raw json");
         assert_eq!(u, "s1234567");
         assert_eq!(p, "p a$s\"wörd");
@@ -4276,7 +4276,7 @@ mod tests {
         assert!(
             connect_nm_with_bin(
                 &fake_nmcli,
-                "University of Macau",
+                "Campus",
                 VpnProviderKind::IvantiPulse,
                 "bad\ninjection",
                 "https://sslvpn.example.edu"
@@ -4286,7 +4286,7 @@ mod tests {
 
         connect_nm_with_bin(
             &fake_nmcli,
-            "University of Macau",
+            "Campus",
             VpnProviderKind::IvantiPulse,
             canary,
             "https://sslvpn.example.edu",
@@ -4309,7 +4309,7 @@ mod tests {
 
         connect_nm_with_bin(
             &fake_nmcli,
-            "University of Macau",
+            "Campus",
             VpnProviderKind::IvantiNc,
             canary,
             "https://sslvpn.example.edu",
@@ -4613,7 +4613,7 @@ var Login = {
 
         let test_grace = Duration::from_millis(1200);
 
-        // 1. Happy path: silent headless sign-in fills UMPASS once and returns DSID.
+        // 1. Happy path: silent headless sign-in fills Campus once and returns DSID.
         let secret_pw = "p a$s'\"\\wörd-canary";
         let state1 = Arc::new(Mutex::new(StandInState {
             expected_user: "s1234567@example.edu".to_string(),
@@ -5212,12 +5212,12 @@ function syncBtn() {
     fn busy_ssh_cmdline_classifier_ignores_idle_mux_and_waypipe() {
         assert!(!is_busy_ssh_cmdline("ssh", b"ssh: /tmp/ssh-1000-abc [mux]\0"));
         assert!(!is_busy_ssh_cmdline("ssh", b"ssh\0-G\0hub\0"));
-        assert!(!is_busy_ssh_cmdline("ssh", b"ssh\0-O\0check\0workstation\0"));
-        assert!(!is_busy_ssh_cmdline("ssh", b"ssh\0-N\0-R\0/tmp/waypipe.sock\0workstation\0"));
-        assert!(is_busy_ssh_cmdline("ssh", b"ssh\0workstation\0"));
-        assert!(is_busy_ssh_cmdline("rsync", b"rsync\0-az\0workstation-bulk:/data/\0.\0"));
-        assert!(is_busy_ssh_cmdline("scp", b"scp\0a\0workstation-bulk:/tmp/\0"));
-        assert!(is_busy_ssh_cmdline("sftp", b"sftp\0workstation-bulk\0"));
+        assert!(!is_busy_ssh_cmdline("ssh", b"ssh\0-O\0check\0host-a\0"));
+        assert!(!is_busy_ssh_cmdline("ssh", b"ssh\0-N\0-R\0/tmp/waypipe.sock\0host-a\0"));
+        assert!(is_busy_ssh_cmdline("ssh", b"ssh\0host-a\0"));
+        assert!(is_busy_ssh_cmdline("rsync", b"rsync\0-az\0host-a-bulk:/data/\0.\0"));
+        assert!(is_busy_ssh_cmdline("scp", b"scp\0a\0host-a-bulk:/tmp/\0"));
+        assert!(is_busy_ssh_cmdline("sftp", b"sftp\0host-a-bulk\0"));
         assert!(!is_busy_ssh_cmdline(
             "mosh-client",
             b"mosh-client\x00100.64.0.2\x0060001\x00"

@@ -17,6 +17,7 @@
 {{- $downloads := list -}}
 {{- $systemPackages := list -}}
 {{- $config := list -}}
+{{- $providers := list -}}
 {{- if not (hasKey $m "bundles") -}}
 {{-   fail (printf "machine %q in .chezmoidata/machines.toml must declare a bundles list (use [] for config-only)" $.machine) -}}
 {{- end -}}
@@ -30,6 +31,21 @@
 {{-   $downloads = concat $downloads (get $spec "downloads" | default list) -}}
 {{-   $systemPackages = concat $systemPackages (get $spec "system_packages" | default list) -}}
 {{-   $config = concat $config (get $spec "config" | default list) -}}
+{{-   $providers = concat $providers (get $spec "hardware_providers" | default list) -}}
+{{- end -}}
+{{- if hasKey $m "hardware_providers" -}}
+{{-   $providers = $m.hardware_providers -}}
+{{- end -}}
+{{- range $id := list "keymap" "logid" "dgpu" "battery" "refresh" -}}
+{{-   if has $id $providers -}}
+{{-     $config = append $config (printf ".local/libexec/dotfiles/hardware.d/%s" $id) -}}
+{{-   end -}}
+{{- end -}}
+{{- if has "refresh" $providers -}}
+{{-   $config = concat $config (list
+        ".local/libexec/dotfiles/refresh-rate-on-power"
+        ".config/systemd/user/refresh-rate-on-power.service"
+        ".config/systemd/user/graphical-session.target.wants/refresh-rate-on-power.service") -}}
 {{- end -}}
 {{- if (get $m "alma" | default false) -}}
 {{-   $downloads = append $downloads "alma-server" -}}

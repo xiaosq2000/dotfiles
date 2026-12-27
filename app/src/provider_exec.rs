@@ -216,6 +216,75 @@ fn validate_trusted_dir(meta: fs::Metadata, label: &str, euid: u32) -> Result<()
     Ok(())
 }
 
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum NetworkStatus {
+    Direct,
+    Metered,
+}
+
+#[derive(Deserialize)]
+pub struct NetworkCost {
+    pub status: NetworkStatus,
+    pub label: String,
+    pub warning: Option<String>,
+}
+
+pub enum NetworkCostOutcome {
+    Absent,
+    Ok(NetworkCost),
+    Invalid(String),
+}
+
+/// A local hook may advise about downloads. It never authorizes a write.
+pub fn network_cost(home: &Path) -> NetworkCostOutcome {
+    use NetworkCostOutcome::{Absent, Invalid};
+
+    let config = crate::infra::xdg_config_home(home);
+    if !config.is_absolute() {
+        return Invalid("XDG_CONFIG_HOME must be absolute".into());
+    }
+    if config
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        return Absent;
+    }
+    let path = match resolve_trusted_path(
+        &config,
+        "network-cost",
+        &[("dotfiles", "dotfiles"), ("hooks", "hooks")],
+        false,
+        64,
+    ) {
+        Ok(ProviderPath::Installed(path)) => path,
+        Ok(ProviderPath::Missing(_)) => return Absent,
+        Err(reason) => return Invalid(reason),
+    };
+    let mut cmd = Command::new(path);
+    apply_sanitized_env(&mut cmd, false);
+    let stdout = match capture(&mut cmd, Duration::from_secs(2), 4096, 2048) {
+        CaptureOutcome::Exited { code: 0, stdout, .. } => stdout,
+        CaptureOutcome::Exited { code, .. } => return Invalid(format!("exit code {code}")),
+        CaptureOutcome::SpawnError(e) => return Invalid(format!("could not run: {e}")),
+        CaptureOutcome::TimedOut => return Invalid("timed out after 2 seconds".into()),
+        CaptureOutcome::StdoutOverflow => return Invalid("stdout exceeded 4 KiB".into()),
+    };
+    let Ok(mut cost) = serde_json::from_slice::<NetworkCost>(&stdout) else {
+        return Invalid("invalid JSON or network status".into());
+    };
+    cost.label = crate::ui::clean_route_label(&cost.label);
+    if cost.label.is_empty() {
+        return Invalid("empty route label".into());
+    }
+    cost.warning = cost
+        .warning
+        .as_deref()
+        .map(crate::ui::clean_route_label)
+        .filter(|s| !s.is_empty());
+    NetworkCostOutcome::Ok(cost)
+}
+
 pub enum ProviderPath {
     Installed(PathBuf),
     Missing(String),

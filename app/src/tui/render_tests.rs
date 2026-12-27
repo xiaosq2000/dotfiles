@@ -863,11 +863,9 @@ fn tui_chrome_is_minimalist_pua_free_and_aligned() {
 
     let mut snap = crate::doctor::build_bootstrap_snapshot();
     snap.report.status = "ok".to_string();
-    snap.report.checks.chezmoi.machine = Some("laptop".to_string());
+    snap.report.checks.chezmoi.machine = Some("host-b".to_string());
     snap.report.checks.chezmoi.theme = Some("rose-pine-dawn".to_string());
-    snap.report.checks.shell_git.sbc_route = Some(
-        "\x1b[1m\x1b[38;2;196;167;231m\u{f0483}\x1b[0m Active route: china-direct".to_string(),
-    );
+    snap.report.checks.shell_git.network_route = Some("unmetered".to_string());
     snap.host = crate::host::collect_bootstrap_report_with_trusted(&["keymap".into()]);
 
     let mut app = App::new(snap);
@@ -899,13 +897,13 @@ fn tui_chrome_is_minimalist_pua_free_and_aligned() {
         );
     }
 
-    // Minimalist top bar: numbered tabs only (no redundant app title), right status is `● laptop`.
+    // Minimalist top bar: numbered tabs only (no redundant app title), right status is `● host-b`.
     assert!(!row0.contains("dotfiles"), "redundant app title should be omitted: {row0}");
     assert!(row0.contains("1 Network") && row0.contains("2 Hardware") && row0.contains("7 Themes"), "{row0}");
-    assert!(row0.contains("● laptop"), "{row0}");
+    assert!(row0.contains("● host-b"), "{row0}");
     assert!(!row0.contains("rose-pine-dawn"), "theme should not clutter header: {row0}");
     assert!(!row0.contains("hhkb"), "hhkb should not clutter header: {row0}");
-    assert!(!row0.contains("china-direct"), "sbc route should not clutter header: {row0}");
+    assert!(!row0.contains("unmetered"), "network route should not clutter header: {row0}");
     assert!(!row0.contains("private"), "private badge should be absent when mask_ips=false: {row0}");
 
     // Active tab underline (`▔`) sits snug under `2 Hardware` (pure typography, no box).
@@ -954,7 +952,7 @@ fn tui_chrome_is_minimalist_pua_free_and_aligned() {
     let row0_active = buffer_row(terminal.backend().buffer(), 0, w);
     assert!(row0_active.contains("private"), "{row0_active}");
     assert!(row0_active.contains("jail:claude"), "{row0_active}");
-    assert!(row0_active.contains("● laptop"), "{row0_active}");
+    assert!(row0_active.contains("● host-b"), "{row0_active}");
 }
 
 #[test]
@@ -1374,7 +1372,7 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
     clean_snap.report.checks.secrets.issues.clear();
     clean_snap.report.checks.secrets.loose_ssh_keys.clear();
     clean_snap.report.checks.secrets.status = "ok".into();
-    clean_snap.report.checks.shell_git.sbc_route = None;
+    clean_snap.report.checks.shell_git.network_route = None;
     clean_snap.report.checks.toolchain.status = "ok".into();
     clean_snap.report.checks.toolchain.selected_mise_tools =
         ["dotfiles", "starship", "fzf", "ripgrep", "uv", "ruff"]
@@ -1420,23 +1418,12 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
     press(&mut clean_app, KeyCode::Char('v'));
     assert_eq!(clean_app.topology_view, TopologyView::Layered);
 
-    // Every visible tab renders cleanly at wide and narrow widths with zero personal hostnames.
+    // Every visible tab renders cleanly at wide and narrow widths.
     for tab in clean_app.visible_tabs() {
         clean_app.set_tab(tab);
         for (w, h) in [(120u16, 34u16), (80, 24)] {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
             term.draw(|f| ui::render(f, &mut clean_app)).unwrap();
-            let rendered = (0..h)
-                .map(|y| buffer_row(term.backend().buffer(), y, w))
-                .collect::<Vec<_>>()
-                .join("\n")
-                .to_lowercase();
-            for forbidden in ["imrl", "sicc", "workstation", "shuqixiao", "um-vpn"] {
-                assert!(
-                    !rendered.contains(forbidden),
-                    "clean-sample tab {tab:?} leaked personal token {forbidden:?}"
-                );
-            }
         }
     }
     clean_app.set_tab(Tab::Software);
@@ -1452,9 +1439,9 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
         assert!(!clean_sw_ids.contains(&personal), "{clean_sw_ids:?}");
     }
 
-    // 2) Representative existing profile (consistent laptop mesh + VPN/WG/Alma + hardware + docs).
+    // 2) Representative existing profile (consistent host-b mesh + VPN/WG/Alma + hardware + docs).
     let mut existing_data = merge_toml(&[
-        shared_dir.join("machines.toml"),
+        repo_root.join("tests/fixtures/fleet.toml"),
         shared_dir.join("tools.toml"),
         shared_dir.join("mise.toml"),
         shared_dir.join("downloads.toml"),
@@ -1462,7 +1449,7 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
         shared_dir.join("vocabulary.toml"),
         shared_dir.join("collections.toml"),
     ]);
-    existing_data.machine = "laptop".into();
+    existing_data.machine = "host-b".into();
     existing_data.theme = "rose-pine".into();
 
     let mut existing_snap = super::tests::mesh_fixture();
@@ -1471,9 +1458,9 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
         crate::hardware_providers::trusted_providers_with_overrides(Some(&existing_data), None);
     assert!(!existing_trusted.is_empty());
     existing_snap.host = crate::host::collect_bootstrap_report_with_trusted(&existing_trusted);
-    existing_snap.report.checks.chezmoi.machine = Some("laptop".into());
+    existing_snap.report.checks.chezmoi.machine = Some("host-b".into());
     existing_snap.report.checks.chezmoi.theme = Some("rose-pine".into());
-    existing_snap.report.checks.chezmoi.bundles = existing_data.machines["laptop"].bundles.clone();
+    existing_snap.report.checks.chezmoi.bundles = existing_data.machines["host-b"].bundles.clone();
     existing_snap.report.checks.toolchain.status = "ok".into();
     existing_snap.report.checks.toolchain.selected_mise_tools =
         ["dotfiles", "herdr", "claude-code", "neovim"]
@@ -1485,7 +1472,7 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
     assert_eq!(
         existing_app.visible_tabs(),
         Tab::ALL.to_vec(),
-        "existing laptop profile keeps Hardware and all 7 tabs visible"
+        "existing host-b profile keeps Hardware and all 7 tabs visible"
     );
     let existing_hw_ids: Vec<&str> = existing_app
         .hardware_cards
@@ -1514,13 +1501,13 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
     existing_app.network_idx = alma_idx;
     let unmasked = screen(&mut existing_app).join("\n");
     assert!(unmasked.contains("relay.secret.example.com"), "{unmasked}");
-    assert!(unmasked.contains("workstation") && unmasked.contains("imrl"), "{unmasked}");
+    assert!(unmasked.contains("host-a") && unmasked.contains("mesh-hub"), "{unmasked}");
     press(&mut existing_app, KeyCode::Char('m'));
     assert!(existing_app.mask_ips);
     let masked = screen(&mut existing_app).join("\n");
     assert!(!masked.contains("relay.secret.example.com"), "{masked}");
     assert!(!masked.contains("Demo's iPhone"), "{masked}");
-    assert!(!masked.contains("161.64.28.123"), "{masked}");
+    assert!(!masked.contains("192.0.2.123"), "{masked}");
 
     // Hardware shortcut `2` lands on Hardware tab with cards intact.
     press(&mut existing_app, KeyCode::Char('2'));

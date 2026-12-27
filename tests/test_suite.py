@@ -195,7 +195,7 @@ class UnitChecks(unittest.TestCase):
     def test_agent_jail_and_policy(self):
         _run_script([sys.executable, str(TESTS / "check_agent_jail.py")])
 
-    def test_hardware_providers_laptop(self):
+    def test_hardware_providers_power(self):
         _run_script([sys.executable, str(TESTS / "check_hw_laptop.py")])
 
     def test_hardware_providers_desktop(self):
@@ -257,16 +257,21 @@ class ChezmoiChecks(unittest.TestCase):
         rec_tmpl = ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl"
 
         def render_sys_cfg(dest: Path, machine: str, system_policy: dict) -> Path:
-            override = {"machine": machine, "system_policy": system_policy}
+            override = {"machine": "desktop" if machine == "demo" else machine, "system_policy": system_policy}
             raw = subprocess.check_output(
                 [
-                    "chezmoi", "--source", str(ROOT), "--no-tty",
+                    "chezmoi", "--source", str(ROOT), "--no-tty", "--config", str(empty_config),
                     "--override-data", json.dumps(override),
                     "execute-template", "--file", str(rec_tmpl),
                 ],
-                text=True,
+                env=base_env, text=True,
             )
-            dest.write_text(raw, encoding="utf-8")
+            cfg = json.loads(raw)
+            if machine == "demo":
+                cfg["source_dir"] = str(root)
+                cfg["bundles"] = ["demo"]
+                cfg["system_packages"] = {}
+            dest.write_text(json.dumps(cfg), encoding="utf-8")
             return dest
 
         with tempfile.TemporaryDirectory(prefix="dotfiles-sysprune-") as tmp:
@@ -301,9 +306,11 @@ class ChezmoiChecks(unittest.TestCase):
                 "XDG_DATA_HOME": str(home / ".local/share"),
             }
 
+            empty_config = root / "chezmoi.toml"
+            empty_config.touch()
             cfg_prune = render_sys_cfg(
                 root / "rec-prune.json",
-                "workstation",
+                "desktop",
                 {
                     "manifest_path": str(manifest),
                     "allowed_prune_prefixes": [f"{allowed_dir}/"],
@@ -436,13 +443,6 @@ class ChezmoiChecks(unittest.TestCase):
             (crash_stub / "dpkg-query").chmod(0o755)
             (crash_stub / "sshd").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             (crash_stub / "sshd").chmod(0o755)
-            (crash_stub / "cc").write_text(
-                '#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do\n'
-                '  if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi\n'
-                'done\n[ -n "$out" ] && : > "$out"\nexit 0\n',
-                encoding="utf-8",
-            )
-            (crash_stub / "cc").chmod(0o755)
             initramfs_log = root / "sys-initramfs.log"
             initramfs_mode = root / "sys-initramfs.mode"
             initramfs_mode.write_text("ok", encoding="utf-8")
@@ -463,10 +463,18 @@ class ChezmoiChecks(unittest.TestCase):
                 encoding="utf-8",
             )
             (crash_stub / "systemctl").chmod(0o755)
-            crash_manifest = root / "crash-laptop-manifest"
+            for rel, content in {
+                "etc/systemd/logind.conf.d/10-dotfiles-lid.conf": "[Login]\nHandleLidSwitch=ignore\n",
+                "etc/modprobe.d/nvidia-pm.conf": "options demo power=1\n",
+                "etc/ssh/sshd_config.d/10-dotfiles-loopback.conf": "ListenAddress 127.0.0.1\n",
+            }.items():
+                target = root / "system/demo" / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content)
+            crash_manifest = root / "crash-demo-manifest"
             cfg_crash = render_sys_cfg(
                 root / "rec-crash.json",
-                "laptop",
+                "demo",
                 {
                     "manifest_path": str(crash_manifest),
                     "allowed_prune_prefixes": [],
@@ -488,7 +496,7 @@ class ChezmoiChecks(unittest.TestCase):
             self.assertIn("# logind-sha256: pending\n", crash_manifest_txt)
             self.assertIn("/etc/systemd/logind.conf.d/10-dotfiles-lid.conf\n", crash_manifest_txt)
 
-            # 2) Laptop run with --no-initramfs completes logind HUP, writes final logind sha256,
+            # 2) Demo run with --no-initramfs completes logind HUP, writes final logind sha256,
             #    retains `# initramfs-sha256: pending`, and returns deferred (initramfs_skipped).
             sc_log.write_text("", encoding="utf-8")
             sshd_log.write_text("", encoding="utf-8")
@@ -501,29 +509,29 @@ class ChezmoiChecks(unittest.TestCase):
                 encoding="utf-8",
             )
             (crash_stub / "systemctl").chmod(0o755)
-            ok_laptop = subprocess.run(
+            ok_demo = subprocess.run(
                 [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_crash), "--no-initramfs", "--json"],
                 env=crash_env,
                 text=True,
                 capture_output=True,
                 check=False,
             )
-            self.assertEqual(ok_laptop.returncode, 0, ok_laptop.stderr)
-            ok_laptop_json = json.loads(ok_laptop.stdout)
-            self.assertEqual(ok_laptop_json["status"], "deferred", ok_laptop_json)
-            self.assertEqual(ok_laptop_json["domains"]["system"]["reason"], "initramfs_skipped", ok_laptop_json)
-            self.assertIn("--no-initramfs", ok_laptop_json["domains"]["system"]["retry_hint"])
-            sc_laptop = sc_log.read_text(encoding="utf-8")
-            self.assertIn("daemon-reload", sc_laptop)
-            self.assertIn("kill --kill-who=main -s HUP systemd-logind.service", sc_laptop)
+            self.assertEqual(ok_demo.returncode, 0, ok_demo.stderr)
+            ok_demo_json = json.loads(ok_demo.stdout)
+            self.assertEqual(ok_demo_json["status"], "deferred", ok_demo_json)
+            self.assertEqual(ok_demo_json["domains"]["system"]["reason"], "initramfs_skipped", ok_demo_json)
+            self.assertIn("--no-initramfs", ok_demo_json["domains"]["system"]["retry_hint"])
+            sc_demo = sc_log.read_text(encoding="utf-8")
+            self.assertIn("daemon-reload", sc_demo)
+            self.assertIn("kill --kill-who=main -s HUP systemd-logind.service", sc_demo)
             self.assertLess(
-                sc_laptop.index("daemon-reload"),
-                sc_laptop.index("kill --kill-who=main -s HUP systemd-logind.service"),
+                sc_demo.index("daemon-reload"),
+                sc_demo.index("kill --kill-who=main -s HUP systemd-logind.service"),
             )
-            lid_bytes = (ROOT / "system/laptop/etc/systemd/logind.conf.d/10-dotfiles-lid.conf").read_bytes()
+            lid_bytes = (root / "system/demo/etc/systemd/logind.conf.d/10-dotfiles-lid.conf").read_bytes()
             lid_part = f"/etc/systemd/logind.conf.d/10-dotfiles-lid.conf={hashlib.sha256(lid_bytes).hexdigest()}"
             expected_logind_sha = hashlib.sha256(lid_part.encode()).hexdigest()
-            nvidia_bytes = (ROOT / "system/laptop/etc/modprobe.d/nvidia-pm.conf").read_bytes()
+            nvidia_bytes = (root / "system/demo/etc/modprobe.d/nvidia-pm.conf").read_bytes()
             nvidia_part = f"/etc/modprobe.d/nvidia-pm.conf={hashlib.sha256(nvidia_bytes).hexdigest()}"
             expected_initramfs_sha = hashlib.sha256(nvidia_part.encode()).hexdigest()
             lap_manifest_txt = crash_manifest.read_text(encoding="utf-8")
@@ -574,7 +582,45 @@ class ChezmoiChecks(unittest.TestCase):
             self.assertNotIn(f"updated {crash_manifest}", noop_actions)
             self.assertEqual(len(initramfs_log.read_text(encoding="utf-8").splitlines()), 2)
 
-            # Verify sshd activation on fresh laptop root runs `sshd -t` and enables `ssh.socket`.
+            # Compile a disposable provider, then rebuild only if its library is stale.
+            if not shutil.which("cc"):
+                stub_cc = crash_stub / "cc"
+                stub_cc.write_text(
+                    "#!/bin/sh\n"
+                    'out=""\n'
+                    'while [ "$#" -gt 0 ]; do\n'
+                    '  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi\n'
+                    '  shift\n'
+                    'done\n'
+                    '[ -n "$out" ] || exit 2\n'
+                    "printf '\\177ELFstub' > \"$out\"\n",
+                    encoding="utf-8",
+                )
+                stub_cc.chmod(0o755)
+            source = "/usr/share/dotfiles/openconnect-keepalive.c"
+            library = "/usr/lib/dotfiles/libopenconnect-keepalive.so"
+            demo_c = root / "system/demo" / source.lstrip("/")
+            demo_c.parent.mkdir(parents=True)
+            demo_c.write_text("int demo(void) { return 1; }\n")
+            installed_c = crash_root / source.lstrip("/")
+            installed_so = crash_root / library.lstrip("/")
+
+            def sync_demo():
+                output = subprocess.check_output(
+                    [sys.executable, "-B", str(reconcile_bin), "--domain", "system", "--config", str(cfg_crash), "--json"],
+                    env=crash_env, text=True,
+                )
+                return json.loads(output)["actions"]
+
+            self.assertIn(f"built {library}", sync_demo())
+            self.assertEqual(installed_c.read_bytes(), demo_c.read_bytes())
+            self.assertTrue(installed_so.read_bytes().startswith(b"\x7fELF"))
+            self.assertNotIn(f"built {library}", sync_demo())
+            os.utime(installed_so, (1, 1))
+            self.assertIn(f"built {library}", sync_demo())
+            self.assertGreaterEqual(installed_so.stat().st_mtime_ns, installed_c.stat().st_mtime_ns)
+
+            # Verify sshd activation on fresh demo root runs `sshd -t` and enables `ssh.socket`.
             sc_log.write_text("", encoding="utf-8")
             sshd_log.write_text("", encoding="utf-8")
             (crash_root / "etc/ssh/sshd_config.d/10-dotfiles-loopback.conf").unlink()
@@ -589,7 +635,7 @@ class ChezmoiChecks(unittest.TestCase):
             self.assertIn("-t", sshd_log.read_text(encoding="utf-8"))
             self.assertIn("enable --now ssh.socket", sc_log.read_text(encoding="utf-8"))
 
-            # 3) Deselecting laptop (rendering workstation) prunes 10-dotfiles-lid.conf + retires ssh listener + sends HUP.
+            # 3) Deselecting demo (rendering desktop) prunes 10-dotfiles-lid.conf + retires ssh listener + sends HUP.
             #    With --no-initramfs, old `# initramfs-sha256:` is retained and returns deferred until normal sync runs.
             sc_log.write_text("", encoding="utf-8")
             (crash_stub / "systemctl").write_text(
@@ -604,10 +650,10 @@ class ChezmoiChecks(unittest.TestCase):
             (crash_stub / "systemctl").chmod(0o755)
             cfg_deselect = render_sys_cfg(
                 root / "rec-deselect.json",
-                "workstation",
+                "desktop",
                 {
                     "manifest_path": str(crash_manifest),
-                    "allowed_prune_prefixes": ["/etc/systemd/logind.conf.d/", "/etc/ssh/sshd_config.d/", "/etc/modprobe.d/"],
+                    "allowed_prune_prefixes": ["/etc/systemd/logind.conf.d/", "/etc/ssh/sshd_config.d/", "/etc/modprobe.d/", source],
                     "superseded_files": [],
                     "test_root_prefix": str(crash_root),
                 },
@@ -622,6 +668,8 @@ class ChezmoiChecks(unittest.TestCase):
             self.assertEqual(deselect_run.returncode, 0, deselect_run.stderr)
             self.assertEqual(json.loads(deselect_run.stdout)["domains"]["system"]["reason"], "initramfs_skipped")
             self.assertFalse((crash_root / "etc/systemd/logind.conf.d/10-dotfiles-lid.conf").exists())
+            self.assertFalse(installed_c.exists())
+            self.assertFalse(installed_so.exists())
             sc_deselect = sc_log.read_text(encoding="utf-8")
             self.assertIn("kill --kill-who=main -s HUP systemd-logind.service", sc_deselect)
             self.assertIn("disable --now ssh.socket", sc_deselect)
@@ -987,7 +1035,7 @@ class ChezmoiChecks(unittest.TestCase):
                 subprocess.check_output(
                     [
                         "chezmoi", "--source", str(ROOT), "--destination", str(home), "--no-tty",
-                        "--override-data", json.dumps({"machine": "workstation"}),
+                        "--override-data", json.dumps({"machine": "desktop", "machines": {"desktop": {"alma": True, "almaAlwaysOn": True}}}),
                         "execute-template", "--file", str(rec_tmpl),
                     ],
                     env=env,

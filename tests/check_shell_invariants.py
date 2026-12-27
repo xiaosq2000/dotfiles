@@ -446,7 +446,7 @@ def check_mosh_wrapper_invariants() -> None:
 
         config = Path(td) / "config"
         (config / "dotfiles").mkdir(parents=True)
-        (config / "dotfiles/mosh-pixi-hosts").write_text("sicc\n")
+        (config / "dotfiles/mosh-pixi-hosts").write_text("lab-node\n")
 
         def run_mosh(cmd: str, extra_env: dict[str, str] | None = None) -> list[str]:
             env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
@@ -463,43 +463,64 @@ def check_mosh_wrapper_invariants() -> None:
             )
             return res.stdout.splitlines()
 
-        ws = run_mosh("mosh workstation")
+        ws = run_mosh("mosh host-a")
         assert ws == [
             "--ssh=ssh -o ControlMaster=no -o ControlPath=none",
             "--server=env MOSH_SERVER_NETWORK_TMOUT=259200 mosh-server",
-            "workstation",
+            "host-a",
         ], ws
 
         custom = run_mosh("mosh user@dev", {"DOTFILES_MOSH_PIXI_HOSTS": "gpu dev"})
         assert custom[-3:] == ["--", "zsh", "-l"] and ".pixi/bin/mosh-server" in custom[1]
-        sicc_port = run_mosh("mosh -p 60001 sicc")
-        assert sicc_port == [
+        lab_node_port = run_mosh("mosh -p 60001 lab-node")
+        assert lab_node_port == [
             "--ssh=ssh -o ControlMaster=no -o ControlPath=none",
             "--server=env MOSH_SERVER_NETWORK_TMOUT=259200 $HOME/.pixi/bin/mosh-server",
             "-p",
             "60001",
-            "sicc",
+            "lab-node",
             "--",
             "zsh",
             "-l",
-        ], sicc_port
+        ], lab_node_port
 
-        sicc_ssh = run_mosh("mosh --ssh ssh sicc")
-        assert sicc_ssh == [
+        lab_node_ssh = run_mosh("mosh --ssh ssh lab-node")
+        assert lab_node_ssh == [
             "--server=env MOSH_SERVER_NETWORK_TMOUT=259200 $HOME/.pixi/bin/mosh-server",
             "--ssh",
             "ssh",
-            "sicc",
+            "lab-node",
             "--",
             "zsh",
             "-l",
-        ], sicc_ssh
+        ], lab_node_ssh
 
-        injected = run_mosh("mosh workstation", {"MOSH_SERVER_NETWORK_TMOUT": "10; id"})
+        injected = run_mosh("mosh host-a", {"MOSH_SERVER_NETWORK_TMOUT": "10; id"})
         assert "--server=env MOSH_SERVER_NETWORK_TMOUT=259200 mosh-server" in injected, injected
 
 
+def check_shell_extensions() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        home = Path(td)
+        config = home / "config"
+        extensions = config / "dotfiles/shell.d"
+        extensions.mkdir(parents=True)
+        env = {"HOME": td, "XDG_CONFIG_HOME": str(config), "PATH": os.environ["PATH"]}
+        for shell in ("bash", "zsh"):
+            rc = f"{shell}rc"
+            body = (ROOT / f"dot_{rc}").read_text().split("# Optional machine-local", 1)[1]
+            snippet = body.split("\n", 1)[1].split("\n\n", 1)[0].split("unset -f _has")[0]
+            flags = ["--norc", "-c"] if shell == "bash" else ["-fc"]
+            command = [shell, *flags, snippet + '\necho "${loaded:-empty}"']
+            assert subprocess.check_output(command, env=env, text=True).strip() == "empty"
+            for name in ("20", "10"):
+                (extensions / f"{name}.{shell}").write_text(f'loaded="${{loaded:-}}{name}"\n')
+            (home / f".{rc}.local").write_text('loaded="${loaded}local"\n')
+            assert subprocess.check_output(command, env=env, text=True).strip() == "1020local"
+
+
 def main() -> int:
+    check_shell_extensions()
     check_env_sh()
     check_zshenv_non_interactive_silent()
     check_zshrc_invariants()

@@ -1746,12 +1746,12 @@ mod tests {
     #[test]
     fn parses_tunnel_instance_names() {
         assert_eq!(
-            parse_tunnel_instance_name("ssh-tunnel@imrl.service").as_deref(),
-            Some("imrl")
+            parse_tunnel_instance_name("ssh-tunnel@mesh-hub.service").as_deref(),
+            Some("mesh-hub")
         );
         assert_eq!(parse_tunnel_instance_name("ssh-tunnel@.service"), None);
         assert_eq!(parse_tunnel_instance_name("refresh-rate-on-power.service"), None);
-        assert_eq!(tunnel_unit_name("imrl"), "ssh-tunnel@imrl.service");
+        assert_eq!(tunnel_unit_name("mesh-hub"), "ssh-tunnel@mesh-hub.service");
         assert_eq!(tunnel_state_label("active"), "on");
         assert_eq!(tunnel_state_label("activating"), "retrying");
         assert_eq!(tunnel_state_label("unknown"), "unknown");
@@ -1828,7 +1828,7 @@ Inter-|   Receive                                                |  Transmit
         assert_eq!(spark.len(), 5);
         assert_eq!(spark[2], ('×', SparkSampleKind::Loss));
 
-        // Trans-oceanic WAN peers (e.g. US VPS) treat 350ms as normal Ok and only warn >= 600ms.
+        // Trans-oceanic WAN peers (e.g. US server) treat 350ms as normal Ok and only warn >= 600ms.
         assert_eq!(warn_rtt_threshold_ms(true), CAMPUS_WARN_RTT_MS);
         assert_eq!(warn_rtt_threshold_ms(false), WAN_WARN_RTT_MS);
         let mut wan_series = LatencySeries::default();
@@ -1838,7 +1838,7 @@ Inter-|   Receive                                                |  Transmit
         assert_eq!(wan_spark[0].1, SparkSampleKind::Ok);
         assert_eq!(wan_spark[1].1, SparkSampleKind::Warn);
 
-        // TCP fallback probe succeeds against a local TCP listener (mirrors ICMP-blocked VPS).
+        // TCP fallback probe succeeds against a local TCP listener (mirrors ICMP-blocked server).
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let tcp_ms = tcp_probe_once("127.0.0.1", port, Duration::from_secs(1));
@@ -1861,12 +1861,12 @@ controlpath /tmp/ssh-1000-deadbeef
         assert_eq!(cfg.proxy_jump, None);
         assert_eq!(cfg.control_path.as_deref(), Some("/tmp/ssh-1000-deadbeef"));
 
-        let raw_mosh = b"/usr/bin/mosh-client\0-#\0workstation\0|\x00100.64.0.2\x0060001\0";
+        let raw_mosh = b"/usr/bin/mosh-client\0-#\0host-a\0|\x00100.64.0.2\x0060001\0";
         let sess = parse_mosh_cmdline(4321, raw_mosh).expect("parsed mosh-client");
         assert_eq!(sess.pid, 4321);
-        assert_eq!(sess.label.as_deref(), Some("workstation"));
+        assert_eq!(sess.label.as_deref(), Some("host-a"));
         assert_eq!(sess.target_ip.as_deref(), Some("100.64.0.2"));
-        assert!(parse_mosh_cmdline(4322, b"/usr/bin/ssh\0imrl\0").is_none());
+        assert!(parse_mosh_cmdline(4322, b"/usr/bin/ssh\0mesh-hub\0").is_none());
         assert_eq!(parse_mux_check_pid("Master running (pid=98765)\n"), Some(98765));
     }
 

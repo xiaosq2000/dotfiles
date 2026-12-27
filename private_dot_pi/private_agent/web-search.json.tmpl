@@ -1,11 +1,7 @@
-{
+{{- $config := `{
   "githubClone": {
     "enabled": false
   },
-  "openaiSearchModel": "gpt-6.2-sol",
-  "openaiSearchProviders": [
-    "openai-codex"
-  ],
   "pdf": {
     "enabled": true,
     "provider": "unpdf"
@@ -42,4 +38,16 @@
   "youtube": {
     "enabled": false
   }
-}
+}` | fromJson -}}
+{{- $agents := get . "agents" | default dict -}}
+{{- $overlays := get $agents "overlays" | default dict -}}
+{{- $layers := list $agents -}}
+{{- range $name := append (keys (omit $overlays "local") | sortAlpha) "local" -}}
+{{-   with get $overlays $name -}}
+{{-     $layers = append $layers . -}}
+{{-   end -}}
+{{- end -}}
+{{- range $layers -}}
+{{-   $config = mustMergeOverwrite $config (get (get . "pi" | default dict) "web_search" | default dict) -}}
+{{- end -}}
+{{ $config | toPrettyJson }}

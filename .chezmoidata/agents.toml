@@ -91,57 +91,10 @@ defaultTools = ["+codemode"]
 selfUpdateCommand = ["mise", "upgrade", "github:earendil-works/pi"]
 # Exclude desktop-synced Claude/Codex app skills that rely on unavailable MCPs.
 skills = ["!~/.agents/skills/synced/**"]
-enabledModels = [
-    "google-ai-ultra/gemini-4-neon",
-    "google-ai-ultra/gemini-4-carbon",
-    "openai-codex/gpt-6.2-sol",
-    "openai-codex/gpt-6.3-astra",
-]
-
-[agents.pi.modelThinkingLevels]
-"google-ai-ultra/gemini-4-neon" = "xhigh"
-"google-ai-ultra/gemini-4-carbon" = "high"
-"openai-codex/gpt-6.2-sol" = "high"
-"openai-codex/gpt-6.3-astra" = "xhigh"
 
 [agents.pi.notices]
 cacheMisses = true
 
-[agents.pi.compaction.modelOverrides]
-# Compact near 248K to leave headroom for Astra's 272K context window.
-# Sol has a 500K window; Gemini 4 has a 1,048,576-token window.
-"openai-codex/gpt-6.2-sol" = { reserveTokens = 252000 }
-"google-ai-ultra/gemini-4-neon" = { reserveTokens = 800000, keepRecentTokens = 40000 }
-"google-ai-ultra/gemini-4-carbon" = { reserveTokens = 800000, keepRecentTokens = 40000 }
-
 [agents.pi.subagents]
 # Subagents inherit global ~/.pi/agent/AGENTS.md alongside project instructions.
 defaultInheritGlobalContext = true
-
-[agents.pi.subagents.modelScope]
-enforce = true
-strict = true
-allow = [
-    "google-ai-ultra/gemini-4-neon",
-    "google-ai-ultra/gemini-4-carbon",
-    "openai-codex/gpt-6.2-sol",
-    "openai-codex/gpt-6.3-astra",
-]
-
-# Role split: Sol for codebase recon & web research, Neon for coding & delegated
-# execution, inherited parent model for forked oracle (preserves prompt cache &
-# thinking level), and cross-vendor Astra/Carbon for review, evidence auditing,
-# and top-level architecture/theory (/council with council-astra & council-carbon).
-[agents.pi.subagents.agentOverrides]
-scout = { model = "openai-codex/gpt-6.2-sol", thinking = "high" }
-researcher = { model = "openai-codex/gpt-6.2-sol", thinking = "high" }
-worker = { model = "google-ai-ultra/gemini-4-neon", thinking = "xhigh" }
-delegate = { model = "google-ai-ultra/gemini-4-neon", thinking = "high" }
-oracle = { model = "inherit", thinking = false }
-reviewer = { model = "openai-codex/gpt-6.3-astra", thinking = "xhigh" }
-evidence-auditor = { model = "openai-codex/gpt-6.3-astra", thinking = "xhigh" }
-
-# Keep reviews independent when the parent uses Codex (Sol or Astra).
-[agents.pi.subagents.agentOverridesByProvider.openai-codex]
-reviewer = { model = "google-ai-ultra/gemini-4-carbon", thinking = "high" }
-evidence-auditor = { model = "google-ai-ultra/gemini-4-carbon", thinking = "high" }

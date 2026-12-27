@@ -42,15 +42,15 @@ return {
 \definecolor{amber}{HTML}{FFAA00}
 \definecolor{green}{HTML}{00B000}
 %
-\definecolor{um-blue}{HTML}{002855}
-\definecolor{um-gold}{HTML}{84754E}
-\definecolor{um-red}{HTML}{Ef3340}
-\definecolor{um-yellow}{HTML}{84754E}
+\definecolor{slide-blue}{HTML}{002855}
+\definecolor{slide-gold}{HTML}{84754E}
+\definecolor{slide-red}{HTML}{Ef3340}
+\definecolor{slide-yellow}{HTML}{84754E}
 %
-% \colorlet{blue}{um-blue}
-% \colorlet{gold}{um-gold}
-% \colorlet{red}{um-red}
-% \colorlet{yellow}{um-yellow}
+% \colorlet{blue}{slide-blue}
+% \colorlet{gold}{slide-gold}
+% \colorlet{red}{slide-red}
+% \colorlet{yellow}{slide-yellow}
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 %%%%%%%%%%%%%%%%%% personal modification of the beamer theme %%%%%%%%%%%%%%%%%%%
@@ -59,10 +59,10 @@ return {
 \useinnertheme{rectangles}
 
 % color
-\setbeamercolor{frametitle}{fg=black!2, bg=um-blue}
-\setbeamercolor{progress bar}{fg=um-gold, bg=um-gold!20}
-\setbeamercolor{item projected}{fg=black!2, bg=um-gold}
-\setbeamercolor{itemize item}{fg=um-gold}
+\setbeamercolor{frametitle}{fg=black!2, bg=slide-blue}
+\setbeamercolor{progress bar}{fg=slide-gold, bg=slide-gold!20}
+\setbeamercolor{item projected}{fg=black!2, bg=slide-gold}
+\setbeamercolor{itemize item}{fg=slide-gold}
 
 % progress width
 \makeatletter
@@ -150,7 +150,7 @@ return {
 }
 %\annotatedFigureBox{bottom-left}{top-right}{label}{label-position}
 \newcommand*\annotatedFigureBox[4]{
-    \annotatedFigureBoxCustom{#1}{#2}{#3}{#4}{um-gold}{um-gold}{um-gold}{black!2}
+    \annotatedFigureBoxCustom{#1}{#2}{#3}{#4}{slide-gold}{slide-gold}{slide-gold}{black!2}
 }
 \newcommand*\annotatedFigureText[4]{\node[draw=none, anchor=south west, text=#2, inner sep=0, text width=#3\linewidth,font=\sffamily] at (#1){#4};}
 \newenvironment{annotatedFigure}[1]{
@@ -239,7 +239,7 @@ return {
 }
 % \annotatedFigureBox{bottom-left}{top-right}{label}{label-position}
 \newcommand*\annotatedFigureBox[4]{
-    \annotatedFigureBoxCustom{#1}{#2}{#3}{#4}{um-gold}{um-gold}{um-gold}{black!2}
+    \annotatedFigureBoxCustom{#1}{#2}{#3}{#4}{slide-gold}{slide-gold}{slide-gold}{black!2}
 }
 \newcommand*\annotatedFigureText[4]{\node[draw=none, anchor=south west, text=#2, inner sep=0, text width=#3\linewidth,font=\sffamily] at (#1){#4};}
 \newenvironment{annotatedFigure}[1]{
@@ -262,8 +262,8 @@ return {
 \colorlet{1_annotate_color}{cyan!60}
 \colorlet{2_marknode_color}{green!20}
 \colorlet{2_annotate_color}{green!60}
-\colorlet{3_marknode_color}{um-red!15}
-\colorlet{3_annotate_color}{um-red!55}
+\colorlet{3_marknode_color}{slide-red!15}
+\colorlet{3_annotate_color}{slide-red!55}
     ]],
 			{}
 		)

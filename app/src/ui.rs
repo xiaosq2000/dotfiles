@@ -568,36 +568,13 @@ pub fn strip_ansi_escapes(raw: &str) -> String {
     out
 }
 
-fn is_leading_route_icon(ch: char) -> bool {
-    !ch.is_alphanumeric() && !ch.is_ascii_punctuation()
-}
-
-/// Normalize `sbc route` output into a clean token (e.g. `󰒃 Active route: china-direct` -> `china-direct`).
-pub fn clean_sbc_route(raw: &str) -> String {
-    let stripped = strip_ansi_escapes(raw);
-    let first_line = stripped
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("");
-    let trim_icon = |c: char| c.is_whitespace() || is_leading_route_icon(c);
-    let no_icon = first_line.trim_start_matches(trim_icon).trim();
-    let lower = no_icon.to_ascii_lowercase();
-    for prefix in [
-        "路由：",
-        "路由:",
-        "active route:",
-        "current route:",
-        "route:",
-    ] {
-        if lower.starts_with(prefix) {
-            let cleaned = no_icon[prefix.len()..].trim_start_matches(trim_icon).trim();
-            if !cleaned.is_empty() {
-                return cleaned.to_owned();
-            }
-        }
-    }
-    no_icon.to_owned()
+pub fn clean_route_label(raw: &str) -> String {
+    strip_ansi_escapes(raw)
+        .split_whitespace()
+        .map(|word| word.replace(char::is_control, ""))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Semantic Clap v4 `--help` styling using terminal ANSI colors.
@@ -965,27 +942,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitizers_normalize_mode_and_sbc_route() {
+    fn sanitizers_normalize_mode_and_route_label() {
         assert_eq!(clean_mode("0o600"), "600");
         assert_eq!(clean_mode("0o400"), "400");
         assert_eq!(clean_mode("masked"), "masked");
         assert_eq!(
-            clean_sbc_route("\x1b(B\x1b[mActive route: china-direct\x1b(B\x1b[m"),
-            "china-direct"
+            clean_route_label("\x1b[31mCampus\x1b[m\n Wi\x07-Fi\r"),
+            "Campus Wi-Fi"
         );
-        assert_eq!(clean_sbc_route("路由：ai-only"), "ai-only");
-        assert_eq!(clean_sbc_route("路由: gfw-proxy"), "gfw-proxy");
-        assert_eq!(clean_sbc_route("route: china-direct"), "china-direct");
-        assert_eq!(clean_sbc_route("Active route: china-direct"), "china-direct");
-        assert_eq!(
-            clean_sbc_route(
-                "\x1b[1m\x1b[38;2;196;167;231m\u{f0483}\x1b[0m \x1b[1m\x1b[38;2;224;222;244mActive route: china-direct\x1b[0m\n  China sites direct"
-            ),
-            "china-direct"
-        );
-        assert_eq!(clean_sbc_route("ai-only"), "ai-only");
-        assert_eq!(clean_sbc_route("route: ○ demo… "), "demo…");
-        assert_eq!(clean_sbc_route("route:   "), "route:");
         assert_eq!(
             strip_ansi_escapes("\x1b]8;;https://example.com\x07link\x1b]8;;\x07"),
             "link"
