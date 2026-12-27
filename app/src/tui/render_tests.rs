@@ -1647,11 +1647,12 @@ exit 1
     // 5. Edit key (`e`) opens validated relative edit_path inside canonical source tree,
     //    and rejects symlink escapes outside source_root with an error toast.
     press(&mut app, KeyCode::Char('e'));
-    let expected_edit = fs::canonicalize(source_dir.join("system/desktop/etc/keyd/default.conf"))
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
     if !super::tests::jailed_edit(&app) {
+        let expected_edit =
+            crate::overlay::edit_path(&source_dir, "system/desktop/etc/keyd/default.conf")
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
         let Some(PendingAction::RunCommand { args, .. }) = app.pending_action.take() else {
             panic!("expected editor RunCommand");
         };
