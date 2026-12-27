@@ -1,6 +1,6 @@
 # One dotfiles for a new researcher and an existing installation
 
-Checked on 2026-12-27. Release baseline: `v0.22.0` (M6 Phase 1 `#68`–`#70`).
+Checked on 2026-12-27. Release baseline: `v0.23.0` (M6 `#68`–`#71`).
 
 **Target model:** one full-featured public `dotfiles` distribution (engine + generic Linux/researcher environment) that neither new users nor the maintainer ever fork. Single-machine users customize via `~/.config/dotfiles/local.toml`; multi-host maintainers attach one client-side encrypted private overlay (`dotfiles-private`) split into two cryptographic trust tiers (`shared/` and `personal/`).
 
@@ -18,7 +18,7 @@ This is a working plan, not installation instructions. Update it as milestones l
 | Sync, locks & handoff | `#54`–`#57` (M3, `v0.18.1`) | Scoped reconcile, 5-state user UX, single-pass keyless/unlock sync, Writer Gate lock (`U → R → D`), proof-based handoffs, `initramfs` recovery, companion boundary. |
 | Shared runtime & archive | `#58`, `#59` (M4, `v0.19.0`) | One Cargo package, `provider_exec.rs`, passive SSH guards, matched `dotfiles` + `libexec/dotfiles/` release archives with fail-closed cold-start verification. |
 | Native jail & modular TUI | `#64`–`#67` (M5, `v0.20.0`–`v0.21.0`) | Offline theme packs + Rust activator, native Rust `agent-jail` (`bwrap` + Landlock), modular TUI page/widget architecture, persistent jail defaults CLI/TUI control plane. |
-| Overlay & public split | **M6 (in progress)** | Phase 1 (`#68`–`#70`, `v0.22.0`): `fleet.json`, `local.toml`, `chezmoi.toml [data]` overlays, native two-tier `dotfiles overlay`, dual Age keys, stacked `system/` with offline freeze. PR 3: three public profiles, optional hooks and a full-tree privacy check. Live cutover and rotation are operator tasks. |
+| Overlay & public split | `#68`–`#71` (M6, `v0.23.0`) | `fleet.json`, `local.toml`, `chezmoi.toml [data]` overlays, native two-tier `dotfiles overlay`, dual Age keys, stacked `system/` with offline freeze, three public profiles (`minimal`, `server`, `desktop`), generic `shell.d` + `network-cost` hook, and full-repo leak/ciphertext guards. |
 | Post-split hardening | **M7 (planned)** | Orthogonal machine trust vs software bundles, clean-epoch history decision, single-app opt-out (`apps.<name> = "external"`), signed release manifests, `dotfiles init`/`demo`. |
 
 ## Architecture decisions (settled)
@@ -77,7 +77,7 @@ Security boundaries follow who can read the host's RAM/disk, not `.chezmoiignore
 
 ## Active & upcoming milestones (M6–M7)
 
-### M6 — Zero-fork overlay, two-tier trust split, and publicization (in progress)
+### M6 — Zero-fork overlay, two-tier trust split, and publicization (completed, `#68`–`#71`, `v0.23.0`)
 
 Keep the trust bundles until M7. Select hardware and host-specific system files only through private data.
 
@@ -130,7 +130,7 @@ in private data. Encrypt shared and personal files separately. Validate each
 host with `dotfiles sync --dry-run` before applying. The public checks do not
 verify live migrations or access to the private repository.
 
-#### M6 PR 3 — Public profiles and repository checks (implemented)
+#### M6 PR 3 — Public profiles and repository checks (completed, `#71`)
 
 - `minimal` is the default; `server` adds development tools and `desktop` adds GUI software. `container` is reserved for CI.
 - Public data selects no hardware providers, credentials, model routes or private networks. Shell extensions and the optional `network-cost` hook live outside the public source.
