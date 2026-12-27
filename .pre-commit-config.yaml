@@ -64,15 +64,11 @@ repos:
         name: shellcheck
         entry: shellcheck --severity=warning
         language: system
-        files: (\.sh$|^dot_bashrc$|^modify_dot_profile$|^dot_local/bin/executable_(zathura|alma-server)$|^app/runtime/machine$|^dot_local/libexec/dotfiles/executable_herdr-scrollback-pager$|^private_dot_(claude|codex|gemini)/modify_|^private_dot_config/(btop|herdr)/modify_|^system/[^/]+/usr/local/s?bin/|^system/[^/]+/etc/NetworkManager/dispatcher\.d/|^system/[^/]+/usr/local/libexec/(bt-autoenable|dgpu-display|power-tunables)$)
+        files: (\.sh$|^dot_bashrc$|^modify_dot_profile$|^dot_local/bin/executable_(zathura|alma-server)$|^app/runtime/machine$|^dot_local/libexec/dotfiles/executable_herdr-scrollback-pager$|^private_dot_(claude|codex|gemini)/modify_|^private_dot_config/(btop|herdr)/modify_|^system/[^/]+/usr/local/s?bin/|^system/[^/]+/etc/NetworkManager/dispatcher\.d/)
         exclude: \.tmpl$
-      # The repository is public, so plaintext must never reach a commit under
-      # a directory that holds secrets. The script reads the whole index itself,
-      # for the reasons at its top, so it takes no file names and runs on every
-      # commit. The top-level exclude above would otherwise hide every .age file
-      # from it.
+      # Inspect the whole index, including .age files excluded above.
       - id: check-encrypted
-        name: secrets stay encrypted
+        name: no private overlay files
         entry: bash .github/scripts/check-encrypted.sh
         language: system
         pass_filenames: false
@@ -84,7 +80,7 @@ repos:
       # AGE-SECRET-KEY-1... in a document from matching.
       - id: no-age-identity
         name: no age identity
-        entry: AGE-SECRET-KEY-1[0-9A-Z]{58}
+        entry: AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]{58}
         language: pygrep
       # A /home/<name>/ path is an account name, and this repository is public.
       # Write $HOME in a shell file and {{ .chezmoi.homeDir }} in a template.

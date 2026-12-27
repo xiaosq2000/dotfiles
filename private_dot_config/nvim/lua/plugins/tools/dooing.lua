@@ -40,17 +40,13 @@ require("dooing").setup({
 		end,
 	},
 
-	-- The global list lives in the Nutstore folder so that it follows
-	-- the machine. Concurrency is barely a worry: every open re-reads the
-	-- file and every action writes it straight back, so the only way to
-	-- lose an edit is to have the window up on two machines at once. The
-	-- fallback is not optional, though -- save_todos() drops the write
-	-- when io.open() fails and says nothing about it, so on a machine
-	-- with no Nutstore the list would read back empty and swallow
-	-- everything typed into it.
+	-- Only use a custom directory if it exists; failed writes are silent.
 	save_path = (function()
-		local dir = vim.fn.expand("~/Nutstore Files/Nutstore")
-		if vim.fn.isdirectory(dir) == 1 then
+		local dir = vim.env.DOTFILES_TODO_DIR
+		if dir and dir ~= "" then
+			dir = vim.fn.expand(dir):gsub("/+$", "")
+		end
+		if dir and dir ~= "" and vim.fn.isdirectory(dir) == 1 then
 			return dir .. "/dooing_todos.json"
 		end
 		return vim.fn.stdpath("data") .. "/dooing_todos.json"

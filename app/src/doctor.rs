@@ -10,10 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use crate::process::run_probe;
+use crate::provider_exec::NetworkCostOutcome;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
 
 use crate::infra::{active_machine_name, deployed_context, find_tool, home_dir, is_executable, load_chezmoi_data,
     sha256_hex, which, xdg_config_home, xdg_data_home, xdg_state_home};
@@ -338,19 +338,13 @@ fn check_shell_and_git(home: &Path) -> ShellGitCheck {
         (None, None)
     };
 
-    let sbc_bin = xdg_data_home(home).join("sbc/cli/sbc");
-    let sbc_route = if sbc_bin.is_file() {
-        crate::process::run_capture_timeout_env(
-            &sbc_bin.to_string_lossy(),
-            &["route"],
-            &[("NO_COLOR", "1")],
-            Duration::from_secs(10),
-        )
-        .filter(|(rc, _, _)| *rc == 0)
-        .map(|(_, out, _)| crate::ui::clean_sbc_route(&out))
-        .filter(|route| !route.is_empty())
-    } else {
-        None
+    let network_route = match crate::provider_exec::network_cost(home) {
+        NetworkCostOutcome::Absent => None,
+        NetworkCostOutcome::Ok(cost) => Some(cost.label),
+        NetworkCostOutcome::Invalid(reason) => {
+            issues.push(format!("network-cost hook ignored: {reason}"));
+            None
+        }
     };
 
     if !env_sh {
@@ -367,7 +361,7 @@ fn check_shell_and_git(home: &Path) -> ShellGitCheck {
         git_diff_algorithm: diff_algo,
         git_diff_external: diff_ext,
         zoxide: find_tool(home, "zoxide"),
-        sbc_route,
+        network_route,
         issues,
     }
 }
@@ -1525,7 +1519,7 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
         git_diff_algorithm: None,
         git_diff_external: None,
         zoxide: None,
-        sbc_route: None,
+        network_route: None,
         issues: Vec::new(),
     };
     let agents = AgentsCheck {
@@ -2239,8 +2233,8 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
         u.dim("diff"),
         sg.git_diff_algorithm.as_deref().unwrap_or("?")
     )];
-    if let Some(route) = &sg.sbc_route {
-        sg_parts.push(format!("{} {}", u.dim("sbc"), crate::ui::clean_sbc_route(route)));
+    if let Some(route) = &sg.network_route {
+        sg_parts.push(format!("{} {}", u.dim("route"), route));
     }
     u.print_status_row(&sg.status, "shell & git", &sg_parts.join(&sep));
     for issue in &sg.issues {
@@ -2456,7 +2450,7 @@ mod tests {
             chezmoi: ChezmoiCheck {
                 status: "ok".to_string(),
                 detail: None,
-                machine: Some("laptop".to_string()),
+                machine: Some("host-b".to_string()),
                 description: None,
                 theme: Some("rose-pine-moon".to_string()),
                 bundles: vec![],
@@ -2496,7 +2490,7 @@ mod tests {
                 git_diff_algorithm: Some("histogram".to_string()),
                 git_diff_external: None,
                 zoxide: None,
-                sbc_route: None,
+                network_route: None,
                 issues: vec![],
             },
             agents: AgentsCheck {
@@ -2587,8 +2581,8 @@ mod tests {
             declared_count: 1,
             saved_count: 0,
             enabled_count: 0,
-            missing_declared: vec!["imrl".to_string()],
-            issues: vec!["missing declared Herdr machine(s): imrl (run `dotfiles network herdr sync`)".to_string()],
+            missing_declared: vec!["mesh-hub".to_string()],
+            issues: vec!["missing declared Herdr machine(s): mesh-hub (run `dotfiles network herdr sync`)".to_string()],
         });
         assert_eq!(
             warning_footer_hint(&herdr_missing_peer),
@@ -2882,18 +2876,18 @@ mod tests {
     #[test]
     fn load_fetch_items_selects_alma_server_on_alma_enabled_hosts() {
         let mut data = ChezmoiData {
-            machine: "workstation".to_string(),
+            machine: "host-a".to_string(),
             ..ChezmoiData::default()
         };
         data.machines.insert(
-            "workstation".to_string(),
+            "host-a".to_string(),
             MachineSpec {
                 alma: true,
                 ..MachineSpec::default()
             },
         );
         data.machines.insert(
-            "vps".to_string(),
+            "edge-node".to_string(),
             MachineSpec {
                 alma: false,
                 ..MachineSpec::default()
@@ -2914,13 +2908,13 @@ mod tests {
             .expect("alma-server fetch item");
         assert!(alma_ws.selected);
 
-        data.machine = "vps".to_string();
-        let vps_items = load_fetch_items(&tmp, Some(&data));
-        let alma_vps = vps_items
+        data.machine = "edge-node".to_string();
+        let edge_node_items = load_fetch_items(&tmp, Some(&data));
+        let alma_edge_node = edge_node_items
             .iter()
             .find(|i| i.id == "alma-server")
             .expect("alma-server fetch item");
-        assert!(!alma_vps.selected);
+        assert!(!alma_edge_node.selected);
     }
 
     #[test]
@@ -2934,9 +2928,7 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
 
-        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-        let lid_src = repo_root.join("system/laptop/etc/systemd/logind.conf.d/10-dotfiles-lid.conf");
-        let lid_bytes = fs::read(&lid_src).expect("read 10-dotfiles-lid.conf");
+        let lid_bytes = b"[Login]\nHandleLidSwitch=ignore\n";
         let digest = super::compute_logind_manifest_sha256(&[(
             "/etc/systemd/logind.conf.d/10-dotfiles-lid.conf",
             lid_bytes.as_slice(),
@@ -2945,7 +2937,7 @@ mod tests {
         let expected_digest = super::sha256_hex(
             format!(
                 "/etc/systemd/logind.conf.d/10-dotfiles-lid.conf={}",
-                super::sha256_hex(&lid_bytes)
+                super::sha256_hex(lid_bytes)
             )
             .as_bytes(),
         );
@@ -3132,25 +3124,25 @@ mod tests {
 
         let real_rel = "etc/modprobe.d/nvidia-pm.conf";
         let real_body = "options nvidia NVreg_DynamicPowerManagement=0x02\n";
-        let real_src = src_root.join("system/laptop").join(real_rel);
+        let real_src = src_root.join("system/host-b").join(real_rel);
         fs::create_dir_all(real_src.parent().unwrap()).unwrap();
         fs::write(&real_src, real_body).unwrap();
         fs::set_permissions(&real_src, fs::Permissions::from_mode(0o644)).unwrap();
 
         // Plant a valid file symlink, a dangling symlink, and a directory symlink inside system/.
-        symlink(&outside_file, src_root.join("system/laptop/etc/modprobe.d/zz-link.conf")).unwrap();
+        symlink(&outside_file, src_root.join("system/host-b/etc/modprobe.d/zz-link.conf")).unwrap();
         symlink(
             base.join("does-not-exist"),
-            src_root.join("system/laptop/etc/modprobe.d/zz-dangling.conf"),
+            src_root.join("system/host-b/etc/modprobe.d/zz-dangling.conf"),
         )
         .unwrap();
-        symlink(&outside_dir, src_root.join("system/laptop/etc/dracut.conf.d")).unwrap();
+        symlink(&outside_dir, src_root.join("system/host-b/etc/dracut.conf.d")).unwrap();
 
         // Walk must collect ONLY the real file, matching Python system.py skipping symlinks.
         let mut walked = BTreeMap::new();
         super::walk_system_root(
-            &src_root.join("system/laptop"),
-            &src_root.join("system/laptop"),
+            &src_root.join("system/host-b"),
+            &src_root.join("system/host-b"),
             &mut walked,
         ).unwrap();
         let keys: Vec<&String> = walked.keys().collect();
@@ -3178,10 +3170,10 @@ mod tests {
         let chezmoi = ChezmoiCheck {
             status: "ok".to_string(),
             detail: None,
-            machine: Some("laptop".to_string()),
+            machine: Some("host-b".to_string()),
             description: None,
             theme: None,
-            bundles: vec!["core".to_string(), "laptop".to_string()],
+            bundles: vec!["core".to_string(), "host-b".to_string()],
             sudo: true,
             manage_system: true,
             source_path: Some(src_root.to_string_lossy().into_owned()),
@@ -3198,7 +3190,7 @@ mod tests {
 
         let private = fake_root.join("private/system");
         let plan = || super::check_system_with_root(&chezmoi, Some(&data), Some(&fake_root), false);
-        for path in ["bundles/core", "bundles/laptop", "machines/laptop"] {
+        for path in ["bundles/core", "bundles/host-b", "machines/host-b"] {
             let file = private.join(path).join(real_rel);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(&file, path).unwrap();
@@ -3224,6 +3216,38 @@ mod tests {
     }
 
     #[test]
+    fn check_system_detects_missing_or_stale_keepalive_library() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("dotfiles-keepalive-{}", std::process::id()));
+        let src = base.join("src");
+        let root = base.join("root");
+        let rel = "usr/share/dotfiles/openconnect-keepalive.c";
+        let library = "/usr/lib/dotfiles/libopenconnect-keepalive.so";
+        let so = root.join(&library[1..]);
+        for file in [src.join("system/demo").join(rel), root.join(rel)] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "int demo(void) { return 1; }\n").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let mut data = ChezmoiData::default();
+        data.system_policy.manifest_path = base.join("manifest").display().to_string();
+        let mut chezmoi = clean_checks().chezmoi;
+        chezmoi.machine = Some("demo".into());
+        chezmoi.source_path = Some(src.display().to_string());
+        let drift = || {
+            super::check_system_with_root(&chezmoi, Some(&data), Some(&root), false).drifted_files
+        };
+        assert_eq!(drift(), [library]);
+        fs::create_dir_all(so.parent().unwrap()).unwrap();
+        let file = fs::File::create(so).unwrap();
+        assert!(drift().is_empty());
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(drift(), [library]);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn check_system_detects_pending_initramfs_when_files_match() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -3242,7 +3266,7 @@ mod tests {
             (modprobe_rel, "options nvidia NVreg_DynamicPowerManagement=0x02\n"),
             (initramfs_rel, "RESUME=none\n"),
         ] {
-            let src_file = src_root.join("system/laptop").join(rel);
+            let src_file = src_root.join("system/host-b").join(rel);
             fs::create_dir_all(src_file.parent().unwrap()).unwrap();
             fs::write(&src_file, body).unwrap();
             fs::set_permissions(&src_file, fs::Permissions::from_mode(0o644)).unwrap();
@@ -3260,11 +3284,11 @@ mod tests {
         let mut merged = BTreeMap::new();
         merged.insert(
             format!("/{initramfs_rel}"),
-            (src_root.join("system/laptop").join(initramfs_rel), 0o644),
+            (src_root.join("system/host-b").join(initramfs_rel), 0o644),
         );
         merged.insert(
             format!("/{modprobe_rel}"),
-            (src_root.join("system/laptop").join(modprobe_rel), 0o644),
+            (src_root.join("system/host-b").join(modprobe_rel), 0o644),
         );
         let expected_sha = super::compute_initramfs_sha256(&merged)
             .expect("compute initramfs digest")
@@ -3275,10 +3299,10 @@ mod tests {
         let chezmoi = ChezmoiCheck {
             status: "ok".to_string(),
             detail: None,
-            machine: Some("laptop".to_string()),
+            machine: Some("host-b".to_string()),
             description: None,
             theme: None,
-            bundles: vec!["core".to_string(), "laptop".to_string()],
+            bundles: vec!["core".to_string(), "host-b".to_string()],
             sudo: true,
             manage_system: true,
             source_path: Some(src_root.to_string_lossy().into_owned()),
@@ -3407,7 +3431,7 @@ mod tests {
 
         // Build minimal ChezmoiData selecting dev + desktop and mise tool `agy`.
         let mut data = ChezmoiData {
-            machine: "workstation".to_string(),
+            machine: "host-a".to_string(),
             ..Default::default()
         };
         data.bundles.insert(

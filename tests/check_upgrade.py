@@ -698,23 +698,6 @@ sys.exit(0)
 """,
     )
 
-    # Fake sbc (supports optional mid-run reconcile.json mutation hook for cache-interleaving tests)
-    _write_exec(
-        bin_dir / "sbc",
-        """#!/usr/bin/env python3
-import os, shutil, sys
-from pathlib import Path
-
-if sys.argv[1:] == ["route"]:
-    swap_src = os.environ.get("TEST_SBC_SWAP_RECONCILE_SRC")
-    swap_dst = os.environ.get("TEST_SBC_SWAP_RECONCILE_DST")
-    if swap_src and swap_dst and Path(swap_src).is_file():
-        shutil.copyfile(swap_src, swap_dst)
-    print(os.environ.get("TEST_SBC_ROUTE", "ai-only"))
-    sys.exit(0)
-sys.exit(0)
-""",
-    )
 
     env = {
         "HOME": str(home),
@@ -1283,6 +1266,76 @@ def test_require_compiled_catalog() -> None:
             assert not log.exists()
 
 
+def _network_hook(env):
+    path = Path(env["XDG_CONFIG_HOME"]) / "dotfiles/hooks/network-cost"
+    path.parent.mkdir(parents=True)
+    for directory in path.parents[:3]:
+        directory.chmod(0o755)
+    return path
+
+
+def test_network_cost() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        env, _, _ = _make_sandbox(Path(td))
+        hook = _network_hook(env)
+
+        def warning(**extra):
+            res = _run(["--only", "mise", "--refresh", "--dry-run", "--json"], {**env, **extra})
+            assert res.returncode == 0, res.stderr
+            return json.loads(res.stdout).get("proxy_warning")
+
+        proxy = {"HTTPS_PROXY": "http://127.0.0.1:1"}
+        assert warning() is None
+        assert "verify unmetered" in warning(**proxy)
+        for status in ("direct", "metered"):
+            payload = json.dumps({"status": status, "label": "\x1b[31mMobile\x1b[m\nlink"})
+            _write_exec(hook, f"#!/bin/sh\nprintf '%s\\n' '{payload}'\n")
+            if status == "direct":
+                assert warning() is None
+                assert "unset before large downloads" in warning(**proxy)
+            else:
+                assert "metered network route (Mobile link)" in warning()
+        _write_exec(hook, """#!/bin/sh
+echo '{"status":"metered","label":"cell","warning":"Use Wi-Fi"}'
+""")
+        assert warning() == "Use Wi-Fi"
+
+        def invalid(reason):
+            message = warning()
+            assert message.startswith("network-cost hook invalid (") and reason in message, message
+            assert "verify unmetered before large downloads" in message, message
+
+        hook.chmod(0o600)
+        invalid("not executable")
+        hook.chmod(0o777)
+        invalid("group/world-writable")
+        hook.chmod(0o755)
+        hook.parent.chmod(0o777)
+        invalid("group/world-writable")
+        hook.parent.chmod(0o755)
+        hook.rename(hook.with_suffix(".sh"))
+        hook.symlink_to(hook.with_suffix(".sh"))
+        invalid("symlink")
+        hook.unlink()
+        _write_exec(hook, """#!/bin/sh
+echo '{"status":"metered","label":"cell"}'
+exit 1
+""")
+        invalid("exit code 1")
+        for output in ("", "bad", '{"status":"unknown","label":"X"}'):
+            _write_exec(hook, f"#!/bin/sh\necho '{output}'\n")
+            invalid("invalid JSON")
+            assert "verify unmetered" in warning(**proxy)
+        _write_exec(hook, """#!/bin/sh
+echo '{"status":"direct","label":" "}'
+""")
+        invalid("empty route label")
+        _write_exec(hook, "#!/bin/sh\nhead -c 4097 /dev/zero\n")
+        invalid("stdout exceeded")
+        _write_exec(hook, "#!/bin/sh\nexec sleep 5\n")
+        invalid("timed out")
+
+
 def test_probe_errors_and_cache_race() -> None:
     with tempfile.TemporaryDirectory() as td:
         env, _, _ = _make_sandbox(Path(td))
@@ -1325,14 +1378,16 @@ exit 1
         rec_b_file = tmp_dir / "reconcile-B.json"
         rec_b_file.write_text(json.dumps(rec_b), encoding="utf-8")
 
-        swap_env = {
-            **env,
-            "TEST_SBC_SWAP_RECONCILE_SRC": str(rec_b_file),
-            "TEST_SBC_SWAP_RECONCILE_DST": str(rec_path),
-        }
+        hook = _network_hook(env)
+        _write_exec(hook, f"""#!/bin/sh
+cp '{rec_b_file}' '{rec_path}'
+echo '{{"status":"direct","label":"local"}}'
+""")
         r_probe_a = _run(
-            ["--only", "mise", "--refresh", "--dry-run", "--json"], swap_env
+            ["--only", "mise", "--refresh", "--dry-run", "--json"], env
         )
+        hook.unlink()
+        assert json.loads(rec_path.read_text()) == rec_b
         assert r_probe_a.returncode == 0, r_probe_a.stderr
         assert any(
             it["id"] == "gh"
@@ -2099,6 +2154,7 @@ def main() -> int:
     test_scoped_upgrade_ack_isolation()
     test_reject_stale_approval()
     test_require_compiled_catalog()
+    test_network_cost()
     test_probe_errors_and_cache_race()
     test_review_boundaries()
     test_partial_failure_and_retry()

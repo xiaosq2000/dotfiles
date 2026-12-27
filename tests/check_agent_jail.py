@@ -222,14 +222,14 @@ assert(vim.fn.readfile(marker)[1] == "v0.1.0")
     (home / ".cargo/credentials.toml").write_text('[registry]\ntoken = "CARGO_SECRET"\n')
     (home / ".secrets").mkdir(parents=True)
     (home / ".secrets/private.txt").write_text("SECRET_STORE\n")
-    (home / ".local/share/dotfiles/vpn/um/chrome").mkdir(parents=True)
-    (home / ".local/share/dotfiles/vpn/um/chrome/Cookies").write_text("DUO_DEVICE\n")
+    (home / ".local/share/dotfiles/vpn/campus/chrome").mkdir(parents=True)
+    (home / ".local/share/dotfiles/vpn/campus/chrome/Cookies").write_text("DUO_DEVICE\n")
     (home / ".local/share/dotfiles/wg").mkdir(parents=True)
     (home / ".local/share/dotfiles/wg/private.key").write_text("WG_SECRET_KEY\n")
     (home / ".local/share/dotfiles/alma").mkdir(parents=True)
     (home / ".config/dotfiles/alma").mkdir(parents=True)
     (home / ".config/dotfiles/alma/relay.url").write_text("https://relay.example.com\n")
-    (home / ".local/share/um-vpn/chrome").mkdir(parents=True)
+
     (home / ".claude").mkdir(parents=True)
     (home / ".codex").mkdir(parents=True)
     (home / ".codex/auth.json").write_text('{"token":"CODEX_AUTH"}\n')
@@ -412,7 +412,6 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
     assert str(home / ".local/share/dotfiles/alma") in plan["masked_dirs"]
     assert str(home / ".config/dotfiles/alma") in plan["masked_dirs"]
     assert plan["blocked_tcp_ports"] == [23001], plan
-    assert str(home / ".local/share/um-vpn") in plan["masked_dirs"]
     assert str(home / ".codex/auth.json") in plan["masked_files"]
     assert str(home / ".pi/agent/auth.json") in plan["masked_files"]
     assert str(ws / ".git/hooks") in plan["ro_overrides"]
@@ -442,6 +441,10 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
         home / ".local/libexec/dotfiles",
         home / ".secrets",
         home / ".config/gh",
+        home / ".config/dotfiles/hooks",
+        home / ".config/dotfiles/shell.d",
+        home / ".zshrc.local",
+        home / ".bashrc.local",
         home / ".gitconfig",
         ws / "outside-file.txt",
     ):
@@ -449,6 +452,12 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
             bad_rw.write_text("regular file\n")
         bad_res = run_jail("--rw", str(bad_rw), "--backend", "bwrap", "--dry-run", "--", "/bin/true")
         assert bad_res.returncode != 0, (bad_rw, bad_res)
+
+    relocated = base / "config"
+    for name in ("hooks", "shell.d"):
+        result = run_jail("--rw", str(relocated / "dotfiles" / name), "--backend", "bwrap",
+                          "--dry-run", "--", "/bin/true", extra_env={"XDG_CONFIG_HOME": str(relocated)})
+        assert result.returncode and "overlaps protected path" in result.stderr, result
 
     # Empty allowlists override defaults, but a partial policy cannot remove
     # the built-in secret masks or TCP block.
@@ -466,6 +475,17 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
     assert str(home / ".cache") in partial_plan["rw_dirs"]
     assert str(home / ".config/dotfiles/alma") in partial_plan["masked_dirs"]
     assert str(home / ".cargo/credentials.toml") in partial_plan["masked_files"]
+
+    for writable in (
+        {"common_rw_dirs": [".config/dotfiles"]},
+        {"agents": {"pi": {"rw_dirs": [".config/dotfiles/hooks/subdir"]}}},
+        {"agents": {"pi": {"rw_files": [".bashrc.local"]}}},
+    ):
+        partial.write_text(json.dumps({"secrets": {}, "jail": writable}))
+        result = run_jail("--policy", str(partial), "--backend", "bwrap", "--dry-run", "--", "/bin/true")
+        assert result.returncode and "host execution path" in result.stderr, result
+    partial.write_text(json.dumps({"secrets": {}, "jail": {"home_ro_dirs": [".config/dotfiles/shell.d"]}}))
+    assert run_jail("--policy", str(partial), "--backend", "bwrap", "--dry-run", "--", "/bin/true").returncode == 0
 
     # The same invalid policy must block both launchers before any backend probes.
     def reject_policy():

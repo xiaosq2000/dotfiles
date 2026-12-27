@@ -365,25 +365,6 @@ fn verify_sing_box_binary(bin: &Path) -> Result<SingBoxVersionRank> {
     Ok((ver, is_stable))
 }
 
-fn sbc_store_candidates(home: &Path) -> Vec<PathBuf> {
-    let store = home.join(".local/share/sbc/store");
-    if !fs::symlink_metadata(&store).is_ok_and(|m| m.is_dir()) {
-        return Vec::new();
-    }
-    let Ok(entries) = fs::read_dir(store) else {
-        return Vec::new();
-    };
-    let mut candidates: Vec<_> = entries
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|ty| ty.is_dir()))
-        .map(|entry| entry.path().join("sing-box"))
-        .filter(|bin| fs::symlink_metadata(bin).is_ok_and(|m| m.is_file()))
-        .collect();
-    // Stable order for both equal versions and the first incompatibility diagnostic.
-    candidates.sort_unstable();
-    candidates
-}
-
 /// Locate a compatible `sing-box` 1.14+ (`with_wireguard`, `with_gvisor`) binary (used on `hub`).
 pub fn find_sing_box_checked(home: &Path) -> (Option<PathBuf>, Option<String>) {
     find_sing_box_with_paths(
@@ -413,37 +394,16 @@ fn find_sing_box_with_paths(
 
     for bin in override_bin.into_iter().chain([
         home.join(".local/opt/dotfiles/bin/sing-box"),
-        home.join(".local/share/sbc/bin/sing-box"),
-    ]) {
-        if probe(&bin).is_some() {
-            return (Some(bin), None);
-        }
-    }
-
-    let mut best = None;
-    for bin in sbc_store_candidates(home) {
-        if let Some(version) = probe(&bin)
-            && best.as_ref().is_none_or(|(current, _)| version > *current)
-        {
-            best = Some((version, bin));
-        }
-    }
-    if let Some((_, bin)) = best {
-        return (Some(bin), None);
-    }
-
-    for bin in [
         home.join(".local/share/mise/shims/sing-box"),
         home.join(".pixi/bin/sing-box"),
         home.join(".local/bin/sing-box"),
-    ]
-    .into_iter()
-    .chain(path_bin)
+    ]).chain(path_bin)
     {
         if probe(&bin).is_some() {
             return (Some(bin), None);
         }
     }
+
     (None, first_incompat)
 }
 
@@ -3898,7 +3858,7 @@ mod tests {
     fn sample_topology() -> WgTopology {
         let mut peers = BTreeMap::new();
         peers.insert(
-            "imrl".to_string(),
+            "mesh-hub".to_string(),
             WgPeer {
                 role: "hub".to_string(),
                 address: "100.64.0.1/32".to_string(),
@@ -3909,7 +3869,7 @@ mod tests {
             },
         );
         peers.insert(
-            "workstation".to_string(),
+            "host-a".to_string(),
             WgPeer {
                 role: "responder".to_string(),
                 address: "100.64.0.2/32".to_string(),
@@ -3920,7 +3880,7 @@ mod tests {
             },
         );
         peers.insert(
-            "laptop".to_string(),
+            "host-b".to_string(),
             WgPeer {
                 role: "initiator".to_string(),
                 address: "100.64.0.3/32".to_string(),
@@ -3932,7 +3892,7 @@ mod tests {
         );
         WgTopology {
             connection_name: None,
-            hub: "imrl".to_string(),
+            hub: "mesh-hub".to_string(),
             listen_port: 28518,
             mtu: 1280,
             peers,
@@ -3983,57 +3943,20 @@ mod tests {
 
     const REQUIRED_TAGS: &str = "with_wireguard,with_gvisor";
 
-    fn store_test_home(name: &str) -> PathBuf {
-        let home = env::temp_dir().join(format!("wg-store-{name}-{}", std::process::id()));
-        fs::create_dir(&home).unwrap();
-        home
-    }
-
-    fn stub_store_binary(home: &Path, hash: &str, version: &str, tags: &str) -> PathBuf {
-        let dir = home.join(".local/share/sbc/store").join(hash);
-        fs::create_dir_all(&dir).unwrap();
-        let bin = dir.join("sing-box");
-        fs::write(
-            &bin,
-            format!("#!/bin/sh\necho 'sing-box version {version}'\necho 'Tags: {tags}'\n"),
-        )
-        .unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
-        bin
-    }
-
     #[test]
-    fn finds_sbc_store_binary_without_legacy_bin() {
-        let home = store_test_home("single");
-        let bin = stub_store_binary(&home, "abc123", "1.14.9", REQUIRED_TAGS);
-        assert_eq!(find_sing_box_with_paths(&home, None, None), (Some(bin), None));
-        fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
-    fn picks_highest_compatible_store_version_then_first_path() {
-        let home = store_test_home("multiple");
-        stub_store_binary(&home, "aaa", "1.14.3", REQUIRED_TAGS);
-        stub_store_binary(&home, "bbb", "1.13.9", REQUIRED_TAGS);
-        stub_store_binary(&home, "ccc", "1.15.0", "with_wireguard");
-        stub_store_binary(&home, "bbb-beta", "1.14.9-beta.1", REQUIRED_TAGS);
-        stub_store_binary(&home, "eee", "1.14.9", REQUIRED_TAGS);
-        let bin = stub_store_binary(&home, "ddd", "1.14.9", REQUIRED_TAGS);
-        assert_eq!(find_sing_box_with_paths(&home, None, None), (Some(bin), None));
-        fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
-    fn reports_first_incompatible_store_binary() {
-        let home = store_test_home("incompatible");
-        let bin = stub_store_binary(&home, "aaa", "1.13.9", REQUIRED_TAGS);
-        stub_store_binary(&home, "bbb", "1.14.9", "with_gvisor");
-        let (found, error) = find_sing_box_with_paths(&home, None, None);
-        assert!(found.is_none());
-        assert_eq!(
-            error.unwrap(),
-            format!("{} is sing-box 1.13.9 (need >= 1.14.0)", bin.display())
-        );
+    fn finds_compatible_sing_box_after_incompatible_override() {
+        let home = env::temp_dir().join(format!("wg-bins-{}", std::process::id()));
+        let bin = home.join(".local/bin/sing-box");
+        let old = home.join("old");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        for (path, version) in [(&old, "1.13.9"), (&bin, "1.14.9")] {
+            fs::write(
+                path,
+                format!("#!/bin/sh\necho 'sing-box version {version}'\necho 'Tags: {REQUIRED_TAGS}'\n"),
+            ).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(find_sing_box_with_paths(&home, Some(old), None), (Some(bin), None));
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -4092,7 +4015,7 @@ mod tests {
     #[test]
     fn builds_minimal_two_rule_subnet_hub_sing_box_config() {
         let topo = sample_topology();
-        let hub = build_hub_sing_box_config("imrl", &topo, SAMPLE_PRIV_A).unwrap();
+        let hub = build_hub_sing_box_config("mesh-hub", &topo, SAMPLE_PRIV_A).unwrap();
         assert_eq!(hub["endpoints"][0]["system"], json!(false));
         assert_eq!(hub["endpoints"][0]["mtu"], json!(1280));
         assert_eq!(hub["endpoints"][0]["listen_port"], json!(28518));
@@ -4107,11 +4030,11 @@ mod tests {
         assert!(rules[0].get("port").is_none());
         assert_eq!(
             rules[0]["source_ip_cidr"],
-            json!(["100.64.0.3/32", "100.64.0.2/32"])
+            json!(["100.64.0.2/32", "100.64.0.3/32"])
         );
         assert_eq!(
             rules[0]["ip_cidr"],
-            json!(["100.64.0.3/32", "100.64.0.2/32"])
+            json!(["100.64.0.2/32", "100.64.0.3/32"])
         );
         // Rule 1: peer-to-hub SSH loopback ingress only (100.64.0.1 rewritten to 127.0.0.1/32)
         assert_eq!(rules[1]["network"], json!("tcp"));
@@ -4122,10 +4045,11 @@ mod tests {
         // Rule 2: reject everything else
         assert_eq!(rules[2]["action"], json!("reject"));
 
-        assert!(build_hub_sing_box_config("laptop", &topo, SAMPLE_PRIV_A).is_err());
+        assert!(build_hub_sing_box_config("host-b", &topo, SAMPLE_PRIV_A).is_err());
     }
 
     #[test]
+
     fn formats_nm_wg_gvariant_and_streams_private_key_via_pipe() {
         let gv = format_nm_wg_gvariant(
             "Demo Mesh",
@@ -4296,54 +4220,54 @@ mod tests {
     fn renders_l3_initiator_and_responder_ssh_dropins() {
         let lap = render_ssh_dropin(
             SshPeerTarget {
-                alias: "workstation",
+                alias: "host-a",
                 ip: Ipv4Addr::new(100, 64, 0, 2),
                 port: 22,
                 user: Some("alice"),
             },
             SshPeerTarget {
-                alias: "imrl",
+                alias: "mesh-hub",
                 ip: Ipv4Addr::new(100, 64, 0, 1),
                 port: 2222,
                 user: Some("alice"),
             },
         );
-        assert!(lap.contains("Match host workstation,workstation-wg,workstation-bulk,imrl-wg exec"));
-        assert!(lap.contains("Host workstation workstation-wg\n"));
+        assert!(lap.contains("Match host host-a,host-a-wg,host-a-bulk,mesh-hub-wg exec"));
+        assert!(lap.contains("Host host-a host-a-wg\n"));
         assert!(lap.contains("HostName 100.64.0.2\n"));
-        assert!(lap.contains("Host workstation-bulk\n"));
-        assert!(lap.contains("Host imrl-wg\n"));
+        assert!(lap.contains("Host host-a-bulk\n"));
+        assert!(lap.contains("Host mesh-hub-wg\n"));
         assert!(lap.contains("HostName 100.64.0.1\n    Port 2222\n"));
         assert!(!lap.contains("Port 28022"));
 
         let ws = render_responder_ssh_dropin(
             SshPeerTarget {
-                alias: "laptop",
+                alias: "host-b",
                 ip: Ipv4Addr::new(100, 64, 0, 3),
                 port: 2200,
                 user: Some("alice"),
             },
             SshPeerTarget {
-                alias: "imrl",
+                alias: "mesh-hub",
                 ip: Ipv4Addr::new(100, 64, 0, 1),
                 port: 22,
                 user: Some("alice"),
             },
         );
-        assert!(ws.contains("Match host laptop,laptop-wg,laptop-bulk,imrl-wg exec"));
-        assert!(ws.contains("Host laptop laptop-wg\n"));
+        assert!(ws.contains("Match host host-b,host-b-wg,host-b-bulk,mesh-hub-wg exec"));
+        assert!(ws.contains("Host host-b host-b-wg\n"));
         assert!(ws.contains("HostName 100.64.0.3\n    Port 2200\n"));
         assert!(ws.contains("ConnectTimeout 4\n"));
         for dropin in [&lap, &ws] {
             assert!(dropin.contains("test x$DOTFILES_PASSIVE_PROBE != x1 && "));
         }
-        assert!(ws.contains("Host laptop-bulk\n"));
-        assert!(ws.contains("Host imrl-wg\n"));
+        assert!(ws.contains("Host host-b-bulk\n"));
+        assert!(ws.contains("Host mesh-hub-wg\n"));
     }
 
     #[test]
     fn validates_openssh_pubkeys_and_deduplicates_authorized_keys() {
-        let valid_a = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFlfi86D4DfnSSXQ3gARdiKei04GfjdNWGP3BiDyvVkd workstation-test";
+        let valid_a = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFlfi86D4DfnSSXQ3gARdiKei04GfjdNWGP3BiDyvVkd host-a-test";
         let valid_a_dup = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFlfi86D4DfnSSXQ3gARdiKei04GfjdNWGP3BiDyvVkd renamed";
         let injected = "command=\"/bin/sh\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFlfi86D4DfnSSXQ3gARdiKei04GfjdNWGP3BiDyvVkd";
         assert!(is_valid_openssh_pubkey_line(valid_a).is_some());
@@ -4404,7 +4328,7 @@ mod tests {
     #[test]
     fn doctor_evaluates_kernel_initiator_responder_and_hub() {
         let standby = WgStatusReport {
-            machine: "laptop".to_string(),
+            machine: "host-b".to_string(),
             role: Some("initiator".to_string()),
             backend: "nm-wireguard".to_string(),
             state: "standby".to_string(),
@@ -4430,7 +4354,7 @@ mod tests {
         assert!(doc_standby.issues.is_empty());
 
         let responder_down = WgStatusReport {
-            machine: "workstation".to_string(),
+            machine: "host-a".to_string(),
             role: Some("responder".to_string()),
             backend: "nm-wireguard".to_string(),
             state: "warn".to_string(),
@@ -4457,7 +4381,7 @@ mod tests {
         assert!(doc_resp.issues.iter().any(|i| i.contains("unreachable")));
 
         let responder_ok = WgStatusReport {
-            machine: "workstation".to_string(),
+            machine: "host-a".to_string(),
             role: Some("responder".to_string()),
             backend: "nm-wireguard".to_string(),
             state: "on".to_string(),
@@ -4502,29 +4426,29 @@ mod tests {
         let topo = sample_topology();
         let fresh_init = render_ssh_dropin(
             SshPeerTarget {
-                alias: "workstation",
+                alias: "host-a",
                 ip: Ipv4Addr::new(100, 64, 0, 2),
                 port: 22,
                 user: Some("alice"),
             },
             SshPeerTarget {
-                alias: "imrl",
+                alias: "mesh-hub",
                 ip: Ipv4Addr::new(100, 64, 0, 1),
                 port: 22,
                 user: Some("bob"),
             },
         );
-        assert!(!is_ssh_dropin_stale(&fresh_init, "laptop", Some(&topo)));
+        assert!(!is_ssh_dropin_stale(&fresh_init, "host-b", Some(&topo)));
 
         let fresh_init_no_user = render_ssh_dropin(
             SshPeerTarget {
-                alias: "workstation",
+                alias: "host-a",
                 ip: Ipv4Addr::new(100, 64, 0, 2),
                 port: 22,
                 user: None,
             },
             SshPeerTarget {
-                alias: "imrl",
+                alias: "mesh-hub",
                 ip: Ipv4Addr::new(100, 64, 0, 1),
                 port: 22,
                 user: None,
@@ -4532,37 +4456,37 @@ mod tests {
         );
         assert!(!is_ssh_dropin_stale(
             &fresh_init_no_user,
-            "laptop",
+            "host-b",
             Some(&topo)
         ));
 
         let legacy_init = fresh_init.replace("dotfiles network wg", "dotfiles host wg");
-        assert!(is_ssh_dropin_stale(&legacy_init, "laptop", Some(&topo)));
-        assert!(is_ssh_dropin_stale(&legacy_init, "laptop", None));
-        assert!(!is_ssh_dropin_stale(&fresh_init, "laptop", None));
+        assert!(is_ssh_dropin_stale(&legacy_init, "host-b", Some(&topo)));
+        assert!(is_ssh_dropin_stale(&legacy_init, "host-b", None));
+        assert!(!is_ssh_dropin_stale(&fresh_init, "host-b", None));
 
         let drifted_ip = fresh_init.replace("100.64.0.2", "100.64.0.99");
-        assert!(is_ssh_dropin_stale(&drifted_ip, "laptop", Some(&topo)));
+        assert!(is_ssh_dropin_stale(&drifted_ip, "host-b", Some(&topo)));
 
         let fresh_resp = render_responder_ssh_dropin(
             SshPeerTarget {
-                alias: "laptop",
+                alias: "host-b",
                 ip: Ipv4Addr::new(100, 64, 0, 3),
                 port: 22,
                 user: Some("alice"),
             },
             SshPeerTarget {
-                alias: "imrl",
+                alias: "mesh-hub",
                 ip: Ipv4Addr::new(100, 64, 0, 1),
                 port: 22,
                 user: Some("bob"),
             },
         );
-        assert!(!is_ssh_dropin_stale(&fresh_resp, "workstation", Some(&topo)));
+        assert!(!is_ssh_dropin_stale(&fresh_resp, "host-a", Some(&topo)));
         let legacy_resp = fresh_resp.replace("dotfiles network wg", "dotfiles host wg");
         assert!(is_ssh_dropin_stale(
             &legacy_resp,
-            "workstation",
+            "host-a",
             Some(&topo)
         ));
     }
@@ -4578,7 +4502,7 @@ mod tests {
         fs::write(&paths.topology, serialize_topology_toml(&topo)).unwrap();
 
         // 1. Absent drop-in -> silent no-op; never creates drop-in or enabled_file.
-        assert!(!refresh_ssh_inner(&paths, "laptop").unwrap());
+        assert!(!refresh_ssh_inner(&paths, "host-b").unwrap());
         assert!(!paths.ssh_dropin.exists());
         assert!(!paths.enabled_file.exists());
 
@@ -4586,26 +4510,26 @@ mod tests {
         fs::create_dir_all(paths.ssh_dropin.parent().unwrap()).unwrap();
         fs::write(
             &paths.ssh_dropin,
-            "# stale\nMatch host workstation exec \"dotfiles host wg ensure\"\nHost workstation\n    HostName 100.64.0.99\n",
+            "# stale\nMatch host host-a exec \"dotfiles host wg ensure\"\nHost host-a\n    HostName 100.64.0.99\n",
         )
         .unwrap();
-        assert!(refresh_ssh_inner(&paths, "laptop").unwrap());
+        assert!(refresh_ssh_inner(&paths, "host-b").unwrap());
         let updated_init = fs::read_to_string(&paths.ssh_dropin).unwrap();
-        assert!(!is_ssh_dropin_stale(&updated_init, "laptop", Some(&topo)));
+        assert!(!is_ssh_dropin_stale(&updated_init, "host-b", Some(&topo)));
         assert!(updated_init.contains("HostName 100.64.0.2"));
         assert!(!paths.enabled_file.exists(), "refresh-ssh must never touch enabled_file");
 
         // 3. Existing stale responder drop-in -> rewritten cleanly without touching enabled_file.
         fs::write(&paths.ssh_dropin, "# stale responder\n").unwrap();
-        assert!(refresh_ssh_inner(&paths, "workstation").unwrap());
+        assert!(refresh_ssh_inner(&paths, "host-a").unwrap());
         let updated_resp = fs::read_to_string(&paths.ssh_dropin).unwrap();
-        assert!(!is_ssh_dropin_stale(&updated_resp, "workstation", Some(&topo)));
+        assert!(!is_ssh_dropin_stale(&updated_resp, "host-a", Some(&topo)));
         assert!(updated_resp.contains("HostName 100.64.0.3"));
         assert!(!paths.enabled_file.exists());
 
         // 4. Hub role -> no-op even when file exists.
         fs::write(&paths.ssh_dropin, "# keep-hub-noop\n").unwrap();
-        assert!(!refresh_ssh_inner(&paths, "imrl").unwrap());
+        assert!(!refresh_ssh_inner(&paths, "mesh-hub").unwrap());
         assert_eq!(
             fs::read_to_string(&paths.ssh_dropin).unwrap(),
             "# keep-hub-noop\n"

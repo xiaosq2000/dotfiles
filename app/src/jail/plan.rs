@@ -485,11 +485,11 @@ pub fn collect_plan(
         }
     }
     // Built-in caches and agent state can legitimately overlap credential
-    // masks, but must never confer write access to the defaults themselves
-    // (including when XDG_STATE_HOME or a cache is relocated).
-    let state = super::policy::protected_state_roots(&home, env);
+    // masks, but must not expose jail defaults or host execution paths via
+    // writable parents, symlink aliases or relocated XDG directories.
+    let write_roots = super::policy::protected_write_roots(&home, env);
     for dir in plan.rw_dirs.iter().chain(&plan.rw_files) {
-        validate_rw_target(&resolve(dir)?, "writable bind", &home, &state)?;
+        validate_rw_target(&resolve(dir)?, "writable bind", &home, &write_roots)?;
     }
     plan.ro_dirs.extend(plan.extra_ro.iter().cloned());
     // Reapply nested read-only mounts after all writable parents, but

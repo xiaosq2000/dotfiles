@@ -1,89 +1,134 @@
 # dotfiles
 
-Managed with [chezmoi](https://www.chezmoi.io/). Machine profiles, software bundles, themes, and policies live under `.chezmoidata/`; root-owned files live under `system/`.
+Set up a Linux shell, Neovim, Git and command-line tools with one command.
+[chezmoi](https://www.chezmoi.io/) manages the files in your home directory.
+The `dotfiles` command installs tools, checks your setup and opens a dashboard.
+You don’t need a private repository or any credentials to get started.
 
 ## Install
 
-> [!CAUTION]
-> Replaces existing dotfiles in `~`. Back up first.
+Choose the smallest profile that fits your machine:
+
+| Profile | Use it on | What you get |
+| --- | --- | --- |
+| `minimal` (default) | A shell account or a small server | Zsh, Neovim, Git, tmux and core CLI tools. No sudo required. |
+| `server` | A development server or WSL | Everything in `minimal`, plus compilers, language servers, development tools and coding agents. No sudo required. |
+| `desktop` | A Linux desktop or laptop | Everything in `server`, plus Kitty, a PDF viewer, Zotero, fonts and an input method. System packages and files need sudo. |
+
+**Back up your existing dotfiles first.** Applying a profile can replace files in
+your home directory. Install [chezmoi](https://www.chezmoi.io/install/), then
+run the following command, replacing `desktop` with your chosen profile:
 
 ```sh
-sh -c "$(curl -fsLS get.chezmoi.io)" -- init --apply xiaosq2000
+chezmoi init --apply --promptString machine=desktop --promptString theme=rose-pine xiaosq2000
 ```
 
-Non-interactive:
+To review changes first, omit `--apply`, run `chezmoi diff`, then run
+`chezmoi apply` when ready. Open a new terminal after installation.
 
-```sh
-chezmoi init --apply --promptString machine=workstation --promptString theme=rose-pine xiaosq2000
+| Command | What it does |
+| --- | --- |
+| `dotfiles` | Open the dashboard. |
+| `dotfiles sync` | Apply configuration changes and retry unfinished setup. Preview with `--dry-run`; skip system changes with `--no-sudo`. |
+| `dotfiles update` | Pull configuration updates and sync. |
+| `dotfiles doctor` | Check what works and what needs attention. |
+| `dotfiles upgrade` | Review software updates. Use `--dry-run` for a preview. |
+
+## Customize one machine
+
+Keep your changes outside the checkout so you can update without merging files.
+For example, to add a Pixi package, create `~/.config/dotfiles/local.toml`:
+
+```toml
+[local]
+extra_packages = ["htop"]
 ```
 
-Daily commands: `dotfiles` (TUI), `dotfiles sync` (reconciles `~` and `/`, prompting `sudo` once if needed), `dotfiles update` (alias for `dotfiles sync --update`), `dotfiles reconcile`, `dotfiles doctor`, `dotfiles upgrade [TARGET|@group] [-n|-y|-i|-x]`, `dotfiles upgrade --recover`, `mise run check`, `mise run app:check`.
+Use `extra_mise` or `extra_downloads` for tools in the [mise](.chezmoidata/mise.toml)
+or [download](.chezmoidata/downloads.toml) catalogs. The matching
+`exclude_packages`, `exclude_mise` and `exclude_downloads` lists remove optional
+items from your selection. Run `dotfiles sync` after editing.
 
-## Secrets, vault, and agent sandbox
+- **Shell:** put aliases in `~/.zshrc.local` or `~/.bashrc.local`. Each shell
+  first loads matching `*.zsh` or `*.bash` files from
+  `~/.config/dotfiles/shell.d/` in filename order.
+- **Download costs:** create the hook directory with
+  `(umask 022 && mkdir -p ~/.config/dotfiles/hooks)`. An optional executable at
+  `~/.config/dotfiles/hooks/network-cost` can print one JSON object, for example
+  `{"status":"metered","label":"Mobile","warning":"Switch to Wi-Fi"}`.
+  Use `direct` or `metered`; the warning is optional. The hook runs with a
+  limited environment and a two-second timeout. The hook and directories
+  through the config directory must be owned by you or root, not symlinks,
+  and not writable by group or others. The dashboard shows the route and
+  upgrades warn about metered downloads. A missing hook is silent. If a hook
+  is unsafe or returns invalid output, `dotfiles doctor` reports why and
+  upgrades warn you to verify the connection.
 
-Encrypted files (`encrypted_private_*.age`) decrypt via `~/.config/chezmoi/key.txt` (backed up in Bitwarden as `chezmoi age identity`; never deployed to `vps`).
+Both paths under `~/.config` use `$XDG_CONFIG_HOME` when set.
 
-- **Fleet trust boundary**: `vault` (`rbw`, `libsecret`) deploys only on solo personal hosts (`workstation`, `laptop`); shared hosts (`imrl`, `sicc`) take `secrets` (`age`, `sops`, `gh`) without a full Bitwarden client.
-- **Coding-agent sandbox (`agent-jail`)**: all four agents (`claude`, `codex`, `agy`, `pi`) run under `$HOME`-allowlist `bwrap` (`--unshare-pid`) isolation paired with Linux `Landlock` (TCP `23001` blocked via ABI v4+ and abstract AF_UNIX sockets scoped via ABI v6+), with read-only `.git/{hooks,config}`, host startup/bytecode caches (`.cache/zsh`, `.cache/pre-commit`, `.cache/nvim`) and `PATH` bin dirs protected, and `HERDR_SOCKET_PATH`/`SSH_AUTH_SOCK`/X11/D-Bus denied by default. Opt in with `DOTFILES_JAIL_ALLOW_HERDR=1` (`--allow-herdr`), `DOTFILES_JAIL_ALLOW_SSH=1` (`--allow-ssh`), `DOTFILES_JAIL_ALLOW_X11=1` (`--allow-x11`), or `unjail <agent>`.
-- **Scoped agent GitHub auth**: personal `~/.config/gh` is hidden and inherited `GH_TOKEN`/`GITHUB_TOKEN` env vars are stripped. Create a Fine-Grained PAT (`Contents`/`Pull requests`/`Issues` only; no repo deletion, secrets, or keys) and save it to `~/.config/gh-agent/hosts.yml` (mode `0600`, bypassing the hidden system keyring — choose `GitHub.com` -> `HTTPS` -> `Paste an authentication token`, not browser OAuth):
+## Coding agents
+
+The shell commands for Claude Code, Codex, Antigravity CLI and Pi use
+`dotfiles jail`. It uses Bubblewrap and Linux Landlock to limit access to your
+home directory, protect Git hooks and configuration, and hide personal
+credentials and sockets. If isolation is unavailable, the agent won’t run.
+Use `dotfiles doctor` to check prerequisites.
+
+For GitHub access, use a separate fine-grained token limited to the repositories
+and permissions the agent needs. Your normal GitHub CLI login is hidden.
+To save the token in a file rather than the host keyring, choose **Paste an
+authentication token** when prompted:
 
 ```sh
-umask 077 && mkdir -p ~/.config/gh-agent
-GH_CONFIG_DIR=~/.config/gh-agent gh auth login --insecure-storage -p https
-# Verify hosts.yml directly on the host (point D-Bus at a nonexistent path so gh skips the personal keyring):
-DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent GH_CONFIG_DIR=~/.config/gh-agent gh auth status
+(
+  umask 077
+  mkdir -p ~/.config/gh-agent
+  GH_CONFIG_DIR=~/.config/gh-agent gh auth login --hostname github.com --insecure-storage -p https
+)
 ```
 
-First-time `rbw` setup on personal `vault` hosts (against `bitwarden.com`, skipping `rbw register` causes HTTP 400 bot-detection errors; on GNOME, switch pinentry so the dialog does not grab the pointer while copying the API key):
+Keep `~/.config/gh-agent/hosts.yml` private (mode `0600`). Agents can read it.
+
+## Desktop packages and Zotero
+
+On Ubuntu, `dotfiles sync` installs desktop packages through APT, including
+Zotero from a dedicated signed repository. APT handles subsequent updates.
+Use `dotfiles upgrade @fonts` for separately downloaded fonts and
+`dotfiles upgrade @zotero` for the CLI bridge.
+
+To install recommended plugins, open Zotero once, close it, sign in with
+`gh auth login` and run `dotfiles sync`. Enable the plugins under **Tools →
+Plugins**. Zotero manages plugin updates and removal. Existing plugins are
+left in place. Use `--no-externals` to skip downloads.
+
+## Non-root Zsh fallback
+
+If you can’t change your login shell, add this to `~/.bash_profile`, not
+`~/.bashrc`. It leaves non-interactive SSH commands and file transfers alone.
 
 ```sh
-rbw config set email <email>
-rbw config set pinentry pinentry-curses && rbw stop-agent
-rbw register   # personal API key from Bitwarden web vault
-rbw login && rbw unlock
-chezmoi apply  # fetches key; run once more so encrypted targets deploy
-```
-
-Shared hosts (`imrl`, `sicc`) without `vault`: validate and push `~/.config/chezmoi/key.txt` atomically once from a personal host:
-
-```sh
-key="$(rbw get "chezmoi age identity")" && printf '%s\n' "$key" | grep -q '^AGE-SECRET-KEY-' && \
-  printf '%s\n' "$key" | ssh <host> 'umask 077 && mkdir -p ~/.config/chezmoi && tmp=$(mktemp ~/.config/chezmoi/key.txt.XXXXXX) && cat > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" ~/.config/chezmoi/key.txt'
-```
-
-Key rotation: `age-keygen -o` -> re-encrypt all `encrypted_*` files -> update `ageRecipient` in `.chezmoidata/secrets.toml` and Bitwarden -> `chezmoi init` on every host (keep the old key until all hosts rotate).
-
-## Non-root zsh fallback
-
-On hosts where `chsh` is unavailable (LDAP or non-system zsh), put an interactive-only handoff in untracked `~/.bash_profile` (never `~/.bashrc`, which breaks `scp`/`rsync`/non-interactive jobs):
-
-```sh
-case $- in *i*) for _z in "$HOME/.pixi/bin/zsh" /usr/bin/zsh; do [ -z "${NO_ZSH:-}" ] && [ -x "$_z" ] && export SHELL="$_z" && exec "$SHELL" -l; done ;; esac
+case $- in
+  *i*) if [ -z "${NO_ZSH:-}" ] && [ -x "$HOME/.pixi/bin/zsh" ]; then
+         export SHELL="$HOME/.pixi/bin/zsh"
+         exec "$SHELL" -l
+       fi ;;
+esac
 [ -f "$HOME/.profile" ] && . "$HOME/.profile"
 ```
 
-## Desktop packages
-
-On Ubuntu desktops, `dotfiles sync` installs six font packages and [Zotero](https://github.com/retorquere/zotero-pkg) through APT. The Zotero source uses a dedicated `Signed-By` key (fingerprint `6B08A8822B395BCA067C88AAEB9B577A1C349BFC`); only the stable `zotero` package is eligible from it. APT handles subsequent system package upgrades.
-
-`dotfiles upgrade @fonts` covers the remaining Fetch fonts. `dotfiles upgrade @zotero` covers only the MCP/CLI bridge. If APT installation is deferred or fails, Fetch retains the corresponding old copies until a successful handoff. Retry with `dotfiles sync`.
-
-`dotfiles fetch status` checks locked font filenames and sizes offline. `dotfiles sync` repairs missing, symlinked, or size-changed files from the locked archive and verifies its SHA-256. The first sync with an older lock records matching local files without downloading; it cannot detect earlier losses or same-size edits.
-
-### Zotero plugins
-
-1. On a new desktop, open Zotero once to create the default profile, close it, then run `dotfiles sync`. First-time downloads require an authenticated GitHub CLI (`gh auth login`). To retry just integrations, use `dotfiles reconcile --domain integrations`.
-2. Enable the new plugins under **Tools → Plugins**. Zotero controls updates, disabling and removal. For Extra Meta 0.1.8 or earlier, [download a newer XPI](https://github.com/xiaosq2000/zotero-extra-meta/releases/latest) and use **Install Plugin From File** once, without uninstalling first.
-
-The desktop recommendations in `[zotero_plugins]` in `.chezmoidata/tools.toml` apply once per plugin ID per default profile. Existing plugins (including disabled ones) are adopted without downloads. The profile's `.dotfiles-bootstrap.json` records only completed IDs; removing a recommendation never uninstalls it, and removing a plugin never causes a reinstall. `--no-externals` skips new downloads. Shared preferences still use `user.js`; Zotero's APT package supplies the desktop launcher.
-
 ## Dashboard
 
-Run `dotfiles` or preview the checkout with `mise run app:run`. Use `h`/`l` to switch tabs, `j`/`k` to move, `gg`/`G` to jump to the first/last visible row, and `?` for help.
+Run `dotfiles`. Use `h`/`l` to switch tabs, `j`/`k` to move and `?` for help.
+Search **Software** with `/`. **Agents** shows sandbox checks and skills.
+**Hardware** appears only when providers are selected.
 
-- **Software** shows collections, matching software and details. Use `[` / `]` to focus collections / software; narrow terminals show two panes at a time. `Enter` or `za` toggles a branch, `zM` collapses all, `zR` expands all. `/` searches all software by name, tag, source or status (including `outdated`); `Esc` restores the prior list.
-- **Metadata** lives on each software declaration: `tags = { roles = ["formatter", "linter"], ecosystems = ["python"] }`. Only `roles` is required. Use terms from [vocabulary.toml](.chezmoidata/vocabulary.toml). [Collections](.chezmoidata/collections.toml) match any listed value within a dimension and all specified dimensions. Children narrow the parent; headings without rules aggregate their children without duplicates. Tags do not select installs or authorize upgrades. Checkout previews use local metadata against the host inventory.
-- **Agents** shows agent configuration, jail checks and skills. Agent packages remain under Software → Development → AI.
+## Advanced: multi-machine private overlay
+
+For several machines, keep named profiles and private files in a separate
+repository. See `dotfiles overlay --help` for how to attach it, check its
+status and edit files. The overlay can add software bundles and system files.
+Use separate keys for shared and personal files; keep keys out of Git.
+Preview with `dotfiles sync --dry-run` before applying.
 
 ## App direction
 

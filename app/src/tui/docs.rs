@@ -721,21 +721,21 @@ mod tests {
         let md = r#"
 | Host | Task references |
 | --- | --- |
-| workstation | [storage](references/workstation-storage.md), [drivers and boot](references/workstation-drivers.md) |
-| laptop | [network and browsers](references/laptop-network.md), [hardware](references/laptop-hardware.md) |
+| host-a | [storage](references/host-a-storage.md), [drivers and boot](references/host-a-drivers.md) |
+| host-b | [network and browsers](references/host-b-network.md), [hardware](references/host-b-hardware.md) |
 "#;
-        let links = parse_skill_table_links(md, "workstation");
+        let links = parse_skill_table_links(md, "host-a");
         assert_eq!(
             links,
             vec![
-                ("storage".to_string(), "references/workstation-storage.md".to_string()),
+                ("storage".to_string(), "references/host-a-storage.md".to_string()),
                 (
                     "drivers and boot".to_string(),
-                    "references/workstation-drivers.md".to_string()
+                    "references/host-a-drivers.md".to_string()
                 ),
             ]
         );
-        assert!(parse_skill_table_links(md, "sicc").is_empty());
+        assert!(parse_skill_table_links(md, "lab-node").is_empty());
     }
 
     #[test]
@@ -746,17 +746,17 @@ mod tests {
         fs::create_dir_all(&refs_dir).expect("refs dir");
         fs::write(
             skill_dir.join("SKILL.md"),
-            "| Host | Task references |\n| --- | --- |\n| laptop | [power and displays](references/laptop-power.md) |\n",
+            "| Host | Task references |\n| --- | --- |\n| host-b | [power and displays](references/host-b-power.md) |\n",
         )
         .expect("write SKILL.md");
-        fs::write(refs_dir.join("laptop.md"), "# Laptop\n").expect("write primary");
-        fs::write(refs_dir.join("laptop-power.md"), "# Power\n").expect("write power");
-        fs::write(refs_dir.join("laptop-extra.md"), "# Extra\n").expect("write extra");
+        fs::write(refs_dir.join("host-b.md"), "# Host B\n").expect("write primary");
+        fs::write(refs_dir.join("host-b-power.md"), "# Power\n").expect("write power");
+        fs::write(refs_dir.join("host-b-extra.md"), "# Extra\n").expect("write extra");
 
         let avail = discover_machine_docs(
             &home,
-            "laptop",
-            ".agents/skills/machines/references/laptop.md",
+            "host-b",
+            ".agents/skills/machines/references/host-b.md",
         );
         match avail {
             MachineDocAvailability::Available(pages) => {
@@ -774,7 +774,7 @@ mod tests {
             MachineDocAvailability::NoSkillDocs
         );
         assert_eq!(
-            discover_machine_docs(&home, "vps", ".agents/skills/machines/references/vps.md"),
+            discover_machine_docs(&home, "edge-node", ".agents/skills/machines/references/edge-node.md"),
             MachineDocAvailability::EncryptedUnavailable
         );
 
@@ -843,13 +843,13 @@ mod tests {
 
     #[test]
     fn render_markdown_lines_handles_headings_tables_code_and_inline_spans() {
-        let sample = "---\nname: test\n---\n\n# Workstation\n\n- **GPU**: `RTX 4080` ([drivers](workstation-drivers.md))\n\n| Mount | Role |\n| --- | --- |\n| `/` | NVMe |\n\n```sh\nnvidia-smi\n```\n";
+        let sample = "---\nname: test\n---\n\n# Host A\n\n- **GPU**: `RTX 4080` ([drivers](host-a-drivers.md))\n\n| Mount | Role |\n| --- | --- |\n| `/` | NVMe |\n\n```sh\nnvidia-smi\n```\n";
         let lines = render_markdown_lines(sample, TuiTheme::default(), Glyphs::for_nerd_font(false));
         let rendered: Vec<String> = lines
             .iter()
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
             .collect();
-        assert!(rendered.iter().any(|l| l == "Workstation"));
+        assert!(rendered.iter().any(|l| l == "Host A"));
         assert!(rendered.iter().any(|l| l.contains("GPU") && l.contains("RTX 4080")));
         assert!(rendered.iter().any(|l| l.contains("Mount") && l.contains("Role")));
         assert!(rendered.iter().any(|l| l.contains("nvidia-smi")));

@@ -52,6 +52,10 @@ ssh_public_dirs = ["config.d"]
 # agent-jail's $HOME allowlist.
 masked_dirs = [
     ".secrets",
+    ".local/share/dotfiles/vpn",
+    ".local/share/dotfiles/wg",
+    ".local/share/dotfiles/alma",
+    ".config/dotfiles/alma",
     ".config/dotfiles/wireguard",
     ".local/share/dotfiles/personal",
     ".local/share/dotfiles-private",
@@ -61,6 +65,7 @@ masked_dirs = [
     ".local/share/rbw",
     ".config/sops",
     ".local/share/uv/credentials",
+
 ]
 masked_files = [
     ".config/chezmoi/key.txt",
@@ -93,7 +98,7 @@ hide_home_dirs = [".cache/zsh", ".cache/pre-commit", ".cache/nvim"]
 # Localhost control ports blocked from jailed coding agents via Linux Landlock
 # ABI v4+ (LANDLOCK_ACCESS_NET_CONNECT_TCP). All other localhost ports remain
 # open so torchrun/DDP, wandb-core, Zotero MCP (23119), and unit tests work.
-blocked_tcp_ports = []
+blocked_tcp_ports = [23001]
 # Dedicated Fine-Grained PAT config directory mounted RO as GH_CONFIG_DIR inside
 # agent-jail (fail-closed: personal ~/.config/gh is never exposed to agents).
 gh_agent_dir = ".config/gh-agent"
@@ -170,17 +175,3 @@ own_auth_files = []
 [policy.jail.agents.pi]
 rw_dirs = [".pi"]
 own_auth_files = [".pi/agent/auth.json"]
-
-# Each overlay owns its namespace. Lists extend the base in key order.
-[policy.overlays.personal.secrets]
-masked_dirs = [
-    ".local/share/dotfiles/vpn",
-    ".local/share/um-vpn",
-    ".local/share/dotfiles/wg",
-    ".local/share/dotfiles/alma",
-    ".config/dotfiles/alma",
-]
-
-[policy.overlays.personal.jail]
-home_ro_dirs = [".local/share/sbc"]
-blocked_tcp_ports = [23001]

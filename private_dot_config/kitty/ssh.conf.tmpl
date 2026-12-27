@@ -1,0 +1,10 @@
+# Start Pixi Zsh directly so the SSH kitten installs integration in the
+# shell that stays running. The remote shell expands $HOME.
+{{- range $name, $machine := .machines }}
+{{- if get $machine "moshPixi" }}
+
+hostname {{ $name }}
+login_shell $HOME/.pixi/bin/zsh
+env SHELL=$HOME/.pixi/bin/zsh
+{{- end }}
+{{- end }}

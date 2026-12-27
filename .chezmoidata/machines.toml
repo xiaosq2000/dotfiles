@@ -1,197 +1,30 @@
-# Machine names are stable identities selected at init. Hostname patterns only
-# suggest the initial answer; templates always look up the selected machine.
-# Bundles describe software and desktop roles, while the remaining fields
-# describe machine capabilities and storage.
-#
-# This repository is public. Addresses, account names and tokens belong in the
-# encrypted machines skill. Filesystem paths below are the deliberate exception
-# deliberate exception: cache locations must work before an age key exists.
-#
-# Checked on 2026-12-10.
-
-################################################################################
-# Fields
-#
-#   description            one line, shown by `machine` and in `chezmoi data`
-#   hostnamePattern        regex; supplies the default answer at init only
-#   bundles                names from .chezmoidata/tools.toml (`core`, `secrets`,
-#                          `vault`, `dev`, `desktop`, `laptop`)
-#   hardware_providers     optional ordered list of trusted `hardware.d/` provider
-#                          ids for `dotfiles hardware`; overrides bundle defaults
-#   sudo                   whether root is available, for hints rather than for
-#                          anything this repository runs
-#   manageSystem           whether this repository manages root-owned files under
-#                          `/` and distro `system_packages` (true only on personal
-#                          hosts; shared lab servers such as `imrl` belong in
-#                          lab-infra instead)
-#   tunnels                reverse SSH tunnel targets enabled on this host via
-#                          `ssh-tunnel@<target>.service` (connecting to
-#                          `Host tunnel-<target>` in `~/.ssh/config`)
-#   vpns                   campus SSL VPN profile ids from `.chezmoidata/vpns.toml`
-#                          available on this host via `dotfiles network vpn` and
-#                          supervised when active by `vpn@<id>.service`
-#   wg                     whether this host participates in the L3 WireGuard
-#                          mesh via `wg.service` and `dotfiles network wg`
-#   alma                   whether this host supervises the bwrap-sandboxed
-#                          `alma-server.service` mobile relay user unit
-#                          (`dotfiles network alma`)
-#   almaAlwaysOn           enable by default unless overridden by persisted state
-#   networkOrder           optional display order; unranked hosts sort by name last
-#   networkTier            optional topology column (`edge`, `personal`, `cluster`);
-#                          inferred from bundles and roles when omitted
-#   moshPixi               use the Pixi mosh-server and start a login zsh
-#   herdrMachines          SSH machine aliases federated into Herdr on this host
-#                          via `dotfiles network herdr sync` (non-destructive; excludes
-#                          rotating login nodes such as `sicc`)
-#   virtual                true for non-host fallback/CI profiles (`generic`,
-#                          `container`); grouped separately in the dotfiles TUI
-#   docs                   the machine's page, relative to $HOME; present only
-#                          where the age key is, since it is decrypted on apply
-#   pixi.cacheDir          relocate ~/.cache/rattler here; empty means leave it
-#   pixi.detachedEnvironments
-#                          put workspace .pixi/envs here; empty means leave them
-#                          beside each workspace
-#   pixi.repodataDir       where to keep the channel index; empty means leave it
-#                          inside the package cache
-#
-# On the two pixi keys: set them together or not at all. rattler hardlinks
-# package files out of the cache into an environment, which only works within
-# one filesystem. Moving the cache away from the environments turns every
-# install into a full copy, so relocating only one of the two can cost more
-# space than relocating neither.
-################################################################################
-
-# Legacy topologies omit the NetworkManager display name. Explicit topology
-# values win; hub and responder here are also used for first-time bootstrap.
-[wireguard]
-hub = "imrl"
-responder = "workstation"
-connection_name = "IMRL Mesh"
-
-[machines.workstation]
-almaAlwaysOn = true
-networkOrder = 20
-networkTier = "personal"
-description = "IMRL desktop, Lenovo ThinkStation P3 Tower, one RTX 4080"
-hostnamePattern = "^shuqixiao-ThinkStation-P3-Tower$"
-bundles = ["core", "secrets", "vault", "dev", "desktop"]
-sudo = true
-manageSystem = true
-tunnels = ["imrl"]
-wg = true
-alma = true
-herdrMachines = ["imrl"]
-docs = ".agents/skills/machines/references/workstation.md"
-# Home is on a local NVMe with room to spare, so pixi's defaults are right.
-[machines.workstation.pixi]
-cacheDir = ""
-detachedEnvironments = ""
-repodataDir = ""
-
-[machines.laptop]
-networkOrder = 40
-networkTier = "personal"
-description = "Lenovo Legion Y9000P IAH7H, one RTX 3070 Ti, works off campus"
-hostnamePattern = "^shuqixiao-Legion-Y9000P-IAH7H$"
-bundles = ["core", "secrets", "vault", "dev", "desktop", "laptop"]
-hardware_providers = ["keymap", "dgpu", "battery", "refresh", "logid"]
-sudo = true
-manageSystem = true
-vpns = ["um"]
-wg = true
-alma = true
-herdrMachines = ["workstation", "imrl"]
-docs = ".agents/skills/machines/references/laptop.md"
-# One 468 GB volume holds home, the checkout and the environments. Worth
-# watching, but still local and still one filesystem.
-[machines.laptop.pixi]
-cacheDir = ""
-detachedEnvironments = ""
-repodataDir = ""
-
-[machines.imrl]
-networkOrder = 10
-networkTier = "cluster"
-# Checked on 2026-11-22: root services and hardware policy live in lab-infra.
-description = "Shared IMRL lab server (personal ~ only; system config lives in lab-infra)"
-hostnamePattern = "^capios-SYS-420GP-TNR$"
-bundles = ["core", "secrets", "dev"]
-sudo = true
-manageSystem = false
-wg = true
-# Shared and headless: reached over SSH, so no terminal emulator or font cache.
-docs = ".agents/skills/machines/references/imrl.md"
-# Measured 2026-09-18: 31 GB of package cache in home, on a root filesystem 89%
-# full with 208 GB left, while the volume carrying DATA_ROOT had 1.5 TB free.
-# Both keys point at the same volume so cache and environments stay on one filesystem.
-[machines.imrl.pixi]
-cacheDir = "/mnt/ec4204bf-b34a-4323-9b84-ea17f540a636/xsq.d/pixi/rattler"
-detachedEnvironments = "/mnt/ec4204bf-b34a-4323-9b84-ea17f540a636/xsq.d/pixi/envs"
-# The volume above is a local NVMe, so pixi leaves the channel index where it is.
-repodataDir = ""
-
-[machines.sicc]
-networkOrder = 30
-networkTier = "cluster"
-moshPixi = true
-description = "University of Macau SICC cluster login node, Slurm, no sudo"
-# login01, login02, ... Which one you land on is not stable.
-hostnamePattern = "^login[0-9]+$"
-bundles = ["core", "secrets", "dev"]
-sudo = false
-docs = ".agents/skills/machines/references/sicc.md"
-# Home is NFS with a 200 GB quota; /data is the group's allocation on a
-# different NFS server and carries the setgid bit for group_huikong.
-[machines.sicc.pixi]
-cacheDir = "/data/huikong/shuqixiao/pixi/rattler"
-detachedEnvironments = "/data/huikong/shuqixiao/pixi/envs"
-# Both paths above are NFS; placing the channel index in node-local /tmp
-# avoids pixi's NFS redirection warnings deterministically.
-repodataDir = "/tmp/pixi-repodata"
-
-[machines.vps]
-networkOrder = 50
-networkTier = "edge"
-description = "Public VPS, reverse proxy and network plumbing"
-hostnamePattern = ""
+# Select a profile at init. Private overlays can add named machines.
+[machines.minimal]
+description = "Lightweight terminal with a shell, Neovim, Git and core CLI tools."
 bundles = ["core"]
+sudo = false
+docs = ""
+[machines.minimal.pixi]
+
+[machines.server]
+description = "Linux development server or WSL with development tools and coding agents."
+bundles = ["core", "dev"]
+sudo = false
+docs = ""
+[machines.server.pixi]
+
+[machines.desktop]
+description = "Linux desktop or laptop with a terminal, PDF viewer, Zotero, fonts and input method."
+bundles = ["core", "dev", "desktop"]
 sudo = true
-# The page exists in the repository but never lands on the vps itself, which
-# never gets the age key.
-docs = ".agents/skills/machines/references/vps.md"
-[machines.vps.pixi]
-cacheDir = ""
-detachedEnvironments = ""
-repodataDir = ""
+manageSystem = true
+docs = ""
+[machines.desktop.pixi]
 
-################################################################################
-# Virtual fallback & CI profiles (not physical hosts)
-################################################################################
-
-# Used by the smoke job in CI and throwaway Docker containers. No bundles, so
-# `chezmoi init --apply` installs nothing over the network and runs in seconds.
 [machines.container]
-description = "CI & throwaway container profile; config files only, no toolchain"
-hostnamePattern = ""
+description = "CI smoke tests: configuration files only."
 bundles = []
 sudo = true
 virtual = true
 docs = ""
 [machines.container.pixi]
-cacheDir = ""
-detachedEnvironments = ""
-repodataDir = ""
-
-# Fallback for an unrecognised machine during `chezmoi init`: gives a working
-# shell without assuming secrets, dev tools, or desktop software.
-[machines.generic]
-description = "Fallback profile for an unrecognised host; core shell only"
-hostnamePattern = ""
-bundles = ["core"]
-sudo = false
-virtual = true
-docs = ""
-[machines.generic.pixi]
-cacheDir = ""
-detachedEnvironments = ""
-repodataDir = ""

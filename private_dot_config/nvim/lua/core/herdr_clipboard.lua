@@ -1,6 +1,6 @@
 --- Route system clipboard writes through OSC 52 inside Herdr.
---- Herdr servers on desktop hosts (e.g. workstation) inherit DISPLAY /
---- WAYLAND_DISPLAY even when viewed from a federated remote client (e.g. laptop).
+--- Herdr servers on desktop hosts inherit DISPLAY /
+--- WAYLAND_DISPLAY even when viewed from a federated remote client.
 --- Emitting OSC 52 lets Herdr forward every copy to whichever client is active
 --- right now (local or remote), while paste reads the unnamed register without
 --- blocking on an unanswered OSC 52 read request (use Ctrl+Shift+V to paste

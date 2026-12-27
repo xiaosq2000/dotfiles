@@ -18,7 +18,7 @@ This is a working plan, not installation instructions. Update it as milestones l
 | Sync, locks & handoff | `#54`–`#57` (M3, `v0.18.1`) | Scoped reconcile, 5-state user UX, single-pass keyless/unlock sync, Writer Gate lock (`U → R → D`), proof-based handoffs, `initramfs` recovery, companion boundary. |
 | Shared runtime & archive | `#58`, `#59` (M4, `v0.19.0`) | One Cargo package, `provider_exec.rs`, passive SSH guards, matched `dotfiles` + `libexec/dotfiles/` release archives with fail-closed cold-start verification. |
 | Native jail & modular TUI | `#64`–`#67` (M5, `v0.20.0`–`v0.21.0`) | Offline theme packs + Rust activator, native Rust `agent-jail` (`bwrap` + Landlock), modular TUI page/widget architecture, persistent jail defaults CLI/TUI control plane. |
-| Overlay & public split | **M6 (in progress)** | Phase 1 (`#68`–`#70`, `v0.22.0`): `fleet.json`, `local.toml`, `chezmoi.toml [data]` overlays, native two-tier `dotfiles overlay`, dual Age keys, stacked `system/` with offline freeze. Next: Phase 2 (`dotfiles-private` cutover) & PR 3 (public de-personalization). |
+| Overlay & public split | **M6 (in progress)** | Phase 1 (`#68`–`#70`, `v0.22.0`): `fleet.json`, `local.toml`, `chezmoi.toml [data]` overlays, native two-tier `dotfiles overlay`, dual Age keys, stacked `system/` with offline freeze. PR 3: three public profiles, optional hooks and a full-tree privacy check. Live cutover and rotation are operator tasks. |
 | Post-split hardening | **M7 (planned)** | Orthogonal machine trust vs software bundles, clean-epoch history decision, single-app opt-out (`apps.<name> = "external"`), signed release manifests, `dotfiles init`/`demo`. |
 
 ## Architecture decisions (settled)
@@ -32,7 +32,7 @@ This is a working plan, not installation instructions. Update it as milestones l
 
 | Layer | Location | Provides | Can change without |
 | --- | --- | --- | --- |
-| **Public `dotfiles`** | `~/.local/share/chezmoi` (public Git, unmodified `main`) | Rust CLI/TUI engine (`app/`), matched runtime, full generic shell/Neovim/terminal/theme/skill environment, generic `agent-jail`, de-personalized optional `hardware.d/` & networking, generic host profiles (`minimal`, `server`, `desktop`, `laptop`). | Touching any user's personal inventory or secrets. |
+| **Public `dotfiles`** | `~/.local/share/chezmoi` (public Git, unmodified `main`) | Rust CLI/TUI engine (`app/`), matched runtime, full generic shell/Neovim/terminal/theme/skill environment, generic `agent-jail`, de-personalized optional `hardware.d/` & networking, generic host profiles (`minimal`, `server`, `desktop`). | Touching any user's personal inventory or secrets. |
 | **Local overrides** | `~/.config/dotfiles/local.toml` + native drop-ins (`~/.zshrc.local`, `kitty.local.conf`, `tmux.local.conf`) | Single-machine customization (`extra_*`/`exclude_*` tools, custom `pixi` paths, personal model routing) with zero Git fork or second repo. | Creating merge conflicts on `dotfiles update`. |
 | **Private overlay (`dotfiles-private`)** | `~/.local/share/dotfiles-private` (private Git + client-side encryption) | Personal `data/*.toml` overlays (machine table, policy/model overrides, private `AGENTS` snippet), host-specific `system/<host>/`, plus two encrypted tiers: `shared/` and `personal/`. | Forking `dotfiles` or leaking private topology publicly. |
 | **Root keys & external ops code** | Password manager (`rbw`) + local `0600` files; separate project repos | Root private keys and standalone infrastructure tools (e.g., VPS/proxy managers). Encrypted ops inventories (such as SOPS YAML) sync via `dotfiles-private/personal/` double-wrapped with the `personal` Age key. | Coupling shell dotfiles to infrastructure releases or exposing root keys to Git. |
@@ -53,7 +53,7 @@ Security boundaries follow who can read the host's RAM/disk, not `.chezmoiignore
 ### M1 — Dual-profile baseline (completed, `#49`)
 
 - `tests/fixtures/clean_sample/` and `mise run dual-profile` run the same compiled `dotfiles` binary against a rootless clean profile (no `sudo`, no desktop, no user systemd bus, no `app/` checkout) and an isolated copy of an existing profile, backed by Rust dual-snapshot TUI tests.
-- `LEGACY_PERSONAL_FILES` in [check_repo_invariants.py](../tests/check_repo_invariants.py) is empty for production Rust/runtime code.
+- [check_repo_invariants.py](../tests/check_repo_invariants.py) checks every tracked path and text file, including tests and documentation.
 
 ### M2 — External hardware providers (completed, `#52`–`#53`)
 
@@ -79,7 +79,7 @@ Security boundaries follow who can read the host's RAM/disk, not `.chezmoiignore
 
 ### M6 — Zero-fork overlay, two-tier trust split, and publicization (in progress)
 
-Keep existing bundles unchanged during M6 so the public/private split stays isolated from bundle refactoring. Execute in five small, sequential, reversible PRs (**PR 1A / 1B / 1C** completed in `#68`–`#70`, then **PR 2** and **PR 3**):
+Keep the trust bundles until M7. Select hardware and host-specific system files only through private data.
 
 #### M6 PR 1A — Truthful `dry-run`, sandbox boundaries, and fail-closed policy (completed, `#68`)
 
@@ -123,18 +123,19 @@ Keep existing bundles unchanged during M6 so the public/private split stays isol
    - Extend [app/runtime/reconcile/system.py](../app/runtime/reconcile/system.py) and [app/src/doctor.rs](../app/src/doctor.rs) to stack `public/system/<bundle>` < `private/system/bundles/<bundle>` < `private/system/machines/<machine>` under `/var/lib/dotfiles/managed-system-files` (avoiding bundle/machine name collisions), writing `# system-roots:` across manifest writes. If an attached private repo or its `system/` tree is unavailable/unreadable, freeze the entire `system` domain (`Pending`: no install, overwrite, prune, or reload).
 4. **Tests:** add offline coverage across `base only`, `base + local.toml`, and `base + two-tier private overlay` (verifying truthful `dry-run`, `shared` hosts skipping `personal/` cleanly, offline private repos preserving `~` and `/`, and corrupt `policy.json` failing closed).
 
-#### M6 PR 2 — Stand up `dotfiles-private` and migrate live machines
+#### M6 PR 2 — Private overlay and live cutover (operator verification)
 
-1. Create private `dotfiles-private` with `gitleaks` and ciphertext hooks enforcing encryption under `shared/` and `personal/` (including double-wrapping external SOPS YAML inventories under `personal/`). Keep `personal`-only sensitive metadata out of plaintext `data/` (since `shared` hosts read `data/` via their read-only deploy key).
-2. Migrate personal `machines.toml`, personal VPN configs, `[policy.overlays.personal]`, personal model overrides, agent-safe private `AGENTS` instructions, host-specific `system/{bundles,machines}/` files, SSH/WireGuard configs, private `machines` skill (`shared/` compute notes under `~/.agents/skills/machines/references/` vs `personal/` recovery/ops docs under `~/.local/share/dotfiles/personal/`), and personal ops inventories.
-3. Cut over live hosts incrementally: solo personal hosts first (`dotfiles sync --dry-run` → zero unexpected network/system actions → `dotfiles sync`), then shared servers (read-only deploy key + `key.txt` only), then public edge/VPS hosts (pure public profile, zero private repo or keys).
+Keep machine profiles, hardware bundles, network settings and agent preferences
+in private data. Encrypt shared and personal files separately. Validate each
+host with `dotfiles sync --dry-run` before applying. The public checks do not
+verify live migrations or access to the private repository.
 
-#### M6 PR 3 — De-personalize public `dotfiles`, tighten full-repo guard, and rotate credentials
+#### M6 PR 3 — Public profiles and repository checks (implemented)
 
-1. Replace personal machine entries in public `.chezmoidata/machines.toml` with generic presets (`minimal`, `server`, `desktop`, `laptop`).
-2. Remove all remaining personal coupling from public tracked files: personal model pins & `strict = true` default in `.chezmoidata/agents.toml`, personal proxy/VPN/IP literals in `AGENTS.md`, `app/src/` (`wg.rs`, `underlay.rs`, `upgrade/runner.rs`, `jail/policy.rs`), `system/`, `docs/`, and all `encrypted_*.age` files. Replace proxy-specific download checks with a generic network-cost hook.
-3. Upgrade [check_repo_invariants.py](../tests/check_repo_invariants.py) to scan all tracked public files (including `.toml`, `.md`, filenames, and tests) for personal identifiers, move personal-host assertions into `dotfiles-private`, and upgrade `mise run dual-profile` to validate the full public repo directly.
-4. Rotate any exposed credentials and rotate the `shared` Age key for future ciphertexts (note: key rotation protects future blobs, while credential rotation invalidates previously archived copies).
+- `minimal` is the default; `server` adds development tools and `desktop` adds GUI software. `container` is reserved for CI.
+- Public data selects no hardware providers, credentials, model routes or private networks. Shell extensions and the optional `network-cost` hook live outside the public source.
+- The repository check rejects tracked ciphertext and personal identifiers. `mise run dual-profile` exercises the full public source, the thin sample and a synthetic two-tier private overlay with one build.
+- **Operator follow-up:** rotate exposed credentials and the shared Age key. A new key protects future files, not archived copies. Verify the live rollout separately.
 
 **Exit for M6:** public `dotfiles` contains zero private hosts, zero `.age` files, and works out of the box for a stranger on a rootless Linux server or desktop; all maintainer hosts run stably on `public dotfiles + dotfiles-private` for several weeks with zero regressions.
 

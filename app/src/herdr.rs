@@ -1067,25 +1067,25 @@ mod tests {
     fn sample_saved() -> Vec<SavedHerdrMachine> {
         vec![
             SavedHerdrMachine {
-                id: "ssh:workstation".to_string(),
-                label: "workstation".to_string(),
-                target: "workstation".to_string(),
+                id: "ssh:host-a".to_string(),
+                label: "host-a".to_string(),
+                target: "host-a".to_string(),
                 session: "default".to_string(),
                 enabled: true,
                 selected: true,
             },
             SavedHerdrMachine {
-                id: "ssh:imrl".to_string(),
-                label: "imrl".to_string(),
-                target: "imrl".to_string(),
+                id: "ssh:mesh-hub".to_string(),
+                label: "mesh-hub".to_string(),
+                target: "mesh-hub".to_string(),
                 session: "default".to_string(),
                 enabled: false,
                 selected: false,
             },
             SavedHerdrMachine {
-                id: "ssh:workstation-train".to_string(),
-                label: "workstation/train".to_string(),
-                target: "workstation".to_string(),
+                id: "ssh:host-a-train".to_string(),
+                label: "host-a/train".to_string(),
+                target: "host-a".to_string(),
                 session: "train".to_string(),
                 enabled: true,
                 selected: false,
@@ -1096,8 +1096,8 @@ mod tests {
     #[test]
     fn parses_machine_list_and_status_json() {
         let list_raw = r#"[
-            {"id":"ssh:ws","label":"workstation","target":"workstation","session":"default","enabled":true,"selected":true},
-            {"id":"ssh:imrl","label":"imrl","target":"imrl","session":"default","enabled":false,"selected":false}
+            {"id":"ssh:ws","label":"host-a","target":"host-a","session":"default","enabled":true,"selected":true},
+            {"id":"ssh:mesh-hub","label":"mesh-hub","target":"mesh-hub","session":"default","enabled":false,"selected":false}
         ]"#;
         let list = parse_machine_list_json(list_raw).expect("parse list");
         assert_eq!(list.len(), 2);
@@ -1106,8 +1106,8 @@ mod tests {
         assert!(!list[1].enabled);
 
         let status_raw = r#"[
-            {"id":"ssh:ws","label":"workstation","target":"workstation","session":"default","enabled":true,"status":"ready","error":""},
-            {"id":"ssh:imrl","label":"imrl","target":"imrl","session":"default","enabled":true,"status":"unreachable","error":"connection timed out"}
+            {"id":"ssh:ws","label":"host-a","target":"host-a","session":"default","enabled":true,"status":"ready","error":""},
+            {"id":"ssh:mesh-hub","label":"mesh-hub","target":"mesh-hub","session":"default","enabled":true,"status":"unreachable","error":"connection timed out"}
         ]"#;
         let st = parse_machine_status_json(status_raw).expect("parse status");
         assert_eq!(st.len(), 2);
@@ -1119,42 +1119,42 @@ mod tests {
     #[test]
     fn sync_plan_is_non_destructive_and_preserves_disabled_and_extra() {
         let declared = vec![
-            "workstation".to_string(),
-            "imrl".to_string(),
+            "host-a".to_string(),
+            "mesh-hub".to_string(),
             "lab2".to_string(),
         ];
         let saved = sample_saved();
         let plan = plan_sync(&declared, &saved);
         assert_eq!(plan.to_add, vec!["lab2"]);
         assert_eq!(plan.already_enabled.len(), 1);
-        assert_eq!(plan.already_enabled[0].0, "workstation");
+        assert_eq!(plan.already_enabled[0].0, "host-a");
         assert_eq!(plan.already_disabled.len(), 1);
-        assert_eq!(plan.already_disabled[0].0, "imrl");
+        assert_eq!(plan.already_disabled[0].0, "mesh-hub");
         assert_eq!(plan.extra_saved.len(), 1);
-        assert_eq!(plan.extra_saved[0].label, "workstation/train");
+        assert_eq!(plan.extra_saved[0].label, "host-a/train");
     }
 
     #[test]
     fn resolves_by_id_label_target_and_detects_ambiguity() {
         let saved = sample_saved();
         assert_eq!(
-            resolve_saved_machine(&saved, "ssh:imrl").unwrap().label,
-            "imrl"
+            resolve_saved_machine(&saved, "ssh:mesh-hub").unwrap().label,
+            "mesh-hub"
         );
         assert_eq!(
-            resolve_saved_machine(&saved, "workstation").unwrap().id,
-            "ssh:workstation"
+            resolve_saved_machine(&saved, "host-a").unwrap().id,
+            "ssh:host-a"
         );
         assert_eq!(
-            resolve_saved_machine(&saved, "workstation/train").unwrap().id,
-            "ssh:workstation-train"
+            resolve_saved_machine(&saved, "host-a/train").unwrap().id,
+            "ssh:host-a-train"
         );
 
         let dup_target = vec![
             SavedHerdrMachine {
                 id: "id-a".to_string(),
                 label: "ws-a".to_string(),
-                target: "workstation".to_string(),
+                target: "host-a".to_string(),
                 session: "a".to_string(),
                 enabled: true,
                 selected: false,
@@ -1162,40 +1162,40 @@ mod tests {
             SavedHerdrMachine {
                 id: "id-b".to_string(),
                 label: "ws-b".to_string(),
-                target: "workstation".to_string(),
+                target: "host-a".to_string(),
                 session: "b".to_string(),
                 enabled: true,
                 selected: false,
             },
         ];
-        let err = resolve_saved_machine(&dup_target, "workstation").unwrap_err();
+        let err = resolve_saved_machine(&dup_target, "host-a").unwrap_err();
         assert!(err.contains("multiple saved Herdr machines target"), "{err}");
         assert!(resolve_saved_machine(&saved, "unknown").is_err());
     }
 
     #[test]
     fn doctor_evaluation_ignores_disabled_machines_and_flags_missing_and_symlink() {
-        let declared = vec!["workstation".to_string(), "imrl".to_string()];
+        let declared = vec!["host-a".to_string(), "mesh-hub".to_string()];
         let saved = vec![
             SavedHerdrMachine {
                 id: "ssh:ws".to_string(),
-                label: "workstation".to_string(),
-                target: "workstation".to_string(),
+                label: "host-a".to_string(),
+                target: "host-a".to_string(),
                 session: "default".to_string(),
                 enabled: true,
                 selected: false,
             },
             SavedHerdrMachine {
-                id: "ssh:imrl".to_string(),
-                label: "imrl".to_string(),
-                target: "imrl".to_string(),
+                id: "ssh:mesh-hub".to_string(),
+                label: "mesh-hub".to_string(),
+                target: "mesh-hub".to_string(),
                 session: "default".to_string(),
                 enabled: false,
                 selected: false,
             },
         ];
         let report_ok = HerdrReport {
-            machine: "laptop".to_string(),
+            machine: "host-b".to_string(),
             dev_selected: true,
             health: HerdrLocalHealth {
                 installed: true,
@@ -1225,7 +1225,7 @@ mod tests {
         report_warn.entries = build_federation_entries(&declared, &saved[..1], &[]);
         let chk_warn = evaluate_herdr_doctor(&report_warn).expect("dev selected");
         assert_eq!(chk_warn.status, "warn");
-        assert_eq!(chk_warn.missing_declared, vec!["imrl"]);
+        assert_eq!(chk_warn.missing_declared, vec!["mesh-hub"]);
         assert!(chk_warn.issues.iter().any(|i| i.contains("dotfiles sync")));
         assert!(
             chk_warn

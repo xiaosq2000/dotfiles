@@ -757,7 +757,7 @@ pub struct ShellGitCheck {
     pub git_diff_algorithm: Option<String>,
     pub git_diff_external: Option<String>,
     pub zoxide: Option<String>,
-    pub sbc_route: Option<String>,
+    pub network_route: Option<String>,
     pub issues: Vec<String>,
 }
 

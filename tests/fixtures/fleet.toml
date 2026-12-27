@@ -1,0 +1,58 @@
+# Synthetic fleet for network, trust and hardware tests.
+[wireguard]
+hub = "mesh-hub"
+responder = "host-a"
+connection_name = "Test Mesh"
+
+[vpns.campus]
+name = "Campus"
+provider = "ivanti-nc"
+portal = "https://vpn.example.edu"
+campus_ssh_host = "mesh-hub"
+
+[machines.host-a]
+bundles = ["core", "dev", "desktop", "secrets", "vault"]
+trust = "personal"
+sudo = true
+manageSystem = true
+networkTier = "personal"
+networkOrder = 20
+tunnels = ["mesh-hub"]
+wg = true
+alma = true
+almaAlwaysOn = true
+herdrMachines = ["mesh-hub"]
+docs = ".agents/skills/machines/references/host-a.md"
+
+[machines.host-b]
+bundles = ["core", "dev", "desktop", "secrets", "vault"]
+trust = "personal"
+sudo = true
+manageSystem = true
+networkTier = "personal"
+networkOrder = 40
+vpns = ["campus"]
+wg = true
+alma = true
+hardware_providers = ["keymap", "dgpu", "battery", "refresh", "logid"]
+herdrMachines = ["host-a", "mesh-hub"]
+docs = ".agents/skills/machines/references/host-b.md"
+
+[machines.mesh-hub]
+bundles = ["core", "secrets", "dev"]
+trust = "shared"
+networkTier = "cluster"
+networkOrder = 10
+wg = true
+
+[machines.lab-node]
+bundles = ["core", "secrets", "dev"]
+trust = "shared"
+networkTier = "cluster"
+networkOrder = 30
+moshPixi = true
+
+[machines.edge-node]
+bundles = ["core"]
+networkTier = "edge"
+networkOrder = 50

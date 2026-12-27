@@ -6,7 +6,7 @@ use crate::tui::widgets::{
     render_inspector_panel, render_pane_header, render_selectable_list, section_heading,
     split_pane_header, split_workspace,
 };
-use crate::ui::{clean_mode, clean_sbc_route};
+use crate::ui::clean_mode;
 use crossterm::event::KeyCode;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -169,11 +169,10 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
     } else if tc.shadow_dotfiles_bin.is_some() {
         "shadow dotfiles bin on PATH".to_string()
     } else {
-        match &sg.sbc_route {
-            Some(r) => format!(
-                "diff {} · sbc {}",
-                sg.git_diff_algorithm.as_deref().unwrap_or("?"),
-                clean_sbc_route(r)
+        match &sg.network_route {
+            Some(route) => format!(
+                "diff {} · route {route}",
+                sg.git_diff_algorithm.as_deref().unwrap_or("?")
             ),
             None => format!(
                 "diff {} · zoxide {}",
@@ -753,8 +752,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     sg.zoxide.as_deref().unwrap_or("not installed"),
                     p,
                 ));
-                let sbc_display = sg.sbc_route.as_deref().map(clean_sbc_route);
-                lines.push(kv("sbc route", sbc_display.as_deref().unwrap_or("-"), p));
+                lines.push(kv("Network Route", sg.network_route.as_deref().unwrap_or("-"), p));
                 lines.push(kv(
                     "Shadow CLI",
                     tc.shadow_dotfiles_bin

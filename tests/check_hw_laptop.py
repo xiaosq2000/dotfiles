@@ -13,6 +13,8 @@ import sys
 import tempfile
 import unittest
 
+from check_repo_invariants import PERSONAL_NAME_RE
+
 ROOT = Path(__file__).resolve().parents[1]
 HARDWARE_D = ROOT / "dot_local/libexec/dotfiles/hardware.d"
 BATTERY_BIN = HARDWARE_D / "executable_battery"
@@ -25,11 +27,6 @@ VALID_ACTION_KEYS = {"toggle", "restart", "edit", "sync"}
 VALID_ACTION_MODES = {"background", "foreground", "refresh", "sync", "edit"}
 VALID_PAUSE_MODES = {"never", "on_error", "always"}
 MAX_STATUS_BYTES = 262_144
-
-PERSONAL_NAME_RE = re.compile(
-    r"\b(workstation|laptop|imrl|sicc|vps|university of macau|um-vpn|shuqixiao|huikong|capios)\b",
-    re.IGNORECASE,
-)
 
 
 def _write_exec(path: Path, content: str) -> Path:

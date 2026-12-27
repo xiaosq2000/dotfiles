@@ -7,17 +7,15 @@ apply time, so a machine is described once in a committed file rather than
 re-answered on every new checkout.
 
 `machine` is a name from that table, not a hostname. The hostname only supplies
-the default answer, because SICC's login nodes answer as login01, login02 and so
-on and so cannot identify a machine. `theme` is a variant slug from one of the
+the default answer. `theme` is a variant slug from one of the
 .chezmoidata/themes-*.toml files, such as rose-pine-moon or catppuccin-latte.
 
 The prompt strings double as the keys for chezmoi's non-interactive flags, so
 they are kept short and free of commas, which the flag parser splits on:
 
   chezmoi init --apply \
-    --promptString machine=workstation \
-    --promptString theme=rose-pine-moon \
-    git@github.com:xiaosq2000/dotfiles.git
+    --promptString machine=desktop \
+    --promptString theme=rose-pine xiaosq2000
 
 Run `chezmoi init` again after pulling a change to this file; chezmoi will say
 so itself when the template no longer matches the generated config.
@@ -112,7 +110,9 @@ so itself when the template no longer matches the generated config.
    otherwise match every hostname.
 */ -}}
 {{- $guess := "" -}}
-{{- if hasKey $machines "generic" -}}
+{{- if hasKey $machines "minimal" -}}
+{{-   $guess = "minimal" -}}
+{{- else if hasKey $machines "generic" -}}
 {{-   $guess = "generic" -}}
 {{- else if eq (len $machines) 1 -}}
 {{-   $guess = index (keys $machines | sortAlpha) 0 -}}
@@ -132,7 +132,7 @@ so itself when the template no longer matches the generated config.
 {{- if not (hasKey $machines $machine) -}}
 {{-   $known := "" -}}
 {{-   range $name, $m := $machines }}{{ $known = printf "%s %s" $known $name }}{{ end -}}
-{{-   fail (printf "unknown machine %q; known machines are:%s. Add an entry to .chezmoidata/machines.toml first." $machine $known) -}}
+{{-   fail (printf "unknown machine %q; known machines are:%s. Choose a profile or add a machine in private data." $machine $known) -}}
 {{- end -}}
 {{- $m := index $machines $machine -}}
 {{- $_ := includeTemplate "effective-trust" $m -}}
@@ -159,21 +159,8 @@ so itself when the template no longer matches the generated config.
 {{-   fail (printf "unknown theme %q; known variants are: %s" $theme (keys $themes | sortAlpha | join ", ")) -}}
 {{- end -}}
 
-# Write directories 0755 and files 0644 instead of following the login shell's
-# umask, which is 002 here.
-#
-# This matters for ~/.local/bin. chezmoi derives directory modes from the
-# umask, so by default it wants that directory to be 0775, while the tools that
-# also write binaries into it reset it to 0755 on every run. The two then
-# alternate forever and `chezmoi diff` is never empty. Pinning the umask settles
-# it in their favour. The uv and neovim installers were the original culprits;
-# uv's own tool shims still land there.
-#
-# The one-time cost is that roughly 190 entries created under umask 002 get
-# their group-write bit cleared on the first apply. That is a tightening, so
-# nothing breaks. Paths needing to be tighter still carry a private_ prefix:
-# ~/.config itself, and the fcitx5 profile and conf files, which hold input
-# history.
+# Match the modes used by tools that also manage ~/.local/bin.
+# The private_ prefix still gives directories 0700 and files 0600.
 umask = 0o022
 
 {{- $ageRecipient := get $secrets "ageRecipient" | default "" -}}
@@ -187,50 +174,19 @@ umask = 0o022
 {{-   fail "shared and personal require distinct age recipients and identities" -}}
 {{- end -}}
 {{ if $ageRecipient -}}
-# Decrypt the encrypted_ files in this repository with age.
-#
-# These keys have to sit above [data]. A bare key after a table header belongs to
-# that table in TOML, so `encryption` written at the bottom of this file becomes
-# data.encryption, and chezmoi says so and carries on unencrypted:
-#
-#   warning: 'encryption' not set, using age configuration.
-#
-# `useBuiltinAge = true` uses chezmoi's built-in Go age implementation instead of
-# calling an external `age` binary (which lives behind a mise shim). That breaks
-# the circular dependency where a broken mise config stops `chezmoi apply` from
-# decrypting `.agents/...` before it can repair `~/.config/mise/config.toml`.
-#
-# The recipient is a public key and lives in .chezmoidata/secrets.toml; the
-# identity is the private half and is never committed. A machine without the
-# identity cannot apply an encrypted file at all: chezmoi fails rather than
-# writing anything, which is the behaviour you want. `dotfiles reconcile --domain secrets`
-# (and `dotfiles sync`) fetches the key out of Bitwarden when `vault` is selected.
+# Enable built-in Age only when private data supplies a recipient.
 encryption = "age"
 useBuiltinAge = true
 
 [age]
     identity = {{ (joinPath .chezmoi.homeDir $ageIdentity) | quote }}
     recipient = {{ $ageRecipient | quote }}
-{{- else -}}
-# No encryption configured, because .chezmoidata/secrets.toml has no recipient
-# yet. That is the off state and it is deliberate: until the key exists there
-# are no encrypted_ files to read, and a half-configured [age] section would
-# make every apply fail looking for an identity nobody created. See
-# .chezmoidata/secrets.toml.
 {{- end }}
 
 [data]
-    # Which entry of .chezmoidata/machines.toml describes this machine. Every
-    # per-host decision is a lookup in that entry, so this is the only line
-    # here that carries any information about the machine.
-    #
     # Currently: {{ get $m "description" | default "" }}
     machine = {{ $machine | quote }}
 
-    # A variant slug from one of the .chezmoidata/themes-*.toml files. Switch
-    # with `theme rose-pine-dawn`, which rewrites this line and runs
-    # `chezmoi apply`.
-    #
     # Currently: {{ (index $themes $theme).description }}
     theme = {{ $theme | quote }}
 {{- if $overlay }}

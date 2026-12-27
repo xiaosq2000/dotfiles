@@ -1336,7 +1336,7 @@ mod tests {
     fn fleet(extra: bool) -> App {
         let mut snapshot = mesh_fixture();
         let mut data: ChezmoiData =
-            basic_toml::from_str(include_str!("../../../.chezmoidata/machines.toml")).unwrap();
+            basic_toml::from_str(include_str!("../../../tests/fixtures/fleet.toml")).unwrap();
         if extra {
             data.machines.insert(
                 "macbook".into(),
@@ -1363,10 +1363,10 @@ mod tests {
             peer.alias = id.clone();
             peer.mosh_pids.clear();
             peer.mux_state = MuxState::None;
-            peer.is_campus = id == "sicc";
+            peer.is_campus = id == "lab-node";
             peer.rtt_ms = match id.as_str() {
-                "sicc" => Some(28.),
-                "vps" => Some(74.),
+                "lab-node" => Some(28.),
+                "edge-node" => Some(74.),
                 _ => None,
             };
             peer.proxy_jump = None;
@@ -1415,18 +1415,18 @@ mod tests {
                 assert!(rendered.contains(&node.label), "{rendered}");
             }
             assert!(rendered.contains("alma relay"), "{rendered}");
-            assert!(rendered.contains("◉ laptop"), "{rendered}");
+            assert!(rendered.contains("◉ host-b"), "{rendered}");
             assert!(rendered.contains("direct"), "{rendered}");
-            assert!(!rendered.contains("SSH jump"), "imrl and sicc must not have fake SSH jump:\n{rendered}");
+            assert!(!rendered.contains("SSH jump"), "mesh-hub and lab-node must not have fake SSH jump:\n{rendered}");
             assert!(!rendered.contains('★'), "local node must not use star glyph:\n{rendered}");
             if !extra {
-                // Verify switching local host to workstation keeps the exact same geometry and direct edge.
+                // Verify switching local host to host-a keeps the exact same geometry and direct edge.
                 let mut ws_snap = app.snapshot.clone();
-                ws_snap.network.machine = "workstation".into();
+                ws_snap.network.machine = "host-a".into();
                 let ws_app = App::new(ws_snap);
                 let ws_rendered = preview(&ws_app);
                 assert_eq!(ws_app.topology.layout.nodes, app.topology.layout.nodes);
-                assert!(ws_rendered.contains("◉ workstation"), "{ws_rendered}");
+                assert!(ws_rendered.contains("◉ host-a"), "{ws_rendered}");
                 assert!(ws_rendered.contains("direct"), "{ws_rendered}");
                 assert!(!ws_rendered.contains('★'), "{ws_rendered}");
             }
@@ -1474,14 +1474,14 @@ mod tests {
         let mut snapshot = mesh_fixture();
         let mut data = ChezmoiData::default();
         data.machines.insert(
-            "laptop".into(),
+            "host-b".into(),
             MachineSpec {
                 network_tier: Some("personal".into()),
                 ..Default::default()
             },
         );
         data.machines.insert(
-            "workstation".into(),
+            "host-a".into(),
             MachineSpec {
                 network_tier: Some("cluster".into()),
                 ..Default::default()

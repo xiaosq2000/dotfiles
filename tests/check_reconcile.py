@@ -309,7 +309,7 @@ sys.exit(0)
 
 def test_cli_scoping_and_fail_closed() -> None:
     with ReconcileEnv("dotfiles-rec-scope-") as env:
-        env.write_cfg({"machine": "workstation", "bundles": ["core", "dev", "desktop"]})
+        env.write_cfg({"machine": "desktop", "bundles": ["core", "dev", "desktop"]})
 
         # Re-entrancy & upgrade batch short-circuit (<1ms no-op, writes no state).
         for trigger in ("mise", "fetch"):
@@ -387,13 +387,13 @@ def test_cli_scoping_and_fail_closed() -> None:
     # Rendered reconcile.json.tmpl invariants (when chezmoi is installed).
     if shutil.which("chezmoi"):
         tmpl = ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl"
-        for machine, expect_nonempty in (("laptop", True), ("workstation", True), ("container", False)):
+        for machine, expect_nonempty in (("server", False), ("desktop", True), ("container", False)):
             raw = subprocess.check_output(
                 ["chezmoi", "--source", str(ROOT), "--no-tty", "--override-data", json.dumps({"machine": machine}), "execute-template", "--file", str(tmpl)],
                 text=True,
             )
             parsed = json.loads(raw)
-            assert parsed["refresh_service"] is (machine == "laptop")
+            assert parsed["refresh_service"] is False
             assert parsed["companions"] == []
             layers = {"mise", "pixi", "fetch", "sheldon"}
             assert layers <= parsed["upgrade_catalog"]["groups"].keys()
@@ -1170,7 +1170,7 @@ def test_handoff_apt_and_direct_contracts() -> None:
 
     if shutil.which("chezmoi"):
         rendered_dl = subprocess.check_output(
-            ["chezmoi", "--source", str(ROOT), "--no-tty", "--override-data", json.dumps({"machine": "workstation"}), "execute-template", "--file", str(ROOT / "private_dot_config/dotfiles/downloads.json.tmpl")],
+            ["chezmoi", "--source", str(ROOT), "--no-tty", "--override-data", json.dumps({"machine": "desktop"}), "execute-template", "--file", str(ROOT / "private_dot_config/dotfiles/downloads.json.tmpl")],
             text=True,
         )
         dl_obj = json.loads(rendered_dl)

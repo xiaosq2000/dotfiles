@@ -2197,7 +2197,7 @@ mod tests {
                 platform: "ios".to_string(),
                 connected: true,
                 transport: Some("relay".to_string()),
-                host: Some("workstation".to_string()),
+                host: Some("host-a".to_string()),
             }],
             any_client_connected: true,
         };
@@ -2209,7 +2209,7 @@ mod tests {
                 platform: "ios".to_string(),
                 connected: false,
                 transport: Some("relay".to_string()),
-                host: Some("workstation".to_string()),
+                host: Some("host-a".to_string()),
             }],
             any_client_connected: false,
         };
@@ -2300,7 +2300,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let meta = extract_alma_metadata_from_json(&json, "workstation");
+        let meta = extract_alma_metadata_from_json(&json, "host-a");
         assert_eq!(meta.paired, Some(true));
         assert_eq!(meta.relay_url.as_deref(), Some("https://relay.example.com"));
         assert!(meta.any_client_connected);
@@ -2308,21 +2308,21 @@ mod tests {
         assert_eq!(meta.clients[0].name, "Demo iPhone 16");
         assert!(meta.clients[0].connected);
         assert_eq!(meta.clients[0].transport.as_deref(), Some("relay"));
-        assert_eq!(meta.clients[0].host.as_deref(), Some("workstation"));
+        assert_eq!(meta.clients[0].host.as_deref(), Some("host-a"));
 
         let text = "\
 Relay: connected (https://edge.example.org)
 Paired devices:
   - Demo iPhone (online, relay)
 ";
-        let parsed = parse_alma_status_output(text, "laptop");
+        let parsed = parse_alma_status_output(text, "host-b");
         assert_eq!(parsed.paired, Some(true));
         assert_eq!(parsed.relay_url.as_deref(), Some("https://edge.example.org"));
         assert!(parsed.any_client_connected);
         assert_eq!(parsed.clients.len(), 1);
         assert_eq!(parsed.clients[0].name, "Demo iPhone");
         assert_eq!(parsed.clients[0].platform, "ios");
-        assert_eq!(parsed.clients[0].host.as_deref(), Some("laptop"));
+        assert_eq!(parsed.clients[0].host.as_deref(), Some("host-b"));
 
         // Real alma-server v0.4.x tabular output (live connected & standby).
         let tabular_live = "\
@@ -2331,7 +2331,7 @@ Relay    connected via https://relay.alma.now, end-to-end encrypted
 Account  demo@example.com
 Phones   one connected now; 1 registered for notifications
 ";
-        let live_tab = parse_alma_status_output(tabular_live, "workstation");
+        let live_tab = parse_alma_status_output(tabular_live, "host-a");
         assert_eq!(live_tab.paired, Some(true));
         assert_eq!(live_tab.relay_url.as_deref(), Some("https://relay.alma.now"));
         assert!(live_tab.any_client_connected);
@@ -2339,14 +2339,14 @@ Phones   one connected now; 1 registered for notifications
         assert_eq!(live_tab.clients[0].name, "iPhone");
         assert!(live_tab.clients[0].connected);
         assert_eq!(live_tab.clients[0].transport.as_deref(), Some("relay"));
-        assert_eq!(live_tab.clients[0].host.as_deref(), Some("workstation"));
+        assert_eq!(live_tab.clients[0].host.as_deref(), Some("host-a"));
 
         let tabular_idle = "\
 Server   running on http://127.0.0.1:23001
 Relay    connected via https://relay.alma.now, end-to-end encrypted
 Phones   none connected now; 1 registered for notifications
 ";
-        let idle_tab = parse_alma_status_output(tabular_idle, "laptop");
+        let idle_tab = parse_alma_status_output(tabular_idle, "host-b");
         assert_eq!(idle_tab.paired, Some(true));
         assert!(!idle_tab.any_client_connected);
         assert_eq!(idle_tab.clients.len(), 1);
@@ -2378,7 +2378,7 @@ Phones   none connected now; 1 registered for notifications
                 platform: "ios".to_string(),
                 connected: true,
                 transport: Some("relay".to_string()),
-                host: Some("workstation".to_string()),
+                host: Some("host-a".to_string()),
             }],
             providers: Vec::new(),
             detail: None,

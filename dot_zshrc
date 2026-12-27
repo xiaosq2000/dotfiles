@@ -748,16 +748,12 @@ setup_ros2() {
     fi
 }
 
-# The proxy client. `sbc init` puts sbc on PATH and adds a prompt hook that
-# applies `sbc on` and `sbc off`.
-case $OSTYPE in
-darwin*) _sbc="$HOME/Library/Application Support/sbc/cli/sbc" ;;
-*) _sbc="${XDG_DATA_HOME:-$HOME/.local/share}/sbc/cli/sbc" ;;
-esac
-if [[ -x "$_sbc" ]]; then
-    eval "$("$_sbc" init zsh)"
-fi
-unset _sbc
+# Optional machine-local or private-overlay shell extensions.
+for _df_rc in "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/shell.d"/*.zsh(N); do
+    [[ -r "$_df_rc" ]] && source "$_df_rc"
+done
+unset _df_rc
+[[ -r "$HOME/.zshrc.local" ]] && source "$HOME/.zshrc.local"
 
 typeset -i zshrc_duration=$(( (EPOCHREALTIME - zshrc_start_time) * 1000 ))
 if (( zshrc_duration > 100 )); then

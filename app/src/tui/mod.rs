@@ -645,15 +645,15 @@ mod tests {
             openconnect_plugin: true,
             browser: Some("/usr/bin/google-chrome".to_string()),
             entries: vec![crate::vpn::VpnEntry {
-                id: "um".to_string(),
-                name: "University of Macau".to_string(),
+                id: "campus".to_string(),
+                name: "Campus".to_string(),
                 provider: "ivanti-nc".to_string(),
-                portal: "https://sslvpn.um.edu.mo".to_string(),
-                unit: "vpn@um.service".to_string(),
+                portal: "https://vpn.example.edu".to_string(),
+                unit: "vpn@campus.service".to_string(),
                 state: "on".to_string(),
                 nm_state: Some("activated".to_string()),
                 service_state: "active".to_string(),
-                address: Some("161.64.28.123/32".to_string()),
+                address: Some("192.0.2.123/32".to_string()),
                 rtt_ms: Some(72),
                 transport: Some("esp".to_string()),
                 credentials_hint: true,
@@ -705,14 +705,14 @@ mod tests {
             Some(PendingAction::RunCommand {
                 label, args, pause, ..
             }) => {
-                assert_eq!(label, "dotfiles network vpn on um");
+                assert_eq!(label, "dotfiles network vpn on campus");
                 assert_eq!(
                     args,
                     vec![
                         "network".to_string(),
                         "vpn".to_string(),
                         "on".to_string(),
-                        "um".to_string()
+                        "campus".to_string()
                     ]
                 );
                 assert_eq!(pause, PauseMode::OnError);
@@ -723,23 +723,25 @@ mod tests {
 
     pub(super) fn mesh_fixture() -> crate::model::FullSnapshot {
         let mut snap = build_bootstrap_snapshot();
-        snap.network.machine = "laptop".to_string();
-        snap.network.wg_connection_name = "IMRL Mesh".to_string();
+        snap.data = None;
+        snap.report.checks.chezmoi.machine = Some("host-b".into());
+        snap.network.machine = "host-b".to_string();
+        snap.network.wg_connection_name = "Test Mesh".to_string();
         snap.network.underlay.mode = "vpn".to_string();
         snap.network.vpn = Some(crate::vpn::VpnStatusReport {
             template_present: true,
             openconnect_plugin: true,
             browser: Some("/usr/bin/google-chrome".to_string()),
             entries: vec![crate::vpn::VpnEntry {
-                id: "um".to_string(),
-                name: "University of Macau".to_string(),
+                id: "campus".to_string(),
+                name: "Campus".to_string(),
                 provider: "ivanti-nc".to_string(),
-                portal: "https://sslvpn.um.edu.mo".to_string(),
-                unit: "vpn@um.service".to_string(),
+                portal: "https://vpn.example.edu".to_string(),
+                unit: "vpn@campus.service".to_string(),
                 state: "on".to_string(),
                 nm_state: Some("activated".to_string()),
                 service_state: "active".to_string(),
-                address: Some("161.64.28.123/32".to_string()),
+                address: Some("192.0.2.123/32".to_string()),
                 rtt_ms: Some(12),
                 transport: Some("esp".to_string()),
                 credentials_hint: true,
@@ -748,7 +750,7 @@ mod tests {
         });
 
         snap.network.wg = Some(crate::wg::WgStatusReport {
-            machine: "laptop".to_string(),
+            machine: "host-b".to_string(),
             role: Some("initiator".to_string()),
             backend: "nm-wireguard".to_string(),
             state: "on".to_string(),
@@ -774,14 +776,14 @@ mod tests {
         snap.herdr.dev_selected = false;
         snap.network.peers = vec![
             network::PeerStatus {
-                name: "workstation".to_string(),
-                alias: "workstation".to_string(),
+                name: "host-a".to_string(),
+                alias: "host-a".to_string(),
                 hostname: "100.64.0.2".to_string(),
                 port: 22,
                 proxy_jump: None,
                 route_kind: "wg0".to_string(),
-                route_detail: "wg0 via imrl".to_string(),
-                fallback_alias: Some("workstation-imrl".to_string()),
+                route_detail: "wg0 via mesh-hub".to_string(),
+                fallback_alias: Some("host-a-mesh-hub".to_string()),
                 wg_address: Some("100.64.0.2".to_string()),
                 probe_ip: Some("100.64.0.2".to_string()),
                 is_campus: true,
@@ -791,8 +793,8 @@ mod tests {
                 mosh_pids: Vec::new(),
             },
             network::PeerStatus {
-                name: "imrl".to_string(),
-                alias: "imrl".to_string(),
+                name: "mesh-hub".to_string(),
+                alias: "mesh-hub".to_string(),
                 hostname: "10.0.0.1".to_string(),
                 port: 22,
                 proxy_jump: None,
@@ -812,7 +814,9 @@ mod tests {
     }
     pub(super) fn relay_fixture() -> crate::model::FullSnapshot {
         let mut snap = build_bootstrap_snapshot();
-        snap.network.machine = "workstation".to_string();
+        snap.data = None;
+        snap.report.checks.chezmoi.machine = Some("host-a".into());
+        snap.network.machine = "host-a".to_string();
         snap.network.vpn = None;
         snap.network.wg = None;
         snap.network.tunnel = None;
@@ -841,11 +845,11 @@ mod tests {
                 platform: "ios".to_string(),
                 connected: true,
                 transport: Some("relay".to_string()),
-                host: Some("workstation".to_string()),
+                host: Some("host-a".to_string()),
             }],
             providers: vec![
                 crate::alma::AlmaProviderSummary {
-                    machine: "workstation".to_string(),
+                    machine: "host-a".to_string(),
                     role: "always-on".to_string(),
                     is_local: true,
                     state: "on".to_string(),
@@ -857,11 +861,11 @@ mod tests {
                         platform: "ios".to_string(),
                         connected: true,
                         transport: Some("relay".to_string()),
-                        host: Some("workstation".to_string()),
+                        host: Some("host-a".to_string()),
                     }],
                 },
                 crate::alma::AlmaProviderSummary {
-                    machine: "laptop".to_string(),
+                    machine: "host-b".to_string(),
                     role: "on-demand".to_string(),
                     is_local: false,
                     state: "unknown".to_string(),
@@ -897,11 +901,11 @@ mod tests {
         let snap = mesh_fixture();
         assert_eq!(
             network::semantic_route_label(&snap.network, "wg0"),
-            "imrl mesh"
+            "test mesh"
         );
         assert_eq!(
             network::semantic_route_label(&snap.network, "vpn0"),
-            "um vpn"
+            "campus vpn"
         );
 
         let mut app = App::new(snap);
@@ -912,13 +916,13 @@ mod tests {
                 NetworkItemKind::Connection(0),
                 NetworkItemKind::Connection(1),
                 NetworkItemKind::LocalHost,
-                NetworkItemKind::Peer("workstation".to_string()),
-                NetworkItemKind::Peer("imrl".to_string()),
+                NetworkItemKind::Peer("host-a".to_string()),
+                NetworkItemKind::Peer("mesh-hub".to_string()),
             ]
         );
         assert_eq!(app.network_idx, 0);
 
-        // Selected: Vpn (University of Macau)
+        // Selected: Vpn (Campus)
         let vpn_screen = render_text(&mut app, 110, 34);
         // Inspect only list rows; the inspector now uses the same Title Case names.
         let list = vpn_screen
@@ -927,17 +931,17 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let conn_pos = list.find("Connections").expect("Connections header");
-        let um_pos = list.find("University of Macau").expect("University of Macau row");
-        let mesh_pos = list.find("IMRL Mesh").expect("IMRL Mesh row");
+        let campus_pos = list.find("Campus").expect("Campus row");
+        let mesh_pos = list.find("Test Mesh").expect("Test Mesh row");
         let hosts_pos = list.find("Hosts").expect("Hosts header");
         let local_pos = list.find("this host").expect("local host row");
         assert!(
-            conn_pos < um_pos && um_pos < mesh_pos && mesh_pos < hosts_pos && hosts_pos < local_pos
+            conn_pos < campus_pos && campus_pos < mesh_pos && mesh_pos < hosts_pos && hosts_pos < local_pos
         );
         assert!(vpn_screen.contains("ssl vpn · connected"), "{vpn_screen}");
         assert!(vpn_screen.contains("wireguard · active"), "{vpn_screen}");
-        assert!(vpn_screen.contains("imrl mesh"), "{vpn_screen}");
-        assert!(vpn_screen.contains("University of Macau"), "{vpn_screen}");
+        assert!(vpn_screen.contains("test mesh"), "{vpn_screen}");
+        assert!(vpn_screen.contains("Campus"), "{vpn_screen}");
         let vpn_footer = vpn_screen.lines().last().unwrap_or("");
         assert!(
             vpn_footer.contains("Space") && vpn_footer.contains("toggle"),
@@ -946,17 +950,17 @@ mod tests {
         assert!(vpn_footer.contains("edit"), "{vpn_footer}");
         assert!(!vpn_footer.contains("probe"), "{vpn_footer}");
 
-        // Selected: Wg (IMRL Mesh)
+        // Selected: Wg (Test Mesh)
         app.network_idx = 1;
         let wg_screen = render_text(&mut app, 110, 34);
-        assert!(wg_screen.contains("IMRL Mesh"), "{wg_screen}");
+        assert!(wg_screen.contains("Test Mesh"), "{wg_screen}");
         let wg_footer = wg_screen.lines().last().unwrap_or("");
         assert!(
             wg_footer.contains("toggle") && wg_footer.contains("restart"),
             "{wg_footer}"
         );
 
-        // Selected: LocalHost (laptop)
+        // Selected: LocalHost (host-b)
         app.network_idx = 2;
         let local_screen = render_text(&mut app, 110, 34);
         assert!(local_screen.contains("Local Interfaces"), "{local_screen}");
@@ -964,7 +968,7 @@ mod tests {
         assert!(local_footer.contains("probe"), "{local_footer}");
         assert!(!local_footer.contains("toggle"), "{local_footer}");
 
-        // Selected: Peer (workstation with active ssh mux)
+        // Selected: Peer (host-a with active ssh mux)
         app.network_idx = 3;
         let peer_screen = render_text(&mut app, 110, 34);
         assert!(peer_screen.contains("Peer Telemetry"), "{peer_screen}");
@@ -976,7 +980,7 @@ mod tests {
 
         // Host with no connections omits empty Connections section.
         let mut host_only_snap = build_bootstrap_snapshot();
-        host_only_snap.network.machine = "vps".to_string();
+        host_only_snap.network.machine = "edge-node".to_string();
         host_only_snap.network.vpn = None;
         host_only_snap.network.wg = None;
         host_only_snap.network.tunnel = None;
@@ -1053,7 +1057,7 @@ mod tests {
         let local_screen = render_text(&mut app, 110, 42);
         assert!(local_screen.contains("Topology · Local"), "{local_screen}");
         assert!(local_screen.contains("v global map"), "{local_screen}");
-        assert!(local_screen.contains("workstation"), "{local_screen}");
+        assert!(local_screen.contains("host-a"), "{local_screen}");
         assert!(local_screen.contains("alma relay"), "{local_screen}");
         assert!(local_screen.contains("Demo's iPhone"), "{local_screen}");
         assert!(local_screen.contains("egress:"), "{local_screen}");
@@ -1078,7 +1082,7 @@ mod tests {
         assert!(masked_screen.contains("https://***.com/*"), "{masked_screen}");
         assert!(masked_screen.contains("iPhone #1"), "{masked_screen}");
 
-        // When local workstation is off and remote laptop is serving multibyte + multi-client devices,
+        // When local host-a is off and remote host-b is serving multibyte + multi-client devices,
         // wide topology (both Global & Local), compact topology, and left list stay consistent.
         app.mask_ips = false;
         let lap_alma = app.snapshot.network.alma.as_mut().unwrap();
@@ -1095,14 +1099,14 @@ mod tests {
                 platform: "ios".to_string(),
                 connected: true,
                 transport: Some("relay".to_string()),
-                host: Some("laptop".to_string()),
+                host: Some("host-b".to_string()),
             },
             crate::alma::AlmaClientDevice {
                 name: "Lab iPad".to_string(),
                 platform: "ios".to_string(),
                 connected: true,
                 transport: Some("relay".to_string()),
-                host: Some("laptop".to_string()),
+                host: Some("host-b".to_string()),
             },
         ];
         lap_alma.providers[1].clients = remote_clients.clone();
@@ -1111,20 +1115,20 @@ mod tests {
         app.refresh_connections();
         let lap_screen = render_text(&mut app, 110, 42);
         assert!(lap_screen.contains("alma relay"), "{lap_screen}");
-        assert!(lap_screen.contains("laptop:on"), "{lap_screen}");
-        assert!(lap_screen.contains("local off · laptop"), "{lap_screen}");
+        assert!(lap_screen.contains("host-b:on"), "{lap_screen}");
+        assert!(lap_screen.contains("local off · host-b"), "{lap_screen}");
         assert!(lap_screen.contains("+1"), "{lap_screen}");
         assert!(lap_screen.contains("╰"), "{lap_screen}");
 
         app.topology_view = crate::tui::app::TopologyView::Local;
         let lap_local_screen = render_text(&mut app, 110, 42);
-        assert!(lap_local_screen.contains("alma via laptop"), "{lap_local_screen}");
+        assert!(lap_local_screen.contains("alma via host-b"), "{lap_local_screen}");
         app.topology_view = crate::tui::app::TopologyView::Layered;
 
         let compact_screen = render_text(&mut app, 70, 16);
         assert!(compact_screen.contains("alma relay"), "{compact_screen}");
 
-        // When local workstation is in standby and remote laptop serves a connected client,
+        // When local host-a is in standby and remote host-b serves a connected client,
         // the left list reflects active remote fleet state instead of "paired (idle)".
         let standby_alma = app.snapshot.network.alma.as_mut().unwrap();
         standby_alma.state = "standby".to_string();
@@ -1133,8 +1137,8 @@ mod tests {
         standby_alma.providers[0].active = true;
         app.refresh_connections();
         let standby_screen = render_text(&mut app, 110, 42);
-        assert!(standby_screen.contains("laptop:on"), "{standby_screen}");
-        assert!(standby_screen.contains("local idle · laptop"), "{standby_screen}");
+        assert!(standby_screen.contains("host-b:on"), "{standby_screen}");
+        assert!(standby_screen.contains("local idle · host-b"), "{standby_screen}");
         assert!(!standby_screen.contains("paired (idle)"), "{standby_screen}");
     }
 
@@ -1160,20 +1164,20 @@ mod tests {
                 .join("\n")
         };
 
-        let declared = vec!["workstation".to_string(), "imrl".to_string()];
+        let declared = vec!["host-a".to_string(), "mesh-hub".to_string()];
         let saved = vec![
             SavedHerdrMachine {
-                id: "ssh:workstation".to_string(),
-                label: "workstation".to_string(),
-                target: "workstation".to_string(),
+                id: "ssh:host-a".to_string(),
+                label: "host-a".to_string(),
+                target: "host-a".to_string(),
                 session: "default".to_string(),
                 enabled: true,
                 selected: true,
             },
             SavedHerdrMachine {
                 id: "ssh:ws-alt".to_string(),
-                label: "workstation-imrl".to_string(),
-                target: "workstation-imrl".to_string(),
+                label: "host-a-mesh-hub".to_string(),
+                target: "host-a-mesh-hub".to_string(),
                 session: "default".to_string(),
                 enabled: false,
                 selected: false,
@@ -1183,25 +1187,25 @@ mod tests {
         let make_test_data = || -> crate::model::ChezmoiData {
             let mut machines = BTreeMap::new();
             machines.insert(
-                "laptop".to_string(),
+                "host-b".to_string(),
                 crate::model::MachineSpec {
-                    description: "Test laptop".to_string(),
+                    description: "Test host-b".to_string(),
                     bundles: vec!["core".to_string(), "dev".to_string()],
-                    herdr_machines: vec!["workstation".to_string(), "imrl".to_string()],
+                    herdr_machines: vec!["host-a".to_string(), "mesh-hub".to_string()],
                     ..Default::default()
                 },
             );
             machines.insert(
-                "workstation".to_string(),
+                "host-a".to_string(),
                 crate::model::MachineSpec {
-                    description: "Test workstation".to_string(),
+                    description: "Test host-a".to_string(),
                     bundles: vec!["core".to_string(), "dev".to_string()],
-                    herdr_machines: vec!["imrl".to_string()],
+                    herdr_machines: vec!["mesh-hub".to_string()],
                     ..Default::default()
                 },
             );
             machines.insert(
-                "imrl".to_string(),
+                "mesh-hub".to_string(),
                 crate::model::MachineSpec {
                     description: "Test lab server".to_string(),
                     bundles: vec!["core".to_string(), "dev".to_string()],
@@ -1209,7 +1213,7 @@ mod tests {
                 },
             );
             crate::model::ChezmoiData {
-                machine: "laptop".to_string(),
+                machine: "host-b".to_string(),
                 theme: "rose-pine".to_string(),
                 machines,
                 ..Default::default()
@@ -1224,7 +1228,7 @@ mod tests {
         snap.network.alma = None;
         snap.herdr.dev_selected = false;
         snap.network.peers = Vec::new();
-        snap.herdr.machine = "laptop".to_string();
+        snap.herdr.machine = "host-b".to_string();
         snap.herdr.dev_selected = true;
         snap.herdr.declared = declared.clone();
         snap.herdr.health = HerdrLocalHealth {
@@ -1248,11 +1252,11 @@ mod tests {
         assert_eq!(app.network_idx, 0);
         assert_eq!(
             app.network_items[0],
-            NetworkItemKind::HerdrFederation("saved:ssh:workstation".to_string())
+            NetworkItemKind::HerdrFederation("saved:ssh:host-a".to_string())
         );
         assert_eq!(
             app.network_items[1],
-            NetworkItemKind::HerdrFederation("declared:imrl".to_string())
+            NetworkItemKind::HerdrFederation("declared:mesh-hub".to_string())
         );
         assert_eq!(
             app.network_items[2],
@@ -1266,7 +1270,7 @@ mod tests {
             .expect("Herdr Federation header");
         let hosts_pos = saved_screen.find("Hosts").expect("Hosts header");
         assert!(fed_pos < hosts_pos, "{saved_screen}");
-        assert!(saved_screen.contains("Herdr · workstation"), "{saved_screen}");
+        assert!(saved_screen.contains("Herdr · host-a"), "{saved_screen}");
         let saved_footer = saved_screen.lines().last().unwrap_or("");
         assert!(
             saved_footer.contains("disable")
@@ -1277,7 +1281,7 @@ mod tests {
         );
 
         let mut probes = BTreeMap::new();
-        probes.insert("ssh:workstation".to_string(), ("ready".to_string(), None));
+        probes.insert("ssh:host-a".to_string(), ("ready".to_string(), None));
         app.apply_herdr_probe_update(HerdrProbeUpdate {
             probes,
             error: None,
@@ -1297,7 +1301,7 @@ mod tests {
             Some(PendingAction::RunCommand { args, .. }) => {
                 assert_eq!(
                     args,
-                    vec!["network", "herdr", "reconnect", "ssh:workstation"]
+                    vec!["network", "herdr", "reconnect", "ssh:host-a"]
                 );
             }
             other => panic!("expected reconnect action, got {other:?}"),
@@ -1305,12 +1309,12 @@ mod tests {
         handle_key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE, &mut jobs);
         match app.pending_action.take() {
             Some(PendingAction::RunCommand { args, .. }) => {
-                assert_eq!(args, vec!["network", "herdr", "remove", "ssh:workstation"]);
+                assert_eq!(args, vec!["network", "herdr", "remove", "ssh:host-a"]);
             }
             other => panic!("expected remove action, got {other:?}"),
         }
 
-        // Declared but not added row (imrl): Space -> dotfiles network herdr add imrl --label imrl
+        // Declared but not added row (mesh-hub): Space -> dotfiles network herdr add mesh-hub --label mesh-hub
         app.network_idx = 1;
         let missing_screen = render_text(&mut app, 110, 34);
         assert!(missing_screen.contains("not added"), "{missing_screen}");
@@ -1329,7 +1333,7 @@ mod tests {
             Some(PendingAction::RunCommand { args, .. }) => {
                 assert_eq!(
                     args,
-                    vec!["network", "herdr", "add", "imrl", "--label", "imrl"]
+                    vec!["network", "herdr", "add", "mesh-hub", "--label", "mesh-hub"]
                 );
             }
             other => panic!("expected add action, got {other:?}"),
@@ -1383,20 +1387,20 @@ mod tests {
             .as_nanos();
         let tmp = std::env::temp_dir().join(format!("dotfiles-tui-machines-{nanos}"));
         std::fs::create_dir_all(&tmp).expect("mkdir");
-        let main_doc = tmp.join("workstation.md");
-        let storage_doc = tmp.join("workstation-storage.md");
-        std::fs::write(&main_doc, "# Workstation Overview\n\n- **GPU**: `RTX 4080`\n").unwrap();
+        let main_doc = tmp.join("host-a.md");
+        let storage_doc = tmp.join("host-a-storage.md");
+        std::fs::write(&main_doc, "# Host A Overview\n\n- **GPU**: `RTX 4080`\n").unwrap();
         std::fs::write(&storage_doc, "# Storage Layout\n\n- Primary NVMe root\n").unwrap();
 
         let mut machines = BTreeMap::new();
         machines.insert(
-            "workstation".to_string(),
+            "host-a".to_string(),
             crate::model::MachineSpec {
-                description: "IMRL desktop".to_string(),
+                description: "Test desktop".to_string(),
                 bundles: vec!["core".to_string(), "dev".to_string()],
                 sudo: true,
                 manage_system: true,
-                docs: ".agents/skills/machines/references/workstation.md".to_string(),
+                docs: ".agents/skills/machines/references/host-a.md".to_string(),
                 ..Default::default()
             },
         );
@@ -1411,9 +1415,9 @@ mod tests {
         );
 
         let mut snap = build_bootstrap_snapshot();
-        snap.report.checks.chezmoi.machine = Some("workstation".to_string());
+        snap.report.checks.chezmoi.machine = Some("host-a".to_string());
         snap.data = Some(crate::model::ChezmoiData {
-            machine: "workstation".to_string(),
+            machine: "host-a".to_string(),
             theme: "rose-pine".to_string(),
             machines,
             ..Default::default()
@@ -1425,18 +1429,18 @@ mod tests {
                 .insert(path.clone(), Ok(std::fs::read_to_string(path).unwrap()));
         }
         app.machine_docs.insert(
-            "workstation".to_string(),
+            "host-a".to_string(),
             MachineDocAvailability::Available(vec![
                 MachineDocPage {
                     slug: "overview".to_string(),
                     label: "Overview".to_string(),
-                    rel_path: ".agents/skills/machines/references/workstation.md".to_string(),
+                    rel_path: ".agents/skills/machines/references/host-a.md".to_string(),
                     abs_path: main_doc.clone(),
                 },
                 MachineDocPage {
                     slug: "storage".to_string(),
                     label: "Storage".to_string(),
-                    rel_path: ".agents/skills/machines/references/workstation-storage.md"
+                    rel_path: ".agents/skills/machines/references/host-a-storage.md"
                         .to_string(),
                     abs_path: storage_doc.clone(),
                 },
@@ -1448,7 +1452,7 @@ mod tests {
         assert!(screen.contains("Managed Hosts"), "{screen}");
         assert!(screen.contains("Virtual Profiles"), "{screen}");
         assert!(!screen.contains("Herdr Federation"), "{screen}");
-        assert!(screen.contains("Workstation Overview"), "{screen}");
+        assert!(screen.contains("Host A Overview"), "{screen}");
         assert!(screen.contains("RTX 4080"), "{screen}");
         app.snapshot.data.as_mut().unwrap().overlay.attached = true;
         let attached = render_text(&mut app, 180, 40);
@@ -1501,12 +1505,24 @@ mod tests {
         );
 
         handle_key(&mut app, KeyCode::Char('e'), KeyModifiers::NONE, &mut jobs);
-        if !jailed_edit(&app) {
-            let Some(PendingAction::RunCommand { label, args, .. }) = app.pending_action.take() else {
-                panic!("expected editor action");
-            };
-            assert!(label.contains("chezmoi re-add"), "{label}");
-            assert_eq!(args, vec![storage_doc.to_string_lossy().into_owned()]);
+        let path = storage_doc.to_string_lossy();
+        match crate::overlay::writable(crate::overlay::Tier::Shared) {
+            Err(err) => {
+                assert!(app.pending_action.is_none());
+                assert_eq!(app.status_msg, Some(err.to_string()));
+            }
+            Ok(overlay) => {
+                let Some(PendingAction::RunCommand { label, args, .. }) = app.pending_action.take() else {
+                    panic!("expected editor action");
+                };
+                if overlay.is_some() {
+                    assert!(label.contains("dotfiles overlay edit --tier shared --apply"), "{label}");
+                    assert_eq!(args, ["overlay", "edit", "--tier", "shared", "--apply", &path]);
+                } else {
+                    assert!(label.contains("chezmoi re-add"), "{label}");
+                    assert_eq!(args, [path.as_ref()]);
+                }
+            }
         }
 
         // Global `m` hides encrypted skill doc body.
@@ -1525,7 +1541,7 @@ mod tests {
         let net_doc = tmp.join("network.md");
         let proxy_doc = tmp.join("network-proxy.md");
         std::fs::write(&net_doc, "# Shared Routes\n\n- Alma relay overview\n").unwrap();
-        std::fs::write(&proxy_doc, "# Shared Proxy\n\n- sbc ai-only route\n").unwrap();
+        std::fs::write(&proxy_doc, "# Shared Proxy\n\n- direct route\n").unwrap();
         app.mask_ips = false;
         for path in [&net_doc, &proxy_doc] {
             app.machine_doc_cache
@@ -1559,7 +1575,7 @@ mod tests {
         );
         handle_key(&mut app, KeyCode::Char(']'), KeyModifiers::NONE, &mut jobs);
         let shared_proxy_screen = render_text(&mut app, 120, 34);
-        assert!(shared_proxy_screen.contains("sbc ai-only route"), "{shared_proxy_screen}");
+        assert!(shared_proxy_screen.contains("direct route"), "{shared_proxy_screen}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

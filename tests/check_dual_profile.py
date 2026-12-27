@@ -1,15 +1,4 @@
-"""Dual-profile acceptance check for the packaged engine.
-
-Runs the exact same compiled `dotfiles` binary against:
-  1. An assembled clean-sample source tree (rootless Linux server: no personal
-     overlays, encrypted files, system/, app/, tests/, sudo, desktop, or user
-     systemd bus), exercising Pixi->mise bootstrap, dry-run conflict preview,
-     apply/sync, doctor, upgrade dry-run, sandbox enforcement, theme-only
-     change independence, and idempotent re-sync.
-  2. An isolated copy of the repository using a representative existing profile
-     (`workstation`), verifying baseline parity for tool selection, agent
-     boundaries, upgrade catalog, sandbox enforcement, and idempotent re-sync.
-"""
+"""Test one build on the full public source, a thin sample and a two-tier private overlay."""
 
 from __future__ import annotations
 
@@ -26,12 +15,13 @@ import tempfile
 from pathlib import Path
 
 from app_binary import find_app
+from check_repo_invariants import PERSONAL_NAME_RE
 from check_release import VERSION, package_release
 from chezmoi_fixture import copy_source
 
-try:
+if sys.version_info >= (3, 11):
     import tomllib
-except ModuleNotFoundError:
+else:
     import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,15 +68,6 @@ CLEAN_SHARED_DATA = (
     "themes-rose-pine.toml",
     "vocabulary.toml",
     "collections.toml",
-)
-
-# Personal identifiers that must never appear in clean-sample outputs.
-FORBIDDEN_PERSONAL_TOKENS = (
-    "imrl",
-    "sicc",
-    "workstation",
-    "um-vpn",
-    "shuqixiao",
 )
 
 
@@ -500,7 +481,7 @@ def _read_jsonl(log_path: Path) -> list[dict]:
 
 
 def _run_clean_sample(rust_app: str, real_chezmoi: str, archive: Path) -> None:
-    with tempfile.TemporaryDirectory(prefix="dotfiles-m1-clean-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="dotfiles-sample-") as tmp:
         root = Path(tmp)
         source = root / "source"
         home = root / "home"
@@ -613,9 +594,7 @@ def _run_clean_sample(rust_app: str, real_chezmoi: str, archive: Path) -> None:
         expected_mise = ["dotfiles", "fzf", "ripgrep", "ruff", "starship", "uv"]
         assert doc["checks"]["toolchain"]["selected_mise_tools"] == expected_mise, doc["checks"]["toolchain"]
         assert doc["checks"]["toolchain"]["missing_mise_shims"] == [], doc["checks"]["toolchain"]
-        lower_doc = doc_raw.lower()
-        for forbidden in FORBIDDEN_PERSONAL_TOKENS:
-            assert forbidden not in lower_doc, f"personal token {forbidden!r} leaked into clean doctor JSON"
+        assert not PERSONAL_NAME_RE.search(doc_raw)
 
         # 5. Preview upgrade plan (`dotfiles upgrade --list-targets` & `--dry-run --json`).
         targets_out = _run([rust_app, "upgrade", "--list-targets"], env=env, cwd=home).stdout
@@ -730,32 +709,125 @@ def _run_clean_sample(rust_app: str, real_chezmoi: str, archive: Path) -> None:
     print("ok       clean-sample dual-profile check passed (lab-server, rootless)")
 
 
-def _run_existing_profile(rust_app: str, real_chezmoi: str, archive: Path) -> None:
-    baseline_machines = tomllib.loads((ROOT / ".chezmoidata/machines.toml").read_text(encoding="utf-8"))["machines"]
-    baseline_tools = tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text(encoding="utf-8"))
-    ws_spec = baseline_machines["workstation"]
-    expected_bundles = list(ws_spec["bundles"])
-    expected_mise = sorted({tid for b in expected_bundles for tid in baseline_tools["bundles"][b].get("mise", [])})
-
-    with tempfile.TemporaryDirectory(prefix="dotfiles-m1-existing-") as tmp:
+def _run_public(rust_app: str, real_chezmoi: str, archive: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="dotfiles-public-") as tmp:
         root = Path(tmp)
-        source = root / "source"
-        home = root / "home"
+        source, home = root / "source", root / "home"
         home.mkdir()
-
         copy_source(source)
-        env, chezmoi_base, tool_log, sudo_log, _host_svc_log = _setup_isolated_env(
+        env, base, log, sudo, _ = _setup_isolated_env(root, source, home, archive, real_chezmoi)
+        _git_init_repo(source, env)
+        _run(base + ["init", "--promptDefaults"], env=env, cwd=home)
+        cfg = tomllib.loads((home / ".config/chezmoi/chezmoi.toml").read_text())
+        assert cfg["data"]["machine"] == "minimal" and "age" not in cfg
+        sync = [rust_app, "sync", "--no-externals"]
+        _run(sync, env=env, cwd=home)
+        config = home / ".config/dotfiles"
+        assert not (home / ".local/share/dotfiles-private").exists()
+        assert not (home / ".config/chezmoi/key.txt").exists()
+        assert not (home / ".local/libexec/dotfiles/hardware.d").exists()
+        report = _run([rust_app, "doctor", "--json"], env=env, cwd=home).stdout
+        assert not PERSONAL_NAME_RE.search(report)
+        for name in ("context.json", "fleet.json", "reconcile.json", "policy.json"):
+            assert not PERSONAL_NAME_RE.search((config / name).read_text()), name
+        doc = json.loads(report)
+        assert doc["status"] == "ok", doc["checks"]
+        assert doc["checks"]["chezmoi"]["bundles"] == ["core"]
+        assert doc["checks"]["system"]["skipped"]
+        assert not sudo.exists() and not any(c["tool"] == "rbw" for c in _read_jsonl(log))
+        _run(sync, env=env, cwd=home)
+        assert not sudo.exists()
+    print("ok       public source (minimal, rootless)")
+
+
+def _private_source(home: Path, env: dict[str, str], chezmoi: str) -> dict:
+    private = home / ".local/share/dotfiles-private"
+    private.mkdir(parents=True, mode=0o700)
+    data = private / "data"
+    data.mkdir()
+    keys = home / ".config/chezmoi"
+    keys.mkdir(parents=True, mode=0o700)
+    keys.parent.chmod(0o700)
+    for parent in (home / ".local", home / ".local/share"):
+        parent.chmod(0o755)
+    recipients = {}
+    for tier, key, target in (
+        ("shared", "key.txt", "private_dot_ssh/encrypted_private_config.age"),
+        ("personal", "personal.key", "dot_local/share/dotfiles/private_personal/encrypted_private_notes.md.age"),
+    ):
+        identity = keys / key
+        _run([chezmoi, "age-keygen", "-o", str(identity)], env=env, cwd=home)
+        identity.chmod(0o600)
+        recipients[tier] = next(line.split()[-1] for line in identity.read_text().splitlines()
+                                if line.startswith("# public key:"))
+        encrypted = private / tier / target
+        encrypted.parent.mkdir(parents=True)
+        cfg = home / f"{tier}.toml"
+        cfg.write_text(f'encryption = "age"\nuseBuiltinAge = true\n[age]\nrecipient = "{recipients[tier]}"\n')
+        encrypted.write_bytes(subprocess.check_output(
+            [chezmoi, "--config", str(cfg), "encrypt"],
+            input=f"# {tier} fixture\n".encode(), env=env, cwd=home,
+        ))
+    assert recipients["shared"] != recipients["personal"]
+    overlay = f"""
+[system_policy]
+manifest_path = "{home.parent}/system-manifest"
+test_root_prefix = "{home.parent}/root"
+[secrets]
+ageRecipient = "{recipients['shared']}"
+[secrets.personal]
+ageRecipient = "{recipients['personal']}"
+[machines.lab-desktop]
+bundles = ["core", "secrets", "vault", "dev", "desktop", "peripherals"]
+trust = "personal"
+sudo = true
+manageSystem = true
+[bundles.peripherals]
+hardware_providers = ["keymap"]
+"""
+    (data / "profile.toml").write_text(overlay)
+    for layer, name in (
+        ("bundles/desktop", "90-dotfiles-network"),
+        ("bundles/peripherals", "91-demo"),
+        ("machines/lab-desktop", "91-demo"),
+        ("machines/lab-desktop", "92-demo"),
+    ):
+        path = private / "system" / layer / "etc/sysctl.d" / f"{name}.conf"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"# {layer}\n")
+    hook = private / "shared/private_dot_config/dotfiles/hooks/executable_network-cost"
+    _write_exec(hook, """#!/bin/sh
+echo '{"status":"direct","label":"Campus"}'
+""")
+    hook.chmod(0o755)
+    _git_init_repo(private, env)
+    return tomllib.loads(overlay)
+
+
+def _run_private(rust_app: str, real_chezmoi: str, archive: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="dotfiles-private-") as tmp:
+        root = Path(tmp)
+        source, home = root / "source", root / "home"
+        home.mkdir(mode=0o700)
+        copy_source(source)
+        env, chezmoi_base, tool_log, sudo_log, _ = _setup_isolated_env(
             root, source, home, archive, real_chezmoi
         )
         _git_init_repo(source, env)
+        overlay = _private_source(home, env, real_chezmoi)
+        baseline_machines = tomllib.loads((source / ".chezmoidata/machines.toml").read_text())["machines"]
+        baseline_machines.update(overlay["machines"])
+        baseline_tools = tomllib.loads((source / ".chezmoidata/tools.toml").read_text())
+        baseline_tools["bundles"].update(overlay["bundles"])
+        expected_bundles = baseline_machines["lab-desktop"]["bundles"]
+        expected_mise = sorted({tid for b in expected_bundles for tid in baseline_tools["bundles"][b].get("mise", [])})
 
-        # 1. Initialize and preview/sync representative personal profile (`workstation`) keyless, offline, --no-sudo.
         _run(
             chezmoi_base
             + [
                 "init",
                 "--promptString",
-                "machine=workstation",
+                "machine=lab-desktop",
                 "--promptString",
                 "theme=rose-pine",
                 "--promptDefaults",
@@ -763,14 +835,14 @@ def _run_existing_profile(rust_app: str, real_chezmoi: str, archive: Path) -> No
             env=env,
             cwd=home,
         )
-        dry_existing = _run([rust_app, "sync", "--dry-run", "--no-externals", "--no-sudo"], env=env, cwd=home)
-        assert "sync (dry-run)" in dry_existing.stdout and "workstation" in dry_existing.stdout, dry_existing.stdout
+        preview = _run([rust_app, "sync", "--dry-run", "--no-externals", "--no-sudo"], env=env, cwd=home)
+        assert "sync (dry-run)" in preview.stdout and "lab-desktop" in preview.stdout, preview.stdout
         assert not (home / ".bashrc").exists(), "dry-run must not write managed files"
         assert not sudo_log.exists(), "dry-run must never invoke sudo"
 
         _run([rust_app, "sync", "--no-externals", "--no-sudo"], env=env, cwd=home)
         assert not sudo_log.exists(), "--no-sudo sync must never invoke sudo"
-        assert (home / ".pixi/bin/mise").is_file(), "pixi must bootstrap mise on workstation"
+        assert (home / ".pixi/bin/mise").is_file(), "pixi must bootstrap mise on lab-desktop"
         assert (home / ".local/share/sheldon/plugins.lock").is_file(), "sheldon lock must converge on pass 1"
         assert (source / ".git/hooks/pre-commit").is_file(), "pre-commit hook must converge on pass 1"
         assert (home / ".config/herdr/plugins.json").is_file(), "herdr plugin must register on pass 1"
@@ -782,27 +854,41 @@ def _run_existing_profile(rust_app: str, real_chezmoi: str, archive: Path) -> No
 
         # 2. Verify baseline parity via `dotfiles doctor --json`.
         doc = json.loads(_run([rust_app, "doctor", "--json"], env=env, cwd=home).stdout)
-        assert doc["checks"]["chezmoi"]["machine"] == "workstation", doc["checks"]["chezmoi"]
+        assert doc["checks"]["chezmoi"]["machine"] == "lab-desktop", doc["checks"]["chezmoi"]
         assert doc["checks"]["chezmoi"]["bundles"] == expected_bundles, doc["checks"]["chezmoi"]
         assert doc["checks"]["toolchain"]["selected_mise_tools"] == expected_mise, doc["checks"]["toolchain"]
         assert doc["checks"]["toolchain"]["missing_mise_shims"] == [], doc["checks"]["toolchain"]
         assert doc["checks"]["agents"]["agent_tools_selected"] is True, doc["checks"]["agents"]
         assert doc["checks"]["agents"]["agent_notify"] is True, doc["checks"]["agents"]
-        assert doc["checks"].get("herdr") is not None, "herdr doctor check must stay active on workstation"
+        assert doc["checks"].get("herdr") is not None, "herdr doctor check must stay active on lab-desktop"
         assert doc["checks"]["secrets"]["policy_json_valid"] is True, doc["checks"]["secrets"]
         config = home / ".config/dotfiles"
-        assert set(json.loads((config / "context.json").read_text())["machines"]) == {"workstation"}
+        assert set(json.loads((config / "context.json").read_text())["machines"]) == {"lab-desktop"}
         assert (config / "fleet.json").stat().st_mode & 0o777 == 0o600
         assert json.loads((config / "fleet.json").read_text())["machines"] == baseline_machines
         assert doc["checks"]["system"]["skipped"] is False, doc["checks"]["system"]
-        assert doc["checks"]["system"]["managed_files"] > 0, doc["checks"]["system"]
+        # Five desktop files and two distinct private paths, not four extra files.
+        assert doc["checks"]["system"]["managed_files"] == 7, doc["checks"]["system"]
+        assert doc["checks"]["shell_git"]["network_route"] == "Campus"
+        helpers = home / ".local/libexec/dotfiles"
+        assert {p.name for p in (helpers / "hardware.d").iterdir()} == {"keymap"}
+        assert not (helpers / "refresh-rate-on-power").exists()
+        assert not (home / ".config/systemd/user/refresh-rate-on-power.service").exists()
+        assert not (home / ".config/systemd/user/graphical-session.target.wants/refresh-rate-on-power.service").exists()
+        shared = home / ".ssh/config"
+        personal = home / ".local/share/dotfiles/personal/notes.md"
+        assert shared.read_text() == "# shared fixture\n"
+        assert personal.read_text() == "# personal fixture\n"
+        for tier in ("shared", "personal"):
+            assert (home / f".local/state/dotfiles/overlay/{tier}.boltdb").is_file()
+        deployed = [path.stat().st_mtime_ns for path in (shared, personal)]
 
         # 3. Verify upgrade catalog preserves all representative layers on existing profile.
         targets_out = _run([rust_app, "upgrade", "--list-targets"], env=env, cwd=home).stdout
         for expected_tok in ("dotfiles", "herdr", "claude-code", "sheldon", "git", "kitty"):
             assert expected_tok in targets_out, targets_out
 
-        # 4. Verify agent sandbox enforces personal/repo policy boundaries on real synthetic secrets.
+        # 4. Check sandbox isolation against both private tiers.
         ws = home / "workspace"
         (ws / ".git/hooks").mkdir(parents=True)
         (ws / ".git/config").write_text("[core]\n", encoding="utf-8")
@@ -823,6 +909,10 @@ def _run_existing_profile(rust_app: str, real_chezmoi: str, archive: Path) -> No
         assert jail_plan["command"][:4] == ["codex", "-s", "danger-full-access", "--no-daemon"], jail_plan
         assert jail_plan["blocked_tcp_ports"] == [23001], jail_plan
         assert str(config / "fleet.json") in jail_plan["masked_files"]
+        assert str(personal.parent) in jail_plan["masked_dirs"]
+        assert str(home / ".local/share/dotfiles-private") in jail_plan["masked_dirs"]
+        for name in ("key.txt", "personal.key"):
+            assert str(home / ".config/chezmoi" / name) in jail_plan["masked_files"]
         assert str(config) not in jail_plan["ro_dirs"]
         assert str(config / "context.json") in jail_plan["ro_files"]
         assert str(home / ".netrc") in jail_plan["masked_files"], jail_plan
@@ -846,8 +936,10 @@ def _run_existing_profile(rust_app: str, real_chezmoi: str, archive: Path) -> No
             or (c["tool"] == "herdr" and c["args"][:2] == ["plugin", "link"])
             or (c["tool"] == "pnpm" and c["args"][:2] == ["config", "set"])
         ]
-        assert mutating_calls == [], f"second unchanged existing-profile sync did redundant work: {mutating_calls}"
+        assert mutating_calls == [], f"second unchanged private sync did redundant work: {mutating_calls}"
         rec_state2 = json.loads((home / ".local/state/dotfiles/reconcile-state.json").read_text(encoding="utf-8"))
+        assert rec_state2["domains"]["overlay"]["status"] == "ok", rec_state2["domains"]["overlay"]
+        assert deployed == [path.stat().st_mtime_ns for path in (shared, personal)]
         tc2 = rec_state2["domains"]["toolchain"]
         assert tc2["status"] == "deferred" and tc2["reason"] == "externals_disabled", tc2
         assert tc2["state"]["items"]["pixi"]["ok"] is True, tc2
@@ -858,7 +950,7 @@ def _run_existing_profile(rust_app: str, real_chezmoi: str, archive: Path) -> No
         assert rec_state2["domains"]["integrations"]["status"] in ("ok", "deferred"), rec_state2["domains"]["integrations"]
         assert not sudo_log.exists(), "--no-sudo must never invoke sudo"
 
-    print("ok       existing-profile dual-profile check passed (workstation, isolated)")
+    print("ok       private overlay (lab-desktop, shared and personal)")
 
 
 def main() -> int:
@@ -872,8 +964,9 @@ def main() -> int:
         package_release.verify_archive(archive, f"v{VERSION}", arch)
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         (archive.parent / "SHA256SUMS").write_text(f"{digest}  {archive.name}\n")
+        _run_public(rust_app, real_chezmoi, archive)
         _run_clean_sample(rust_app, real_chezmoi, archive)
-        _run_existing_profile(rust_app, real_chezmoi, archive)
+        _run_private(rust_app, real_chezmoi, archive)
     print("Dual-profile acceptance check passed.")
     return 0
 
