@@ -583,6 +583,20 @@ class ChezmoiChecks(unittest.TestCase):
             self.assertEqual(len(initramfs_log.read_text(encoding="utf-8").splitlines()), 2)
 
             # Compile a disposable provider, then rebuild only if its library is stale.
+            if not shutil.which("cc"):
+                stub_cc = crash_stub / "cc"
+                stub_cc.write_text(
+                    "#!/bin/sh\n"
+                    'out=""\n'
+                    'while [ "$#" -gt 0 ]; do\n'
+                    '  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi\n'
+                    '  shift\n'
+                    'done\n'
+                    '[ -n "$out" ] || exit 2\n'
+                    "printf '\\177ELFstub' > \"$out\"\n",
+                    encoding="utf-8",
+                )
+                stub_cc.chmod(0o755)
             source = "/usr/share/dotfiles/openconnect-keepalive.c"
             library = "/usr/lib/dotfiles/libopenconnect-keepalive.so"
             demo_c = root / "system/demo" / source.lstrip("/")
