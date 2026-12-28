@@ -1,4 +1,4 @@
-"""Secrets domain: optional Bitwarden age identity bootstrap on vault hosts."""
+"""Secrets domain: optional Bitwarden age identity bootstrap on personal trust hosts."""
 
 from __future__ import annotations
 
@@ -184,28 +184,28 @@ def _ensure_identity(ctx: ReconcileContext, secrets: dict[str, str], tier: str) 
 
     if ctx.trust != "personal":
         copy_hint = (
-            f'Copy ~/{identity_rel} once from a personal vault host: '
+            f'Copy ~/{identity_rel} once from a personal host: '
             f'key="$(rbw get "{item}")" && printf "%s\\n" "$key" | grep -q "^AGE-SECRET-KEY-" && '
             f'printf "%s\\n" "$key" | ssh <this-host> '
             f"'umask 077 && mkdir -p ~/.config/chezmoi && tmp=$(mktemp ~/.config/chezmoi/key.txt.XXXXXX) "
             f'&& cat > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" ~/.config/chezmoi/key.txt\''
         )
         ctx.warn(
-            "age-identity: this host does not include the personal vault bundle "
-            "(no full Bitwarden client)."
+            "age-identity: this host does not have trust = personal "
+            "(no full Bitwarden bootstrap)."
         )
         ctx.warn(f"age-identity: {copy_hint}")
         return DomainOutcome(
             "secrets",
             status="deferred",
-            summary="age identity absent (no vault bundle)",
-            reason="no_vault_bundle",
+            summary="age identity absent (non-personal trust)",
+            reason="non_personal_trust",
             retry_hint=copy_hint,
         )
 
     rbw = resolve_tool("rbw", ctx.env, ctx.home)
     if not rbw:
-        msg = "rbw not found; it comes from the vault bundle in .chezmoidata/tools.toml"
+        msg = "rbw not found; it comes from the keyring bundle in .chezmoidata/tools.toml"
         ctx.warn(f"age-identity: {msg}")
         return DomainOutcome(
             "secrets",

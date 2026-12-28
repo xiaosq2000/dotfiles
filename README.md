@@ -7,24 +7,27 @@ You don’t need a private repository or any credentials to get started.
 
 ## Install
 
-Choose the smallest profile that fits your machine:
+Choose the smallest public profile that fits your machine (each profile composes
+focused capability bundles from [.chezmoidata/tools.toml](.chezmoidata/tools.toml)):
 
 | Profile | Use it on | What you get |
 | --- | --- | --- |
-| `minimal` (default) | A shell account or a small server | Zsh, Neovim, Git, tmux and core CLI tools. No sudo required. |
-| `server` | A development server or WSL | Everything in `minimal`, plus compilers, language servers, development tools and coding agents. No sudo required. |
-| `desktop` | A Linux desktop or laptop | Everything in `server`, plus Kitty, a PDF viewer, Zotero, fonts and an input method. System packages and files need sudo. |
+| `minimal` (default) | A shell account or a small server | `core` bundle: Zsh, Neovim, Git, tmux and core CLI tools. No sudo required. |
+| `server` | A development server or WSL | Everything in `minimal`, plus `dev`, `agents` and `research` bundles (compilers, LSPs, coding agents, LaTeX/ML CLIs). No sudo required. |
+| `desktop` | A Linux desktop or laptop | Everything in `server`, plus `desktop` and `cjk` bundles (Kitty, Zathura, Zotero, fonts, Fcitx5). System packages and files need sudo (`manageSystem = true`). |
 
 **Back up your existing dotfiles first.** Applying a profile can replace files in
 your home directory. Install [chezmoi](https://www.chezmoi.io/install/), then
 run the following command, replacing `desktop` with your chosen profile:
 
 ```sh
-chezmoi init --apply --promptString machine=desktop --promptString theme=rose-pine xiaosq2000
+chezmoi init --apply --promptString profile=desktop --promptString theme=rose-pine xiaosq2000
 ```
 
 To review changes first, omit `--apply`, run `chezmoi diff`, then run
-`chezmoi apply` when ready. Open a new terminal after installation.
+`chezmoi apply` when ready. Open a new terminal after installation. For a
+disposable container/sandbox trial or AI-assisted onboarding, see
+[AI_ADOPT.md](AI_ADOPT.md).
 
 | Command | What it does |
 | --- | --- |
@@ -124,11 +127,13 @@ Search **Software** with `/`. **Agents** shows sandbox checks and skills.
 
 ## Advanced: multi-machine private overlay
 
-For several machines, keep named profiles and private files in a separate
-repository. See `dotfiles overlay --help` for how to attach it, check its
-status and edit files. The overlay can add software bundles and system files.
-Use separate keys for shared and personal files; keep keys out of Git.
-Preview with `dotfiles sync --dry-run` before applying.
+For several machines, keep concrete `[hosts.*]` definitions (inheriting a public
+profile plus `extra_bundles` and host-only facts) and private files in a separate
+repository (`data/hosts.toml`, `shared/`, `personal/`, `system/hosts/<host>/`).
+See `dotfiles overlay --help` for how to attach it, check its status and edit
+files. Host `trust` (`public` / `shared` / `personal`) controls key and overlay
+access independently of software bundles; keep keys out of Git. Preview with
+`dotfiles sync --dry-run` before applying.
 
 ## App direction
 

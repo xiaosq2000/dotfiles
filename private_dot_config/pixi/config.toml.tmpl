@@ -1,8 +1,9 @@
+{{- $h := includeTemplate "effective-host" . | fromJson -}}
 {{- $pixi := includeTemplate "effective-pixi" . | fromJson -}}
 {{- $detached := get $pixi "detachedEnvironments" | default "" -}}
 {{- $repodata := get $pixi "repodataDir" | default "" -}}
-# pixi's global configuration, rendered from the `{{ .machine }}` entry of
-# .chezmoidata/machines.toml. Edit the machine entry, not this file.
+# pixi's global configuration, rendered for `{{ $h.name }}` ({{ $h.kind }}).
+# Edit the host entry or ~/.config/dotfiles/local.toml, not this file.
 #
 # Only settings that differ per machine belong here. pixi reads this file itself,
 # so unlike an environment variable it also applies inside a Slurm batch job, a

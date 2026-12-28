@@ -78,8 +78,15 @@ class ReconcileContext:
     layers: set[str] = field(default_factory=set)
 
     @property
-    def machine(self) -> str:
-        return str(self.config.get("machine") or "")
+    def target(self) -> str:
+        return str(self.config.get("target") or self.config.get("host") or self.config.get("profile") or "")
+
+    @property
+    def kind(self) -> str:
+        raw = str(self.config.get("kind") or "")
+        if raw in ("host", "profile"):
+            return raw
+        return "host" if self.config.get("host") else "profile"
 
     @property
     def bundles(self) -> list[str]:
@@ -162,16 +169,10 @@ class ConfigError(ValueError):
 
 
 def effective_trust(data: dict[str, Any]) -> str:
-    bundles = data.get("bundles", [])
-    vault, keys = "vault" in bundles, "secrets" in bundles
-    if vault and not keys:
-        raise ConfigError("vault requires secrets")
-    if "trust" not in data:
-        return "personal" if vault else "shared" if keys else "public"
-    trust = data["trust"]
-    if (trust == "personal" and vault and keys) or (trust == "shared" and keys and not vault) or (trust == "public" and not vault):
+    trust = data.get("trust", "public")
+    if trust in ("public", "shared", "personal"):
         return trust
-    raise ConfigError("invalid machine trust or inconsistent bundles")
+    raise ConfigError(f"invalid host trust {trust!r}")
 
 
 def age_key(data: dict[str, Any], tier: str) -> dict[str, str]:
@@ -194,16 +195,46 @@ def age_key(data: dict[str, Any], tier: str) -> dict[str, str]:
 def validate_config(data: Any, path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ConfigError(f"{path}: expected JSON object")
-    if type(data.get("schema_version")) is not int or data["schema_version"] not in (1, 2):
-        raise ConfigError(f"{path}: unsupported or missing schema_version (expected 1 or 2)")
-    machine = data.get("machine")
-    if not isinstance(machine, str) or not machine.strip():
-        raise ConfigError(f"{path}: missing non-empty 'machine' field")
+    if type(data.get("schema_version")) is not int or data["schema_version"] != 3:
+        raise ConfigError(f"{path}: unsupported or missing schema_version (expected 3)")
+    target = data.get("target")
+    if not isinstance(target, str) or not target.strip():
+        raise ConfigError(f"{path}: missing non-empty 'target' field")
+    kind = data.get("kind")
+    if kind not in ("host", "profile"):
+        raise ConfigError(f"{path}: invalid or missing kind {kind!r} (expected 'host' or 'profile')")
+    host_val = data.get("host")
+    profile_val = data.get("profile")
+    if kind == "host":
+        if not isinstance(host_val, str) or host_val != target:
+            raise ConfigError(f"{path}: host target requires host == target ({target!r}), got {host_val!r}")
+        if profile_val is not None and not isinstance(profile_val, str):
+            raise ConfigError(f"{path}: invalid profile field {profile_val!r}")
+    else:
+        if host_val not in (None, ""):
+            raise ConfigError(f"{path}: profile target must have empty host, got {host_val!r}")
+        if profile_val is not None and (not isinstance(profile_val, str) or profile_val != target):
+            raise ConfigError(f"{path}: profile target requires profile == target ({target!r}), got {profile_val!r}")
+    for retired in ("sudo", "virtual", "hardware_providers"):
+        if retired in data:
+            raise ConfigError(f"{path}: retired field {retired!r} is not allowed in schema v3")
+    for bf in ("manage_system", "alma", "alma_always_on", "wg", "refresh_service", "overlay_attached"):
+        if bf in data and type(data[bf]) is not bool:
+            raise ConfigError(f"{path}: field {bf!r} must be a boolean, got {data[bf]!r}")
     if not isinstance(data.get("bundles"), list):
         raise ConfigError(f"{path}: missing list 'bundles' field")
-    if any(not isinstance(name, str) or not name or "/" in name or name in (".", "..") for name in [machine, *data["bundles"]]):
-        raise ConfigError(f"{path}: invalid machine or bundle name")
-    effective_trust(data)
+    if any(not isinstance(name, str) or not name or "/" in name or name in (".", "..") for name in [target, *data["bundles"]]):
+        raise ConfigError(f"{path}: invalid target or bundle name")
+    trust = effective_trust(data)
+    if kind == "profile" and trust != "public":
+        raise ConfigError(f"{path}: profiles must use public trust")
+    has_alma_bundle = "alma" in data["bundles"]
+    if "alma" in data and data["alma"] is not has_alma_bundle:
+        raise ConfigError(f"{path}: alma flag ({data['alma']!r}) disagrees with bundles ({has_alma_bundle!r})")
+    if has_alma_bundle and (kind != "host" or trust != "personal" or data.get("manage_system") is not True):
+        raise ConfigError(f"{path}: alma requires a personal concrete host with manage_system=true")
+    if data.get("alma_always_on") is True and not has_alma_bundle:
+        raise ConfigError(f"{path}: alma_always_on requires the 'alma' bundle")
     shared, personal = (age_key(data, tier) for tier in ("shared", "personal"))
     if (data.get("secrets") or {}).get("personal") is not None and (
         Path(shared["ageIdentity"]) == Path(personal["ageIdentity"])

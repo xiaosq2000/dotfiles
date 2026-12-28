@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Show which entry of .chezmoidata/machines.toml describes this host.
+# Show which profile or host entry describes this environment.
 #
-#   dotfiles machine           describe this machine
-#   dotfiles machine --list    list every machine the repository knows about
+#   dotfiles machine           describe this host or profile
+#   dotfiles machine --list    list every known host and profile
 set -euo pipefail
 
 UI_LIB="$HOME/.sh_utils/lib/ui.sh"
@@ -21,25 +21,155 @@ die() {
 usage() {
     printf '%s\n' "usage: dotfiles machine [--list]"
     printf '%s\n' ""
-    printf '%s\n' "  (no arguments)  describe this machine"
-    printf '%s\n' "  -l, --list      list every known machine"
+    printf '%s\n' "  (no arguments)  describe this host or profile"
+    printf '%s\n' "  -l, --list      list every known host and profile"
 }
 
-themes=${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/themes
+mode="describe"
+case "${1:-}" in
+-h | --help)
+    usage
+    exit 0
+    ;;
+-l | --list)
+    mode="list"
+    ;;
+"")
+    mode="describe"
+    ;;
+*)
+    die "unknown argument: $1 (this command does not set the profile or host; edit .chezmoidata/profiles.toml or dotfiles-private/data/hosts.toml)"
+    ;;
+esac
+
+config_dir=${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles
+themes=$config_dir/themes
 active=
 if link=$(readlink "$themes/current") && [[ $link =~ ^packs/([a-z0-9][a-z0-9-]*)$ ]] &&
     [[ -d $themes/$link && ! -L $themes/$link && ! -L $themes/packs && ! -L $themes ]]; then
     active=${BASH_REMATCH[1]}
 fi
 
+# Inside agent-jail, never invoke live `chezmoi execute-template` (which would
+# probe masked config files). Read the sanitized deployed context.json instead.
+if [ "${DOTFILES_AGENT_JAIL:-0}" = "1" ]; then
+    command -v python3 >/dev/null 2>&1 || die "python3 is required inside agent-jail"
+    exec python3 - "$mode" "$config_dir/context.json" "$themes/catalog.json" "$active" \
+        "$BOLD" "$DIM" "$YELLOW" "$CYAN" "$MAGENTA" "$RESET" "${ICON_BRAND:-◈}" <<'PY'
+import json, os, sys
+from pathlib import Path
+
+mode, ctx_path, cat_path, active, BOLD, DIM, YELLOW, CYAN, MAGENTA, RESET, ICON = sys.argv[1:12]
+try:
+    ctx = json.loads(Path(ctx_path).read_text(encoding="utf-8"))
+except OSError as exc:
+    sys.stderr.write(f"machine: cannot read sanitized context.json ({exc})\n")
+    sys.exit(1)
+
+host = ctx.get("host") or ""
+profile = ctx.get("profile") or ""
+profiles = ctx.get("profiles") or {}
+hosts = ctx.get("hosts") or {}
+override = (os.environ.get("DOTFILES_HOST") or "").strip()
+if override:
+    if override in hosts:
+        host, profile = override, ""
+    elif override in profiles:
+        host, profile = "", override
+    else:
+        sys.stderr.write(f"machine: unknown DOTFILES_HOST {override!r} in context.json\n")
+        sys.exit(1)
+if host and host in hosts:
+    spec = hosts[host]
+    kind = "host"
+    name = host
+    parent = spec.get("profile") or ""
+    p_spec = profiles.get(parent) or {} if parent else {}
+    desc = spec.get("description") or p_spec.get("description") or ""
+    trust = spec.get("trust") or "public"
+    manage = spec.get("manageSystem") if "manageSystem" in spec else bool(p_spec.get("manageSystem", False))
+    base_b = list(p_spec.get("bundles") or []) if parent else list(spec.get("bundles") or [])
+    extra_b = list(spec.get("extra_bundles") or [])
+    excl_b = set(spec.get("exclude_bundles") or [])
+    bundles = []
+    for b in base_b + extra_b:
+        if b not in excl_b and b not in bundles:
+            bundles.append(b)
+    docs = spec.get("docs") or ""
+elif profile and profile in profiles:
+    spec = profiles[profile]
+    kind = "profile"
+    name = profile
+    parent = profile
+    desc = spec.get("description") or ""
+    trust = "public"
+    manage = bool(spec.get("manageSystem", False))
+    bundles = list(spec.get("bundles") or [])
+    docs = ""
+else:
+    sys.stderr.write("machine: no active host or profile in context.json\n")
+    sys.exit(1)
+
+theme = ctx.get("theme") or ""
+try:
+    cat = json.loads(Path(cat_path).read_text(encoding="utf-8"))
+    known = cat.get("themes") or {}
+    if active in known:
+        theme = active
+    elif cat.get("default_theme") in known:
+        theme = cat["default_theme"]
+except OSError:
+    pass
+
+if mode == "list":
+    if hosts:
+        print(f"  {CYAN}{ICON}{RESET} {BOLD}hosts{RESET}\n")
+        for n in sorted(hosts):
+            d = (hosts[n] or {}).get("description") or ""
+            if n == name:
+                print(f"  {YELLOW}★{RESET} {BOLD}{CYAN}{n:<12}{RESET}  {DIM}{d}{RESET}")
+            else:
+                print(f"    {BOLD}{n:<12}{RESET}  {DIM}{d}{RESET}")
+        print()
+    print(f"  {DIM}profiles{RESET}")
+    for n in sorted(profiles):
+        d = (profiles[n] or {}).get("description") or ""
+        if n == name:
+            print(f"  {YELLOW}★{RESET} {BOLD}{CYAN}{n:<12}{RESET}  {DIM}{d}{RESET}")
+        else:
+            print(f"    {n:<12}  {DIM}{d}{RESET}")
+    sys.exit(0)
+
+pixi = ctx.get("effective_pixi") or {}
+cache_dir = pixi.get("cacheDir") or ""
+detached = pixi.get("detachedEnvironments") or ""
+print(f"  {CYAN}{ICON}{RESET} {BOLD}{name}{RESET}  {DIM}— {desc}{RESET}\n")
+kind_extra = f" (profile: {parent})" if kind == "host" and parent else ""
+print(f"  {DIM}kind      {RESET}  {kind}{kind_extra}")
+print(f"  {DIM}trust     {RESET}  {trust}")
+print(f"  {DIM}theme     {RESET}  {MAGENTA}{theme}{RESET}")
+b_str = " · ".join(bundles) if bundles else f"{DIM}(none; config files only){RESET}"
+print(f"  {DIM}bundles   {RESET}  {b_str}")
+print(f"  {DIM}manage /  {RESET}  {'true' if manage else 'false'}")
+if cache_dir or detached:
+    print(f"  {DIM}pixi cache{RESET}  {cache_dir or f'{DIM}(default){RESET}'}")
+    print(f"  {DIM}pixi envs {RESET}  {detached or f'{DIM}(beside each workspace){RESET}'}")
+else:
+    print(f"  {DIM}pixi      {RESET}  {DIM}defaults; home has room{RESET}")
+if docs:
+    absent = "" if (Path.home() / docs).exists() else f" {DIM}(absent; decrypted only where age key is present){RESET}"
+    print(f"  {DIM}docs      {RESET}  ~/{docs}{absent}")
+PY
+fi
+
 # Formatting happens in a chezmoi template rather than by parsing `chezmoi data`
-# with jq, so this works on a machine whose bundle set does not include jq.
-describe='{{- $m := index .machines .machine }}
-{{- $bundles := get $m "bundles" | default list }}
-{{- $pixi := get $m "pixi" | default dict }}
+# with jq, so this works on a host whose bundle set does not include jq.
+describe='{{- $h := includeTemplate "effective-host" . | fromJson }}
+{{- $bundles := $h.bundles }}
+{{- $pixi := includeTemplate "effective-pixi" . | fromJson }}
 {{- $cacheDir := get $pixi "cacheDir" | default "" }}
 {{- $detached := get $pixi "detachedEnvironments" | default "" }}
-{{- $docs := get $m "docs" | default "" }}
+{{- $docs := $h.docs }}
 {{- $theme := .theme }}
 {{- $catalogPath := env "DOTFILES_MACHINE_CATALOG" }}
 {{- if stat $catalogPath }}
@@ -50,13 +180,15 @@ describe='{{- $m := index .machines .machine }}
 {{-   if hasKey $known $active }}{{ $theme = $active }}
 {{-   else if hasKey $known $default }}{{ $theme = $default }}{{ end }}
 {{- end }}
-  '"${CYAN}${ICON_BRAND:-◈}${RESET}"' '"${BOLD}"'{{ .machine }}'"${RESET}"'  '"${DIM}"'— {{ get $m "description" | default "" }}'"${RESET}"'
+  '"${CYAN}${ICON_BRAND:-◈}${RESET}"' '"${BOLD}"'{{ $h.name }}'"${RESET}"'  '"${DIM}"'— {{ $h.description }}'"${RESET}"'
 
+  '"${DIM}"'kind      '"${RESET}"'  {{ $h.kind }}{{ if and (eq $h.kind "host") $h.profile }} (profile: {{ $h.profile }}){{ end }}
+  '"${DIM}"'trust     '"${RESET}"'  {{ $h.trust }}
   '"${DIM}"'theme     '"${RESET}"'  '"${MAGENTA}"'{{ $theme }}'"${RESET}"'
   '"${DIM}"'bundles   '"${RESET}"'  {{ if $bundles }}{{ join " · " $bundles }}{{ else }}'"${DIM}"'(none; config files only)'"${RESET}"'{{ end }}
-  '"${DIM}"'sudo      '"${RESET}"'  {{ get $m "sudo" | default false }}
-{{- if (get $m "tunnels") }}
-  '"${DIM}"'tunnels   '"${RESET}"'  {{ join " · " (get $m "tunnels") }}
+  '"${DIM}"'manage /  '"${RESET}"'  {{ $h.manageSystem }}
+{{- if $h.tunnels }}
+  '"${DIM}"'tunnels   '"${RESET}"'  {{ join " · " $h.tunnels }}
 {{- end }}
 {{- if or $cacheDir $detached }}
   '"${DIM}"'pixi cache'"${RESET}"'  {{ if $cacheDir }}{{ $cacheDir }}{{ else }}'"${DIM}"'(default)'"${RESET}"'{{ end }}
@@ -68,32 +200,35 @@ describe='{{- $m := index .machines .machine }}
   '"${DIM}"'docs      '"${RESET}"'  ~/{{ $docs }}{{ if not (stat (joinPath .chezmoi.homeDir $docs)) }} '"${DIM}"'(absent; decrypted only where age key is present)'"${RESET}"'{{ end }}
 {{ end }}'
 
-list='  '"${CYAN}${ICON_BRAND:-◈}${RESET}"' '"${BOLD}"'machines'"${RESET}"'
+list='{{- $cur := (includeTemplate "effective-host" . | fromJson).name -}}
+{{- $hosts := get . "hosts" | default dict -}}
+{{- if $hosts }}  '"${CYAN}${ICON_BRAND:-◈}${RESET}"' '"${BOLD}"'hosts'"${RESET}"'
 
-{{ range $name, $m := .machines }}{{ if not (get $m "virtual") }}  {{ if eq $name $.machine }}'"${YELLOW}"'★'"${RESET}"' '"${BOLD}${CYAN}"'{{ printf "%-12s" $name }}'"${RESET}"'{{ else }}  '"${BOLD}"'{{ printf "%-12s" $name }}'"${RESET}"'{{ end }}  '"${DIM}"'{{ get $m "description" | default "" }}'"${RESET}"'
-{{ end }}{{ end }}
-  '"${DIM}"'profiles'"${RESET}"'
-{{ range $name, $m := .machines }}{{ if (get $m "virtual") }}  {{ if eq $name $.machine }}'"${YELLOW}"'★'"${RESET}"' '"${BOLD}${CYAN}"'{{ printf "%-12s" $name }}'"${RESET}"'{{ else }}  {{ printf "%-12s" $name }}{{ end }}  '"${DIM}"'{{ get $m "description" | default "" }}'"${RESET}"'
-{{ end }}{{ end }}'
+{{ range $name, $h := $hosts }}  {{ if eq $name $cur }}'"${YELLOW}"'★'"${RESET}"' '"${BOLD}${CYAN}"'{{ printf "%-12s" $name }}'"${RESET}"'{{ else }}  '"${BOLD}"'{{ printf "%-12s" $name }}'"${RESET}"'{{ end }}  '"${DIM}"'{{ get $h "description" | default "" }}'"${RESET}"'
+{{ end }}
+{{ end }}  '"${DIM}"'profiles'"${RESET}"'
+{{ range $name, $p := (get . "profiles" | default dict) }}  {{ if eq $name $cur }}'"${YELLOW}"'★'"${RESET}"' '"${BOLD}${CYAN}"'{{ printf "%-12s" $name }}'"${RESET}"'{{ else }}  {{ printf "%-12s" $name }}{{ end }}  '"${DIM}"'{{ get $p "description" | default "" }}'"${RESET}"'
+{{ end }}'
 
-case "${1:-}" in
--h | --help)
-    usage
-    exit 0
-    ;;
--l | --list)
+if [ "$mode" = "list" ]; then
     template="$list"
-    ;;
-"")
+else
     template="$describe"
-    ;;
-*)
-    die "unknown argument: $1 (this command does not set the machine; edit .chezmoidata/machines.toml)"
-    ;;
-esac
+fi
 
 command -v chezmoi >/dev/null 2>&1 || die "chezmoi is not on PATH"
 
 # Strip any leading blank line produced by template newlines.
+override_args=()
+if [ -n "${DOTFILES_HOST:-}" ]; then
+    override_target="${DOTFILES_HOST}"
+    override_kind=$(chezmoi execute-template '{{- if hasKey (get . "hosts" | default dict) (env "DOTFILES_HOST") -}}host{{- else if hasKey (get . "profiles" | default dict) (env "DOTFILES_HOST") -}}profile{{- end -}}')
+    override_json=$(chezmoi execute-template '{{- env "DOTFILES_HOST" | toJson -}}')
+    case "$override_kind" in
+        host) override_args=(--override-data "{\"host\":${override_json},\"profile\":\"\"}") ;;
+        profile) override_args=(--override-data "{\"host\":\"\",\"profile\":${override_json}}") ;;
+        *) die "unknown DOTFILES_HOST '${override_target}'" ;;
+    esac
+fi
 DOTFILES_MACHINE_CATALOG="$themes/catalog.json" DOTFILES_MACHINE_ACTIVE="$active" \
-    chezmoi execute-template "$template" | sed '/./,$!d'
+    chezmoi execute-template "${override_args[@]}" "$template" | sed '/./,$!d'

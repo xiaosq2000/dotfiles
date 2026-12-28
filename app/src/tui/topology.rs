@@ -10,7 +10,7 @@ use super::{
     theme::TuiTheme,
     ui::truncate_to_width,
 };
-use crate::model::MachineSpec;
+use crate::model::ResolvedTarget;
 use crate::network::{MuxState, format_ms, semantic_route_label};
 use dagre::{
     EdgeLabel, LayoutOptions, NodeLabel, RankDir,
@@ -117,7 +117,7 @@ fn parse_tier(raw: Option<&str>) -> Option<Tier> {
 }
 
 fn infer_tier(
-    spec: Option<&MachineSpec>,
+    spec: Option<&ResolvedTarget>,
     is_virtual_card: bool,
     is_hub_or_tunnel_target: bool,
 ) -> Tier {
@@ -128,11 +128,10 @@ fn infer_tier(
         if let Some(t) = parse_tier(s.network_tier.as_deref()) {
             return t;
         }
-        let has_bundle = |b: &str| s.bundles.iter().any(|x| x == b);
-        if s.alma || has_bundle("desktop") || s.manage_system {
+        if s.alma() || s.has_bundle("desktop") || s.manage_system {
             return Tier::Personal;
         }
-        if is_hub_or_tunnel_target || has_bundle("dev") {
+        if is_hub_or_tunnel_target || s.has_bundle("dev") || s.has_bundle("agents") {
             return Tier::Cluster;
         }
         if s.wg || !s.vpns.is_empty() || !s.tunnels.is_empty() {
@@ -387,14 +386,14 @@ impl TopologyGraph {
             hub_or_targets.insert(hub.to_string());
         }
         if let Some(data) = &app.snapshot.data {
-            for spec in data.machines.values() {
+            for spec in data.hosts.values() {
                 for t in &spec.tunnels {
                     hub_or_targets.insert(t.clone());
                 }
             }
         }
 
-        let mut add = |id: &str, spec: Option<&MachineSpec>| {
+        let mut add = |id: &str, spec: Option<&ResolvedTarget>| {
             let peer = net.peers.iter().find(|peer| peer.name == id);
             let (state, rtt) = if id == net.machine {
                 (NodeState::Local, None)
@@ -430,22 +429,19 @@ impl TopologyGraph {
             );
         };
 
-        if let Some(data) = &app.snapshot.data {
-            for (id, spec) in &data.machines {
-                if !spec.is_virtual {
-                    add(id, Some(spec));
-                }
-            }
-        }
-        if !app
+        let resolved_hosts: Vec<_> = app
             .snapshot
             .data
             .as_ref()
-            .is_some_and(|d| d.machines.values().any(|s| !s.is_virtual))
-        {
-            if !net.machine.is_empty() {
-                add(&net.machine, None);
-            }
+            .map(crate::model::ChezmoiData::resolved_hosts)
+            .unwrap_or_default();
+        for spec in &resolved_hosts {
+            add(&spec.name, Some(spec));
+        }
+        if !net.machine.is_empty() && !resolved_hosts.iter().any(|s| s.name == net.machine) {
+            add(&net.machine, None);
+        }
+        if resolved_hosts.is_empty() {
             for peer in &net.peers {
                 add(&peer.name, None);
             }
@@ -1277,7 +1273,7 @@ impl TopologyNode {
 mod tests {
     use super::*;
     use crate::{
-        model::{ChezmoiData, MachineSpec},
+        model::ChezmoiData,
         tui::{
             tests::{mesh_fixture, relay_fixture},
             ui,
@@ -1335,12 +1331,21 @@ mod tests {
 
     fn fleet(extra: bool) -> App {
         let mut snapshot = mesh_fixture();
-        let mut data: ChezmoiData =
-            basic_toml::from_str(include_str!("../../../tests/fixtures/fleet.toml")).unwrap();
+        let merged = format!(
+            "{}\n{}",
+            include_str!("../../../.chezmoidata/profiles.toml"),
+            include_str!("../../../tests/fixtures/fleet.toml"),
+        );
+        let mut data: ChezmoiData = basic_toml::from_str(&merged).unwrap();
+        let tools: ChezmoiData = basic_toml::from_str(include_str!("../../../.chezmoidata/tools.toml")).unwrap();
+        for (k, v) in tools.bundles {
+            data.bundles.entry(k).or_insert(v);
+        }
         if extra {
-            data.machines.insert(
+            data.hosts.insert(
                 "macbook".into(),
-                MachineSpec {
+                crate::model::HostSpec {
+                    bundles: Some(vec!["core".into()]),
                     wg: true,
                     network_order: Some(30),
                     network_tier: Some("personal".into()),
@@ -1354,8 +1359,8 @@ mod tests {
         alma.state = "standby".into();
         alma.active = false;
         net.alma = Some(alma);
-        for (id, spec) in &data.machines {
-            if spec.is_virtual || id == &net.machine || net.peers.iter().any(|p| p.name == *id) {
+        for id in data.hosts.keys() {
+            if id == &net.machine || net.peers.iter().any(|p| p.name == *id) {
                 continue;
             }
             let mut peer = net.peers[0].clone();
@@ -1473,16 +1478,18 @@ mod tests {
     fn two_nodes_and_disconnected_profiles() {
         let mut snapshot = mesh_fixture();
         let mut data = ChezmoiData::default();
-        data.machines.insert(
+        data.hosts.insert(
             "host-b".into(),
-            MachineSpec {
+            crate::model::HostSpec {
+                bundles: Some(vec![]),
                 network_tier: Some("personal".into()),
                 ..Default::default()
             },
         );
-        data.machines.insert(
+        data.hosts.insert(
             "host-a".into(),
-            MachineSpec {
+            crate::model::HostSpec {
+                bundles: Some(vec![]),
                 network_tier: Some("cluster".into()),
                 ..Default::default()
             },
@@ -1536,18 +1543,15 @@ mod tests {
     #[test]
     fn public_profiles_do_not_leak_into_fleet_or_single_host_topology() {
         let public_data: ChezmoiData =
-            basic_toml::from_str(include_str!("../../../.chezmoidata/machines.toml")).unwrap();
+            basic_toml::from_str(include_str!("../../../.chezmoidata/profiles.toml")).unwrap();
         let fleet_only = fleet(false);
 
-        // Private overlay merged onto public machines.toml must keep public profiles out of topology,
+        // Private overlay merged onto public profiles.toml must keep public profiles out of topology,
         // peer discovery, and Herdr peer candidates.
         let mut merged_snap = fleet_only.snapshot.clone();
         let mut merged_data = merged_snap.data.clone().unwrap();
-        for (name, spec) in &public_data.machines {
-            merged_data.machines.entry(name.clone()).or_insert_with(|| spec.clone());
-        }
-        merged_data.bundles.entry("dev".into()).or_default().mise.push("herdr".into());
-        merged_data.machine = "host-b".into();
+        merged_data.bundles.entry("agents".into()).or_default().mise.push("herdr".into());
+        merged_data.host = "host-b".into();
         let boot_peers: Vec<String> = crate::network::collect_bootstrap_report(Some(&merged_data))
             .peers
             .into_iter()
@@ -1575,7 +1579,7 @@ mod tests {
 
         // Public-only install without private overlay renders only the active profile, with no peers.
         let mut single_data = public_data;
-        single_data.machine = "desktop".into();
+        single_data.profile = "desktop".into();
         let single_net = crate::network::collect_bootstrap_report(Some(&single_data));
         assert!(single_net.peers.is_empty(), "public-only profile must have no peers: {:?}", single_net.peers);
         let mut single_snap = crate::doctor::build_bootstrap_snapshot();
@@ -1590,6 +1594,23 @@ mod tests {
         assert!(single_rendered.contains("◉ desktop"), "{single_rendered}");
         for other in ["minimal", "server", "container"] {
             assert!(!single_rendered.contains(other), "{other} leaked into single-host render:\n{single_rendered}");
+        }
+
+        // Mixed mode: public profile active while a private fleet is attached must still show local profile node.
+        let mut mixed_snap = fleet_only.snapshot.clone();
+        let mut mixed_data = mixed_snap.data.clone().unwrap();
+        mixed_data.host.clear();
+        mixed_data.profile = "server".into();
+        mixed_snap.network.machine = "server".into();
+        mixed_snap.data = Some(mixed_data);
+        let mixed_app = App::new(mixed_snap);
+        assert!(
+            mixed_app.topology.nodes.get("server").is_some_and(|n| n.state == NodeState::Local),
+            "active public profile must appear as local node when fleet is attached: {:?}",
+            mixed_app.topology.nodes.keys().collect::<Vec<_>>()
+        );
+        for other in ["minimal", "desktop", "container"] {
+            assert!(!mixed_app.topology.nodes.contains_key(other), "inactive profile {other} leaked");
         }
     }
 }

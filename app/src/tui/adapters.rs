@@ -728,54 +728,53 @@ fn topology(app: &App) -> Vec<TopologyContribution> {
             EdgeState::Off
         }
     });
-    if let Some(data) = data {
-        for (name, spec) in &data.machines {
-            if spec.is_virtual {
-                continue;
+    let resolved_hosts: Vec<_> = data
+        .map(crate::model::ChezmoiData::resolved_hosts)
+        .unwrap_or_default();
+    for spec in &resolved_hosts {
+        let name = spec.name.as_str();
+        if spec.alma() {
+            providers.insert(name);
+        }
+        if let Some(hub) = hub {
+            if spec.wg {
+                link(name, hub, "wg", &net.wg_name().to_lowercase(), mesh);
             }
-            if spec.alma {
-                providers.insert(name.as_str());
-            }
-            if let Some(hub) = hub {
-                if spec.wg {
-                    link(name, hub, "wg", &net.wg_name().to_lowercase(), mesh);
-                }
-                for id in &spec.vpns {
-                    let state = net
-                        .vpn
-                        .as_ref()
-                        .and_then(|v| v.entries.iter().find(|e| e.id == *id))
-                        .map_or(EdgeState::Off, |e| match e.state.as_str() {
-                            "on" if e.transport.as_deref() == Some("tls") => EdgeState::Warn,
-                            "on" => EdgeState::Active,
-                            "standby" => EdgeState::Info,
-                            "stalled" | "needs-auth" => EdgeState::Warn,
-                            _ => EdgeState::Off,
-                        });
-                    link(name, hub, "vpn", &format!("{id} vpn"), state);
-                }
-            }
-            for target in &spec.tunnels {
-                let active = net
-                    .tunnel
+            for id in &spec.vpns {
+                let state = net
+                    .vpn
                     .as_ref()
-                    .is_some_and(|t| t.entries.iter().any(|e| e.target == *target && e.active))
-                    || net
-                        .peers
-                        .iter()
-                        .any(|p| p.name == *name && p.route_kind == "ssh-tunnel");
-                link(
-                    name,
-                    target,
-                    "tunnel",
-                    "ssh tunnel",
-                    if active {
-                        EdgeState::Active
-                    } else {
-                        EdgeState::Off
-                    },
-                );
+                    .and_then(|v| v.entries.iter().find(|e| e.id == *id))
+                    .map_or(EdgeState::Off, |e| match e.state.as_str() {
+                        "on" if e.transport.as_deref() == Some("tls") => EdgeState::Warn,
+                        "on" => EdgeState::Active,
+                        "standby" => EdgeState::Info,
+                        "stalled" | "needs-auth" => EdgeState::Warn,
+                        _ => EdgeState::Off,
+                    });
+                link(name, hub, "vpn", &format!("{id} vpn"), state);
             }
+        }
+        for target in &spec.tunnels {
+            let active = net
+                .tunnel
+                .as_ref()
+                .is_some_and(|t| t.entries.iter().any(|e| e.target == *target && e.active))
+                || net
+                    .peers
+                    .iter()
+                    .any(|p| p.name == name && p.route_kind == "ssh-tunnel");
+            link(
+                name,
+                target,
+                "tunnel",
+                "ssh tunnel",
+                if active {
+                    EdgeState::Active
+                } else {
+                    EdgeState::Off
+                },
+            );
         }
     }
     if providers.is_empty()
@@ -972,11 +971,11 @@ pub fn classify_peer_visual(app: &App, peer: &PeerStatus) -> (PeerVisualState, O
     }
 }
 
-pub fn machine_tags(s: &crate::model::MachineSpec, meta: &mut Vec<String>) {
+pub fn machine_tags(s: &crate::model::ResolvedTarget, meta: &mut Vec<String>) {
     if s.wg {
         meta.push("wg".to_string());
     }
-    if s.alma {
+    if s.alma() {
         meta.push("alma".to_string());
     }
     if !s.vpns.is_empty() {
@@ -986,7 +985,7 @@ pub fn machine_tags(s: &crate::model::MachineSpec, meta: &mut Vec<String>) {
         meta.push(format!("tunnel:{}", s.tunnels.join(",")));
     }
 }
-pub fn machine_rows(s: &crate::model::MachineSpec) -> Vec<CardRow> {
+pub fn machine_rows(s: &crate::model::ResolvedTarget) -> Vec<CardRow> {
     let mut lines = vec![];
     if !s.tunnels.is_empty() {
         lines.push(CardRow::kv("Tunnels", &s.tunnels.join(" · ")));

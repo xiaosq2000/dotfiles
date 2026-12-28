@@ -257,7 +257,10 @@ class ChezmoiChecks(unittest.TestCase):
         rec_tmpl = ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl"
 
         def render_sys_cfg(dest: Path, machine: str, system_policy: dict) -> Path:
-            override = {"machine": "desktop" if machine == "demo" else machine, "system_policy": system_policy}
+            if machine == "demo":
+                override = {"host": "demo", "profile": "", "hosts": {"demo": {"profile": "desktop"}}, "system_policy": system_policy}
+            else:
+                override = {"profile": machine, "host": "", "system_policy": system_policy}
             raw = subprocess.check_output(
                 [
                     "chezmoi", "--source", str(ROOT), "--no-tty", "--config", str(empty_config),
@@ -724,10 +727,11 @@ class ChezmoiChecks(unittest.TestCase):
             partial_cfg.write_text(
                 json.dumps(
                     {
-                        "schema_version": 1,
-                        "machine": "demo",
+                        "schema_version": 3,
+                        "target": "demo",
+                        "kind": "host",
+                        "host": "demo",
                         "bundles": ["core"],
-                        "sudo": True,
                         "manage_system": True,
                         "source_dir": str(partial_src),
                         "system_policy": {
@@ -830,10 +834,11 @@ class ChezmoiChecks(unittest.TestCase):
             p08_cfg.write_text(
                 json.dumps(
                     {
-                        "schema_version": 1,
-                        "machine": "demo",
+                        "schema_version": 3,
+                        "target": "demo",
+                        "kind": "host",
+                        "host": "demo",
                         "bundles": ["core"],
-                        "sudo": True,
                         "manage_system": True,
                         "source_dir": str(p08_src),
                         "system_policy": {
@@ -1035,7 +1040,18 @@ class ChezmoiChecks(unittest.TestCase):
                 subprocess.check_output(
                     [
                         "chezmoi", "--source", str(ROOT), "--destination", str(home), "--no-tty",
-                        "--override-data", json.dumps({"machine": "desktop", "machines": {"desktop": {"alma": True, "almaAlwaysOn": True}}}),
+                        "--override-data", json.dumps({
+                            "host": "dev-box",
+                            "profile": "",
+                            "hosts": {
+                                "dev-box": {
+                                    "profile": "desktop",
+                                    "trust": "personal",
+                                    "extra_bundles": ["alma"],
+                                    "almaAlwaysOn": True,
+                                }
+                            },
+                        }),
                         "execute-template", "--file", str(rec_tmpl),
                     ],
                     env=env,
@@ -1073,7 +1089,7 @@ class ChezmoiChecks(unittest.TestCase):
             rec_cfg.write_text(json.dumps(cfg))
             run_usvc()
             self.assertFalse((wants / "alma-server.service").is_symlink())
-            cfg.update(machine="dev-host", alma_always_on=True)
+            cfg.update(target="dev-host", host="dev-host", alma_always_on=True)
             rec_cfg.write_text(json.dumps(cfg))
 
             # 1) Run before payload exists: creates wants symlink, records alma-bin=absent, does NOT start.
@@ -1173,6 +1189,10 @@ class ChezmoiChecks(unittest.TestCase):
     @unittest.skipIf(os.environ.get("SKIP_RUST_APP") == "1", "Rust app binary tested in CI app job")
     def test_dual_profile(self):
         _run_script([sys.executable, str(TESTS / "check_dual_profile.py")])
+
+    @unittest.skipIf(os.environ.get("SKIP_RUST_APP") == "1", "Rust app binary tested in CI app job")
+    def test_adoption_trial(self):
+        _run_script([sys.executable, str(TESTS / "check_adoption_trial.py")])
 
     @unittest.skipIf(os.environ.get("SKIP_RUST_APP") == "1", "Rust app binary tested in CI app job")
     def test_hardware_providers(self):

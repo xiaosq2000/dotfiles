@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 pub use landlock::sandbox_backend_ready;
 use landlock::{bwrap_available, enforce_landlock_net_denylist, landlock_abi_version};
-use plan::{Access, build_bwrap_argv, collect_plan, prepare_sandbox_env};
+use plan::{Access, build_bwrap_argv, collect_plan, prepare_sandbox_env, stage_absent_rw_masks};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
@@ -399,6 +399,7 @@ fn launch(args: Args) -> Result<i32> {
         return Ok(0);
     }
     let bin = crate::infra::which("bwrap").context("bwrap not found on PATH")?;
+    stage_absent_rw_masks(&plan)?;
     if !ports.is_empty() || (!plan.access.allow_x11 && landlock_abi_version() >= 6) {
         if bin.metadata().context("cannot stat bwrap")?.mode() & libc::S_ISUID != 0 {
             ensure!(

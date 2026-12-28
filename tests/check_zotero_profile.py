@@ -93,7 +93,7 @@ with tempfile.TemporaryDirectory(prefix="zotero-profile-") as directory:
     (home / "releases").write_text(json.dumps(releases))
     executable(home / ".local/bin/gh", GH)
     cfg = {
-        "machine": "fixture", "schema_version": 1, "bundles": ["desktop"],
+        "schema_version": 3, "target": "fixture", "kind": "host", "host": "fixture", "profile": "", "bundles": ["desktop"],
         "zotero_plugins": dict(PLUGINS),
     }
 

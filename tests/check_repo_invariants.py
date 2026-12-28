@@ -414,6 +414,13 @@ def _is_forbidden_alma_target(rel: str) -> bool:
     )
 
 
+AGE_MAGIC_HEADERS = (
+    b"-----BEGIN AGE ENCRYPTED FILE-----\n",
+    b"-----BEGIN AGE ENCRYPTED FILE-----\r\n",
+    b"age-encryption.org/v1\n",
+)
+
+
 def check_encrypted_files_and_policy(tracked: list[tuple[str, str]], policy: dict) -> None:
     protected_dirs = tuple(policy["repo"]["protected_source_dirs"])
     for _mode, rel in tracked:
@@ -424,6 +431,14 @@ def check_encrypted_files_and_policy(tracked: list[tuple[str, str]], policy: dic
             fail(f"{rel}: protected source directories must stay empty in the public repo")
         if _is_forbidden_alma_target(rel):
             fail(f"{rel}: Alma runtime/operator state must never be tracked in this public repository")
+        # Catch renamed ciphertext files by checking both index and working-tree headers.
+        staged_head = subprocess.check_output(["git", "cat-file", "blob", f":{rel}"], cwd=ROOT)[:64]
+        if staged_head.startswith(AGE_MAGIC_HEADERS):
+            fail(f"{rel}: tracked index blob begins with an age ciphertext header")
+        path = ROOT / rel
+        if path.is_file() and not path.is_symlink():
+            if path.read_bytes()[:64].startswith(AGE_MAGIC_HEADERS):
+                fail(f"{rel}: working-tree file begins with an age ciphertext header")
 
     # Self-check attribute normalization across arbitrary directory/file chezmoi prefixes.
     assert (
@@ -500,10 +515,10 @@ def check_dot_local_scripts(tracked: list[tuple[str, str]]) -> None:
 
 def check_system_invariants(
     tracked: list[tuple[str, str]],
-    machines: dict,
+    profiles: dict,
     bundles: dict,
 ) -> None:
-    valid_roots = set(machines) | set(bundles)
+    valid_roots = set(profiles) | set(bundles)
     shellcheck_bin = shutil.which("shellcheck")
 
     for mode, rel in tracked:
@@ -656,56 +671,24 @@ def check_rust_remote_shell_snippets() -> None:
         fail(f"expected at least 3 REMOTE_*_SH constants in app/src/, found {found}")
 
 
-def check_chezmoidata_invariants(machines: dict, tools: dict, downloads: dict, vpns: dict) -> None:
+def check_chezmoidata_invariants(profiles: dict, tools: dict, downloads: dict, vpns: dict) -> None:
     bundles = tools["bundles"]
+    for retired in ("secrets", "vault"):
+        if retired in bundles:
+            fail(f"tools.toml: legacy trust bundle {retired!r} must be retired in favor of crypto/keyring")
 
-    # Machine schema & semantic invariants.
-    for m_name, spec in machines.items():
+    # Profile schema & semantic invariants.
+    for p_name, spec in profiles.items():
+        for forbidden in ("sudo", "virtual", "trust", "hardware_providers", "alma", "docs", "hostnamePattern"):
+            if forbidden in spec:
+                fail(f"profiles.{p_name}: forbidden field {forbidden!r}")
         for b in spec.get("bundles", []):
             if b not in bundles:
-                fail(f"machines.{m_name}: unknown bundle {b!r}")
-        for v in spec.get("vpns", []):
-            if v not in vpns:
-                fail(f"machines.{m_name}: unknown vpn {v!r}")
-        if "wg" in spec and not isinstance(spec["wg"], bool):
-            fail(f"machines.{m_name}.wg must be a boolean")
-        if "alma" in spec and not isinstance(spec["alma"], bool):
-            fail(f"machines.{m_name}.alma must be a boolean")
-        if spec.get("alma", False) and (not spec.get("manageSystem", False) or spec.get("virtual", False)):
-            fail(
-                f"machines.{m_name}: alma may only be enabled on personal single-user hosts "
-                "with manageSystem=true (shared hosts expose 127.0.0.1:23001 across local UIDs)"
-            )
-        if "herdrMachines" in spec:
-            hm = spec["herdrMachines"]
-            if not isinstance(hm, list) or not all(isinstance(x, str) and x.strip() for x in hm):
-                fail(f"machines.{m_name}.herdrMachines must be a list of non-empty machine names")
-            else:
-                if hm and "dev" not in spec.get("bundles", []):
-                    fail(f"machines.{m_name}.herdrMachines requires the 'dev' bundle on {m_name}")
-                if len(set(hm)) != len(hm):
-                    fail(f"machines.{m_name}.herdrMachines contains duplicate entries: {hm!r}")
-                for peer in hm:
-                    if peer == m_name:
-                        fail(f"machines.{m_name}.herdrMachines must not reference itself ({peer!r})")
-                    elif peer not in machines:
-                        fail(f"machines.{m_name}.herdrMachines references unknown machine {peer!r}")
-                    else:
-                        peer_spec = machines[peer]
-                        if peer_spec.get("virtual", False):
-                            fail(f"machines.{m_name}.herdrMachines must not reference virtual profile {peer!r}")
-                        if "dev" not in peer_spec.get("bundles", []):
-                            fail(f"machines.{m_name}.herdrMachines peer {peer!r} lacks the 'dev' bundle")
-        pixi = spec.get("pixi", {})
-        cache_dir = bool(pixi.get("cacheDir", "").strip())
-        detached = bool(pixi.get("detachedEnvironments", "").strip())
-        if cache_dir != detached:
-            fail(
-                f"machines.{m_name}.pixi: cacheDir and detachedEnvironments must be set together "
-                "or both empty so rattler hardlinks stay on one filesystem"
-            )
-        if spec.get("docs"):
-            fail(f"machines.{m_name}: private documentation belongs in an overlay")
+                fail(f"profiles.{p_name}: unknown bundle {b!r}")
+            if b == "alma":
+                fail(f"profiles.{p_name}: alma bundle is only allowed on concrete personal hosts")
+        if "manageSystem" in spec and not isinstance(spec["manageSystem"], bool):
+            fail(f"profiles.{p_name}.manageSystem must be a boolean")
 
     # Downloads catalog & bundle references.
     dl_catalog = downloads.get("downloads", {})
@@ -896,23 +879,32 @@ def check_public_repo_independence(tracked: list[tuple[str, str]]) -> None:
         elif path.is_file():
             scan(rel, path.read_text(encoding="utf-8", errors="replace"), "working tree")
 
-    data = tomllib.loads((ROOT / ".chezmoidata/machines.toml").read_text())
-    profiles = {
+    if (ROOT / ".chezmoidata/machines.toml").exists():
+        fail(".chezmoidata/machines.toml was replaced by .chezmoidata/profiles.toml")
+    if (ROOT / ".chezmoidata/hosts.toml").exists():
+        fail(".chezmoidata/hosts.toml belongs in a private overlay, never the public repo")
+    for toml_path in sorted((ROOT / ".chezmoidata").glob("*.toml")):
+        doc = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        if "hosts" in doc or "machines" in doc:
+            fail(f"{toml_path.relative_to(ROOT)}: concrete hosts/machines belong in a private overlay")
+    data = tomllib.loads((ROOT / ".chezmoidata/profiles.toml").read_text())
+    expected_profiles = {
         "minimal": ["core"],
-        "server": ["core", "dev"],
-        "desktop": ["core", "dev", "desktop"],
+        "server": ["core", "dev", "agents", "research"],
+        "desktop": ["core", "dev", "agents", "research", "desktop", "cjk"],
         "container": [],
     }
-    machines = data.get("machines", {})
-    if set(data) != {"machines"} or machines.keys() != profiles.keys():
-        fail("machines.toml must contain only the four public profiles")
-    for name, spec in machines.items():
-        if spec.get("bundles") != profiles.get(name) or spec.get("trust", "public") != "public":
-            fail(f"machines.{name}: unexpected public bundles or trust")
-        if spec.get("sudo") != (name in {"desktop", "container"}) or spec.get("manageSystem", False) != (name == "desktop"):
-            fail(f"machines.{name}: unexpected system privileges")
-        if spec.get("virtual") is not True:
-            fail(f"machines.{name}: public profile must set virtual = true")
+    profiles = data.get("profiles", {})
+    if set(data) != {"profiles"} or profiles.keys() != expected_profiles.keys():
+        fail("profiles.toml must contain only the four public profiles")
+    for name, spec in profiles.items():
+        if spec.get("bundles") != expected_profiles.get(name):
+            fail(f"profiles.{name}: unexpected public bundles {spec.get('bundles')!r}")
+        if spec.get("manageSystem", False) != (name == "desktop"):
+            fail(f"profiles.{name}: unexpected manageSystem setting")
+        for forbidden in ("sudo", "virtual", "trust", "hardware_providers", "alma"):
+            if forbidden in spec:
+                fail(f"profiles.{name}: forbidden legacy field {forbidden!r}")
     secrets = tomllib.loads((ROOT / ".chezmoidata/secrets.toml").read_text())
     if secrets.get("secrets", {}).get("ageRecipient") != "":
         fail("public ageRecipient must be empty")
@@ -1040,7 +1032,7 @@ def check_reconcile_route_invariants(mise_catalog: dict) -> None:
 def run_generic_invariants(
     tracked: list[tuple[str, str]],
     policy: dict,
-    machines: dict,
+    profiles: dict,
     tools: dict,
     downloads: dict,
     mise_catalog: dict,
@@ -1055,14 +1047,14 @@ def run_generic_invariants(
     check_reconcile_route_invariants(mise_catalog)
     check_encrypted_files_and_policy(tracked, policy)
     check_config_jail_classification(tracked, policy)
-    check_system_invariants(tracked, machines, tools["bundles"])
+    check_system_invariants(tracked, profiles, tools["bundles"])
     check_rust_module_boundaries()
     check_rust_remote_shell_snippets()
     check_public_repo_independence(tracked)
     check_systemd_unit_compatibility(tracked)
     check_rust_passive_ssh_calls()
     check_dot_local_scripts(tracked)
-    check_chezmoidata_invariants(machines, tools, downloads, vpns)
+    check_chezmoidata_invariants(profiles, tools, downloads, vpns)
     check_skills_and_agent_links()
     check_markdown_links(tracked)
 
@@ -1070,13 +1062,13 @@ def run_generic_invariants(
 def main() -> int:
     tracked = tracked_files_with_modes()
     policy = effective_policy(ROOT)
-    machines = tomllib.loads((ROOT / ".chezmoidata/machines.toml").read_text(encoding="utf-8"))["machines"]
+    profiles = tomllib.loads((ROOT / ".chezmoidata/profiles.toml").read_text(encoding="utf-8"))["profiles"]
     tools = tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text(encoding="utf-8"))
     downloads = tomllib.loads((ROOT / ".chezmoidata/downloads.toml").read_text(encoding="utf-8"))
     mise_catalog = tomllib.loads((ROOT / ".chezmoidata/mise.toml").read_text(encoding="utf-8")).get("mise", {})
     vpns = tomllib.loads((ROOT / ".chezmoidata/vpns.toml").read_text(encoding="utf-8")).get("vpns", {})
 
-    run_generic_invariants(tracked, policy, machines, tools, downloads, mise_catalog, vpns)
+    run_generic_invariants(tracked, policy, profiles, tools, downloads, mise_catalog, vpns)
 
     if ERRORS:
         for err in ERRORS:

@@ -7,7 +7,6 @@ unexposed_config_dirs = []
 
 [policy.secrets]
 age_identity = ".config/chezmoi/key.txt"
-safe_chezmoi_files = ["chezmoi.toml", "chezmoistate.boltdb"]
 ssh_public_names = ["config", "known_hosts", "authorized_keys"]
 ssh_public_dirs = ["config.d"]
 masked_dirs = [

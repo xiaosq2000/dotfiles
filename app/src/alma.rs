@@ -1,5 +1,5 @@
 use crate::infra::{
-    home_dir, current_machine, which,
+    current_machine, deployed_local_target, home_dir, which,
     xdg_state_home,
 };
 use crate::process::{run_capture_timeout, run_capture_timeout_env};
@@ -229,7 +229,12 @@ pub fn role_name(always_on: bool) -> &'static str {
 
 fn current_machine_and_alma() -> (String, Option<bool>) {
     let (machine, spec) = current_machine();
-    (machine, spec.filter(|m| m.alma).map(|m| m.alma_always_on))
+    (machine, spec.filter(|m| m.alma()).map(|m| m.alma_always_on))
+}
+
+fn local_machine_and_alma() -> (String, Option<bool>) {
+    let (machine, spec) = deployed_local_target();
+    (machine, spec.filter(|m| m.alma()).map(|m| m.alma_always_on))
 }
 
 fn check_linger() -> Option<String> {
@@ -1747,12 +1752,13 @@ pub fn cmd_alma(action: Option<AlmaAction>) -> Result<i32> {
     let u = Ui::stdout();
     let uerr = Ui::stderr();
     let sep = u.sep();
-    let (machine, role) = current_machine_and_alma();
-    let alma_flag = role.is_some();
+    let (inspect_machine, inspect_role) = current_machine_and_alma();
+    let (machine, local_role) = local_machine_and_alma();
+    let alma_flag = local_role.is_some();
 
     match action.unwrap_or(AlmaAction::Status { json: false }) {
         AlmaAction::Status { json } => {
-            let report = collect_alma(&machine, role, true);
+            let report = collect_alma(&inspect_machine, inspect_role, true);
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(0);
@@ -1874,6 +1880,10 @@ pub fn cmd_alma(action: Option<AlmaAction>) -> Result<i32> {
         }
         AlmaAction::Relay { url, clear } => {
             let paths = AlmaPaths::from_env();
+            if (clear || url.is_some()) && !alma_flag {
+                uerr.print_err_stderr("alma is not enabled on this host profile", None);
+                return Ok(1);
+            }
             if clear {
                 remove_file_if_present(&paths.relay_url_file)?;
                 remove_file_if_present(&paths.legacy_relay_url_file)?;

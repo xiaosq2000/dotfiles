@@ -1,15 +1,41 @@
 {{- /* Deployed context, not a dump of chezmoi's environment or secret values. */ -}}
-{{- $m := index .machines .machine -}}
-{{- $spec := pick $m "trust" "description" "bundles" "hardware_providers" "sudo" "manageSystem" "pixi" "docs"
-    "extra_packages" "exclude_packages" "extra_mise" "exclude_mise" "extra_downloads" "exclude_downloads" -}}
+{{- $h := includeTemplate "effective-host" . | fromJson -}}
+{{- $profilesOut := dict -}}
+{{- $profilesGen := dict -}}
+{{- range $pname, $p := (get . "profiles" | default dict) -}}
+{{-   $_ := set $profilesOut $pname (pick $p "description" "bundles" "manageSystem") -}}
+{{-   $_ := set $profilesGen $pname (dict
+        "bundles" (get $p "bundles" | default list)
+        "manageSystem" (and (hasKey $p "manageSystem") (eq (index $p "manageSystem") true))
+      ) -}}
+{{- end -}}
+{{- $hostsOut := dict -}}
+{{- if eq $h.kind "host" -}}
+{{-   $raw := index (get . "hosts" | default dict) $h.host -}}
+{{-   $spec := pick $raw "profile" "trust" "description" "bundles" "extra_bundles" "exclude_bundles" "manageSystem" "almaAlwaysOn" "pixi" "docs"
+        "extra_packages" "exclude_packages" "extra_mise" "exclude_mise" "extra_downloads" "exclude_downloads" -}}
+{{-   $_ := set $hostsOut $h.host $spec -}}
+{{- end -}}
+{{- $generation := dict
+      "bundles" $h.bundles
+      "host" $h.host
+      "manageSystem" $h.manageSystem
+      "profile" (ternary "" $h.profile (eq $h.kind "host"))
+      "profiles" $profilesGen
+      "trust" $h.trust
+    | toJson | sha256sum -}}
 {{- $local := pick (get . "local" | default dict) "extra_packages" "exclude_packages" "extra_mise" "exclude_mise" "extra_downloads" "exclude_downloads" -}}
 {{- $context := dict
-    "schema_version" 1
+    "schema_version" 2
+    "generation" $generation
     "source_dir" .chezmoi.sourceDir
     "working_tree" .chezmoi.workingTree
-    "machine" .machine
+    "host" $h.host
+    "profile" (ternary "" $h.profile (eq $h.kind "host"))
     "theme" .theme
-    "machines" (dict .machine $spec)
+    "effective_pixi" (includeTemplate "effective-pixi" . | fromJson)
+    "profiles" $profilesOut
+    "hosts" $hostsOut
     "themes" (get . "themes" | default dict)
     "schemes" (get . "schemes" | default dict)
     "bundles" (get . "bundles" | default dict)

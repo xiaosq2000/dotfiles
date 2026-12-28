@@ -82,8 +82,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             app.snapshot
                 .data
                 .as_ref()
-                .and_then(|d| d.machines.get(*name))
-                .is_none_or(|m| !m.is_virtual)
+                .is_some_and(|d| d.hosts.contains_key(*name))
         })
         .count();
     let virtual_count = app.machine_names.len().saturating_sub(physical_count);
@@ -116,18 +115,18 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     .snapshot
                     .data
                     .as_ref()
-                    .and_then(|d| d.machines.get(name));
-                let is_virtual = spec.is_some_and(|m| m.is_virtual);
+                    .and_then(|d| d.resolve_target(name).ok());
+                let is_virtual = spec.as_ref().is_some_and(|m| m.is_profile);
                 if !is_virtual && !emitted_physical {
                     items.push(layout.group_header("Managed Hosts", false));
                     emitted_physical = true;
                 } else if is_virtual && !emitted_virtual {
-                    items.push(layout.group_header("Virtual Profiles", emitted_physical));
+                    items.push(layout.group_header("Profiles", emitted_physical));
                     emitted_virtual = true;
                 }
 
                 let is_cur = name == current;
-                let bundle_count = spec.map(|m| m.bundles.len()).unwrap_or(0);
+                let bundle_count = spec.as_ref().map(|m| m.bundles.len()).unwrap_or(0);
                 let mut status = match app.machine_docs.get(name) {
                     Some(MachineDocAvailability::Available(pages)) => {
                         vec![Span::styled(format!("{} docs", pages.len()), p.vcs)]
@@ -202,9 +201,12 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 .snapshot
                 .data
                 .as_ref()
-                .and_then(|d| d.machines.get(&host_name))
-                .cloned();
-            let t = format!("Machine · {host_name}");
+                .and_then(|d| d.resolve_target(&host_name).ok());
+            let t = if s.as_ref().is_some_and(|m| m.is_profile) {
+                format!("Profile · {host_name}")
+            } else {
+                format!("Host · {host_name}")
+            };
             (host_name, s, t)
         }
         MachineListEntry::SharedNetwork => (
@@ -225,13 +227,13 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             )));
         }
         let mut meta: Vec<String> = Vec::new();
-        meta.push(if s.sudo {
-            "sudo".to_string()
+        meta.push(if s.manage_system {
+            "manage /".to_string()
         } else {
-            "rootless".to_string()
+            "~ only".to_string()
         });
-        if s.manage_system {
-            meta.push("manage /".to_string());
+        if !s.is_profile {
+            meta.push(format!("{:?}", s.trust).to_ascii_lowercase());
         }
         adapters::machine_tags(s, &mut meta);
         if !s.herdr_machines.is_empty() {
@@ -312,19 +314,28 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                         )));
                     }
                 }
-                if let Some(ref s) = spec
-                    && (!s.pixi.cache_dir.is_empty() || !s.pixi.detached_environments.is_empty())
+                let eff_pixi = if current == name {
+                    app.snapshot
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.effective_pixi.as_ref())
+                        .or_else(|| spec.as_ref().map(|s| &s.pixi))
+                } else {
+                    spec.as_ref().map(|s| &s.pixi)
+                };
+                if let Some(pixi) = eff_pixi
+                    && (!pixi.cache_dir.is_empty() || !pixi.detached_environments.is_empty())
                 {
                     doc_lines.push(Line::raw(""));
                     doc_lines.push(section_heading("Pixi Relocations (RW in agent-jail)", p));
-                    if !s.pixi.cache_dir.is_empty() {
-                        doc_lines.push(kv("cacheDir", &s.pixi.cache_dir, p));
+                    if !pixi.cache_dir.is_empty() {
+                        doc_lines.push(kv("cacheDir", &pixi.cache_dir, p));
                     }
-                    if !s.pixi.detached_environments.is_empty() {
-                        doc_lines.push(kv("detachedEnvs", &s.pixi.detached_environments, p));
+                    if !pixi.detached_environments.is_empty() {
+                        doc_lines.push(kv("detachedEnvs", &pixi.detached_environments, p));
                     }
-                    if !s.pixi.repodata_dir.is_empty() {
-                        doc_lines.push(kv("repodataDir", &s.pixi.repodata_dir, p));
+                    if !pixi.repodata_dir.is_empty() {
+                        doc_lines.push(kv("repodataDir", &pixi.repodata_dir, p));
                     }
                 }
                 doc_lines.push(Line::raw(""));
@@ -343,18 +354,28 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         other => {
             let mut lines: Vec<Line<'static>> = Vec::new();
             if let Some(ref s) = spec {
-                lines.push(kv("Machine", &name, p));
+                lines.push(kv("Target", &name, p));
                 lines.push(kv(
                     "Kind",
-                    if s.is_virtual {
-                        "generic / virtual profile"
+                    if s.is_profile {
+                        "public profile"
                     } else {
-                        "physical / managed host"
+                        "managed host"
                     },
                     p,
                 ));
+                if let Some(ref prof) = s.profile
+                    && !s.is_profile
+                {
+                    lines.push(kv("Profile", prof, p));
+                }
+                lines.push(kv("Trust", &format!("{:?}", s.trust).to_ascii_lowercase(), p));
                 lines.push(kv("Role", &s.description, p));
-                lines.push(kv("Sudo", if s.sudo { "yes" } else { "no (rootless)" }, p));
+                lines.push(kv(
+                    "System (/)",
+                    if s.manage_system { "managed" } else { "~ only" },
+                    p,
+                ));
                 push_rows(&mut lines, &adapters::machine_rows(s), app, p);
                 if !s.herdr_machines.is_empty() {
                     lines.push(kv("Herdr Peers", &s.herdr_machines.join(" · "), p));
@@ -372,17 +393,26 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     },
                     Style::default().fg(p.vcs),
                 )));
-                if !s.pixi.cache_dir.is_empty() || !s.pixi.detached_environments.is_empty() {
+                let eff_pixi = if current == name {
+                    app.snapshot
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.effective_pixi.as_ref())
+                        .unwrap_or(&s.pixi)
+                } else {
+                    &s.pixi
+                };
+                if !eff_pixi.cache_dir.is_empty() || !eff_pixi.detached_environments.is_empty() {
                     lines.push(Line::raw(""));
                     lines.push(section_heading("Pixi Relocations (RW in agent-jail)", p));
-                    if !s.pixi.cache_dir.is_empty() {
-                        lines.push(kv("cacheDir", &s.pixi.cache_dir, p));
+                    if !eff_pixi.cache_dir.is_empty() {
+                        lines.push(kv("cacheDir", &eff_pixi.cache_dir, p));
                     }
-                    if !s.pixi.detached_environments.is_empty() {
-                        lines.push(kv("detachedEnvs", &s.pixi.detached_environments, p));
+                    if !eff_pixi.detached_environments.is_empty() {
+                        lines.push(kv("detachedEnvs", &eff_pixi.detached_environments, p));
                     }
-                    if !s.pixi.repodata_dir.is_empty() {
-                        lines.push(kv("repodataDir", &s.pixi.repodata_dir, p));
+                    if !eff_pixi.repodata_dir.is_empty() {
+                        lines.push(kv("repodataDir", &eff_pixi.repodata_dir, p));
                     }
                 }
             }

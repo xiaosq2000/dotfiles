@@ -1,8 +1,14 @@
-machine = "sample"
+host = "sample"
 
-[machines.sample]
+[profiles.base]
+description = "Sample base profile"
 bundles = ["sample"]
-alma = true
+manageSystem = true
+
+[hosts.sample]
+profile = "base"
+trust = "personal"
+extra_bundles = ["alma"]
 extra_packages = ["git", "sqlite"]
 exclude_packages = ["zsh"]
 extra_mise = ["herdr", "uv"]
@@ -15,6 +21,9 @@ packages = ["git", "mise", "zsh"]
 mise = ["chezmoi", "dotfiles", "ripgrep"]
 downloads = ["newsreader"]
 system_packages = ["libsecret-tools"]
+
+[bundles.alma]
+downloads = ["alma-server"]
 
 [local]
 extra_packages = ["curl", "zsh"]

@@ -481,17 +481,15 @@ impl App {
         self.toolchain_rows = rows;
         self.clamp_tools_idx();
 
-        // Physical machines, virtual profiles, then shared network docs.
+        // Concrete hosts, public profiles, then shared network docs.
         let prev_entry = self.machine_entries.get(self.machine_idx).cloned();
         let mut machines = Vec::new();
         if let Some(data) = &self.snapshot.data {
-            for (name, spec) in &data.machines {
-                if !spec.is_virtual {
-                    machines.push(name.clone());
-                }
+            for name in data.hosts.keys() {
+                machines.push(name.clone());
             }
-            for (name, spec) in &data.machines {
-                if spec.is_virtual {
+            for name in data.profiles.keys() {
+                if !data.hosts.contains_key(name) {
                     machines.push(name.clone());
                 }
             }
@@ -502,7 +500,7 @@ impl App {
             .map(MachineListEntry::Host)
             .collect();
         let has_declared_docs = self.snapshot.data.as_ref().is_some_and(|data| {
-            data.machines
+            data.hosts
                 .values()
                 .any(|spec| !spec.docs.trim().is_empty())
         });

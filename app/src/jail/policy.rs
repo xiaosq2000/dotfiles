@@ -22,7 +22,6 @@ pub fn default_policy() -> PolicyFile {
     PolicyFile {
         secrets: PolicySecrets {
             age_identity: ".config/chezmoi/key.txt".into(),
-            safe_chezmoi_files: strings(&["chezmoi.toml", "chezmoistate.boltdb"]),
             ssh_public_names: strings(&[
                 "config",
                 "known_hosts",
@@ -187,9 +186,12 @@ fn validate_path(raw: &str, absolute: bool) -> Result<()> {
     Ok(())
 }
 
-const HOST_EXEC_PATHS: [&str; 4] = [
+const HOST_EXEC_PATHS: [&str; 7] = [
     ".config/dotfiles/hooks",
     ".config/dotfiles/shell.d",
+    ".config/systemd",
+    ".config/autostart",
+    ".config/environment.d",
     ".zshrc.local",
     ".bashrc.local",
 ];
@@ -239,9 +241,6 @@ fn merge_policy(bytes: &[u8]) -> Result<PolicyFile> {
     if raw["secrets"].get("age_identity").is_none() {
         secrets.age_identity = defaults.secrets.age_identity;
     }
-    if raw["secrets"].get("safe_chezmoi_files").is_none() {
-        secrets.safe_chezmoi_files = defaults.secrets.safe_chezmoi_files;
-    }
     if secrets.ssh_public_names.is_empty() {
         secrets.ssh_public_names = defaults.secrets.ssh_public_names;
     }
@@ -272,7 +271,6 @@ fn merge_policy(bytes: &[u8]) -> Result<PolicyFile> {
     }
     for path in [&secrets.age_identity, &jail.gh_agent_dir]
         .into_iter()
-        .chain(&secrets.safe_chezmoi_files)
         .chain(&secrets.ssh_public_names)
         .chain(&secrets.ssh_public_dirs)
         .chain(&secrets.masked_dirs)

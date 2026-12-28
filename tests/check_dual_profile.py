@@ -33,7 +33,7 @@ CLEAN_SOURCE_FILES = (
     ".chezmoiignore",
     ".chezmoiscripts/run_onchange_before_00-masked-dirs.sh.tmpl",
     ".chezmoiscripts/run_onchange_after_10-reconcile.sh.tmpl",
-    ".chezmoitemplates/effective-trust",
+    ".chezmoitemplates/effective-host",
     ".chezmoitemplates/effective-pixi",
     ".chezmoitemplates/software-selection",
     ".chezmoitemplates/theme-targets",
@@ -499,7 +499,7 @@ def _run_clean_sample(rust_app: str, real_chezmoi: str, archive: Path) -> None:
             + [
                 "init",
                 "--promptString",
-                "machine=lab-server",
+                "profile=lab-server",
                 "--promptString",
                 "theme=rose-pine",
                 "--promptDefaults",
@@ -510,7 +510,7 @@ def _run_clean_sample(rust_app: str, real_chezmoi: str, archive: Path) -> None:
         cfg_file = home / ".config/chezmoi/chezmoi.toml"
         cfg_data = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
         assert "encryption" not in cfg_data and "age" not in cfg_data, cfg_data
-        assert cfg_data["data"]["machine"] == "lab-server", cfg_data
+        assert cfg_data["data"]["profile"] == "lab-server", cfg_data
         assert cfg_data["data"]["theme"] == "rose-pine", cfg_data
 
         # 2. Seed an existing conflicting user file and verify dry-run previews leave it untouched.
@@ -564,7 +564,7 @@ def _run_clean_sample(rust_app: str, real_chezmoi: str, archive: Path) -> None:
 
         rec_state = json.loads((home / ".local/state/dotfiles/reconcile-state.json").read_text(encoding="utf-8"))
         assert rec_state["domains"]["system"]["status"] == "skipped", rec_state["domains"]["system"]
-        assert "rootless" in rec_state["domains"]["system"]["summary"], rec_state["domains"]["system"]
+        assert "manageSystem=false" in rec_state["domains"]["system"]["summary"], rec_state["domains"]["system"]
         for dom_name, dom in rec_state["domains"].items():
             if dom_name == "system":
                 continue
@@ -584,8 +584,8 @@ def _run_clean_sample(rust_app: str, real_chezmoi: str, archive: Path) -> None:
         assert doc["checks"]["system"]["skipped"] is True, doc["checks"]["system"]
         fleet = home / ".config/dotfiles/fleet.json"
         assert fleet.stat().st_mode & 0o777 == 0o600
-        assert json.loads(fleet.read_text())["machine"] == "lab-server"
-        assert doc["checks"]["system"]["skip_reason"] == "rootless host", doc["checks"]["system"]
+        assert json.loads(fleet.read_text())["profile"] == "lab-server"
+        assert doc["checks"]["system"]["skip_reason"] == "personal ~ only (manageSystem=false)", doc["checks"]["system"]
         assert doc["checks"]["agents"]["agent_tools_selected"] is False, doc["checks"]["agents"]
         assert doc["checks"]["agents"]["status"] == "ok", doc["checks"]["agents"]
         assert doc["checks"].get("herdr") is None, doc["checks"].get("herdr")
@@ -719,7 +719,7 @@ def _run_public(rust_app: str, real_chezmoi: str, archive: Path) -> None:
         _git_init_repo(source, env)
         _run(base + ["init", "--promptDefaults"], env=env, cwd=home)
         cfg = tomllib.loads((home / ".config/chezmoi/chezmoi.toml").read_text())
-        assert cfg["data"]["machine"] == "minimal" and "age" not in cfg
+        assert cfg["data"]["profile"] == "minimal" and "age" not in cfg
         sync = [rust_app, "sync", "--no-externals"]
         _run(sync, env=env, cwd=home)
         config = home / ".config/dotfiles"
@@ -777,20 +777,19 @@ test_root_prefix = "{home.parent}/root"
 ageRecipient = "{recipients['shared']}"
 [secrets.personal]
 ageRecipient = "{recipients['personal']}"
-[machines.lab-desktop]
-bundles = ["core", "secrets", "vault", "dev", "desktop", "peripherals"]
+[hosts.lab-desktop]
+profile = "desktop"
+extra_bundles = ["crypto", "keyring", "peripherals"]
 trust = "personal"
-sudo = true
-manageSystem = true
 [bundles.peripherals]
 hardware_providers = ["keymap"]
 """
-    (data / "profile.toml").write_text(overlay)
+    (data / "hosts.toml").write_text(overlay)
     for layer, name in (
         ("bundles/desktop", "90-dotfiles-network"),
         ("bundles/peripherals", "91-demo"),
-        ("machines/lab-desktop", "91-demo"),
-        ("machines/lab-desktop", "92-demo"),
+        ("hosts/lab-desktop", "91-demo"),
+        ("hosts/lab-desktop", "92-demo"),
     ):
         path = private / "system" / layer / "etc/sysctl.d" / f"{name}.conf"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -815,11 +814,13 @@ def _run_private(rust_app: str, real_chezmoi: str, archive: Path) -> None:
         )
         _git_init_repo(source, env)
         overlay = _private_source(home, env, real_chezmoi)
-        baseline_machines = tomllib.loads((source / ".chezmoidata/machines.toml").read_text())["machines"]
-        baseline_machines.update(overlay["machines"])
+        baseline_profiles = tomllib.loads((source / ".chezmoidata/profiles.toml").read_text())["profiles"]
         baseline_tools = tomllib.loads((source / ".chezmoidata/tools.toml").read_text())
         baseline_tools["bundles"].update(overlay["bundles"])
-        expected_bundles = baseline_machines["lab-desktop"]["bundles"]
+        expected_bundles = [
+            *baseline_profiles["desktop"]["bundles"],
+            *overlay["hosts"]["lab-desktop"]["extra_bundles"],
+        ]
         expected_mise = sorted({tid for b in expected_bundles for tid in baseline_tools["bundles"][b].get("mise", [])})
 
         _run(
@@ -827,7 +828,7 @@ def _run_private(rust_app: str, real_chezmoi: str, archive: Path) -> None:
             + [
                 "init",
                 "--promptString",
-                "machine=lab-desktop",
+                "host=lab-desktop",
                 "--promptString",
                 "theme=rose-pine",
                 "--promptDefaults",
@@ -863,9 +864,9 @@ def _run_private(rust_app: str, real_chezmoi: str, archive: Path) -> None:
         assert doc["checks"].get("herdr") is not None, "herdr doctor check must stay active on lab-desktop"
         assert doc["checks"]["secrets"]["policy_json_valid"] is True, doc["checks"]["secrets"]
         config = home / ".config/dotfiles"
-        assert set(json.loads((config / "context.json").read_text())["machines"]) == {"lab-desktop"}
+        assert set(json.loads((config / "context.json").read_text())["hosts"]) == {"lab-desktop"}
         assert (config / "fleet.json").stat().st_mode & 0o777 == 0o600
-        assert json.loads((config / "fleet.json").read_text())["machines"] == baseline_machines
+        assert json.loads((config / "fleet.json").read_text())["hosts"] == overlay["hosts"]
         assert doc["checks"]["system"]["skipped"] is False, doc["checks"]["system"]
         # Five desktop files and two distinct private paths, not four extra files.
         assert doc["checks"]["system"]["managed_files"] == 7, doc["checks"]["system"]

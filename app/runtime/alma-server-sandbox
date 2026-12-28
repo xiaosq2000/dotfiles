@@ -108,7 +108,6 @@ HOME_RO_ALLOWLIST = (
 DEFAULT_POLICY = {
     "secrets": {
         "age_identity": ".config/chezmoi/key.txt",
-        "safe_chezmoi_files": ["chezmoi.toml", "chezmoistate.boltdb"],
         "ssh_public_names": [
             "config",
             "known_hosts",

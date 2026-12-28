@@ -1,5 +1,5 @@
 //! Shared paths, tool lookup and chezmoi data access. No domain probes.
-use crate::model::{ChezmoiData, MachineSpec, VpnProfileSpec, WireguardDefaults};
+use crate::model::{ChezmoiData, HostSpec, ProfileSpec, ResolvedTarget, VpnProfileSpec, WireguardDefaults};
 use crate::process::run_probe;
 use anyhow::{Context as _, Result, ensure};
 use std::collections::BTreeMap;
@@ -246,11 +246,20 @@ pub fn find_tool(home: &Path, name: &str) -> Option<String> {
     which(name).map(|p| p.to_string_lossy().into_owned())
 }
 
+pub fn in_agent_jail() -> bool {
+    env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1")
+}
+
 pub fn load_chezmoi_data() -> Result<ChezmoiData, String> {
     load_data_with(&[])
 }
 
 pub fn load_data_with(flags: &[&str]) -> Result<ChezmoiData, String> {
+    if in_agent_jail() {
+        return Err(
+            "live chezmoi data is disabled inside agent-jail; use deployed context.json".to_string(),
+        );
+    }
     if which("chezmoi").is_none() {
         return Err("chezmoi not found on PATH".to_string());
     }
@@ -297,22 +306,144 @@ pub fn read_config_file(path: &Path, forbidden_mode: u32) -> Result<Option<Vec<u
 #[derive(serde::Deserialize)]
 struct Fleet {
     schema_version: u32,
-    machine: String,
-    machines: BTreeMap<String, MachineSpec>,
+    #[serde(default)]
+    generation: String,
+    #[serde(default)]
+    host: String,
+    #[serde(default)]
+    profile: String,
+    #[serde(default)]
+    profiles: BTreeMap<String, ProfileSpec>,
+    #[serde(default)]
+    hosts: BTreeMap<String, HostSpec>,
+    #[serde(default)]
     vpns: BTreeMap<String, VpnProfileSpec>,
+    #[serde(default)]
     wireguard: WireguardDefaults,
 }
 
-fn read_fleet(path: &Path, machine: &str) -> Option<Fleet> {
+#[derive(serde::Serialize)]
+struct ProfileGeneration<'a> {
+    bundles: &'a [String],
+    #[serde(rename = "manageSystem")]
+    manage_system: bool,
+}
+
+#[derive(serde::Serialize)]
+struct ContextGenerationPayload<'a> {
+    bundles: &'a [String],
+    host: &'a str,
+    #[serde(rename = "manageSystem")]
+    manage_system: bool,
+    profile: &'a str,
+    profiles: BTreeMap<&'a str, ProfileGeneration<'a>>,
+    trust: crate::model::Trust,
+}
+
+/// Canonical SHA-256 projection of deployed security/target metadata, matching
+/// `context.json.tmpl` and `private_fleet.json.tmpl`.
+pub fn canonical_generation(data: &ChezmoiData) -> Option<String> {
+    let target = data.active_target().ok()?;
+    let profiles = data
+        .profiles
+        .iter()
+        .map(|(k, p)| {
+            (
+                k.as_str(),
+                ProfileGeneration {
+                    bundles: &p.bundles,
+                    manage_system: p.manage_system,
+                },
+            )
+        })
+        .collect();
+    let payload = ContextGenerationPayload {
+        bundles: &target.bundles,
+        host: if target.is_profile {
+            ""
+        } else {
+            target.name.as_str()
+        },
+        manage_system: target.manage_system,
+        profile: if target.is_profile {
+            target.name.as_str()
+        } else {
+            ""
+        },
+        profiles,
+        trust: target.trust,
+    };
+    let raw = serde_json::to_vec(&payload).ok()?;
+    // Match Go's `encoding/json.Marshal` (`toJson`) HTML-safe escaping of `<`, `>`, `&`.
+    let mut bytes = Vec::with_capacity(raw.len());
+    for &b in &raw {
+        match b {
+            b'<' => bytes.extend_from_slice(b"\\u003c"),
+            b'>' => bytes.extend_from_slice(b"\\u003e"),
+            b'&' => bytes.extend_from_slice(b"\\u0026"),
+            _ => bytes.push(b),
+        }
+    }
+    Some(sha256_hex(&bytes))
+}
+
+fn profiles_security_match(
+    auth: &BTreeMap<String, ProfileSpec>,
+    fleet: &BTreeMap<String, ProfileSpec>,
+) -> bool {
+    auth.len() == fleet.len()
+        && auth.iter().all(|(k, a)| {
+            fleet.get(k).is_some_and(|b| {
+                a.bundles == b.bundles && a.manage_system == b.manage_system
+            })
+        })
+}
+
+fn active_host_security_match(auth: &HostSpec, fleet: &HostSpec) -> bool {
+    auth.profile == fleet.profile
+        && auth.trust == fleet.trust
+        && auth.bundles == fleet.bundles
+        && auth.extra_bundles == fleet.extra_bundles
+        && auth.exclude_bundles == fleet.exclude_bundles
+        && auth.manage_system == fleet.manage_system
+}
+
+fn read_fleet(path: &Path, ctx: &Context) -> Option<Fleet> {
     let bytes = read_config_file(path, 0o077).ok()??;
     let fleet: Fleet = serde_json::from_slice(&bytes).ok()?;
-    (fleet.schema_version == 1 && fleet.machine == machine && fleet.machines.contains_key(machine))
-        .then_some(fleet)
+    if fleet.schema_version != 2 {
+        return None;
+    }
+    let expected = canonical_generation(&ctx.data)?;
+    if ctx.generation.is_empty() || ctx.generation != expected || fleet.generation != expected {
+        return None;
+    }
+    if !profiles_security_match(&ctx.data.profiles, &fleet.profiles) {
+        return None;
+    }
+    let active_host = ctx.data.host.as_str();
+    let active_profile = ctx.data.profile.as_str();
+    let matches_target = if !active_host.is_empty() {
+        fleet.host == active_host
+            && ctx
+                .data
+                .hosts
+                .get(active_host)
+                .zip(fleet.hosts.get(active_host))
+                .is_some_and(|(auth, fl)| active_host_security_match(auth, fl))
+    } else {
+        fleet.host.is_empty()
+            && fleet.profile == active_profile
+            && fleet.profiles.contains_key(active_profile)
+    };
+    matches_target.then_some(fleet)
 }
 
 #[derive(serde::Deserialize)]
 struct Context {
     schema_version: u32,
+    #[serde(default)]
+    generation: String,
     source_dir: String,
     working_tree: String,
     #[serde(flatten)]
@@ -320,11 +451,15 @@ struct Context {
 }
 
 fn read_context(path: &Path) -> Option<Context> {
-    let ctx: Context = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-    (ctx.schema_version == 1
+    let bytes = read_config_file(path, 0o022).ok()??;
+    let ctx: Context = serde_json::from_slice(&bytes).ok()?;
+    let gen_ok = ctx.generation.is_empty()
+        || canonical_generation(&ctx.data).is_some_and(|g| g == ctx.generation);
+    (ctx.schema_version == 2
         && !ctx.source_dir.is_empty()
         && !ctx.working_tree.is_empty()
-        && ctx.data.machines.contains_key(&ctx.data.machine))
+        && gen_ok
+        && ctx.data.active_target().is_ok())
     .then_some(ctx)
 }
 
@@ -351,54 +486,121 @@ pub fn project_themes(home: &Path, data: &mut ChezmoiData) {
     }
 }
 
+/// Strict deployed-only reader for local mutation authorization and local hardware execution.
+/// Never falls back to live `chezmoi data` when `context.json` is missing, malformed, or unsafe.
+pub fn deployed_context_strict(home: &Path) -> Option<(String, ChezmoiData)> {
+    let dir = xdg_config_home(home).join("dotfiles");
+    let in_jail = in_agent_jail();
+    let mut ctx = read_context(&dir.join("context.json"))?;
+    if !in_jail && let Some(fleet) = read_fleet(&dir.join("fleet.json"), &ctx) {
+        // Retain authoritative profiles and active-host security fields from context.json.
+        // Only merge explicitly permitted fleet enrichment fields (sibling hosts, vpns,
+        // wireguard defaults, and active-host network metadata).
+        let active_host = ctx.data.host.clone();
+        let mut merged_hosts = fleet.hosts;
+        if !active_host.is_empty()
+            && let Some(mut auth_host) = ctx.data.hosts.get(&active_host).cloned()
+        {
+            if let Some(fleet_host) = merged_hosts.get(&active_host) {
+                auth_host.vpns = fleet_host.vpns.clone();
+                auth_host.wg = fleet_host.wg;
+                auth_host.tunnels = fleet_host.tunnels.clone();
+                auth_host.network_order = fleet_host.network_order;
+                auth_host.network_tier = fleet_host.network_tier.clone();
+                auth_host.herdr_machines = fleet_host.herdr_machines.clone();
+            }
+            merged_hosts.insert(active_host, auth_host);
+        }
+        ctx.data.hosts = merged_hosts;
+        ctx.data.vpns = fleet.vpns;
+        ctx.data.wireguard = fleet.wireguard;
+    }
+    project_themes(home, &mut ctx.data);
+    Some((ctx.source_dir, ctx.data))
+}
+
 // Only readers of the deployed configuration use the cache. Doctor, sync and
 // source editing commands must see undeployed changes via chezmoi data.
 pub fn deployed_context(home: &Path) -> (Option<String>, ChezmoiData) {
-    let dir = xdg_config_home(home).join("dotfiles");
-    let in_jail = env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1");
-    let (source, mut data) = if let Some(mut ctx) = read_context(&dir.join("context.json")) {
-        if !in_jail && let Some(fleet) = read_fleet(&dir.join("fleet.json"), &ctx.data.machine) {
-            ctx.data.machines = fleet.machines;
-            ctx.data.vpns = fleet.vpns;
-            ctx.data.wireguard = fleet.wireguard;
-        }
-        (Some(ctx.source_dir), ctx.data)
-    } else if in_jail {
-        (None, ChezmoiData::default())
-    } else {
-        let source = xdg_data_home(home).join("chezmoi");
-        (
-            source.is_dir().then(|| source.display().to_string()),
-            load_chezmoi_data().unwrap_or_default(),
-        )
-    };
+    if let Some((source, data)) = deployed_context_strict(home) {
+        return (Some(source), data);
+    }
+    if in_agent_jail() {
+        return (None, ChezmoiData::default());
+    }
+    let source = xdg_data_home(home).join("chezmoi");
+    let mut data = load_chezmoi_data().unwrap_or_default();
     project_themes(home, &mut data);
-    (source, data)
+    (source.is_dir().then(|| source.display().to_string()), data)
 }
 
-/// Return the active machine name from `data`, honoring a non-empty `DOTFILES_MACHINE` override.
+/// Return the deployed local active target without consulting `DOTFILES_HOST` or live `chezmoi data`.
+/// Use this for all local privilege/mutation authorization and physical host audits.
+pub fn deployed_local_target() -> (String, Option<ResolvedTarget>) {
+    let Some((_, data)) = deployed_context_strict(&home_dir()) else {
+        return (String::new(), None);
+    };
+    let name = data.active_target_name().to_string();
+    let spec = data.active_target().ok();
+    (name, spec)
+}
+
+/// Return the active target name from `data`, honoring a non-empty `DOTFILES_HOST` override
+/// for read-only inspection and peer provisioning previews.
 pub fn active_machine_name(data: &ChezmoiData) -> String {
-    active_machine_name_with_override(data, env::var("DOTFILES_MACHINE").ok().as_deref())
+    active_machine_name_with_override(data, env::var("DOTFILES_HOST").ok().as_deref())
 }
 
-/// Pure helper for resolving the active machine name without mutating process env.
+/// Pure helper for resolving the active target name without mutating process env.
 pub fn active_machine_name_with_override(
     data: &ChezmoiData,
-    machine_override: Option<&str>,
+    target_override: Option<&str>,
 ) -> String {
-    machine_override
+    target_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(data.machine.as_str())
+        .unwrap_or_else(|| data.active_target_name())
         .to_string()
 }
 
-/// Honor the explicit host override used by service commands and provisioning.
-pub fn current_machine() -> (String, Option<MachineSpec>) {
-    let (_, mut data) = deployed_context(&home_dir());
-    let machine = active_machine_name(&data);
-    let spec = data.machines.remove(&machine);
-    (machine, spec)
+/// Honor the explicit `DOTFILES_HOST` override for read-only inspection and provisioning.
+pub fn current_machine() -> (String, Option<ResolvedTarget>) {
+    let (_, data) = deployed_context(&home_dir());
+    let name = active_machine_name(&data);
+    let spec = data.resolve_target(&name).ok();
+    (name, spec)
+}
+
+/// Fail closed when an existing chezmoi.toml still contains only the legacy M6 `machine` key.
+pub fn ensure_migrated_chezmoi_config(home: &Path) -> Result<()> {
+    #[derive(serde::Deserialize, Default)]
+    struct ConfigData {
+        #[serde(default)]
+        machine: String,
+        #[serde(default)]
+        host: String,
+        #[serde(default)]
+        profile: String,
+    }
+    #[derive(serde::Deserialize, Default)]
+    struct ConfigFile {
+        #[serde(default)]
+        data: ConfigData,
+    }
+
+    let cfg_path = xdg_config_home(home).join("chezmoi/chezmoi.toml");
+    let Some(bytes) = read_config_file(&cfg_path, 0o022)? else {
+        return Ok(());
+    };
+    let text = String::from_utf8(bytes).context("invalid UTF-8 in chezmoi.toml")?;
+    let parsed: ConfigFile = basic_toml::from_str(&text).context("invalid TOML in chezmoi.toml")?;
+    let legacy = parsed.data.machine.trim();
+    let has_new = !parsed.data.host.trim().is_empty() || !parsed.data.profile.trim().is_empty();
+    ensure!(
+        legacy.is_empty() || has_new,
+        "legacy M6 config (machine={legacy:?}) requires M7 migration: run `chezmoi init --promptString host=<name>` (or `--promptString profile=<name>`) && chezmoi apply"
+    );
+    Ok(())
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -508,17 +710,138 @@ mod tests {
         let path = env::temp_dir().join(format!("context-{}.json", std::process::id()));
         assert!(read_context(&path).is_none());
         let mut value = serde_json::json!({
-            "schema_version": 1, "machine":"dev", "theme":"light",
-            "source_dir":"/src", "working_tree":"/tree",
-            "machines":{"dev":{"bundles":["core"]}}
+            "schema_version": 2, "host": "dev", "profile": "", "theme": "light",
+            "source_dir": "/src", "working_tree": "/tree",
+            "hosts": {"dev": {"bundles": ["core"]}}
         });
         fs::write(&path, value.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(read_context(&path).is_none(), "group-writable context.json must be rejected");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         let ctx = read_context(&path).unwrap();
-        assert_eq!(ctx.data.machines["dev"].bundles, ["core"]);
+        assert_eq!(ctx.data.active_target().unwrap().bundles, ["core"]);
         assert_eq!(ctx.data.theme, "light");
-        value["schema_version"] = 2.into();
+        value["schema_version"] = 1.into();
         fs::write(&path, value.to_string()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(read_context(&path).is_none());
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn fleet_cannot_escalate_profile_bundles_or_accept_empty_generation() {
+        let base = env::temp_dir().join(format!("fleet-auth-{}", std::process::id()));
+        let cfg = base.join(".config/dotfiles");
+        fs::create_dir_all(&cfg).unwrap();
+        let ctx_data: ChezmoiData = serde_json::from_value(serde_json::json!({
+            "host": "box",
+            "profile": "",
+            "profiles": {
+                "server": {"description": "Server", "bundles": ["core"], "manageSystem": false}
+            },
+            "hosts": {
+                "box": {"profile": "server", "trust": "shared"}
+            },
+            "bundles": {
+                "core": {},
+                "peripherals": {"hardware_providers": ["keymap"]}
+            }
+        }))
+        .unwrap();
+        let expected_gen = canonical_generation(&ctx_data).unwrap();
+        let write_pair = |ctx_gen: &str, fleet_gen: &str, fleet_profiles: serde_json::Value| {
+            let ctx_json = serde_json::json!({
+                "schema_version": 2,
+                "generation": ctx_gen,
+                "source_dir": "/src",
+                "working_tree": "/tree",
+                "host": "box",
+                "profile": "",
+                "profiles": {
+                    "server": {"description": "Server", "bundles": ["core"], "manageSystem": false}
+                },
+                "hosts": {
+                    "box": {"profile": "server", "trust": "shared"}
+                },
+                "bundles": {
+                    "core": {},
+                    "peripherals": {"hardware_providers": ["keymap"]}
+                }
+            });
+            let fleet_json = serde_json::json!({
+                "schema_version": 2,
+                "generation": fleet_gen,
+                "host": "box",
+                "profile": "",
+                "profiles": fleet_profiles,
+                "hosts": {
+                    "box": {"profile": "server", "trust": "shared", "vpns": ["campus"], "wg": true}
+                },
+                "vpns": {"campus": {"provider": "ivanti-nc", "portal": "https://vpn.example.edu"}},
+                "wireguard": {}
+            });
+            fs::write(cfg.join("context.json"), ctx_json.to_string()).unwrap();
+            fs::set_permissions(cfg.join("context.json"), fs::Permissions::from_mode(0o644)).unwrap();
+            fs::write(cfg.join("fleet.json"), fleet_json.to_string()).unwrap();
+            fs::set_permissions(cfg.join("fleet.json"), fs::Permissions::from_mode(0o600)).unwrap();
+        };
+
+        // 1. Valid canonical generation + matching profiles merges vpns/wg cleanly.
+        write_pair(
+            &expected_gen,
+            &expected_gen,
+            serde_json::json!({"server": {"description": "Server", "bundles": ["core"], "manageSystem": false}}),
+        );
+        let ctx_ok = read_context(&cfg.join("context.json")).unwrap();
+        assert!(read_fleet(&cfg.join("fleet.json"), &ctx_ok).is_some());
+
+        // 2. Tampering fleet.profiles.server.bundles while preserving generation is rejected.
+        write_pair(
+            &expected_gen,
+            &expected_gen,
+            serde_json::json!({"server": {"description": "Server", "bundles": ["core", "peripherals"], "manageSystem": false}}),
+        );
+        let ctx_tamper = read_context(&cfg.join("context.json")).unwrap();
+        assert!(
+            read_fleet(&cfg.join("fleet.json"), &ctx_tamper).is_none(),
+            "tampered fleet.profiles must be rejected"
+        );
+
+        // 3. Two missing/empty generations must NOT be accepted.
+        write_pair(
+            "",
+            "",
+            serde_json::json!({"server": {"description": "Server", "bundles": ["core"], "manageSystem": false}}),
+        );
+        let ctx_empty_gen = read_context(&cfg.join("context.json")).unwrap();
+        assert!(
+            read_fleet(&cfg.join("fleet.json"), &ctx_empty_gen).is_none(),
+            "empty generation pair must be rejected"
+        );
+
+        // 4. Forged generation string in context.json itself is rejected.
+        write_pair(
+            &"0".repeat(64),
+            &"0".repeat(64),
+            serde_json::json!({"server": {"description": "Server", "bundles": ["core"], "manageSystem": false}}),
+        );
+        assert!(
+            read_context(&cfg.join("context.json")).is_none(),
+            "forged context generation must be rejected"
+        );
+
+        // 5. Go encoding/json HTML escaping (`&` -> `\u0026`) matches canonical_generation().
+        let rd_data: ChezmoiData = serde_json::from_value(serde_json::json!({
+            "host": "",
+            "profile": "R&D",
+            "profiles": {"R&D": {"description": "Research & Dev", "bundles": ["core"]}},
+            "hosts": {},
+            "bundles": {"core": {}}
+        }))
+        .unwrap();
+        let go_escaped = br#"{"bundles":["core"],"host":"","manageSystem":false,"profile":"R\u0026D","profiles":{"R\u0026D":{"bundles":["core"],"manageSystem":false}},"trust":"public"}"#;
+        assert_eq!(canonical_generation(&rd_data).as_deref(), Some(sha256_hex(go_escaped).as_str()));
+
+        fs::remove_dir_all(base).unwrap();
     }
 }

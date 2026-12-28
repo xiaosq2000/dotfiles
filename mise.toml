@@ -92,6 +92,17 @@ HOME="$tmp_home" \
     cargo test --locked --manifest-path app/Cargo.toml dual_profile_tui
 """
 
+[tasks."adopt-trial"]
+description = "Run offline disposable Bubblewrap/isolated-HOME onboarding trial for public profiles"
+run = """
+set -eu
+if [ "${DOTFILES_USE_EXTERNAL_APP_BIN:-0}" != "1" ] || [ -z "${DOTFILES_APP_BIN:-}" ]; then
+    cargo build --locked --manifest-path app/Cargo.toml
+    export DOTFILES_APP_BIN="${CARGO_TARGET_DIR:-$PWD/app/target}/debug/dotfiles"
+fi
+python3 tests/check_adoption_trial.py
+"""
+
 [tasks.check]
 description = "Run all pre-commit hooks and the full offline repository test suite"
 run = """

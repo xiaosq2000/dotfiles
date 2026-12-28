@@ -1,5 +1,5 @@
-{{- $m := index .machines .machine -}}
-{{- $spec := dict "agents" .agents "bundles" $m.bundles "claude_profile" (get . "claude_profile" | default (get $m "claude_profile")) | toJson -}}
+{{- $h := includeTemplate "effective-host" . | fromJson -}}
+{{- $spec := dict "agents" .agents "bundles" $h.bundles "claude_profile" (get . "claude_profile" | default $h.claude_profile) | toJson -}}
 #!/bin/sh
 # Thin shim delegating ~/.claude/settings.json reconciliation to agent-reconcile.py.
 if ! command -v python3 >/dev/null 2>&1; then

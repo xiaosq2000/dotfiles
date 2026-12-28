@@ -15,7 +15,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use crate::infra::{active_machine_name, deployed_context, find_tool, home_dir, is_executable, load_chezmoi_data,
+use crate::infra::{deployed_context, find_tool, home_dir, is_executable, load_chezmoi_data,
     sha256_hex, which, xdg_config_home, xdg_data_home, xdg_state_home};
 
 pub fn find_nested_chezmoidata(source_root: &Path) -> Vec<String> {
@@ -134,8 +134,14 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
     if let Some(data) = data && let Err(err) = data.secrets.validate() {
         issues.push(err.to_string());
     }
-    let trust = data.and_then(|d| d.machines.get(&d.machine)).and_then(|m| {
-        m.effective_trust().map_err(|err| issues.push(err.to_string())).ok()
+    let trust = data.and_then(|d| {
+        if d.active_target_name().is_empty() {
+            return None;
+        }
+        d.active_target()
+            .map(|t| t.trust)
+            .map_err(|err| issues.push(err.to_string()))
+            .ok()
     });
     let personal = data.and_then(|d| d.secrets.personal.as_ref()).map_or(".config/chezmoi/personal.key", |k| k.identity());
     for (path, required) in BTreeSet::from([
@@ -206,7 +212,7 @@ fn check_toolchain(home: &Path, data: Option<&ChezmoiData>) -> ToolchainCheck {
             p.is_file().then(|| p.to_string_lossy().into_owned())
         });
 
-    let selection = data.map(|d| d.effective_selection(&active_machine_name(d))).unwrap_or_default();
+    let selection = data.map(|d| d.effective_selection(d.active_target_name())).unwrap_or_default();
     let needs_pixi = !selection.packages.is_empty();
     let selected_mise: Vec<_> = selection.mise.into_iter().collect();
 
@@ -469,12 +475,12 @@ fn check_pi_shadow_bins(home: &Path) -> Vec<String> {
 
 fn has_selected_coding_agents(bundles: &[String], data: Option<&ChezmoiData>) -> bool {
     const AGENT_IDS: &[&str] = &["agy", "codex", "claude-code", "claude", "pi"];
-    let has_dev = || bundles.iter().any(|b| b == "dev");
+    let has_agents = || bundles.iter().any(|b| b == "agents");
     let Some(d) = data else {
-        return has_dev();
+        return has_agents();
     };
-    let selected = d.effective_selection(&active_machine_name(d));
-    (d.bundles.is_empty() && has_dev())
+    let selected = d.effective_selection(d.active_target_name());
+    (d.bundles.is_empty() && has_agents())
         || AGENT_IDS
             .iter()
             .any(|&id| selected.mise.contains(id) || selected.downloads.contains(id))
@@ -628,7 +634,7 @@ fn check_agents(home: &Path, bundles: &[String], data: Option<&ChezmoiData>) -> 
 
 fn load_fetch_items(home: &Path, data: Option<&ChezmoiData>) -> Vec<FetchItemStatus> {
     let selected_ids = data
-        .map(|d| d.effective_selection(&active_machine_name(d)).downloads)
+        .map(|d| d.effective_selection(d.active_target_name()).downloads)
         .unwrap_or_default();
     let opt_root = home.join(".local/opt/dotfiles");
     let font_root = home.join(".local/share/fonts/dotfiles");
@@ -898,20 +904,28 @@ fn walk_system_root(root: &Path, cur: &Path, out: &mut BTreeMap<String, (PathBuf
 
 fn system_sources(chezmoi: &ChezmoiCheck, private: Option<&Path>) -> std::io::Result<BTreeMap<String, (PathBuf, u32)>> {
     use std::io::Error;
-    let machine = chezmoi.machine.as_ref().ok_or_else(|| Error::other("missing machine"))?;
+    let target = chezmoi.machine.as_ref().ok_or_else(|| Error::other("missing target"))?;
+    let is_profile = chezmoi.kind.as_deref() == Some("profile");
     let public = Path::new(chezmoi.source_path.as_ref().ok_or_else(|| Error::other("missing source"))?).join("system");
-    let mut roots: Vec<_> = chezmoi.bundles.iter().filter(|b| *b != machine).map(|b| public.join(b)).collect();
-    roots.push(public.join(machine));
+    let mut roots: Vec<_> = if is_profile {
+        chezmoi.bundles.iter().map(|b| public.join(b)).collect()
+    } else {
+        let mut r: Vec<_> = chezmoi.bundles.iter().filter(|b| *b != target).map(|b| public.join(b)).collect();
+        r.push(public.join(target));
+        r
+    };
     for base in std::iter::once(public.as_path()).chain(private) {
         if !base.symlink_metadata()?.is_dir() { return Err(Error::other("invalid system directory")); }
         for entry in base.read_dir()? { entry?; }
     }
     if let Some(root) = private {
-        if root.join("bundles").is_symlink() || root.join("machines").is_symlink() {
+        if root.join("bundles").is_symlink() || root.join("hosts").is_symlink() {
             return Err(Error::other("symlinked private system directory"));
         }
         roots.extend(chezmoi.bundles.iter().map(|b| root.join("bundles").join(b)));
-        roots.push(root.join("machines").join(machine));
+        if !is_profile {
+            roots.push(root.join("hosts").join(target));
+        }
     }
     let mut merged = BTreeMap::new();
     for root in roots {
@@ -1115,18 +1129,28 @@ pub fn check_reconcile_with_xdg(
                 } else {
                     dom.summary.as_str()
                 };
-                issues.push(format!("{name}: {detail}{hint_suffix}"));
+                let display_name = domain_display_name(name);
+                issues.push(format!("{display_name}: {detail}{hint_suffix}"));
             }
         }
     }
 
     let has_desktop = bundles.iter().any(|b| b == "desktop");
-    let has_dev = bundles.iter().any(|b| b == "dev");
+    let has_agents = has_selected_coding_agents(bundles, data);
+    let has_zotero_mcp = data.map_or(has_desktop, |d| {
+        if d.bundles.is_empty() {
+            has_desktop
+        } else {
+            d.effective_selection(d.active_target_name())
+                .mise
+                .contains("zotero-mcp-server")
+        }
+    });
 
     // Physical audit 1: packaged zotero-cli SKILL.md byte parity.
     let mut zotero_skill_stale = false;
-    if has_desktop
-        && has_dev
+    if has_zotero_mcp
+        && has_agents
         && let Some(pkg_skill) = find_zotero_cli_packaged_skill(home, xdg_data)
     {
         let installed_skill = home.join(".agents/skills/zotero-cli/SKILL.md");
@@ -1145,7 +1169,9 @@ pub fn check_reconcile_with_xdg(
 
     // Physical audit 2: live alma-server.service cgroup /proc/<pid>/exe vs current release.
     let mut alma_running_stale = false;
-    let alma_enabled_host = data.is_some_and(|d| d.machines.get(&active_machine_name(d)).is_some_and(|m| m.alma));
+    let alma_enabled_host = data.is_some_and(|d| {
+        d.active_target().is_ok_and(|m| m.alma())
+    });
     if alma_enabled_host && let Some(msg) = check_alma_running_stale(home) {
         alma_running_stale = true;
         issues.push(msg);
@@ -1154,7 +1180,7 @@ pub fn check_reconcile_with_xdg(
     // Physical audit 3: generalized ~/.local/opt/dotfiles/bin/* shadowing selected mise tools.
     let mut selected_mise_bins = BTreeSet::new();
     if let Some(d) = data {
-        for id in d.effective_selection(&active_machine_name(d)).mise {
+        for id in d.effective_selection(d.active_target_name()).mise {
             let bin_name = d.mise.get(&id).and_then(|s| s.bin.as_deref()).unwrap_or(&id);
             selected_mise_bins.insert(bin_name.to_string());
         }
@@ -1229,8 +1255,8 @@ fn check_system_with_root(
         status: status.into(), skipped: true, skip_reason: Some(reason.into()),
         manifest_path: manifest_path.clone(), ..Default::default()
     };
-    if !chezmoi.sudo || !chezmoi.manage_system {
-        return skip("ok", if !chezmoi.sudo { "rootless host" } else { "personal ~ only (manageSystem=false)" });
+    if !chezmoi.manage_system {
+        return skip("ok", "personal ~ only (manageSystem=false)");
     }
     let current = match fs::read_to_string(&manifest_path) {
         Ok(text) => text,
@@ -1249,6 +1275,12 @@ fn check_system_with_root(
         return frozen();
     }
     let root = repo.join("system");
+    if private && root.join("machines").symlink_metadata().is_ok() {
+        return skip(
+            "error",
+            "legacy private system/machines/ detected; rename to system/hosts/",
+        );
+    }
     let merged = match system_sources(chezmoi, private.then_some(root.as_path())) {
         Ok(files) => files,
         Err(_) if private => return frozen(),
@@ -1324,7 +1356,7 @@ fn check_system_with_root(
     }
 
     let selected_system_packages: Vec<_> = data
-        .map(|d| d.effective_selection(&active_machine_name(d)).system_packages.into_iter().collect())
+        .map(|d| d.effective_selection(d.active_target_name()).system_packages.into_iter().collect())
         .unwrap_or_default();
 
     let mut missing_packages = Vec::new();
@@ -1428,21 +1460,18 @@ fn check_system_with_root(
 }
 
 pub fn inspect_system_plan(data: &ChezmoiData, flags: &[&str], offline: bool) -> Result<SystemCheck, String> {
-    let m_info = data.machines.get(&data.machine);
-    let bundles = m_info.map(|m| m.bundles.clone()).unwrap_or_default();
-    let sudo = m_info.map(|m| m.sudo).unwrap_or(false);
-    let manage_system = m_info.map(|m| m.manage_system).unwrap_or(false);
+    let target = data.active_target().map_err(|e| e.to_string())?;
     let (src_rc, src_out, _) = run_probe("chezmoi", &[flags, &["source-path"]].concat());
     if src_rc != 0 || src_out.is_empty() { return Err("cannot resolve public source".into()); }
     let chezmoi = ChezmoiCheck {
         status: "ok".to_string(),
         detail: None,
-        machine: Some(data.machine.clone()),
+        machine: Some(target.name.clone()),
+        kind: Some(target.kind().to_string()),
         description: None,
         theme: None,
-        bundles,
-        sudo,
-        manage_system,
+        bundles: target.bundles,
+        manage_system: target.manage_system,
         source_path: Some(src_out),
         drifted_count: 0,
         drifted: Vec::new(),
@@ -1453,26 +1482,29 @@ pub fn inspect_system_plan(data: &ChezmoiData, flags: &[&str], offline: bool) ->
 
 fn load_fast_chezmoi_bootstrap(home: &Path) -> (ChezmoiCheck, Option<ChezmoiData>) {
     let (source_path, data) = deployed_context(home);
-    let machine = data.machine.clone();
+    let target = data.active_target().ok();
+    let target_name = target
+        .as_ref()
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| data.active_target_name().to_string());
     let theme = data.theme.clone();
-    let m_info = data.machines.get(&machine);
-    let bundles = m_info.map(|m| m.bundles.clone()).unwrap_or_default();
-    let description = m_info.map(|m| m.description.clone()).unwrap_or_default();
-    let sudo = m_info.map(|m| m.sudo).unwrap_or(false);
-    let manage_system = m_info.map(|m| m.manage_system).unwrap_or(false);
+    let bundles = target.as_ref().map(|m| m.bundles.clone()).unwrap_or_default();
+    let description = target.as_ref().map(|m| m.description.clone()).unwrap_or_default();
+    let manage_system = target.as_ref().is_some_and(|m| m.manage_system);
+    let kind = target.as_ref().map(|m| m.kind().to_string());
 
-    let has_any = !machine.is_empty()
+    let has_any = !target_name.is_empty()
         || !theme.is_empty()
-        || !data.machines.is_empty()
+        || data.has_targets()
         || !data.bundles.is_empty();
     let check = ChezmoiCheck {
         status: "loading".to_string(),
         detail: None,
-        machine: (!machine.is_empty()).then_some(machine),
+        machine: (!target_name.is_empty()).then_some(target_name),
+        kind,
         description: (!description.is_empty()).then_some(description),
         theme: (!theme.is_empty()).then_some(theme),
         bundles,
-        sudo,
         manage_system,
         source_path,
         drifted_count: 0,
@@ -1535,7 +1567,7 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
     };
     let system = SystemCheck {
         status: "loading".to_string(),
-        skipped: !chezmoi.sudo || !chezmoi.manage_system,
+        skipped: !chezmoi.manage_system,
         skip_reason: None,
         managed_files: 0,
         drifted_files: Vec::new(),
@@ -1600,10 +1632,10 @@ fn finish_chezmoi_check(
                 status: "error".to_string(),
                 detail: Some(detail),
                 machine: None,
+                kind: None,
                 description: None,
                 theme: None,
                 bundles: Vec::new(),
-                sudo: false,
                 manage_system: false,
                 source_path: None,
                 drifted_count: 0,
@@ -1613,11 +1645,17 @@ fn finish_chezmoi_check(
             None,
         ),
         Ok(data) => {
-            let m_info = data.machines.get(&data.machine);
-            let bundles = m_info.map(|m| m.bundles.clone()).unwrap_or_default();
-            let description = m_info.map(|m| m.description.clone()).unwrap_or_default();
-            let sudo = m_info.map(|m| m.sudo).unwrap_or(false);
-            let manage_system = m_info.map(|m| m.manage_system).unwrap_or(false);
+            let target_res = data.active_target();
+            let target_err = target_res.as_ref().err().map(ToString::to_string);
+            let target = target_res.ok();
+            let target_name = target
+                .as_ref()
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| data.active_target_name().to_string());
+            let bundles = target.as_ref().map(|m| m.bundles.clone()).unwrap_or_default();
+            let description = target.as_ref().map(|m| m.description.clone()).unwrap_or_default();
+            let manage_system = target.as_ref().is_some_and(|m| m.manage_system);
+            let kind = target.as_ref().map(|m| m.kind().to_string());
 
             let (src_rc, src_out, _) = src_out_res;
             let source_path = (src_rc == 0 && !src_out.is_empty()).then_some(src_out);
@@ -1637,7 +1675,9 @@ fn finish_chezmoi_check(
                 Vec::new()
             };
             let drifted_count = drifted.len();
-            let (status, detail) = if !nested_chezmoidata.is_empty() {
+            let (status, detail) = if let Some(err) = target_err {
+                ("error".to_string(), Some(err))
+            } else if !nested_chezmoidata.is_empty() {
                 (
                     "error".to_string(),
                     Some(format!(
@@ -1654,11 +1694,12 @@ fn finish_chezmoi_check(
             let check = ChezmoiCheck {
                 status,
                 detail,
-                machine: Some(if data.machine.is_empty() {
+                machine: Some(if target_name.is_empty() {
                     "unknown".to_string()
                 } else {
-                    data.machine.clone()
+                    target_name
                 }),
+                kind,
                 description: Some(description),
                 theme: Some(if data.theme.is_empty() {
                     "unknown".to_string()
@@ -1666,7 +1707,6 @@ fn finish_chezmoi_check(
                     data.theme.clone()
                 }),
                 bundles,
-                sudo,
                 manage_system,
                 source_path,
                 drifted_count,
@@ -1681,33 +1721,48 @@ fn finish_chezmoi_check(
 fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
     let home = home_dir();
 
-    // Phase 1: run independent chezmoi queries and shell/git probe concurrently.
-    let (data_res, src_res, st_res, shell_git) = thread::scope(|scope| {
-        let h_data = scope.spawn(load_chezmoi_data);
-        let h_src = scope.spawn(|| {
-            if which("chezmoi").is_some() {
-                run_probe("chezmoi", &["source-path"])
-            } else {
-                (127, String::new(), String::new())
-            }
-        });
-        let h_st = scope.spawn(|| {
-            if which("chezmoi").is_some() {
-                run_probe("chezmoi", &["status", "--exclude", "externals"])
-            } else {
-                (127, String::new(), String::new())
-            }
-        });
-        let h_sg = scope.spawn(|| check_shell_and_git(&home));
-        (
-            h_data
-                .join()
-                .unwrap_or_else(|_| Err("chezmoi data thread panicked".to_string())),
-            h_src.join().unwrap_or((127, String::new(), String::new())),
-            h_st.join().unwrap_or((127, String::new(), String::new())),
-            h_sg.join().unwrap_or_else(|_| check_shell_and_git(&home)),
-        )
-    });
+    // Inside agent-jail, never invoke live chezmoi commands; read sanitized deployed context.json.
+    let (data_res, src_res, st_res, shell_git) = if crate::infra::in_agent_jail() {
+        let (src, data) = deployed_context(&home);
+        let data_res = if data.has_targets() {
+            Ok(data)
+        } else {
+            Err("sanitized context.json unavailable inside agent-jail".to_string())
+        };
+        let src_res = match src {
+            Some(p) => (0, p, String::new()),
+            None => (1, String::new(), String::new()),
+        };
+        (data_res, src_res, (0, String::new(), String::new()), check_shell_and_git(&home))
+    } else {
+        // Phase 1: run independent chezmoi queries and shell/git probe concurrently.
+        thread::scope(|scope| {
+            let h_data = scope.spawn(load_chezmoi_data);
+            let h_src = scope.spawn(|| {
+                if which("chezmoi").is_some() {
+                    run_probe("chezmoi", &["source-path"])
+                } else {
+                    (127, String::new(), String::new())
+                }
+            });
+            let h_st = scope.spawn(|| {
+                if which("chezmoi").is_some() {
+                    run_probe("chezmoi", &["status", "--exclude", "externals"])
+                } else {
+                    (127, String::new(), String::new())
+                }
+            });
+            let h_sg = scope.spawn(|| check_shell_and_git(&home));
+            (
+                h_data
+                    .join()
+                    .unwrap_or_else(|_| Err("chezmoi data thread panicked".to_string())),
+                h_src.join().unwrap_or((127, String::new(), String::new())),
+                h_st.join().unwrap_or((127, String::new(), String::new())),
+                h_sg.join().unwrap_or_else(|_| check_shell_and_git(&home)),
+            )
+        })
+    };
 
     let (mut chezmoi, mut data) = finish_chezmoi_check(data_res, src_res, st_res);
     if let Some(data) = &mut data {
@@ -1723,11 +1778,11 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         .as_ref()
         .map(|d| {
             let (v, w) = d
-                .machines
-                .get(&d.machine)
-                .map(|m| (m.vpns.clone(), m.wg))
+                .active_target()
+                .ok()
+                .map(|m| (m.vpns, m.wg))
                 .unwrap_or_default();
-            (d.machine.clone(), v, w)
+            (d.active_target_name().to_string(), v, w)
         })
         .unwrap_or_default();
 
@@ -1771,7 +1826,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
             let h_wg = scope.spawn(move || {
                 crate::wg::check_wg_doctor(machine_ref, wg_enabled, vpns_ref, true)
             });
-            let host_data = crate::host::deployed_host_data(home_ref);
+            let host_data = crate::host::deployed_local_host_data(home_ref);
             let (sec_pol, tc, fetch) = h_sec_tc.join().expect("secrets/toolchain thread");
             let rec = h_reconcile.join().expect("reconcile thread");
             let ag = h_agents.join().expect("agents thread");
@@ -1792,7 +1847,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
             )
         } else {
             let h_host = scope.spawn(move || {
-                let host_data = crate::host::deployed_host_data(home_ref);
+                let host_data = crate::host::deployed_local_host_data(home_ref);
                 crate::host::collect_report_with_data(host_data.as_ref())
             });
             let h_net = scope.spawn(move || {
@@ -2048,11 +2103,10 @@ fn collect_setup_detail_lines(rec: &ReconcileCheck) -> Vec<SetupDetailLine> {
         _ => "dim",
     };
     for issue in &rec.issues {
-        if summary
-            .rendered_keys
-            .iter()
-            .any(|k| issue.starts_with(&format!("{k}: ")))
-        {
+        if summary.rendered_keys.iter().any(|k| {
+            issue.starts_with(&format!("{k}: "))
+                || issue.starts_with(&format!("{}: ", domain_display_name(k)))
+        }) {
             continue;
         }
         out.push(SetupDetailLine {
@@ -2439,8 +2493,8 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
 mod tests {
     use super::{find_nested_chezmoidata, load_fetch_items, warning_footer_hint};
     use crate::model::{
-        AgentsCheck, ChezmoiCheck, ChezmoiData, DoctorChecks, MachineSpec, ReconcileCheck,
-        SecretsCheck, ShellGitCheck, SystemCheck, ToolchainCheck, WgDoctorCheck,
+        AgentsCheck, ChezmoiCheck, ChezmoiData, DoctorChecks, ReconcileCheck,
+        SecretsCheck, ShellGitCheck, SystemCheck, ToolchainCheck, Trust, WgDoctorCheck,
     };
     use std::collections::BTreeMap;
     use std::fs;
@@ -2451,10 +2505,10 @@ mod tests {
                 status: "ok".to_string(),
                 detail: None,
                 machine: Some("host-b".to_string()),
+                kind: Some("host".to_string()),
                 description: None,
                 theme: Some("rose-pine-moon".to_string()),
                 bundles: vec![],
-                sudo: true,
                 manage_system: true,
                 source_path: None,
                 drifted_count: 0,
@@ -2876,21 +2930,30 @@ mod tests {
     #[test]
     fn load_fetch_items_selects_alma_server_on_alma_enabled_hosts() {
         let mut data = ChezmoiData {
-            machine: "host-a".to_string(),
+            host: "host-a".to_string(),
             ..ChezmoiData::default()
         };
-        data.machines.insert(
-            "host-a".to_string(),
-            MachineSpec {
-                alma: true,
-                ..MachineSpec::default()
+        data.bundles.insert(
+            "alma".to_string(),
+            crate::model::BundleSpec {
+                downloads: vec!["alma-server".to_string()],
+                ..Default::default()
             },
         );
-        data.machines.insert(
+        data.hosts.insert(
+            "host-a".to_string(),
+            crate::model::HostSpec {
+                bundles: Some(vec!["alma".to_string()]),
+                trust: Some(Trust::Personal),
+                manage_system: Some(true),
+                ..Default::default()
+            },
+        );
+        data.hosts.insert(
             "edge-node".to_string(),
-            MachineSpec {
-                alma: false,
-                ..MachineSpec::default()
+            crate::model::HostSpec {
+                bundles: Some(vec![]),
+                ..Default::default()
             },
         );
         data.downloads.insert(
@@ -2908,7 +2971,7 @@ mod tests {
             .expect("alma-server fetch item");
         assert!(alma_ws.selected);
 
-        data.machine = "edge-node".to_string();
+        data.host = "edge-node".to_string();
         let edge_node_items = load_fetch_items(&tmp, Some(&data));
         let alma_edge_node = edge_node_items
             .iter()
@@ -3171,10 +3234,10 @@ mod tests {
             status: "ok".to_string(),
             detail: None,
             machine: Some("host-b".to_string()),
+            kind: Some("host".to_string()),
             description: None,
             theme: None,
             bundles: vec!["core".to_string(), "host-b".to_string()],
-            sudo: true,
             manage_system: true,
             source_path: Some(src_root.to_string_lossy().into_owned()),
             drifted_count: 0,
@@ -3190,7 +3253,7 @@ mod tests {
 
         let private = fake_root.join("private/system");
         let plan = || super::check_system_with_root(&chezmoi, Some(&data), Some(&fake_root), false);
-        for path in ["bundles/core", "bundles/host-b", "machines/host-b"] {
+        for path in ["bundles/core", "bundles/host-b", "hosts/host-b"] {
             let file = private.join(path).join(real_rel);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(&file, path).unwrap();
@@ -3200,6 +3263,15 @@ mod tests {
         let manifest = super::format_expected_manifest_with_digests(&["/etc/modprobe.d/nvidia-pm.conf".into()], None, None, true);
         fs::write(&manifest_path, manifest).unwrap();
         assert!(!plan().skipped);
+        // P0-2: legacy private system/machines/ directory must fail closed with zero prune planning.
+        fs::create_dir_all(private.join("machines/host-b/etc")).unwrap();
+        let legacy_res = plan();
+        assert!(legacy_res.skipped && legacy_res.status == "error" && legacy_res.prune_files.is_empty());
+        assert!(
+            legacy_res.skip_reason.as_deref().is_some_and(|r| r.contains("system/machines/")),
+            "{legacy_res:?}"
+        );
+        fs::remove_dir_all(private.join("machines")).unwrap();
         let assert_frozen = || {
             let res = plan();
             assert!(res.skipped && !res.has_pending_changes() && res.prune_files.is_empty());
@@ -3300,10 +3372,10 @@ mod tests {
             status: "ok".to_string(),
             detail: None,
             machine: Some("host-b".to_string()),
+            kind: Some("host".to_string()),
             description: None,
             theme: None,
             bundles: vec!["core".to_string(), "host-b".to_string()],
-            sudo: true,
             manage_system: true,
             source_path: Some(src_root.to_string_lossy().into_owned()),
             drifted_count: 0,
@@ -3429,15 +3501,22 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
 
-        // Build minimal ChezmoiData selecting dev + desktop and mise tool `agy`.
+        // Build minimal ChezmoiData selecting agents + desktop and mise tool `agy`.
         let mut data = ChezmoiData {
-            machine: "host-a".to_string(),
+            host: "host-a".to_string(),
             ..Default::default()
         };
         data.bundles.insert(
-            "dev".to_string(),
+            "agents".to_string(),
             BundleSpec {
                 mise: vec!["agy".to_string()],
+                ..Default::default()
+            },
+        );
+        data.bundles.insert(
+            "desktop".to_string(),
+            BundleSpec {
+                mise: vec!["zotero-mcp-server".to_string()],
                 ..Default::default()
             },
         );
@@ -3450,9 +3529,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        let bundles = vec!["dev".to_string(), "desktop".to_string()];
-        data.machines.insert(data.machine.clone(), MachineSpec {
-            bundles: bundles.clone(),
+        let bundles = vec!["agents".to_string(), "desktop".to_string()];
+        data.hosts.insert(data.host.clone(), crate::model::HostSpec {
+            bundles: Some(bundles.clone()),
             ..Default::default()
         });
         let xdg_state = base.join(".local/state");
@@ -3560,7 +3639,11 @@ mod tests {
 
     #[test]
     fn has_selected_coding_agents_checks_bundle_contents() {
-        let mut clean = ChezmoiData::default();
+        let mut clean = ChezmoiData {
+            host: "demo".to_string(),
+            ..Default::default()
+        };
+        clean.bundles.insert("core".to_string(), crate::model::BundleSpec::default());
         clean.bundles.insert(
             "dev".to_string(),
             crate::model::BundleSpec {
@@ -3569,8 +3652,9 @@ mod tests {
             },
         );
         let dev = vec!["core".to_string(), "dev".to_string()];
-        clean.machines.insert(clean.machine.clone(), MachineSpec {
-            bundles: dev.clone(),
+        let agents = vec!["core".to_string(), "agents".to_string()];
+        clean.hosts.insert(clean.host.clone(), crate::model::HostSpec {
+            bundles: Some(dev.clone()),
             ..Default::default()
         });
         assert!(!super::has_selected_coding_agents(&dev, Some(&clean)));
@@ -3582,9 +3666,9 @@ mod tests {
         clean.local.extra_downloads.insert("claude".into());
         assert!(super::has_selected_coding_agents(&dev, Some(&clean)));
 
-        // Without bundle metadata, preserve legacy fallback to `"dev"`.
-        assert!(super::has_selected_coding_agents(&dev, None));
-        assert!(super::has_selected_coding_agents(&dev, Some(&ChezmoiData::default())));
+        // Without bundle metadata, fall back to `"agents"` bundle.
+        assert!(super::has_selected_coding_agents(&agents, None));
+        assert!(super::has_selected_coding_agents(&agents, Some(&ChezmoiData::default())));
         clean.bundles.clear();
         assert!(super::has_selected_coding_agents(&["core".into()], Some(&clean)));
         assert!(!super::has_selected_coding_agents(&["core".to_string()], None));
@@ -3594,9 +3678,12 @@ mod tests {
         let base = std::env::temp_dir().join(format!("dotfiles-gh-unselected-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let clean_only = {
-            let mut d = ChezmoiData::default();
-            d.machines.insert(d.machine.clone(), MachineSpec {
-                bundles: dev.clone(),
+            let mut d = ChezmoiData {
+                host: "demo".to_string(),
+                ..Default::default()
+            };
+            d.hosts.insert(d.host.clone(), crate::model::HostSpec {
+                bundles: Some(dev.clone()),
                 ..Default::default()
             });
             d.bundles.insert(

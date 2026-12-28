@@ -1,6 +1,7 @@
 {{- /* Derive the catalog and pack exclusions from the same per-tool decision. */ -}}
 {{- $selection := includeTemplate "software-selection" . | fromJson -}}
-{{- $bundles := (index .machines .machine).bundles -}}
+{{- $h := includeTemplate "effective-host" . | fromJson -}}
+{{- $bundles := $h.bundles -}}
 {{- $configOnly := eq (len $bundles) 0 -}}
 {{- $herdr := ".config/herdr/config.toml" -}}
 {{- $tools := dict

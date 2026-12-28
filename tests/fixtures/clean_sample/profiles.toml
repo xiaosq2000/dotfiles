@@ -1,0 +1,12 @@
+# Fictional public profiles for the M1 clean-sample dual-profile check.
+# Copied into a temporary source tree's .chezmoidata/ during tests.
+
+[profiles.lab-server]
+description = "Rootless Linux research server"
+bundles = ["core", "dev"]
+manageSystem = false
+
+[profiles.sandbox-host]
+description = "Minimal container host"
+bundles = ["core"]
+manageSystem = false

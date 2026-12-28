@@ -1,14 +1,15 @@
-{{- /* At init, validate local.toml before there is a selected machine. */ -}}
-{{- $machine := dict -}}
-{{- with get . "machines" -}}
-{{-   $machine = get (index . $.machine) "pixi" | default dict -}}
+{{- /* At init, validate local.toml before a target is selected. */ -}}
+{{- $hostPixi := dict -}}
+{{- if or (get . "host" | default "") (get . "profile" | default "") -}}
+{{-   $h := includeTemplate "effective-host" . | fromJson -}}
+{{-   $hostPixi = get $h "pixi" | default dict -}}
 {{- end -}}
 {{- $local := get (get . "local" | default dict) "pixi" | default dict -}}
-{{- $pixi := mustMergeOverwrite (deepCopy $machine) $local -}}
+{{- $pixi := mustMergeOverwrite (deepCopy $hostPixi) $local -}}
 {{- range $name, $path := $pixi -}}
 {{-   if or (not (kindIs "string" $path)) (and $path (or
         (not (isAbs $path)) (eq (clean $path) "/") (contains ".." $path) (contains "\x00" $path))) -}}
-{{-     fail (printf "machine or local pixi.%s must be empty or a non-root absolute path without .. or NUL" $name) -}}
+{{-     fail (printf "host or local pixi.%s must be empty or a non-root absolute path without .. or NUL" $name) -}}
 {{-   end -}}
 {{- end -}}
 {{- $pixi | toJson -}}

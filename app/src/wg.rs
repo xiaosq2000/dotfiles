@@ -1,5 +1,6 @@
 use crate::infra::{
-    home_dir, deployed_context, current_machine, which, xdg_state_home,
+    current_machine, deployed_context_strict, deployed_local_target, home_dir, which,
+    xdg_state_home,
 };
 use crate::process::{run_capture, run_probe};
 use crate::model::WgDoctorCheck;
@@ -278,8 +279,8 @@ impl WgPaths {
 }
 
 // Missing fleet data is not evidence that the initiator needs no VPN.
-fn current_machine_and_vpns() -> Result<(String, Vec<String>)> {
-    let (machine, spec) = current_machine();
+fn local_machine_and_vpns() -> Result<(String, Vec<String>)> {
+    let (machine, spec) = deployed_local_target();
     let spec = spec.filter(|m| m.wg)
         .context("WireGuard not configured for this machine; check fleet.json or run `dotfiles sync`")?;
     Ok((machine, spec.vpns))
@@ -287,7 +288,10 @@ fn current_machine_and_vpns() -> Result<(String, Vec<String>)> {
 
 fn connection_name(topo: Option<&WgTopology>) -> String {
     topo.and_then(|t| t.connection_name.clone())
-        .or_else(|| deployed_context(&home_dir()).1.wireguard.connection_name)
+        .or_else(|| {
+            deployed_context_strict(&home_dir())
+                .and_then(|(_, d)| d.wireguard.connection_name)
+        })
         .unwrap_or_else(|| DEFAULT_CONNECTION_NAME.to_string())
 }
 
@@ -2182,7 +2186,7 @@ pub fn sync_wg_for_campus_change(campus_available: bool) {
         return;
     }
     let paths = WgPaths::from_env();
-    let (machine, _) = current_machine();
+    let (machine, _) = deployed_local_target();
     if machine.is_empty() {
         return;
     }
@@ -2952,7 +2956,7 @@ fn cmd_bootstrap(
     let u = Ui::stdout();
     let uerr = Ui::stderr();
     let paths = WgPaths::from_env();
-    let (machine, _) = current_machine();
+    let (machine, _) = deployed_local_target();
     if machine.is_empty() {
         uerr.print_err_stderr("unable to determine machine name from chezmoi data", None);
         return Ok(1);
@@ -2967,7 +2971,9 @@ fn cmd_bootstrap(
         None
     };
 
-    let defaults = deployed_context(&paths.home).1.wireguard;
+    let defaults = deployed_context_strict(&paths.home)
+        .map(|(_, d)| d.wireguard)
+        .unwrap_or_default();
     let hub_name = hub_arg.map(str::to_owned)
         .or_else(|| existing.as_ref().map(|t| t.hub.clone()))
         .or(defaults.hub).context("specify --hub or configure wireguard.hub")?;
@@ -3269,7 +3275,7 @@ fn cmd_run() -> Result<i32> {
         bail!("another `dotfiles network wg run` instance is already running");
     };
 
-    let (machine, spec) = current_machine();
+    let (machine, spec) = deployed_local_target();
     if machine.is_empty() {
         bail!("unable to determine machine name for `dotfiles network wg run`");
     }
@@ -3450,7 +3456,7 @@ fn disable_legacy_initiator_unit() {
 
 fn on_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
     let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
-    let (machine, vpns) = current_machine_and_vpns()?;
+    let (machine, vpns) = local_machine_and_vpns()?;
     if !paths.private_key.is_file() {
         return Err(op_err(
             "WireGuard private key missing",
@@ -3572,7 +3578,7 @@ fn cmd_on() -> Result<i32> {
 
 fn off_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
     let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
-    let (machine, _) = current_machine();
+    let (machine, _) = deployed_local_target();
     let topo = load_topology(paths).ok();
     let role = topo.as_ref()
         .and_then(|t| t.peers.get(&machine).map(|p| p.role.clone()));
@@ -3619,7 +3625,7 @@ fn cmd_off() -> Result<i32> {
 
 fn cmd_toggle() -> Result<i32> {
     let paths = WgPaths::from_env();
-    let (machine, _) = current_machine();
+    let (machine, _) = deployed_local_target();
     let role = load_topology(&paths)
         .ok()
         .and_then(|t| t.peers.get(&machine).map(|p| p.role.clone()));
@@ -3632,7 +3638,7 @@ fn cmd_toggle() -> Result<i32> {
 
 fn restart_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
     let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
-    let (machine, vpns) = current_machine_and_vpns()?;
+    let (machine, vpns) = local_machine_and_vpns()?;
     let topo = load_topology(paths)
         .map_err(|err| op_err("WireGuard topology unavailable", Some(err.to_string())))?;
     let role = topo
@@ -3701,7 +3707,7 @@ fn cmd_ensure() -> Result<i32> {
     if up && !paths.home.join(".config/systemd/user/vpn@.service").is_file() {
         return Ok(0);
     }
-    let Ok((machine, vpns)) = current_machine_and_vpns() else {
+    let Ok((machine, vpns)) = local_machine_and_vpns() else {
         return Ok(0);
     };
     if up && underlay::ready(&vpns) {
@@ -3775,7 +3781,7 @@ fn cmd_refresh_ssh() -> Result<i32> {
     if !paths.ssh_dropin.is_file() {
         return Ok(0);
     }
-    let (machine, _) = current_machine();
+    let (machine, _) = deployed_local_target();
     match refresh_ssh_inner(&paths, &machine) {
         Ok(_) => Ok(0),
         Err(err) => {

@@ -402,15 +402,16 @@ fn current_network_inputs() -> NetworkInputs {
 }
 
 fn inputs_from_data(d: &ChezmoiData) -> NetworkInputs {
+    let target_name = d.active_target_name().to_string();
     let (tunnels, vpns, wg, alma) = d
-        .machines
-        .get(&d.machine)
-        .map(|m| (m.tunnels.clone(), m.vpns.clone(), m.wg, m.alma.then_some(m.alma_always_on)))
+        .active_target()
+        .ok()
+        .map(|m| (m.tunnels.clone(), m.vpns.clone(), m.wg, m.alma().then_some(m.alma_always_on)))
         .unwrap_or_default();
     let peer_candidates = ordered_peer_candidates(d);
     let alma_hosts = ordered_alma_hosts(d);
     NetworkInputs {
-        machine: d.machine.clone(),
+        machine: target_name,
         tunnels,
         vpns,
         wg,
@@ -422,20 +423,27 @@ fn inputs_from_data(d: &ChezmoiData) -> NetworkInputs {
     }
 }
 
-fn ordered_hosts(d: &ChezmoiData) -> Vec<(&String, &crate::model::MachineSpec)> {
-    let mut hosts: Vec<_> = d.machines.iter().filter(|(_, m)| !m.is_virtual).collect();
-    hosts.sort_by_key(|(_, m)| m.network_order.unwrap_or(u32::MAX));
+fn ordered_hosts(d: &ChezmoiData) -> Vec<crate::model::ResolvedTarget> {
+    let mut hosts = d.resolved_hosts();
+    hosts.sort_by_key(|m| m.network_order.unwrap_or(u32::MAX));
     hosts
 }
 
 fn ordered_alma_hosts(d: &ChezmoiData) -> Vec<(String, bool)> {
-    ordered_hosts(d).into_iter().filter(|(_, m)| m.alma)
-        .map(|(name, m)| (name.clone(), m.alma_always_on)).collect()
+    ordered_hosts(d)
+        .into_iter()
+        .filter(|m| m.alma())
+        .map(|m| (m.name, m.alma_always_on))
+        .collect()
 }
 
 fn ordered_peer_candidates(d: &ChezmoiData) -> Vec<String> {
-    ordered_hosts(d).into_iter().filter(|(name, _)| *name != &d.machine)
-        .map(|(name, _)| name.clone()).collect()
+    let active = d.active_target_name();
+    ordered_hosts(d)
+        .into_iter()
+        .filter(|m| m.name != active)
+        .map(|m| m.name)
+        .collect()
 }
 
 pub fn format_rate(bps: f64) -> String {
@@ -839,7 +847,7 @@ pub fn collect_mux() -> (String, Vec<MuxReportEntry>) {
             })
         })).collect();
         let entries = jobs.into_iter().filter_map(|job| job.join().ok().flatten()).collect();
-        (data.machine, entries)
+        (data.active_target_name().to_string(), entries)
     })
 }
 
@@ -1454,7 +1462,7 @@ fn collect_tunnel_bootstrap(configured_tunnels: &[String]) -> Option<TunnelStatu
 }
 
 fn peer_is_campus(data: &ChezmoiData, name: &str) -> bool {
-    data.machines
+    data.hosts
         .get(name)
         .and_then(|m| m.network_tier.as_deref())
         != Some("edge")
@@ -1679,7 +1687,7 @@ pub fn resolve_tunnel_targets(explicit: Option<&str>) -> Vec<String> {
         return vec![t.to_string()];
     }
     let (_, data) = deployed_context(&home_dir());
-    data.machines.get(&data.machine).map(|m| m.tunnels.clone()).unwrap_or_default()
+    data.active_target().ok().map(|m| m.tunnels).unwrap_or_default()
 }
 
 pub fn set_tunnel_targets(targets: &[String], enable: bool) -> Result<bool> {
@@ -1729,12 +1737,14 @@ mod tests {
     #[test]
     fn peer_and_provider_order_uses_machine_capabilities() {
         let data: ChezmoiData = serde_json::from_value(serde_json::json!({
-            "machine": "dev",
-            "machines": {
-                "dev": {"alma": true},
-                "box": {"alma": true, "almaAlwaysOn": true, "networkOrder": 2},
-                "node": {"networkOrder": 1},
-                "skip": {"alma": true, "virtual": true}
+            "host": "dev",
+            "profiles": {
+                "skip": {"bundles": ["core"]}
+            },
+            "hosts": {
+                "dev": {"bundles": ["core", "alma"], "trust": "personal", "manageSystem": true},
+                "box": {"bundles": ["core", "alma"], "trust": "personal", "manageSystem": true, "almaAlwaysOn": true, "networkOrder": 2},
+                "node": {"bundles": ["core"], "networkOrder": 1}
             }
         })).unwrap();
         let inputs = inputs_from_data(&data);
@@ -1922,26 +1932,26 @@ controlpath /tmp/ssh-1000-deadbeef
 
     #[test]
     fn bootstrap_peer_campus_follows_network_tier() {
-        use crate::model::MachineSpec;
-        let mut machines = BTreeMap::new();
-        machines.insert(
+        use crate::model::HostSpec;
+        let mut hosts = BTreeMap::new();
+        hosts.insert(
             "gateway".to_string(),
-            MachineSpec {
+            HostSpec {
                 network_tier: Some("edge".to_string()),
                 ..Default::default()
             },
         );
-        machines.insert(
+        hosts.insert(
             "compute".to_string(),
-            MachineSpec {
+            HostSpec {
                 network_tier: Some("cluster".to_string()),
                 ..Default::default()
             },
         );
-        machines.insert("plain".to_string(), MachineSpec::default());
+        hosts.insert("plain".to_string(), HostSpec { bundles: Some(vec![]), ..Default::default() });
         let data = ChezmoiData {
-            machine: "compute".to_string(),
-            machines,
+            host: "compute".to_string(),
+            hosts,
             ..Default::default()
         };
         assert!(!peer_is_campus(&data, "gateway"));

@@ -248,8 +248,8 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
 fn resolve_live_trusted(custom_home: Option<&Path>, fallback_trusted: &[String]) -> Vec<String> {
     match custom_home {
         None => {
-            let data = host::deployed_host_data(&home_dir());
-            hardware_providers::trusted_providers(data.as_ref())
+            let data = host::deployed_local_host_data(&home_dir());
+            hardware_providers::trusted_providers_local(data.as_ref())
         }
         Some(home) => {
             if home.join(".config/dotfiles/context.json").exists() {

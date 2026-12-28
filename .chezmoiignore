@@ -11,6 +11,7 @@
 # render on GitHub; without these lines chezmoi would deploy them to ~/README.md
 # and ~/docs.
 README.md
+AI_ADOPT.md
 docs
 
 # Root-owned files for one machine, at their paths under /. They never go into
@@ -109,13 +110,12 @@ tests
 .config/mise/locks
 .config/mise/locks/**
 
-{{ $m := index .machines .machine -}}
-{{ $bundles := get $m "bundles" | default list -}}
+{{ $h := includeTemplate "effective-host" . | fromJson -}}
 {{ $secrets := get . "secrets" | default dict -}}
 {{ $ageRecipient := get $secrets "ageRecipient" | default "" -}}
 {{ $ageId := get $secrets "ageIdentity" | default ".config/chezmoi/key.txt" -}}
 {{ $ageReady := false -}}
-{{ if and (has "secrets" $bundles) $ageRecipient -}}
+{{ if and (ne $h.trust "public") $ageRecipient -}}
 {{   $ageSt := lstat (joinPath .chezmoi.homeDir $ageId) -}}
 {{   if $ageSt -}}
 {{     if and (not $ageSt.isDir) (eq $ageSt.type "file") (gt $ageSt.size 0) -}}
@@ -123,9 +123,8 @@ tests
 {{     end -}}
 {{   end -}}
 {{ end -}}
-{{ $trust := includeTemplate "effective-trust" $m -}}
 {{ $overlayShared := get (get . "overlay" | default dict) "shared" | default false -}}
-{{ if or (not $ageReady) (eq $trust "public") $overlayShared -}}
+{{ if or (not $ageReady) (eq $h.trust "public") $overlayShared -}}
 # Do not manage or remove private targets while keyless or owned by an overlay.
 .ssh/config
 .agents/skills/machines
@@ -134,28 +133,20 @@ tests
 .config/dotfiles/wireguard/**
 {{ end -}}
 
-{{ $tunnels := get (index .machines .machine) "tunnels" | default list -}}
-{{ if not $tunnels -}}
+{{ if not $h.tunnels -}}
 .config/systemd/user/ssh-tunnel@.service
 {{ end -}}
-{{ $vpns := get (index .machines .machine) "vpns" | default list -}}
-{{ if not $vpns -}}
+{{ if not $h.vpns -}}
 .config/systemd/user/vpn@.service
 {{ end -}}
-{{ $wg := get (index .machines .machine) "wg" | default false -}}
-{{ if not $wg -}}
+{{ if not $h.wg -}}
 .config/systemd/user/wg.service
 .config/dotfiles/wireguard
 {{ end -}}
-{{ $alma := get (index .machines .machine) "alma" | default false -}}
-{{ if not $alma -}}
-.config/systemd/user/alma-server.service
-.local/bin/alma-server
-{{ end -}}
 
-# Configuration a machine's bundles do not select, from the `config` lists in
-# .chezmoidata/tools.toml. An ignored path is left as it is, so a
-# machine that drops a bundle keeps its settings, the way an application keeps
+# Configuration the active target's bundles do not select, from the `config`
+# lists in .chezmoidata/tools.toml. An ignored path is left as it is, so a
+# host that drops a bundle keeps its settings, the way an application keeps
 # its profile.
 {{ $selection := includeTemplate "software-selection" . | fromJson -}}
 {{ $hasLibexec := false -}}
@@ -164,8 +155,10 @@ tests
 {{   if or (eq $path ".local/libexec/dotfiles") (hasPrefix ".local/libexec/dotfiles/" $path) -}}{{ $hasLibexec = true }}{{- end -}}
 {{   if or (eq $path ".local/libexec/dotfiles/hardware.d") (hasPrefix ".local/libexec/dotfiles/hardware.d/" $path) -}}{{ $hasHardwareD = true }}{{- end -}}
 {{ end -}}
-# Optional files may be selected by bundles defined only in private data.
+# Optional files may be selected by bundles defined only in private data or omitted in thin fixtures.
 {{ range $path := list
+    ".config/systemd/user/alma-server.service"
+    ".local/bin/alma-server"
     ".local/libexec/dotfiles/refresh-rate-on-power"
     ".config/systemd/user/refresh-rate-on-power.service"
     ".config/systemd/user/graphical-session.target.wants/refresh-rate-on-power.service"

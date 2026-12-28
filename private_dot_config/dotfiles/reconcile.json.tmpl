@@ -2,8 +2,7 @@
 Hermetic declarative manifest for dotfiles-reconcile.
 Digest the authoritative VPN source, including comments and whitespace.
 */ -}}
-{{- $m := index .machines .machine -}}
-{{- $trust := includeTemplate "effective-trust" $m -}}
+{{- $h := includeTemplate "effective-host" . | fromJson -}}
 {{- $dataHome := env "XDG_DATA_HOME" | default (joinPath .chezmoi.homeDir ".local/share") -}}
 {{- $privDir := joinPath $dataHome "dotfiles-private" -}}
 {{- $overlay := get . "overlay" | default dict -}}
@@ -19,19 +18,23 @@ Digest the authoritative VPN source, including comments and whitespace.
 {{-   $_ := set $systemPackages $id (omit $spec "tags") -}}
 {{- end -}}
 {{- $sysParts := list -}}
-{{- if and (not $offline) (get $m "sudo" | default false) (get $m "manageSystem" | default false) -}}
+{{- if and (not $offline) $h.manageSystem -}}
 {{-   $sysRoots := list -}}
-{{-   range $b := (get $m "bundles" | default list) -}}
-{{-     if ne $b $.machine -}}
+{{-   range $b := $h.bundles -}}
+{{-     if or (eq $h.kind "profile") (ne $b $h.name) -}}
 {{-       $sysRoots = append $sysRoots (joinPath $.chezmoi.sourceDir "system" $b) -}}
 {{-     end -}}
 {{-   end -}}
-{{-   $sysRoots = append $sysRoots (joinPath $.chezmoi.sourceDir "system" $.machine) -}}
+{{-   if eq $h.kind "host" -}}
+{{-     $sysRoots = append $sysRoots (joinPath $.chezmoi.sourceDir "system" $h.host) -}}
+{{-   end -}}
 {{-   if stat (joinPath $privDir "system") -}}
-{{-     range $b := (get $m "bundles" | default list) -}}
+{{-     range $b := $h.bundles -}}
 {{-       $sysRoots = append $sysRoots (joinPath $privDir "system/bundles" $b) -}}
 {{-     end -}}
-{{-     $sysRoots = append $sysRoots (joinPath $privDir "system/machines" $.machine) -}}
+{{-     if eq $h.kind "host" -}}
+{{-       $sysRoots = append $sysRoots (joinPath $privDir "system/hosts" $h.host) -}}
+{{-     end -}}
 {{-   end -}}
 {{-   range $root := $sysRoots -}}
 {{-     range $p := (glob (joinPath $root "**")) -}}
@@ -301,7 +304,7 @@ Digest the authoritative VPN source, including comments and whitespace.
 {{-     $_ := set $upgGroups $alias $entry -}}
 {{-   end -}}
 {{- end -}}
-{{- range $bname := (get $m "bundles" | default list) -}}
+{{- range $bname := $h.bundles -}}
 {{-   if not (hasKey $upgGroups $bname) -}}
 {{-     $bspec := index $.bundles $bname -}}
 {{-     $members := list -}}
@@ -331,22 +334,24 @@ Digest the authoritative VPN source, including comments and whitespace.
 {{-   $zoteroPlugins = get . "zotero_plugins" | default dict -}}
 {{- end -}}
 {{- dict
-      "schema_version" (ternary 2 1 $overlayAttached)
-      "trust" $trust
+      "schema_version" 3
+      "trust" $h.trust
       "overlay_attached" $overlayAttached
-      "machine" .machine
-      "bundles" (get $m "bundles" | default list)
+      "target" $h.name
+      "kind" $h.kind
+      "host" $h.host
+      "profile" $h.profile
+      "bundles" $h.bundles
       "source_dir" .chezmoi.sourceDir
       "working_tree" .chezmoi.workingTree
-      "sudo" (get $m "sudo" | default false)
-      "manage_system" (get $m "manageSystem" | default false)
-      "refresh_service" (has ".config/systemd/user/refresh-rate-on-power.service" $selection.config)
-      "wg" (get $m "wg" | default false)
-      "alma" (get $m "alma" | default false)
-      "alma_always_on" (get $m "almaAlwaysOn" | default false)
-      "tunnels" (get $m "tunnels" | default list)
-      "vpns" (get $m "vpns" | default list)
-      "companions" (get $m "companions" | default list)
+      "manage_system" $h.manageSystem
+      "refresh_service" (has "refresh" $selection.hardware_providers)
+      "wg" $h.wg
+      "alma" $h.alma
+      "alma_always_on" $h.almaAlwaysOn
+      "tunnels" $h.tunnels
+      "vpns" $h.vpns
+      "companions" $h.companions
       "pixi" (includeTemplate "effective-pixi" . | fromJson)
       "secrets" (get . "secrets" | default dict)
       "selection" $selection

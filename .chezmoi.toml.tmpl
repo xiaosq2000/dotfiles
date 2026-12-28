@@ -1,36 +1,25 @@
 {{/*
 Generates ~/.config/chezmoi/chezmoi.toml on `chezmoi init`.
 
-Only the two answers below are asked. Everything else that used to be a prompt
-is now a property of the machine, looked up in .chezmoidata/machines.toml at
-apply time, so a machine is described once in a committed file rather than
-re-answered on every new checkout.
+Public profiles live in .chezmoidata/profiles.toml. Private overlays may add
+concrete hosts in ~/.local/share/dotfiles-private/data/hosts.toml, each
+inheriting a profile and layering host-only facts on top.
 
-`machine` is a name from that table, not a hostname. The hostname only supplies
-the default answer. `theme` is a variant slug from one of the
-.chezmoidata/themes-*.toml files, such as rose-pine-moon or catppuccin-latte.
+The prompt strings double as the keys for chezmoi's non-interactive flags:
 
-The prompt strings double as the keys for chezmoi's non-interactive flags, so
-they are kept short and free of commas, which the flag parser splits on:
-
+  # Public profile (default):
   chezmoi init --apply \
-    --promptString machine=desktop \
+    --promptString profile=desktop \
+    --promptString theme=rose-pine xiaosq2000
+
+  # Private overlay host:
+  chezmoi init --apply \
+    --promptString host=myhost \
     --promptString theme=rose-pine xiaosq2000
 
 Run `chezmoi init` again after pulling a change to this file; chezmoi will say
 so itself when the template no longer matches the generated config.
 */}}
-{{- /*
-   Read the machine table out of the source tree by hand.
-
-   Every other template in this repository gets it as `.machines`, because
-   chezmoi loads .chezmoidata automatically. The config file template is the one
-   exception: it runs before that data is read, since it is what decides where
-   the source tree is in the first place, and referring to `.machines` here
-   fails with `map has no entry for key "machines"`. Parsing the file is what
-   keeps it the single source of truth rather than copying the hostname patterns
-   into this file.
-*/ -}}
 {{- /* Store only the overrides: chezmoi merges [data] into the source data at render time. */ -}}
 {{- $dataHome := env "XDG_DATA_HOME" | default (joinPath .chezmoi.homeDir ".local/share") -}}
 {{- $configHome := env "XDG_CONFIG_HOME" | default (joinPath .chezmoi.homeDir ".config") -}}
@@ -52,6 +41,35 @@ so itself when the template no longer matches the generated config.
 {{-     $overlays := get $table "overlays" -}}
 {{-     if or (not (kindIs "map" $overlays)) (omit $overlays "local") (not (kindIs "map" (get $overlays "local"))) -}}
 {{-       fail (printf "local.toml: only %s.overlays.local is allowed" $key) -}}
+{{-     end -}}
+{{-     if eq $key "policy" -}}
+{{-       $pol := get $overlays "local" -}}
+{{-       if omit $pol "secrets" "jail" "repo" -}}
+{{-         fail "local.toml: policy.overlays.local only allows secrets, jail, and repo" -}}
+{{-       end -}}
+{{-       $allowedPolicy := dict
+            "secrets" (list "masked_dirs" "masked_files")
+            "jail" (list "hide_home_dirs" "blocked_tcp_ports")
+            "repo" (list "unexposed_config_dirs") -}}
+{{-       range $sec, $secTbl := $pol -}}
+{{-         if not (kindIs "map" $secTbl) -}}{{ fail (printf "local.toml: policy.overlays.local.%s must be a table" $sec) }}{{- end -}}
+{{-         $allowedKeys := get $allowedPolicy $sec -}}
+{{-         range $f, $vals := $secTbl -}}
+{{-           if not (has $f $allowedKeys) -}}
+{{-             fail (printf "local.toml: policy.overlays.local.%s.%s is not allowed (only monotonic tightening fields are permitted; use `dotfiles agent jail add-ro/add-rw` for local mounts)" $sec $f) -}}
+{{-           end -}}
+{{-           if not (kindIs "slice" $vals) -}}{{ fail (printf "local.toml: policy.overlays.local.%s.%s must be a list" $sec $f) }}{{- end -}}
+{{-           range $v := $vals -}}
+{{-             if eq $f "blocked_tcp_ports" -}}
+{{-               if not (or (kindIs "int" $v) (kindIs "int64" $v) (kindIs "float64" $v)) -}}
+{{-                 fail "local.toml: blocked_tcp_ports entries must be integers" -}}
+{{-               end -}}
+{{-             else if not (and (kindIs "string" $v) (ne $v "")) -}}
+{{-               fail (printf "local.toml: policy.overlays.local.%s.%s entries must be non-empty strings" $sec $f) -}}
+{{-             end -}}
+{{-           end -}}
+{{-         end -}}
+{{-       end -}}
 {{-     end -}}
 {{-   end -}}
 {{-   if hasKey $doc "local" -}}
@@ -85,7 +103,10 @@ so itself when the template no longer matches the generated config.
 {{-   end -}}
 {{-   $overlay = mustMergeOverwrite (deepCopy $overlay) $doc -}}
 {{- end -}}
-{{- $overlay = omit $overlay "machine" "theme" "overlay" -}}
+{{- if hasKey $overlay "machines" -}}
+{{-   fail "private overlay data still defines [machines.*]; migrate to [hosts.*] in data/hosts.toml" -}}
+{{- end -}}
+{{- $overlay = omit $overlay "host" "profile" "machine" "theme" "overlay" -}}
 {{- $privDir := joinPath $dataHome "dotfiles-private" -}}
 {{- if stat $privDir -}}
 {{-   $meta := dict "attached" true "shared" (not (empty (stat (joinPath $privDir "shared")))) -}}
@@ -95,61 +116,86 @@ so itself when the template no longer matches the generated config.
 {{-   end -}}
 {{-   $_ := set $overlay "overlay" $meta -}}
 {{- end -}}
-{{- $machines := (include ".chezmoidata/machines.toml" | fromToml).machines -}}
+{{- $profiles := dict -}}
+{{- if stat (joinPath .chezmoi.sourceDir ".chezmoidata/profiles.toml") -}}
+{{-   $profiles = get (include ".chezmoidata/profiles.toml" | fromToml) "profiles" | default dict -}}
+{{- end -}}
+{{- $profiles = mustMergeOverwrite (deepCopy $profiles) (get $overlay "profiles" | default dict) -}}
+{{- $hosts := get $overlay "hosts" | default dict -}}
+{{- $bundles := dict -}}
+{{- if stat (joinPath .chezmoi.sourceDir ".chezmoidata/tools.toml") -}}
+{{-   $bundles = get (include ".chezmoidata/tools.toml" | fromToml) "bundles" | default dict -}}
+{{- end -}}
+{{- $bundles = mustMergeOverwrite (deepCopy $bundles) (get $overlay "bundles" | default dict) -}}
 {{- $secrets := dict -}}
 {{- if stat (joinPath .chezmoi.sourceDir ".chezmoidata/secrets.toml") -}}
 {{-   $secrets = get (include ".chezmoidata/secrets.toml" | fromToml) "secrets" | default dict -}}
 {{- end -}}
-{{- $machines = mustMergeOverwrite (deepCopy $machines) (get $overlay "machines" | default dict) -}}
 {{- $secrets = mustMergeOverwrite (deepCopy $secrets) (get $overlay "secrets" | default dict) -}}
-{{- /*
-   Guess the machine from the hostname. Ranging over a map in a Go template
-   visits keys in sorted order, so the result does not depend on file order, and
-   an entry with an empty hostnamePattern is never matched by accident: the
-   `and` short-circuits before regexMatch sees an empty pattern, which would
-   otherwise match every hostname.
-*/ -}}
-{{- $guess := "" -}}
-{{- if hasKey $machines "minimal" -}}
-{{-   $guess = "minimal" -}}
-{{- else if hasKey $machines "generic" -}}
-{{-   $guess = "generic" -}}
-{{- else if eq (len $machines) 1 -}}
-{{-   $guess = index (keys $machines | sortAlpha) 0 -}}
-{{- end -}}
-{{- range $name, $m := $machines -}}
-{{-   $pat := get $m "hostnamePattern" | default "" -}}
-{{-   if and $pat (regexMatch $pat $.chezmoi.hostname) -}}
-{{-     $guess = $name -}}
+{{- $legacyMachine := get . "machine" | default "" -}}
+{{- $prevHost := get . "host" | default "" -}}
+{{- $hasNewTarget := or (ne $prevHost "") (ne (get . "profile" | default "") "") -}}
+{{- $needsMigration := and (ne $legacyMachine "") (not $hasNewTarget) -}}
+{{- $missingHostInventory := and (ne $prevHost "") (not $hosts) -}}
+{{- $defaultProfile := "" -}}
+{{- if and (not $needsMigration) (not $missingHostInventory) -}}
+{{-   if hasKey $profiles "minimal" -}}
+{{-     $defaultProfile = "minimal" -}}
+{{-   else if $profiles -}}
+{{-     $defaultProfile = index (keys $profiles | sortAlpha) 0 -}}
 {{-   end -}}
 {{- end -}}
-{{- $machine := promptStringOnce . "machine" "machine" $guess -}}
-{{- /*
-   Fail loudly rather than rendering every later template against a missing
-   entry, which would otherwise surface as a confusing "nil pointer evaluating
-   interface {}.bundles" from whichever template happened to run first.
-*/ -}}
-{{- if not (hasKey $machines $machine) -}}
-{{-   $known := "" -}}
-{{-   range $name, $m := $machines }}{{ $known = printf "%s %s" $known $name }}{{ end -}}
-{{-   fail (printf "unknown machine %q; known machines are:%s. Choose a profile or add a machine in private data." $machine $known) -}}
+{{- $host := "" -}}
+{{- $selectedProfile := "" -}}
+{{- if $hosts -}}
+{{-   $guessHost := "" -}}
+{{-   if not $needsMigration -}}
+{{-     range $name, $h := $hosts -}}
+{{-       $pat := get $h "hostnamePattern" | default "" -}}
+{{-       if and $pat (regexMatch $pat $.chezmoi.hostname) -}}
+{{-         $guessHost = $name -}}
+{{-       end -}}
+{{-     end -}}
+{{-   end -}}
+{{-   $host = promptStringOnce . "host" "host" $guessHost -}}
+{{-   if $host -}}
+{{-     if not (hasKey $hosts $host) -}}
+{{-       fail (printf "unknown host %q; known hosts are: %s" $host (keys $hosts | sortAlpha | join ", ")) -}}
+{{-     end -}}
+{{-   else -}}
+{{-     $selectedProfile = promptStringOnce . "profile" "profile" $defaultProfile -}}
+{{-     if and $needsMigration (not $selectedProfile) -}}
+{{-       fail (printf "legacy M6 config (machine=%q) requires M7 migration: run `chezmoi init --promptString host=<name>` (or `--promptString host= --promptString profile=<name>`) && chezmoi apply" $legacyMachine) -}}
+{{-     end -}}
+{{-     if not (hasKey $profiles $selectedProfile) -}}
+{{-       fail (printf "unknown profile %q; known profiles are: %s" $selectedProfile (keys $profiles | sortAlpha | join ", ")) -}}
+{{-     end -}}
+{{-   end -}}
+{{- else -}}
+{{-   if $missingHostInventory -}}
+{{-     $host = promptStringOnce . "host" "host" "" -}}
+{{-     if $host -}}
+{{-       fail (printf "configured host %q cannot be resolved because no host inventory is loaded (missing dotfiles-private/data/hosts.toml?); restore your private overlay or switch explicitly with `chezmoi init --prompt --promptString host= --promptString profile=<name>`" $host) -}}
+{{-     end -}}
+{{-   end -}}
+{{-   $selectedProfile = promptStringOnce . "profile" "profile" $defaultProfile -}}
+{{-   if and $needsMigration (not $selectedProfile) -}}
+{{-     fail (printf "legacy M6 config (machine=%q) requires M7 migration: run `chezmoi init --promptString profile=<name>` && chezmoi apply" $legacyMachine) -}}
+{{-   end -}}
+{{-   if and $missingHostInventory (not $selectedProfile) -}}
+{{-     fail (printf "cleared previous host %q requires an explicit public profile: run `chezmoi init --prompt --promptString host= --promptString profile=<name>`" $prevHost) -}}
+{{-   end -}}
+{{-   if not (hasKey $profiles $selectedProfile) -}}
+{{-     fail (printf "unknown profile %q; known profiles are: %s" $selectedProfile (keys $profiles | sortAlpha | join ", ")) -}}
+{{-   end -}}
 {{- end -}}
-{{- $m := index $machines $machine -}}
-{{- $_ := includeTemplate "effective-trust" $m -}}
-{{- /*
-   Collect every variant the same way, by globbing the scheme files rather than
-   naming them, so adding a scheme stays a matter of adding one file.
-*/ -}}
+{{- $resolved := includeTemplate "effective-host" (dict "profiles" $profiles "hosts" $hosts "bundles" $bundles "host" $host "profile" $selectedProfile) | fromJson -}}
 {{- $themes := dict -}}
 {{- range $f := (glob (joinPath .chezmoi.sourceDir ".chezmoidata/themes-*.toml")) -}}
 {{-   range $k, $v := (include $f | fromToml).themes -}}
 {{-     $_ := set $themes $k $v -}}
 {{-   end -}}
 {{- end -}}
-{{- /*
-   promptStringOnce, not promptChoiceOnce: the choice form's error names no
-   valid answers, while the fail below lists every variant it knows.
-*/ -}}
 {{- $defaultTheme := "rose-pine" -}}
 {{- if and (not (hasKey $themes $defaultTheme)) $themes -}}
 {{-   $defaultTheme = index (keys $themes | sortAlpha) 0 -}}
@@ -184,8 +230,17 @@ useBuiltinAge = true
 {{- end }}
 
 [data]
-    # Currently: {{ get $m "description" | default "" }}
-    machine = {{ $machine | quote }}
+{{- if $host }}
+    # Currently: {{ get $resolved "description" | default "" }}
+    host = {{ $host | quote }}
+{{- else if $hosts }}
+    host = ""
+    # Currently: {{ get $resolved "description" | default "" }}
+    profile = {{ $selectedProfile | quote }}
+{{- else }}
+    # Currently: {{ get $resolved "description" | default "" }}
+    profile = {{ $selectedProfile | quote }}
+{{- end }}
 
     # Currently: {{ (index $themes $theme).description }}
     theme = {{ $theme | quote }}

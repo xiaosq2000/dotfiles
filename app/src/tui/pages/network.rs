@@ -531,7 +531,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 lines.push(kv(
                     "Origin",
                     if entry.declared {
-                        "declared in machines.toml (herdrMachines)"
+                        "declared in host config (herdrMachines)"
                     } else {
                         "manual / extra saved machine"
                     },
@@ -593,14 +593,14 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     .snapshot
                     .data
                     .as_ref()
-                    .and_then(|d| d.machines.get(&entry.target))
+                    .and_then(|d| d.resolve_target(&entry.target).ok())
                 {
                     lines.push(Line::raw(""));
-                    lines.push(section_heading("Peer Machine Profile", p));
+                    lines.push(section_heading("Peer Host Profile", p));
                     lines.push(kv("Role", &spec.description, p));
                     lines.push(kv(
-                        "Sudo",
-                        if spec.sudo { "yes" } else { "no (rootless)" },
+                        "System (/)",
+                        if spec.manage_system { "managed" } else { "~ only" },
                         p,
                     ));
                     lines.push(kv("Bundles", &spec.bundles.join(" · "), p));

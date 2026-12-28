@@ -1,0 +1,192 @@
+{{- /*
+   Resolve the active target (concrete host or public profile) into one
+   canonical JSON object so every template shares the same inheritance,
+   bundle merging, trust, and capability validation rules.
+*/ -}}
+{{- $profiles := get . "profiles" | default dict -}}
+{{- $hosts := get . "hosts" | default dict -}}
+{{- $bundlesCatalog := get . "bundles" | default dict -}}
+{{- range $name, $_ := $hosts -}}
+{{-   if hasKey $profiles $name -}}
+{{-     fail (printf "name %q cannot appear in both profiles and hosts" $name) -}}
+{{-   end -}}
+{{- end -}}
+{{- $hostName := get . "host" | default "" -}}
+{{- $profileName := get . "profile" | default "" -}}
+{{- $forbiddenCommon := list "sudo" "virtual" "hardware_providers" "alma" -}}
+{{- if $hostName -}}
+{{-   if not (hasKey $hosts $hostName) -}}
+{{-     fail (printf "unknown host %q; known hosts are: %s" $hostName (keys $hosts | sortAlpha | join ", ")) -}}
+{{-   end -}}
+{{-   $h := index $hosts $hostName -}}
+{{-   range $bad := $forbiddenCommon -}}
+{{-     if hasKey $h $bad -}}
+{{-       fail (printf "hosts.%s: field %q is not allowed in the M7 schema" $hostName $bad) -}}
+{{-     end -}}
+{{-   end -}}
+{{-   range $bf := list "manageSystem" "almaAlwaysOn" "wg" "moshPixi" -}}
+{{-     if and (hasKey $h $bf) (not (kindIs "bool" (index $h $bf))) -}}
+{{-       fail (printf "hosts.%s.%s must be a boolean" $hostName $bf) -}}
+{{-     end -}}
+{{-   end -}}
+{{-   $parentName := get $h "profile" | default "" -}}
+{{-   $baseBundles := list -}}
+{{-   $manageSystem := false -}}
+{{-   $description := "" -}}
+{{-   if $parentName -}}
+{{-     if not (hasKey $profiles $parentName) -}}
+{{-       fail (printf "hosts.%s: unknown profile %q" $hostName $parentName) -}}
+{{-     end -}}
+{{-     if hasKey $h "bundles" -}}
+{{-       fail (printf "hosts.%s: cannot set both profile and bundles; use extra_bundles / exclude_bundles" $hostName) -}}
+{{-     end -}}
+{{-     $p := index $profiles $parentName -}}
+{{-     if omit $p "description" "bundles" "manageSystem" -}}
+{{-       fail (printf "profiles.%s: unsupported field(s) %s (only description, bundles, manageSystem are allowed)" $parentName (keys (omit $p "description" "bundles" "manageSystem") | sortAlpha | join ", ")) -}}
+{{-     end -}}
+{{-     if or (not (hasKey $p "bundles")) (not (kindIs "slice" $p.bundles)) -}}
+{{-       fail (printf "profiles.%s: must declare a bundles list (use [] for config-only)" $parentName) -}}
+{{-     end -}}
+{{-     if and (hasKey $p "manageSystem") (not (kindIs "bool" $p.manageSystem)) -}}
+{{-       fail (printf "profiles.%s.manageSystem must be a boolean" $parentName) -}}
+{{-     end -}}
+{{-     if and (hasKey $p "description") (not (kindIs "string" $p.description)) -}}
+{{-       fail (printf "profiles.%s.description must be a string" $parentName) -}}
+{{-     end -}}
+{{-     $baseBundles = $p.bundles -}}
+{{-     $manageSystem = get $p "manageSystem" | default false -}}
+{{-     $description = get $p "description" | default "" -}}
+{{-   else -}}
+{{-     if not (hasKey $h "bundles") -}}
+{{-       fail (printf "hosts.%s: must declare profile or bundles (use [] for config-only)" $hostName) -}}
+{{-     end -}}
+{{-     $baseBundles = $h.bundles -}}
+{{-   end -}}
+{{-   if hasKey $h "manageSystem" -}}
+{{-     $manageSystem = $h.manageSystem -}}
+{{-   end -}}
+{{-   if get $h "description" | default "" -}}
+{{-     $description = $h.description -}}
+{{-   end -}}
+{{-   $extraBundles := get $h "extra_bundles" | default list -}}
+{{-   $excludeBundles := get $h "exclude_bundles" | default list -}}
+{{-   if not (kindIs "slice" $baseBundles) -}}{{ fail (printf "hosts.%s: bundles must be a list" $hostName) }}{{- end -}}
+{{-   if not (kindIs "slice" $extraBundles) -}}{{ fail (printf "hosts.%s: extra_bundles must be a list" $hostName) }}{{- end -}}
+{{-   if not (kindIs "slice" $excludeBundles) -}}{{ fail (printf "hosts.%s: exclude_bundles must be a list" $hostName) }}{{- end -}}
+{{-   range $b := concat (concat $baseBundles $extraBundles) $excludeBundles -}}
+{{-     if not (and (kindIs "string" $b) (ne $b "")) -}}
+{{-       fail (printf "hosts.%s: bundle entries must be non-empty strings" $hostName) -}}
+{{-     end -}}
+{{-     if and $bundlesCatalog (not (hasKey $bundlesCatalog $b)) -}}
+{{-       fail (printf "hosts.%s selects unknown bundle %q" $hostName $b) -}}
+{{-     end -}}
+{{-   end -}}
+{{-   $effBundles := list -}}
+{{-   range $b := concat $baseBundles $extraBundles -}}
+{{-     if and (not (has $b $excludeBundles)) (not (has $b $effBundles)) -}}
+{{-       $effBundles = append $effBundles $b -}}
+{{-     end -}}
+{{-   end -}}
+{{-   $trust := get $h "trust" | default "public" -}}
+{{-   if not (has $trust (list "public" "shared" "personal")) -}}
+{{-     fail (printf "hosts.%s: invalid trust %q (expected public, shared or personal)" $hostName $trust) -}}
+{{-   end -}}
+{{-   $hasAlma := has "alma" $effBundles -}}
+{{-   if and $hasAlma (or (ne $trust "personal") (not $manageSystem)) -}}
+{{-     fail (printf "hosts.%s: alma bundle requires trust = \"personal\" and manageSystem = true" $hostName) -}}
+{{-   end -}}
+{{-   $almaAlwaysOn := get $h "almaAlwaysOn" | default false -}}
+{{-   if and $almaAlwaysOn (not $hasAlma) -}}
+{{-     fail (printf "hosts.%s: almaAlwaysOn requires the \"alma\" bundle" $hostName) -}}
+{{-   end -}}
+{{-   dict
+        "name" $hostName
+        "kind" "host"
+        "host" $hostName
+        "profile" $parentName
+        "description" $description
+        "trust" $trust
+        "manageSystem" $manageSystem
+        "bundles" $effBundles
+        "alma" $hasAlma
+        "almaAlwaysOn" $almaAlwaysOn
+        "wg" (get $h "wg" | default false)
+        "tunnels" (get $h "tunnels" | default list)
+        "vpns" (get $h "vpns" | default list)
+        "companions" (get $h "companions" | default list)
+        "herdrMachines" (get $h "herdrMachines" | default list)
+        "moshPixi" (get $h "moshPixi" | default false)
+        "networkTier" (get $h "networkTier" | default "")
+        "networkOrder" (get $h "networkOrder")
+        "docs" (get $h "docs" | default "")
+        "pixi" (get $h "pixi" | default dict)
+        "claude_profile" (get $h "claude_profile")
+        "extra_packages" (get $h "extra_packages" | default list)
+        "exclude_packages" (get $h "exclude_packages" | default list)
+        "extra_mise" (get $h "extra_mise" | default list)
+        "exclude_mise" (get $h "exclude_mise" | default list)
+        "extra_downloads" (get $h "extra_downloads" | default list)
+        "exclude_downloads" (get $h "exclude_downloads" | default list)
+      | toJson -}}
+{{- else -}}
+{{-   if or (not $profileName) (not (hasKey $profiles $profileName)) -}}
+{{-     fail (printf "unknown profile %q; known profiles are: %s" $profileName (keys $profiles | sortAlpha | join ", ")) -}}
+{{-   end -}}
+{{-   $p := index $profiles $profileName -}}
+{{-   if omit $p "description" "bundles" "manageSystem" -}}
+{{-     fail (printf "profiles.%s: unsupported field(s) %s (only description, bundles, manageSystem are allowed)" $profileName (keys (omit $p "description" "bundles" "manageSystem") | sortAlpha | join ", ")) -}}
+{{-   end -}}
+{{-   if or (not (hasKey $p "bundles")) (not (kindIs "slice" $p.bundles)) -}}
+{{-     fail (printf "profiles.%s: must declare a bundles list (use [] for config-only)" $profileName) -}}
+{{-   end -}}
+{{-   if and (hasKey $p "manageSystem") (not (kindIs "bool" $p.manageSystem)) -}}
+{{-     fail (printf "profiles.%s.manageSystem must be a boolean" $profileName) -}}
+{{-   end -}}
+{{-   if and (hasKey $p "description") (not (kindIs "string" $p.description)) -}}
+{{-     fail (printf "profiles.%s.description must be a string" $profileName) -}}
+{{-   end -}}
+{{-   $effBundles := list -}}
+{{-   range $b := $p.bundles -}}
+{{-     if not (and (kindIs "string" $b) (ne $b "")) -}}
+{{-       fail (printf "profiles.%s: bundle entries must be non-empty strings" $profileName) -}}
+{{-     end -}}
+{{-     if and $bundlesCatalog (not (hasKey $bundlesCatalog $b)) -}}
+{{-       fail (printf "profiles.%s selects unknown bundle %q" $profileName $b) -}}
+{{-     end -}}
+{{-     if not (has $b $effBundles) -}}
+{{-       $effBundles = append $effBundles $b -}}
+{{-     end -}}
+{{-   end -}}
+{{-   if has "alma" $effBundles -}}
+{{-     fail (printf "profiles.%s: alma bundle is only allowed on concrete personal hosts" $profileName) -}}
+{{-   end -}}
+{{-   dict
+        "name" $profileName
+        "kind" "profile"
+        "host" ""
+        "profile" $profileName
+        "description" (get $p "description" | default "")
+        "trust" "public"
+        "manageSystem" (get $p "manageSystem" | default false)
+        "bundles" $effBundles
+        "alma" false
+        "almaAlwaysOn" false
+        "wg" false
+        "tunnels" list
+        "vpns" list
+        "companions" list
+        "herdrMachines" list
+        "moshPixi" false
+        "networkTier" ""
+        "networkOrder" nil
+        "docs" ""
+        "pixi" dict
+        "claude_profile" nil
+        "extra_packages" list
+        "exclude_packages" list
+        "extra_mise" list
+        "exclude_mise" list
+        "extra_downloads" list
+        "exclude_downloads" list
+      | toJson -}}
+{{- end -}}

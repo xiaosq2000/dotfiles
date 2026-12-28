@@ -36,8 +36,8 @@ def _tool_selection_state(ctx: ReconcileContext, tool_id: str) -> tuple[bool, bo
     if isinstance(selection, dict) and isinstance(selection.get("mise"), list):
         selected = tool_id in selection["mise"]
         return selected, selected
-    # Minimal synthetic configs without `selection` only run opportunistically on dev hosts.
-    return ctx.has_bundle("dev"), False
+    # Minimal synthetic configs without `selection` only run opportunistically on dev/agents hosts.
+    return (ctx.has_bundle("dev") or ctx.has_bundle("agents")), False
 
 
 def _reconcile_pnpm(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> bool:
@@ -47,6 +47,9 @@ def _reconcile_pnpm(ctx: ReconcileContext, actions: list[str], issues: list[str]
     pnpm = resolve_tool("pnpm", ctx.env, ctx.home)
     if not pnpm:
         if strictly_selected:
+            if ctx.dry_run:
+                actions.append("configure pnpm after mise install")
+                return True
             issues.append("pnpm: selected in mise catalog but executable not found")
             return True
         return False
@@ -176,6 +179,9 @@ def _reconcile_herdr(ctx: ReconcileContext, actions: list[str], issues: list[str
     herdr_bin = str(real_herdr) if real_herdr else fallback_herdr
     if not herdr_bin or broken_local_shim:
         if strictly_selected:
+            if ctx.dry_run and not broken_local_shim:
+                actions.append("link herdr binary and plugin after mise install")
+                return True
             issues.append(f"herdr: {mise_which_err}" if mise_which_err else "herdr: selected in mise catalog but executable not found")
             return True
         return applied
@@ -195,10 +201,129 @@ def _reconcile_herdr(ctx: ReconcileContext, actions: list[str], issues: list[str
     return applied
 
 
-def _git_hook_path(ctx: ReconcileContext, git_bin: str, src: Path, hook_name: str) -> Path:
+def _git_repo_common_dir(ctx: ReconcileContext, git_bin: str, repo: Path) -> Path | None:
+    if repo.is_symlink() or not repo.is_dir():
+        return None
+    try:
+        st = repo.stat()
+    except OSError:
+        return None
+    if st.st_uid != os.getuid():
+        return None
+    top = run_cmd([git_bin, "-C", str(repo), "rev-parse", "--show-toplevel"], env=ctx.env, timeout=10)
+    if top.returncode != 0 or not (top.stdout or "").strip():
+        return None
+    try:
+        if Path((top.stdout or "").strip()).resolve() != repo.resolve():
+            return None
+    except OSError:
+        return None
+    cdir = run_cmd([git_bin, "-C", str(repo), "rev-parse", "--git-common-dir"], env=ctx.env, timeout=10)
+    if cdir.returncode != 0 or not (cdir.stdout or "").strip():
+        return None
+    raw = Path((cdir.stdout or "").strip())
+    resolved = (raw if raw.is_absolute() else repo / raw).resolve()
+    try:
+        if resolved.stat().st_uid != os.getuid():
+            return None
+    except OSError:
+        return None
+    return resolved
+
+
+def _git_hook_path(ctx: ReconcileContext, git_bin: str, src: Path, common_dir: Path, hook_name: str) -> Path | None:
     res = run_cmd([git_bin, "-C", str(src), "rev-parse", "--git-path", f"hooks/{hook_name}"], env=ctx.env, timeout=10)
     hook = Path((res.stdout or "").strip()) if res.returncode == 0 else src / f".git/hooks/{hook_name}"
-    return hook if hook.is_absolute() else src / hook
+    if not hook.is_absolute():
+        hook = src / hook
+    try:
+        resolved_parent = hook.parent.resolve()
+        if not resolved_parent.is_relative_to(common_dir):
+            return None
+    except OSError:
+        return None
+    return hook
+
+
+def _reconcile_git_repo(
+    ctx: ReconcileContext,
+    git_bin: str,
+    repo: Path,
+    *,
+    label: str,
+    digest_key: str,
+    want_pc_digest: str,
+    manage_textconv: bool,
+    out_digests: dict[str, str],
+    actions: list[str],
+    issues: list[str],
+) -> bool:
+    common_dir = _git_repo_common_dir(ctx, git_bin, repo)
+    if common_dir is None:
+        return False
+
+    applied = False
+    if manage_textconv:
+        identity = ctx.home / str((ctx.config.get("secrets") or {}).get("ageIdentity") or ".config/chezmoi/key.txt")
+        want_textconv = f"{resolve_tool('chezmoi', ctx.env, ctx.home) or 'chezmoi'} decrypt"
+        cur_tc = run_cmd([git_bin, "-C", str(repo), "config", "--local", "--get", "diff.age.textconv"], env=ctx.env, timeout=10)
+        if cur_tc.returncode not in (0, 1):
+            applied = True
+            detail = cmd_err(cur_tc)
+            msg = f"{label}: could not read local diff.age.textconv in {repo}"
+            issues.append(f"{msg}: {detail}" if detail else msg)
+        elif identity.is_file():
+            applied = True
+            if cur_tc.returncode != 0 or (cur_tc.stdout or "").strip() != want_textconv:
+                if ctx.dry_run:
+                    actions.append(f"git config diff.age.textconv ({label})")
+                elif run_checked(
+                    ctx, [git_bin, "-C", str(repo), "config", "--local", "diff.age.textconv", want_textconv],
+                    f"{label}: could not set diff.age.textconv in {repo}", issues, warn_prefix=None, timeout=10,
+                ):
+                    actions.append(f"configured git diff.age.textconv ({label})")
+        elif cur_tc.returncode == 0 and (cur_tc.stdout or "").strip():
+            applied = True
+            if ctx.dry_run:
+                actions.append(f"git config --unset diff.age.textconv ({label})")
+            elif run_checked(
+                ctx, [git_bin, "-C", str(repo), "config", "--local", "--unset", "diff.age.textconv"],
+                f"{label}: could not unset diff.age.textconv in {repo}", issues, warn_prefix=None, timeout=10,
+            ):
+                actions.append(f"unset git diff.age.textconv ({label})")
+
+    pre_commit = resolve_tool("pre-commit", ctx.env, ctx.home)
+    pc_hook = _git_hook_path(ctx, git_bin, repo, common_dir, "pre-commit")
+    if pre_commit and (repo / ".pre-commit-config.yaml").is_file() and pc_hook is not None:
+        applied = True
+        if not pc_hook.is_file() or out_digests.get(digest_key) != want_pc_digest:
+            if ctx.dry_run:
+                actions.append("pre-commit install" if label == "source-repo" else f"pre-commit install ({label})")
+            elif run_checked(
+                ctx, [pre_commit, "install"], f"{label}: pre-commit install failed in {repo}",
+                issues, warn_prefix=None, cwd=repo, timeout=30,
+            ):
+                out_digests[digest_key] = want_pc_digest
+                actions.append("installed pre-commit hooks" if label == "source-repo" else f"installed pre-commit hooks ({label})")
+
+    pp_hook = _git_hook_path(ctx, git_bin, repo, common_dir, "pre-push")
+    target = repo / ".github/scripts/check-secrets.py"
+    if target.is_file() and pp_hook is not None:
+        applied = True
+        if pp_hook.is_symlink() and os.readlink(pp_hook) == str(target):
+            pass
+        elif pp_hook.exists() or pp_hook.is_symlink():
+            ctx.warn(f"{label}: an unrelated pre-push hook exists; leaving it unchanged")
+        elif ctx.dry_run:
+            actions.append(f"link {pp_hook} -> {target}")
+        else:
+            try:
+                pp_hook.parent.mkdir(parents=True, exist_ok=True)
+                pp_hook.symlink_to(target)
+                actions.append("installed pre-push secret hook" if label == "source-repo" else f"installed pre-push secret hook ({label})")
+            except OSError as exc:
+                issues.append(f"{label}: could not install pre-push hook ({exc})")
+    return applied
 
 
 def _reconcile_source_repo(
@@ -207,77 +332,32 @@ def _reconcile_source_repo(
     actions: list[str],
     issues: list[str],
 ) -> tuple[dict[str, str], bool]:
-    """Configure git diff.age.textconv, pre-commit hooks, and pre-push secret hook."""
+    """Configure git diff.age.textconv, pre-commit hooks, and pre-push secret hooks."""
     src_raw = str(ctx.config.get("working_tree") or ctx.config.get("source_dir") or "").strip()
     out_digests = dict(prev_state.get("source_repo_digests") or {})
-    if not src_raw:
-        return out_digests, False
-    src = Path(src_raw)
     git_bin = resolve_tool("git", ctx.env, ctx.home)
-    if not git_bin or not src.is_dir() or run_cmd([git_bin, "-C", str(src), "rev-parse", "--git-dir"], env=ctx.env, timeout=10).returncode != 0:
+    if not git_bin:
         return out_digests, False
 
     applied = False
-    identity = ctx.home / str((ctx.config.get("secrets") or {}).get("ageIdentity") or ".config/chezmoi/key.txt")
-    want_textconv = f"{resolve_tool('chezmoi', ctx.env, ctx.home) or 'chezmoi'} decrypt"
-    cur_tc = run_cmd([git_bin, "-C", str(src), "config", "--local", "--get", "diff.age.textconv"], env=ctx.env, timeout=10)
-    if cur_tc.returncode not in (0, 1):
-        applied = True
-        detail = cmd_err(cur_tc)
-        msg = f"source-repo: could not read local diff.age.textconv in {src}"
-        issues.append(f"{msg}: {detail}" if detail else msg)
-    elif identity.is_file():
-        applied = True
-        if cur_tc.returncode != 0 or (cur_tc.stdout or "").strip() != want_textconv:
-            if ctx.dry_run:
-                actions.append("git config diff.age.textconv")
-            elif run_checked(
-                ctx, [git_bin, "-C", str(src), "config", "--local", "diff.age.textconv", want_textconv],
-                f"source-repo: could not set diff.age.textconv in {src}", issues, warn_prefix=None, timeout=10,
-            ):
-                actions.append("configured git diff.age.textconv")
-    elif cur_tc.returncode == 0 and (cur_tc.stdout or "").strip():
-        applied = True
-        if ctx.dry_run:
-            actions.append("git config --unset diff.age.textconv")
-        elif run_checked(
-            ctx, [git_bin, "-C", str(src), "config", "--local", "--unset", "diff.age.textconv"],
-            f"source-repo: could not unset diff.age.textconv in {src}", issues, warn_prefix=None, timeout=10,
-        ):
-            actions.append("unset git diff.age.textconv")
+    if src_raw:
+        want_pc_digest = str((ctx.config.get("digests") or {}).get("pre_commit_config") or "")
+        applied |= _reconcile_git_repo(
+            ctx, git_bin, Path(src_raw),
+            label="source-repo", digest_key="pre_commit_config", want_pc_digest=want_pc_digest,
+            manage_textconv=True, out_digests=out_digests, actions=actions, issues=issues,
+        )
 
-    pre_commit = resolve_tool("pre-commit", ctx.env, ctx.home)
-    want_pc_digest = str((ctx.config.get("digests") or {}).get("pre_commit_config") or "")
-    pc_hook = _git_hook_path(ctx, git_bin, src, "pre-commit")
-    if pre_commit and (src / ".pre-commit-config.yaml").is_file():
-        applied = True
-        if not pc_hook.is_file() or out_digests.get("pre_commit_config") != want_pc_digest:
-            if ctx.dry_run:
-                actions.append("pre-commit install")
-            elif run_checked(
-                ctx, [pre_commit, "install"], f"source-repo: pre-commit install failed in {src}",
-                issues, warn_prefix=None, cwd=src, timeout=30,
-            ):
-                out_digests["pre_commit_config"] = want_pc_digest
-                actions.append("installed pre-commit hooks")
+    # Also protect an attached private overlay repository (where encrypted .age files live).
+    if not ctx.private.is_symlink() and ctx.private.is_dir():
+        priv_pc = ctx.private / ".pre-commit-config.yaml"
+        priv_digest = sha256_file(priv_pc) if priv_pc.is_file() else ""
+        applied |= _reconcile_git_repo(
+            ctx, git_bin, ctx.private,
+            label="private-overlay", digest_key="private_pre_commit_config", want_pc_digest=priv_digest,
+            manage_textconv=True, out_digests=out_digests, actions=actions, issues=issues,
+        )
 
-    pp_hook = _git_hook_path(ctx, git_bin, src, "pre-push")
-    target = src / ".github/scripts/check-secrets.py"
-    if target.is_file():
-        applied = True
-        if pp_hook.is_symlink() and os.readlink(pp_hook) == str(target):
-            pass
-        elif pp_hook.exists() or pp_hook.is_symlink():
-            ctx.warn("source-repo: an unrelated pre-push hook exists; leaving it unchanged")
-        elif ctx.dry_run:
-            actions.append(f"link {pp_hook} -> {target}")
-        else:
-            try:
-                pp_hook.parent.mkdir(parents=True, exist_ok=True)
-                pp_hook.symlink_to(target)
-                actions.append("installed pre-push secret hook")
-            except OSError as exc:
-                issues.append(f"source-repo: could not install pre-push hook ({exc})")
     return out_digests, applied
 
 

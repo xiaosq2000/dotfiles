@@ -88,7 +88,7 @@ def check_generator(dest, snapshot):
 def clean_source(dest):
     shutil.copytree(ROOT / "tests/fixtures/clean_sample", dest / ".chezmoidata")
     for rel in (".chezmoi.toml.tmpl", ".chezmoiignore", ".chezmoidata/themes-rose-pine.toml",
-                ".chezmoitemplates/effective-trust", ".chezmoitemplates/software-selection", ".chezmoitemplates/theme-targets",
+                ".chezmoitemplates/effective-host", ".chezmoitemplates/software-selection", ".chezmoitemplates/theme-targets",
                 ".chezmoitemplates/starship-theme",
                 ".chezmoitemplates/fzf-theme-opts", ".chezmoitemplates/tmux-theme-conf",
                 "private_dot_config/starship/base.toml"):
@@ -203,7 +203,7 @@ def check_source(source, home):
     cmd = ["chezmoi", "--source", str(source), "--destination", str(home), "--no-tty",
            "--config", str(home / "chezmoi.toml")]
     data = source / ".chezmoidata"
-    machines = tomllib.loads((data / "machines.toml").read_text())["machines"]
+    profiles = tomllib.loads((data / "profiles.toml").read_text())["profiles"]
     bundles = tomllib.loads((data / "tools.toml").read_text())["bundles"]
     themes, schemes = {}, {}
     for path in data.glob("themes-*.toml"):
@@ -213,7 +213,7 @@ def check_source(source, home):
     clean = source != ROOT
     assert len(themes) == (3 if clean else 7)
     default = "rose-pine" if clean else "catppuccin-latte"
-    subprocess.run(cmd + ["init", "--promptString", f"machine={next(iter(machines))}",
+    subprocess.run(cmd + ["init", "--promptString", f"profile={next(iter(profiles))}",
                           "--promptString", f"theme={default}"], env=env, check=True)
     variants = {}
     for slug, theme in themes.items():
@@ -223,13 +223,13 @@ def check_source(source, home):
             "pack_dir": f"packs/{slug}", "nvim": {"plugin": schemes[theme["scheme"]]["nvimName"], "scheme": theme["nvim"]},
         }
     checked_packs = False
-    for name, machine in machines.items():
-        profile = cmd + ["--override-data", json.dumps({"machine": name})]
+    for name, prof_spec in profiles.items():
+        profile = cmd + ["--override-data", json.dumps({"profile": name, "host": ""})]
         output = subprocess.check_output(
             profile + ["dump", "--exclude", "externals", "--format", "json", str(home / DEST)], env=env, text=True,
         )
         entries = json.loads(output)
-        targets = expected_targets(machine, bundles)
+        targets = expected_targets(prof_spec, bundles)
         ignore = subprocess.check_output(
             profile + ["execute-template", "--file", str(source / ".chezmoiignore")], env=env, text=True,
         ).splitlines()

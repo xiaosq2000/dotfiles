@@ -553,7 +553,7 @@ if has sheldon; then
     eval "$(sheldon source)"
 else
     warning "sheldon not found; no zsh plugins are loaded."
-    hint "it comes from the core bundle; check .chezmoidata/machines.toml"
+    hint "it comes from the core bundle; check .chezmoidata/profiles.toml"
 fi
 
 if has lazygit && [[ -r ${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/themes/current/lazygit.yml ]]; then
@@ -749,7 +749,8 @@ setup_ros2() {
 }
 
 # Optional machine-local or private-overlay shell extensions.
-for _df_rc in "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/shell.d"/*.zsh(N); do
+for _df_rc in "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/shell.d"/*.zsh(N) \
+              "${XDG_DATA_HOME:-$HOME/.local/share}/dotfiles/personal/shell.d"/*.zsh(N); do
     [[ -r "$_df_rc" ]] && source "$_df_rc"
 done
 unset _df_rc

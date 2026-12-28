@@ -38,6 +38,8 @@ pub struct JailPlan {
     ro_empty_dirs: Vec<PathBuf>,
     hide_home_dirs: Vec<PathBuf>,
     masked_dirs: Vec<PathBuf>,
+    #[serde(skip)]
+    post_mask_rw_dirs: Vec<PathBuf>,
     masked_files: Vec<PathBuf>,
     #[serde(skip)]
     hide_system_dirs: Vec<PathBuf>,
@@ -308,6 +310,7 @@ impl JailPlan {
             &mut self.ro_empty_dirs,
             &mut self.hide_home_dirs,
             &mut self.masked_dirs,
+            &mut self.post_mask_rw_dirs,
             &mut self.masked_files,
             &mut self.hide_system_dirs,
             &mut self.allowed_sockets,
@@ -424,9 +427,11 @@ pub fn collect_plan(
             .map(under_home)
             .filter(|p| p.exists()),
     );
+    let config_root = resolve(&home.join(".config")).unwrap_or_else(|_| home.join(".config"));
     for raw in &jail.machine_rw_dirs {
         if let Ok(path) = expand_home(Path::new(raw), &home).canonicalize()
             && !overlaps_protected(&path, &home, &protected)
+            && !path.starts_with(&config_root)
         {
             plan.rw_dirs.push(path);
         }
@@ -438,31 +443,6 @@ pub fn collect_plan(
         plan.rw_files
             .extend(cfg.rw_files.iter().map(under_home).filter(non_dir));
     }
-    plan.masked_dirs.extend(
-        policy
-            .secrets
-            .masked_dirs
-            .iter()
-            .map(under_home)
-            .chain([home.join(".config/gh")])
-            .filter(|p| p.is_dir()),
-    );
-    let gh_hosts = plan
-        .access
-        .mask_gh
-        .then(|| plan.gh_agent_dir.join("hosts.yml"));
-    plan.masked_files.extend(
-        policy
-            .secrets
-            .masked_files
-            .iter()
-            .map(under_home)
-            .chain(gh_hosts)
-            .filter(non_dir)
-            .filter(|p| {
-                !cfg.is_some_and(|c| c.own_auth_files.iter().any(|rel| home.join(rel) == *p))
-            }),
-    );
     // A bind of a descendant (or an alias) would escape masks on its parent.
     for path in plan
         .ro_dirs
@@ -492,6 +472,98 @@ pub fn collect_plan(
         validate_rw_target(&resolve(dir)?, "writable bind", &home, &write_roots)?;
     }
     plan.ro_dirs.extend(plan.extra_ro.iter().cloned());
+    // Compute masks AFTER all RW/RO mounts (including SSH public dirs, checkouts,
+    // and --ro) are finalized so absent credentials, symlinked mount aliases, and
+    // atomic host replacements under ANY exposed directory (RW or RO) are isolated
+    // via parent-dir `--tmpfs`.
+    let exposed_roots: Vec<(PathBuf, PathBuf)> = plan
+        .rw_dirs
+        .iter()
+        .chain(&plan.ro_dirs)
+        .map(|root| {
+            let resolved = resolve(root).unwrap_or_else(|_| root.clone());
+            (root.clone(), resolved)
+        })
+        .collect();
+    let exposed_aliases = |p: &Path| -> Vec<PathBuf> {
+        let p_res = resolve(p).unwrap_or_else(|_| p.to_path_buf());
+        let mut out = Vec::new();
+        for (root, root_res) in &exposed_roots {
+            if p.starts_with(root) && p != root {
+                out.push(p.to_path_buf());
+            }
+            if p_res.starts_with(root_res)
+                && p_res != *root_res
+                && let Ok(rel) = p_res.strip_prefix(root_res)
+            {
+                let mapped = root.join(rel);
+                if !out.contains(&mapped) {
+                    out.push(mapped);
+                }
+            }
+        }
+        out
+    };
+    for cand in policy
+        .secrets
+        .masked_dirs
+        .iter()
+        .map(under_home)
+        .chain([home.join(".config/gh")])
+    {
+        let aliases = exposed_aliases(&cand);
+        if cand.is_dir() || !aliases.is_empty() {
+            plan.masked_dirs.push(cand);
+            plan.masked_dirs.extend(aliases);
+        }
+    }
+    let gh_hosts = plan
+        .access
+        .mask_gh
+        .then(|| plan.gh_agent_dir.join("hosts.yml"));
+    for cand in policy
+        .secrets
+        .masked_files
+        .iter()
+        .map(under_home)
+        .chain(gh_hosts)
+        .filter(|p| {
+            !cfg.is_some_and(|c| c.own_auth_files.iter().any(|rel| home.join(rel) == *p))
+        })
+    {
+        let aliases = exposed_aliases(&cand);
+        if non_dir(&cand) || !aliases.is_empty() {
+            plan.masked_files.push(cand);
+            plan.masked_files.extend(aliases);
+        }
+    }
+    // File bind-mounts (`--ro-bind /dev/null <file>`) do NOT survive host-side
+    // atomic `rename()` replacements inside a shared host directory (RW or RO).
+    // Isolate the entire credential-bearing parent directory with `--tmpfs` instead,
+    // and selectively re-expose explicitly safe non-secret HF cache subdirectories.
+    let hf_cache = home.join(".cache/huggingface");
+    let mut parent_masks = Vec::new();
+    for file in &plan.masked_files {
+        for mapped in exposed_aliases(file) {
+            if let Some(parent) = mapped.parent()
+                && parent != home
+            {
+                parent_masks.push(parent.to_path_buf());
+            }
+        }
+    }
+    plan.masked_dirs.extend(parent_masks);
+    if plan.masked_dirs.contains(&hf_cache) && plan.rw_dirs.contains(&home.join(".cache")) {
+        for sub in ["hub", "datasets", "assets", "xet", "modules"] {
+            let dir = hf_cache.join(sub);
+            if dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+                && let Ok(resolved) = resolve(&dir)
+                && !overlaps_protected(&resolved, &home, &protected)
+            {
+                plan.post_mask_rw_dirs.push(dir);
+            }
+        }
+    }
     // Reapply nested read-only mounts after all writable parents, but
     // before the more specific Git locks (including linked worktrees).
     let nested = plan
@@ -585,6 +657,97 @@ pub fn prepare_sandbox_env(
     env
 }
 
+/// Safely pre-create absent secret mountpoints inside writable parent dirs (e.g. ~/.cache)
+/// right before executing bwrap so post-launch secrets never appear inside long-lived jails
+/// and bwrap does not create 0755/0444 host stubs that break host tools.
+pub fn stage_absent_rw_masks(plan: &JailPlan) -> Result<()> {
+    use std::fs::{DirBuilder, OpenOptions};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    fn ensure_dir_chain(root: &Path, target_dir: &Path, leaf_mode: u32) -> Result<()> {
+        let Ok(rel) = target_dir.strip_prefix(root) else {
+            return Ok(());
+        };
+        let mut cur = root.to_path_buf();
+        let comps: Vec<_> = rel.components().collect();
+        for (idx, comp) in comps.iter().enumerate() {
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    ensure!(
+                        !meta.is_symlink() && meta.is_dir(),
+                        "unsafe non-directory or symlink at masked mountpoint {}",
+                        cur.display()
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let mode = if idx + 1 == comps.len() { leaf_mode } else { 0o700 };
+                    DirBuilder::new().mode(mode).create(&cur)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    for dir in &plan.masked_dirs {
+        let Some(exposed_root) = plan
+            .rw_dirs
+            .iter()
+            .chain(&plan.ro_dirs)
+            .find(|r| r.starts_with(&plan.home) && dir.starts_with(r) && dir != *r)
+        else {
+            continue;
+        };
+        if dir.symlink_metadata().is_err() {
+            ensure_dir_chain(exposed_root, dir, 0o700)?;
+        }
+    }
+    for file in &plan.masked_files {
+        // When a masked file's parent directory is already covered by a private tmpfs
+        // in `masked_dirs`, bwrap creates any file mountpoint inside that tmpfs without
+        // touching the host filesystem (and without leaving bogus empty credential stubs).
+        if plan.masked_dirs.iter().any(|d| file.starts_with(d)) {
+            continue;
+        }
+        let Some(exposed_root) = plan
+            .rw_dirs
+            .iter()
+            .chain(&plan.ro_dirs)
+            .find(|r| r.starts_with(&plan.home) && file.starts_with(r) && file != *r)
+        else {
+            continue;
+        };
+        match fs::symlink_metadata(file) {
+            Ok(meta) => {
+                ensure!(
+                    !meta.is_symlink() && !meta.is_dir(),
+                    "unsafe masked file mountpoint {}",
+                    file.display()
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = file.parent() {
+                    ensure_dir_chain(exposed_root, parent, 0o700)?;
+                }
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(file)
+                {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 pub fn build_bwrap_argv(
     plan: &JailPlan,
     cmd: &[String],
@@ -663,6 +826,9 @@ pub fn build_bwrap_argv(
         .filter(mounted)
     {
         argv.extend(["--tmpfs".into(), path.display().to_string()]);
+    }
+    for path in &plan.post_mask_rw_dirs {
+        argv.extend(bind("--bind", path));
     }
     for path in plan.masked_files.iter().filter(mounted) {
         argv.extend([

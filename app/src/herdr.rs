@@ -532,28 +532,29 @@ pub fn resolve_saved_machine<'a>(
     }
 }
 
-fn machine_selects_herdr(machine: &str, data: &ChezmoiData) -> bool {
-    let Some(spec) = data.machines.get(machine) else {
+fn machine_selects_herdr(target: &str, data: &ChezmoiData) -> bool {
+    let Ok(spec) = data.resolve_target(target) else {
         return false;
     };
     if spec.software.exclude_mise.contains("herdr")
-        || (machine == data.machine && data.local.exclude_mise.contains("herdr"))
+        || (target == data.active_target_name() && data.local.exclude_mise.contains("herdr"))
     {
         return false;
     }
     !spec.herdr_machines.is_empty()
-        || (data.bundles.is_empty() && spec.bundles.iter().any(|b| b == "dev"))
-        || data.effective_selection(machine).mise.contains("herdr")
+        || (data.bundles.is_empty() && spec.has_bundle("agents"))
+        || data.effective_selection(target).mise.contains("herdr")
 }
 
 fn current_machine_herdr_meta(data: Option<&ChezmoiData>) -> (String, bool, Vec<String>) {
     let Some(d) = data else {
         return (String::new(), false, Vec::new());
     };
-    let spec = d.machines.get(&d.machine);
-    let dev_selected = machine_selects_herdr(&d.machine, d);
-    let declared = spec.map(|m| m.herdr_machines.clone()).unwrap_or_default();
-    (d.machine.clone(), dev_selected, declared)
+    let name = d.active_target_name().to_string();
+    let spec = d.active_target().ok();
+    let dev_selected = machine_selects_herdr(&name, d);
+    let declared = spec.map(|m| m.herdr_machines).unwrap_or_default();
+    (name, dev_selected, declared)
 }
 
 /// Zero-subprocess bootstrap report for instant TUI Frame 1 (<5 ms).
@@ -720,13 +721,12 @@ pub fn completion_candidates(data: Option<&ChezmoiData>) -> Vec<(String, String)
         }
     }
     if let Some(d) = data {
-        for (name, spec) in &d.machines {
-            if name != &d.machine
-                && !spec.is_virtual
-                && machine_selects_herdr(name, d)
-                && seen.insert(name.clone())
+        for spec in d.resolved_hosts() {
+            if spec.name != d.active_target_name()
+                && machine_selects_herdr(&spec.name, d)
+                && seen.insert(spec.name.clone())
             {
-                items.push((name.clone(), spec.description.clone()));
+                items.push((spec.name, spec.description));
             }
         }
     }
@@ -852,7 +852,12 @@ fn print_status_pretty(report: &HerdrReport) {
 }
 
 fn cmd_status(probe: bool, json_out: bool) -> Result<i32> {
-    let data = load_chezmoi_data().ok();
+    let data = if crate::infra::in_agent_jail() {
+        let (_, d) = crate::infra::deployed_context(&home_dir());
+        d.has_targets().then_some(d)
+    } else {
+        load_chezmoi_data().ok()
+    };
     let spinner = (probe && !json_out).then(|| Spinner::start("Probing Herdr SSH machines..."));
     let report = collect_report_from_data(data.as_ref(), probe);
     if let Some(s) = spinner {
@@ -874,13 +879,14 @@ fn cmd_sync(dry_run: bool) -> Result<i32> {
     let herdr_bin = require_herdr_bin()?;
     let data = load_chezmoi_data().map_err(|e| anyhow::anyhow!(e))?;
     let declared = data
-        .machines
-        .get(&data.machine)
-        .map(|m| m.herdr_machines.clone())
+        .active_target()
+        .ok()
+        .map(|m| m.herdr_machines)
         .unwrap_or_default();
     let saved = list_saved_machines(&herdr_bin).map_err(|e| anyhow::anyhow!(e))?;
     let plan = plan_sync(&declared, &saved);
     let u = Ui::stdout();
+    let active = data.active_target_name();
 
     u.print_step(
         if dry_run {
@@ -888,7 +894,7 @@ fn cmd_sync(dry_run: bool) -> Result<i32> {
         } else {
             "herdr sync"
         },
-        (!data.machine.is_empty()).then_some(data.machine.as_str()),
+        (!active.is_empty()).then_some(active),
     );
 
     for (name, _) in &plan.already_enabled {
@@ -1282,36 +1288,37 @@ mod tests {
     #[test]
     fn machine_selects_herdr_checks_bundle_contents_and_declared_peers() {
         let mut data = ChezmoiData::default();
+        data.bundles.insert("core".to_string(), crate::model::BundleSpec::default());
         data.bundles.insert(
-            "dev".to_string(),
+            "agents".to_string(),
             crate::model::BundleSpec {
                 mise: vec!["uv".to_string(), "ruff".to_string()],
                 ..Default::default()
             },
         );
-        let clean_spec = crate::model::MachineSpec {
-            bundles: vec!["core".to_string(), "dev".to_string()],
+        let clean_spec = crate::model::HostSpec {
+            bundles: Some(vec!["core".to_string(), "agents".to_string()]),
             ..Default::default()
         };
-        data.machine = "host".into();
-        data.machines.insert(data.machine.clone(), clean_spec);
+        data.host = "host".into();
+        data.hosts.insert(data.host.clone(), clean_spec);
         assert!(!super::machine_selects_herdr("host", &data));
 
-        data.bundles.get_mut("dev").unwrap().mise.push("herdr".to_string());
+        data.bundles.get_mut("agents").unwrap().mise.push("herdr".to_string());
         assert!(super::machine_selects_herdr("host", &data));
         data.local.exclude_mise.insert("herdr".into());
         assert!(!super::machine_selects_herdr("host", &data));
 
         // Explicit herdrMachines also opts in even without herdr in bundles.
-        data.bundles.get_mut("dev").unwrap().mise.clear();
-        let peer_spec = crate::model::MachineSpec {
-            bundles: vec!["core".to_string()],
+        data.bundles.get_mut("agents").unwrap().mise.clear();
+        let peer_spec = crate::model::HostSpec {
+            bundles: Some(vec!["core".to_string()]),
             herdr_machines: vec!["peer-a".to_string()],
             ..Default::default()
         };
-        data.machines.insert("peer".into(), peer_spec.clone());
+        data.hosts.insert("peer".into(), peer_spec.clone());
         assert!(super::machine_selects_herdr("peer", &data));
-        data.machines.insert("host".into(), peer_spec);
+        data.hosts.insert("host".into(), peer_spec);
         assert!(!super::machine_selects_herdr("host", &data));
     }
 }

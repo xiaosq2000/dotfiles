@@ -162,21 +162,29 @@ def _write_context(
     bundles: list[str] | None = None,
     bundle_defs: dict[str, dict[str, object]] | None = None,
 ) -> None:
-    machine_spec: dict[str, object] = {"bundles": list(bundles if bundles is not None else ["core"])}
+    bundle_list = list(bundles if bundles is not None else ["core"])
+    defs = dict(bundle_defs) if bundle_defs is not None else {"core": {"description": "core"}}
     if providers is not None:
-        machine_spec["hardware_providers"] = list(providers)
+        defs["hw"] = {"description": "hardware", "hardware_providers": list(providers)}
+        if "hw" not in bundle_list:
+            bundle_list.append("hw")
+    for b in bundle_list:
+        defs.setdefault(b, {"description": b})
+    host_spec: dict[str, object] = {"bundles": bundle_list}
     ctx = {
-        "schema_version": 1,
+        "schema_version": 2,
         "source_dir": str(source),
         "working_tree": str(source),
-        "machine": "test-host",
+        "host": "test-host",
+        "profile": "",
         "theme": "rose-pine",
-        "machines": {"test-host": machine_spec},
-        "bundles": bundle_defs if bundle_defs is not None else {"core": {"description": "core"}},
+        "hosts": {"test-host": host_spec},
+        "bundles": defs,
     }
     ctx_path = home / ".config/dotfiles/context.json"
     _mkdir_safe(ctx_path.parent, 0o755)
     ctx_path.write_text(json.dumps(ctx, indent=2) + "\n", encoding="utf-8")
+    ctx_path.chmod(0o644)
 
 
 def _setup_isolated(
@@ -361,8 +369,7 @@ def test_happy_path_and_precedence(app_bin: str) -> None:
         assert ["run", "boost"] in calls, calls
         assert ["run", "fail"] in calls, calls
 
-        # Precedence: bundle order (deduplicated) when machine omits `hardware_providers`,
-        # then machine override wins in exact declared order.
+        # Precedence: bundle order (deduplicated) determines provider order.
         second_marker = root / "second.ran"
         _write_exec(hw_dir / "first", _static_provider_script(_card_payload("first")))
         _write_exec(hw_dir / "second", _static_provider_script(_card_payload("second"), marker=second_marker))
@@ -372,6 +379,7 @@ def test_happy_path_and_precedence(app_bin: str) -> None:
             "core": {"description": "core"},
             "b1": {"description": "b1", "hardware_providers": ["first", "second"]},
             "b2": {"description": "b2", "hardware_providers": ["second", "third"]},
+            "b3": {"description": "b3", "hardware_providers": ["third", "first"]},
         }
         _write_context(home, source, providers=None, bundles=["core", "b1", "b2"], bundle_defs=bundle_defs)
         b_res = _run([app_bin, "hardware", "status", "--json"], env=env, cwd=home)
@@ -382,14 +390,14 @@ def test_happy_path_and_precedence(app_bin: str) -> None:
         _write_context(
             home,
             source,
-            providers=["third", "first"],
-            bundles=["core", "b1", "b2"],
+            providers=None,
+            bundles=["core", "b3"],
             bundle_defs=bundle_defs,
         )
         m_res = _run([app_bin, "hardware", "status", "--json"], env=env, cwd=home)
         assert m_res.returncode == 0, m_res.stdout + m_res.stderr
         assert [c["id"] for c in json.loads(m_res.stdout)["cards"]] == ["third", "first"]
-        assert not second_marker.exists(), "provider excluded by machine override must not execute"
+        assert not second_marker.exists(), "provider excluded by bundle selection must not execute"
 
     print("ok       happy path, CLI run, --help safety, and allowlist precedence")
 

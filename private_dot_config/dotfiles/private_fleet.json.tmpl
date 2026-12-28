@@ -1,7 +1,28 @@
+{{- $h := includeTemplate "effective-host" . | fromJson -}}
+{{- $profilesOut := dict -}}
+{{- $profilesGen := dict -}}
+{{- range $pname, $p := (get . "profiles" | default dict) -}}
+{{-   $_ := set $profilesOut $pname (pick $p "description" "bundles" "manageSystem") -}}
+{{-   $_ := set $profilesGen $pname (dict
+        "bundles" (get $p "bundles" | default list)
+        "manageSystem" (and (hasKey $p "manageSystem") (eq (index $p "manageSystem") true))
+      ) -}}
+{{- end -}}
+{{- $generation := dict
+      "bundles" $h.bundles
+      "host" $h.host
+      "manageSystem" $h.manageSystem
+      "profile" (ternary "" $h.profile (eq $h.kind "host"))
+      "profiles" $profilesGen
+      "trust" $h.trust
+    | toJson | sha256sum -}}
 {{- dict
-    "schema_version" 1
-    "machine" .machine
-    "machines" .machines
+    "schema_version" 2
+    "generation" $generation
+    "host" $h.host
+    "profile" (ternary "" $h.profile (eq $h.kind "host"))
+    "profiles" $profilesOut
+    "hosts" (get . "hosts" | default dict)
     "vpns" (get . "vpns" | default dict)
     "wireguard" (get . "wireguard" | default dict)
     | toJson }}

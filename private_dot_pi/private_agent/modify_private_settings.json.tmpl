@@ -1,4 +1,5 @@
-{{- $spec := dict "agents" .agents "bundles" (index .machines .machine).bundles | toJson -}}
+{{- $h := includeTemplate "effective-host" . | fromJson -}}
+{{- $spec := dict "agents" .agents "bundles" $h.bundles | toJson -}}
 #!/bin/sh
 # Thin shim delegating ~/.pi/agent/settings.json reconciliation to agent-reconcile.py.
 if ! command -v python3 >/dev/null 2>&1; then

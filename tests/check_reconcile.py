@@ -84,7 +84,17 @@ class ReconcileEnv:
     def write_cfg(self, data: dict[str, Any], path: Path | None = None) -> Path:
         target = path or self.cfg_path
         target.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"schema_version": 1, "machine": "host", "bundles": ["core"], **data}
+        payload: dict[str, Any] = {
+            "schema_version": 3,
+            "target": "host",
+            "kind": "host",
+            "host": "host",
+            "bundles": ["core"],
+            **data,
+        }
+        if "alma" in payload.get("bundles", []):
+            payload.setdefault("trust", "personal")
+            payload.setdefault("manage_system", True)
         target.write_text(json.dumps(payload), encoding="utf-8")
         return target
 
@@ -309,7 +319,7 @@ sys.exit(0)
 
 def test_cli_scoping_and_fail_closed() -> None:
     with ReconcileEnv("dotfiles-rec-scope-") as env:
-        env.write_cfg({"machine": "desktop", "bundles": ["core", "dev", "desktop"]})
+        env.write_cfg({"target": "desktop", "kind": "profile", "host": "", "profile": "desktop", "bundles": ["core", "dev", "agents", "desktop"]})
 
         # Re-entrancy & upgrade batch short-circuit (<1ms no-op, writes no state).
         for trigger in ("mise", "fetch"):
@@ -374,7 +384,6 @@ def test_cli_scoping_and_fail_closed() -> None:
         manifest.write_text("# Managed\n/etc/sysctl.d/90-dotfiles-network.conf\n", encoding="utf-8")
         sys_cfg = env.write_cfg(
             {
-                "sudo": True,
                 "manage_system": True,
                 "source_dir": str(env.home / "nonexistent-checkout"),
                 "system_policy": {"manifest_path": str(manifest), "allowed_prune_prefixes": ["/etc/sysctl.d/"], "test_root_prefix": str(fake_root)},
@@ -384,22 +393,30 @@ def test_cli_scoping_and_fail_closed() -> None:
         r_sys, p_sys = env.run_json(["--domain", "system", "--config", str(sys_cfg), "--dry-run"], check=False)
         assert r_sys.returncode == 1 and p_sys["status"] == "error" and p_sys["actions"] == [], p_sys
 
-    # Rendered reconcile.json.tmpl invariants (when chezmoi is installed).
+    # Rendered reconcile.json.tmpl invariants (isolated HOME/XDG so host private overlay cannot mask public bugs).
     if shutil.which("chezmoi"):
         tmpl = ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl"
-        for machine, expect_nonempty in (("server", False), ("desktop", True), ("container", False)):
-            raw = subprocess.check_output(
-                ["chezmoi", "--source", str(ROOT), "--no-tty", "--override-data", json.dumps({"machine": machine}), "execute-template", "--file", str(tmpl)],
-                text=True,
-            )
-            parsed = json.loads(raw)
-            assert parsed["refresh_service"] is False
-            assert parsed["companions"] == []
-            layers = {"mise", "pixi", "fetch", "sheldon"}
-            assert layers <= parsed["upgrade_catalog"]["groups"].keys()
-            assert {t["layer"] for t in parsed["upgrade_catalog"]["targets"]} <= layers
-            sys_digest = parsed["digests"]["system_tree"]
-            assert (len(sys_digest) == 64) if expect_nonempty else (sys_digest == ""), (machine, sys_digest)
+        with tempfile.TemporaryDirectory(prefix="dotfiles-tmpl-iso-") as iso_td:
+            iso_home = Path(iso_td)
+            iso_env = {
+                "HOME": str(iso_home),
+                "XDG_CONFIG_HOME": str(iso_home / ".config"),
+                "XDG_DATA_HOME": str(iso_home / ".local/share"),
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            }
+            for prof, expect_nonempty in (("server", False), ("desktop", True), ("container", False)):
+                raw = subprocess.check_output(
+                    ["chezmoi", "--source", str(ROOT), "--no-tty", "--override-data", json.dumps({"profile": prof, "host": ""}), "execute-template", "--file", str(tmpl)],
+                    env=iso_env, text=True,
+                )
+                parsed = json.loads(raw)
+                assert parsed["refresh_service"] is False
+                assert parsed["companions"] == []
+                layers = {"mise", "pixi", "fetch", "sheldon"}
+                assert layers <= parsed["upgrade_catalog"]["groups"].keys()
+                assert {t["layer"] for t in parsed["upgrade_catalog"]["targets"]} <= layers
+                sys_digest = parsed["digests"]["system_tree"]
+                assert (len(sys_digest) == 64) if expect_nonempty else (sys_digest == ""), (prof, sys_digest)
 
 
 # --- 2. Secrets Domain --------------------------------------------------------------------------
@@ -412,20 +429,25 @@ def test_overlay() -> None:
         for root in (public, shared, personal):
             root.mkdir(parents=True)
         (public / "dot_public").write_text("base")
-        (shared / "dot_shared.tmpl").write_text("{{ .machine }} {{ .trust }}")
+        (shared / "dot_shared.tmpl").write_text("{{ .target }} {{ .trust }}")
         (personal / "dot_personal").write_text("private")
         chezmoi = shutil.which("chezmoi")
         if chezmoi:
             (env.stubs / "chezmoi").symlink_to(chezmoi)
-        cfg = {"schema_version": 2, "source_dir": str(public), "trust": "personal", "bundles": ["vault", "secrets"],
+        cfg = {"schema_version": 3, "target": "host", "kind": "host", "host": "host",
+               "source_dir": str(public), "trust": "personal", "bundles": ["core"],
                "secrets": {"ageRecipient": "age1shared", "personal": {"ageRecipient": "age1personal"}}}
         args = ["--domain", "overlay"]
-        env.write_cfg({"bundles": ["vault"]})
-        assert env.run(args, check=False).returncode == 1
-        for patch in ({"schema_version": 3}, {"trust": "unknown"}, {"trust": "public"}, {"trust": "shared"},
-                      {"bundles": ["vault"]}, {"secrets": {"ageRecipient": "same", "personal": {"ageRecipient": "same"}}}):
+        for patch in ({"schema_version": 2}, {"trust": "unknown"}, {"kind": "profile", "trust": "personal"},
+                      {"kind": "host", "target": "host", "host": "other"},
+                      {"kind": "profile", "target": "minimal", "host": "bad"},
+                      {"manage_system": "false"},
+                      {"sudo": True}, {"virtual": True}, {"hardware_providers": ["keymap"]},
+                      {"bundles": ["core"], "alma": True, "trust": "personal", "manage_system": True},
+                      {"bundles": ["alma"], "trust": "shared", "manage_system": True},
+                      {"secrets": {"ageRecipient": "same", "personal": {"ageRecipient": "same"}}}):
             env.write_cfg({**cfg, **patch})
-            assert env.run(args, check=False).returncode == 1
+            assert env.run(args, check=False).returncode == 1, patch
         env.write_cfg({**cfg, "secrets": {"ageRecipient": "shared", "ageIdentity": "../a",
                                          "personal": {"ageRecipient": "personal", "ageIdentity": "../b"}}})
         result, report = env.run_json(["--domain", "secrets"], check=False)
@@ -445,6 +467,30 @@ def test_overlay() -> None:
         assert result.returncode == 1 and "unsafe shared identity permissions" in report["domains"]["overlay"]["summary"]
         (keys / "key.txt").chmod(0o600)
         if chezmoi:
+            # Personal-tier deployment requires a valid deployed policy.json (fail-closed).
+            pol_path = env.home / ".config/dotfiles/policy.json"
+            pol_path.parent.mkdir(parents=True, exist_ok=True)
+            res_nopol, rep_nopol = env.run_json(args, check=False)
+            assert res_nopol.returncode == 1 and "policy.json" in rep_nopol["domains"]["overlay"]["summary"], rep_nopol
+            pol_path.write_text("{bad json")
+            res_badpol, rep_badpol = env.run_json(args, check=False)
+            assert res_badpol.returncode == 1 and "policy.json" in rep_badpol["domains"]["overlay"]["summary"], rep_badpol
+            pol_path.write_text(json.dumps({"secrets": {}, "jail": {"home_ro_dirs": "not-a-list"}}))
+            res_badtype, rep_badtype = env.run_json(args, check=False)
+            assert res_badtype.returncode == 1 and "home_ro_dirs" in rep_badtype["domains"]["overlay"]["summary"], rep_badtype
+            real_pixi = env.home / "real-pixi-dest"
+            real_pixi.mkdir(parents=True, exist_ok=True)
+            link_pixi = env.home / "pixi-link"
+            link_pixi.symlink_to(real_pixi)
+            pol_path.write_text(json.dumps({
+                "secrets": {"masked_dirs": [".local/share/dotfiles/personal"], "masked_files": [".codex/auth.json"]},
+                "jail": {
+                    "gh_agent_dir": ".config/gh-agent",
+                    "home_ro_dirs": [".config/dotfiles/shell.d"],
+                    "machine_rw_dirs": [str(env.home / "relocated-pixi"), str(link_pixi)],
+                    "agents": {"codex": {"rw_dirs": [".codex"], "own_auth_files": [".codex/auth.json"]}},
+                },
+            }))
             for bad in ("dot_shared", "dot_public/child", "dot_agents/doc", "dot_config/chezmoi/key.txt",
                         ".chezmoiscripts/run_test", "exact_dot_dir/file", "remove_dot_file", ".chezmoiremove",
                         "encrypted_run_once_pwn.sh.age", "modify_dot_bashrc", ".chezmoiremove.tmpl",
@@ -481,7 +527,7 @@ def test_overlay() -> None:
             collision.unlink()
             assert env.run_json(args)[1]["domains"]["overlay"]["reason"] == "personal_key_missing"
             assert (env.home / ".personal").read_text() == "private" and (env.home / ".second").read_text() == "ok"
-            env.write_cfg({**cfg, "trust": "shared", "bundles": ["secrets"]})
+            env.write_cfg({**cfg, "trust": "shared", "bundles": ["core"]})
             assert env.run_json(args)[1]["status"] == "ok"
         else:
             state.mkdir(parents=True, exist_ok=True)
@@ -493,6 +539,66 @@ def test_overlay() -> None:
         for _ in range(2):
             assert env.run_json(args)[1]["domains"]["overlay"]["reason"] == "overlay_unavailable"
             private.mkdir(exist_ok=True)
+        # Carbon-1 + R2-P1: personal/ targets exposed via policy.json, gh-agent, ssh public dirs,
+        # agent own_auth_files, or machine_rw_dirs must all fail closed.
+        private.with_name("offline").rename(private)
+        if chezmoi:
+            for exposed_rel in (
+                "private_dot_config/dotfiles/shell.d/20-personal.zsh",
+                "private_dot_config/gh-agent/hosts.yml",
+                "private_dot_ssh/config.d/99-personal.conf",
+                "private_dot_ssh/demo.pub",
+                "private_dot_codex/auth.json",
+                "relocated-pixi/secret.txt",
+                "real-pixi-dest/secret.txt",
+            ):
+                bad_personal = personal / exposed_rel
+                bad_personal.parent.mkdir(parents=True, exist_ok=True)
+                bad_personal.write_text("# secret personal data\n")
+                res_leak, rep_leak = env.run_json(args, check=False)
+                assert res_leak.returncode == 1 and "exposed to agent-jail" in rep_leak["domains"]["overlay"]["summary"], (exposed_rel, rep_leak)
+                top = exposed_rel.split("/")[0]
+                shutil.rmtree(personal / top)
+            # R3-P1 + R4-P1: Omitting home_ro_dirs inherits full Rust defaults (.config/nvim),
+            # symlinked home_ro_dirs destinations are rejected, and whitespace-padded masked_files
+            # are NOT stripped into false masks.
+            saved_pol = pol_path.read_text()
+            pol_path.write_text(json.dumps({"secrets": {"masked_dirs": [".local/share/dotfiles/personal"]}, "jail": {}}))
+            bad_nvim = personal / "private_dot_config/nvim/secret.lua"
+            bad_nvim.parent.mkdir(parents=True, exist_ok=True)
+            bad_nvim.write_text("-- secret\n")
+            res_nvim, rep_nvim = env.run_json(args, check=False)
+            assert res_nvim.returncode == 1 and "exposed to agent-jail" in rep_nvim["domains"]["overlay"]["summary"], rep_nvim
+            shutil.rmtree(personal / "private_dot_config")
+            real_ro = env.home / "real-ro-dest"
+            real_ro.mkdir(parents=True, exist_ok=True)
+            (env.home / ".config/link-ro").symlink_to(real_ro)
+            (env.home / ".ssh").mkdir(parents=True, exist_ok=True)
+            ssh_pub_dest = env.home / "ssh-pub-dest.txt"
+            (env.home / ".ssh/alias.pub").symlink_to(ssh_pub_dest)
+            (env.home / ".ssh/netrc-leak.pub").symlink_to(env.home / ".netrc")
+            pol_path.write_text(json.dumps({
+                "secrets": {"masked_files": [" .config/dotfiles/shell.d/20-personal.zsh ", ".netrc"]},
+                "jail": {"home_ro_dirs": [".config/link-ro", ".config/dotfiles/shell.d"]},
+            }))
+            for extra_exposed in ("real-ro-dest/secret.txt", "private_dot_config/dotfiles/shell.d/20-personal.zsh", "ssh-pub-dest.txt", "dot_netrc"):
+                bp = personal / extra_exposed
+                bp.parent.mkdir(parents=True, exist_ok=True)
+                bp.write_text("# secret\n")
+                res_ex, rep_ex = env.run_json(args, check=False)
+                assert res_ex.returncode == 1 and "exposed to agent-jail" in rep_ex["domains"]["overlay"]["summary"], (extra_exposed, rep_ex)
+                top_p = personal / extra_exposed.split("/")[0]
+                if top_p.is_dir():
+                    shutil.rmtree(top_p)
+                else:
+                    top_p.unlink()
+            (env.home / ".ssh/alias.pub").unlink()
+            (env.home / ".ssh/netrc-leak.pub").unlink()
+            pol_path.write_text(saved_pol)
+            safe_personal = personal / "dot_local/share/dotfiles/private_personal/shell.d/20-personal.zsh"
+            safe_personal.parent.mkdir(parents=True, exist_ok=True)
+            safe_personal.write_text("# isolated personal hook\n")
+            assert env.run_json(args)[1]["domains"]["overlay"]["status"] == "ok"
 
 
 def test_private_system() -> None:
@@ -500,12 +606,12 @@ def test_private_system() -> None:
         public, private = env.home / "source/system", env.home / ".local/share/dotfiles-private/system"
         manifest, dest, log = env.home / "manifest", env.home / "dest", env.home / "sudo.log"
         _write_sudo_stub(env.stubs, dest, log=log)
-        env.write_cfg({"machine": "host", "bundles": ["core", "host"], "sudo": True, "manage_system": True,
+        env.write_cfg({"target": "host", "kind": "host", "host": "host", "bundles": ["core", "host"], "manage_system": True,
                        "source_dir": str(public.parent), "system_policy": {"manifest_path": str(manifest), "test_root_prefix": str(dest)}})
         args = ["--domain", "system"]
         private.mkdir(parents=True)
         for i, root in enumerate((public / "core", public / "host", private / "bundles/core",
-                                  private / "bundles/host", private / "machines/host")):
+                                  private / "bundles/host", private / "hosts/host")):
             (root / "etc").mkdir(parents=True)
             (root / "etc/demo").write_text(str(i))
             env.run(args)
@@ -529,6 +635,16 @@ def test_private_system() -> None:
         (public / "host/etc/demo").chmod(0)
         frozen()
         (public / "host/etc/demo").chmod(0o600)
+        # P0-2: legacy private system/machines/ directory must fail closed with zero pruning or SSH stops.
+        legacy_ssh_dir = private / "machines/host/etc/ssh/sshd_config.d"
+        legacy_ssh_dir.mkdir(parents=True)
+        (legacy_ssh_dir / "10-dotfiles-loopback.conf").write_text("ListenAddress 127.0.0.1\n")
+        before_legacy = manifest.read_bytes(), log.read_bytes()
+        leg_res, leg_rep = env.run_json(args, check=False)
+        assert leg_res.returncode == 1, leg_rep
+        assert leg_rep["domains"]["system"]["reason"] == "legacy_system_layout", leg_rep
+        assert leg_rep["actions"] == [] and before_legacy == (manifest.read_bytes(), log.read_bytes())
+        shutil.rmtree(private / "machines")
         private.rename(private.with_name("other"))
         frozen()
         private.parent.rename(env.home / "offline")
@@ -537,8 +653,11 @@ def test_private_system() -> None:
 
 def test_secrets_bootstrap_and_hardening() -> None:
     secret_cfg = {
-        "machine": "vault-host",
-        "bundles": ["core", "secrets", "vault"],
+        "target": "vault-host",
+        "kind": "host",
+        "host": "vault-host",
+        "trust": "personal",
+        "bundles": ["core", "crypto", "keyring"],
         "secrets": {
             "ageRecipient": "age1expectedrecipient",
             "ageIdentity": ".config/chezmoi/key.txt",
@@ -1046,10 +1165,11 @@ def test_handoff_apt_and_direct_contracts() -> None:
             "zotero": {"probe": [str(zot_bin)], "apt": ["zotero"], "replaces_download": "zotero"},
         }
         env.write_cfg({
-            "machine": "test",
+            "target": "test",
+            "kind": "host",
+            "host": "test",
             "bundles": [],
             "source_dir": str(env.home),
-            "sudo": True,
             "manage_system": True,
             "system_policy": {"manifest_path": str(manifest)},
             "selection": {"system_packages": list(packages)},
@@ -1170,7 +1290,7 @@ def test_handoff_apt_and_direct_contracts() -> None:
 
     if shutil.which("chezmoi"):
         rendered_dl = subprocess.check_output(
-            ["chezmoi", "--source", str(ROOT), "--no-tty", "--override-data", json.dumps({"machine": "desktop"}), "execute-template", "--file", str(ROOT / "private_dot_config/dotfiles/downloads.json.tmpl")],
+            ["chezmoi", "--source", str(ROOT), "--no-tty", "--override-data", json.dumps({"profile": "desktop", "host": ""}), "execute-template", "--file", str(ROOT / "private_dot_config/dotfiles/downloads.json.tmpl")],
             text=True,
         )
         dl_obj = json.loads(rendered_dl)
@@ -1212,7 +1332,7 @@ def test_skills_sync_and_cli() -> None:
         codex_dangling = env.home / ".codex/skills/stale"
         codex_dangling.parent.mkdir(parents=True)
         codex_dangling.symlink_to("../../.agents/skills/removed-skill")
-        env.write_cfg({"bundles": ["core", "dev", "desktop"]})
+        env.write_cfg({"bundles": ["core", "agents", "desktop"]})
 
         dry = env.run(["skills", "--dry-run", "--prune"], check=False, cwd=untrusted_cwd)
         assert dry.returncode == 1 and "1 conflict" in dry.stderr and not pwn_marker.exists()
@@ -1232,9 +1352,9 @@ def test_skills_sync_and_cli() -> None:
         _, p2 = env.run_json(["--trigger", "mise", "--tool", "zotero-mcp-server"])
         assert p2["status"] == "ok" and "v0.19.0" in (skills_root / "zotero-cli/SKILL.md").read_text()
 
-    # Absent ~/.agents/skills succeeds on dev host; dangling symlink or regular file fails closed.
+    # Absent ~/.agents/skills succeeds on agents host; dangling symlink or regular file fails closed.
     with ReconcileEnv("dotfiles-rec-skills-miss-") as env:
-        env.write_cfg({"bundles": ["core", "dev"]})
+        env.write_cfg({"bundles": ["core", "agents"]})
         _, ok = env.run_json(["--domain", "skills"])
         assert ok["status"] == "ok"
         bad = env.home / ".agents/skills"
@@ -1403,8 +1523,18 @@ def test_integrations_pnpm_herdr_git_and_zotero_isolation() -> None:
             assert not pc_log.exists(), "pre-commit should not run without .pre-commit-config.yaml"
 
             (repo / ".pre-commit-config.yaml").write_text("repos: []\n")
+            # Carbon-4: attached private overlay Git repo also receives pre-push secret hook and pre-commit install.
+            priv_repo = env.home / ".local/share/dotfiles-private"
+            priv_repo.mkdir(parents=True)
+            subprocess.run([git_bin, "init", "-q", str(priv_repo)], check=True)
+            priv_hook_src = priv_repo / ".github/scripts/check-secrets.py"
+            priv_hook_src.parent.mkdir(parents=True)
+            priv_hook_src.write_text("#!/usr/bin/env python3\n")
+            priv_hook_src.chmod(0o755)
             env.run(["--domain", "integrations"], env=git_env)
             assert pc_log.read_text().strip() == "install"
+            priv_pp = priv_repo / ".git/hooks/pre-push"
+            assert priv_pp.is_symlink() and os.readlink(priv_pp) == str(priv_hook_src), priv_pp
 
             # Global diff.age.textconv does not break --local --unset when identity absent.
             key.unlink()
@@ -1417,11 +1547,19 @@ def test_integrations_pnpm_herdr_git_and_zotero_isolation() -> None:
             # git config --unset failure returns error.
             env.stub_cmd(
                 "git",
+                'repo=""\n'
+                'prev=""\n'
                 'for a in "$@"; do\n'
-                '  if [ "$a" = "rev-parse" ]; then echo ".git"; exit 0; fi\n'
+                '  if [ "$prev" = "-C" ]; then repo="$a"; fi\n'
+                '  prev="$a"\n'
+                '  if [ "$a" = "--show-toplevel" ]; then echo "$repo"; exit 0; fi\n'
+                '  if [ "$a" = "--git-common-dir" ]; then echo "$repo/.git"; exit 0; fi\n'
+                '  if [ "$a" = "rev-parse" ]; then rev=1; fi\n'
                 '  if [ "$a" = "--get" ]; then echo "chezmoi decrypt"; exit 0; fi\n'
                 '  if [ "$a" = "--unset" ]; then echo "cannot lock" >&2; exit 2; fi\n'
-                "done\nexit 0",
+                'done\n'
+                '[ "${rev:-0}" = "1" ] && echo ".git"\n'
+                "exit 0",
             )
             r_un, p_un = env.run_json(["--domain", "integrations"], check=False)
             assert r_un.returncode == 1 and any("unset diff.age.textconv" in i for i in p_un["domains"]["integrations"]["issues"])
@@ -1520,6 +1658,7 @@ def test_user_services_scoping_bus_and_errors() -> None:
         old_t_want.symlink_to("../ssh-tunnel@.service")
 
         env.write_cfg({
+            "bundles": ["core", "alma"],
             "refresh_service": True,
             "wg": True,
             "alma": True,
@@ -1645,7 +1784,7 @@ def test_user_services_scoping_bus_and_errors() -> None:
         assert wg_unit.is_file() and wg_want.is_symlink() and not sc_log.exists()
 
         # Absent Alma binary -> deferred/alma_binary_missing.
-        env.write_cfg({"wg": False, "alma": True, "alma_always_on": True, "tunnels": [], "vpns": [], "digests": {"alma_unit": "a1"}})
+        env.write_cfg({"bundles": ["core", "alma"], "wg": False, "alma": True, "alma_always_on": True, "tunnels": [], "vpns": [], "digests": {"alma_unit": "a1"}})
         _, p_miss = env.run_json(["--domain", "user-services"])
         assert p_miss["status"] == "deferred" and p_miss["domains"]["user-services"]["reason"] == "alma_binary_missing"
 
@@ -1667,7 +1806,7 @@ def test_user_services_scoping_bus_and_errors() -> None:
         # Fetch trigger ignores invalid non-target vpns=["bad/vpn"], starts Alma, never touches wg.service;
         # full run rejects "bad/vpn" while preserving WG digests.
         env.write_state({"user-services": {"status": "ok", "state": {"tunnels": [], "vpns": [], "wg": True, "alma": False, "digests": {"wg-unit": "keep-wg"}}}})
-        env.write_cfg({"wg": False, "alma": True, "alma_always_on": True, "tunnels": [], "vpns": ["bad/vpn"], "digests": {"alma_unit": "a1"}})
+        env.write_cfg({"bundles": ["core", "alma"], "wg": False, "alma": True, "alma_always_on": True, "tunnels": [], "vpns": ["bad/vpn"], "digests": {"alma_unit": "a1"}})
         sc_log.write_text("")
         _, p_f = env.run_json(["--trigger", "fetch", "--tool", "alma-server"])
         assert p_f["status"] == "ok" and wg_unit.is_file() and wg_want.is_symlink() and wg_dropin.is_file()
@@ -1687,7 +1826,7 @@ def test_user_services_scoping_bus_and_errors() -> None:
             assert env.run(["--domain", "user-services", "--json"], check=False).returncode == 1
             assert alma_unit.is_file() and alma_want.is_symlink()
 
-        env.write_cfg({"wg": False, "alma": True, "alma_always_on": True, "tunnels": [], "vpns": [], "digests": {"alma_unit": "a1"}})
+        env.write_cfg({"bundles": ["core", "alma"], "wg": False, "alma": True, "alma_always_on": True, "tunnels": [], "vpns": [], "digests": {"alma_unit": "a1"}})
         sc_mode.write_text("ia-err")
         assert env.run_json(["--trigger", "fetch", "--tool", "alma-server"], check=False)[1]["status"] == "error"
         assert env.read_state()["domains"]["user-services"]["status"] == "error"
@@ -1720,7 +1859,7 @@ def test_user_services_scoping_bus_and_errors() -> None:
         assert st_a["tunnels"] == ["dev"] and st_a["items"]["wg"]["status"] == "error"
 
         sc_mode.write_text("ia-err")
-        env.write_cfg({"tunnels": [], "vpns": [], "wg": True, "alma": True, "alma_always_on": True, "digests": {"wg_unit": "w1", "alma_unit": "a1"}})
+        env.write_cfg({"bundles": ["core", "alma"], "tunnels": [], "vpns": [], "wg": True, "alma": True, "alma_always_on": True, "digests": {"wg_unit": "w1", "alma_unit": "a1"}})
         assert env.run(["--domain", "user-services", "--json"], check=False).returncode == 1
         assert env.read_state()["domains"]["user-services"]["state"]["items"]["wg"]["status"] == "error"
 
@@ -1860,8 +1999,9 @@ def test_system_initramfs_and_disable_fail_closed() -> None:
         _write_sudo_stub(env.stubs, fake_root, mv_count=mv_count, fail_mv_n=2)
         env.stub_cmd("update-initramfs", f'printf "%s\\n" "$*" >> "{initrd_log}"\nexit 0')
         env.write_cfg({
-            "machine": "demo",
-            "sudo": True,
+            "target": "demo",
+            "kind": "host",
+            "host": "demo",
             "manage_system": True,
             "source_dir": str(src_root),
             "system_policy": {
@@ -2160,9 +2300,11 @@ def test_first_boot_matrix() -> None:
         (env.home / ".agents/skills/demo").mkdir(parents=True)
         (env.home / ".agents/skills/demo/SKILL.md").write_text("---\nname: demo\ndescription: demo\n---\n")
         env.write_cfg({
-            "machine": "vault-fresh",
-            "bundles": ["core", "secrets", "vault", "dev"],
-            "sudo": False,
+            "target": "vault-fresh",
+            "kind": "host",
+            "host": "vault-fresh",
+            "trust": "personal",
+            "bundles": ["core", "crypto", "keyring", "agents"],
             "manage_system": False,
             "secrets": {"ageRecipient": "age1testrecipient", "ageIdentity": ".config/chezmoi/key.txt", "bitwardenItem": "chezmoi age identity"},
             "selection": {"packages": [], "mise": ["ripgrep", "rbw"], "downloads": []},
@@ -2195,9 +2337,11 @@ def test_first_boot_matrix() -> None:
         env.stub_systemctl()
         _write_sudo_stub(env.stubs, fake_root, log=sudo_log, routed_cmds=())
         env.write_cfg({
-            "machine": "vault-host",
-            "bundles": ["core", "secrets", "vault"],
-            "sudo": True,
+            "target": "vault-host",
+            "kind": "host",
+            "host": "vault-host",
+            "trust": "personal",
+            "bundles": ["core", "crypto", "keyring"],
             "manage_system": True,
             "wg": True,
             "source_dir": str(src_root),
@@ -2224,28 +2368,30 @@ def test_first_boot_matrix() -> None:
         assert r_unlock["status"] == "ok" and (env.home / ".config/chezmoi/key.txt").stat().st_mode & 0o777 == 0o600
         assert tc_log.read_text().strip() == "" and sudo_log.read_text().strip() == ""
 
-    # 3. Shared host (secrets without vault) never invokes rbw; rootless host skips system and never invokes sudo.
+    # 3. Shared host (trust=shared) never invokes rbw; non-system host skips system and never invokes sudo.
     with ReconcileEnv("dotfiles-fb-shared-") as env:
         rbw_called = env.home / "rbw-called"
         env.stub_cmd("rbw", f'touch "{rbw_called}"\nexit 1')
         env.write_cfg({
-            "machine": "shared-node",
-            "bundles": ["core", "secrets", "dev"],
-            "sudo": False,
+            "target": "shared-node",
+            "kind": "host",
+            "host": "shared-node",
+            "trust": "shared",
+            "bundles": ["core", "crypto", "dev"],
             "manage_system": False,
             "secrets": {"ageRecipient": "age1testrecipient", "ageIdentity": ".config/chezmoi/key.txt", "bitwardenItem": "chezmoi age identity"},
             "selection": {"packages": [], "mise": [], "downloads": []},
         })
         _, p_sh = env.run_json(["--trigger", "sync"])
-        assert p_sh["domains"]["secrets"]["reason"] == "no_vault_bundle" and not rbw_called.exists()
+        assert p_sh["domains"]["secrets"]["reason"] == "non_personal_trust" and not rbw_called.exists()
 
     with ReconcileEnv("dotfiles-fb-rootless-") as env:
         sudo_called = env.home / "sudo-called"
         env.stub_cmd("sudo", f'touch "{sudo_called}"\nexit 1')
         env.stub_cmd("systemctl", "exit 1")
-        env.write_cfg({"machine": "rootless-node", "sudo": False, "manage_system": False, "wg": False, "alma": False, "tunnels": [], "vpns": [], "selection": {"packages": [], "mise": [], "downloads": []}})
+        env.write_cfg({"target": "rootless-node", "kind": "host", "host": "rootless-node", "manage_system": False, "wg": False, "alma": False, "tunnels": [], "vpns": [], "selection": {"packages": [], "mise": [], "downloads": []}})
         _, p_rl = env.run_json(["--trigger", "sync"])
-        assert p_rl["status"] == "ok" and p_rl["domains"]["system"]["status"] == "skipped" and p_rl["domains"]["system"]["reason"] == "rootless_host"
+        assert p_rl["status"] == "ok" and p_rl["domains"]["system"]["status"] == "skipped" and p_rl["domains"]["system"]["reason"] == "not_selected"
         assert not sudo_called.exists()
 
 
@@ -2321,7 +2467,7 @@ def test_chezmoi_hooks_and_single_pass_verify() -> None:
 
     # 1. run_onchange_after_10-reconcile.sh.tmpl short-circuit guards & flag forwarding.
     rendered = subprocess.check_output(
-        ["chezmoi", "--source", str(ROOT), "--no-tty", "--override-data", json.dumps({"machine": "container"}), "execute-template", "--file", str(ROOT / ".chezmoiscripts/run_onchange_after_10-reconcile.sh.tmpl")],
+        ["chezmoi", "--source", str(ROOT), "--no-tty", "--override-data", json.dumps({"profile": "container", "host": ""}), "execute-template", "--file", str(ROOT / ".chezmoiscripts/run_onchange_after_10-reconcile.sh.tmpl")],
         text=True,
     )
     with tempfile.TemporaryDirectory(prefix="dotfiles-hook-after-") as tmp:

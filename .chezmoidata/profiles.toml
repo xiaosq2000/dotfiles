@@ -1,0 +1,21 @@
+# Public profiles selectable at init, or inherited by private hosts.
+
+[profiles.minimal]
+description = "Lightweight terminal with a shell, Neovim, Git and core CLI tools."
+bundles = ["core"]
+manageSystem = false
+
+[profiles.server]
+description = "Linux development server or WSL with development tools, coding agents and research CLI tools."
+bundles = ["core", "dev", "agents", "research"]
+manageSystem = false
+
+[profiles.desktop]
+description = "Linux desktop or laptop with a terminal, PDF viewer, Zotero, fonts and input method."
+bundles = ["core", "dev", "agents", "research", "desktop", "cjk"]
+manageSystem = true
+
+[profiles.container]
+description = "CI smoke tests: configuration files only."
+bundles = []
+manageSystem = false

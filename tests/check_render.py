@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render every machine and theme without downloads or installation, then check shell syntax."""
+"""Render every profile and theme without downloads or installation, then check shell syntax."""
 
 import hashlib
 import json
@@ -16,7 +16,7 @@ except ModuleNotFoundError:
     import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-machines = tomllib.loads((ROOT / ".chezmoidata/machines.toml").read_text())["machines"]
+profiles = tomllib.loads((ROOT / ".chezmoidata/profiles.toml").read_text())["profiles"]
 app_version = tomllib.loads((ROOT / "app/Cargo.toml").read_text())["package"]["version"]
 app_backend = tomllib.loads((ROOT / ".chezmoidata/mise.toml").read_text())["mise"]["dotfiles"]["tool"]
 themes = {}
@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         "--config", str(config), "--no-tty",
     ]
     subprocess.run(
-        command + ["init", "--promptString", "machine=container",
+        command + ["init", "--promptString", "profile=container",
                    "--promptString", "theme=rose-pine"],
         env=environment, check=True,
     )
@@ -77,22 +77,16 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
     assert masks.index(".config/dotfiles/alma") < masks.index("first") < masks.index("last")
     assert len(masks) == len(set(masks)) and ".secrets" in masks and ".config/rbw" in masks
 
-    # An explicit opt-out must not fall back to bundle hardware providers.
-    probe = '{{ $_ := set (index .machines .machine) "hardware_providers" (list) }}'
-    probe += (ROOT / "private_dot_config/dotfiles/context.json.tmpl").read_text()
-    projected = json.loads(subprocess.check_output(command + ["execute-template", probe], env=environment))
-    assert projected["machines"]["container"]["hardware_providers"] == []
-
     baseline = effective_policy(ROOT)
     for section, fields in overlay["z"].items():
         for field, extra in fields.items():
             if field != "masked_dirs":
                 assert merged[section][field] == list(dict.fromkeys(baseline[section][field] + extra))
 
-    for machine in machines:
-        print(f"Rendering machine={machine}", flush=True)
+    for prof in profiles:
+        print(f"Rendering profile={prof}", flush=True)
         rendered = subprocess.check_output(
-            command + ["--override-data", json.dumps({"machine": machine}),
+            command + ["--override-data", json.dumps({"profile": prof, "host": ""}),
                        "dump", "--exclude", "externals", "--format", "json"],
             env=environment, text=True,
         )
@@ -130,17 +124,15 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
             assert starship_cfg.get("python", {}).get("detect_files") == [], starship_cfg.get("python")
             assert starship_cfg.get("python", {}).get("detect_extensions") == [], starship_cfg.get("python")
         context = json.loads(entries[".config/dotfiles/context.json"]["contents"])
-        assert context["schema_version"] == 1 and context["machine"] == machine
-        fields = {
-            "description", "trust", "bundles", "hardware_providers", "sudo", "manageSystem", "pixi", "docs",
-            "extra_packages", "exclude_packages", "extra_mise", "exclude_mise", "extra_downloads", "exclude_downloads",
-        }
-        assert context["machines"] == {machine: {k: v for k, v in machines[machine].items() if k in fields}}
+        assert context["schema_version"] == 2 and context["profile"] == prof and context["host"] == ""
+        assert len(context["generation"]) == 64 and isinstance(context["effective_pixi"], dict)
+        assert context["profiles"] == profiles and context["hosts"] == {}
         assert context["themes"] == themes and "vpns" not in context and "wireguard" not in context
         fleet = json.loads(entries[".config/dotfiles/fleet.json"]["contents"])
-        assert set(fleet) == {"schema_version", "machine", "machines", "vpns", "wireguard"}
-        assert fleet["schema_version"] == 1 and fleet["machine"] == machine
-        assert fleet["machines"] == machines and not fleet["vpns"]
+        assert set(fleet) == {"schema_version", "generation", "host", "profile", "profiles", "hosts", "vpns", "wireguard"}
+        assert fleet["schema_version"] == 2 and fleet["generation"] == context["generation"]
+        assert fleet["profile"] == prof and fleet["host"] == ""
+        assert fleet["profiles"] == profiles and fleet["hosts"] == {} and not fleet["vpns"]
         assert context["source_dir"] == str(ROOT) and context["working_tree"]
         assert context["theme"] in themes and context["bundles"]
         assert set(context["secrets"]) == {"ageIdentity"}
@@ -156,23 +148,24 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         assert not rec_cfg["alma_always_on"] and not fleet["wireguard"]
         assert not entries.get(".config/dotfiles/mosh-pixi-hosts", {}).get("contents", "").strip()
         assert rec_cfg["digests"]["vpns_config"] == hashlib.sha256((ROOT / ".chezmoidata/vpns.toml").read_bytes()).hexdigest()
-        assert rec_cfg["schema_version"] == 1 and not rec_cfg["overlay_attached"]
-        assert rec_cfg["trust"] == ("personal" if "vault" in rec_cfg["bundles"] else "shared" if "secrets" in rec_cfg["bundles"] else "public")
-        assert rec_cfg["machine"] == machine, f"reconcile.json machine mismatch on {machine}"
+        assert rec_cfg["schema_version"] == 3 and not rec_cfg["overlay_attached"]
+        assert rec_cfg["trust"] == "public" and rec_cfg["kind"] == "profile"
+        assert rec_cfg["target"] == prof and "sudo" not in rec_cfg
+        assert rec_cfg["manage_system"] == (prof == "desktop")
         downloads = json.loads(entries[".config/dotfiles/downloads.json"]["contents"])
         assert all("tags" not in spec for spec in downloads["resources"].values())
         assert all("tags" not in spec for spec in rec_cfg["system_packages"].values())
         replacements = downloads["system_replacements"]
-        assert replacements.keys().isdisjoint(downloads["resources"]), machine
+        assert replacements.keys().isdisjoint(downloads["resources"]), prof
         desktop = ".local/share/applications/zotero.desktop"
         legacy = ".local/share/applications/dotfiles-zotero.desktop"
-        if machine == "desktop":
+        if prof == "desktop":
             assert {old: new["package"] for old, new in replacements.items()} == {
                 "tex-gyre-pagella": "fonts-texgyre", "source-sans": "fonts-adobe-sourcesans3",
                 "noto-color-emoji": "fonts-noto-color-emoji", "inter": "fonts-inter",
                 "jetbrains-mono": "fonts-jetbrains-mono", "noto-sans-math": "fonts-noto-core",
                 "zotero": "zotero",
-            }, machine
+            }, prof
             assert replacements["zotero"]["path"] == "/usr/bin/zotero"
             groups = rec_cfg["upgrade_catalog"]["groups"]
             assert groups["zotero"]["members"] == ["mise:zotero-mcp-server"]
@@ -183,20 +176,20 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
                 "better-bibtex@iris-advies.com", "extra-meta@dotfiles.local", "arxiv@allanchain.github.com",
             }
         else:
-            assert not replacements and not rec_cfg["zotero_plugins"], machine
+            assert not replacements and not rec_cfg["zotero_plugins"], prof
         assert desktop not in entries and legacy not in entries and ".local/libexec/dotfiles/zotero-launch" not in entries
         if ".config/mise/config.toml" in entries:
             mise_cfg = tomllib.loads(entries[".config/mise/config.toml"]["contents"])
             tools_tbl = mise_cfg.get("tools", {})
-            assert ("gh" in rec_cfg["selection"]["mise"]) == (machine in {"server", "desktop"}), machine
+            assert ("gh" in rec_cfg["selection"]["mise"]) == (prof in {"server", "desktop"}), prof
             if "rust" in tools_tbl:
                 rust = tools_tbl["rust"]
-                assert isinstance(rust, dict) and {"rust-analyzer", "rust-src"} <= set(rust["components"]), machine
-            assert tools_tbl[app_backend]["version"] == rec_cfg["dotfiles_version"] == app_version, machine
+                assert isinstance(rust, dict) and {"rust-analyzer", "rust-src"} <= set(rust["components"]), prof
+            assert tools_tbl[app_backend]["version"] == rec_cfg["dotfiles_version"] == app_version, prof
             app_targets = [t for t in rec_cfg["upgrade_catalog"]["targets"] if t["backend_id"] == app_backend]
             assert [(t["id"], t["requested"], t["policy"]) for t in app_targets] == [
                 ("dotfiles", app_version, "exact")
-            ], machine
+            ], prof
             for hook_tool, mise_key in (
                 ("dotfiles", app_backend),
                 ("pnpm", "pnpm"),
@@ -206,20 +199,20 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
                 if mise_key in tools_tbl:
                     spec = tools_tbl[mise_key]
                     assert isinstance(spec, dict) and f"--tool {hook_tool}" in spec.get("postinstall", ""), (
-                        machine,
+                        prof,
                         hook_tool,
                         spec,
                     )
-                    assert '[ "$(id -u)" -ne 0 ] || exit 0;' in spec["postinstall"], (machine, hook_tool, spec)
+                    assert '[ "$(id -u)" -ne 0 ] || exit 0;' in spec["postinstall"], (prof, hook_tool, spec)
         else:
-            assert machine == "container", f"unexpected missing mise config on {machine}"
+            assert prof == "container", f"unexpected missing mise config on {prof}"
         script_entries = [p for p, e in entries.items() if e["type"] == "script"]
-        assert len(script_entries) <= 2, f"{machine}: unexpected script count {script_entries}"
+        assert len(script_entries) <= 2, f"{prof}: unexpected script count {script_entries}"
 
-    # Render every theme variant on the fullest machine and check modify_*.tmpl scripts.
+    # Render every theme variant on the fullest profile and check modify_*.tmpl scripts.
     for theme in sorted(themes):
         print(f"Rendering theme={theme}", flush=True)
-        override = json.dumps({"machine": "desktop", "theme": theme})
+        override = json.dumps({"profile": "desktop", "host": "", "theme": theme})
         subprocess.check_output(
             command + ["--override-data", override,
                        "dump", "--exclude", "externals", "--format", "json"],
@@ -249,7 +242,7 @@ extra_mise = ["herdr"]
 exclude_mise = ["ripgrep"]
 extra_downloads = ["kitty", "fira"]
 exclude_downloads = ["kitty"]
-agent_instructions = "Literal {{ .machine }}"
+agent_instructions = "Literal {{ .profile }}"
 [local.pixi]
 cacheDir = ""
 detachedEnvironments = "/envs"
@@ -283,10 +276,10 @@ masked_dirs = [".extra-mask"]
     assert not any(defaults[key]["enabled"] for key in ("githubClone", "video", "youtube"))
 
     config.unlink()
-    subprocess.run(command + ["init", "--promptString", "machine=minimal", "--promptDefaults"], env=environment, check=True)
+    subprocess.run(command + ["init", "--promptString", "profile=minimal", "--promptDefaults"], env=environment, check=True)
     data = tomllib.loads(config.read_text())["data"]
     assert data["local"]["apps"] == {"editor": "demo"}
-    assert render("private_dot_agents/AGENTS.md.tmpl") == base_agents + b"\nLast\n\nLiteral {{ .machine }}\n"
+    assert render("private_dot_agents/AGENTS.md.tmpl") == base_agents + b"\nLast\n\nLiteral {{ .profile }}\n"
     rec = json.loads(render("private_dot_config/dotfiles/reconcile.json.tmpl"))
     selected = rec["selection"]
     assert "curl" in selected["packages"] and "sqlite" not in selected["packages"]
@@ -302,12 +295,14 @@ masked_dirs = [".extra-mask"]
     private = home / "data/dotfiles-private/data"
     private.mkdir(parents=True)
     (private / "10-base.toml").write_text("""
-machine = "ignored"
+host = "ignored"
+profile = "ignored"
 theme = "ignored"
-[machines.minimal]
+[hosts.demo-box]
+profile = "minimal"
 description = "First"
 extra_mise = ["uv"]
-[machines.minimal.pixi]
+[hosts.demo-box.pixi]
 cacheDir = "/cache"
 detachedEnvironments = "/old"
 repodataDir = "/index"
@@ -330,7 +325,7 @@ provider = "custom"
 enabled = true
 """)
     (private / "20-extra.toml").write_text("""
-[machines.minimal]
+[hosts.demo-box]
 description = "Second"
 claude_profile = "strict"
 [agents.overlays.a]
@@ -342,15 +337,17 @@ cacheDir = "/other"
 """)
     vpn = private / "vpns.toml"
     vpn.write_bytes(b"# Raw bytes matter\r\n[vpns.example]\r\nname = 'Demo'  \r\n")
-    subprocess.run(command + ["init", "--promptDefaults"], env=environment, check=True)
+    config.unlink()
+    subprocess.run(command + ["init", "--promptString", "host=demo-box", "--promptDefaults"], env=environment, check=True)
     cfg = tomllib.loads(config.read_text())
     assert cfg["age"]["identity"] == str(home / ".config/chezmoi/other.key")
-    assert cfg["data"]["machine"] == "minimal" and cfg["data"]["theme"] == "rose-pine"
+    assert cfg["data"]["host"] == "demo-box" and cfg["data"]["theme"] == "rose-pine"
+    assert "profile" not in cfg["data"]
     assert cfg["data"]["local"]["apps"] == {"editor": "demo"}
     assert "# Currently: Second" in config.read_text()
     merged = json.loads(subprocess.check_output(command + ["data"], env=environment))
-    assert merged["machines"]["minimal"]["bundles"] == machines["minimal"]["bundles"]
-    assert merged["machines"]["minimal"]["description"] == "Second"
+    assert merged["hosts"]["demo-box"]["profile"] == "minimal"
+    assert merged["hosts"]["demo-box"]["description"] == "Second"
     assert json.loads(render(web_search)) == {
         **defaults, "summaryModel": "local", "queryRewriteModel": "shared",
         "pdf": {"enabled": False, "provider": "custom"}, "custom": {"enabled": True},
@@ -358,10 +355,12 @@ cacheDir = "/other"
     assert settings("private_dot_claude/modify_private_settings.json.tmpl")["env"]["DISABLE_TELEMETRY"] == "1"
     assert settings("private_dot_pi/private_agent/modify_private_settings.json.tmpl")["enabledModels"] == ["local"]
     assert render("private_dot_agents/AGENTS.md.tmpl") == (
-        base_agents + b"\nFirst\n\nPersonal {{ .theme }}\n\nLast\n\nLiteral {{ .machine }}\n"
+        base_agents + b"\nFirst\n\nPersonal {{ .theme }}\n\nLast\n\nLiteral {{ .profile }}\n"
     )
     rec = json.loads(render("private_dot_config/dotfiles/reconcile.json.tmpl"))
-    assert rec["schema_version"] == 2 and rec["overlay_attached"]
+    assert rec["schema_version"] == 3 and rec["overlay_attached"]
+    assert rec["target"] == "demo-box" and rec["kind"] == "host" and rec["profile"] == "minimal"
+    assert rec["bundles"] == profiles["minimal"]["bundles"]
     masked = json.loads(render("private_dot_config/dotfiles/policy.json.tmpl"))["secrets"]["masked_files"]
     assert masked.count(".config/chezmoi/other.key") == masked.count(".config/custom/personal.key") == 1
     assert rec["digests"]["vpns_config"] == hashlib.sha256(vpn.read_bytes()).hexdigest()
@@ -371,16 +370,118 @@ cacheDir = "/other"
     assert "uv" in rec["selection"]["mise"] and "herdr" in rec["selection"]["mise"]
     assert rec["pixi"] == {"cacheDir": "", "detachedEnvironments": "/envs", "repodataDir": "/index"}
     policy = json.loads(render("private_dot_config/dotfiles/policy.json.tmpl"))
-    assert policy["jail"]["machine_rw_dirs"] == ["/envs", "/index"]
+    # Strictly monotonic: host-declared repodataDir stays in machine_rw_dirs, while local.pixi
+    # overrides (/envs) cannot grant automatic writable sandbox mounts.
+    assert policy["jail"]["machine_rw_dirs"] == ["/index"], policy["jail"]["machine_rw_dirs"]
     pixi = tomllib.loads(render("private_dot_config/pixi/config.toml.tmpl").decode())
     assert pixi["detached-environments"] == "/envs" and pixi["cache"]["repodata"].startswith("/index-")
 
-    (private / "30-machine.toml").write_text('[machines.zz-sample]\nhostnamePattern = ".*"\nbundles = []\n')
+    (private / "30-host.toml").write_text('[hosts.zz-sample]\nhostnamePattern = ".*"\nbundles = []\n')
     config.unlink()
     subprocess.run(command + ["init", "--promptDefaults"], env=environment, check=True)
-    assert tomllib.loads(config.read_text())["data"]["machine"] == "zz-sample"
+    assert tomllib.loads(config.read_text())["data"]["host"] == "zz-sample"
+
+    # P1-2: Re-prompting switches targets on an existing config cleanly (both host -> profile and profile -> profile).
+    subprocess.run(
+        command + ["init", "--prompt", "--promptString", "host=", "--promptString", "profile=desktop", "--promptDefaults"],
+        env=environment, check=True,
+    )
+    switched = tomllib.loads(config.read_text())["data"]
+    assert switched["host"] == "" and switched["profile"] == "desktop", switched
+
+    # P0-1 / P1-1: Legacy M6 config (`machine = "desktop"`) fails closed on `--promptDefaults`
+    # instead of silently downgrading to `minimal`, while explicit `--promptString` migrates cleanly.
+    (private / "30-host.toml").unlink()
+    config.write_text('[data]\nmachine = "desktop"\ntheme = "rose-pine"\n')
+    migr_fail = subprocess.run(command + ["init", "--promptDefaults"], env=environment, capture_output=True, text=True)
+    assert migr_fail.returncode != 0 and "legacy M6 config" in migr_fail.stderr, migr_fail.stderr
+    subprocess.run(
+        command + ["init", "--promptString", "host=demo-box", "--promptDefaults"],
+        env=environment, check=True,
+    )
+    assert tomllib.loads(config.read_text())["data"]["host"] == "demo-box"
+
+    # P1-6 + R2-P1: local.toml cannot expand sandbox read/write access directly OR via local.pixi.
+    saved_local = local.read_text()
+    for bad_local in (
+        '[policy.overlays.local.jail]\nhome_ro_dirs = [".config/dotfiles"]\n',
+        '[policy.overlays.local.jail]\ncommon_rw_dirs = ["Documents"]\n',
+    ):
+        local.write_text(bad_local)
+        bad_res = subprocess.run(command + ["init", "--promptDefaults"], env=environment, capture_output=True, text=True)
+        assert bad_res.returncode != 0 and "monotonic tightening" in bad_res.stderr, (bad_local, bad_res.stderr)
+    local.write_text(f'[local.pixi]\ncacheDir = "{home}/.config/systemd/user"\n')
+    subprocess.run(command + ["init", "--promptDefaults"], env=environment, check=True)
+    pol_after_pixi = json.loads(render("private_dot_config/dotfiles/policy.json.tmpl"))
+    assert f"{home}/.config/systemd/user" not in pol_after_pixi["jail"]["machine_rw_dirs"], pol_after_pixi["jail"]
+    local.write_text(saved_local)
+    subprocess.run(command + ["init", "--promptDefaults"], env=environment, check=True)
+
+    # R2-P1: Existing M7 host must NOT silently downgrade to public `minimal` when private
+    # host inventory disappears; explicit `--promptString host= --promptString profile=<name>` is required.
+    saved_toml_files = {p.name: p.read_bytes() for p in private.glob("*.toml")}
+    for p in private.glob("*.toml"):
+        p.unlink()
+    missing_inv = subprocess.run(command + ["init", "--promptDefaults"], env=environment, capture_output=True, text=True)
+    assert missing_inv.returncode != 0 and "cannot be resolved" in missing_inv.stderr, missing_inv.stderr
+    assert tomllib.loads(config.read_text())["data"]["host"] == "demo-box"
+    cleared_no_prof = subprocess.run(
+        command + ["init", "--prompt", "--promptString", "host=", "--promptDefaults"],
+        env=environment, capture_output=True, text=True,
+    )
+    assert cleared_no_prof.returncode != 0 and "explicit public profile" in cleared_no_prof.stderr, cleared_no_prof.stderr
+    subprocess.run(
+        command + ["init", "--prompt", "--promptString", "host=", "--promptString", "profile=desktop", "--promptDefaults"],
+        env=environment, check=True,
+    )
+    assert tomllib.loads(config.read_text())["data"]["profile"] == "desktop"
+    for name, raw in saved_toml_files.items():
+        (private / name).write_bytes(raw)
+    subprocess.run(command + ["init", "--prompt", "--promptString", "host=demo-box", "--promptDefaults"], env=environment, check=True)
+
+    # P0-3 / P2-2 / P2-5: Non-boolean manageSystem or host-only fields on profiles fail closed (direct & inherited).
+    for bad_override in (
+        {"profile": "bad", "host": "", "profiles": {"bad": {"bundles": ["core"], "manageSystem": "false"}}},
+        {"host": "box", "profile": "", "profiles": {"bad": {"bundles": ["core"], "manageSystem": "false"}}, "hosts": {"box": {"profile": "bad", "trust": "personal", "extra_bundles": ["alma"]}}},
+        {"profile": "bad", "host": "", "profiles": {"bad": {"bundles": ["core"], "vpns": ["priv"]}}},
+        {"host": "box", "profile": "", "profiles": {"bad": {"description": "no bundles"}}, "hosts": {"box": {"profile": "bad"}}},
+    ):
+        bad_tpl = subprocess.run(
+            command + ["--override-data", json.dumps(bad_override), "execute-template", "{{ includeTemplate \"effective-host\" . }}"],
+            env=environment, capture_output=True, text=True,
+        )
+        assert bad_tpl.returncode != 0, (bad_override, bad_tpl.stdout)
+
+    # P2-6: hardware_providers preserves bundle declaration order (not alphabetical sort).
+    hw_override = {
+        "host": "hw-box", "profile": "",
+        "hosts": {"hw-box": {"bundles": ["core", "custom-hw"]}},
+        "bundles": {"custom-hw": {"hardware_providers": ["keymap", "dgpu", "battery"]}},
+    }
+    hw_sel = json.loads(subprocess.check_output(
+        command + ["--override-data", json.dumps(hw_override), "execute-template", "{{ includeTemplate \"software-selection\" . }}"],
+        env=environment, text=True,
+    ))
+    assert hw_sel["hardware_providers"] == ["keymap", "dgpu", "battery"], hw_sel["hardware_providers"]
+
+    # R3-P1: Profiles omitting optional `manageSystem` and profiles with `&` (`R&D`) render cleanly
+    # with identical context.json and fleet.json generations.
+    rd_override = {
+        "host": "", "profile": "R&D", "theme": "rose-pine",
+        "profiles": {"R&D": {"description": "Research & Dev", "bundles": ["core"]}},
+        "hosts": {},
+    }
+    rd_ctx = json.loads(subprocess.check_output(
+        command + ["--override-data", json.dumps(rd_override), "execute-template", "-f", str(ROOT / "private_dot_config/dotfiles/context.json.tmpl")],
+        env=environment, text=True,
+    ))
+    rd_fleet = json.loads(subprocess.check_output(
+        command + ["--override-data", json.dumps(rd_override), "execute-template", "-f", str(ROOT / "private_dot_config/dotfiles/private_fleet.json.tmpl")],
+        env=environment, text=True,
+    ))
+    assert len(rd_ctx["generation"]) == 64 and rd_ctx["generation"] == rd_fleet["generation"], (rd_ctx, rd_fleet)
 
 print(
-    f"All {len(machines)} machine profiles, {len(themes)} themes, "
+    f"All {len(profiles)} public profiles, {len(themes)} themes, "
     f"and {len(modify_templates)} modify templates rendered and passed shell checks."
 )

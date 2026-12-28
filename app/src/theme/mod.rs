@@ -318,7 +318,7 @@ esac
         assert_eq!(report.summary(), "theme: two · current updated");
         assert_eq!(read_active_slug(&home, &cat).as_deref(), Some("two"));
         let context = home.join(".config/dotfiles/context.json");
-        let seed = r#"{"schema_version":1,"theme":"one","machine":"dev","machines":{"dev":{}},"source_dir":"src","working_tree":"work"}"#;
+        let seed = r#"{"schema_version":2,"theme":"one","host":"dev","profile":"","hosts":{"dev":{"bundles":[]}},"source_dir":"src","working_tree":"work"}"#;
         fs::write(&context, seed).unwrap();
         assert_eq!(
             resolve_active_theme(&home, Some("one")).as_deref(),

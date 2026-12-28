@@ -92,6 +92,7 @@ jobs:
           DOTFILES_REQUIRE_BWRAP=1 python3 tests/check_agent_jail.py
           python3 tests/check_upgrade.py
           python3 tests/check_dual_profile.py
+          DOTFILES_REQUIRE_BWRAP=1 python3 tests/check_adoption_trial.py
           python3 tests/check_hardware_providers.py
           python3 tests/check_reconcile.py
           python3 -m unittest tests/check_release.py -v
@@ -129,7 +130,7 @@ jobs:
           cp -a "$PWD" "$HOME/.local/share/chezmoi"
           # Theme downloads are not part of the installation smoke test.
           chezmoi init --apply --no-tty --exclude externals \
-            --promptString machine=container \
+            --promptString profile=container \
             --promptString theme=rose-pine
           chezmoi verify --exclude externals
           bash -n "$HOME/.bashrc"

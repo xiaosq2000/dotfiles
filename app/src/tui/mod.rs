@@ -524,8 +524,8 @@ fn execute_action(action: PendingAction, mask_ips: bool) -> String {
             let u = crate::ui::Ui::stdout();
             u.print_step(&label, None);
             println!();
-            let data = crate::host::deployed_host_data(&home_dir());
-            let live_trusted = crate::hardware_providers::trusted_providers(data.as_ref());
+            let data = crate::host::deployed_local_host_data(&home_dir());
+            let live_trusted = crate::hardware_providers::trusted_providers_local(data.as_ref());
             let res = crate::hardware_providers::run_provider_action(
                 &home_dir(),
                 &provider_id,
@@ -1185,37 +1185,37 @@ mod tests {
         ];
 
         let make_test_data = || -> crate::model::ChezmoiData {
-            let mut machines = BTreeMap::new();
-            machines.insert(
+            let mut hosts = BTreeMap::new();
+            hosts.insert(
                 "host-b".to_string(),
-                crate::model::MachineSpec {
+                crate::model::HostSpec {
                     description: "Test host-b".to_string(),
-                    bundles: vec!["core".to_string(), "dev".to_string()],
+                    bundles: Some(vec!["core".to_string(), "agents".to_string()]),
                     herdr_machines: vec!["host-a".to_string(), "mesh-hub".to_string()],
                     ..Default::default()
                 },
             );
-            machines.insert(
+            hosts.insert(
                 "host-a".to_string(),
-                crate::model::MachineSpec {
+                crate::model::HostSpec {
                     description: "Test host-a".to_string(),
-                    bundles: vec!["core".to_string(), "dev".to_string()],
+                    bundles: Some(vec!["core".to_string(), "agents".to_string()]),
                     herdr_machines: vec!["mesh-hub".to_string()],
                     ..Default::default()
                 },
             );
-            machines.insert(
+            hosts.insert(
                 "mesh-hub".to_string(),
-                crate::model::MachineSpec {
+                crate::model::HostSpec {
                     description: "Test lab server".to_string(),
-                    bundles: vec!["core".to_string(), "dev".to_string()],
+                    bundles: Some(vec!["core".to_string(), "agents".to_string()]),
                     ..Default::default()
                 },
             );
             crate::model::ChezmoiData {
-                machine: "host-b".to_string(),
+                host: "host-b".to_string(),
                 theme: "rose-pine".to_string(),
-                machines,
+                hosts,
                 ..Default::default()
             }
         };
@@ -1392,24 +1392,24 @@ mod tests {
         std::fs::write(&main_doc, "# Host A Overview\n\n- **GPU**: `RTX 4080`\n").unwrap();
         std::fs::write(&storage_doc, "# Storage Layout\n\n- Primary NVMe root\n").unwrap();
 
-        let mut machines = BTreeMap::new();
-        machines.insert(
+        let mut hosts = BTreeMap::new();
+        hosts.insert(
             "host-a".to_string(),
-            crate::model::MachineSpec {
+            crate::model::HostSpec {
                 description: "Test desktop".to_string(),
-                bundles: vec!["core".to_string(), "dev".to_string()],
-                sudo: true,
-                manage_system: true,
+                bundles: Some(vec!["core".to_string(), "dev".to_string()]),
+                manage_system: Some(true),
                 docs: ".agents/skills/machines/references/host-a.md".to_string(),
                 ..Default::default()
             },
         );
-        machines.insert(
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
             "container".to_string(),
-            crate::model::MachineSpec {
+            crate::model::ProfileSpec {
                 description: "Ephemeral CI container".to_string(),
                 bundles: vec!["core".to_string()],
-                is_virtual: true,
+                manage_system: false,
                 ..Default::default()
             },
         );
@@ -1417,9 +1417,10 @@ mod tests {
         let mut snap = build_bootstrap_snapshot();
         snap.report.checks.chezmoi.machine = Some("host-a".to_string());
         snap.data = Some(crate::model::ChezmoiData {
-            machine: "host-a".to_string(),
+            host: "host-a".to_string(),
             theme: "rose-pine".to_string(),
-            machines,
+            profiles,
+            hosts,
             ..Default::default()
         });
 
@@ -1450,7 +1451,7 @@ mod tests {
 
         let screen = render_text(&mut app, 120, 34);
         assert!(screen.contains("Managed Hosts"), "{screen}");
-        assert!(screen.contains("Virtual Profiles"), "{screen}");
+        assert!(screen.contains("Profiles"), "{screen}");
         assert!(!screen.contains("Herdr Federation"), "{screen}");
         assert!(screen.contains("Host A Overview"), "{screen}");
         assert!(screen.contains("RTX 4080"), "{screen}");
@@ -1586,8 +1587,8 @@ mod tests {
         use ratatui::backend::TestBackend;
 
         let mut data: crate::model::ChezmoiData =
-            basic_toml::from_str(include_str!("../../../.chezmoidata/machines.toml")).unwrap();
-        data.machine = "desktop".into();
+            basic_toml::from_str(include_str!("../../../.chezmoidata/profiles.toml")).unwrap();
+        data.profile = "desktop".into();
         let mut snap = build_bootstrap_snapshot();
         snap.report.checks.chezmoi.machine = Some("desktop".into());
         snap.data = Some(data);
@@ -1604,11 +1605,11 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
 
-        assert!(screen.contains("Virtual Profiles"), "{screen}");
+        assert!(screen.contains("Profiles"), "{screen}");
         assert!(screen.contains("4 profiles"), "{screen}");
         assert!(!screen.contains("0 hosts"), "{screen}");
         assert!(!screen.contains("Managed Hosts"), "{screen}");
-        assert!(screen.contains("generic / virtual profile"), "{screen}");
+        assert!(screen.contains("public profile"), "{screen}");
     }
 
     #[test]

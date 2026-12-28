@@ -98,7 +98,7 @@ with tempfile.TemporaryDirectory(prefix="herdr-theme-") as temporary:
 
     static_theme = None
     for variant in MAPPING:
-        config.write_text(f'[data]\nmachine = "desktop"\ntheme = "{variant}"\n')
+        config.write_text(f'[data]\nprofile = "desktop"\ntheme = "{variant}"\n')
         target.write_text(FIXTURE)
         subprocess.run(command + ["apply", "--exclude", "scripts", "--force", str(target)], check=True)
         first = target.read_text()
@@ -219,19 +219,19 @@ command = "echo custom-global-up"
     result = subprocess.run(["sh", "-c", script], input=raw, text=True, capture_output=True, check=True)
     assert result.stdout == raw and "unchanged" in result.stderr
 
-    machines = tomllib.loads((ROOT / ".chezmoidata/machines.toml").read_text())["machines"]
-    for machine, entry in machines.items():
-        config.write_text(f'[data]\nmachine = "{machine}"\ntheme = "rose-pine"\n')
+    profiles = tomllib.loads((ROOT / ".chezmoidata/profiles.toml").read_text())["profiles"]
+    for prof, entry in profiles.items():
+        config.write_text(f'[data]\nprofile = "{prof}"\ntheme = "rose-pine"\n')
         managed = subprocess.check_output(command + ["managed"], text=True).splitlines()
-        in_dev = "dev" in entry["bundles"]
+        in_agents = "agents" in entry["bundles"]
         in_desktop = "desktop" in entry["bundles"]
-        assert (".config/herdr/config.toml" in managed) == in_dev, machine
-        assert ".local/bin/herdr" not in managed, machine
-        assert (".local/libexec/dotfiles/herdr-nav-plugin/herdr-plugin.toml" in managed) == in_dev, machine
-        assert (".local/libexec/dotfiles/herdr-nav-plugin/nav.sh" in managed) == in_dev, machine
-        assert (".local/libexec/dotfiles/herdr-nav-plugin/scrollback.sh" in managed) == in_dev, machine
-        assert (".local/libexec/dotfiles/herdr-scrollback-pager" in managed) == in_dev, machine
-        assert (".config/kitty/dotfiles_bridge.py" in managed) == in_desktop, machine
+        assert (".config/herdr/config.toml" in managed) == in_agents, prof
+        assert ".local/bin/herdr" not in managed, prof
+        assert (".local/libexec/dotfiles/herdr-nav-plugin/herdr-plugin.toml" in managed) == in_agents, prof
+        assert (".local/libexec/dotfiles/herdr-nav-plugin/nav.sh" in managed) == in_agents, prof
+        assert (".local/libexec/dotfiles/herdr-nav-plugin/scrollback.sh" in managed) == in_agents, prof
+        assert (".local/libexec/dotfiles/herdr-scrollback-pager" in managed) == in_agents, prof
+        assert (".config/kitty/dotfiles_bridge.py" in managed) == in_desktop, prof
 
     # ~/.local/bin/herdr symlink and plugin link are dynamically managed by dotfiles-reconcile
     # via `mise which herdr` (so non-interactive SSH discovers herdr without static template assumptions).
@@ -252,7 +252,7 @@ command = "echo custom-global-up"
     (plugin_src_dir / "herdr-plugin.toml").write_text('name = "herdr-nav"\n', encoding="utf-8")
     herdr_rec_cfg = base / "reconcile-herdr.json"
     herdr_rec_cfg.write_text(
-        json.dumps({"schema_version": 1, "machine": "desktop", "bundles": ["dev"]}),
+        json.dumps({"schema_version": 3, "target": "desktop", "kind": "profile", "bundles": ["agents"]}),
         encoding="utf-8",
     )
     subprocess.run(
@@ -293,7 +293,7 @@ command = "echo custom-global-up"
     log = base / "theme.log"
     environment = {"HOME": str(home), "XDG_RUNTIME_DIR": str(base), "PATH": str(stubs),
                    "CHEZMOI_CONFIG_FILE": str(config), "THEME_TEST_LOG": str(log)}
-    seed = '[data]\nmachine = "desktop"\ntheme = "rose-pine"\n'
+    seed = '[data]\nprofile = "desktop"\ntheme = "rose-pine"\n'
     config.write_text(seed)
     root = home / ".config/dotfiles/themes"
     root.parent.mkdir(exist_ok=True)
@@ -476,7 +476,7 @@ printf 'UNWRAPPED:%s\\n' "${HERDR_SCROLLBACK_UNWRAPPED_FILE:-}" >> "$HELPER_LOG"
             "PATH": os.environ["PATH"],
         }
         plug_cfg = base / "plug-chezmoi.toml"
-        plug_cfg.write_text('[data]\nmachine = "desktop"\ntheme = "rose-pine"\n')
+        plug_cfg.write_text('[data]\nprofile = "desktop"\ntheme = "rose-pine"\n')
         plug_cz = ["chezmoi", "--source", str(ROOT), "--destination", str(plug_home),
                    "--config", str(plug_cfg), "--persistent-state", str(base / "plug-state.boltdb")]
         plug_rec_cfg = plug_home / ".config/dotfiles/reconcile.json"

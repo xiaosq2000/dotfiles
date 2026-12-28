@@ -172,6 +172,7 @@ impl SyncFiles {
     }
 
     fn refresh(&self, home: &Path, dry: bool) -> Result<PathBuf> {
+        crate::infra::ensure_migrated_chezmoi_config(home)?;
         let real = xdg_config_home(home).join("chezmoi/chezmoi.toml");
         let old = crate::infra::read_config_file(&real, 0o022)?;
         let tmp = self.write("chezmoi.toml", old.as_deref().unwrap_or_default())?;
@@ -329,8 +330,8 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
     }
     let data = crate::infra::load_data_with(&flags).map_err(anyhow::Error::msg)?;
     data.secrets.validate()?;
-    let spec = data.machines.get(&data.machine);
-    let trust = spec.map(|m| m.effective_trust()).transpose()?.unwrap_or_default();
+    let target = data.active_target()?;
+    let trust = target.trust;
     let theme = resolve_active_theme(&home, Some(&data.theme));
 
     let mode_title = match (opts.update, opts.dry_run) {
@@ -340,8 +341,8 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
         (false, false) => "sync",
     };
     let mut ctx_parts = Vec::new();
-    if !data.machine.is_empty() {
-        ctx_parts.push(u.bold_cyan(&data.machine));
+    if !target.name.is_empty() {
+        ctx_parts.push(u.bold_cyan(&target.name));
     }
     if let Some(t) = &theme {
         ctx_parts.push(u.magenta(t));
@@ -466,8 +467,15 @@ pub fn cmd_sync(opts: SyncOptions) -> Result<i32> {
     let shared = &data.secrets.shared;
     if trust == Trust::Personal && (missing(shared) || data.secrets.personal.as_ref().is_some_and(missing)) {
         let payload = serde_json::json!({
-            "schema_version": 1, "machine": data.machine, "trust": trust,
-            "bundles": spec.map(|m| &m.bundles), "secrets": data.secrets,
+            "schema_version": 3,
+            "target": target.name,
+            "kind": target.kind(),
+            "host": if target.is_profile { "" } else { target.name.as_str() },
+            "profile": target.profile.as_deref().unwrap_or(""),
+            "trust": trust,
+            "manage_system": target.manage_system,
+            "bundles": target.bundles,
+            "secrets": data.secrets,
         });
         let cfg = files.write("secrets.json", &serde_json::to_vec(&payload)?)?;
         let _ = crate::provider_exec::reconcile_command(&reconcile_bin)
@@ -994,8 +1002,17 @@ pub fn cmd_complete(kind: &str) -> Result<i32> {
         }
         return Ok(0);
     }
-    let Ok(data) = load_chezmoi_data() else {
-        return Ok(0);
+    let data = if crate::infra::in_agent_jail() {
+        let (_, d) = crate::infra::deployed_context(&home_dir());
+        if !d.has_targets() {
+            return Ok(0);
+        }
+        d
+    } else {
+        let Ok(d) = load_chezmoi_data() else {
+            return Ok(0);
+        };
+        d
     };
     match kind {
         "themes" => {
@@ -1005,7 +1022,11 @@ pub fn cmd_complete(kind: &str) -> Result<i32> {
             }
         }
         "machines" => {
-            for (name, spec) in &data.machines {
+            for (name, spec) in &data.hosts {
+                let desc = spec.description.replace(':', "\\:");
+                println!("{name}:{desc}");
+            }
+            for (name, spec) in &data.profiles {
                 let desc = spec.description.replace(':', "\\:");
                 println!("{name}:{desc}");
             }

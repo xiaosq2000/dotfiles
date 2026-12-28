@@ -20,11 +20,17 @@ pub struct ChezmoiData {
     #[serde(default)]
     pub wireguard: WireguardDefaults,
     #[serde(default)]
-    pub machine: String,
+    pub host: String,
+    #[serde(default)]
+    pub profile: String,
     #[serde(default)]
     pub theme: String,
     #[serde(default)]
-    pub machines: BTreeMap<String, MachineSpec>,
+    pub effective_pixi: Option<PixiRelocation>,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, ProfileSpec>,
+    #[serde(default)]
+    pub hosts: BTreeMap<String, HostSpec>,
     #[serde(default)]
     pub local: SoftwareOverrides,
     #[serde(default)]
@@ -72,10 +78,191 @@ pub struct EffectiveSelection {
 }
 
 impl ChezmoiData {
+    /// Active target name: concrete host if set, otherwise public profile.
+    pub fn active_target_name(&self) -> &str {
+        if !self.host.is_empty() {
+            &self.host
+        } else {
+            &self.profile
+        }
+    }
+
+    pub fn has_targets(&self) -> bool {
+        !self.active_target_name().is_empty() || !self.hosts.is_empty() || !self.profiles.is_empty()
+    }
+
+    pub fn resolve_host(&self, name: &str) -> anyhow::Result<ResolvedTarget> {
+        for h in self.hosts.keys() {
+            anyhow::ensure!(
+                !self.profiles.contains_key(h),
+                "name {h:?} cannot appear in both profiles and hosts"
+            );
+        }
+        let Some(host) = self.hosts.get(name) else {
+            anyhow::bail!("unknown host: {name}");
+        };
+        for (field, present) in [
+            ("sudo", host.legacy_sudo.is_some()),
+            ("virtual", host.legacy_virtual.is_some()),
+            ("hardware_providers", host.legacy_hardware_providers.is_some()),
+            ("alma", host.legacy_alma.is_some()),
+        ] {
+            anyhow::ensure!(!present, "hosts.{name}: field {field:?} is not allowed in the M7 schema");
+        }
+        let (base_bundles, base_manage_system, base_description) = match host.profile.as_deref() {
+            Some(parent_name) if !parent_name.is_empty() => {
+                anyhow::ensure!(
+                    host.bundles.is_none(),
+                    "hosts.{name}: cannot set both profile and bundles; use extra_bundles / exclude_bundles"
+                );
+                let parent = self.resolve_profile(parent_name).map_err(|e| {
+                    anyhow::anyhow!("hosts.{name}: invalid parent profile {parent_name:?}: {e}")
+                })?;
+                (parent.bundles, parent.manage_system, parent.description)
+            }
+            _ => {
+                let raw_bundles = host.bundles.clone().ok_or_else(|| {
+                    anyhow::anyhow!("hosts.{name}: must declare profile or bundles (use [] for config-only)")
+                })?;
+                (raw_bundles, false, String::new())
+            }
+        };
+        if !self.bundles.is_empty() {
+            for b in base_bundles
+                .iter()
+                .chain(&host.extra_bundles)
+                .chain(&host.exclude_bundles)
+            {
+                anyhow::ensure!(
+                    self.bundles.contains_key(b),
+                    "hosts.{name} selects unknown bundle {b:?}"
+                );
+            }
+        }
+        let mut bundles = Vec::new();
+        for b in base_bundles.into_iter().chain(host.extra_bundles.iter().cloned()) {
+            if !host.exclude_bundles.contains(&b) && !bundles.contains(&b) {
+                bundles.push(b);
+            }
+        }
+        let trust = host.trust.unwrap_or_default();
+        let manage_system = host.manage_system.unwrap_or(base_manage_system);
+        let has_alma = bundles.iter().any(|b| b == "alma");
+        anyhow::ensure!(
+            !has_alma || (trust == Trust::Personal && manage_system),
+            "hosts.{name}: alma bundle requires trust = personal and manageSystem = true"
+        );
+        anyhow::ensure!(
+            !host.alma_always_on || has_alma,
+            "hosts.{name}: almaAlwaysOn requires the alma bundle"
+        );
+        let description = if host.description.is_empty() {
+            base_description
+        } else {
+            host.description.clone()
+        };
+        Ok(ResolvedTarget {
+            name: name.to_string(),
+            is_profile: false,
+            profile: host.profile.clone().filter(|p| !p.is_empty()),
+            trust,
+            description,
+            bundles,
+            software: host.software.clone(),
+            manage_system,
+            tunnels: host.tunnels.clone(),
+            vpns: host.vpns.clone(),
+            wg: host.wg,
+            alma_always_on: host.alma_always_on,
+            network_order: host.network_order,
+            network_tier: host.network_tier.clone(),
+            herdr_machines: host.herdr_machines.clone(),
+            docs: host.docs.clone(),
+            pixi: host.pixi.clone(),
+        })
+    }
+
+    pub fn resolve_profile(&self, name: &str) -> anyhow::Result<ResolvedTarget> {
+        for h in self.hosts.keys() {
+            anyhow::ensure!(
+                !self.profiles.contains_key(h),
+                "name {h:?} cannot appear in both profiles and hosts"
+            );
+        }
+        let Some(prof) = self.profiles.get(name) else {
+            anyhow::bail!("unknown profile: {name}");
+        };
+        for (field, present) in [
+            ("sudo", prof.legacy_sudo.is_some()),
+            ("virtual", prof.legacy_virtual.is_some()),
+            ("hardware_providers", prof.legacy_hardware_providers.is_some()),
+            ("alma", prof.legacy_alma.is_some()),
+            ("trust", prof.legacy_trust.is_some()),
+        ] {
+            anyhow::ensure!(!present, "profiles.{name}: field {field:?} is not allowed");
+        }
+        if !self.bundles.is_empty() {
+            for b in &prof.bundles {
+                anyhow::ensure!(
+                    self.bundles.contains_key(b),
+                    "profiles.{name} selects unknown bundle {b:?}"
+                );
+            }
+        }
+        let mut bundles = Vec::new();
+        for b in &prof.bundles {
+            if !bundles.contains(b) {
+                bundles.push(b.clone());
+            }
+        }
+        anyhow::ensure!(
+            !bundles.iter().any(|b| b == "alma"),
+            "profiles.{name}: alma bundle is only allowed on concrete personal hosts"
+        );
+        Ok(ResolvedTarget {
+            name: name.to_string(),
+            is_profile: true,
+            profile: Some(name.to_string()),
+            trust: Trust::Public,
+            description: prof.description.clone(),
+            bundles,
+            manage_system: prof.manage_system,
+            ..Default::default()
+        })
+    }
+
+    pub fn resolve_target(&self, name: &str) -> anyhow::Result<ResolvedTarget> {
+        if self.hosts.contains_key(name) {
+            self.resolve_host(name)
+        } else if self.profiles.contains_key(name) {
+            self.resolve_profile(name)
+        } else {
+            anyhow::bail!("unknown host or profile: {name}")
+        }
+    }
+
+    pub fn active_target(&self) -> anyhow::Result<ResolvedTarget> {
+        let name = self.active_target_name();
+        anyhow::ensure!(!name.is_empty(), "missing active host or profile");
+        if !self.host.is_empty() {
+            self.resolve_host(&self.host)
+        } else {
+            self.resolve_profile(&self.profile)
+        }
+    }
+
+    /// Resolve all concrete hosts (excluding public profiles).
+    pub fn resolved_hosts(&self) -> Vec<ResolvedTarget> {
+        self.hosts
+            .keys()
+            .filter_map(|name| self.resolve_host(name).ok())
+            .collect()
+    }
+
     /// Mirror software-selection for validated data. Local choices never apply to peers.
-    pub fn effective_selection(&self, machine: &str) -> EffectiveSelection {
+    pub fn effective_selection(&self, target_name: &str) -> EffectiveSelection {
         let mut selected = EffectiveSelection::default();
-        let Some(spec) = self.machines.get(machine) else {
+        let Ok(spec) = self.resolve_target(target_name) else {
             return selected;
         };
         for bundle in spec.bundles.iter().filter_map(|id| self.bundles.get(id)) {
@@ -84,10 +271,8 @@ impl ChezmoiData {
             selected.downloads.extend(bundle.downloads.iter().cloned());
             selected.system_packages.extend(bundle.system_packages.iter().cloned());
         }
-        if spec.alma {
-            selected.downloads.insert("alma-server".into());
-        }
-        let sources = std::iter::once(&spec.software).chain((machine == self.machine).then_some(&self.local));
+        let sources = std::iter::once(&spec.software)
+            .chain((target_name == self.active_target_name()).then_some(&self.local));
         for source in sources.clone() {
             selected.packages.extend(source.extra_packages.iter().cloned());
             selected.mise.extend(source.extra_mise.iter().cloned());
@@ -194,47 +379,50 @@ pub enum Trust {
     Personal,
 }
 
-impl MachineSpec {
-    pub fn effective_trust(&self) -> anyhow::Result<Trust> {
-        let vault = self.bundles.iter().any(|b| b == "vault");
-        let keys = self.bundles.iter().any(|b| b == "secrets");
-        anyhow::ensure!(!vault || keys, "vault requires secrets");
-        match self.trust {
-            None if vault => Ok(Trust::Personal),
-            None if keys => Ok(Trust::Shared),
-            None => Ok(Trust::Public),
-            Some(Trust::Personal) if vault && keys => Ok(Trust::Personal),
-            Some(Trust::Shared) if !vault && keys => Ok(Trust::Shared),
-            Some(Trust::Public) if !vault => Ok(Trust::Public),
-            _ => anyhow::bail!("machine trust contradicts bundles"),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub struct MachineSpec {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trust: Option<Trust>,
+pub struct ProfileSpec {
     #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub bundles: Vec<String>,
-    #[serde(flatten)]
-    pub software: SoftwareOverrides,
-    #[serde(default)]
-    pub hardware_providers: Option<Vec<String>>,
-    #[serde(default)]
-    pub sudo: bool,
     #[serde(rename = "manageSystem", default)]
     pub manage_system: bool,
+    #[serde(rename = "sudo", default, skip_serializing)]
+    pub legacy_sudo: Option<serde_json::Value>,
+    #[serde(rename = "virtual", default, skip_serializing)]
+    pub legacy_virtual: Option<serde_json::Value>,
+    #[serde(rename = "hardware_providers", default, skip_serializing)]
+    pub legacy_hardware_providers: Option<serde_json::Value>,
+    #[serde(rename = "alma", default, skip_serializing)]
+    pub legacy_alma: Option<serde_json::Value>,
+    #[serde(rename = "trust", default, skip_serializing)]
+    pub legacy_trust: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct HostSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<Trust>,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundles: Option<Vec<String>>,
+    #[serde(default)]
+    pub extra_bundles: Vec<String>,
+    #[serde(default)]
+    pub exclude_bundles: Vec<String>,
+    #[serde(flatten)]
+    pub software: SoftwareOverrides,
+    #[serde(rename = "manageSystem", default, skip_serializing_if = "Option::is_none")]
+    pub manage_system: Option<bool>,
     #[serde(default)]
     pub tunnels: Vec<String>,
     #[serde(default)]
     pub vpns: Vec<String>,
     #[serde(default)]
     pub wg: bool,
-    #[serde(default)]
-    pub alma: bool,
     #[serde(rename = "almaAlwaysOn", default)]
     pub alma_always_on: bool,
     #[serde(rename = "networkOrder", default)]
@@ -243,12 +431,53 @@ pub struct MachineSpec {
     pub network_tier: Option<String>,
     #[serde(rename = "herdrMachines", default)]
     pub herdr_machines: Vec<String>,
-    #[serde(rename = "virtual", default)]
-    pub is_virtual: bool,
     #[serde(default)]
     pub docs: String,
     #[serde(default)]
     pub pixi: PixiRelocation,
+    #[serde(rename = "sudo", default, skip_serializing)]
+    pub legacy_sudo: Option<serde_json::Value>,
+    #[serde(rename = "virtual", default, skip_serializing)]
+    pub legacy_virtual: Option<serde_json::Value>,
+    #[serde(rename = "hardware_providers", default, skip_serializing)]
+    pub legacy_hardware_providers: Option<serde_json::Value>,
+    #[serde(rename = "alma", default, skip_serializing)]
+    pub legacy_alma: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedTarget {
+    pub name: String,
+    pub is_profile: bool,
+    pub profile: Option<String>,
+    pub trust: Trust,
+    pub description: String,
+    pub bundles: Vec<String>,
+    pub software: SoftwareOverrides,
+    pub manage_system: bool,
+    pub tunnels: Vec<String>,
+    pub vpns: Vec<String>,
+    pub wg: bool,
+    pub alma_always_on: bool,
+    pub network_order: Option<u32>,
+    pub network_tier: Option<String>,
+    pub herdr_machines: Vec<String>,
+    pub docs: String,
+    pub pixi: PixiRelocation,
+}
+
+impl ResolvedTarget {
+    pub fn kind(&self) -> &'static str {
+        if self.is_profile { "profile" } else { "host" }
+    }
+
+    pub fn has_bundle(&self, name: &str) -> bool {
+        self.bundles.iter().any(|b| b == name)
+    }
+
+    pub fn alma(&self) -> bool {
+        self.has_bundle("alma")
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -451,8 +680,6 @@ pub struct PolicyFile {
 pub struct PolicySecrets {
     #[serde(default)]
     pub age_identity: String,
-    #[serde(default)]
-    pub safe_chezmoi_files: Vec<String>,
     #[serde(default)]
     pub ssh_public_names: Vec<String>,
     #[serde(default)]
@@ -707,11 +934,12 @@ pub struct ChezmoiCheck {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
     pub bundles: Vec<String>,
-    pub sudo: bool,
     pub manage_system: bool,
     pub source_path: Option<String>,
     pub drifted_count: usize,
@@ -895,18 +1123,90 @@ mod tests {
     use super::*;
 
     #[test]
-    fn trust_and_key_defaults_are_independent() {
-        let mut spec = MachineSpec::default();
-        spec.bundles.push("vault".into());
-        assert!(spec.effective_trust().is_err());
-        spec.bundles.clear();
+    fn trust_profiles_hosts_and_keys_are_orthogonal() {
+        let mut data = ChezmoiData::default();
+        data.profiles.insert(
+            "desktop".into(),
+            ProfileSpec {
+                description: "Desktop".into(),
+                bundles: vec!["core".into(), "dev".into(), "desktop".into()],
+                manage_system: true,
+                ..Default::default()
+            },
+        );
+        data.hosts.insert(
+            "box".into(),
+            HostSpec {
+                profile: Some("desktop".into()),
+                trust: Some(Trust::Personal),
+                extra_bundles: vec!["crypto".into(), "keyring".into(), "alma".into()],
+                exclude_bundles: vec!["dev".into()],
+                ..Default::default()
+            },
+        );
+        data.host = "box".into();
+        let resolved = data.active_target().unwrap();
+        assert_eq!(resolved.trust, Trust::Personal);
+        assert!(resolved.manage_system);
+        assert!(resolved.alma());
+        assert_eq!(resolved.bundles, vec!["core", "desktop", "crypto", "keyring", "alma"]);
+
+        // Trust is independent of bundles: a shared host can have no crypto bundle, and a public host can have crypto.
+        data.hosts.insert(
+            "pub-crypto".into(),
+            HostSpec {
+                bundles: Some(vec!["core".into(), "crypto".into()]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(data.resolve_host("pub-crypto").unwrap().trust, Trust::Public);
+
+        // Alma requires personal trust + manageSystem = true.
+        data.hosts.insert(
+            "bad-alma".into(),
+            HostSpec {
+                bundles: Some(vec!["core".into(), "alma".into()]),
+                trust: Some(Trust::Shared),
+                manage_system: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(data.resolve_host("bad-alma").is_err());
+
+        // Cannot set both profile and bundles on a host.
+        data.hosts.insert(
+            "both".into(),
+            HostSpec {
+                profile: Some("desktop".into()),
+                bundles: Some(vec!["core".into()]),
+                ..Default::default()
+            },
+        );
+        assert!(data.resolve_host("both").is_err());
+
+        // Host with neither profile nor bundles must be rejected (matches Go effective-host).
+        data.hosts.insert("empty".into(), HostSpec::default());
+        assert!(data.resolve_host("empty").is_err());
+
+        // Retired M6 fields (sudo, alma) must be rejected fail-closed.
+        data.hosts.insert(
+            "legacy".into(),
+            serde_json::from_str(r#"{"bundles":["core"],"sudo":true}"#).unwrap(),
+        );
+        assert!(data.resolve_host("legacy").is_err());
+
+        // Unknown bundle must be rejected when bundle catalog is present.
+        data.bundles.insert("core".into(), BundleSpec::default());
+        data.hosts.insert(
+            "typo".into(),
+            HostSpec {
+                bundles: Some(vec!["core".into(), "nonexistent".into()]),
+                ..Default::default()
+            },
+        );
+        assert!(data.resolve_host("typo").is_err());
+
         assert!(serde_json::from_str::<SecretsConfig>(r#"{"personal":null}"#).unwrap().personal.is_none());
-        for (bundle, expected) in [("", Trust::Public), ("secrets", Trust::Shared), ("vault", Trust::Personal)] {
-            spec.bundles.push(bundle.into());
-            assert_eq!(spec.effective_trust().unwrap(), expected);
-        }
-        spec.trust = Some(Trust::Shared);
-        assert!(spec.effective_trust().is_err());
         let mut keys: SecretsConfig = serde_json::from_str(r#"{"ageRecipient":"a","personal":{"ageRecipient":"b"}}"#).unwrap();
         keys.validate().unwrap();
         assert_eq!(keys.shared.bitwarden_item, "chezmoi age identity");
@@ -928,7 +1228,7 @@ mod tests {
         }
         let Fixture { data, expected } =
             basic_toml::from_str(include_str!("../../tests/fixtures/selection.toml")).unwrap();
-        assert_eq!(data.effective_selection(&data.machine), expected);
+        assert_eq!(data.effective_selection(data.active_target_name()), expected);
     }
 
     #[test]

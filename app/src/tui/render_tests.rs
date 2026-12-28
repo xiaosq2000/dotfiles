@@ -370,8 +370,8 @@ fn software_merges_managed_sources_without_expanding_upgrade_scope() {
             ..Default::default()
         },
     );
-    data.machine = "host".into();
-    data.machines.entry("host".into()).or_default().bundles = vec!["core".into()];
+    data.host = "host".into();
+    data.hosts.entry("host".into()).or_default().bundles = Some(vec!["core".into()]);
     data.local.exclude_packages.insert("sqlite".into());
     data.local.extra_packages.insert("curl".into());
     snapshot.data = Some(data);
@@ -636,6 +636,13 @@ fn control_cards_keep_all_controls_and_foreground_modes() {
         assert!(panel.contains(&app.hardware_cards[i].heading));
         press(&mut app, Char(key));
         if key == 'e' && super::tests::jailed_edit(&app) {
+            continue;
+        }
+        if key == 'e'
+            && let Err(err) = crate::overlay::writable(crate::overlay::Tier::Shared)
+        {
+            assert!(app.pending_action.is_none());
+            assert_eq!(app.status_msg.as_deref(), Some(format!("Edit path rejected: {err}").as_str()));
             continue;
         }
         match app.pending_action.take().unwrap() {
@@ -1256,38 +1263,38 @@ fn tui_lists_span_full_height_gutter_and_separate_columns() {
 
 #[test]
 fn shared_network_docs_hides_without_docs_and_shows_when_declared_or_present() {
-    use crate::model::{ChezmoiData, MachineSpec};
+    use crate::model::ChezmoiData;
     use crate::tui::app::{App, MachineListEntry};
     use crate::tui::docs::{MachineDocAvailability, MachineDocPage};
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    let mut machines = BTreeMap::new();
-    machines.insert(
+    let mut hosts = BTreeMap::new();
+    hosts.insert(
         "lab-server".to_string(),
-        MachineSpec {
+        crate::model::HostSpec {
             description: "Rootless compute host".to_string(),
-            bundles: vec!["core".to_string()],
+            bundles: Some(vec!["core".to_string()]),
             ..Default::default()
         },
     );
     let mut snap = crate::doctor::build_bootstrap_snapshot();
     snap.data = Some(ChezmoiData {
-        machine: "lab-server".to_string(),
+        host: "lab-server".to_string(),
         theme: "rose-pine".to_string(),
-        machines,
+        hosts,
         ..Default::default()
     });
     let mut app = App::new(snap.clone());
     assert!(!app.machine_entries.contains(&MachineListEntry::SharedNetwork));
 
-    // Declaring `docs` on any machine keeps Shared Docs visible (even when locked).
+    // Declaring `docs` on any host keeps Shared Docs visible (even when locked).
     let mut with_declared = snap.clone();
     with_declared
         .data
         .as_mut()
         .unwrap()
-        .machines
+        .hosts
         .get_mut("lab-server")
         .unwrap()
         .docs = ".agents/skills/machines/references/lab-server.md".to_string();
@@ -1330,14 +1337,14 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
 
     // 1) Clean-sample profile loaded from tests/fixtures/clean_sample + shared starter metadata.
     let mut clean_data = merge_toml(&[
-        clean_dir.join("machines.toml"),
+        clean_dir.join("profiles.toml"),
         clean_dir.join("tools.toml"),
         clean_dir.join("mise.toml"),
         shared_dir.join("themes-rose-pine.toml"),
         shared_dir.join("vocabulary.toml"),
         shared_dir.join("collections.toml"),
     ]);
-    clean_data.machine = "lab-server".into();
+    clean_data.profile = "lab-server".into();
     clean_data.theme = "rose-pine".into();
 
     #[derive(serde::Deserialize)]
@@ -1441,6 +1448,7 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
 
     // 2) Representative existing profile (consistent host-b mesh + VPN/WG/Alma + hardware + docs).
     let mut existing_data = merge_toml(&[
+        shared_dir.join("profiles.toml"),
         repo_root.join("tests/fixtures/fleet.toml"),
         shared_dir.join("tools.toml"),
         shared_dir.join("mise.toml"),
@@ -1449,7 +1457,7 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
         shared_dir.join("vocabulary.toml"),
         shared_dir.join("collections.toml"),
     ]);
-    existing_data.machine = "host-b".into();
+    existing_data.host = "host-b".into();
     existing_data.theme = "rose-pine".into();
 
     let mut existing_snap = super::tests::mesh_fixture();
@@ -1460,7 +1468,7 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
     existing_snap.host = crate::host::collect_bootstrap_report_with_trusted(&existing_trusted);
     existing_snap.report.checks.chezmoi.machine = Some("host-b".into());
     existing_snap.report.checks.chezmoi.theme = Some("rose-pine".into());
-    existing_snap.report.checks.chezmoi.bundles = existing_data.machines["host-b"].bundles.clone();
+    existing_snap.report.checks.chezmoi.bundles = existing_data.active_target().unwrap().bundles;
     existing_snap.report.checks.toolchain.status = "ok".into();
     existing_snap.report.checks.toolchain.selected_mise_tools =
         ["dotfiles", "herdr", "claude-code", "neovim"]
@@ -1481,7 +1489,7 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
         .collect();
     assert_eq!(
         existing_hw_ids,
-        vec!["keymap", "dgpu", "battery", "refresh", "logid"]
+        vec!["keymap", "logid", "dgpu", "battery", "refresh"]
     );
     assert!(existing_app.connection_cards.len() >= 3);
     assert!(
@@ -1648,15 +1656,19 @@ exit 1
     //    and rejects symlink escapes outside source_root with an error toast.
     press(&mut app, KeyCode::Char('e'));
     if !super::tests::jailed_edit(&app) {
-        let expected_edit =
-            crate::overlay::edit_path(&source_dir, "system/desktop/etc/keyd/default.conf")
-                .unwrap()
-                .to_string_lossy()
-                .into_owned();
-        let Some(PendingAction::RunCommand { args, .. }) = app.pending_action.take() else {
-            panic!("expected editor RunCommand");
-        };
-        assert_eq!(args, vec![expected_edit]);
+        match crate::overlay::edit_path(&source_dir, "system/desktop/etc/keyd/default.conf") {
+            Ok(path) => {
+                let expected_edit = path.to_string_lossy().into_owned();
+                let Some(PendingAction::RunCommand { args, .. }) = app.pending_action.take() else {
+                    panic!("expected editor RunCommand");
+                };
+                assert_eq!(args, vec![expected_edit]);
+            }
+            Err(err) => {
+                assert!(app.pending_action.is_none());
+                assert_eq!(app.status_msg.as_deref(), Some(format!("Edit path rejected: {err}").as_str()));
+            }
+        }
     }
     let orig_edit_action = app.hardware_cards[0].actions[2].clone();
     if let super::cards::Execution::Provider {
@@ -1669,6 +1681,7 @@ exit 1
     assert!(app.pending_action.is_none());
     assert!(
         super::tests::jailed_edit(&app)
+            || crate::overlay::writable(crate::overlay::Tier::Shared).is_err()
             || app.status_msg.as_deref().unwrap_or("").contains("escapes source tree"),
         "{:?}",
         app.status_msg
@@ -1949,19 +1962,26 @@ fn mid_session_provider_revocation_blocks_execution_without_running_script() {
 
     let write_context = |providers: &[&str]| {
         let value = serde_json::json!({
-            "schema_version": 1,
-            "machine": "test-host",
+            "schema_version": 2,
+            "host": "test-host",
+            "profile": "",
             "theme": "rose-pine",
             "source_dir": source_dir.to_string_lossy(),
             "working_tree": source_dir.to_string_lossy(),
-            "machines": {
+            "hosts": {
                 "test-host": {
-                    "bundles": ["core"],
+                    "bundles": ["core", "hw"]
+                }
+            },
+            "bundles": {
+                "core": {},
+                "hw": {
                     "hardware_providers": providers
                 }
             }
         });
         fs::write(&ctx_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        fs::set_permissions(&ctx_path, fs::Permissions::from_mode(0o644)).unwrap();
     };
 
     let hw_dir = hardware_dir_for_home(&tmp_home);

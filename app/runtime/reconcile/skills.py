@@ -40,9 +40,23 @@ def _resolve_zotero_mcp_python(ctx: ReconcileContext) -> str | None:
     return None
 
 
+def _has_agents_selected(ctx: ReconcileContext) -> bool:
+    selection = ctx.config.get("selection")
+    if isinstance(selection, dict) and isinstance(selection.get("mise"), list):
+        return bool({"claude-code", "codex", "agy", "pi"} & set(selection["mise"]))
+    return ctx.has_bundle("agents")
+
+
+def _has_zotero_mcp_selected(ctx: ReconcileContext) -> bool:
+    selection = ctx.config.get("selection")
+    if isinstance(selection, dict) and isinstance(selection.get("mise"), list):
+        return "zotero-mcp-server" in selection["mise"]
+    return ctx.has_bundle("desktop")
+
+
 def _sync_zotero_cli_skill(ctx: ReconcileContext, actions: list[str], warnings: list[str]) -> None:
     """Copy packaged zotero_mcp/skills/zotero-cli into ~/.agents/skills/zotero-cli."""
-    if ctx.config and not (ctx.has_bundle("desktop") and ctx.has_bundle("dev")):
+    if ctx.config and not (_has_zotero_mcp_selected(ctx) and _has_agents_selected(ctx)):
         return
 
     py = _resolve_zotero_mcp_python(ctx)
@@ -106,8 +120,8 @@ def _link_target(agent_dir: Path, skill_path: Path) -> str:
 
 def reconcile_skills(ctx: ReconcileContext) -> DomainOutcome:
     """Sync packaged zotero-cli skill and symlink ~/.agents/skills/* across agents."""
-    if ctx.config and not ctx.has_bundle("dev"):
-        return DomainOutcome("skills", status="ok", summary="dev bundle not selected", reason="not_selected")
+    if ctx.config and not _has_agents_selected(ctx):
+        return DomainOutcome("skills", status="ok", summary="agents bundle not selected", reason="not_selected")
 
     actions: list[str] = []
     warnings: list[str] = []
@@ -145,27 +159,27 @@ def reconcile_skills(ctx: ReconcileContext) -> DomainOutcome:
     codex_dir = Path(ctx.env.get("CODEX_HOME") or (ctx.home / ".codex")) / "skills"
     agy_dir = Path(ctx.env.get("GEMINI_CONFIG_DIR") or (ctx.home / ".gemini/config")) / "skills"
 
-    # When running with a dev bundle config, link all three symlink-based agents
+    # When running with an agents bundle config, link all three symlink-based agents
     # unconditionally so pass-1 bootstrap never depends on binary install order.
     # In standalone CLI mode without config, follow installed binaries cleanly.
-    dev_managed = bool(ctx.config and ctx.has_bundle("dev"))
+    agents_managed = bool(ctx.config and _has_agents_selected(ctx))
     targets: list[tuple[str, Path]] = []
-    if dev_managed or resolve_tool("claude", ctx.env, ctx.home):
+    if agents_managed or resolve_tool("claude", ctx.env, ctx.home):
         targets.append(("claude", claude_dir))
     else:
         notes.append("claude not installed, skipping")
 
-    if dev_managed or resolve_tool("codex", ctx.env, ctx.home):
+    if agents_managed or resolve_tool("codex", ctx.env, ctx.home):
         targets.append(("codex", codex_dir))
     else:
         notes.append("codex not installed, skipping")
 
-    if dev_managed or resolve_tool("pi", ctx.env, ctx.home):
+    if agents_managed or resolve_tool("pi", ctx.env, ctx.home):
         notes.append(f"pi reads {skills_root} natively, no links needed")
     else:
         notes.append("pi not installed, skipping")
 
-    if dev_managed or resolve_tool("agy", ctx.env, ctx.home) or resolve_tool("antigravity", ctx.env, ctx.home):
+    if agents_managed or resolve_tool("agy", ctx.env, ctx.home) or resolve_tool("antigravity", ctx.env, ctx.home):
         targets.append(("agy", agy_dir))
     else:
         notes.append("agy not installed, skipping")

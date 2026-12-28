@@ -279,15 +279,20 @@ def _raise_walk_error(exc: OSError) -> None:
     raise exc
 
 
-def _collect_desired_system_files(source_dir: Path, machine: str, bundles: list[str], private: Path | None):
+def _collect_desired_system_files(source_dir: Path, target: str, kind: str, bundles: list[str], private: Path | None):
     sys_root = source_dir / "system"
-    roots = [sys_root / b for b in bundles if b != machine] + [sys_root / machine]
+    if kind == "host":
+        roots = [sys_root / b for b in bundles if b != target]
+        roots.append(sys_root / target)
+    else:
+        roots = [sys_root / b for b in bundles]
     if private:
-        for folder in ("bundles", "machines"):
+        for folder in ("bundles", "hosts"):
             if (private / folder).is_symlink():
                 raise OSError("symlinked private system directory")
         roots.extend(private / "bundles" / b for b in bundles)
-        roots.append(private / "machines" / machine)
+        if kind == "host":
+            roots.append(private / "hosts" / target)
     by_dst = {}
     for root in roots:
         try:
@@ -361,13 +366,8 @@ def _publish_manifest(ctx: ReconcileContext, sudo: str, manifest_path: str, cont
 
 def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
     """Reconcile system/ files, manifest-driven pruning, system_packages, and reloads."""
-    has_sudo_host = bool(ctx.config.get("sudo"))
-    if not has_sudo_host or not bool(ctx.config.get("manage_system")):
-        return (
-            DomainOutcome("system", status="skipped", summary="skipped (rootless host)", reason="rootless_host")
-            if not has_sudo_host
-            else DomainOutcome("system", status="skipped", summary="skipped (manageSystem=false)", reason="not_selected")
-        )
+    if ctx.config.get("manage_system") is not True:
+        return DomainOutcome("system", status="skipped", summary="skipped (manageSystem=false)", reason="not_selected")
 
     source_dir_raw = str(ctx.config.get("source_dir") or "").strip()
     if not source_dir_raw:
@@ -397,12 +397,27 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
         if private and (state == "offline" or root.is_symlink() or not root.is_dir()):
             raise OSError("private system/ unavailable")
         if private:
+            legacy_machines = root / "machines"
+            if legacy_machines.exists() or legacy_machines.is_symlink():
+                msg = (
+                    "system-files: legacy private system/machines/ directory detected; "
+                    "rename to system/hosts/ before syncing to prevent pruning"
+                )
+                ctx.warn(msg)
+                return DomainOutcome(
+                    "system",
+                    status="error",
+                    summary=msg,
+                    reason="legacy_system_layout",
+                    retry_hint="Run `git -C ~/.local/share/dotfiles-private mv system/machines system/hosts` and retry `dotfiles sync`",
+                    issues=[msg],
+                )
             list(root.iterdir())
         public = source_dir / "system"
         if public.is_symlink():
             raise OSError("symlinked system directory")
         empty = not list(public.iterdir())
-        by_dst = _collect_desired_system_files(source_dir, ctx.machine, ctx.bundles, root if private else None)
+        by_dst = _collect_desired_system_files(source_dir, ctx.target, ctx.kind, ctx.bundles, root if private else None)
     except OSError as exc:
         msg = f"system-files: source scan failed ({exc}); refusing to reconcile or prune"
         ctx.warn(msg)

@@ -1,7 +1,7 @@
 use crate::hardware_providers::{
     self, ActionOutcome, NONINTERACTIVE_ENV_VAR, ProviderRecord, WireCardRow, WireState,
 };
-use crate::host::{collect_report_with_data, deployed_host_data};
+use crate::host::{collect_report_with_data, deployed_local_host_data};
 use crate::infra::home_dir;
 use crate::ui::Ui;
 use anyhow::Result;
@@ -200,8 +200,8 @@ fn load_trusted_for_provider(provider: &str) -> Option<Vec<String>> {
         Ui::stderr().print_err_stderr("invalid hardware provider id", Some(provider));
         return None;
     }
-    let data = deployed_host_data(&home_dir());
-    let trusted = hardware_providers::trusted_providers(data.as_ref());
+    let data = deployed_local_host_data(&home_dir());
+    let trusted = hardware_providers::trusted_providers_local(data.as_ref());
     if !trusted.iter().any(|p| p == provider) {
         Ui::stderr().print_err_stderr(
             &format!("hardware provider '{provider}' is not enabled"),
@@ -395,7 +395,7 @@ fn cmd_provider_run_action(provider: &str, action: &str, trusted: &[String]) -> 
 }
 
 fn cmd_status(json_out: bool) -> Result<i32> {
-    let data = deployed_host_data(&home_dir());
+    let data = deployed_local_host_data(&home_dir());
     let report = collect_report_with_data(data.as_ref());
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report)?);

@@ -4,7 +4,7 @@ use crate::infra::{
     ValidatedRuntime, home_dir, load_chezmoi_data, read_config_file, read_context_data, xdg_config_home, xdg_data_home,
     xdg_state_home,
 };
-use crate::model::{ChezmoiData, MachineSpec, SecretsConfig, Trust};
+use crate::model::{ChezmoiData, SecretsConfig, Trust};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::fs::{self, Permissions};
@@ -186,20 +186,25 @@ fn status(as_json: bool) -> Result<i32> {
             None
         };
         if let Some(data) = live {
-            machine = data.machine;
+            let target = data.active_target()?;
+            machine = target.name;
+            trust = target.trust;
             keys = data.secrets;
-            trust = data.machines.get(&machine).context("unknown machine")?.effective_trust()?;
         } else if let Some(bytes) = read_config_file(&config.join("dotfiles/reconcile.json"), 0o022)? {
             #[derive(serde::Deserialize)]
             struct Deployed {
-                machine: String,
+                schema_version: u32,
+                target: String,
+                #[serde(default)]
+                trust: Trust,
                 #[serde(default)]
                 secrets: SecretsConfig,
             }
             let data: Deployed = serde_json::from_slice(&bytes)?;
-            machine = data.machine;
+            ensure!(data.schema_version == 3, "unsupported reconcile schema");
+            machine = data.target;
+            trust = data.trust;
             keys = data.secrets;
-            trust = serde_json::from_slice::<MachineSpec>(&bytes)?.effective_trust()?;
         }
         keys.validate()?;
         Ok(state)
@@ -245,7 +250,7 @@ pub fn writable(tier: Tier) -> Result<Option<ChezmoiData>> {
     }
     let data = load_chezmoi_data().map_err(anyhow::Error::msg)?;
     data.secrets.validate()?;
-    let trust = data.machines.get(&data.machine).context("unknown machine")?.effective_trust()?;
+    let trust = data.active_target()?.trust;
     ensure!(
         trust == Trust::Personal || (tier == Tier::Shared && trust == Trust::Shared),
         "unauthorized {} tier",
@@ -309,17 +314,17 @@ fn system_edit_path(
     bundle: &str,
     rest: &str,
 ) -> Result<PathBuf> {
-    let spec = data.machines.get(&data.machine).context("unknown machine")?;
+    let spec = data.active_target()?;
     let system = root.join("system");
     ensure!(
         !system.is_symlink()
             && !system.join("bundles").is_symlink()
-            && !system.join("machines").is_symlink(),
+            && !system.join("hosts").is_symlink(),
         "symlinked private system directory"
     );
-    let machine = format!("system/machines/{}/{rest}", data.machine);
-    if system_file(root, &machine)? {
-        return resolve(root, &machine);
+    let host_rel = format!("system/hosts/{}/{rest}", spec.name);
+    if !spec.is_profile && system_file(root, &host_rel)? {
+        return resolve(root, &host_rel);
     }
     for selected in spec.bundles.iter().rev() {
         let candidate = format!("system/bundles/{selected}/{rest}");
@@ -327,17 +332,19 @@ fn system_edit_path(
             return resolve(root, &candidate);
         }
     }
-    if bundle == data.machine || spec.bundles.iter().any(|b| b == bundle) {
+    if (!spec.is_profile && bundle == spec.name) || spec.bundles.iter().any(|b| b == bundle) {
         let rel = format!("system/{bundle}/{rest}");
         if system_file(public, &rel)? {
             return resolve(public, &rel);
         }
     }
-    resolve(root, &machine)
+    resolve(root, &host_rel)
 }
 
 fn refresh_config() -> Result<()> {
-    if xdg_config_home(&home_dir()).join("chezmoi/chezmoi.toml").try_exists()? {
+    let home = home_dir();
+    if xdg_config_home(&home).join("chezmoi/chezmoi.toml").try_exists()? {
+        crate::infra::ensure_migrated_chezmoi_config(&home)?;
         ensure!(
             Command::new("chezmoi").args(["--no-tty", "init", "--promptDefaults"]).status()?.success(),
             "chezmoi init failed"
@@ -353,12 +360,25 @@ pub struct Prepared {
 }
 impl Prepared {
     pub fn new(tier: Tier, data: &ChezmoiData, targets: &[String]) -> Result<Self> {
-        let spec = &data.machines[&data.machine];
+        let spec = data.active_target()?;
         let (rc, source, _) = crate::process::run_capture("chezmoi", &["source-path"]);
         ensure!(rc == 0 && !source.is_empty(), "unknown public source");
-        let cfg = json!({"schema_version": 2, "machine": data.machine, "source_dir": source, "trust": spec.effective_trust()?,
-            "secrets": data.secrets, "bundles": spec.bundles, "sudo": spec.sudo, "manage_system": spec.manage_system,
-            "wg":spec.wg, "alma":spec.alma, "tunnels":spec.tunnels, "vpns":spec.vpns});
+        let cfg = json!({
+            "schema_version": 3,
+            "target": spec.name,
+            "kind": spec.kind(),
+            "host": if spec.is_profile { "" } else { spec.name.as_str() },
+            "profile": spec.profile.as_deref().unwrap_or(""),
+            "source_dir": source,
+            "trust": spec.trust,
+            "secrets": data.secrets,
+            "bundles": spec.bundles,
+            "manage_system": spec.manage_system,
+            "wg": spec.wg,
+            "alma": spec.alma(),
+            "tunnels": spec.tunnels,
+            "vpns": spec.vpns
+        });
         let new_shared = tier == Tier::Shared && !targets.is_empty() && !repo().join("shared").try_exists()?;
         let mut child = Command::new(ValidatedRuntime::resolve()?.helper("dotfiles-reconcile"))
             .args(["--prepare-overlay", tier.name()])
@@ -452,6 +472,8 @@ pub fn run(action: OverlayAction) -> Result<i32> {
     match action {
         Status { .. } => unreachable!(),
         Attach { source } => {
+            let _lock = crate::upgrade::state::try_lock()?
+                .context("another dotfiles sync, upgrade, theme, or overlay operation is running; retry shortly")?;
             state()?;
             let root = repo();
             if root.is_symlink() || root.try_exists()? {
@@ -469,6 +491,8 @@ pub fn run(action: OverlayAction) -> Result<i32> {
             refresh_config()?;
         }
         Edit { tier, apply, targets } => {
+            let _lock = crate::upgrade::state::try_lock()?
+                .context("another dotfiles sync, upgrade, theme, or overlay operation is running; retry shortly")?;
             let mut cmd = prepare(tier, &[], false)?.command();
             cmd.arg("edit");
             if apply {
@@ -477,6 +501,8 @@ pub fn run(action: OverlayAction) -> Result<i32> {
             ensure!(cmd.arg("--").args(targets).status()?.success(), "overlay edit failed");
         }
         Add { tier, plain, targets } => {
+            let _lock = crate::upgrade::state::try_lock()?
+                .context("another dotfiles sync, upgrade, theme, or overlay operation is running; retry shortly")?;
             let mut prepared = prepare(tier, &targets, !plain)?;
             for path in targets {
                 prepared.add(Path::new(&path), plain)?;
@@ -490,6 +516,15 @@ pub fn run(action: OverlayAction) -> Result<i32> {
                 "unsupported overlay command; use dotfiles overlay add/edit or dotfiles sync"
             );
             ensure!(!args.iter().take_while(|s| *s != "--").any(|s| overrides(s)), "cannot override overlay safety flags");
+            let _lock = if command == "forget" {
+                Some(
+                    crate::upgrade::state::try_lock()?.context(
+                        "another dotfiles sync, upgrade, theme, or overlay operation is running; retry shortly",
+                    )?,
+                )
+            } else {
+                None
+            };
             let mut cmd = prepare(tier, &[], false)?.command();
             cmd.arg(command);
             if matches!(command, "managed" | "verify") {
@@ -525,13 +560,13 @@ mod tests {
         let root = base.join("private");
         let public = base.join("public");
         let data: ChezmoiData = serde_json::from_value(json!({
-            "machine": "host-a",
-            "machines": {"host-a": {"bundles": ["core", "peripherals"]}}
+            "host": "host-a",
+            "hosts": {"host-a": {"bundles": ["core", "peripherals"]}}
         })).unwrap();
         let rest = "etc/keyd/default.conf";
         let rel = format!("system/core/{rest}");
         let edit = || edit_path_in(&public, &rel, &root, Some(&data));
-        let machine = root.join("system/machines/host-a").join(rest);
+        let host_path = root.join("system/hosts/host-a").join(rest);
         let unselected = root.join("system/bundles/desktop").join(rest);
         fs::create_dir_all(unselected.parent().unwrap()).unwrap();
         fs::write(&unselected, "").unwrap();
@@ -539,22 +574,22 @@ mod tests {
         let other = format!("system/desktop/{rest}");
         fs::create_dir_all(public.join(&other).parent().unwrap()).unwrap();
         fs::write(public.join(&other), "").unwrap();
-        assert_eq!(edit_path_in(&public, &other, &root, Some(&data)).unwrap(), machine);
-        assert_eq!(edit().unwrap(), machine);
+        assert_eq!(edit_path_in(&public, &other, &root, Some(&data)).unwrap(), host_path);
+        assert_eq!(edit().unwrap(), host_path);
         fs::write(public.join(&rel), "").unwrap();
         assert_eq!(edit().unwrap(), public.join(&rel));
 
-        for layer in ["bundles/core", "bundles/peripherals", "machines/host-a"] {
+        for layer in ["bundles/core", "bundles/peripherals", "hosts/host-a"] {
             let target = root.join("system").join(layer).join(rest);
             fs::create_dir_all(target.parent().unwrap()).unwrap();
             fs::write(&target, "").unwrap();
             assert_eq!(edit().unwrap(), target);
         }
-        fs::remove_file(&machine).unwrap();
-        symlink(&unselected, &machine).unwrap();
+        fs::remove_file(&host_path).unwrap();
+        symlink(&unselected, &host_path).unwrap();
         assert!(edit().is_err());
-        fs::remove_file(&machine).unwrap();
-        for layer in ["machines", "bundles"] {
+        fs::remove_file(&host_path).unwrap();
+        for layer in ["hosts", "bundles"] {
             let path = root.join("system").join(layer);
             let saved = root.join(layer);
             fs::rename(&path, &saved).unwrap();

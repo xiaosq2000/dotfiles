@@ -23,10 +23,11 @@ impl HostReport {
     }
 }
 
-pub fn deployed_host_data(home: &Path) -> Option<ChezmoiData> {
-    let (_, data) = crate::infra::deployed_context(home);
-    let has_data =
-        !data.machine.is_empty() || !data.machines.is_empty() || !data.bundles.is_empty();
+/// Strict deployed-only host data for local hardware authorization and provider probing.
+/// Never falls back to live `chezmoi data` when `context.json` is missing, malformed, or unsafe.
+pub fn deployed_local_host_data(home: &Path) -> Option<ChezmoiData> {
+    let (_, data) = crate::infra::deployed_context_strict(home)?;
+    let has_data = data.has_targets() || !data.bundles.is_empty();
     has_data.then_some(data)
 }
 
@@ -34,13 +35,12 @@ pub fn deployed_host_data(home: &Path) -> Option<ChezmoiData> {
 /// without consulting process `XDG_CONFIG_HOME` or spawning `chezmoi data`.
 pub fn deployed_context_data_in_home(home: &Path) -> Option<ChezmoiData> {
     let data = crate::infra::read_context_data(&home.join(".config/dotfiles/context.json"))?;
-    let has_data =
-        !data.machine.is_empty() || !data.machines.is_empty() || !data.bundles.is_empty();
+    let has_data = data.has_targets() || !data.bundles.is_empty();
     has_data.then_some(data)
 }
 
 pub fn collect_report_with_data(data: Option<&ChezmoiData>) -> HostReport {
-    let trusted = hardware_providers::trusted_providers(data);
+    let trusted = hardware_providers::trusted_providers_local(data);
     let mut report = collect_report_with_trusted(&home_dir(), &trusted);
     report.provider_home = None;
     report
@@ -67,7 +67,7 @@ pub fn collect_report_with_trusted(home: &Path, trusted: &[String]) -> HostRepor
 /// Zero-subprocess host snapshot for instant TUI first paint.
 /// Provider status hydrates asynchronously.
 pub fn collect_bootstrap_report_with_data(data: Option<&ChezmoiData>) -> HostReport {
-    let trusted = hardware_providers::trusted_providers(data);
+    let trusted = hardware_providers::trusted_providers_local(data);
     collect_bootstrap_report_with_trusted(&trusted)
 }
 
@@ -112,51 +112,53 @@ mod tests {
     }
 
     #[test]
-    fn dotfiles_machine_override_selects_matching_providers() {
-        use crate::model::{BundleSpec, MachineSpec};
+    fn dotfiles_host_override_selects_matching_providers() {
+        use crate::model::{BundleSpec, HostSpec, ProfileSpec};
         use std::collections::BTreeMap;
 
         let mut bundles = BTreeMap::new();
+        bundles.insert("core".to_string(), BundleSpec::default());
         bundles.insert(
-            "desktop".to_string(),
+            "peripherals".to_string(),
             BundleSpec {
                 hardware_providers: vec!["keymap".into(), "logid".into()],
                 ..Default::default()
             },
         );
         bundles.insert(
-            "mobile".to_string(),
+            "power-display".to_string(),
             BundleSpec {
                 hardware_providers: vec!["dgpu".into(), "battery".into()],
                 ..Default::default()
             },
         );
-        let mut machines = BTreeMap::new();
-        machines.insert(
-            "desktop-host".to_string(),
-            MachineSpec {
-                bundles: vec!["core".into(), "desktop".into()],
-                ..Default::default()
-            },
-        );
-        machines.insert(
-            "mobile-host".to_string(),
-            MachineSpec {
-                bundles: vec!["core".into(), "desktop".into(), "mobile".into()],
-                hardware_providers: Some(vec!["dgpu".into(), "battery".into()]),
-                ..Default::default()
-            },
-        );
-        machines.insert(
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
             "server".to_string(),
-            MachineSpec {
+            ProfileSpec {
                 bundles: vec!["core".into()],
                 ..Default::default()
             },
         );
+        let mut hosts = BTreeMap::new();
+        hosts.insert(
+            "desktop-host".to_string(),
+            HostSpec {
+                bundles: Some(vec!["core".into(), "peripherals".into()]),
+                ..Default::default()
+            },
+        );
+        hosts.insert(
+            "mobile-host".to_string(),
+            HostSpec {
+                bundles: Some(vec!["core".into(), "power-display".into()]),
+                ..Default::default()
+            },
+        );
         let data = ChezmoiData {
-            machine: "desktop-host".to_string(),
-            machines,
+            host: "desktop-host".to_string(),
+            profiles,
+            hosts,
             bundles,
             ..Default::default()
         };

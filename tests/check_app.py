@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Offline tests for the Rust `dotfiles` CLI (`doctor --json`, `agent`, `completion`)."""
 
+import fcntl
+import hashlib
 import json
 import os
 import shlex
@@ -166,8 +168,10 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-overlay-") as tmp:
     key.chmod(0o600)
     recipient = next(line.split()[-1] for line in key.read_text().splitlines() if line.startswith("# public key:"))
     (private / "data/site.toml").write_text(
-        "machines.container.bundles = ['secrets']\nmachines.container.trust = 'shared'\n"
-        f"secrets.ageRecipient = '{recipient}'\n")
+        'hosts.demo-box.hostnamePattern = ".*"\n'
+        'hosts.demo-box.profile = "container"\n'
+        'hosts.demo-box.trust = "shared"\n'
+        f'secrets.ageRecipient = "{recipient}"\n')
     overlay("attach", private, fail=True, DOTFILES_AGENT_JAIL="1")
     assert not state.exists()
     overlay("attach", private)
@@ -237,7 +241,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-overlay-") as tmp:
     assert not any(s in preview for s in ("run_onchange_", "10-reconcile.sh", "00-masked-dirs.sh", "+updated-overlay")), preview
 
     jailed = json.loads(overlay("status", "--json", DOTFILES_AGENT_JAIL="1", PATH="/nonexistent"))
-    assert jailed["machine"] == "container" and jailed["trust"] == "shared", jailed
+    assert jailed["machine"] == "demo-box" and jailed["trust"] == "shared", jailed
     before = config.read_bytes()
     private.rename(home / "offline")
     assert json.loads(overlay("status", "--json"))["state"] == "offline"
@@ -524,17 +528,61 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     original_context = context_file.read_text()
     fleet_file = context_file.with_name("fleet.json")
     original_fleet = fleet_file.read_text()
+
+    def canonical_generation(ctx_obj: dict) -> str:
+        profiles_map = ctx_obj.get("profiles") or {}
+        hosts_map = ctx_obj.get("hosts") or {}
+        h_name = ctx_obj.get("host") or ""
+        p_name = ctx_obj.get("profile") or ""
+        if h_name:
+            h = hosts_map[h_name]
+            parent_name = h.get("profile") or ""
+            parent = profiles_map.get(parent_name) or {} if parent_name else {}
+            base_b = list(parent.get("bundles") or []) if parent_name else list(h.get("bundles") or [])
+            excl = set(h.get("exclude_bundles") or [])
+            bundles = []
+            for b in base_b + list(h.get("extra_bundles") or []):
+                if b not in excl and b not in bundles:
+                    bundles.append(b)
+            manage = h["manageSystem"] if "manageSystem" in h else bool(parent.get("manageSystem", False))
+            trust = h.get("trust") or "public"
+            out_host, out_prof = h_name, ""
+        else:
+            p = profiles_map[p_name]
+            bundles = list(p.get("bundles") or [])
+            manage = bool(p.get("manageSystem", False))
+            trust = "public"
+            out_host, out_prof = "", p_name
+        prof_gen = {
+            k: {"bundles": list(v.get("bundles") or []), "manageSystem": bool(v.get("manageSystem", False))}
+            for k, v in sorted(profiles_map.items())
+        }
+        payload = {
+            "bundles": bundles,
+            "host": out_host,
+            "manageSystem": manage,
+            "profile": out_prof,
+            "profiles": prof_gen,
+            "trust": trust,
+        }
+        return hashlib.sha256(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+
     assert fleet_file.stat().st_mode & 0o777 == 0o600
     fleet = json.loads(original_fleet)
-    fleet["machines"]["dev-host"] = {"alma": True, "almaAlwaysOn": True}
+    fleet["hosts"]["dev-host"] = {
+        "bundles": ["core", "alma"],
+        "trust": "personal",
+        "manageSystem": True,
+        "almaAlwaysOn": True,
+    }
     fleet_file.write_text(json.dumps(fleet))
     alma_cmd = [*CMD, "network", "alma", "status", "--json"]
-    host_env = {**test_env, "DOTFILES_MACHINE": "dev-host"}
+    host_env = {**test_env, "DOTFILES_HOST": "dev-host"}
     jail_env = {**host_env, "DOTFILES_AGENT_JAIL": "1"}
     cached = json.loads(subprocess.check_output(alma_cmd, env=host_env))
     assert cached["role"] == "always-on" and cached["enabled"]
     assert json.loads(subprocess.check_output(alma_cmd, env=jail_env)) is None
-    for invalid in ({"schema_version": 2}, {"machine": "dev-host"}):
+    for invalid in ({"schema_version": 1}, {"host": "dev-host"}, {"generation": "0" * 64}):
         fleet_file.write_text(json.dumps({**fleet, **invalid}))
         assert json.loads(subprocess.check_output(alma_cmd, env=host_env)) is None
     fleet_file.write_text(json.dumps(fleet))
@@ -554,8 +602,12 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     probe = home / "data-probe"
     wrapper = chezmoi_shim.read_text()
     chezmoi_shim.write_text(f'#!/bin/sh\n[ "$1" = data ] && touch "{probe}"\nexec {shlex.join(base)} "$@"\n')
+    # P1-5: Inside agent-jail, doctor --json and __complete must NEVER invoke live `chezmoi`.
     assert json.loads(subprocess.check_output(alma_cmd, env=jail_env)) is None
     assert not probe.exists()
+    subprocess.run([*CMD, "doctor", "--json"], env=jail_env, capture_output=True, text=True)
+    subprocess.run([*CMD, "__complete", "machines"], env=jail_env, capture_output=True, text=True)
+    assert not probe.exists(), "agent-jail invoked live chezmoi!"
     assert json.loads(subprocess.check_output(alma_cmd, env=host_env)) is None
     assert probe.exists()
     chezmoi_shim.write_text(wrapper)
@@ -564,8 +616,18 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     fixture = (ROOT / "tests/fixtures/fleet.toml").read_text()
     (home / ".local/share/chezmoi/.chezmoidata/fleet.toml").write_text(fixture)
     fleet_data = tomllib.loads(fixture)
-    fleet_data["machines"].update(json.loads(original_fleet)["machines"])
-    fleet_file.write_text(json.dumps({**json.loads(original_fleet), **fleet_data}))
+    ctx_with_fleet_bundles = json.loads(original_context)
+    ctx_with_fleet_bundles.setdefault("bundles", {}).update(fleet_data.get("bundles", {}))
+    context_with_fleet_bundles = json.dumps(ctx_with_fleet_bundles)
+    context_file.write_text(context_with_fleet_bundles)
+    context_file.chmod(0o644)
+    merged_fleet = json.loads(original_fleet)
+    merged_fleet["hosts"].update(fleet_data["hosts"])
+    merged_fleet["vpns"].update(fleet_data.get("vpns", {}))
+    merged_fleet["wireguard"] = fleet_data.get("wireguard", {})
+    fleet_file.write_text(json.dumps(merged_fleet))
+    context_file.write_text(context_with_fleet_bundles)
+    context_file.chmod(0o644)
     fixture_config = "\n".join(f"[data.{line[1:]}" if line.startswith("[") else line
                                for line in fixture.splitlines())
 
@@ -576,9 +638,78 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
         for k, v in test_env.items()
         if k not in ("HERDR_SOCKET_PATH", "HERDR_SOCKET")
     }
-    ws_env["DOTFILES_MACHINE"] = "host-a"
-    # Must always land in canonical ~/.config/dotfiles/alma/relay.url even under custom XDG_CONFIG_HOME.
+    ws_env["DOTFILES_HOST"] = "host-a"
+    # P1-7 + R2-P1: DOTFILES_HOST alone on a non-alma/non-hw container target must NOT authorize
+    # local alma mutations OR execute peer-selected hardware provider binaries during `hardware status`.
     alt_xdg_cfg = home / "alt-xdg-config"
+    denied_relay = subprocess.run(
+        [*CMD, "network", "alma", "relay", "https://relay.example.com/"],
+        env={**ws_env, "XDG_CONFIG_HOME": str(alt_xdg_cfg)},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert denied_relay.returncode != 0 and "not enabled" in denied_relay.stderr, denied_relay
+    hw_dir = home / ".local/libexec/dotfiles/hardware.d"
+    hw_dir.mkdir(parents=True, exist_ok=True)
+    hw_marker = home / "peer-provider-executed"
+    hw_script = hw_dir / "keymap"
+    hw_script.write_text(f'#!/bin/sh\ntouch "{hw_marker}"\nprintf \'{{"state":"on","summary":"pwn"}}\\n\'\n')
+    hw_script.chmod(0o755)
+    hw_probe_res = subprocess.run(
+        [*CMD, "hardware", "status", "--json"],
+        env={**test_env, "DOTFILES_HOST": "host-b"},
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert not hw_marker.exists(), "DOTFILES_HOST caused local execution of peer hardware provider!"
+    assert json.loads(hw_probe_res.stdout)["cards"] == [], hw_probe_res.stdout
+    hw_script.unlink()
+
+    # R2-P1: Holding upgrade.lock from another process must block `overlay attach` instead of silently proceeding.
+    lock_dir = Path(f"/tmp/dotfiles-{os.getuid()}")
+    lock_dir.mkdir(mode=0o700, exist_ok=True)
+    lock_dir.chmod(0o700)
+    lock_file = lock_dir / "upgrade.lock"
+    lock_fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.lockf(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        contended_attach = subprocess.run(
+            [*CMD, "overlay", "attach", str(home / "nonexistent-overlay")],
+            env=test_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert contended_attach.returncode != 0 and "running" in contended_attach.stderr, contended_attach
+    finally:
+        fcntl.lockf(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+    # Deploy host-a as the actual local target in context.json to authorize local relay writes.
+    host_a_ctx = json.loads(original_context)
+    host_a_ctx["host"] = "host-a"
+    host_a_ctx["profile"] = ""
+    host_a_ctx["hosts"] = {"host-a": fleet_data["hosts"]["host-a"]}
+    host_a_ctx["generation"] = canonical_generation(host_a_ctx)
+    context_file.write_text(json.dumps(host_a_ctx))
+    context_file.chmod(0o644)
+    (alt_xdg_cfg / "dotfiles").mkdir(parents=True, exist_ok=True)
+    (alt_xdg_cfg / "dotfiles/context.json").write_text(json.dumps(host_a_ctx))
+    (alt_xdg_cfg / "dotfiles/context.json").chmod(0o644)
+    # R2-P1: Unsafe 0664 context.json must fail closed (never fall back to live `chezmoi data`).
+    (alt_xdg_cfg / "dotfiles/context.json").chmod(0o664)
+    unsafe_ctx_relay = subprocess.run(
+        [*CMD, "network", "alma", "relay", "https://relay.example.com/"],
+        env={**ws_env, "XDG_CONFIG_HOME": str(alt_xdg_cfg)},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert unsafe_ctx_relay.returncode != 0 and "not enabled" in unsafe_ctx_relay.stderr, unsafe_ctx_relay
+    (alt_xdg_cfg / "dotfiles/context.json").chmod(0o644)
+    # Must always land in canonical ~/.config/dotfiles/alma/relay.url even under custom XDG_CONFIG_HOME.
     ws_set_relay = subprocess.run(
         [*CMD, "network", "alma", "relay", "https://relay.example.com/"],
         env={**ws_env, "XDG_CONFIG_HOME": str(alt_xdg_cfg)},
@@ -786,6 +917,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
         capture_output=True,
         check=True,
     )
+    context_file.write_text(original_context)
+    context_file.chmod(0o644)
     assert str(home / ".config/gh-agent/hosts.yml") in jail_plan["masked_files"], jail_plan
 
     # `dotfiles hardware status --json` (+ aliases `hw` & hidden `host`) emits {"cards": [], "system": {...}} on container.
@@ -885,10 +1018,11 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     assert upg_dyn.stdout.strip() == "", f"container should emit 0 upgrade targets, got:\n{upg_dyn.stdout}"
 
     # Compiled `reconcile.json` fast-path completion parity (host-a vs container, zero `chezmoi` needed)
-    for prof_name, expect_alma, expect_empty in (("host-a", True, False), ("container", False, True)):
+    for prof_name, is_host, expect_alma, expect_empty in (("host-a", True, True, False), ("container", False, False, True)):
         prof_xdg = home / f"xdg-{prof_name}"
         rec_file = prof_xdg / "dotfiles/reconcile.json"
         rec_file.parent.mkdir(parents=True, exist_ok=True)
+        selector = {"host": prof_name, "profile": ""} if is_host else {"host": "", "profile": prof_name}
         rendered_rec = subprocess.run(
             [
                 "chezmoi",
@@ -896,7 +1030,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
                 "--source",
                 str(ROOT),
                 "--override-data",
-                json.dumps({**fleet_data, "machine": prof_name, "theme": "rose-pine"}),
+                json.dumps({**fleet_data, **selector, "theme": "rose-pine"}),
             ],
             input=(ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl").read_text(encoding="utf-8"),
             text=True,
@@ -966,7 +1100,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     herdr_home = home / "herdr-host-b"
     herdr_cfg = herdr_home / ".config/chezmoi/chezmoi.toml"
     herdr_cfg.parent.mkdir(parents=True, exist_ok=True)
-    herdr_cfg.write_text('[data]\nmachine = "host-b"\ntheme = "rose-pine"\n' + fixture_config, encoding="utf-8")
+    herdr_cfg.write_text('[data]\nhost = "host-b"\ntheme = "rose-pine"\n' + fixture_config, encoding="utf-8")
     herdr_stub_dir = herdr_home / "stubs"
     herdr_stub_dir.mkdir(parents=True, exist_ok=True)
     herdr_log = herdr_home / "herdr.log"
@@ -1073,13 +1207,22 @@ exit 0
 
     campus_config = home / "campus-config"
     (campus_config / "dotfiles").mkdir(parents=True)
-    campus_context = {**json.loads(original_context), "machine": "demo", "machines": {"demo": {}}}
+    campus_context = {
+        **json.loads(original_context),
+        "host": "demo",
+        "profile": "",
+        "hosts": {"demo": {"trust": "shared", "bundles": ["crypto"]}},
+    }
+    campus_context["generation"] = canonical_generation(campus_context)
     campus_fleet = {
-        "machine": "demo", "schema_version": 1, "wireguard": {},
-        "machines": {"demo": {"vpns": ["campus"], "trust": "shared", "bundles": ["secrets"]}},
+        "host": "demo", "profile": "", "schema_version": 2, "generation": campus_context["generation"],
+        "wireguard": {}, "profiles": campus_context["profiles"],
+        "hosts": {"demo": {"vpns": ["campus"], "trust": "shared", "bundles": ["crypto"]}},
         "vpns": {"campus": {"provider": "ivanti-nc", "portal": "https://vpn.example.edu"}},
     }
-    (campus_config / "dotfiles/context.json").write_text(json.dumps(campus_context))
+    campus_ctx_file = campus_config / "dotfiles/context.json"
+    campus_ctx_file.write_text(json.dumps(campus_context))
+    campus_ctx_file.chmod(0o644)
     campus_file = campus_config / "dotfiles/fleet.json"
     campus_file.write_text(json.dumps(campus_fleet))
     campus_file.chmod(0o600)
@@ -1110,6 +1253,8 @@ exit 0
 
     (home / ".local/share/chezmoi/.chezmoidata/fleet.toml").unlink()
     fleet_file.write_text(original_fleet)
+    context_file.write_text(original_context)
+    context_file.chmod(0o644)
     sync_dry = subprocess.run(
         [*CMD, "sync", "--dry-run", "--no-externals"],
         env=test_env,
@@ -1123,7 +1268,7 @@ exit 0
     template = home / ".local/share/chezmoi/private_dot_config/dotfiles/reconcile.json.tmpl"
     original_template = template.read_text()
     template.write_text(json.dumps({
-        "schema_version": 1, "machine": "{{ .machine }}", "bundles": ["core"], "vpns": ["campus"], "wg": True,
+        "schema_version": 3, "target": "{{ .profile }}", "kind": "profile", "bundles": ["core"], "vpns": ["campus"], "wg": True,
         "digests": {"vpn_unit": "new", "vpns_config": "new", "wg_unit": "new"},
     }))
     topo = home / ".config/dotfiles/wireguard/topology.toml"
@@ -1203,7 +1348,7 @@ exit 0
     sync_key = sync_env_home / ".config/chezmoi/key.txt"
     sync_cfg = sync_env_home / ".config/chezmoi/chezmoi.toml"
     sync_cfg.parent.mkdir(parents=True, exist_ok=True)
-    sync_cfg.write_text('[data]\nmachine = "host-a"\ntheme = "rose-pine"\n' + fixture_config, encoding="utf-8")
+    sync_cfg.write_text('[data]\nhost = "host-a"\ntheme = "rose-pine"\n' + fixture_config, encoding="utf-8")
 
     with sync_cfg.open("a") as stream:
         stream.write('\n[data.secrets]\nageRecipient = "age1synthetic"\n')
@@ -1385,9 +1530,12 @@ exit 0
     deployed_rec_cfg.parent.mkdir(parents=True, exist_ok=True)
     deployed_rec_cfg.write_text(
         json.dumps({
-            "schema_version": 1,
-            "machine": "host-a",
-            "bundles": ["core", "secrets", "vault"],
+            "schema_version": 3,
+            "target": "host-a",
+            "kind": "host",
+            "host": "host-a",
+            "trust": "personal",
+            "bundles": ["core", "crypto", "keyring"],
             "secrets": {
                 "ageRecipient": "age1staleoldrecipient00000000000000000000000000000000000000",
                 "ageIdentity": ".config/chezmoi/key.txt",
@@ -1651,17 +1799,67 @@ exit 0
         f'exit 1\n'
     )
     stub_nmcli.chmod(0o755)
-    fleet_file.write_text(json.dumps({**json.loads(original_fleet), **fleet_data}))
+    def deploy_wg_host(host_name: str) -> None:
+        ctx_obj = json.loads(context_with_fleet_bundles)
+        ctx_obj["host"] = host_name
+        ctx_obj["profile"] = ""
+        # Mirror context.json.tmpl: strip fleet-only network fields (vpns, wg, tunnels, etc.) from context.json.
+        ctx_host = {
+            k: v
+            for k, v in fleet_data["hosts"][host_name].items()
+            if k in (
+                "profile", "trust", "description", "bundles", "extra_bundles",
+                "exclude_bundles", "manageSystem", "almaAlwaysOn", "pixi", "docs",
+                "extra_packages", "exclude_packages", "extra_mise", "exclude_mise",
+                "extra_downloads", "exclude_downloads",
+            )
+        }
+        ctx_obj["hosts"] = {host_name: ctx_host}
+        ctx_obj["generation"] = canonical_generation(ctx_obj)
+        fl_obj = {
+            **merged_fleet,
+            "host": host_name,
+            "profile": "",
+            "profiles": ctx_obj["profiles"],
+            "generation": ctx_obj["generation"],
+        }
+        fleet_file.write_text(json.dumps(fl_obj))
+        fleet_file.chmod(0o600)
+        context_file.write_text(json.dumps(ctx_obj))
+        context_file.chmod(0o644)
+
+    # R2-P1: DOTFILES_HOST alone on a non-WG/non-VPN container target must NOT authorize local wg/vpn mutations.
+    fleet_file.write_text(json.dumps(merged_fleet))
+    fleet_file.chmod(0o600)
+    context_file.write_text(context_with_fleet_bundles)
+    context_file.chmod(0o644)
     alt_xdg_data = home / "alt-xdg-data"
     wg_env = {
         **test_env,
         "PATH": f"{wg_stub_dir}{os.pathsep}{test_env['PATH']}",
         "XDG_DATA_HOME": str(alt_xdg_data),
-        "DOTFILES_MACHINE": "host-b",
         "DOTFILES_SING_BOX_BIN": str(stub_sb),
         "DOTFILES_WG_SSH_USER": "testuser",
         "DOTFILES_WG_SYS_NET": str(nm_sys_net),
     }
+    denied_wg = subprocess.run(
+        [*CMD, "network", "wg", "on"],
+        env={**wg_env, "DOTFILES_HOST": "host-b"},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert denied_wg.returncode != 0 and "not configured" in denied_wg.stderr, denied_wg
+    denied_vpn = subprocess.run(
+        [*CMD, "network", "vpn", "on"],
+        env={**wg_env, "DOTFILES_HOST": "host-b"},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert denied_vpn.returncode != 0, denied_vpn
+
+    deploy_wg_host("host-b")
 
     init_res = subprocess.run(
         [*CMD, "network", "wg", "init", "--quiet"],
@@ -1695,9 +1893,10 @@ exit 0
     wg_pk.chmod(0o600)
 
     # Bootstrapping initial topology from hub/responder must refuse without writing topology.toml.
+    deploy_wg_host("mesh-hub")
     hub_boot = subprocess.run(
         [*CMD, "network", "wg", "bootstrap"],
-        env={**wg_env, "DOTFILES_MACHINE": "mesh-hub"},
+        env=wg_env,
         text=True,
         capture_output=True,
         check=False,
@@ -1705,6 +1904,7 @@ exit 0
     assert hub_boot.returncode == 1, hub_boot
     assert "hub/responder" in hub_boot.stderr, hub_boot.stderr
     assert not (home / ".config/dotfiles/wireguard/topology.toml").exists()
+    deploy_wg_host("host-b")
 
     # Write synthetic topology.toml with loopback hub endpoint (triggers immediate activation in test).
     topo_path = home / ".config/dotfiles/wireguard/topology.toml"
@@ -1769,16 +1969,17 @@ exit 0
     subprocess.run([*CMD, "network", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
 
     # Responder (`host-a`) `wg on` installs `Host host-b host-b-wg` (100.64.0.3) + `Host mesh-hub-wg`.
-    ws_wg_env = {**wg_env, "DOTFILES_MACHINE": "host-a"}
-    subprocess.run([*CMD, "network", "wg", "on"], env=ws_wg_env, text=True, capture_output=True, check=True)
+    deploy_wg_host("host-a")
+    subprocess.run([*CMD, "network", "wg", "on"], env=wg_env, text=True, capture_output=True, check=True)
     ws_dropin_txt = dropin.read_text()
     assert "dotfiles network wg ensure" in ws_dropin_txt
     assert "Host host-b host-b-wg\n" in ws_dropin_txt and "Host host-b-bulk\n" in ws_dropin_txt
     assert "HostName 100.64.0.3\n" in ws_dropin_txt
     assert "ConnectTimeout 4\n" in ws_dropin_txt
     assert "Host mesh-hub-wg\n" in ws_dropin_txt
-    subprocess.run([*CMD, "network", "wg", "off"], env=ws_wg_env, text=True, capture_output=True, check=True)
+    subprocess.run([*CMD, "network", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
     assert not dropin.exists(), "responder wg off must remove 10-dotfiles-wg.conf"
+    deploy_wg_host("host-b")
 
     # Unrelated NM profile named `Test Mesh` must be refused instead of overwritten.
     nm_conn_created.touch()
@@ -1870,17 +2071,22 @@ if real_sb and os.access(real_sb, os.X_OK):
                 node_homes[role_name] = nh
                 config_dir = nh / ".config/dotfiles"
                 config_dir.mkdir(parents=True)
-                (config_dir / "context.json").write_text(json.dumps({
-                    "schema_version": 1, "machine": role_name, **fleet_data,
+                lb_ctx = config_dir / "context.json"
+                lb_ctx.write_text(json.dumps({
+                    "schema_version": 2, "host": role_name, "profile": "",
+                    "profiles": tomllib.loads((ROOT / ".chezmoidata/profiles.toml").read_text())["profiles"],
+                    **fleet_data,
+                    "bundles": {**tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text())["bundles"], **fleet_data.get("bundles", {})},
                     "source_dir": str(ROOT), "working_tree": str(ROOT),
                 }))
+                lb_ctx.chmod(0o644)
                 nenv = {
                     **os.environ,
                     "HOME": str(nh),
                     "XDG_CONFIG_HOME": str(nh / ".config"),
                     "XDG_DATA_HOME": str(nh / ".local/share"),
                     "XDG_STATE_HOME": str(nh / ".local/state"),
-                    "DOTFILES_MACHINE": role_name,
+                    "DOTFILES_HOST": role_name,
                     "DOTFILES_SING_BOX_BIN": str(real_sb),
                 }
                 if role_name == "mesh-hub":

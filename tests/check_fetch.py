@@ -803,7 +803,7 @@ def check_font_inventory(box, spec):
     family = box.home / ".local/share/fonts/dotfiles/fira"
     regular, bold = family / "Regular.otf", family / "Bold.otf"
     (box.home / ".config/dotfiles/reconcile.json").write_text(json.dumps({
-        "schema_version": 1, "machine": "test", "bundles": [],
+        "schema_version": 3, "target": "test", "kind": "host", "host": "test", "profile": "", "bundles": [],
         "selection": {"downloads": ["fira"]}, "digests": {"downloads": "unchanged"},
     }))
 

@@ -1,15 +1,16 @@
-{{- $m := index .machines .machine -}}
-{{- $bundles := get $m "bundles" | default list -}}
+{{- $h := includeTemplate "effective-host" . | fromJson -}}
+{{- $bundles := $h.bundles -}}
 {{- $packages := get . "packages" | default dict -}}
 {{- $pkgs := (includeTemplate "software-selection" . | fromJson).packages -}}
 # GENERATED FILE. Every edit here is lost on the next `chezmoi apply`, and so is
 # every `pixi global install`.
 #
 # To add or remove a tool, put the package in a bundle in
-# .chezmoidata/tools.toml, give the machine that bundle in
-# .chezmoidata/machines.toml, and run `chezmoi apply`.
+# .chezmoidata/tools.toml and select that bundle via a profile/host, or override
+# single-machine packages with extra_packages/exclude_packages in
+# ~/.config/dotfiles/local.toml, then run `dotfiles sync` (or `chezmoi apply`).
 #
-# machine:  {{ .machine }} — {{ get $m "description" | default "" }}
+# target:   {{ $h.name }} ({{ $h.kind }}) — {{ $h.description }}
 # bundles:  {{ if $bundles }}{{ join " " $bundles }}{{ else }}(none){{ end }}
 # packages: {{ len $pkgs }}
 #

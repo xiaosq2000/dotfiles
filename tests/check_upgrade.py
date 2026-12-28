@@ -172,8 +172,11 @@ def _make_sandbox(
     )
 
     reconcile_cfg = {
-        "schema_version": 1,
-        "machine": "testbox",
+        "schema_version": 3,
+        "target": "testbox",
+        "kind": "host",
+        "host": "testbox",
+        "profile": "",
         "upgrade_catalog": {
             "schema_version": 1,
             "mise_release_age": "1d",

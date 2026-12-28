@@ -1,9 +1,14 @@
+{{- $h := includeTemplate "effective-host" . | fromJson -}}
+{{- $hostPixi := get $h "pixi" | default dict -}}
 {{- $pixi := includeTemplate "effective-pixi" . | fromJson -}}
 {{- $machineRw := list -}}
+{{- /* Strictly monotonic: only host-declared pixi paths still active in effective-pixi enter machine_rw_dirs.
+       local.pixi cannot grant automatic writable sandbox mounts (use `dotfiles agent jail add-rw` explicitly). */ -}}
 {{- range $k := list "cacheDir" "detachedEnvironments" "repodataDir" -}}
-{{-   $v := get $pixi $k -}}
-{{-   if $v -}}
-{{-     $machineRw = append $machineRw $v -}}
+{{-   $hv := get $hostPixi $k | default "" -}}
+{{-   $ev := get $pixi $k | default "" -}}
+{{-   if and $hv (eq $hv $ev) -}}
+{{-     $machineRw = append $machineRw $hv -}}
 {{-   end -}}
 {{- end -}}
 {{- $out := deepCopy (omit .policy "overlays") -}}
@@ -11,6 +16,10 @@
 {{- $fields := dict
     "secrets" (list "masked_dirs" "masked_files")
     "jail" (list "hide_home_dirs" "blocked_tcp_ports" "home_ro_dirs" "home_ro_files" "common_rw_dirs")
+    "repo" (list "unexposed_config_dirs") -}}
+{{- $localAllowed := dict
+    "secrets" (list "masked_dirs" "masked_files")
+    "jail" (list "hide_home_dirs" "blocked_tcp_ports")
     "repo" (list "unexposed_config_dirs") -}}
 {{- $overlays := get .policy "overlays" | default dict -}}
 {{- $namespaces := append (keys (omit $overlays "local") | sortAlpha) "local" -}}
@@ -20,9 +29,11 @@
   {{- range $field := $names -}}
     {{- $items := get $base $field | default list -}}
     {{- range $key := $namespaces -}}
-      {{- $extra := get (get $overlays $key | default dict) $section | default dict -}}
-      {{- if hasKey $extra $field -}}
-        {{- $items = concat $items (get $extra $field) -}}
+      {{- if or (ne $key "local") (has $field (get $localAllowed $section | default list)) -}}
+        {{- $extra := get (get $overlays $key | default dict) $section | default dict -}}
+        {{- if hasKey $extra $field -}}
+          {{- $items = concat $items (get $extra $field) -}}
+        {{- end -}}
       {{- end -}}
     {{- end -}}
     {{- $_ := set $base $field (uniq $items) -}}

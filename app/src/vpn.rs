@@ -1,5 +1,6 @@
 use crate::infra::{
-    active_machine_name, deployed_context, home_dir, which, xdg_data_home, xdg_state_home,
+    active_machine_name, deployed_context, deployed_context_strict, home_dir, which,
+    xdg_data_home, xdg_state_home,
 };
 use crate::process::{run_capture, run_probe};
 use crate::model::VpnProfileSpec;
@@ -382,9 +383,19 @@ pub fn login_domain(host: &str) -> Option<String> {
 // --- catalog and paths ----------------------------------------------------
 
 pub fn load_catalog_and_configured() -> (BTreeMap<String, VpnProfileSpec>, Vec<String>) {
-    let (_, mut data) = deployed_context(&home_dir());
+    let (_, data) = deployed_context(&home_dir());
     let machine = active_machine_name(&data);
-    let configured = data.machines.remove(&machine).map(|m| m.vpns).unwrap_or_default();
+    let configured = data.resolve_target(&machine).map(|m| m.vpns).unwrap_or_default();
+    (data.vpns, configured)
+}
+
+/// Strict deployed-only VPN catalog & active target VPN list for local mutations and supervision.
+/// Ignores `DOTFILES_HOST` and never falls back to live `chezmoi data`.
+pub fn load_local_catalog_and_configured() -> (BTreeMap<String, VpnProfileSpec>, Vec<String>) {
+    let Some((_, data)) = deployed_context_strict(&home_dir()) else {
+        return (BTreeMap::new(), Vec::new());
+    };
+    let configured = data.active_target().map(|m| m.vpns).unwrap_or_default();
     (data.vpns, configured)
 }
 
@@ -713,7 +724,7 @@ pub fn parse_rbw_credentials(raw: &str) -> Result<(String, String), VpnError> {
 }
 
 fn require_personal(data: &crate::model::ChezmoiData) -> Result<(), VpnError> {
-    if data.machines.get(&data.machine).and_then(|m| m.effective_trust().ok()) != Some(crate::model::Trust::Personal) {
+    if data.active_target().ok().map(|m| m.trust) != Some(crate::model::Trust::Personal) {
         return Err(VpnError::Message("remember --rbw requires personal trust".into()));
     }
     Ok(())
@@ -722,7 +733,7 @@ fn require_personal(data: &crate::model::ChezmoiData) -> Result<(), VpnError> {
 fn fetch_rbw_sign_in(item: &str) -> Result<(String, String), VpnError> {
     let Some(rbw_bin) = which("rbw") else {
         return Err(VpnError::Message(
-            "rbw not found on PATH; install the `vault` bundle first".to_string(),
+            "rbw not found on PATH; install the `keyring` bundle first".to_string(),
         ));
     };
     let out = Command::new(&rbw_bin)
@@ -2764,7 +2775,7 @@ pub fn has_active_campus_vpn(vpns: &[String]) -> bool {
     if vpns.is_empty() {
         return false;
     }
-    let (catalog, _) = load_catalog_and_configured();
+    let (catalog, _) = load_local_catalog_and_configured();
     if let Some(report) = collect_vpn(vpns, &catalog, false) {
         return report
             .entries
@@ -3043,7 +3054,7 @@ fn connect_profile_once(
 fn cmd_supervise(target: &str) -> Result<i32> {
     install_signal_handlers();
     let paths = VpnPaths::from_env();
-    let (catalog, configured) = load_catalog_and_configured();
+    let (catalog, configured) = load_local_catalog_and_configured();
     if !configured.iter().any(|id| id == target) {
         return Ok(0);
     }
@@ -3792,7 +3803,7 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
     let paths = VpnPaths::from_env();
     let u = Ui::stdout();
     let uerr = Ui::stderr();
-    let (catalog, configured) = load_catalog_and_configured();
+    let (catalog, configured) = load_local_catalog_and_configured();
 
     match action {
         VpnAction::On { target, tcp } => {
@@ -3916,7 +3927,10 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
         VpnAction::Remember { target, rbw } => {
             let profile = select_single_target(target.as_deref(), &configured, &catalog)?;
             let (user, password) = if let Some(item) = rbw {
-                require_personal(&deployed_context(&home_dir()).1)?;
+                let strict_data = deployed_context_strict(&home_dir())
+                    .map(|(_, d)| d)
+                    .unwrap_or_default();
+                require_personal(&strict_data)?;
                 fetch_rbw_sign_in(&item)?
             } else {
                 if !io::stdin().is_terminal() {
@@ -4154,9 +4168,17 @@ mod tests {
     fn rbw_needs_personal_active_machine() {
         let mut data = crate::model::ChezmoiData::default();
         assert!(require_personal(&data).is_err());
-        data.machines.entry(data.machine.clone()).or_default().bundles.push("secrets".into());
+        data.host = "box".into();
+        data.hosts.insert(
+            "box".into(),
+            crate::model::HostSpec {
+                trust: Some(crate::model::Trust::Shared),
+                bundles: Some(vec!["core".into()]),
+                ..Default::default()
+            },
+        );
         assert!(require_personal(&data).is_err());
-        data.machines.get_mut(&data.machine).unwrap().bundles.push("vault".into());
+        data.hosts.get_mut("box").unwrap().trust = Some(crate::model::Trust::Personal);
         require_personal(&data).unwrap();
     }
 

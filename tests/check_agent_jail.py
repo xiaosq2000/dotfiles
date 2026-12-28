@@ -959,6 +959,175 @@ pi uninstall demo
             # Extra --rw Git repo also keeps .git/hooks and .git/config RO under live bwrap.
             r = run_jail("--rw", str(extra_repo), "--backend", "bwrap", "--", "/bin/sh", "-c", f"echo bad > {extra_repo / '.git/hooks/pre-commit'}")
             assert r.returncode != 0, "bwrap allowed write to extra --rw repo .git/hooks"
+            # Carbon-3 + R2-P0: absent secrets under writable ~/.cache are isolated via
+            # 0700 parent-dir tmpfs so post-launch creation AND host-side atomic credential
+            # replacement (`os.replace`) NEVER leak into an already-running jail, while safe
+            # Hugging Face cache subdirs (hub/) remain accessible.
+            fresh_home = base / "fresh-post-launch-home"
+            (fresh_home / ".cache").mkdir(parents=True)
+            fresh_ws = fresh_home / "work"
+            fresh_ws.mkdir()
+            fresh_dry = run_jail(
+                "--workspace", str(fresh_ws), "--backend", "bwrap", "--dry-run", "--", "/bin/true",
+                extra_env={"HOME": str(fresh_home), "XDG_CONFIG_HOME": str(fresh_home / ".config")},
+                pass_workspace=False,
+            )
+            assert fresh_dry.returncode == 0, fresh_dry.stderr
+            fresh_plan = json.loads(fresh_dry.stdout)
+            assert str(fresh_home / ".cache/rbw") in fresh_plan["masked_dirs"], fresh_plan["masked_dirs"]
+            assert str(fresh_home / ".cache/huggingface") in fresh_plan["masked_dirs"], fresh_plan["masked_dirs"]
+            assert str(fresh_home / ".cache/huggingface/token") in fresh_plan["masked_files"], fresh_plan["masked_files"]
+            assert not (fresh_home / ".cache/rbw").exists(), "--dry-run must not create host stubs"
+            assert not (fresh_home / ".cache/huggingface").exists(), "--dry-run must not create host stubs"
+            fresh_live = run_jail(
+                "--workspace", str(fresh_ws), "--backend", "bwrap", "--", "/bin/sh", "-c",
+                f"echo pwn > {fresh_home / '.cache/rbw/db.json'} && ! (echo pwn > {fresh_home / '.cache/huggingface/token'})",
+                extra_env={"HOME": str(fresh_home), "XDG_CONFIG_HOME": str(fresh_home / ".config")},
+                pass_workspace=False,
+            )
+            assert fresh_live.returncode == 0, fresh_live.stderr
+            assert (fresh_home / ".cache/rbw").is_dir() and ((fresh_home / ".cache/rbw").stat().st_mode & 0o777) == 0o700
+            assert not (fresh_home / ".cache/rbw/db.json").exists(), "sandbox write escaped .cache/rbw tmpfs"
+            assert (fresh_home / ".cache/huggingface").is_dir() and ((fresh_home / ".cache/huggingface").stat().st_mode & 0o777) == 0o700
+            assert not (fresh_home / ".cache/huggingface/token").exists(), "parent tmpfs avoids bogus empty host token stub"
+
+            # Synchronized long-lived bwrap test for host-side atomic credential replacement.
+            rot_home = base / "atomic-rot-home"
+            (rot_home / ".cache/huggingface/hub/models--demo").mkdir(parents=True)
+            (rot_home / ".cache/huggingface/hub/models--demo/weights.bin").write_text("DEMO_WEIGHTS\n")
+            (rot_home / ".cache/huggingface/token").write_text("INITIAL_SECRET\n")
+            rot_ws = rot_home / "work"
+            rot_ws.mkdir()
+            go_flag = rot_ws / "go.flag"
+            ready_flag = rot_ws / "ready.flag"
+            rot_script = (
+                f"cat {rot_home / '.cache/huggingface/token'} 2>/dev/null; "
+                f"touch {ready_flag}; "
+                f"while [ ! -f {go_flag} ]; do sleep 0.05; done; "
+                f"printf 'TOK='; cat {rot_home / '.cache/huggingface/token'} 2>/dev/null; echo; "
+                f"printf 'STORED='; cat {rot_home / '.cache/huggingface/stored_tokens'} 2>/dev/null; echo; "
+                f"printf 'HUB='; cat {rot_home / '.cache/huggingface/hub/models--demo/weights.bin'} 2>/dev/null; echo"
+            )
+            rot_env = {**env, "HOME": str(rot_home), "XDG_CONFIG_HOME": str(rot_home / ".config")}
+            rot_proc = subprocess.Popen(
+                [str(dotfiles_bin), "jail", "--workspace", str(rot_ws), "--backend", "bwrap", "--", "/bin/sh", "-c", rot_script],
+                env=rot_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                deadline = time.monotonic() + 10.0
+                while not ready_flag.exists() and time.monotonic() < deadline:
+                    assert rot_proc.poll() is None, rot_proc.communicate()
+                    time.sleep(0.05)
+                assert ready_flag.exists(), "long-lived bwrap jail failed to signal READY"
+                # Host atomically replaces token via tmp+os.replace AND creates stored_tokens post-launch.
+                tmp_tok = rot_home / ".cache/huggingface/.token.tmp"
+                tmp_tok.write_text("ROTATED_ATOMIC_SECRET\n")
+                os.replace(tmp_tok, rot_home / ".cache/huggingface/token")
+                (rot_home / ".cache/huggingface/stored_tokens").write_text("POST_LAUNCH_STORED_SECRET\n")
+                go_flag.write_text("go\n")
+                rot_out, rot_err = rot_proc.communicate(timeout=15)
+            finally:
+                if rot_proc.poll() is None:
+                    rot_proc.kill()
+                    rot_proc.wait()
+            assert rot_proc.returncode == 0, (rot_out, rot_err)
+            assert "INITIAL_SECRET" not in rot_out, rot_out
+            assert "ROTATED_ATOMIC_SECRET" not in rot_out, f"atomic rename bypassed secret mask: {rot_out}"
+            assert "POST_LAUNCH_STORED_SECRET" not in rot_out, f"post-launch secret leaked: {rot_out}"
+            assert "HUB=DEMO_WEIGHTS" in rot_out, f"safe HF hub cache should remain accessible: {rot_out}"
+
+            # R3-P0 + R4-P0: absent credentials & atomic replacement under RO mounts (direct,
+            # symlinked home_ro_dirs, and --allow-ssh) must be isolated via parent-dir tmpfs.
+            ro_home = base / "ro-rot-home"
+            (ro_home / ".config/ro-tool").mkdir(parents=True)
+            (ro_home / ".config/real-ro-tool").mkdir(parents=True)
+            (ro_home / ".config/link-ro-tool").symlink_to(ro_home / ".config/real-ro-tool")
+            (ro_home / ".ssh/config.d").mkdir(parents=True)
+            ro_ws = ro_home / "work"
+            ro_ws.mkdir()
+            ro_pol = base / "ro-rot-policy.json"
+            # Also verify a symlinked credential whose lexical AND canonical paths are both
+            # inside the same exposed dir masks the resolved destination across atomic replacement.
+            (ro_home / ".config/ro-tool/dest").mkdir(parents=True)
+            (ro_home / ".config/ro-tool/dest/real-secret").write_text("INIT_DEST_SECRET\n")
+            (ro_home / ".config/ro-tool/link-secret").symlink_to(ro_home / ".config/ro-tool/dest/real-secret")
+            ro_pol.write_text(json.dumps({
+                "secrets": {
+                    "masked_files": [
+                        ".config/ro-tool/sub/secret",
+                        ".config/ro-tool/link-secret",
+                        ".config/real-ro-tool/sub/secret",
+                        ".ssh/config.d/secret",
+                    ],
+                },
+                "jail": {
+                    "home_ro_dirs": [".config/ro-tool", ".config/link-ro-tool"],
+                },
+            }))
+            ro_pol.chmod(0o644)
+            ro_ready = ro_ws / "ready.flag"
+            ro_go = ro_ws / "go.flag"
+            ro_script = (
+                f"touch {ro_ready}; "
+                f"while [ ! -f {ro_go} ]; do sleep 0.05; done; "
+                f"printf 'RO='; cat {ro_home / '.config/ro-tool/sub/secret'} 2>/dev/null; echo; "
+                f"printf 'DEST='; cat {ro_home / '.config/ro-tool/dest/real-secret'} 2>/dev/null; echo; "
+                f"printf 'SYM='; cat {ro_home / '.config/link-ro-tool/sub/secret'} 2>/dev/null; echo; "
+                f"printf 'SSH='; cat {ro_home / '.ssh/config.d/secret'} 2>/dev/null; echo"
+            )
+            ro_env = {**env, "HOME": str(ro_home), "XDG_CONFIG_HOME": str(ro_home / ".config")}
+            ro_proc = subprocess.Popen(
+                [
+                    str(dotfiles_bin), "jail", "--policy", str(ro_pol), "--allow-ssh",
+                    "--workspace", str(ro_ws), "--backend", "bwrap", "--", "/bin/sh", "-c", ro_script,
+                ],
+                env=ro_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                deadline = time.monotonic() + 10.0
+                while not ro_ready.exists() and time.monotonic() < deadline:
+                    assert ro_proc.poll() is None, ro_proc.communicate()
+                    time.sleep(0.05)
+                assert ro_ready.exists(), "ro-rot bwrap jail failed to signal READY"
+                # Host creates & atomically replaces credentials inside direct RO, symlinked cred dest, symlinked RO, and SSH config.d.
+                (ro_home / ".config/ro-tool/sub").mkdir(parents=True, exist_ok=True)
+                tmp_ro = ro_home / ".config/ro-tool/sub/.secret.tmp"
+                tmp_ro.write_text("RO_ATOMIC_SECRET\n")
+                os.replace(tmp_ro, ro_home / ".config/ro-tool/sub/secret")
+                tmp_dest = ro_home / ".config/ro-tool/dest/.real-secret.tmp"
+                tmp_dest.write_text("DEST_ATOMIC_SECRET\n")
+                os.replace(tmp_dest, ro_home / ".config/ro-tool/dest/real-secret")
+                (ro_home / ".config/real-ro-tool/sub").mkdir(parents=True, exist_ok=True)
+                tmp_sym = ro_home / ".config/real-ro-tool/sub/.secret.tmp"
+                tmp_sym.write_text("SYM_RO_ATOMIC_SECRET\n")
+                os.replace(tmp_sym, ro_home / ".config/real-ro-tool/sub/secret")
+                tmp_ssh = ro_home / ".ssh/config.d/.secret.tmp"
+                tmp_ssh.write_text("SSH_ATOMIC_SECRET\n")
+                os.replace(tmp_ssh, ro_home / ".ssh/config.d/secret")
+                ro_go.write_text("go\n")
+                ro_out, ro_err = ro_proc.communicate(timeout=15)
+            finally:
+                if ro_proc.poll() is None:
+                    ro_proc.kill()
+                    ro_proc.wait()
+            assert ro_proc.returncode == 0, (ro_out, ro_err)
+            assert "RO_ATOMIC_SECRET" not in ro_out, f"RO mount post-launch/atomic secret leaked: {ro_out}"
+            assert "DEST_ATOMIC_SECRET" not in ro_out, f"Symlinked credential dest secret leaked: {ro_out}"
+            assert "SYM_RO_ATOMIC_SECRET" not in ro_out, f"Symlinked RO mount secret leaked: {ro_out}"
+            assert "SSH_ATOMIC_SECRET" not in ro_out, f"SSH config.d post-launch/atomic secret leaked: {ro_out}"
+
+            # R2-P1: machine_rw_dirs pointing under ~/.config (e.g. systemd/user) must never mount writable.
+            sysd_dir = home / ".config/systemd/user"
+            sysd_dir.mkdir(parents=True, exist_ok=True)
+            bad_pixi_pol = base / "bad-machine-rw-policy.json"
+            bad_pixi_pol.write_text(json.dumps({"secrets": {}, "jail": {"machine_rw_dirs": [str(sysd_dir)]}}))
+            bad_pixi_pol.chmod(0o644)
+            r_sysd = run_jail("--policy", str(bad_pixi_pol), "--backend", "bwrap", "--dry-run", "--", "/bin/true")
+            assert r_sysd.returncode == 0, r_sysd.stderr
+            assert str(sysd_dir) not in json.loads(r_sysd.stdout)["rw_dirs"], r_sysd.stdout
             # Abstract AF_UNIX listener (e.g. abstract X11) is blocked under bwrap by default
             # on Landlock ABI v6+ and allowed only with --allow-x11.
             if abi >= 6:

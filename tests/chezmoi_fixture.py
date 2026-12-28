@@ -35,7 +35,7 @@ def apply_container(home: Path) -> tuple[list[str], dict[str, str]]:
         XDG_CACHE_HOME=str(home / ".cache"),
         GIT_CONFIG_NOSYSTEM="1",
     )
-    for key in ("DOTFILES_SYNC_MANAGED", "DOTFILES_MACHINE", "HERDR_ENV", "HERDR_BIN_PATH"):
+    for key in ("DOTFILES_SYNC_MANAGED", "DOTFILES_HOST", "DOTFILES_MACHINE", "HERDR_ENV", "HERDR_BIN_PATH"):
         env.pop(key, None)
 
     source = home / ".local/share/chezmoi"
@@ -50,7 +50,7 @@ def apply_container(home: Path) -> tuple[list[str], dict[str, str]]:
     ]
     subprocess.run(
         base + ["init", "--apply", "--exclude", "externals",
-                "--promptString", "machine=container", "--promptString", "theme=rose-pine"],
+                "--promptString", "profile=container", "--promptString", "theme=rose-pine"],
         env=env, check=True, stdout=subprocess.DEVNULL,
     )
     config = json.loads((home / ".config/dotfiles/reconcile.json").read_text())

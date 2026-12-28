@@ -1,6 +1,6 @@
 # One dotfiles for a new researcher and an existing installation
 
-Checked on 2026-12-27. Release baseline: `v0.23.0` (M6 `#68`–`#71`).
+Checked on 2026-12-28. Release baseline: `v0.23.1` (M6 `#68`–`#71` + post-quantum key rotation; M7.1–M7.2 implemented on `main`, M7.3 planned).
 
 **Target model:** one full-featured public `dotfiles` distribution (engine + generic Linux/researcher environment) that neither new users nor the maintainer ever fork. Single-machine users customize via `~/.config/dotfiles/local.toml`; multi-host maintainers attach one client-side encrypted private overlay (`dotfiles-private`) split into two cryptographic trust tiers (`shared/` and `personal/`).
 
@@ -18,8 +18,9 @@ This is a working plan, not installation instructions. Update it as milestones l
 | Sync, locks & handoff | `#54`–`#57` (M3, `v0.18.1`) | Scoped reconcile, 5-state user UX, single-pass keyless/unlock sync, Writer Gate lock (`U → R → D`), proof-based handoffs, `initramfs` recovery, companion boundary. |
 | Shared runtime & archive | `#58`, `#59` (M4, `v0.19.0`) | One Cargo package, `provider_exec.rs`, passive SSH guards, matched `dotfiles` + `libexec/dotfiles/` release archives with fail-closed cold-start verification. |
 | Native jail & modular TUI | `#64`–`#67` (M5, `v0.20.0`–`v0.21.0`) | Offline theme packs + Rust activator, native Rust `agent-jail` (`bwrap` + Landlock), modular TUI page/widget architecture, persistent jail defaults CLI/TUI control plane. |
-| Overlay & public split | `#68`–`#71` (M6, `v0.23.0`) | `fleet.json`, `local.toml`, `chezmoi.toml [data]` overlays, native two-tier `dotfiles overlay`, dual Age keys, stacked `system/` with offline freeze, three public profiles (`minimal`, `server`, `desktop`), generic `shell.d` + `network-cost` hook, and full-repo leak/ciphertext guards. |
-| Post-split hardening | **M7 (planned)** | Orthogonal data model (`profiles` / `bundles` / `trust` / `hosts`), clean-epoch history decision, single-app opt-out (`apps.<name> = "external"`), signed release manifests, `dotfiles init`/`demo`. |
+| Overlay & public split | `#68`–`#71` (M6, `v0.23.1`) | `fleet.json`, `local.toml`, `chezmoi.toml [data]` overlays, native two-tier `dotfiles overlay`, dual post-quantum Age keys (`mlkem768x25519`), stacked `system/` with offline freeze, three public profiles (`minimal`, `server`, `desktop`), generic `shell.d` + `network-cost` hook, and full-repo leak/ciphertext guards. |
+| Orthogonal model & adoption | **M7.1–M7.2 (completed)** | Orthogonal `profiles` / `bundles` / `trust` / `hosts` model, focused capability bundles (`core`, `crypto`, `keyring`, `dev`, `agents`, `research`, `desktop`, `cjk`, `alma`), single `manageSystem` gate, bundles-only `hardware_providers`, settled clean-history decision, [AI_ADOPT.md](../AI_ADOPT.md), and offline disposable sandbox trial (`mise run adopt-trial`). |
+| Productization upgrades | **M7.3 (planned)** | Single-app opt-out (`apps.<name> = "external"`), signed release manifests, interactive `dotfiles init` wizard, and `dotfiles demo`. |
 
 ## Architecture decisions (settled)
 
@@ -34,7 +35,7 @@ This is a working plan, not installation instructions. Update it as milestones l
 | --- | --- | --- | --- |
 | **Public `dotfiles`** | `~/.local/share/chezmoi` (public Git, unmodified `main`) | Rust CLI/TUI engine (`app/`), matched runtime, full generic shell/Neovim/terminal/theme/skill environment, generic `agent-jail`, de-personalized optional `hardware.d/` & networking, generic host profiles (`minimal`, `server`, `desktop`). | Touching any user's personal inventory or secrets. |
 | **Local overrides** | `~/.config/dotfiles/local.toml` + native drop-ins (`~/.zshrc.local`, `kitty.local.conf`, `tmux.local.conf`) | Single-machine customization (`extra_*`/`exclude_*` tools, custom `pixi` paths, personal model routing) with zero Git fork or second repo. | Creating merge conflicts on `dotfiles update`. |
-| **Private overlay (`dotfiles-private`)** | `~/.local/share/dotfiles-private` (private Git + client-side encryption) | Personal `data/*.toml` overlays (machine table, policy/model overrides, private `AGENTS` snippet), host-specific `system/<host>/`, plus two encrypted tiers: `shared/` and `personal/`. | Forking `dotfiles` or leaking private topology publicly. |
+| **Private overlay (`dotfiles-private`)** | `~/.local/share/dotfiles-private` (private Git + client-side encryption) | Personal `data/*.toml` overlays (`data/hosts.toml`, private capability bundles, policy/model overrides, private `AGENTS` snippet), host-specific `system/hosts/<host>/`, plus two encrypted tiers: `shared/` and `personal/`. | Forking `dotfiles` or leaking private topology publicly. |
 | **Root keys & external ops code** | Password manager (`rbw`) + local `0600` files; separate project repos | Root private keys and standalone infrastructure tools (e.g., VPS/proxy managers). Encrypted ops inventories (such as SOPS YAML) sync via `dotfiles-private/personal/` double-wrapped with the `personal` Age key. | Coupling shell dotfiles to infrastructure releases or exposing root keys to Git. |
 
 ## Four trust zones
@@ -135,19 +136,22 @@ verify live migrations or access to the private repository.
 - `minimal` is the default; `server` adds development tools and `desktop` adds GUI software. `container` is reserved for CI.
 - Public data selects no hardware providers, credentials, model routes or private networks. Shell extensions and the optional `network-cost` hook live outside the public source.
 - The repository check rejects tracked ciphertext and personal identifiers. `mise run dual-profile` exercises the full public source, the thin sample and a synthetic two-tier private overlay with one build.
-- **Operator follow-up:** rotate exposed credentials and the shared Age key. A new key protects future files, not archived copies. Verify the live rollout separately.
+- **Operator follow-up (completed 2026-12-28):** shared and personal Age keys rotated to post-quantum `mlkem768x25519` (`AGE-SECRET-KEY-PQ-`), all 28 encrypted overlay files verified on PQ stanzas, legacy keys retired.
 
-**Exit for M6:** public `dotfiles` contains zero private hosts, zero `.age` files, and works out of the box for a stranger on a rootless Linux server or desktop; all maintainer hosts run stably on `public dotfiles + dotfiles-private` for several weeks with zero regressions.
+**Exit for M6:** public `dotfiles` contains zero private hosts, zero `.age` files, and works out of the box for a stranger on a rootless Linux server or desktop; all maintainer hosts run stably on `public dotfiles + dotfiles-private` with zero regressions.
 
-### M7 — Post-split hardening (after M6 stabilizes)
+### M7 — Post-split hardening
 
-1. **Orthogonal data model (`profiles` / `bundles` / `trust` / `hosts`):**
-   - **Decouple `trust` from `bundles`:** keep `trust` (`public` / `shared` / `personal`) strictly as the key and overlay access boundary; retire the conflated `secrets` and `vault` bundle roles so software selection never implies or contradicts host trust.
-   - **Separate public `profiles` from concrete `hosts`:** model `minimal`, `server`, and `desktop` as reusable presets (`bundles` + default system-management policy) that concrete private hosts inherit and layer host-only facts on top of (hostname pattern, `pixi` storage paths, network topology), avoiding copied bundle lists and shrinking `MachineSpec`.
-   - **Unify capabilities and split coarse bundles:** split `dev` into focused capability bundles (e.g., `dev`, `agents`, `research`, `desktop`, `cjk`), name bundles by capability rather than device form factor, remove duplicated `hardware_providers` declarations between machines and bundles, and express optional service payloads (such as `alma`) through the same capability model rather than special-case machine booleans.
-   - **Simplify root-management gating:** treat `manageSystem` as the single operational gate for `/` writes instead of maintaining overlapping `sudo` and `manageSystem` host flags.
-2. **Clean history epoch & adoption polish:** archive legacy history privately and decide whether to publish a clean-history public epoch (zero legacy hostnames or `.age` blobs), paired with a disposable container trial and `AI_ADOPT.md`.
-3. **Productization upgrades (building on M6 `local.toml`):** add single-app opt-out (`apps.<name> = "external"` via proof-based handoff), signed release manifest verification (in addition to `SHA256SUMS`), an interactive `dotfiles init` profile wizard, and `dotfiles demo` isolated preview.
+1. **M7.1 — Orthogonal data model (`profiles` / `bundles` / `trust` / `hosts`) & M6 boundary hardening (completed):**
+   - **Decoupled `trust` from `bundles`:** `trust` (`public` / `shared` / `personal`) controls key and overlay access only; retired the legacy `secrets` and `vault` bundles in favor of pure software bundles `crypto` (`age`, `sops`) and `keyring` (`rbw`, `libsecret-tools`).
+   - **Separated public `profiles` from concrete `hosts`:** [.chezmoidata/profiles.toml](../.chezmoidata/profiles.toml) defines reusable public presets (`minimal`, `server`, `desktop`, `container`); private overlays define concrete `[hosts.<name>]` in `data/hosts.toml` inheriting a `profile` plus `extra_bundles`/`exclude_bundles` and host-only facts. [.chezmoitemplates/effective-host](../.chezmoitemplates/effective-host) enforces strict typing across direct and inherited profiles and resolves targets canonically across templates, Python reconcile (`schema_version = 3`), and Rust CLI/TUI (`context.json`/`fleet.json` `schema_version = 2` with shared `generation` digest and `profiles` sanitization).
+   - **Capability-named bundles & unified providers:** split public bundles into `core`, `crypto`, `keyring`, `dev`, `agents`, `research`, `desktop`, `cjk`, and `alma`; derived `hardware_providers` strictly from bundles in declaration order; replaced the host-level `alma` boolean with the `alma` bundle (enforcing concrete `trust = "personal"` + `manageSystem = true`); stacked private system trees under `system/bundles/<bundle>/` and `system/hosts/<host>/` with fail-closed legacy `system/machines/` detection.
+   - **Single root-management gate & safe M6→M7 cutover:** retired the overlapping `sudo` host flag in favor of `manageSystem` alone, renamed `chezmoi init` parameters to `profile`/`host`, and added Pre-Init fail-closed guards rejecting legacy `machine` configs on `--promptDefaults` to prevent silent downgrades or partial migrations.
+   - **M6 security & SSOT closures:** physically isolated personal shell extensions under `~/.local/share/dotfiles/personal/shell.d/` and wired `overlay.py` preflight against `policy.json` exposed zones; pre-masked absent secrets under writable jail parents (`~/.cache`); restricted `local.toml` `[policy.overlays.local]` strictly to monotonic tightening; centralized `DOTFILES_AGENT_JAIL` live-`chezmoi` blocking in `infra::load_data_with()`; separated `DOTFILES_HOST` inspection from local mutation authorization; and extended `integrations.py` to manage `pre-commit`/`pre-push` secret hooks on `dotfiles-private`.
+2. **M7.2 — Clean-history decision & adoption polish (completed):**
+   - **Settled history decision:** keep the existing public Git repository and history (no new repository or history rewrite). Security relies on rotated post-quantum keys (`mlkem768x25519`), retired legacy credentials, and full-repo leak/ciphertext CI invariants; legacy host names in old commits carry no secret value.
+   - **Onboarding & disposable trial:** added [AI_ADOPT.md](../AI_ADOPT.md) (for humans and coding agents) and the offline disposable Bubblewrap/isolated-`$HOME` onboarding check ([check_adoption_trial.py](../tests/check_adoption_trial.py), `mise run adopt-trial`) verifying fresh `minimal`, `server`, `desktop`, and `local.toml` adoption with zero network, keys, or `sudo`.
+3. **M7.3 — Productization upgrades (planned):** add single-app opt-out (`apps.<name> = "external"` via proof-based handoff), signed release manifest verification (in addition to `SHA256SUMS`), an interactive `dotfiles init` profile wizard, and `dotfiles demo` isolated preview.
 
 ## Planned features
 

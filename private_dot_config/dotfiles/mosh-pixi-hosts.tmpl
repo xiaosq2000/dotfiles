@@ -1,5 +1,5 @@
-{{- range $name, $m := .machines -}}
-{{- if get $m "moshPixi" -}}
+{{- range $name, $h := (get . "hosts" | default dict) -}}
+{{- if get $h "moshPixi" -}}
 {{ $name }}
 {{ end -}}
 {{- end -}}

@@ -635,9 +635,9 @@ def reconcile_user_services(
     refresh_owner = _companion_owner_for_unit(companion_owned, "refresh-rate-on-power.service")
     wg_owner = _companion_owner_for_unit(companion_owned, "wg.service")
     alma_owner = _companion_owner_for_unit(companion_owned, "alma-server.service")
-    has_refresh = bool(ctx.config.get("refresh_service")) and refresh_owner is None if do_refresh else False
-    has_wg = bool(ctx.config.get("wg")) and wg_owner is None if do_wg else False
-    has_alma = bool(ctx.config.get("alma")) and alma_owner is None if do_alma else False
+    has_refresh = ctx.config.get("refresh_service") is True and refresh_owner is None if do_refresh else False
+    has_wg = ctx.config.get("wg") is True and wg_owner is None if do_wg else False
+    has_alma = ctx.has_bundle("alma") and alma_owner is None if do_alma else False
 
     parsed_lists: dict[str, list[str]] = {"tunnels": [], "vpns": []}
     for key, singular, prefix, enabled in (("tunnels", "tunnel", "ssh-tunnel@", do_tunnels), ("vpns", "vpn", "vpn@", do_vpns)):

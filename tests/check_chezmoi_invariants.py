@@ -3,10 +3,10 @@
 
 Enforces rules previously kept only in prose:
   - Age encryption is opt-in and configured at the top level.
-  - Every machine in `.chezmoidata/machines.toml` resolves `chezmoi managed` cleanly without an age key,
+  - Every profile in `.chezmoidata/profiles.toml` resolves `chezmoi managed` cleanly without an age key,
     never leaks non-dotfile repo infrastructure into `~`, and never tracks fetch/runtime-owned paths.
   - `run_onchange_before_00-masked-dirs.sh.tmpl` is 100% static/hermetic and pre-creates 0700 secret dirs.
-  - `dotfiles-reconcile --domain secrets` respects `secrets` vs `vault` bundle gating and fail-open behavior.
+  - `dotfiles-reconcile --domain secrets` respects `trust` (`public` / `shared` / `personal`) gating and fail-open behavior.
   - `dotfiles-reconcile --domain user-services` refreshes WG drop-ins
     without disrupting active `wg.service` on hub/responder.
 """
@@ -64,7 +64,7 @@ FORBIDDEN_MANAGED_PREFIXES = (
 
 def main() -> int:
     assert shutil.which("chezmoi"), "chezmoi is required"
-    machines = tomllib.loads((ROOT / ".chezmoidata/machines.toml").read_text(encoding="utf-8"))["machines"]
+    profiles = tomllib.loads((ROOT / ".chezmoidata/profiles.toml").read_text(encoding="utf-8"))["profiles"]
     secrets = tomllib.loads((ROOT / ".chezmoidata/secrets.toml").read_text(encoding="utf-8"))["secrets"]
 
     with tempfile.TemporaryDirectory(prefix="dotfiles-chezmoi-inv-") as tmp:
@@ -87,20 +87,20 @@ def main() -> int:
 
         # 1. The public source needs no key.
         subprocess.run(
-            base_cmd + ["init", "--promptString", "machine=container", "--promptString", "theme=rose-pine"],
+            base_cmd + ["init", "--promptString", "profile=container", "--promptString", "theme=rose-pine"],
             env=env,
             check=True,
         )
         cfg = tomllib.loads(config.read_text(encoding="utf-8"))
         assert cfg.get("umask") == 0o022, f"expected umask=0o022, got {cfg.get('umask')!r}"
         assert not secrets["ageRecipient"] and "encryption" not in cfg and "age" not in cfg
-        assert cfg["data"] == {"machine": "container", "theme": "rose-pine"}
+        assert cfg["data"] == {"profile": "container", "theme": "rose-pine"}
         assert config.stat().st_mode & 0o777 == 0o600
         original = config.read_bytes()
         local = home / ".config/dotfiles/local.toml"
         local.parent.mkdir(parents=True, exist_ok=True)
         for invalid in (
-            "machines.minimal.trust = 'personal'", "secrets.ageIdentity = 'other'",
+            "hosts.demo.trust = 'personal'", "secrets.ageIdentity = 'other'",
             "system_policy.allowed_prune_prefixes = ['/']", "policy.jail.masked_dirs = []",
             "agents.overlays.personal.instructions = 'text'", "policy.overlays.personal.jail = {}",
             "agents.pi.enabledModels = []", "local.unknown = []", "local.apps.demo = ''",
@@ -124,8 +124,12 @@ def main() -> int:
             local.write_text(f'local.{key} = ["{value}"]')
             subprocess.run(base_cmd + ["init", "--promptDefaults"], env=env, check=True)
             result = subprocess.run(
-                base_cmd + ["--override-data", '{"machine":"desktop","machines":{"desktop":{"alma":true}}}', "execute-template",
-                            '{{ includeTemplate "software-selection" . }}'],
+                base_cmd + [
+                    "--override-data",
+                    '{"host":"demo","hosts":{"demo":{"profile":"desktop","extra_bundles":["alma"],"trust":"personal"}}}',
+                    "execute-template",
+                    '{{ includeTemplate "software-selection" . }}',
+                ],
                 env=env, capture_output=True,
             )
             assert result.returncode and key.encode() in result.stderr, (key, value, result.stderr)
@@ -136,12 +140,21 @@ def main() -> int:
         private = home / ".local/share/dotfiles-private"
         (private / "data").mkdir(parents=True)
         (private / "shared").mkdir()
-        for invalid in ("machines.container.bundles = ['vault']", 'secrets.personal.ageIdentity = ".config/chezmoi/key.txt"',
-                        "machines.container.trust = 'unknown'", "machines.container.trust = 'shared'",
-                        "machines.container.trust = 'personal'", "secrets.ageRecipient = 'same'\nsecrets.personal.ageRecipient = 'same'",
-                        'secrets.personal.ageRecipient = "other"\nsecrets.personal.ageIdentity = ".config/chezmoi/key.txt"'):
+        for invalid in (
+            "machines.old.bundles = ['core']",
+            'hosts.bad.hostnamePattern = ".*"\nhosts.bad.bundles = ["core"]\nhosts.bad.sudo = true',
+            'hosts.bad.hostnamePattern = ".*"\nhosts.bad.bundles = ["core"]\nhosts.bad.alma = true',
+            'hosts.bad.hostnamePattern = ".*"\nhosts.bad.bundles = ["core"]\nhosts.bad.hardware_providers = ["keymap"]',
+            'hosts.bad.hostnamePattern = ".*"\nhosts.bad.profile = "minimal"\nhosts.bad.bundles = ["core"]',
+            'hosts.bad.hostnamePattern = ".*"\nhosts.bad.bundles = ["core", "alma"]\nhosts.bad.trust = "shared"\nhosts.bad.manageSystem = true',
+            'hosts.bad.hostnamePattern = ".*"\nhosts.bad.bundles = ["core"]\nhosts.bad.trust = "unknown"',
+            'hosts.container.bundles = ["core"]',
+            'secrets.personal.ageIdentity = ".config/chezmoi/key.txt"',
+            "secrets.ageRecipient = 'same'\nsecrets.personal.ageRecipient = 'same'",
+            'secrets.personal.ageRecipient = "other"\nsecrets.personal.ageIdentity = ".config/chezmoi/key.txt"',
+        ):
             (private / "data/test.toml").write_text(invalid)
-            assert subprocess.run(base_cmd + ["init", "--promptDefaults"], env=env, capture_output=True).returncode
+            assert subprocess.run(base_cmd + ["init", "--promptDefaults"], env=env, capture_output=True).returncode, invalid
             assert config.read_bytes() == original
         (private / "data/test.toml").unlink()
         subprocess.run(base_cmd + ["init", "--promptDefaults"], env=env, check=True)
@@ -150,20 +163,17 @@ def main() -> int:
         subprocess.run(base_cmd + ["init", "--promptDefaults"], env=env, check=True)
         assert config.read_bytes() == original
 
-        # 2. Verify keyless `chezmoi managed` across every machine:
-        #    - succeeds without an age key (all encrypted_* targets ignored)
-        #    - never leaks non-dotfile root repo infrastructure into ~
-        #    - never tracks fetch-owned or runtime-rewritten paths
+        # 2. Verify keyless `chezmoi managed` across every public profile:
         unit = ROOT / "private_dot_config/systemd/user/alma-server.service"
         assert [line for line in unit.read_text().splitlines() if line.startswith("ExecStart=")] == [
             "ExecStart=%h/.local/bin/alma-server"
         ]
-        for machine in sorted(machines):
+        for prof in sorted(profiles):
             managed_out = subprocess.check_output(
                 base_cmd
                 + [
                     "--override-data",
-                    json.dumps({"machine": machine}),
+                    json.dumps({"profile": prof, "host": ""}),
                     "managed",
                     "--exclude",
                     "externals",
@@ -172,47 +182,36 @@ def main() -> int:
                 text=True,
             )
             managed = [line.strip() for line in managed_out.splitlines() if line.strip()]
-            assert managed, f"machine={machine} produced empty managed list"
+            assert managed, f"profile={prof} produced empty managed list"
             for target in managed:
                 assert target.startswith("."), (
-                    f"machine={machine}: non-dotfile root target {target!r} would deploy into ~ "
+                    f"profile={prof}: non-dotfile root target {target!r} would deploy into ~ "
                     "(add repository infrastructure to .chezmoiignore)"
                 )
                 for bad in FORBIDDEN_MANAGED_PREFIXES:
                     assert target != bad and not target.startswith(bad + "/"), (
-                        f"machine={machine}: forbidden target {target!r} is managed by chezmoi"
+                        f"profile={prof}: forbidden target {target!r} is managed by chezmoi"
                     )
-            has_wg_unit = ".config/systemd/user/wg.service" in managed
-            want_wg_unit = bool(machines[machine].get("wg", False))
-            assert has_wg_unit == want_wg_unit, (
-                f"machine={machine}: wg.service managed={has_wg_unit}, expected {want_wg_unit}"
-            )
-            has_alma_unit = ".config/systemd/user/alma-server.service" in managed
-            has_alma_bin = ".local/bin/alma-server" in managed
-            want_alma = bool(machines[machine].get("alma", False))
-            assert has_alma_unit == want_alma, (
-                f"machine={machine}: alma-server.service managed={has_alma_unit}, expected {want_alma}"
-            )
-            assert has_alma_bin == want_alma, (
-                f"machine={machine}: .local/bin/alma-server managed={has_alma_bin}, expected {want_alma}"
-            )
+            assert ".config/systemd/user/wg.service" not in managed
+            assert ".config/systemd/user/alma-server.service" not in managed
+            assert ".local/bin/alma-server" not in managed
             prefix = ".local/libexec/dotfiles/"
             helpers = {target.removeprefix(prefix) for target in managed if target.startswith(prefix)}
             assert not any("hardware.d" in path or "refresh-rate-on-power" in path for path in managed)
-            if machine in {"minimal", "container"}:
-                assert prefix.rstrip("/") not in managed and not helpers, machine
+            if prof in {"minimal", "container"}:
+                assert prefix.rstrip("/") not in managed and not helpers, prof
             for name in ("dotfiles-reconcile", "dotfiles-fetch", "agent-jail", "alma-server-sandbox",
                          "theme", "machine", "agent-reconcile.py", "reconcile"):
-                assert name not in helpers and not any(p.startswith(name + "/") for p in helpers), (machine, name)
+                assert name not in helpers and not any(p.startswith(name + "/") for p in helpers), (prof, name)
             for path in ("herdr-nav-plugin/nav.sh", "herdr-nav-plugin/scrollback.sh",
                          "herdr-nav-plugin/herdr-plugin.toml", "herdr-scrollback-pager"):
-                assert (path in helpers) == ("dev" in machines[machine]["bundles"]), (machine, path)
+                assert (path in helpers) == ("agents" in profiles[prof]["bundles"]), (prof, path)
 
-        # Add only synthetic machines and a disposable shared recipient.
+        # Add only synthetic hosts and a disposable shared recipient.
         data = private / "data"
         data.mkdir(parents=True)
         shutil.copyfile(ROOT / "tests/fixtures/fleet.toml", data / "fleet.toml")
-        machines.update(tomllib.loads((data / "fleet.toml").read_text())["machines"])
+        hosts = tomllib.loads((data / "fleet.toml").read_text())["hosts"]
         key = Path(tmp) / "identity"
         subprocess.run(["chezmoi", "age-keygen", "-o", key], env=env, capture_output=True, check=True)
         secrets["ageRecipient"] = next(line.split()[-1] for line in key.read_text().splitlines()
@@ -223,7 +222,7 @@ def main() -> int:
         assert cfg["encryption"] == "age" and cfg["useBuiltinAge"]
         assert cfg["age"]["recipient"] == secrets["ageRecipient"]
         managed = set(subprocess.check_output(
-            base_cmd + ["--override-data", json.dumps({"machine": "host-b"}), "managed", "--exclude", "externals"],
+            base_cmd + ["--override-data", json.dumps({"host": "host-b", "profile": ""}), "managed", "--exclude", "externals"],
             env=env, text=True,
         ).splitlines())
         expected = {
@@ -234,7 +233,7 @@ def main() -> int:
         }
         assert expected <= managed, expected - managed
         private.rename(home / "detached")
-        aliases = {"machines": {"alpha": {"moshPixi": True}, "zulu": {"moshPixi": True}}}
+        aliases = {"hosts": {"alpha": {"moshPixi": True}, "zulu": {"moshPixi": True}}}
         ssh = subprocess.check_output(
             base_cmd + ["--override-data", json.dumps(aliases), "execute-template", "--file",
                         str(ROOT / "private_dot_config/kitty/ssh.conf.tmpl")],
@@ -246,13 +245,9 @@ def main() -> int:
         assert ssh.count("login_shell $HOME/.pixi/bin/zsh") == ssh.count("env SHELL=$HOME/.pixi/bin/zsh") == 3
 
         # 3. Verify `dotfiles-reconcile --domain secrets` with rendered reconcile.json:
-        #    - on keyless hosts without `secrets` (`edge-node`), skips silently;
-        #    - on non-vault shared hosts (`mesh-hub`), skips rbw and prints atomic copy instructions;
-        #    - on personal vault hosts (`host-a`), exits 0 (deferred) without rbw or when locked,
-        #      and installs mode-0600 key.txt when rbw is unlocked.
         rec_tmpl = ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl"
 
-        def render_reconcile_cfg(machine: str, dest: Path, target_home: Path | None = None) -> Path:
+        def render_reconcile_cfg(host: str, dest: Path, target_home: Path | None = None) -> Path:
             h = target_home or home
             rendered = subprocess.check_output(
                 [
@@ -265,7 +260,7 @@ def main() -> int:
                     str(config),
                     "--no-tty",
                     "--override-data",
-                    json.dumps({"machine": machine}),
+                    json.dumps({"host": host, "profile": ""}),
                     "execute-template",
                     "--file",
                     str(rec_tmpl),
@@ -295,7 +290,7 @@ def main() -> int:
             capture_output=True,
             check=False,
         )
-        assert res_mesh_hub.returncode == 0 and "personal vault bundle" in res_mesh_hub.stderr, res_mesh_hub
+        assert res_mesh_hub.returncode == 0 and "trust = personal" in res_mesh_hub.stderr, res_mesh_hub
         assert 'rbw get "chezmoi age identity"' in res_mesh_hub.stderr and "mktemp" in res_mesh_hub.stderr, res_mesh_hub
 
         ws_cfg = render_reconcile_cfg("host-a", Path(tmp) / "reconcile-ws.json")
@@ -362,7 +357,7 @@ def main() -> int:
         wg_before_tmpl = ROOT / ".chezmoiscripts/run_onchange_before_00-masked-dirs.sh.tmpl"
         render_wg = subprocess.check_output(
             base_cmd
-            + ["--override-data", json.dumps({"machine": "host-a"}), "execute-template", "--file", str(wg_before_tmpl)],
+            + ["--override-data", json.dumps({"host": "host-a", "profile": ""}), "execute-template", "--file", str(wg_before_tmpl)],
             env=env,
             text=True,
         )
@@ -373,7 +368,7 @@ def main() -> int:
         assert wg_dir.is_dir() and (wg_dir.stat().st_mode & 0o777) == 0o700, oct(wg_dir.stat().st_mode)
         render_wg_after = subprocess.check_output(
             base_cmd
-            + ["--override-data", json.dumps({"machine": "host-a"}), "execute-template", "--file", str(wg_before_tmpl)],
+            + ["--override-data", json.dumps({"host": "host-a", "profile": ""}), "execute-template", "--file", str(wg_before_tmpl)],
             env=env,
             text=True,
         )
@@ -384,7 +379,7 @@ def main() -> int:
         #    updates without disrupting active wg.service on hub/responder.
         def run_user_units_case(
             case_name: str,
-            machine: str,
+            host: str,
             wg_service_active: bool,
             has_dropin: bool,
             seed_digests: dict[str, str],
@@ -394,9 +389,11 @@ def main() -> int:
             # Reconcile creates wants links to units normally installed by chezmoi.
             units = case_home / ".config/systemd/user"
             units.mkdir(parents=True)
-            for flag, unit in (("alma", "alma-server.service"), ("tunnels", "ssh-tunnel@.service")):
-                if machines[machine].get(flag):
-                    shutil.copyfile(ROOT / "private_dot_config/systemd/user" / unit, units / unit)
+            spec = hosts[host]
+            if "alma" in spec.get("extra_bundles", []) or "alma" in spec.get("bundles", []):
+                shutil.copyfile(ROOT / "private_dot_config/systemd/user/alma-server.service", units / "alma-server.service")
+            if spec.get("tunnels"):
+                shutil.copyfile(ROOT / "private_dot_config/systemd/user/ssh-tunnel@.service", units / "ssh-tunnel@.service")
             stub_bin = case_home / "stub-bin"
             stub_bin.mkdir()
             sc_log = case_home / "systemctl.log"
@@ -443,7 +440,7 @@ def main() -> int:
             seed = {"schema_version": 1, "domains": {"user-services": {"status": "ok", "state": state}}}
             (state_dir / "reconcile-state.json").write_text(json.dumps(seed), encoding="utf-8")
 
-            rec_cfg = render_reconcile_cfg(machine, case_home / ".config/dotfiles/reconcile.json", case_home)
+            rec_cfg = render_reconcile_cfg(host, case_home / ".config/dotfiles/reconcile.json", case_home)
             case_env = {
                 "HOME": str(case_home),
                 "XDG_CONFIG_HOME": str(case_home / ".config"),
@@ -517,7 +514,7 @@ def main() -> int:
         for rel in (
             ".chezmoi.toml.tmpl",
             ".chezmoiignore",
-            ".chezmoitemplates/effective-trust",
+            ".chezmoitemplates/effective-host",
             ".chezmoitemplates/effective-pixi",
             ".chezmoitemplates/software-selection",
             ".chezmoitemplates/theme-targets",
@@ -540,8 +537,8 @@ def main() -> int:
             shutil.copy2(ROOT / rel, dst)
         for pack in (ROOT / "private_dot_config/dotfiles/themes/packs").glob("rose-pine*"):
             shutil.copytree(pack, min_root / pack.relative_to(ROOT))
-        (min_root / ".chezmoidata/machines.toml").write_text(
-            '[machines.lab-server]\ndescription = "Rootless lab server"\nbundles = ["core"]\nsudo = false\n',
+        (min_root / ".chezmoidata/profiles.toml").write_text(
+            '[profiles.lab-server]\ndescription = "Rootless lab server"\nbundles = ["core"]\nmanageSystem = false\n',
             encoding="utf-8",
         )
         (min_root / ".chezmoidata/tools.toml").write_text(
@@ -583,7 +580,7 @@ def main() -> int:
             env=min_env, stdin=subprocess.DEVNULL, check=True,
         )
         min_cfg_data = tomllib.loads(min_cfg.read_text(encoding="utf-8"))
-        assert "encryption" not in min_cfg_data and min_cfg_data["data"]["machine"] == "lab-server", min_cfg_data
+        assert "encryption" not in min_cfg_data and min_cfg_data["data"]["profile"] == "lab-server", min_cfg_data
         min_rec = json.loads((min_home / ".config/dotfiles/reconcile.json").read_text(encoding="utf-8"))
         assert min_rec["dotfiles_version"] == "0.18.0" and min_rec["digests"]["vpns_config"] == "", min_rec
         assert min_rec["digests"]["pre_commit_config"] == "" and min_rec["zotero_plugins"] == {}, min_rec
@@ -602,7 +599,7 @@ def main() -> int:
             [
                 real_cz, "--source", str(ROOT), "--destination", str(key_home),
                 "--config", str(config), "--no-tty",
-                "--override-data", json.dumps({"machine": "host-b"}),
+                "--override-data", json.dumps({"host": "host-b", "profile": ""}),
                 "execute-template", "--file", str(ROOT / ".chezmoiignore"),
             ],
             env={**env, "HOME": str(key_home)}, text=True,
@@ -629,7 +626,7 @@ def main() -> int:
 
         # Fail-closed checks: missing `bundles` key or missing `mise.dotfiles.version` without Cargo must fail.
         for bad_name, bad_file, bad_body in (
-            ("missing-bundles", ".chezmoidata/machines.toml", '[machines.lab-server]\nsudo = false\n'),
+            ("missing-bundles", ".chezmoidata/profiles.toml", '[profiles.lab-server]\nmanageSystem = false\n'),
             (
                 "missing-dotfiles-ver",
                 ".chezmoidata/mise.toml",
@@ -715,7 +712,7 @@ def main() -> int:
             [
                 real_cz, "--source", str(source), "--destination", str(empty_key_home),
                 "--config", str(config), "--no-tty",
-                "--override-data", json.dumps({"machine": "host-b"}),
+                "--override-data", json.dumps({"host": "host-b", "profile": ""}),
                 "execute-template", "--file", str(ROOT / ".chezmoiignore"),
             ],
             env={**env, "HOME": str(empty_key_home)}, text=True,
@@ -731,7 +728,7 @@ def main() -> int:
             [
                 real_cz, "--source", str(source), "--destination", str(empty_key_home),
                 "--config", str(config), "--persistent-state", str(Path(tmp) / "empty-key.boltdb"),
-                "--no-tty", "--override-data", json.dumps({"machine": "host-b"}),
+                "--no-tty", "--override-data", json.dumps({"host": "host-b", "profile": ""}),
                 "apply", "--exclude", "externals,scripts",
             ],
             env={**env, "HOME": str(empty_key_home)}, check=True,
@@ -747,7 +744,7 @@ def main() -> int:
             [
                 real_cz, "--source", str(source), "--destination", str(empty_key_home),
                 "--config", str(config), "--no-tty",
-                "--override-data", json.dumps({"machine": "host-b"}),
+                "--override-data", json.dumps({"host": "host-b", "profile": ""}),
                 "execute-template", "--file", str(ROOT / ".chezmoiignore"),
             ],
             env={**env, "HOME": str(empty_key_home)}, text=True,
@@ -764,7 +761,7 @@ def main() -> int:
             [
                 real_cz, "--source", str(source), "--destination", str(empty_key_home),
                 "--config", str(config), "--no-tty",
-                "--override-data", json.dumps({"machine": "host-b"}),
+                "--override-data", json.dumps({"host": "host-b", "profile": ""}),
                 "execute-template", "--file", str(ROOT / ".chezmoiignore"),
             ],
             env={**env, "HOME": str(empty_key_home)}, text=True,
@@ -780,7 +777,7 @@ def main() -> int:
             [
                 real_cz, "--source", str(source), "--destination", str(empty_key_home),
                 "--config", str(config), "--persistent-state", str(Path(tmp) / "sym-key.boltdb"),
-                "--no-tty", "--override-data", json.dumps({"machine": "host-b"}),
+                "--no-tty", "--override-data", json.dumps({"host": "host-b", "profile": ""}),
                 "apply", "--exclude", "externals,scripts",
             ],
             env={**env, "HOME": str(empty_key_home)}, check=True,
@@ -789,7 +786,7 @@ def main() -> int:
         assert not (empty_key_home / ".agents/skills/machines").exists()
         assert not (empty_key_home / ".config/dotfiles/wireguard/topology.toml").exists()
 
-        #    7b. Non-`secrets` bundle host (`edge-node`) with an existing valid key.txt keeps encrypted targets ignored.
+        #    7b. Public-trust host (`edge-node`) with an existing valid key.txt keeps encrypted targets ignored.
         nonsec_home = Path(tmp) / "nonsec-home"
         nonsec_key = nonsec_home / secrets["ageIdentity"]
         nonsec_key.parent.mkdir(parents=True)
@@ -799,7 +796,7 @@ def main() -> int:
             [
                 real_cz, "--source", str(source), "--destination", str(nonsec_home),
                 "--config", str(config), "--no-tty",
-                "--override-data", json.dumps({"machine": "edge-node"}),
+                "--override-data", json.dumps({"host": "edge-node", "profile": ""}),
                 "execute-template", "--file", str(ROOT / ".chezmoiignore"),
             ],
             env={**env, "HOME": str(nonsec_home)}, text=True,
@@ -815,7 +812,7 @@ def main() -> int:
             [
                 real_cz, "--source", str(source), "--destination", str(nonsec_home),
                 "--config", str(config), "--no-tty",
-                "--override-data", json.dumps({"machine": "edge-node"}),
+                "--override-data", json.dumps({"host": "edge-node", "profile": ""}),
                 "managed", "--exclude", "externals",
             ],
             env={**env, "HOME": str(nonsec_home)}, text=True,
@@ -827,7 +824,7 @@ def main() -> int:
             [
                 real_cz, "--source", str(source), "--destination", str(nonsec_home),
                 "--config", str(config), "--persistent-state", str(Path(tmp) / "nonsec.boltdb"),
-                "--no-tty", "--override-data", json.dumps({"machine": "edge-node"}),
+                "--no-tty", "--override-data", json.dumps({"host": "edge-node", "profile": ""}),
                 "apply", "--exclude", "externals,scripts",
             ],
             env={**env, "HOME": str(nonsec_home)}, check=True,
@@ -851,7 +848,7 @@ def main() -> int:
             [
                 real_cz, "--source", str(min_root), "--destination", str(keyless_rm_home),
                 "--config", str(config), "--persistent-state", str(Path(tmp) / "keyless-rm.boltdb"),
-                "--no-tty", "--override-data", json.dumps({"machine": "lab-server"}),
+                "--no-tty", "--override-data", json.dumps({"profile": "lab-server", "host": ""}),
                 "apply", "--exclude", "externals,scripts",
             ],
             env={**env, "HOME": str(keyless_rm_home)}, check=True,

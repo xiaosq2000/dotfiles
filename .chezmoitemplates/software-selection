@@ -1,29 +1,27 @@
 {{- /*
-   What this machine's bundles select, as JSON: pixi packages, mise tool ids,
-   download ids and config paths. The pixi manifest, mise config, download
-   manifest, launchers and .chezmoiignore all read it, so they cannot disagree.
+   What the active target's bundles select, as JSON: pixi packages, mise tool
+   ids, download ids, system packages, hardware providers and config paths.
+   The pixi manifest, mise config, download manifest, launchers and
+   .chezmoiignore all read it, so they cannot disagree.
 
    A name that does not exist fails here rather than quietly selecting less:
    `pixi global sync`, `mise prune` and `dotfiles-fetch sync` all remove what a
-   machine no longer selects, so a typo would uninstall something.
+   host no longer selects, so a typo would uninstall something.
 */ -}}
 {{- $bundles := get . "bundles" | default dict -}}
 {{- $miseCatalog := get . "mise" | default dict -}}
 {{- $downloadsCatalog := get . "downloads" | default dict -}}
 {{- $systemPackagesCatalog := get . "system_packages" | default dict -}}
-{{- $m := index .machines .machine -}}
+{{- $h := includeTemplate "effective-host" . | fromJson -}}
 {{- $packages := list -}}
 {{- $mise := list -}}
 {{- $downloads := list -}}
 {{- $systemPackages := list -}}
 {{- $config := list -}}
 {{- $providers := list -}}
-{{- if not (hasKey $m "bundles") -}}
-{{-   fail (printf "machine %q in .chezmoidata/machines.toml must declare a bundles list (use [] for config-only)" $.machine) -}}
-{{- end -}}
-{{- range $bundle := $m.bundles -}}
+{{- range $bundle := $h.bundles -}}
 {{-   if not (hasKey $bundles $bundle) -}}
-{{-     fail (printf "machine %q selects bundle %q, which is not in .chezmoidata/tools.toml" $.machine $bundle) -}}
+{{-     fail (printf "%s %q selects bundle %q, which is not in .chezmoidata/tools.toml" $h.kind $h.name $bundle) -}}
 {{-   end -}}
 {{-   $spec := index $bundles $bundle -}}
 {{-   $packages = concat $packages (get $spec "packages" | default list) -}}
@@ -33,9 +31,7 @@
 {{-   $config = concat $config (get $spec "config" | default list) -}}
 {{-   $providers = concat $providers (get $spec "hardware_providers" | default list) -}}
 {{- end -}}
-{{- if hasKey $m "hardware_providers" -}}
-{{-   $providers = $m.hardware_providers -}}
-{{- end -}}
+{{- $providers = $providers | uniq -}}
 {{- range $id := list "keymap" "logid" "dgpu" "battery" "refresh" -}}
 {{-   if has $id $providers -}}
 {{-     $config = append $config (printf ".local/libexec/dotfiles/hardware.d/%s" $id) -}}
@@ -47,13 +43,10 @@
         ".config/systemd/user/refresh-rate-on-power.service"
         ".config/systemd/user/graphical-session.target.wants/refresh-rate-on-power.service") -}}
 {{- end -}}
-{{- if (get $m "alma" | default false) -}}
-{{-   $downloads = append $downloads "alma-server" -}}
-{{- end -}}
 {{- /* Apply all additions before either set of exclusions. */ -}}
 {{- $selected := dict "packages" $packages "mise" $mise "downloads" $downloads -}}
 {{- $excluded := dict "packages" list "mise" list "downloads" list -}}
-{{- range $source := list $m (get . "local" | default dict) -}}
+{{- range $source := list $h (get . "local" | default dict) -}}
 {{-   range $field := list "packages" "mise" "downloads" -}}
 {{-     range $prefix, $target := dict "extra" $selected "exclude" $excluded -}}
 {{-       $key := printf "%s_%s" $prefix $field -}}
@@ -78,8 +71,8 @@
 {{-     fail (printf "exclude_mise cannot remove %s selected by a bundle" $id) -}}
 {{-   end -}}
 {{- end -}}
-{{- if and (get $m "alma") (has "alma-server" $excluded.downloads) -}}
-{{-   fail "exclude_downloads cannot remove alma-server while alma is enabled" -}}
+{{- if and $h.alma (has "alma-server" $excluded.downloads) -}}
+{{-   fail "exclude_downloads cannot remove alma-server while the alma bundle is selected" -}}
 {{- end -}}
 {{- range $field, $ids := $selected -}}
 {{-   range $id := get $excluded $field -}}
@@ -122,4 +115,4 @@
 {{-     fail (printf "a bundle selects system package %q, which is not in .chezmoidata/tools.toml" $id) -}}
 {{-   end -}}
 {{- end -}}
-{{- dict "packages" $selected.packages "mise" $mise "mise_versions" $versions "downloads" $downloads "system_packages" ($systemPackages | uniq | sortAlpha) "config" ($config | uniq | sortAlpha) | toJson -}}
+{{- dict "packages" $selected.packages "mise" $mise "mise_versions" $versions "downloads" $downloads "system_packages" ($systemPackages | uniq | sortAlpha) "hardware_providers" $providers "config" ($config | uniq | sortAlpha) | toJson -}}

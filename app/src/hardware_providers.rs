@@ -12,6 +12,7 @@ use crate::tui::cards::{ActionKey, CardAction, CardRow, ControlCard, Execution, 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+#[cfg(test)]
 use std::env;
 use std::fs;
 use std::io;
@@ -487,30 +488,27 @@ pub fn hardware_dir_for_home(home: &Path) -> PathBuf {
     path
 }
 
-/// Resolve the active machine's ordered list of trusted hardware provider IDs.
-pub fn trusted_providers(data: Option<&ChezmoiData>) -> Vec<String> {
-    let machine_override = env::var("DOTFILES_MACHINE").ok();
-    trusted_providers_with_overrides(data, machine_override.as_deref())
+/// Resolve the deployed local host's trusted hardware provider IDs without honoring DOTFILES_HOST.
+/// Use for all local hardware execution and write authorization.
+pub fn trusted_providers_local(data: Option<&ChezmoiData>) -> Vec<String> {
+    trusted_providers_with_overrides(data, None)
 }
 
 /// Pure helper for resolving trusted hardware providers without mutating process env.
 pub fn trusted_providers_with_overrides(
     data: Option<&ChezmoiData>,
-    machine_override: Option<&str>,
+    target_override: Option<&str>,
 ) -> Vec<String> {
     let Some(data) = data else {
         return Vec::new();
     };
-    let active_machine = crate::infra::active_machine_name_with_override(data, machine_override);
-    let Some(machine) = data.machines.get(&active_machine) else {
+    let active_target = crate::infra::active_machine_name_with_override(data, target_override);
+    let Ok(target) = data.resolve_target(&active_target) else {
         return Vec::new();
     };
-    if let Some(list) = &machine.hardware_providers {
-        return list.clone();
-    }
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    for bundle_name in &machine.bundles {
+    for bundle_name in &target.bundles {
         if let Some(bundle) = data.bundles.get(bundle_name) {
             for provider_id in &bundle.hardware_providers {
                 if seen.insert(provider_id.clone()) {
@@ -906,7 +904,7 @@ fn first_line_from_bytes(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{BundleSpec, MachineSpec};
+    use crate::model::BundleSpec;
     use crate::provider_exec::apply_sanitized_env_from;
     use std::collections::BTreeMap;
     use std::ffi::OsStr;
@@ -1031,57 +1029,53 @@ exit 1
     }
 
     #[test]
-    fn trusted_providers_precedence_and_machine_override() {
+    fn trusted_providers_derived_from_bundles_only() {
+        use crate::model::{HostSpec, ProfileSpec};
+
         let mut bundles = BTreeMap::new();
         bundles.insert(
-            "desktop".to_string(),
+            "peripherals".to_string(),
             BundleSpec {
                 hardware_providers: vec!["keymap".into(), "logid".into()],
                 ..Default::default()
             },
         );
         bundles.insert(
-            "mobile".to_string(),
+            "power-display".to_string(),
             BundleSpec {
                 hardware_providers: vec!["keymap".into(), "dgpu".into(), "battery".into()],
                 ..Default::default()
             },
         );
-        let mut machines = BTreeMap::new();
-        machines.insert(
-            "box-a".to_string(),
-            MachineSpec {
-                bundles: vec!["desktop".into(), "mobile".into()],
-                ..Default::default()
-            },
-        );
-        machines.insert(
-            "box-b".to_string(),
-            MachineSpec {
-                bundles: vec!["desktop".into(), "mobile".into()],
-                hardware_providers: Some(vec!["battery".into(), "custom".into()]),
-                ..Default::default()
-            },
-        );
-        machines.insert(
-            "box-disabled".to_string(),
-            MachineSpec {
-                bundles: vec!["desktop".into(), "mobile".into()],
-                hardware_providers: Some(vec![]),
-                ..Default::default()
-            },
-        );
-        machines.insert(
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
             "server".to_string(),
-            MachineSpec {
+            ProfileSpec {
                 bundles: vec![],
+                ..Default::default()
+            },
+        );
+        let mut hosts = BTreeMap::new();
+        hosts.insert(
+            "box-a".to_string(),
+            HostSpec {
+                bundles: Some(vec!["peripherals".into(), "power-display".into()]),
+                ..Default::default()
+            },
+        );
+        hosts.insert(
+            "box-b".to_string(),
+            HostSpec {
+                profile: Some("server".into()),
+                extra_bundles: vec!["power-display".into()],
                 ..Default::default()
             },
         );
 
         let data = ChezmoiData {
-            machine: "box-a".to_string(),
-            machines,
+            host: "box-a".to_string(),
+            profiles,
+            hosts,
             bundles,
             ..Default::default()
         };
@@ -1091,22 +1085,13 @@ exit 1
             trusted_providers_with_overrides(Some(&data), None),
             vec!["keymap", "logid", "dgpu", "battery"]
         );
-        // Machine override wins over bundles.
+        // Inherited profile + extra_bundles resolves cleanly.
         assert_eq!(
             trusted_providers_with_overrides(Some(&data), Some("box-b")),
-            vec!["battery", "custom"]
+            vec!["keymap", "dgpu", "battery"]
         );
-        // Explicit empty machine override (`hardware_providers = []`) disables bundle providers.
-        assert!(trusted_providers_with_overrides(Some(&data), Some("box-disabled")).is_empty());
-        // Clean server has empty allowlist.
+        // Clean server profile has empty allowlist.
         assert!(trusted_providers_with_overrides(Some(&data), Some("server")).is_empty());
-
-        // Deserialization distinguishes omitted (`None`) from explicit empty (`Some([])`).
-        let omitted: MachineSpec = serde_json::from_str(r#"{"bundles":["desktop"]}"#).unwrap();
-        assert_eq!(omitted.hardware_providers, None);
-        let explicit_empty: MachineSpec =
-            serde_json::from_str(r#"{"bundles":["desktop"],"hardware_providers":[]}"#).unwrap();
-        assert_eq!(explicit_empty.hardware_providers, Some(vec![]));
     }
 
     #[test]

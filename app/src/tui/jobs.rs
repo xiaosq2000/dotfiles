@@ -29,7 +29,7 @@ impl Dashboard {
         let docs = state
             .data
             .iter()
-            .flat_map(|data| &data.machines)
+            .flat_map(|data| &data.hosts)
             .map(|(name, spec)| (name.clone(), discover_machine_docs(&home, name, &spec.docs)))
             .collect();
         let (catalog, inventory) = super::software::Inventory::load();
@@ -288,9 +288,9 @@ impl Jobs {
             .as_ref()
             .map(|d| {
                 let v = d
-                    .machines
-                    .get(&d.machine)
-                    .map(|m| m.vpns.clone())
+                    .active_target()
+                    .ok()
+                    .map(|m| m.vpns)
                     .unwrap_or_default();
                 (v, d.vpns.clone())
             })
