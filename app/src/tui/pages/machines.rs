@@ -87,10 +87,10 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         })
         .count();
     let virtual_count = app.machine_names.len().saturating_sub(physical_count);
-    let right_hint = if virtual_count > 0 {
-        format!("{physical_count} hosts · {virtual_count} virtual")
-    } else {
-        format!("{physical_count} hosts")
+    let right_hint = match (physical_count, virtual_count) {
+        (0, v) if v > 0 => format!("{v} profiles"),
+        (p, v) if v > 0 => format!("{p} hosts · {v} profiles"),
+        (p, _) => format!("{p} hosts"),
     };
     render_pane_header(frame, ctx, lhdr, "Machines", right_hint);
 
@@ -347,7 +347,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 lines.push(kv(
                     "Kind",
                     if s.is_virtual {
-                        "virtual / CI profile"
+                        "generic / virtual profile"
                     } else {
                         "physical / managed host"
                     },

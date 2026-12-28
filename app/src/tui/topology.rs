@@ -1532,4 +1532,64 @@ mod tests {
         assert_eq!(before, app.topology.layout.nodes);
         assert_eq!(placements, app.topology.layout.placements);
     }
+
+    #[test]
+    fn public_profiles_do_not_leak_into_fleet_or_single_host_topology() {
+        let public_data: ChezmoiData =
+            basic_toml::from_str(include_str!("../../../.chezmoidata/machines.toml")).unwrap();
+        let fleet_only = fleet(false);
+
+        // Private overlay merged onto public machines.toml must keep public profiles out of topology,
+        // peer discovery, and Herdr peer candidates.
+        let mut merged_snap = fleet_only.snapshot.clone();
+        let mut merged_data = merged_snap.data.clone().unwrap();
+        for (name, spec) in &public_data.machines {
+            merged_data.machines.entry(name.clone()).or_insert_with(|| spec.clone());
+        }
+        merged_data.bundles.entry("dev".into()).or_default().mise.push("herdr".into());
+        merged_data.machine = "host-b".into();
+        let boot_peers: Vec<String> = crate::network::collect_bootstrap_report(Some(&merged_data))
+            .peers
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        let herdr_names: Vec<String> = crate::herdr::completion_candidates(Some(&merged_data))
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        merged_snap.data = Some(merged_data);
+        let merged_app = App::new(merged_snap);
+        let merged_rendered = preview(&merged_app);
+
+        assert_eq!(merged_app.topology.layout.nodes, fleet_only.topology.layout.nodes);
+        assert_eq!(
+            merged_app.topology.layout.placements,
+            fleet_only.topology.layout.placements
+        );
+        for profile in ["minimal", "server", "desktop", "container"] {
+            assert!(!merged_app.topology.nodes.contains_key(profile), "{profile} leaked into nodes");
+            assert!(!merged_rendered.contains(profile), "{profile} leaked into render:\n{merged_rendered}");
+            assert!(!boot_peers.iter().any(|p| p == profile), "{profile} leaked into bootstrap peers");
+            assert!(!herdr_names.iter().any(|p| p == profile), "{profile} leaked into herdr peers");
+        }
+
+        // Public-only install without private overlay renders only the active profile, with no peers.
+        let mut single_data = public_data;
+        single_data.machine = "desktop".into();
+        let single_net = crate::network::collect_bootstrap_report(Some(&single_data));
+        assert!(single_net.peers.is_empty(), "public-only profile must have no peers: {:?}", single_net.peers);
+        let mut single_snap = crate::doctor::build_bootstrap_snapshot();
+        single_snap.network = single_net;
+        single_snap.data = Some(single_data);
+        let single_app = App::new(single_snap);
+        let single_rendered = preview(&single_app);
+        assert_eq!(
+            single_app.topology.nodes.keys().cloned().collect::<Vec<_>>(),
+            vec!["desktop".to_string()]
+        );
+        assert!(single_rendered.contains("◉ desktop"), "{single_rendered}");
+        for other in ["minimal", "server", "container"] {
+            assert!(!single_rendered.contains(other), "{other} leaked into single-host render:\n{single_rendered}");
+        }
+    }
 }

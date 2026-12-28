@@ -911,6 +911,8 @@ def check_public_repo_independence(tracked: list[tuple[str, str]]) -> None:
             fail(f"machines.{name}: unexpected public bundles or trust")
         if spec.get("sudo") != (name in {"desktop", "container"}) or spec.get("manageSystem", False) != (name == "desktop"):
             fail(f"machines.{name}: unexpected system privileges")
+        if spec.get("virtual") is not True:
+            fail(f"machines.{name}: public profile must set virtual = true")
     secrets = tomllib.loads((ROOT / ".chezmoidata/secrets.toml").read_text())
     if secrets.get("secrets", {}).get("ageRecipient") != "":
         fail("public ageRecipient must be empty")

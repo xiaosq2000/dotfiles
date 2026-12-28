@@ -1581,6 +1581,37 @@ mod tests {
     }
 
     #[test]
+    fn public_only_machines_tab_lists_profiles_without_zero_hosts() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut data: crate::model::ChezmoiData =
+            basic_toml::from_str(include_str!("../../../.chezmoidata/machines.toml")).unwrap();
+        data.machine = "desktop".into();
+        let mut snap = build_bootstrap_snapshot();
+        snap.report.checks.chezmoi.machine = Some("desktop".into());
+        snap.data = Some(data);
+
+        let mut app = App::new(snap);
+        app.set_tab(Tab::Machines);
+
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|f| ui::render(f, &mut app)).expect("render");
+        let buf = terminal.backend().buffer();
+        let screen: String = (0..34)
+            .map(|y| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(screen.contains("Virtual Profiles"), "{screen}");
+        assert!(screen.contains("4 profiles"), "{screen}");
+        assert!(!screen.contains("0 hosts"), "{screen}");
+        assert!(!screen.contains("Managed Hosts"), "{screen}");
+        assert!(screen.contains("generic / virtual profile"), "{screen}");
+    }
+
+    #[test]
     fn agents_and_software_have_separate_actions_and_filters() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
