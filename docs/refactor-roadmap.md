@@ -1,6 +1,6 @@
 # One dotfiles for a new researcher and an existing installation
 
-Checked on 2026-12-28. Release baseline: `v0.23.1` (M6 `#68`–`#71` + post-quantum key rotation; M7.1–M7.2 implemented on `main`, M7.3 planned).
+Checked on 2026-12-28. Release baseline: `v0.24.0` (M7.1–M7.2 + M6 security hardening; M7.3 planned).
 
 **Target model:** one full-featured public `dotfiles` distribution (engine + generic Linux/researcher environment) that neither new users nor the maintainer ever fork. Single-machine users customize via `~/.config/dotfiles/local.toml`; multi-host maintainers attach one client-side encrypted private overlay (`dotfiles-private`) split into two cryptographic trust tiers (`shared/` and `personal/`).
 
@@ -19,7 +19,7 @@ This is a working plan, not installation instructions. Update it as milestones l
 | Shared runtime & archive | `#58`, `#59` (M4, `v0.19.0`) | One Cargo package, `provider_exec.rs`, passive SSH guards, matched `dotfiles` + `libexec/dotfiles/` release archives with fail-closed cold-start verification. |
 | Native jail & modular TUI | `#64`–`#67` (M5, `v0.20.0`–`v0.21.0`) | Offline theme packs + Rust activator, native Rust `agent-jail` (`bwrap` + Landlock), modular TUI page/widget architecture, persistent jail defaults CLI/TUI control plane. |
 | Overlay & public split | `#68`–`#71` (M6, `v0.23.1`) | `fleet.json`, `local.toml`, `chezmoi.toml [data]` overlays, native two-tier `dotfiles overlay`, dual post-quantum Age keys (`mlkem768x25519`), stacked `system/` with offline freeze, three public profiles (`minimal`, `server`, `desktop`), generic `shell.d` + `network-cost` hook, and full-repo leak/ciphertext guards. |
-| Orthogonal model & adoption | **M7.1–M7.2 (completed)** | Orthogonal `profiles` / `bundles` / `trust` / `hosts` model, focused capability bundles (`core`, `crypto`, `keyring`, `dev`, `agents`, `research`, `desktop`, `cjk`, `alma`), single `manageSystem` gate, bundles-only `hardware_providers`, settled clean-history decision, [AI_ADOPT.md](../AI_ADOPT.md), and offline disposable sandbox trial (`mise run adopt-trial`). |
+| Orthogonal model & adoption | **M7.1–M7.2 (`v0.24.0`)** | Orthogonal `profiles` / `bundles` / `trust` / `hosts` model, focused capability bundles (`core`, `crypto`, `keyring`, `dev`, `agents`, `research`, `desktop`, `cjk`, `alma`), single `manageSystem` gate, bundles-only `hardware_providers`, settled clean-history decision, [AI_ADOPT.md](../AI_ADOPT.md), and offline disposable sandbox trial (`mise run adopt-trial`). |
 | Productization upgrades | **M7.3 (planned)** | Single-app opt-out (`apps.<name> = "external"`), signed release manifests, interactive `dotfiles init` wizard, and `dotfiles demo`. |
 
 ## Architecture decisions (settled)
