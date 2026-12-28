@@ -149,6 +149,10 @@ verify live migrations or access to the private repository.
 2. **Clean history epoch & adoption polish:** archive legacy history privately and decide whether to publish a clean-history public epoch (zero legacy hostnames or `.age` blobs), paired with a disposable container trial and `AI_ADOPT.md`.
 3. **Productization upgrades (building on M6 `local.toml`):** add single-app opt-out (`apps.<name> = "external"` via proof-based handoff), signed release manifest verification (in addition to `SHA256SUMS`), an interactive `dotfiles init` profile wizard, and `dotfiles demo` isolated preview.
 
+## Planned features
+
+- **[Remote visual workflow](designs/remote-visual-workflow.md)** *(Draft design)*: zero-VPN, multi-device visual companion layer for research figures/media (`cloudflared` + Cloudflare Access + `FileBrowser Quantum`) and a standalone Rust micro-tool for live LaTeX SyncTeX + `pdfpc` Beamer video presentations, aligned with M7 capability bundles.
+
 ## Review table for independence
 
 Use this table when reviewing a change. Each row names a user goal, the mechanism that owns it, and a concrete check that other behavior stays untouched.
