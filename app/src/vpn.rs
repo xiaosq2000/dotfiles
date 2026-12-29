@@ -47,6 +47,8 @@ const DEFAULT_HEADLESS_BG_MFA_GRACE: Duration = Duration::from_secs(15);
 const BROWSER_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const PAGE_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
+const WAIT_RETRY_BASE: Duration = Duration::from_secs(5);
+const WAIT_RETRY_JITTER_MAX: Duration = Duration::from_secs(2);
 
 // Fast closed-loop probing detects silent tunnel stalls within ~3s and watches
 // `/proc/net/udp` for silent UDP ESP -> TLS fallback so idle tunnels recover cleanly.
@@ -96,6 +98,9 @@ pub enum VpnAction {
         /// Force TLS-only TCP transport (`disable_udp=yes`) instead of UDP ESP
         #[arg(long)]
         tcp: bool,
+        /// Keep retrying while the portal reports gateway concurrent session limit (`max-sessions`)
+        #[arg(long)]
+        wait: bool,
     },
     /// Stop supervisor and disconnect tunnel (logs out gateway session)
     Off {
@@ -1418,7 +1423,17 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn ivanti_blocking_url_error(raw_url: &str, portal: &ParsedUrl) -> Option<&'static str> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PortalRejection {
+    target_id: String,
+    code: &'static str,
+    message: &'static str,
+}
+
+fn ivanti_blocking_url_error(
+    raw_url: &str,
+    portal: &ParsedUrl,
+) -> Option<(&'static str, &'static str)> {
     let parsed = parse_portal_url(raw_url).ok()?;
     if parsed.scheme != portal.scheme
         || !parsed.host.eq_ignore_ascii_case(&portal.host)
@@ -1438,15 +1453,18 @@ fn ivanti_blocking_url_error(raw_url: &str, portal: &ParsedUrl) -> Option<&'stat
             && k == "p"
         {
             return match percent_decode(v).trim().to_ascii_lowercase().as_str() {
-                "max-sessions" => {
-                    Some("portal rejected login (max-sessions): gateway concurrent session limit reached")
-                }
-                "max-user-sessions" => Some(
+                "max-sessions" => Some((
+                    "max-sessions",
+                    "portal rejected login (max-sessions): gateway concurrent session limit reached",
+                )),
+                "max-user-sessions" => Some((
+                    "max-user-sessions",
                     "portal rejected login (max-user-sessions): account concurrent session limit reached",
-                ),
-                "license-limit" => {
-                    Some("portal rejected login (license-limit): gateway license limit reached")
-                }
+                )),
+                "license-limit" => Some((
+                    "license-limit",
+                    "portal rejected login (license-limit): gateway license limit reached",
+                )),
                 _ => None,
             };
         }
@@ -1454,21 +1472,111 @@ fn ivanti_blocking_url_error(raw_url: &str, portal: &ParsedUrl) -> Option<&'stat
     None
 }
 
-/// Return a static capacity-rejection message only when every open HTTP(S) tab
+/// Return a static capacity-rejection match only when every open HTTP(S) tab
 /// is sitting on a known Ivanti blocking URL (so an active ADFS/Duo tab wins).
 fn detect_ivanti_portal_rejection(
     tabs: &[(String, String)],
     portal: &ParsedUrl,
-) -> Option<&'static str> {
+) -> Option<PortalRejection> {
     let mut rejected = None;
-    for (_, raw_url) in tabs {
+    for (target_id, raw_url) in tabs {
         if parse_portal_url(raw_url).is_err() {
             continue;
         }
-        let msg = ivanti_blocking_url_error(raw_url, portal)?;
-        rejected.get_or_insert(msg);
+        let (code, message) = ivanti_blocking_url_error(raw_url, portal)?;
+        rejected.get_or_insert_with(|| PortalRejection {
+            target_id: target_id.clone(),
+            code,
+            message,
+        });
     }
     rejected
+}
+
+fn wait_retry_delay(base: Duration) -> Duration {
+    let max_jitter_ms = (base / 2).min(WAIT_RETRY_JITTER_MAX).as_millis() as u64;
+    if max_jitter_ms == 0 {
+        return base;
+    }
+    let jitter_ms = u64::from(u16::from_be_bytes(random_txid())) % (max_jitter_ms + 1);
+    base + Duration::from_millis(jitter_ms)
+}
+
+fn with_tab_session<T>(
+    devtools: &mut DevTools,
+    tab: &str,
+    timeout: Duration,
+    f: impl FnOnce(&mut DevTools, &str) -> Result<Option<T>, VpnError>,
+) -> Result<Option<T>, VpnError> {
+    let attached = match devtools.call(
+        "Target.attachToTarget",
+        timeout,
+        None,
+        json!({ "targetId": tab, "flatten": true }),
+    ) {
+        Ok(v) => v,
+        Err(VpnError::BrowserClosed) => return Err(VpnError::BrowserClosed),
+        Err(_) => return Ok(None),
+    };
+    let Some(session) = attached
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+    else {
+        return Ok(None);
+    };
+    let res = f(devtools, &session);
+    let _ = devtools.call(
+        "Target.detachFromTarget",
+        timeout.min(PAGE_CALL_TIMEOUT),
+        None,
+        json!({ "sessionId": session }),
+    );
+    res
+}
+
+fn frame_loader_id(
+    devtools: &mut DevTools,
+    session: &str,
+    timeout: Duration,
+) -> Result<Option<String>, VpnError> {
+    match devtools.call("Page.getFrameTree", timeout, Some(session), json!({})) {
+        Ok(tree) => Ok(tree
+            .pointer("/frameTree/frame/loaderId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)),
+        Err(VpnError::BrowserClosed) => Err(VpnError::BrowserClosed),
+        Err(_) => Ok(None),
+    }
+}
+
+fn tab_loader_id(
+    devtools: &mut DevTools,
+    tab: &str,
+    timeout: Duration,
+) -> Result<Option<String>, VpnError> {
+    with_tab_session(devtools, tab, timeout, |dt, session| {
+        frame_loader_id(dt, session, timeout)
+    })
+}
+
+/// Navigate an existing tab to `url`, returning its pre-navigation `loaderId`
+/// so the caller can wait for the new response to commit before re-evaluating
+/// a repeated `max-sessions` URL.
+fn navigate_tab(
+    devtools: &mut DevTools,
+    tab: &str,
+    url: &str,
+    timeout: Duration,
+) -> Result<Option<String>, VpnError> {
+    with_tab_session(devtools, tab, timeout, |dt, session| {
+        let before = frame_loader_id(dt, session, timeout)?;
+        match dt.call("Page.navigate", timeout, Some(session), json!({ "url": url })) {
+            Ok(reply) if reply.get("errorText").is_none() => Ok(before),
+            Err(VpnError::BrowserClosed) => Err(VpnError::BrowserClosed),
+            _ => Ok(None),
+        }
+    })
 }
 
 /// Sanitized `host/path` of the active HTTP(S) tab (query/fragment stripped)
@@ -1901,6 +2009,7 @@ enum AttemptResult {
     EscalateToGui {
         reason: String,
         keep_credentials: bool,
+        waited_for_slot: bool,
     },
 }
 
@@ -1942,6 +2051,8 @@ struct BrowserAttempt<'a> {
     mfa_grace: Duration,
     sign_in: Option<(String, String)>,
     clear_keyring_on_reject: bool,
+    wait_retry: Option<Duration>,
+    notify_on_slot: Option<&'a str>,
 }
 
 fn run_browser_attempt(
@@ -1960,6 +2071,8 @@ fn run_browser_attempt(
         mfa_grace,
         sign_in,
         clear_keyring_on_reject,
+        wait_retry,
+        notify_on_slot,
     } = attempt;
     let had_sign_in = sign_in.is_some();
     let (chrome, mut devtools) =
@@ -1971,8 +2084,13 @@ fn run_browser_attempt(
     let mut submitted_confirm_origin: Option<String> = None;
     let mut mfa_tracker = MfaStabilityTracker::default();
     let mut last_location: Option<String> = None;
-    let started = Instant::now();
-    let deadline = started + timeout;
+    let mut entered_sso = false;
+    let mut wait_retries: u32 = 0;
+    let mut retry_at: Option<Instant> = None;
+    let mut pending_nav: Option<(String, String)> = None;
+    let mut notified_slot_opened = false;
+    let mut started = Instant::now();
+    let mut deadline = started + timeout;
 
     let outcome = (|| -> Result<AttemptResult, VpnError> {
         while Instant::now() < deadline {
@@ -2014,6 +2132,7 @@ fn run_browser_attempt(
                         return Ok(AttemptResult::EscalateToGui {
                             reason: msg.to_string(),
                             keep_credentials: false,
+                            waited_for_slot: wait_retries > 0,
                         });
                     }
                     uerr.print_warn_stderr(msg, None);
@@ -2028,6 +2147,7 @@ fn run_browser_attempt(
                         return Ok(AttemptResult::EscalateToGui {
                             reason: msg.to_string(),
                             keep_credentials: false,
+                            waited_for_slot: wait_retries > 0,
                         });
                     }
                     uerr.print_warn_stderr(
@@ -2042,6 +2162,7 @@ fn run_browser_attempt(
                         return Ok(AttemptResult::EscalateToGui {
                             reason: msg.to_string(),
                             keep_credentials: false,
+                            waited_for_slot: wait_retries > 0,
                         });
                     }
                     uerr.print_warn_stderr(msg, None);
@@ -2050,8 +2171,36 @@ fn run_browser_attempt(
                 _ => {}
             }
 
+            // Once sign-in has left the portal host (ADFS/Duo) or submitted credentials,
+            // never auto-retry a later `max-sessions` bounce (avoids re-triggering ADFS/Duo).
+            let on_external_auth_host = tabs.iter().any(|(_, raw_url)| {
+                parse_portal_url(raw_url)
+                    .is_ok_and(|p| !p.host.eq_ignore_ascii_case(&parsed_portal.host))
+            });
+            if noted_submit || submitted_confirm_origin.is_some() || on_external_auth_host {
+                entered_sso = true;
+                retry_at = None;
+                pending_nav = None;
+                if wait_retries > 0 && !notified_slot_opened {
+                    notified_slot_opened = true;
+                    let noun = if wait_retries == 1 { "retry" } else { "retries" };
+                    uerr.print_note_stderr(
+                        &format!("portal slot opened after {wait_retries} {noun}; signing in..."),
+                        None,
+                    );
+                    if !headless
+                        && let Some(label) = notify_on_slot
+                    {
+                        maybe_notify(
+                            &format!("{label} VPN"),
+                            "Portal slot opened — complete sign-in in the login window",
+                        );
+                    }
+                }
+            }
+
             if !matches!(form.state, SignInProgress::WatchingSubmit { .. })
-                && let Some(err_msg) = detect_ivanti_portal_rejection(&tabs, parsed_portal)
+                && let Some(rej) = detect_ivanti_portal_rejection(&tabs, parsed_portal)
             {
                 let recheck_timeout = remaining_call_timeout(deadline, BROWSER_CALL_TIMEOUT);
                 if let Some(dsid) =
@@ -2059,7 +2208,67 @@ fn run_browser_attempt(
                 {
                     return Ok(AttemptResult::Authenticated(dsid));
                 }
-                return Err(VpnError::Message(err_msg.to_string()));
+                if let Some(base_delay) = wait_retry
+                    && rej.code == "max-sessions"
+                    && !entered_sso
+                {
+                    if let Some((ref nav_tab, ref before_lid)) = pending_nav {
+                        if *nav_tab == rej.target_id {
+                            let lid_timeout = remaining_call_timeout(deadline, PAGE_CALL_TIMEOUT);
+                            if tab_loader_id(&mut devtools, nav_tab, lid_timeout)?.as_deref()
+                                == Some(before_lid.as_str())
+                            {
+                                thread::sleep(POLL_INTERVAL);
+                                continue;
+                            }
+                        }
+                        pending_nav = None;
+                    }
+
+                    let now = Instant::now();
+                    match retry_at {
+                        None => {
+                            let delay = wait_retry_delay(base_delay);
+                            retry_at = Some(now + delay);
+                            deadline = (now + delay + timeout).max(deadline);
+                            if wait_retries == 0 {
+                                uerr.print_note_stderr(
+                                    "portal full (max-sessions); retrying every ~5s until a slot opens (Ctrl-C to cancel)",
+                                    None,
+                                );
+                            } else if wait_retries.is_multiple_of(5) {
+                                uerr.print_note_stderr(
+                                    &format!(
+                                        "still waiting for a VPN slot ({wait_retries} retries)..."
+                                    ),
+                                    None,
+                                );
+                            }
+                        }
+                        Some(when) if now >= when => {
+                            wait_retries += 1;
+                            retry_at = None;
+                            let nav_timeout = remaining_call_timeout(deadline, PAGE_CALL_TIMEOUT);
+                            let before_lid = navigate_tab(
+                                &mut devtools,
+                                &rej.target_id,
+                                portal_url,
+                                nav_timeout,
+                            )?;
+                            pending_nav = before_lid.map(|lid| (rej.target_id.clone(), lid));
+                            form.saw_loaded_page = false;
+                            started = Instant::now();
+                            deadline = started + timeout;
+                        }
+                        Some(_) => {}
+                    }
+                    thread::sleep(POLL_INTERVAL);
+                    continue;
+                }
+                return Err(VpnError::Message(rej.message.to_string()));
+            } else {
+                retry_at = None;
+                pending_nav = None;
             }
 
             if headless {
@@ -2081,6 +2290,7 @@ fn run_browser_attempt(
                             reason: "existing VPN session confirmation requires manual action"
                                 .to_string(),
                             keep_credentials: true,
+                            waited_for_slot: wait_retries > 0,
                         });
                     }
                     IvantiConfirmOutcome::None => {}
@@ -2104,6 +2314,7 @@ fn run_browser_attempt(
                             return Ok(AttemptResult::EscalateToGui {
                                 reason: "Duo interactive approval required".to_string(),
                                 keep_credentials: true,
+                                waited_for_slot: wait_retries > 0,
                             });
                         }
                     }
@@ -2119,6 +2330,7 @@ fn run_browser_attempt(
                     return Ok(AttemptResult::EscalateToGui {
                         reason: "portal requires interactive sign-in".to_string(),
                         keep_credentials: false,
+                        waited_for_slot: wait_retries > 0,
                     });
                 }
             }
@@ -2167,13 +2379,19 @@ fn run_browser_attempt(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct AuthOptions {
+    pub allow_gui: bool,
+    pub interactive_timeout: Duration,
+    pub wait_retry: Option<Duration>,
+}
+
 pub fn authenticate_portal(
     paths: &VpnPaths,
     profile: &ResolvedVpnProfile,
     browser: &str,
     profile_dir: &Path,
-    allow_gui: bool,
-    interactive_timeout: Duration,
+    options: AuthOptions,
     uerr: &Ui,
 ) -> Result<String, VpnError> {
     if profile.provider == VpnProviderKind::GlobalProtect {
@@ -2200,7 +2418,7 @@ pub fn authenticate_portal(
     } else {
         None
     };
-    let gui_available = allow_gui && has_graphical_display();
+    let gui_available = options.allow_gui && has_graphical_display();
 
     // 1. Silent `--headless=new` fast path whenever credentials exist (or when no GUI is allowed).
     let mfa_grace = headless_mfa_grace(gui_available);
@@ -2219,6 +2437,8 @@ pub fn authenticate_portal(
                 mfa_grace,
                 sign_in: Some(creds.clone()),
                 clear_keyring_on_reject: true,
+                wait_retry: options.wait_retry,
+                notify_on_slot: None,
             },
             uerr,
         )? {
@@ -2226,9 +2446,16 @@ pub fn authenticate_portal(
             AttemptResult::EscalateToGui {
                 reason,
                 keep_credentials,
+                waited_for_slot,
             } => {
                 if !gui_available {
                     return Err(VpnError::NeedsAuth(reason));
+                }
+                if waited_for_slot {
+                    maybe_notify(
+                        &format!("{} VPN", profile.name),
+                        &format!("Portal slot opened — {reason}"),
+                    );
                 }
                 uerr.print_note_stderr(
                     &reason,
@@ -2259,10 +2486,12 @@ pub fn authenticate_portal(
             portal_url: &profile.portal,
             parsed_portal: &parsed_portal,
             headless: false,
-            timeout: interactive_timeout,
+            timeout: options.interactive_timeout,
             mfa_grace,
             sign_in: gui_sign_in,
             clear_keyring_on_reject: true,
+            wait_retry: options.wait_retry,
+            notify_on_slot: gui_available.then_some(profile.name.as_str()),
         },
         uerr,
     )? {
@@ -3110,11 +3339,17 @@ fn can_reuse_active_tunnel(
     !want_tcp || (nm_udp_disabled() && !esp_udp_active())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ConnectOptions {
+    allow_gui: bool,
+    force_tcp: bool,
+    wait_retry: Option<Duration>,
+}
+
 fn connect_profile_unlocked(
     paths: &VpnPaths,
     profile: &ResolvedVpnProfile,
-    allow_gui: bool,
-    force_tcp: bool,
+    options: ConnectOptions,
     uerr: &Ui,
 ) -> Result<Option<u64>, VpnError> {
     if profile.provider == VpnProviderKind::GlobalProtect {
@@ -3125,7 +3360,7 @@ fn connect_profile_unlocked(
     }
     // Recheck while holding the connect lock so concurrent SSH panes or supervisor
     // retries share an already-healthy tunnel with matching transport.
-    let want_tcp = resolve_disable_udp(force_tcp);
+    let want_tcp = resolve_disable_udp(options.force_tcp);
     if nm_connection_state(&profile.name).as_deref() == Some("activated")
         && can_reuse_active_tunnel(
             want_tcp,
@@ -3144,15 +3379,18 @@ fn connect_profile_unlocked(
     }
 
     let browser = find_browser()?;
-    ensure_nm_connection(profile, force_tcp)?;
+    ensure_nm_connection(profile, options.force_tcp)?;
     let profile_dir = paths.chrome_profile_dir(&profile.id);
     let dsid = authenticate_portal(
         paths,
         profile,
         &browser,
         &profile_dir,
-        allow_gui,
-        INTERACTIVE_LOGIN_TIMEOUT,
+        AuthOptions {
+            allow_gui: options.allow_gui,
+            interactive_timeout: INTERACTIVE_LOGIN_TIMEOUT,
+            wait_retry: options.wait_retry,
+        },
         uerr,
     )?;
     connect_nm(&profile.name, profile.provider, &dsid, &profile.portal)?;
@@ -3171,12 +3409,11 @@ fn connect_profile_unlocked(
 fn connect_profile_once(
     paths: &VpnPaths,
     profile: &ResolvedVpnProfile,
-    allow_gui: bool,
-    force_tcp: bool,
+    options: ConnectOptions,
     uerr: &Ui,
 ) -> Result<Option<u64>, VpnError> {
     let _connect_lock = acquire_connect_lock(paths, &profile.id)?;
-    connect_profile_unlocked(paths, profile, allow_gui, force_tcp, uerr)
+    connect_profile_unlocked(paths, profile, options, uerr)
 }
 
 fn cmd_supervise(target: &str) -> Result<i32> {
@@ -3454,7 +3691,16 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                     "vpn-supervise({}): reconnecting headless to {}",
                     profile.id, profile.portal
                 );
-                match connect_profile_once(&paths, &profile, false, keep_tcp, &uerr) {
+                match connect_profile_once(
+                    &paths,
+                    &profile,
+                    ConnectOptions {
+                        allow_gui: false,
+                        force_tcp: keep_tcp,
+                        wait_retry: None,
+                    },
+                    &uerr,
+                ) {
                     Ok(rtt) => {
                         eprintln!(
                             "vpn-supervise({}): connected (rtt={:?}ms)",
@@ -3934,7 +4180,8 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
     let (catalog, configured) = load_local_catalog_and_configured();
 
     match action {
-        VpnAction::On { target, tcp } => {
+        VpnAction::On { target, tcp, wait } => {
+            install_signal_handlers();
             let profile = select_single_target(target.as_deref(), &configured, &catalog)?;
             let nm_state = nm_connection_state(&profile.name);
             let nm_active = nm_state.is_some();
@@ -3993,7 +4240,16 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 let _ = disconnect_nm(&profile.name);
             }
 
-            let rtt = connect_profile_once(&paths, &profile, true, want_tcp, &uerr)?;
+            let rtt = connect_profile_once(
+                &paths,
+                &profile,
+                ConnectOptions {
+                    allow_gui: true,
+                    force_tcp: want_tcp,
+                    wait_retry: wait.then_some(WAIT_RETRY_BASE),
+                },
+                &uerr,
+            )?;
             if which("systemctl").is_some() && !start_supervisor_unit(&profile.id) {
                 uerr.print_warn_stderr(
                     &format!("connected, but could not start {}", vpn_unit_name(&profile.id)),
@@ -4049,6 +4305,7 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 run_user_action(VpnAction::On {
                     target: Some(profile.id),
                     tcp: false,
+                    wait: false,
                 })
             }
         }
@@ -4215,7 +4472,16 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 &format!("connecting {} VPN...", profile.name),
                 None,
             );
-            let rtt = connect_profile_unlocked(&paths, &profile, true, false, &uerr)?;
+            let rtt = connect_profile_unlocked(
+                &paths,
+                &profile,
+                ConnectOptions {
+                    allow_gui: true,
+                    force_tcp: false,
+                    wait_retry: None,
+                },
+                &uerr,
+            )?;
             if which("systemctl").is_some() && !start_supervisor_unit(&profile.id) {
                 uerr.print_warn_stderr(
                     &format!("connected, but could not start {}", vpn_unit_name(&profile.id)),
@@ -4509,12 +4775,15 @@ var Login = {
         confirm_html: Option<String>,
         reject_confirm: bool,
         redirect_path: Option<String>,
+        max_sessions_failures: usize,
+        post_login_redirect: Option<String>,
         signed_in: bool,
         confirmed: bool,
         posts: Vec<(String, String)>,
         confirm_posts: Vec<String>,
         confirm_page_hits: usize,
         duo_hits: usize,
+        portal_root_hits: usize,
     }
 
     fn spawn_stand_in_portal(state: Arc<Mutex<StandInState>>) -> (u16, Arc<AtomicBool>) {
@@ -4574,8 +4843,11 @@ var Login = {
                             }
                             let body = String::from_utf8_lossy(&buf[he..read_total]);
 
+                            let req_path = first.split_whitespace().nth(1).unwrap_or("");
                             let mut guard = st.lock().unwrap();
-                            let resp = if host == "sslvpn.example.localhost" {
+                            let resp = if req_path == "/favicon.ico" {
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                            } else if host == "sslvpn.example.localhost" {
                                 if is_post && first.contains("/login.cgi") {
                                     guard.confirm_posts.push(body.into_owned());
                                     if guard.reject_confirm {
@@ -4589,7 +4861,21 @@ var Login = {
                                         )
                                     }
                                 } else if guard.signed_in {
-                                    if let Some(html) = guard.confirm_html.clone()
+                                    if let Some(path) = guard.post_login_redirect.clone() {
+                                        if first.contains(&path) {
+                                            let html = "<!doctype html><title>SSL VPN</title>";
+                                            format!(
+                                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                                html.len(),
+                                                html
+                                            )
+                                        } else {
+                                            guard.portal_root_hits += 1;
+                                            format!(
+                                                "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.example.localhost:{port}{path}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                            )
+                                        }
+                                    } else if let Some(html) = guard.confirm_html.clone()
                                         && !guard.confirmed
                                     {
                                         if first.contains("p=user%2Dconfirm") {
@@ -4622,11 +4908,26 @@ var Login = {
                                             html
                                         )
                                     } else {
+                                        guard.portal_root_hits += 1;
                                         format!(
                                             "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.example.localhost:{port}{path}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                         )
                                     }
+                                } else if first.contains("p=max%2Dsessions") {
+                                    let html = "<!doctype html><title>SSL VPN</title>";
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        html.len(),
+                                        html
+                                    )
+                                } else if guard.max_sessions_failures > 0 {
+                                    guard.portal_root_hits += 1;
+                                    guard.max_sessions_failures -= 1;
+                                    format!(
+                                        "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.example.localhost:{port}/dana-na/auth/url_default/welcome.cgi?p=max%2Dsessions\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    )
                                 } else {
+                                    guard.portal_root_hits += 1;
                                     format!(
                                         "HTTP/1.1 302 Found\r\nLocation: http://websso1.example.localhost:{port}/adfs/ls/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                     )
@@ -4778,6 +5079,8 @@ var Login = {
                 mfa_grace: test_grace,
                 sign_in: Some(("s1234567".to_string(), secret_pw.to_string())),
                 clear_keyring_on_reject: false,
+                wait_retry: None,
+                notify_on_slot: None,
             },
             &uerr,
         )
@@ -4819,6 +5122,8 @@ var Login = {
                 mfa_grace: test_grace,
                 sign_in: Some(("s1234567".to_string(), "wrong-pw".to_string())),
                 clear_keyring_on_reject: false,
+                wait_retry: None,
+                notify_on_slot: None,
             },
             &uerr,
         )
@@ -4857,6 +5162,8 @@ var Login = {
                 mfa_grace: test_grace,
                 sign_in: Some(("s1234567".to_string(), "right-pw".to_string())),
                 clear_keyring_on_reject: false,
+                wait_retry: None,
+                notify_on_slot: None,
             },
             &uerr,
         )
@@ -4880,6 +5187,8 @@ var Login = {
                 mfa_grace: test_grace,
                 sign_in: Some(("s1234567".to_string(), "right-pw".to_string())),
                 clear_keyring_on_reject: false,
+                wait_retry: None,
+                notify_on_slot: None,
             },
             &uerr,
         )
@@ -4918,6 +5227,8 @@ var Login = {
                 mfa_grace: test_grace,
                 sign_in: Some(("s1234567".to_string(), "right-pw".to_string())),
                 clear_keyring_on_reject: false,
+                wait_retry: None,
+                notify_on_slot: None,
             },
             &uerr,
         );
@@ -4955,6 +5266,8 @@ var Login = {
                 mfa_grace: test_grace,
                 sign_in: Some(("s1234567".to_string(), "right-pw".to_string())),
                 clear_keyring_on_reject: false,
+                wait_retry: None,
+                notify_on_slot: None,
             },
             &uerr,
         )
@@ -5004,6 +5317,8 @@ var Login = {
                     mfa_grace: test_grace,
                     sign_in: Some(("s1234567".to_string(), "right-pw".to_string())),
                     clear_keyring_on_reject: false,
+                    wait_retry: None,
+                    notify_on_slot: None,
                 },
                 &uerr,
             );
@@ -5181,21 +5496,21 @@ function syncBtn() {
                 &tab("https://sslvpn.example.edu/dana-na/auth/url_default/welcome.cgi?p=max%2Dsessions"),
                 &portal,
             )
-            .is_some_and(|m| m.contains("max-sessions"))
+            .is_some_and(|r| r.code == "max-sessions" && r.message.contains("max-sessions"))
         );
         assert!(
             detect_ivanti_portal_rejection(
                 &tab("https://sslvpn.example.edu:443/dana-na/auth/welcome.cgi?x=1&p=license%2Dlimit#top"),
                 &portal,
             )
-            .is_some_and(|m| m.contains("license-limit"))
+            .is_some_and(|r| r.code == "license-limit" && r.message.contains("license-limit"))
         );
         assert!(
             detect_ivanti_portal_rejection(
                 &tab("https://sslvpn.example.edu/dana-na/auth/welcome.cgi?p=max%2Duser%2Dsessions"),
                 &portal,
             )
-            .is_some_and(|m| m.contains("max-user-sessions"))
+            .is_some_and(|r| r.code == "max-user-sessions" && r.message.contains("max-user-sessions"))
         );
 
         // Non-blocking codes, wrong port, or non-/dana-na/ paths never trip rejection.
@@ -5267,6 +5582,8 @@ function syncBtn() {
                 mfa_grace: Duration::from_millis(1200),
                 sign_in: Some(("s1234567".into(), "right-pw".into())),
                 clear_keyring_on_reject: false,
+                wait_retry: None,
+                notify_on_slot: None,
             },
             &Ui::stderr(),
         );
@@ -5276,6 +5593,189 @@ function syncBtn() {
             Err(VpnError::Message(msg)) => assert!(msg.contains("max-sessions"), "got: {msg}"),
             other => panic!("expected max-sessions error, got {other:?}"),
         }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wait_retry_delay_bounds_and_cli_flag() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            action: VpnAction,
+        }
+
+        for _ in 0..32 {
+            let prod = wait_retry_delay(WAIT_RETRY_BASE);
+            assert!(
+                prod >= WAIT_RETRY_BASE && prod <= WAIT_RETRY_BASE + WAIT_RETRY_JITTER_MAX,
+                "out of bounds: {prod:?}"
+            );
+            let fast = wait_retry_delay(Duration::from_millis(50));
+            assert!(
+                fast >= Duration::from_millis(50) && fast <= Duration::from_millis(75),
+                "out of bounds: {fast:?}"
+            );
+        }
+        assert_eq!(wait_retry_delay(Duration::ZERO), Duration::ZERO);
+
+        let parsed_wait = TestCli::try_parse_from(["vpn", "on", "um", "--wait"]).unwrap();
+        assert!(matches!(
+            parsed_wait.action,
+            VpnAction::On {
+                target: Some(ref t),
+                tcp: false,
+                wait: true,
+            } if t == "um"
+        ));
+        let parsed_default = TestCli::try_parse_from(["vpn", "on", "um"]).unwrap();
+        assert!(matches!(
+            parsed_default.action,
+            VpnAction::On {
+                target: Some(ref t),
+                tcp: false,
+                wait: false,
+            } if t == "um"
+        ));
+    }
+
+    #[test]
+    fn headless_chrome_waits_for_max_sessions_slot_and_stops_on_non_retryable_or_post_sso() {
+        let tmp = env::temp_dir().join(format!("dotfiles-vpn-wait-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let Some(wrapper) = make_headless_test_browser(&tmp) else {
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        };
+        let browser_str = wrapper.to_string_lossy().into_owned();
+        let test_paths = VpnPaths::under_root(&tmp);
+        let uerr = Ui::stderr();
+
+        // 1. Pre-SSO `max-sessions` retries inside the single Chrome process until a slot opens.
+        let state1 = Arc::new(Mutex::new(StandInState {
+            expected_user: "s1234567@example.edu".into(),
+            expected_pass: "right-pw".into(),
+            dsid: "dsid-after-wait".into(),
+            max_sessions_failures: 2,
+            ..Default::default()
+        }));
+        let (port1, stop1) = spawn_stand_in_portal(Arc::clone(&state1));
+        let url1 = format!("http://sslvpn.example.localhost:{port1}/");
+        let parsed1 = parse_portal_url(&url1).unwrap();
+        let res1 = run_browser_attempt(
+            BrowserAttempt {
+                paths: &test_paths,
+                profile_id: "campus",
+                browser: &browser_str,
+                profile_dir: &tmp.join("p1"),
+                portal_url: &url1,
+                parsed_portal: &parsed1,
+                headless: true,
+                timeout: Duration::from_secs(20),
+                mfa_grace: Duration::from_millis(1200),
+                sign_in: Some(("s1234567".into(), "right-pw".into())),
+                clear_keyring_on_reject: false,
+                wait_retry: Some(Duration::from_millis(50)),
+                notify_on_slot: None,
+            },
+            &uerr,
+        );
+        stop1.store(true, Ordering::Relaxed);
+        match res1 {
+            Ok(AttemptResult::Authenticated(dsid)) => assert_eq!(dsid, "dsid-after-wait"),
+            other => panic!("expected Authenticated after wait, got {other:?}"),
+        }
+        {
+            let guard = state1.lock().unwrap();
+            assert_eq!(guard.max_sessions_failures, 0);
+            assert!(
+                guard.portal_root_hits >= 3,
+                "expected >=3 portal root hits, got {}",
+                guard.portal_root_hits
+            );
+            assert_eq!(guard.posts.len(), 1, "credentials must be posted once");
+        }
+        let launches = fs::read_to_string(tmp.join("chrome-argv.log"))
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(launches, 1, "wait retries must reuse the single Chrome process");
+
+        // 2. Non-retryable `max-user-sessions` fails immediately even with `--wait`.
+        let state2 = Arc::new(Mutex::new(StandInState {
+            redirect_path: Some("/dana-na/auth/url_default/welcome.cgi?p=max%2Duser%2Dsessions".into()),
+            ..Default::default()
+        }));
+        let (port2, stop2) = spawn_stand_in_portal(Arc::clone(&state2));
+        let url2 = format!("http://sslvpn.example.localhost:{port2}/");
+        let parsed2 = parse_portal_url(&url2).unwrap();
+        let res2 = run_browser_attempt(
+            BrowserAttempt {
+                paths: &test_paths,
+                profile_id: "campus",
+                browser: &browser_str,
+                profile_dir: &tmp.join("p2"),
+                portal_url: &url2,
+                parsed_portal: &parsed2,
+                headless: true,
+                timeout: Duration::from_secs(15),
+                mfa_grace: Duration::from_millis(1200),
+                sign_in: Some(("s1234567".into(), "right-pw".into())),
+                clear_keyring_on_reject: false,
+                wait_retry: Some(Duration::from_millis(50)),
+                notify_on_slot: None,
+            },
+            &uerr,
+        );
+        stop2.store(true, Ordering::Relaxed);
+        assert_eq!(state2.lock().unwrap().portal_root_hits, 1);
+        match res2 {
+            Err(VpnError::Message(msg)) => assert!(msg.contains("max-user-sessions"), "got: {msg}"),
+            other => panic!("expected immediate max-user-sessions error, got {other:?}"),
+        }
+
+        // 3. Post-SSO `max-sessions` (slot taken during ADFS/SAML) never retries or re-submits.
+        let state3 = Arc::new(Mutex::new(StandInState {
+            expected_user: "s1234567@example.edu".into(),
+            expected_pass: "right-pw".into(),
+            dsid: "dsid-never".into(),
+            post_login_redirect: Some(
+                "/dana-na/auth/url_default/welcome.cgi?p=max%2Dsessions".into(),
+            ),
+            ..Default::default()
+        }));
+        let (port3, stop3) = spawn_stand_in_portal(Arc::clone(&state3));
+        let url3 = format!("http://sslvpn.example.localhost:{port3}/");
+        let parsed3 = parse_portal_url(&url3).unwrap();
+        let res3 = run_browser_attempt(
+            BrowserAttempt {
+                paths: &test_paths,
+                profile_id: "campus",
+                browser: &browser_str,
+                profile_dir: &tmp.join("p3"),
+                portal_url: &url3,
+                parsed_portal: &parsed3,
+                headless: true,
+                timeout: Duration::from_secs(15),
+                mfa_grace: Duration::from_millis(1200),
+                sign_in: Some(("s1234567".into(), "right-pw".into())),
+                clear_keyring_on_reject: false,
+                wait_retry: Some(Duration::from_millis(50)),
+                notify_on_slot: None,
+            },
+            &uerr,
+        );
+        stop3.store(true, Ordering::Relaxed);
+        {
+            let guard = state3.lock().unwrap();
+            assert_eq!(guard.posts.len(), 1, "post-SSO max-sessions must never re-submit");
+        }
+        match res3 {
+            Err(VpnError::Message(msg)) => assert!(msg.contains("max-sessions"), "got: {msg}"),
+            other => panic!("expected post-SSO max-sessions failure, got {other:?}"),
+        }
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
