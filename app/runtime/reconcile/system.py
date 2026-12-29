@@ -176,13 +176,23 @@ def _template_instances(ctx: ReconcileContext, systemctl: str, template: str) ->
             continue
         for entry in entries:
             mode = entry.lstat().st_mode
-            if stat.S_ISLNK(mode) and matches(entry.name):
+            if stat.S_ISLNK(mode) and matches(entry.name) and entry.readlink() != Path("/dev/null"):
                 instances.setdefault(entry.name, set()).add(state)
             elif stat.S_ISDIR(mode) and entry.name.endswith((".wants", ".requires", ".upholds")):
                 for link in entry.iterdir():
-                    if matches(link.name) and stat.S_ISLNK(link.lstat().st_mode):
+                    if matches(link.name) and stat.S_ISLNK(link.lstat().st_mode) and link.readlink() != Path("/dev/null"):
                         instances.setdefault(link.name, set()).add(state)
     return instances
+
+
+def _stopped_state(ctx: ReconcileContext, systemctl: str, unit: str) -> str:
+    result = run_cmd([systemctl, "show", "-p", "ActiveState", "-p", "MainPID", unit], env=ctx.env)
+    props = result.stdout.splitlines()
+    states = [line.removeprefix("ActiveState=") for line in props if line.startswith("ActiveState=")]
+    pids = [line for line in props if line.startswith("MainPID=")]
+    if result.returncode or len(states) != 1 or ((unit.endswith(".service") or pids) and pids != ["MainPID=0"]):
+        raise OSError(f"cannot verify exit of {unit}")
+    return states[0]
 
 
 def _retire_template(ctx: ReconcileContext, sudo: str, systemctl: str | None, template: str) -> None:
@@ -193,9 +203,15 @@ def _retire_template(ctx: ReconcileContext, sudo: str, systemctl: str | None, te
         result = run_cmd([sudo, "-n", "systemctl", "stop", unit], env=ctx.env)
         if result.returncode:
             raise OSError(f"systemctl stop {unit} failed: {cmd_err(result)}")
-        result = run_cmd([systemctl, "show", "-p", "ActiveState", "-p", "MainPID", unit], env=ctx.env)
-        props = result.stdout.splitlines()
-        if result.returncode or "ActiveState=inactive" not in props or (unit.endswith(".service") and "MainPID=0" not in props):
+        state = _stopped_state(ctx, systemctl, unit)
+        if state == "failed":
+            # stop can leave a failed unit latched after EX_CONFIG. Reset only
+            # this instance, and only after verifying that the process exited.
+            result = run_cmd([sudo, "-n", "systemctl", "reset-failed", unit], env=ctx.env)
+            if result.returncode:
+                raise OSError(f"systemctl reset-failed {unit} failed: {cmd_err(result)}")
+            state = _stopped_state(ctx, systemctl, unit)
+        if state != "inactive":
             raise OSError(f"cannot verify exit of {unit}")
     for unit, scopes in sorted(instances.items()):
         for state, flags in (("enabled", []), ("enabled-runtime", ["--runtime"])):
@@ -293,7 +309,7 @@ def _reconcile_oc_keepalive(
             r_cc = run_cmd([cc, "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", str(probe("/usr/share/dotfiles/openconnect-keepalive.c")), "-o", ka_tmp, "-ldl"], env=ctx.env)
             if r_cc.returncode != 0:
                 return DomainOutcome("system", status="error", summary="failed to compile openconnect-keepalive.so", issues=[r_cc.stderr.strip()])
-            r_inst = run_cmd([sudo, "-n", "install", "-D", "-o", "root", "-g", "root", "-m", "0644", ka_tmp, "/usr/lib/dotfiles/libopenconnect-keepalive.so"], env=ctx.env)
+            r_inst = run_cmd([sudo, "-n", "install", "-D", "-T", "-o", "root", "-g", "root", "-m", "0644", ka_tmp, "/usr/lib/dotfiles/libopenconnect-keepalive.so"], env=ctx.env)
             if r_inst.returncode != 0:
                 return DomainOutcome("system", status="error", summary="failed to install openconnect-keepalive.so", issues=[r_inst.stderr.strip()])
             actions.append("built /usr/lib/dotfiles/libopenconnect-keepalive.so")
@@ -746,7 +762,7 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
             if dst == MESH_CORE:
                 _install_mesh_core(ctx, sudo, by_dst[dst][2])
             else:
-                r = run_cmd([sudo, "-n", "install", "-D", "-o", "root", "-g", "root", "-m", f"{mode:o}", str(src), dst], env=ctx.env)
+                r = run_cmd([sudo, "-n", "install", "-D", "-T", "-o", "root", "-g", "root", "-m", f"{mode:o}", str(src), dst], env=ctx.env)
                 if r.returncode != 0:
                     raise OSError(cmd_err(r))
         except OSError as exc:

@@ -65,9 +65,9 @@ def parse_subset(text):
 
     def assignment(raw, dest):
         key, sep, value = raw.partition("=")
-        key = key.strip()
+        key = key.strip(" \t")
         require(sep and re.fullmatch(NAME, key) and key not in dest)
-        return key, value.strip()
+        return key, value.strip(" \t")
 
     for line in lines:
         if not line:
@@ -88,8 +88,8 @@ def parse_subset(text):
                 more = next(lines, None)
                 require(more is not None)
                 chunks.append(more)
-            body = " ".join(chunks)[1:-1].strip().removesuffix(",")
-            table[key] = [string(item.strip()) for item in body.split(",")]
+            body = " ".join(chunks)[1:-1].strip(" \t").removesuffix(",")
+            table[key] = [string(item.strip(" \t")) for item in body.split(",")]
         elif value.startswith("{") and value.endswith("}"):
             proxy = {}
             for item in value[1:-1].split(","):
@@ -104,22 +104,53 @@ def parse_subset(text):
     return root
 
 
+def bundle_names(value):
+    require(isinstance(value, list) and all(isinstance(name, str) and name.strip() for name in value))
+    return set(value)
+
+
+def check_context(context, host):
+    require(isinstance(context, dict) and context.get("host") == host)
+    hosts = context.get("hosts")
+    require(isinstance(hosts, dict))
+    spec = hosts.get(host)
+    require(isinstance(spec, dict) and spec.get("trust") == "personal")
+    parent = spec.get("profile", "")
+    require(isinstance(parent, str))
+    base = spec
+    if parent:
+        profiles = context.get("profiles")
+        require(isinstance(profiles, dict) and "bundles" not in spec)
+        base = profiles.get(parent)
+        require(isinstance(base, dict))
+    require(spec.get("manageSystem", base.get("manageSystem")) is True)
+    bundles = bundle_names(base.get("bundles"))
+    bundles.update(bundle_names(spec.get("extra_bundles", [])))
+    bundles.difference_update(bundle_names(spec.get("exclude_bundles", [])))
+    require("mesh" in bundles)
+
+
 def active_host(home):
     config = home / ".config/dotfiles"
     data = json.loads((config / "reconcile.json").read_text(encoding="utf-8"))
-    require(isinstance(data, dict))
-    bundles = data.get("bundles")
-    if (data.get("kind") != "host" or data.get("trust") != "personal"
-            or data.get("manage_system") is not True or data.get("mesh") is not True
-            or ("bundles" in data and (not isinstance(bundles, list) or "mesh" not in bundles))):
+    require(isinstance(data, dict) and type(data.get("schema_version")) is int and data["schema_version"] == 3)
+    kind = data.get("kind")
+    require(kind in ("host", "profile") and data.get("trust") in ("public", "shared", "personal"))
+    require(type(data.get("manage_system")) is bool and type(data.get("mesh")) is bool)
+    bundles = bundle_names(data.get("bundles"))
+    require(data["mesh"] == ("mesh" in bundles))
+    target = data.get("target")
+    require(isinstance(target, str) and target.strip() and target == data.get(kind))
+    if kind == "profile":
+        require(data.get("host", "") == "")
+    if kind != "host" or data["trust"] != "personal" or not data["manage_system"] or not data["mesh"]:
         sys.exit(0)  # A previously enabled instance may outlive deselection.
-    host = data.get("host")
-    require(isinstance(host, str) and host.strip())
+    host = target
     try:
         context = json.loads((config / "context.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
         return host
-    require(isinstance(context, dict) and context.get("host") == host)
+    check_context(context, host)
     return host
 
 
@@ -161,6 +192,7 @@ def render(manifest, host):
     require(isinstance(nodes, dict) and host in nodes)
     addresses = set()
     networks = set()
+    physical_addresses = set()
     mapped_addresses = set()
     for name, node in nodes.items():
         require(re.fullmatch(NAME, name) and isinstance(node, dict) and set(node) <= {"ipv4", "ssh_port", "proxies"})
@@ -176,10 +208,12 @@ def render(manifest, host):
             require(re.fullmatch(NAME, alias) and isinstance(proxy, dict) and set(proxy) == {"cidr", "mapped"})
             physical = check_cidr(proxy["cidr"], proxy=True).ip
             mapped = check_cidr(proxy["mapped"], proxy=True).ip
-            require(mapped != physical and mapped not in mapped_addresses)
+            require(mapped not in mapped_addresses)
+            physical_addresses.add(physical)
             mapped_addresses.add(mapped)
     # Check against the complete fleet, including nodes declared after the proxy.
-    for address in mapped_addresses:
+    require(physical_addresses.isdisjoint(mapped_addresses))
+    for address in physical_addresses | mapped_addresses:
         require(not any(address in network for network in networks))
 
     local = nodes[host]

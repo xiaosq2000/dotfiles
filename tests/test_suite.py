@@ -366,7 +366,7 @@ class ChezmoiChecks(unittest.TestCase):
                 "  while [ $# -gt 0 ]; do\n"
                 '    case "$1" in\n'
                 '      -d) dir_mode=1; shift ;;\n'
-                '      -D) shift ;;\n'
+                '      -D|-T) shift ;;\n'
                 '      -o|-g) shift 2 ;;\n'
                 '      -m) mode="$2"; shift 2 ;;\n'
                 '      *) if [ "$dir_mode" -eq 1 ]; then dst="$1"; elif [ -z "$src" ]; then src="$1"; else dst="$1"; fi; shift ;;\n'
@@ -755,7 +755,7 @@ class ChezmoiChecks(unittest.TestCase):
                 "  while [ $# -gt 0 ]; do\n"
                 '    case "$1" in\n'
                 '      -d) dir_mode=1; shift ;;\n'
-                '      -D) shift ;;\n'
+                '      -D|-T) shift ;;\n'
                 '      -o|-g) shift 2 ;;\n'
                 '      -m) mode="$2"; shift 2 ;;\n'
                 '      *) if [ "$dir_mode" -eq 1 ]; then dst="$1"; elif [ -z "$src" ]; then src="$1"; else dst="$1"; fi; shift ;;\n'
@@ -864,7 +864,7 @@ class ChezmoiChecks(unittest.TestCase):
                 "  while [ $# -gt 0 ]; do\n"
                 '    case "$1" in\n'
                 '      -d) dir_mode=1; shift ;;\n'
-                '      -D) shift ;;\n'
+                '      -D|-T) shift ;;\n'
                 '      -o|-g) shift 2 ;;\n'
                 '      -m) mode="$2"; shift 2 ;;\n'
                 '      *) if [ "$dir_mode" -eq 1 ]; then dst="$1"; elif [ -z "$src" ]; then src="$1"; else dst="$1"; fi; shift ;;\n'
