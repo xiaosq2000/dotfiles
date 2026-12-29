@@ -138,6 +138,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             let sys_part = if sys.skipped {
                 "/ unmanaged".to_string()
             } else if sys.drifted_files.is_empty()
+                && sys.pending_enables.is_empty()
                 && sys.missing_packages.is_empty()
                 && sys.prune_files.is_empty()
             {
@@ -149,8 +150,10 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     format!("/ {} files ok", sys.managed_files)
                 }
             } else {
-                let n =
-                    sys.drifted_files.len() + sys.prune_files.len() + sys.missing_packages.len();
+                let n = sys.drifted_files.len()
+                    + sys.prune_files.len()
+                    + sys.missing_packages.len()
+                    + sys.pending_enables.len();
                 format!("/ {n} pending")
             };
             match setup_part {
@@ -677,6 +680,9 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             } else {
                 lines.push(kv("Managed Files", &sys.managed_files.to_string(), p));
                 lines.push(kv("Drifted Files", &sys.drifted_files.len().to_string(), p));
+                if !sys.pending_enables.is_empty() {
+                    lines.push(kv("Enable Pending", &sys.pending_enables.len().to_string(), p));
+                }
                 lines.push(kv("Prune Pending", &sys.prune_files.len().to_string(), p));
                 lines.push(kv(
                     "Missing Pkgs",

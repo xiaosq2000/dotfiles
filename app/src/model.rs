@@ -1100,6 +1100,8 @@ pub struct SystemCheck {
     pub skip_reason: Option<String>,
     pub managed_files: usize,
     pub drifted_files: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_enables: Vec<String>,
     pub selected_system_packages: Vec<String>,
     pub missing_packages: Vec<String>,
     pub stale_sbin_files: Vec<String>,
@@ -1115,6 +1117,7 @@ impl SystemCheck {
     pub fn has_pending_changes(&self) -> bool {
         !self.skipped
             && (!self.drifted_files.is_empty()
+                || !self.pending_enables.is_empty()
                 || !self.prune_files.is_empty()
                 || !self.missing_packages.is_empty()
                 || self.manifest_needs_update
@@ -1335,6 +1338,7 @@ mod tests {
             skip_reason: None,
             managed_files: 1,
             drifted_files: vec![],
+            pending_enables: vec![],
             selected_system_packages: vec![],
             missing_packages: vec![],
             stale_sbin_files: vec![],

@@ -155,7 +155,6 @@ DEFAULT_POLICY = {
     },
     "jail": {
         "hide_system_dirs": ["/etc/ssh/ssh_config.d", "/run/dbus"],
-        "blocked_tcp_ports": [23001, 23004],
     },
 }
 
@@ -230,6 +229,7 @@ def _validate_policy(policy: dict) -> None:
             if not isinstance(values, list):
                 raise ValueError(f"expected list for {key}")
             for value in values:
+                # Validate the shared policy schema, but only agent-jail applies Landlock.
                 if key == "blocked_tcp_ports":
                     if type(value) is not int or not 1 <= value <= 65535:
                         raise ValueError("invalid TCP port")
@@ -271,8 +271,7 @@ def load_policy(home: Path, raw_env: dict[str, str]) -> dict:
             if any(_path_is_under(home / rel, root) or _path_is_under(root, home / rel) for root in roots):
                 raise ValueError(f"home_ro_files overlaps protected path: {rel}")
         hidden = DEFAULT_POLICY["jail"]["hide_system_dirs"] + jail.get("hide_system_dirs", [])
-        ports = DEFAULT_POLICY["jail"]["blocked_tcp_ports"] + jail.get("blocked_tcp_ports", [])
-        return {"secrets": secrets, "jail": {"hide_system_dirs": _dedupe_strs(hidden), "blocked_tcp_ports": sorted(set(ports))}}
+        return {"secrets": secrets, "jail": {"hide_system_dirs": _dedupe_strs(hidden)}}
     except (OSError, ValueError) as exc:
         raise SystemExit(f"alma-server-sandbox: invalid policy.json at {path}: {exc}") from exc
 

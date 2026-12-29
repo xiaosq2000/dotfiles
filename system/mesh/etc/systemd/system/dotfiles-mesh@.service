@@ -2,11 +2,13 @@
 Description=EasyTier mesh for %i
 Wants=network-online.target
 After=network-online.target
+ConditionFileIsExecutable=/usr/local/libexec/dotfiles/easytier-core
 
 [Service]
 User=%i
 ExecStart=/usr/local/libexec/dotfiles-mesh-run
 Restart=on-failure
+RestartPreventExitStatus=78
 RestartSec=5s
 CapabilityBoundingSet=CAP_NET_ADMIN
 AmbientCapabilities=CAP_NET_ADMIN

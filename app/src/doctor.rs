@@ -1228,6 +1228,13 @@ fn resolve_system_target(root_prefix: Option<&Path>, dst: &str) -> PathBuf {
 }
 
 const MESH_CORE: &str = "/usr/local/libexec/dotfiles/easytier-core";
+const MESH_TEMPLATE: &str = "/etc/systemd/system/dotfiles-mesh@.service";
+
+fn managed_file(path: &Path, mode: u32, root_prefix: Option<&Path>) -> Option<fs::Metadata> {
+    path.symlink_metadata().ok().filter(|m| {
+        m.is_file() && m.mode() & 0o7777 == mode && (root_prefix.is_some() || (m.uid() == 0 && m.gid() == 0))
+    })
+}
 
 fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemCheck {
     check_system_with_root(chezmoi, data, None, false)
@@ -1238,6 +1245,16 @@ fn check_system_with_root(
     data: Option<&ChezmoiData>,
     root_prefix: Option<&Path>,
     offline: bool,
+) -> SystemCheck {
+    check_system_with_probe(chezmoi, data, root_prefix, offline, run_probe)
+}
+
+fn check_system_with_probe(
+    chezmoi: &ChezmoiCheck,
+    data: Option<&ChezmoiData>,
+    root_prefix: Option<&Path>,
+    offline: bool,
+    probe: impl Fn(&str, &[&str]) -> (i32, String, String),
 ) -> SystemCheck {
     let default_policy = SystemPolicy::default();
     let policy = data.map(|d| &d.system_policy).unwrap_or(&default_policy);
@@ -1284,7 +1301,21 @@ fn check_system_with_root(
     };
 
     let mut mesh_pending = false;
+    let mut pending_enables = Vec::new();
     if chezmoi.bundles.iter().any(|b| b == "mesh") {
+        if merged.contains_key(MESH_TEMPLATE) {
+            // Match getpwuid(getuid()), not a potentially overridden USER.
+            let (rc, user, _) = probe("id", &["-run"]);
+            if rc != 0 || user.is_empty() {
+                pending_enables.push("dotfiles-mesh@<user>.service".to_string());
+            } else {
+                let unit = format!("dotfiles-mesh@{user}.service");
+                let (rc, state, _) = probe("systemctl", &["is-enabled", &unit]);
+                if rc != 0 || state.trim() != "enabled" {
+                    pending_enables.push(unit);
+                }
+            }
+        }
         let home = root_prefix.map_or_else(home_dir, |root| root.join("home"));
         let core = home.join(".local/opt/dotfiles/easytier/current/easytier-core");
         match core.symlink_metadata() {
@@ -1334,17 +1365,13 @@ fn check_system_with_root(
     let mut drifted_files = Vec::new();
     for (dst, (src, expected_mode)) in &merged {
         let dst_path = resolve_system_target(root_prefix, dst);
-        if dst == MESH_CORE && !dst_path.symlink_metadata().is_ok_and(|m| {
-            m.is_file() && m.mode() & 0o7777 == *expected_mode && (root_prefix.is_some() || (m.uid() == 0 && m.gid() == 0))
-        }) {
+        if managed_file(&dst_path, *expected_mode, root_prefix).is_none() {
             drifted_files.push(dst.clone());
             continue;
         }
-        let matches = match (fs::metadata(&dst_path), fs::read(&dst_path), fs::read(src)) {
-            (_, _, Err(_)) if private => return frozen(),
-            (Ok(meta), Ok(dst_bytes), Ok(src_bytes)) => {
-                (meta.permissions().mode() & 0o777) == *expected_mode && dst_bytes == src_bytes
-            }
+        let matches = match (fs::read(&dst_path), fs::read(src)) {
+            (_, Err(_)) if private => return frozen(),
+            (Ok(dst_bytes), Ok(src_bytes)) => dst_bytes == src_bytes,
             _ => false,
         };
         if !matches {
@@ -1360,8 +1387,8 @@ fn check_system_with_root(
             resolve_system_target(root_prefix, "/usr/lib/dotfiles/libopenconnect-keepalive.so");
         let src_path =
             resolve_system_target(root_prefix, "/usr/share/dotfiles/openconnect-keepalive.c");
-        let so_stale = match (fs::metadata(&so_path), fs::metadata(&src_path)) {
-            (Ok(so_m), Ok(src_m)) => match (so_m.modified(), src_m.modified()) {
+        let so_stale = match (managed_file(&so_path, 0o644, root_prefix), src_path.symlink_metadata()) {
+            (Some(so_m), Ok(src_m)) => match (so_m.modified(), src_m.modified()) {
                 (Ok(so_t), Ok(src_t)) => so_t < src_t,
                 _ => false,
             },
@@ -1416,6 +1443,9 @@ fn check_system_with_root(
     let needs_initramfs = initramfs_file_change || initramfs_digest_mismatch;
 
     let mut issues = source_read_errors.clone();
+    for unit in &pending_enables {
+        issues.push(format!("persistent enablement pending for {unit} (run `dotfiles sync`)"));
+    }
     if mesh_pending {
         issues.push("EasyTier binary pending (run `dotfiles sync` after fetch completes)".into());
     }
@@ -1467,6 +1497,7 @@ fn check_system_with_root(
         skip_reason: None,
         managed_files: desired_paths.len(),
         drifted_files,
+        pending_enables,
         selected_system_packages,
         missing_packages,
         stale_sbin_files,
@@ -1591,6 +1622,7 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
         skip_reason: None,
         managed_files: 0,
         drifted_files: Vec::new(),
+        pending_enables: Vec::new(),
         selected_system_packages: Vec::new(),
         missing_packages: Vec::new(),
         stale_sbin_files: Vec::new(),
@@ -2385,6 +2417,9 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
             )
         };
         let mut parts = vec![files_part, pkgs_part];
+        if !sys.pending_enables.is_empty() {
+            parts.push(u.yellow(&format!("{} enable pending", sys.pending_enables.len())));
+        }
         if !sys.prune_files.is_empty() {
             parts.push(u.yellow(&format!("{} obsolete", sys.prune_files.len())));
         }
@@ -2590,6 +2625,7 @@ mod tests {
                 skip_reason: None,
                 managed_files: 0,
                 drifted_files: vec![],
+                pending_enables: vec![],
                 selected_system_packages: vec![],
                 missing_packages: vec![],
                 stale_sbin_files: vec![],
@@ -3334,6 +3370,63 @@ mod tests {
         assert_eq!(check().drifted_files, ["/etc/example", super::MESH_CORE]);
         fs::remove_file(core).unwrap();
         assert!(check().issues.iter().any(|i| i.contains("EasyTier binary pending")));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn mesh_enable_drift_alone_requires_system_sync() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let base = std::env::temp_dir().join(format!("dotfiles-mesh-enable-{}", std::process::id()));
+        let src = base.join("src");
+        let rel = super::MESH_TEMPLATE.trim_start_matches('/');
+        let unit = base.join(rel);
+        let source = src.join("system/mesh").join(rel);
+        for file in [&unit, &source] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "[Install]").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let mut chezmoi = clean_checks().chezmoi;
+        chezmoi.bundles.push("mesh".into());
+        chezmoi.source_path = Some(src.display().to_string());
+        let mut data = ChezmoiData::default();
+        let manifest = base.join("manifest");
+        data.system_policy.manifest_path = manifest.display().to_string();
+        for executable in [
+            base.join("home/.local/opt/dotfiles/easytier/current/easytier-core"),
+            base.join(super::MESH_CORE.trim_start_matches('/')),
+        ] {
+            fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            fs::write(&executable, "binary").unwrap();
+            fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let paths = [super::MESH_TEMPLATE.to_string(), super::MESH_CORE.to_string()];
+        fs::write(&manifest, super::format_expected_manifest_with_digests(&paths, None, None, false)).unwrap();
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o644)).unwrap();
+        let instance = "dotfiles-mesh@fixture.service";
+        let check = |rc, state: &str| {
+            super::check_system_with_probe(&chezmoi, Some(&data), Some(&base), false, |cmd, args| {
+                if cmd == "id" {
+                    return (0, "fixture".into(), String::new());
+                }
+                assert_eq!(cmd, "systemctl");
+                assert_eq!(args, ["is-enabled", instance]);
+                (rc, state.into(), String::new())
+            })
+        };
+        let clean = check(0, "enabled");
+        assert_eq!(clean.status, "ok", "{clean:?}");
+        assert!(!clean.has_pending_changes());
+        for (rc, state) in [(0, "enabled-runtime"), (0, "static"), (1, "disabled"), (1, "enabled"), (0, "")] {
+            let report = check(rc, state);
+            assert!(report.drifted_files.is_empty() && !report.manifest_needs_update);
+            assert_eq!(report.status, "warn");
+            assert_eq!(report.pending_enables, [instance]);
+            assert!(report.has_pending_changes());
+        }
+        fs::remove_file(&unit).unwrap();
+        symlink(source, &unit).unwrap();
+        assert_eq!(check(0, "enabled").drifted_files, [super::MESH_TEMPLATE]);
         fs::remove_dir_all(base).unwrap();
     }
 

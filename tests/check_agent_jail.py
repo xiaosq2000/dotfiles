@@ -1503,14 +1503,15 @@ def check_alma(base, home, env, bwrap_ok, engine):
     partial_cfg = base / "partial-policy-cfg"
     (partial_cfg / "dotfiles").mkdir(parents=True)
     (partial_cfg / "dotfiles/policy.json").write_text(
-        json.dumps({"secrets": {"masked_dirs": [".custom-secret"]}, "jail": {}})
+        json.dumps({"secrets": {"masked_dirs": [".custom-secret"]}, "jail": {"blocked_tcp_ports": [23004]}})
     )
     (partial_cfg / "dotfiles/policy.json").chmod(0o644)
     merged_policy = alma_mod.load_policy(home, {"XDG_CONFIG_HOME": str(partial_cfg)})
     for entry in alma_mod.DEFAULT_POLICY["secrets"]["masked_dirs"]:
         assert entry in merged_policy["secrets"]["masked_dirs"], merged_policy
     assert "/run/dbus" in merged_policy["jail"]["hide_system_dirs"]
-    assert 23004 in merged_policy["jail"]["blocked_tcp_ports"]
+    assert "blocked_tcp_ports" not in alma_mod.DEFAULT_POLICY["jail"]
+    assert "blocked_tcp_ports" not in merged_policy["jail"]
     assert ".config/dotfiles/mesh" in merged_policy["secrets"]["masked_dirs"]
     assert ".custom-secret" in merged_policy["secrets"]["masked_dirs"], merged_policy
     for entry in alma_mod.DEFAULT_POLICY["secrets"]["masked_files"]:

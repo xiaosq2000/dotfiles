@@ -55,6 +55,7 @@ def parse_subset(text):
     """Python 3.10: only bare keys, plain strings, integers, peer arrays and inline proxies."""
     root = table = {}
     sections = set()
+    inline_tables = set()
     require(not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)", text))
     lines = iter(line.partition("#")[0].strip(" \t") for line in text.replace("\r\n", "\n").split("\n"))
 
@@ -77,7 +78,7 @@ def parse_subset(text):
             table = root
             for part in line[1:-1].split("."):
                 table = table.setdefault(part, {})
-                require(isinstance(table, dict))
+                require(isinstance(table, dict) and id(table) not in inline_tables)
             continue
         key, value = assignment(line, table)
         if key == "relay_peers" and table is root:
@@ -95,6 +96,7 @@ def parse_subset(text):
                 field, raw = assignment(item, proxy)
                 proxy[field] = string(raw)
             table[key] = proxy
+            inline_tables.add(id(proxy))
         elif re.fullmatch(r"0|[1-9][0-9]*", value):
             table[key] = int(value)
         else:
@@ -103,17 +105,22 @@ def parse_subset(text):
 
 
 def active_host(home):
-    for name in ("context.json", "reconcile.json"):
-        try:
-            data = json.loads((home / ".config/dotfiles" / name).read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            continue
-        require(isinstance(data, dict))
-        host = data.get("host", "")
-        require(isinstance(host, str))
-        if host.strip():
-            return host
-    raise ValueError("missing active host")
+    config = home / ".config/dotfiles"
+    data = json.loads((config / "reconcile.json").read_text(encoding="utf-8"))
+    require(isinstance(data, dict))
+    bundles = data.get("bundles")
+    if (data.get("kind") != "host" or data.get("trust") != "personal"
+            or data.get("manage_system") is not True or data.get("mesh") is not True
+            or ("bundles" in data and (not isinstance(bundles, list) or "mesh" not in bundles))):
+        sys.exit(0)  # A previously enabled instance may outlive deselection.
+    host = data.get("host")
+    require(isinstance(host, str) and host.strip())
+    try:
+        context = json.loads((config / "context.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return host
+    require(isinstance(context, dict) and context.get("host") == host)
+    return host
 
 
 def check_peer(uri):
@@ -133,7 +140,9 @@ def check_peer(uri):
 def check_cidr(value, *, proxy=False):
     require(isinstance(value, str) and re.fullmatch(r"[0-9.]+/[1-9][0-9]?", value))
     interface = ipaddress.IPv4Interface(value)
-    require(not proxy or interface.network.prefixlen == 32)
+    prefix = interface.network.prefixlen
+    require(prefix == 32 if proxy else 16 <= prefix <= 30)
+    return interface
 
 
 def render(manifest, host):
@@ -150,17 +159,28 @@ def render(manifest, host):
         require(isinstance(value, str) and len(value) >= minimum and re.fullmatch(r"[0-9a-fA-F]+", value))
     nodes = manifest["nodes"]
     require(isinstance(nodes, dict) and host in nodes)
+    addresses = set()
+    networks = set()
+    mapped_addresses = set()
     for name, node in nodes.items():
         require(re.fullmatch(NAME, name) and isinstance(node, dict) and set(node) <= {"ipv4", "ssh_port", "proxies"})
-        check_cidr(node.get("ipv4"))
+        interface = check_cidr(node.get("ipv4"))
+        require(interface.ip not in addresses)
+        addresses.add(interface.ip)
+        networks.add(interface.network)
         if "ssh_port" in node:
             require(type(node["ssh_port"]) is int and 1 <= node["ssh_port"] <= 65535)
         proxies = node.get("proxies", {})
         require(isinstance(proxies, dict))
         for alias, proxy in proxies.items():
             require(re.fullmatch(NAME, alias) and isinstance(proxy, dict) and set(proxy) == {"cidr", "mapped"})
-            for cidr in proxy.values():
-                check_cidr(cidr, proxy=True)
+            physical = check_cidr(proxy["cidr"], proxy=True).ip
+            mapped = check_cidr(proxy["mapped"], proxy=True).ip
+            require(mapped != physical and mapped not in mapped_addresses)
+            mapped_addresses.add(mapped)
+    # Check against the complete fleet, including nodes declared after the proxy.
+    for address in mapped_addresses:
+        require(not any(address in network for network in networks))
 
     local = nodes[host]
     lines = [
@@ -180,7 +200,7 @@ def render(manifest, host):
             '[[proxy_network]]',
             f'cidr = "{proxy["cidr"]}"',
             f'mapped_cidr = "{proxy["mapped"]}"',
-            'allow = ["tcp", "udp", "icmp"]',
+            'allow = ["tcp", "udp"]',
         ])
     lines.extend([
         '[flags]',
@@ -203,11 +223,12 @@ def main():
         enabled = "auto"
     if enabled.strip().lower() in {"off", "0", "false"}:
         sys.exit(0)
+    host = active_host(home)
     try:
         manifest = read_manifest(home)
     except FileNotFoundError:
         return  # No personal overlay yet; do not enter a restart loop.
-    config = render(manifest, active_host(home))
+    config = render(manifest, host)
     meta = CORE.lstat()
     require(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0 and not meta.st_mode & 0o022 and os.access(CORE, os.X_OK))
     # PrivateTmp owns cleanup after exec; never use a caller-supplied TMPDIR.
@@ -223,4 +244,5 @@ if __name__ == "__main__":
         main()
     except (OSError, ValueError, KeyError, RecursionError):
         # Neither TOML diagnostics nor exception messages may expose identity data.
-        sys.exit("dotfiles-mesh-run: invalid or unsafe mesh configuration or executable")
+        print("dotfiles-mesh-run: invalid or unsafe mesh configuration or executable", file=sys.stderr)
+        sys.exit(os.EX_CONFIG)
