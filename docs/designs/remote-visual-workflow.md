@@ -92,6 +92,7 @@ All local listeners bind strictly to `127.0.0.1`. Ports follow the existing Alma
 | `23001` | `alma-server` *(existing)* | [alma-server-sandbox](../../app/runtime/alma-server-sandbox) | Blocked (Landlock) |
 | `23002` | `FileBrowser Quantum` | `bwrap` read-only allowlisted roots + `0700` `--bind-fd` state/cache dir | Blocked (Landlock) |
 | `23003` | `<stage-tool>` *(Phase 2)* | Explicit registered document slugs + safe relative-path check + allowlisted Neovim socket callback | Blocked (Landlock) |
+| `23004` | `easytier-core` RPC *(see [easytier-relay-mesh.md](easytier-relay-mesh.md))* | Loopback-pinned RPC (`127.0.0.1/32`) under `dotfiles-mesh@.service` | Blocked (Landlock) |
 
 - **Solo `personal` host invariant:** Like `alma` in [check_repo_invariants.py](../../tests/check_repo_invariants.py), loopback services on `23002`/`23003` must only run on non-virtual `trust = "personal"` single-user hosts (multi-tenant `shared` hosts share `127.0.0.1` across local UIDs).
 - **No header-spoofing escalation:** Because `FileBrowser Quantum` trusts the authenticated user header forwarded by `cloudflared`, both defenses are mandatory: (1) `cloudflared` enforces `originRequest.access.required = true` with `teamName` and `audTag` per ingress rule (never global-only), and (2) Landlock blocks jailed agents from connecting to `127.0.0.1:23002` or `127.0.0.1:23003`.
@@ -142,7 +143,7 @@ M6 is complete; Phase 1 can either prototype privately on `v0.23.1` (`dotfiles-p
    - Consume releases via `mise` / `downloads.toml` and wire seat-aware dispatch into `vimtex.lua` and `dot_local/bin/executable_zathura`.
 3. **Phase 3 (Control-plane polish):**
    - Expose passive status and toggle controls in `dotfiles` CLI/TUI and `dotfiles doctor` (`<200 ms` offline probe budget, stale-binary cgroup checks matching [user_services.py](../../app/runtime/reconcile/user_services.py)).
-   - Optionally add a local mesh TLS fast-path (Caddy DNS-01 on WireGuard) only if real-world WAN latency warrants it.
+   - Optionally add a local mesh TLS fast-path (Caddy DNS-01 over `mesh0` in [easytier-relay-mesh.md](easytier-relay-mesh.md)) only if real-world Cloudflare edge latency warrants it.
 
 ---
 
@@ -156,4 +157,4 @@ Finalize before starting Phase 1 / Phase 2 implementation:
 | **`FileBrowser Quantum` read-only root list** | `TBD` | Explicit allowlist in `dotfiles-private/personal/` (e.g., project workspace dirs; never `$HOME` root or secret dirs). |
 | **Phase 2 Rust repository & CLI name** | `TBD` | Short single-word CLI/repo name for the LaTeX + `pdfpc` + video-compare micro-tool. |
 | **Phase 1 landing timing** | `TBD` | Prototype privately on `v0.23.1` via `dotfiles-private` overlays + `reconcile.d/` companion now, or wait for M7 capability bundles. |
-| **Optional local mesh fast-path** | Deferred | Only add local Caddy TLS on WireGuard if Cloudflare edge latency ever becomes noticeable. |
+| **Optional local mesh fast-path** | Deferred | Covered at L3 by [easytier-relay-mesh.md](easytier-relay-mesh.md) (`mesh0`); only add local Caddy TLS over `mesh0` if browser HTTPS contexts are specifically required. |

@@ -167,6 +167,9 @@ def payload(identifier, spec, version, directory):
         tar(path, {"bin/kitty": script(f"kitty {version}"), "bin/kitten": script(f"kitten {version}"),
                    "lib/kitty/terminfo/x/xterm-kitty": f"terminfo {version}".encode(),
                    "share/icons/hicolor/256x256/apps/kitty.png": b"icon"}, "xz")
+    elif identifier == "easytier":
+        zip_(path, {f"easytier-linux-x86_64/{name}": script(f"{name} {version}")
+                    for name in ("easytier-core", "easytier-cli")})
     elif identifier == "alma-server":
         tar(
             path,
@@ -284,8 +287,13 @@ def fixtures(box, catalog):
     alma_payload_bin = store / "alma-server/current/bin/alma-server"
     assert subprocess.run([str(alma_payload_bin)], capture_output=True, text=True, check=True).stdout == "alma-server 1\n"
     assert not (store / "bin/alma-server").exists(), "raw alma-server must not be exposed on PATH"
+    assert "tag" not in resources["easytier"]
+    for name in ("easytier-core", "easytier-cli"):
+        exe = store / "easytier/current" / name
+        assert subprocess.check_output([exe], text=True) == f"{name} 1\n"
+        assert not (store / "bin" / name).exists()
     # Every installed payload directory carries a .dotfiles-artifact.json descriptor.
-    for art_id in ("kitty", "alma-server"):
+    for art_id in ("kitty", "alma-server", "easytier"):
         art_path = store / art_id / "current/.dotfiles-artifact.json"
         assert art_path.is_file(), art_path
         art = json.loads(art_path.read_text(encoding="utf-8"))

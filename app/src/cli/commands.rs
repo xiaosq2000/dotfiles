@@ -83,6 +83,9 @@ fn print_system_plan(u: &Ui, plan: &SystemCheck, no_initramfs: bool, dry_run: bo
     for path in &plan.prune_files {
         u.print_detail("dim", &format!("{}  {path}", u.red("remove   ")));
     }
+    for unit in &plan.pending_enables {
+        u.print_detail("dim", &format!("{}  {unit}", u.green("enable   ")));
+    }
     for pkg in &plan.missing_packages {
         u.print_detail("dim", &format!("{}  {pkg}", u.cyan("package  ")));
     }

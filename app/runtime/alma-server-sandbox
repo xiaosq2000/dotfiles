@@ -122,6 +122,8 @@ DEFAULT_POLICY = {
             ".local/share/dotfiles/wg",
             ALMA_OWN_DATA_REL,
             ".config/dotfiles/alma",
+            ".config/dotfiles/mesh",
+            ".local/share/dotfiles/mesh",
             ".config/dotfiles/wireguard",
             ".local/share/dotfiles/personal",
             ".local/share/dotfiles-private",
@@ -152,7 +154,7 @@ DEFAULT_POLICY = {
         ],
     },
     "jail": {
-        "hide_system_dirs": ["/etc/ssh/ssh_config.d"],
+        "hide_system_dirs": ["/etc/ssh/ssh_config.d", "/run/dbus"],
     },
 }
 
@@ -227,6 +229,7 @@ def _validate_policy(policy: dict) -> None:
             if not isinstance(values, list):
                 raise ValueError(f"expected list for {key}")
             for value in values:
+                # Validate the shared policy schema, but only agent-jail applies Landlock.
                 if key == "blocked_tcp_ports":
                     if type(value) is not int or not 1 <= value <= 65535:
                         raise ValueError("invalid TCP port")

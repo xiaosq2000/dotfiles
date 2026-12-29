@@ -188,7 +188,7 @@ mod linux {
         use std::net::{TcpListener, TcpStream};
 
         if landlock_abi_version() < 4 {
-            assert!(enforce_landlock_net_denylist(&[23001], false).is_err());
+            assert!(enforce_landlock_net_denylist(&[23001, 23004], false).is_err());
             return;
         }
         // Restrictions are irreversible and per-thread. Never apply them on
@@ -197,7 +197,11 @@ mod linux {
             let blocked = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let allowed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let addr = blocked.local_addr().unwrap();
-            enforce_landlock_net_denylist(&[addr.port()], true).unwrap();
+            let mut ports = crate::jail::policy::default_policy().jail.blocked_tcp_ports;
+            ports.push(addr.port());
+            enforce_landlock_net_denylist(&ports, true).unwrap();
+            let mesh = TcpStream::connect(("127.0.0.1", 23004)).unwrap_err();
+            assert_eq!(mesh.raw_os_error(), Some(libc::EACCES));
             let error = TcpStream::connect(addr).unwrap_err();
             assert_eq!(error.raw_os_error(), Some(libc::EACCES));
             TcpStream::connect(allowed.local_addr().unwrap()).unwrap();

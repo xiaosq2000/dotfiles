@@ -356,6 +356,13 @@ def check_sandbox_wrapper_isolation(
         fail(f"command(s) declared in both downloads.toml and mise.toml (PATH shadow conflict): {overlap}")
 
 
+FORBIDDEN_TRACKED_MESH_PREFIXES = (
+    ".config/dotfiles/mesh",
+    ".local/share/dotfiles/mesh",
+    ".local/share/dotfiles/personal/mesh",
+    ".local/state/dotfiles/mesh",
+)
+
 FORBIDDEN_TRACKED_ALMA_PREFIXES = (
     ".local/share/dotfiles/alma",
     ".config/dotfiles/alma",
@@ -404,14 +411,18 @@ def chezmoi_source_rel_to_target(rel: str) -> str | None:
     return "/".join(norm)
 
 
-def _is_forbidden_alma_target(rel: str) -> bool:
+def _is_forbidden_target(rel: str, prefixes: tuple[str, ...]) -> bool:
     target = chezmoi_source_rel_to_target(rel)
     if target is None:
         return False
     return any(
         target == pref or target.startswith(pref + "/")
-        for pref in FORBIDDEN_TRACKED_ALMA_PREFIXES
+        for pref in prefixes
     )
+
+
+def _is_forbidden_alma_target(rel: str) -> bool:
+    return _is_forbidden_target(rel, FORBIDDEN_TRACKED_ALMA_PREFIXES)
 
 
 AGE_MAGIC_HEADERS = (
@@ -429,6 +440,8 @@ def check_encrypted_files_and_policy(tracked: list[tuple[str, str]], policy: dic
             fail(f"{rel}: encrypted files belong in a private overlay")
         if rel.startswith(protected_dirs):
             fail(f"{rel}: protected source directories must stay empty in the public repo")
+        if _is_forbidden_target(rel, FORBIDDEN_TRACKED_MESH_PREFIXES):
+            fail(f"{rel}: mesh credentials and runtime state must never be tracked")
         if _is_forbidden_alma_target(rel):
             fail(f"{rel}: Alma runtime/operator state must never be tracked in this public repository")
         # Catch renamed ciphertext files by checking both index and working-tree headers.
@@ -440,6 +453,11 @@ def check_encrypted_files_and_policy(tracked: list[tuple[str, str]], policy: dic
             if path.read_bytes()[:64].startswith(AGE_MAGIC_HEADERS):
                 fail(f"{rel}: working-tree file begins with an age ciphertext header")
 
+    for path in ("private_dot_config/dotfiles/private_mesh/config",
+                 "dot_local/share/dotfiles/mesh/file",
+                 "dot_local/share/dotfiles/private_personal/mesh/manifest.toml",
+                 "dot_local/state/dotfiles/mesh/enabled"):
+        assert _is_forbidden_target(path, FORBIDDEN_TRACKED_MESH_PREFIXES)
     # Self-check attribute normalization across arbitrary directory/file chezmoi prefixes.
     assert (
         chezmoi_source_rel_to_target(
@@ -515,10 +533,9 @@ def check_dot_local_scripts(tracked: list[tuple[str, str]]) -> None:
 
 def check_system_invariants(
     tracked: list[tuple[str, str]],
-    profiles: dict,
     bundles: dict,
 ) -> None:
-    valid_roots = set(profiles) | set(bundles)
+    valid_roots = set(bundles)
     shellcheck_bin = shutil.which("shellcheck")
 
     for mode, rel in tracked:
@@ -526,11 +543,11 @@ def check_system_invariants(
             continue
         parts = Path(rel).parts
         if len(parts) < 3:
-            fail(f"{rel}: expected system/<bundle-or-machine>/<target-path>")
+            fail(f"{rel}: expected system/<bundle>/<target-path>")
             continue
         root_name = parts[1]
         if root_name not in valid_roots:
-            fail(f"{rel}: system root {root_name!r} is neither a machine nor a bundle")
+            fail(f"{rel}: system root {root_name!r} is not a bundle")
 
         dst = "/" + "/".join(parts[2:])
         if dst in FORBIDDEN_SYSTEM_RUNTIME_PATHS:
@@ -679,14 +696,14 @@ def check_chezmoidata_invariants(profiles: dict, tools: dict, downloads: dict, v
 
     # Profile schema & semantic invariants.
     for p_name, spec in profiles.items():
-        for forbidden in ("sudo", "virtual", "trust", "hardware_providers", "alma", "docs", "hostnamePattern"):
+        for forbidden in ("sudo", "virtual", "trust", "hardware_providers", "alma", "mesh", "docs", "hostnamePattern"):
             if forbidden in spec:
                 fail(f"profiles.{p_name}: forbidden field {forbidden!r}")
         for b in spec.get("bundles", []):
             if b not in bundles:
                 fail(f"profiles.{p_name}: unknown bundle {b!r}")
-            if b == "alma":
-                fail(f"profiles.{p_name}: alma bundle is only allowed on concrete personal hosts")
+            if b in ("alma", "mesh"):
+                fail(f"profiles.{p_name}: {b} bundle is only allowed on concrete personal hosts")
         if "manageSystem" in spec and not isinstance(spec["manageSystem"], bool):
             fail(f"profiles.{p_name}.manageSystem must be a boolean")
 
@@ -902,7 +919,7 @@ def check_public_repo_independence(tracked: list[tuple[str, str]]) -> None:
             fail(f"profiles.{name}: unexpected public bundles {spec.get('bundles')!r}")
         if spec.get("manageSystem", False) != (name == "desktop"):
             fail(f"profiles.{name}: unexpected manageSystem setting")
-        for forbidden in ("sudo", "virtual", "trust", "hardware_providers", "alma"):
+        for forbidden in ("sudo", "virtual", "trust", "hardware_providers", "alma", "mesh"):
             if forbidden in spec:
                 fail(f"profiles.{name}: forbidden legacy field {forbidden!r}")
     secrets = tomllib.loads((ROOT / ".chezmoidata/secrets.toml").read_text())
@@ -1047,7 +1064,7 @@ def run_generic_invariants(
     check_reconcile_route_invariants(mise_catalog)
     check_encrypted_files_and_policy(tracked, policy)
     check_config_jail_classification(tracked, policy)
-    check_system_invariants(tracked, profiles, tools["bundles"])
+    check_system_invariants(tracked, tools["bundles"])
     check_rust_module_boundaries()
     check_rust_remote_shell_snippets()
     check_public_repo_independence(tracked)

@@ -277,11 +277,12 @@ if cmd == "install":
     os.chmod(dst, mode)
     sys.exit(0)
 if cmd == "mktemp":
-    p = Path(args[1]).parent
+    template = Path(args[1])
+    p = map_p(str(template.parent))
     p.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=str(p), prefix=".manifest.")
+    fd, name = tempfile.mkstemp(dir=str(p), prefix=template.name.removesuffix("XXXXXX"))
     os.close(fd)
-    print(name)
+    print(template.parent / Path(name).name)
     sys.exit(0)
 if cmd == "mv":
     if mv_count is not None:
@@ -290,7 +291,7 @@ if cmd == "mv":
         if n == fail_mv_n:
             print("mv fail", file=sys.stderr)
             sys.exit(1)
-    os.replace(args[-2], args[-1])
+    os.replace(map_p(args[-2]), map_p(args[-1]))
     sys.exit(0)
 if cmd == "rm":
     target = map_p(args[-1])
@@ -445,6 +446,10 @@ def test_overlay() -> None:
                       {"sudo": True}, {"virtual": True}, {"hardware_providers": ["keymap"]},
                       {"bundles": ["core"], "alma": True, "trust": "personal", "manage_system": True},
                       {"bundles": ["alma"], "trust": "shared", "manage_system": True},
+                      {"mesh": "true"}, {"mesh": True}, {"mesh": False, "bundles": ["mesh"], "manage_system": True},
+                      {"bundles": ["mesh"], "trust": "shared", "manage_system": True},
+                      {"bundles": ["mesh"], "manage_system": False},
+                      {"kind": "profile", "host": "", "trust": "public", "bundles": ["mesh"], "manage_system": True},
                       {"secrets": {"ageRecipient": "same", "personal": {"ageRecipient": "same"}}}):
             env.write_cfg({**cfg, **patch})
             assert env.run(args, check=False).returncode == 1, patch
@@ -2002,6 +2007,7 @@ def test_system_initramfs_and_disable_fail_closed() -> None:
             "target": "demo",
             "kind": "host",
             "host": "demo",
+            "bundles": ["demo"],
             "manage_system": True,
             "source_dir": str(src_root),
             "system_policy": {

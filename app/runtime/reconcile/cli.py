@@ -137,7 +137,7 @@ def _plan_domains(ctx: ReconcileContext, explicit_domains: list[str] | None) -> 
             _merge_route_targets(allowed, targets)
     elif ctx.trigger == "fetch":
         req_tools = _requested_tools(ctx)
-        for targets in ([FETCH_ROUTES[t] for t in req_tools if t in FETCH_ROUTES] if req_tools else [FETCH_ROUTES["alma-server"]]):
+        for targets in ([FETCH_ROUTES[t] for t in req_tools if t in FETCH_ROUTES] if req_tools else FETCH_ROUTES.values()):
             _merge_route_targets(allowed, targets)
     elif ctx.trigger == "upgrade":
         layers = ctx.layers or {"mise", "pixi", "fetch", "sheldon"}

@@ -9,7 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const STATE_FILE: &str = "dotfiles/jail/overrides.json";
-pub const LOCKED: &str = "$HOME allowlist · secret masks · .git/{hooks,config} RO · TCP 23001";
+pub const LOCKED: &str = "$HOME allowlist · secret masks · .git/{hooks,config} RO · TCP 23001, 23004";
 
 pub fn overrides_path(home: &Path, env: &BTreeMap<String, String>) -> PathBuf {
     env.get("XDG_STATE_HOME")

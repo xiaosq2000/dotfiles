@@ -1,0 +1,31 @@
+[Unit]
+Description=EasyTier mesh for %i
+Wants=network-online.target
+After=network-online.target
+ConditionFileIsExecutable=/usr/local/libexec/dotfiles/easytier-core
+
+[Service]
+User=%i
+ExecStart=/usr/local/libexec/dotfiles-mesh-run
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=5s
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+MemoryMax=256M
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

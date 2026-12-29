@@ -1,0 +1,565 @@
+"""Offline EasyTier privilege boundary, Fetch handoff, and system service lifecycle."""
+
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import pwd
+import runpy
+import secrets
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from check_reconcile import ROOT, ReconcileEnv, _write_sudo_stub
+from app.runtime.reconcile import cli, system
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
+
+LAUNCHER = ROOT / "system/mesh/usr/local/libexec/dotfiles-mesh-run"
+loader = importlib.machinery.SourceFileLoader("mesh_run", str(LAUNCHER))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+assert spec is not None
+mesh = importlib.util.module_from_spec(spec)
+loader.exec_module(mesh)
+
+
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.home = self.root / "fixture"
+        self.manifest = self.home / mesh.MANIFEST
+        self.manifest.parent.mkdir(parents=True)
+        for directory in self.manifest.parents:
+            if directory == self.root:
+                break
+            directory.chmod(0o700)
+        self.config = self.home / ".config/dotfiles"
+        self.config.mkdir(parents=True)
+        self.selection = {"schema_version": 3, "target": "first", "host": "first", "kind": "host",
+                          "trust": "personal", "manage_system": True, "mesh": True, "bundles": ["mesh"]}
+        (self.config / "reconcile.json").write_text(json.dumps(self.selection))
+        self.secret = secrets.token_hex(32)
+        self.text = f'''schema_version = 1
+relay_peers = [
+    "tcp://relay.invalid:12345", # example
+    "udp://relay.invalid:12345",
+]
+[identity]
+network_name = "{secrets.token_hex(16)}"
+network_secret = "{self.secret}"
+[nodes.first]
+ipv4 = "192.0.2.1/24"
+ssh_port = 22
+[nodes.first.proxies]
+example = {{ cidr = "198.51.100.1/32", mapped = "203.0.113.1/32" }}
+[nodes.second]
+ipv4 = "192.0.2.2/24"
+'''
+        self.manifest.write_text(self.text)
+        self.manifest.chmod(0o600)
+
+    def read(self):
+        # Substitute a temporary filesystem root, not an exemption for writable /tmp.
+        real_open = os.open
+
+        def under_root(path, flags, **kwargs):
+            return real_open(self.root if path == "/" else path, flags, **kwargs)
+
+        with patch.object(mesh.os, "open", under_root):
+            return mesh.read_manifest(Path("/fixture"))
+
+    def test_manifest_directory_and_file_protection(self):
+        self.assertEqual(self.read(), tomllib.loads(self.text))
+        with patch.object(mesh, "tomllib", None):
+            self.assertEqual(self.read(), tomllib.loads(self.text))
+        for mode in (0o644, 0o400, 0o660, 0o4600):
+            self.manifest.chmod(mode)
+            with self.assertRaises(ValueError):
+                self.read()
+        self.manifest.chmod(0o600)
+        fstat = os.fstat
+
+        def different_owner(fd):
+            meta = fstat(fd)
+            if stat.S_ISREG(meta.st_mode):
+                return SimpleNamespace(st_uid=os.getuid() + 1, st_mode=meta.st_mode)
+            return meta
+
+        with patch.object(mesh.os, "fstat", different_owner), self.assertRaises(ValueError):
+            self.read()
+        ancestor = self.home / ".local/share"
+        ancestor.chmod(0o775)
+        with self.assertRaises(ValueError):
+            self.read()
+        ancestor.chmod(0o755)
+        for path in (ancestor, self.manifest):
+            real = path.rename(path.with_suffix(".real"))
+            path.symlink_to(real)
+            with self.assertRaises(OSError):
+                self.read()
+            path.unlink()
+            real.rename(path)
+
+    def test_fail_closed_on_invalid_fields_including_remote_nodes(self):
+        for original, replacement in (
+            ("schema_version = 1", "schema_version = 2"), ("schema_version = 1", "schema_version = true"),
+            ("relay_peers =", "unknown = 1\nrelay_peers ="), ("tcp://", "http://"),
+            ("relay.invalid", "user@relay.invalid"), (":12345", ":65536"), (":12345", ":0"),
+            (self.secret, "a" * 63), (self.secret, "x" * 64), ("network_name =", "extra = 1\nnetwork_name ="),
+            ("ssh_port = 22", "ssh_port = 0"), ("ssh_port = 22", "ssh_port = true"),
+            ("192.0.2.2/24", "192.0.2.2"), ("192.0.2.2/24", "0.0.0.0/0"), ("192.0.2.2/24", "::1/64"),
+            ("[nodes.second]", "[nodes.second]\nextra = 1"), ("cidr =", "extra = 1, cidr ="),
+            ("198.51.100.1/32", "198.51.100.1/24"), ("203.0.113.1/32", "0.0.0.0/0"),
+            ("schema_version = 1", "schema_version = 1\nschema_version = 1"),
+            ("[identity]", "[identity]\n[identity]"),
+        ):
+            for parse in (tomllib.loads, mesh.parse_subset):
+                with self.subTest(field=original if original != self.secret else "secret", parser=parse.__name__), self.assertRaises(ValueError):
+                    mesh.render(parse(self.text.replace(original, replacement)), "first")
+        manifest = self.read()
+        for field, value in (("network_name", "f" * 31), ("network_secret", 42)):
+            with patch.dict(manifest["identity"], {field: value}), self.assertRaises(ValueError):
+                mesh.render(manifest, "first")
+        with self.assertRaises(ValueError):
+            mesh.render(manifest, "absent")
+        self.assertNotIn("proxy_network", tomllib.loads(mesh.render(manifest, "second")))
+
+    def test_subset_inline_tables_are_closed(self):
+        for text in ('identity = { network_name = "value" }\n[identity]\nnetwork_secret = "other"',
+                     '[nodes.first]\nproxies = { example = "a" }\n[nodes.first.proxies]',
+                     'nodes = { first = "a" }\n[nodes.second]'):
+            for parse in (tomllib.loads, mesh.parse_subset):
+                with self.subTest(parser=parse.__name__, text=text), self.assertRaises(ValueError):
+                    parse(text)
+
+    def test_subset_rejects_non_toml_whitespace(self):
+        for text in ('schema_version\u00a0= 1', 'schema_version =\u00a01',
+                     'relay_peers = [\u00a0"one"]', 'relay_peers = ["one",\u00a0"two"]',
+                     'example = { cidr = "one",\u00a0mapped = "two" }'):
+            for parse in (tomllib.loads, mesh.parse_subset):
+                with self.subTest(parser=parse.__name__, text=text), self.assertRaises(ValueError):
+                    parse(text)
+
+    def test_fleet_route_boundaries(self):
+        manifest = self.read()
+        second = manifest["nodes"]["second"]
+        for prefix in (16, 30):
+            with patch.dict(second, ipv4=f"192.0.2.2/{prefix}"):
+                mesh.render(manifest, "first")
+        for address in ("192.0.2.2/1", "192.0.2.2/8", "192.0.2.2/15", "192.0.2.2/31", "192.0.2.2/32",
+                        "192.0.2.1/25", "203.0.113.2/24"):
+            with self.subTest(address=address), patch.dict(second, ipv4=address), self.assertRaises(ValueError):
+                mesh.render(manifest, "first")
+        for mapped in ("198.51.100.2/32", "203.0.113.1/32", "192.0.2.99/32"):
+            proxies = {"other": {"cidr": "198.51.100.2/32", "mapped": mapped}}
+            with self.subTest(mapped=mapped), patch.dict(second, proxies=proxies), self.assertRaises(ValueError):
+                mesh.render(manifest, "first")
+
+    def test_physical_routes_are_disjoint_across_the_fleet(self):
+        for same_node in (True, False):
+            for reverse in (True, False):
+                with self.subTest(same_node=same_node, reverse=reverse):
+                    manifest = self.read()
+                    nodes = manifest["nodes"]
+                    name = "first" if same_node else "second"
+                    proxies = nodes[name].setdefault("proxies", {})
+                    proxies["other"] = {"cidr": "203.0.113.1/32", "mapped": "203.0.113.2/32"}
+                    if reverse:
+                        if same_node:
+                            nodes[name]["proxies"] = dict(reversed(proxies.items()))
+                        else:
+                            manifest["nodes"] = dict(reversed(nodes.items()))
+                    with self.assertRaises(ValueError):
+                        mesh.render(manifest, "first")
+
+        # The physical address collides only with a subnet declared later.
+        manifest = self.read()
+        manifest["nodes"]["second"]["ipv4"] = "198.51.100.2/24"
+        with self.assertRaises(ValueError):
+            mesh.render(manifest, "first")
+
+    def test_context_host_inheritance(self):
+        context = self.config / "context.json"
+        spec = {"profile": "base", "trust": "personal", "extra_bundles": ["mesh"]}
+        parent = {"bundles": ["core"], "manageSystem": True}
+        data = {"host": "first", "hosts": {"first": spec}, "profiles": {"base": parent}}
+        context.write_text(json.dumps(data))
+        self.assertEqual(mesh.active_host(self.home), "first")
+        parent["manageSystem"] = False
+        spec["manageSystem"] = True
+        context.write_text(json.dumps(data))
+        self.assertEqual(mesh.active_host(self.home), "first")
+
+    def test_launcher_eligibility_and_restart_policy(self):
+        unit = (ROOT / "system/mesh" / system.MESH_TEMPLATE[1:]).read_text()
+        self.assertIn(f"ConditionFileIsExecutable={mesh.CORE}", unit.split("[Service]")[0])
+        self.assertIn("RestartPreventExitStatus=78", unit.split("[Service]")[1])
+        self.assertNotIn("CAP_NET_RAW", unit)
+        self.assertEqual(mesh.active_host(self.home), "first")
+        context = self.config / "context.json"
+        reconcile = self.config / "reconcile.json"
+        context.write_text(json.dumps({"host": "second", "hosts": {
+            "first": {"trust": "personal", "manageSystem": True, "bundles": ["mesh"]},
+        }}))
+        with self.assertRaises(ValueError):
+            mesh.active_host(self.home)
+
+        def launch(code):
+            with (
+                patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.home))),
+                patch.object(os, "execv") as execute,
+                patch.object(os, "open", side_effect=AssertionError("unexpected manifest access")),
+                patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                self.assertRaises(SystemExit) as stopped,
+            ):
+                runpy.run_path(str(LAUNCHER), run_name="__main__")
+            execute.assert_not_called()
+            self.assertEqual(stopped.exception.code, code)
+            self.assertEqual(bool(stderr.getvalue()), code == 78)
+            self.assertNotIn(self.secret, stderr.getvalue())
+
+        launch(78)
+        spec = {"profile": "base", "trust": "personal", "extra_bundles": ["mesh"]}
+        parent = {"bundles": ["core"], "manageSystem": True}
+        for changes in ({"trust": "shared"}, {"manageSystem": False}, {"manageSystem": 1},
+                        {"extra_bundles": []}, {"exclude_bundles": ["mesh"]},
+                        {"exclude_bundles": "mesh"}, {"profile": "missing"}):
+            with self.subTest(context_changes=changes):
+                context.write_text(json.dumps({"host": "first", "hosts": {"first": {**spec, **changes}},
+                                               "profiles": {"base": parent}}))
+                launch(78)
+        context.write_text('{"host":"first"}')
+        launch(78)
+        context.unlink()
+        for changes in ({"mesh": False, "bundles": []}, {"trust": "shared"}, {"trust": "public"},
+                        {"manage_system": False}, {"kind": "profile", "host": "", "profile": "base",
+                                                   "target": "base", "trust": "public", "mesh": False, "bundles": []}):
+            with self.subTest(changes=changes):
+                reconcile.write_text(json.dumps({**self.selection, **changes}))
+                launch(0)
+        for changes in ({"schema_version": 2}, {"schema_version": 3.0}, {"kind": "other"}, {"trust": "unknown"},
+                        {"host": "second"}, {"host": " ", "target": " "}, {"kind": "profile", "profile": "first"},
+                        {"kind": "profile", "host": "", "profile": "base"},
+                        {"mesh": False}, {"bundles": []}, {"bundles": "mesh"}, {"bundles": ["mesh", ""]},
+                        {"bundles": ["mesh", 1]}, {"mesh": 1}, {"manage_system": 1}):
+            with self.subTest(changes=changes):
+                reconcile.write_text(json.dumps({**self.selection, **changes}))
+                launch(78)
+        for field in self.selection:
+            with self.subTest(missing=field):
+                reconcile.write_text(json.dumps({k: v for k, v in self.selection.items() if k != field}))
+                launch(78)
+        reconcile.write_text(self.secret)
+        launch(78)
+        reconcile.unlink()
+        launch(78)
+
+    def test_intent_host_resolution_and_exec_boundary(self):
+        intent = self.home / ".local/state/dotfiles/mesh/enabled"
+        intent.parent.mkdir(parents=True)
+        spec = {"trust": "personal", "manageSystem": True, "bundles": ["mesh"]}
+        (self.config / "context.json").write_text(json.dumps({"host": "first", "hosts": {"first": spec}}))
+        manifest = self.read()
+        with (
+            patch.object(mesh.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.home))),
+            patch.object(mesh, "read_manifest", return_value=manifest) as read,
+            patch.object(mesh.os, "execv") as execute,
+        ):
+            for value in ("0", " off\n", "false"):
+                intent.write_text(value)
+                with self.assertRaises(SystemExit) as stopped:
+                    mesh.main()
+                self.assertEqual(stopped.exception.code, 0)
+            read.assert_not_called()
+            intent.unlink()
+            fake = self.root / "binary"
+            fake.write_text("test")
+            fake.chmod(0o755)
+            link = self.root / "link"
+            link.symlink_to(fake)
+            with patch.object(mesh, "CORE", link), self.assertRaises(ValueError):
+                mesh.main()
+            with patch.object(Path, "lstat", return_value=SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=1)), self.assertRaises(ValueError):
+                mesh.main()
+            execute.assert_not_called()
+            trusted = SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=0)
+
+            captured = []
+
+            def capture(_binary, argv):
+                path = Path(argv[2])
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+                captured.append(path.read_text())
+
+            execute.side_effect = capture
+            with patch.object(Path, "lstat", return_value=trusted), patch.object(os, "access", return_value=True):
+                mesh.main()
+            read.assert_called_with(self.home)
+            execute.assert_called_once()
+            binary, argv = execute.call_args.args
+            self.assertEqual(binary, system.MESH_CORE)
+            self.assertEqual(argv, [binary, "-c", argv[2], "-r", "127.0.0.1:23004", "--rpc-portal-whitelist", "127.0.0.1/32"])
+            self.assertFalse(any(self.secret in value for value in [*argv, *os.environ.values()]))
+            self.assertFalse(Path(argv[2]).exists())
+            (raw,) = captured
+            self.assertNotIn("rpc_portal", raw)
+            parsed = tomllib.loads(raw)
+            self.assertEqual(parsed["hostname"], "first")
+            self.assertEqual(parsed["network_identity"], manifest["identity"])
+            self.assertEqual([p["uri"] for p in parsed["peer"]], manifest["relay_peers"])
+            self.assertEqual(parsed["listeners"], ["udp://0.0.0.0:0", "tcp://0.0.0.0:0"])
+            self.assertEqual(parsed["proxy_network"], [{"cidr": "198.51.100.1/32", "mapped_cidr": "203.0.113.1/32", "allow": ["tcp", "udp"]}])
+            self.assertEqual(parsed["flags"], {"dev_name": "mesh0", "encryption_algorithm": "aes-gcm", "private_mode": True,
+                                               "latency_first": True, "enable_kcp_proxy": False, "enable_quic_proxy": False, "no_tun": False})
+
+
+class SystemTests(unittest.TestCase):
+    def test_fetch_without_tools_merges_all_routes(self):
+        ctx = cli._make_context({}, {}, "fetch")
+        with patch.dict(cli.FETCH_ROUTES, {"other": (("skills", None),)}):
+            self.assertIn(("skills", None), cli._plan_domains(ctx, None))
+            ctx.tools = ("alma-server",)
+            self.assertNotIn(("skills", None), cli._plan_domains(ctx, None))
+
+    def test_bundle_only_public_and_private_host(self):
+        with ReconcileEnv() as env:
+            private = env.home / "private"
+            marker = private / "hosts/mesh/etc/marker"
+            marker.parent.mkdir(parents=True)
+            marker.touch()
+            files = system._collect_desired_system_files(ROOT, "mesh", "host", [], private)
+            self.assertEqual(list(files), ["/etc/marker"])
+            self.assertEqual(files["/etc/marker"][0], marker)
+
+    def test_managed_destinations_require_regular_root_owned_files(self):
+        with ReconcileEnv() as env:
+            dst = env.home / "rule"
+            dst.write_text("rule")
+            dst.chmod(0o644)
+            link = env.home / "link"
+            link.symlink_to(dst)
+            self.assertFalse(system._managed_file(link, 0o644, str(env.home)))
+            self.assertTrue(system._managed_file(dst, 0o644, str(env.home)))
+            for uid, gid in ((0, 0), (0, 1), (1, 0)):
+                meta = SimpleNamespace(st_mode=stat.S_IFREG | 0o644, st_uid=uid, st_gid=gid)
+                with patch.object(Path, "lstat", return_value=meta):
+                    self.assertEqual(system._managed_file(dst, 0o644, ""), uid == gid == 0)
+
+    def test_fetch_install_pending_upgrade_and_ordered_prune(self):
+        with ReconcileEnv() as env:
+            root, log, manifest = env.home / "root", env.home / "log", env.home / "manifest"
+            _write_sudo_stub(env.stubs, root, log=log)
+            env.stub_cmd("systemctl", r'''
+case "$1" in
+  list-units|list-unit-files)
+    # Filtered listings return 1 when the last matching instance disappears.
+    case "$*" in
+      *--state*|*'@*'*)
+        if [ "$1" = list-units ]; then
+          [ ! -e "$HOME/stopped" ] || exit 1
+        elif [ -e "$HOME/disabled" ] && [ -e "$HOME/runtime-disabled" ]; then
+          exit 1
+        fi ;;
+      *) [ "$*" = "$1 --no-legend --no-pager --plain --full" ] || exit 2 ;;
+    esac
+    [ ! -e "$HOME/$1-failure" ] || exit 1
+    if [ "$1" = list-units ]; then
+      echo 'other@running.service loaded active running'
+      echo 'dotfiles-mesh@inactive.service loaded inactive dead'
+      [ -e "$HOME/stopped" ] || echo 'dotfiles-mesh@running.service loaded active running'
+    else
+      echo 'dotfiles-mesh@.service indirect enabled'
+      echo 'dotfiles-mesh@unselected.service disabled enabled'
+      echo 'other@boot.service enabled'
+      [ -e "$HOME/disabled" ] || echo 'dotfiles-mesh@boot.service enabled disabled'
+      [ -e "$HOME/runtime-disabled" ] || echo 'dotfiles-mesh@temporary.service enabled-runtime disabled'
+    fi ;;
+  is-enabled)
+    [ "$#" = 2 ] || exit 2
+    if [ -e "$HOME/runtime-only" ]; then echo enabled-runtime; else echo enabled; fi ;;
+  enable)
+    [ -e "$HOME/enable-failure" ] || rm -f "$HOME/runtime-only" ;;
+  stop)
+    [ ! -e "$HOME/stop-failure" ] || exit 1
+    case "$2" in
+      *@running.service) touch "$HOME/stopped" ;;
+      *@boot.service|*@linked.service|*@temporary.service) ;;
+      *) exit 2 ;;
+    esac ;;
+  show)
+    echo "verify $*" >> "$HOME/log"
+    [ ! -e "$HOME/show-failure" ] || exit 1
+    if [ -e "$HOME/still-active" ]; then
+      echo ActiveState=active
+    elif [ "$6" = dotfiles-mesh@boot.service ] && [ ! -e "$HOME/reset" ]; then
+      echo ActiveState=failed
+    else
+      echo ActiveState=inactive
+    fi
+    if [ -e "$HOME/still-running" ] || { [ -e "$HOME/live-after-reset" ] && [ -e "$HOME/reset" ]; }; then
+      echo MainPID=42
+    else
+      echo MainPID=0
+    fi ;;
+  reset-failed)
+    [ "$#" = 2 ] && [ "$2" = dotfiles-mesh@boot.service ] || exit 2
+    [ ! -e "$HOME/reset-failure" ] || exit 1
+    [ -e "$HOME/still-failed" ] || touch "$HOME/reset" ;;
+  disable)
+    [ ! -e "$HOME/disable-failure" ] || exit 1
+    case "$2" in
+      --runtime)
+        [ ! -e "$HOME/runtime-failure" ] || exit 1
+        case "$3" in
+          *@linked.service) rm "$HOME/root/run/systemd/system/multi-user.target.requires/$3" ;;
+          *@temporary.service) touch "$HOME/runtime-disabled" ;;
+          *) exit 2 ;;
+        esac ;;
+      *@linked.service) rm "$HOME/root/etc/systemd/system/multi-user.target.wants/$2" ;;
+      *@boot.service) [ -e "$HOME/still-enabled" ] || touch "$HOME/disabled" ;;
+      *) exit 2 ;;
+    esac ;;
+  is-active) exit 1 ;;
+  daemon-reload) ;;
+  *) exit 2 ;;
+esac
+''')
+            policy = tomllib.loads((ROOT / ".chezmoidata/system.toml").read_text())["system_policy"]
+            cfg = {"source_dir": str(ROOT), "trust": "personal", "manage_system": True, "bundles": ["mesh"],
+                   "system_policy": {**policy, "superseded_files": [], "manifest_path": str(manifest), "test_root_prefix": str(root)}}
+            env.write_cfg(cfg)
+            args = ["--domain", "system"]
+            unit = root / system.MESH_TEMPLATE[1:]
+            rule = root / "usr/share/polkit-1/rules.d/60-dotfiles-mesh.rules"
+            installed = root / system.MESH_CORE[1:]
+            for _ in range(2):
+                result = env.run_json(args)[1]["domains"]["system"]
+                self.assertEqual(result["status"], "deferred")
+                self.assertEqual(result["reason"], "mesh_binary_pending")
+                self.assertEqual(result["retry_hint"], "Run dotfiles sync after fetch completes")
+            self.assertTrue(unit.is_file() and rule.is_file())
+            self.assertIn("install -D -T ", log.read_text())
+            self.assertIn(f"systemctl enable dotfiles-mesh@{pwd.getpwuid(os.getuid()).pw_name}.service", log.read_text())
+            self.assertNotIn(system.MESH_CORE, manifest.read_text())
+            (env.home / "runtime-only").touch()
+            (env.home / "enable-failure").touch()
+            log.write_text("")
+            failed = env.run_json(args, check=False)[1]["domains"]["system"]
+            self.assertEqual(failed["status"], "error")
+            self.assertIn("persistent enablement", str(failed["issues"]))
+            (env.home / "enable-failure").unlink()
+            env.run(args)
+            self.assertFalse((env.home / "runtime-only").exists())
+            self.assertEqual(log.read_text().count("systemctl enable "), 2)
+            current = env.home / ".local/opt/dotfiles/easytier/current"
+            release = current.parent / "release"
+            release.mkdir(parents=True)
+            current.symlink_to(release)
+            core = current / "easytier-core"
+            core.symlink_to("/bin/true")
+            self.assertEqual(env.run(args, check=False).returncode, 1)
+            core.unlink()
+            core.write_bytes(b"payload")
+            self.assertEqual(env.run(args, check=False).returncode, 1)
+            core.chmod(0o755)
+            for version in (b"payload", b"upgrade"):
+                core.write_bytes(version)
+                env.run(args)
+                self.assertEqual(installed.read_bytes(), version)
+                self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
+                self.assertIn(system.MESH_CORE, manifest.read_text())
+            self.assertNotIn("restart", log.read_text())
+            operations = log.read_text()
+            self.assertIn("mktemp /usr/local/libexec/dotfiles/.easytier-core.tmp.", operations)
+            self.assertIn("install -o root -g root -m 0755 -T /proc/", operations)
+            self.assertIn("mv -fT /usr/local/libexec/dotfiles/.easytier-core.tmp.", operations)
+            before = installed.stat().st_ino
+            core.write_bytes(b"next")
+            count = env.home / "moves"
+            count.write_text("0")
+            _write_sudo_stub(env.stubs, root, log=log, mv_count=count, fail_mv_n=1)
+            self.assertEqual(env.run(args, check=False).returncode, 1)
+            self.assertEqual(installed.read_bytes(), b"upgrade")
+            self.assertEqual(installed.stat().st_ino, before)
+            self.assertEqual(list(installed.parent.glob(".easytier-core.tmp.*")), [])
+            env.run(args)
+            self.assertNotEqual(installed.stat().st_ino, before)
+            self.assertEqual(installed.read_bytes(), b"next")
+            core.unlink()
+            self.assertEqual(env.run_json(args)[1]["domains"]["system"]["reason"], "mesh_binary_pending")
+            self.assertTrue(installed.exists())
+            env.write_cfg({**cfg, "bundles": []})
+            links = (unit.parent / "multi-user.target.wants/dotfiles-mesh@linked.service",
+                     root / "run/systemd/system/multi-user.target.requires/dotfiles-mesh@linked.service")
+            masks = [root / scope / "systemd/system/dotfiles-mesh@masked.service" for scope in ("etc", "run")]
+            masks.extend(link.with_name("dotfiles-mesh@masked.service") for link in links)
+            for mask in masks:
+                mask.parent.mkdir(parents=True, exist_ok=True)
+                mask.symlink_to("/dev/null")
+            exit_failures = ("stop-failure", "show-failure", "still-active", "still-running",
+                             "reset-failure", "still-failed", "live-after-reset")
+            for failure in ("list-units-failure", "list-unit-files-failure", *exit_failures,
+                            "disable-failure", "runtime-failure", "still-enabled", None):
+                for marker in ("stopped", "disabled", "runtime-disabled", "reset"):
+                    (env.home / marker).unlink(missing_ok=True)
+                for link in links:
+                    link.parent.mkdir(parents=True, exist_ok=True)
+                    if not link.is_symlink():
+                        link.symlink_to(unit)
+                log.write_text("")
+                if failure:
+                    (env.home / failure).touch()
+                    self.assertEqual(env.run(args, check=False).returncode, 1)
+                    self.assertTrue(unit.exists() and rule.exists() and installed.exists())
+                    self.assertIn(system.MESH_TEMPLATE, manifest.read_text())
+                    self.assertNotIn("rm -f", log.read_text())
+                    if failure in exit_failures:
+                        self.assertNotIn("systemctl disable", log.read_text())
+                    if failure in ("still-active", "still-running"):
+                        self.assertNotIn("reset-failed", log.read_text())
+                    if failure in ("reset-failure", "still-failed", "live-after-reset"):
+                        self.assertEqual(log.read_text().count("systemctl reset-failed dotfiles-mesh@boot.service"), 1)
+                    (env.home / failure).unlink()
+                else:
+                    env.run(args)
+            operations = log.read_text()
+            self.assertFalse(any(link.is_symlink() for link in links))
+            self.assertTrue(all(mask.readlink() == Path("/dev/null") for mask in masks))
+            self.assertNotIn("@masked.service", operations)
+            self.assertEqual(operations.count("reset-failed"), 1)
+            boot = "dotfiles-mesh@boot.service"
+            verify_boot = f"verify show -p ActiveState -p MainPID {boot}"
+            reset = operations.index(f"systemctl reset-failed {boot}")
+            self.assertLess(operations.index(verify_boot), reset)
+            self.assertLess(operations.index(verify_boot, reset), operations.index(f"systemctl disable {boot}"))
+            for command in ("list-units", "list-unit-files"):
+                filtered = ["--state=enabled", "dotfiles-mesh@*.service"]
+                result = system.run_cmd([str(env.stubs / "systemctl"), command, *filtered], env=env.env())
+                self.assertEqual(result.returncode, 1)
+            for instance, scopes in (("boot", ("",)), ("linked", ("", "--runtime ")),
+                                     ("temporary", ("--runtime ",)), ("running", ())):
+                name = f"dotfiles-mesh@{instance}.service"
+                stop = operations.index(f"systemctl stop {name}")
+                verify = operations.index(f"verify show -p ActiveState -p MainPID {name}")
+                self.assertLess(stop, verify)
+                self.assertLess(verify, operations.index("rm -f"))
+                for scope in scopes:
+                    disable = operations.index(f"systemctl disable {scope}{name}")
+                    self.assertLess(verify, disable)
+                    self.assertLess(disable, operations.index("rm -f"))
+            self.assertNotIn("disable --now", operations)
+            self.assertLess(operations.index(f"rm -f {system.MESH_TEMPLATE}"), operations.index("daemon-reload"))
+            self.assertFalse(unit.exists() or rule.exists() or installed.exists())
+            self.assertNotIn(system.MESH_CORE, manifest.read_text())

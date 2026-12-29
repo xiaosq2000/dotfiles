@@ -172,6 +172,8 @@ verify live migrations or access to the private repository.
 ## Planned features
 
 - **[Remote visual workflow](designs/remote-visual-workflow.md)** *(Draft design)*: zero-VPN, multi-device visual companion layer for research figures/media (`cloudflared` + Cloudflare Access + `FileBrowser Quantum`) and a standalone Rust micro-tool for live LaTeX SyncTeX + `pdfpc` Beamer video presentations, aligned with M7 capability bundles.
+- **[Self-hosted EasyTier relay mesh](designs/easytier-relay-mesh.md)** *(Approved design)*: always-on, zero-secret blind public relay + EasyTier L3 overlay mesh (`100.64.10.0/24` personal peers + `100.64.11.0/24` mapped `/32` cluster proxies, single encrypted `manifest.toml` SSOT under `personal/`, orthogonal `mesh` bundle, root-owned `easytier-core` + polkit-scoped `CAP_NET_ADMIN` system service, `/run/dbus` + Landlock `23004` isolation) retiring the WireGuard mesh (`wg0` + hub) while keeping Campus SSL VPN, Alma relay, and reverse tunnels intact as independent rescue paths.
+- **Disposable public edge / VPS baseline** *(Recorded for future milestone)*: zero-secret public Ubuntu server profile/bundle (`trust = "public"`, `manageSystem = true`, no `dotfiles-private` or Age keys) plus a standardized onboarding/retirement checklist for disposable relay and anti-censorship proxy VPS nodes—declaratively provisioning key-only `sshd`, default-deny firewall (`ufw`), `fail2ban`, `fq` + `BBR` sysctls, and `journald` disk budgets in one command so public VPS nodes can be rotated across cloud providers in minutes.
 
 ## Review table for independence
 

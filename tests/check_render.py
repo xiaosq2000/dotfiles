@@ -143,8 +143,10 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
                 ".local/share/dotfiles/wg", ".local/share/dotfiles/alma",
                 ".config/dotfiles/alma", ".local/state/dotfiles/overlay"} <= set(policy["secrets"]["masked_dirs"])
         assert ".config/chezmoi/key.txt" in policy["secrets"]["masked_files"]
-        assert 23001 in policy["jail"]["blocked_tcp_ports"]
+        assert {23001, 23004} <= set(policy["jail"]["blocked_tcp_ports"])
+        assert "/run/dbus" in policy["jail"]["hide_system_dirs"]
         rec_cfg = json.loads(entries[".config/dotfiles/reconcile.json"]["contents"])
+        assert not rec_cfg["mesh"] and "easytier" not in rec_cfg["selection"]["downloads"]
         assert not rec_cfg["alma_always_on"] and not fleet["wireguard"]
         assert not entries.get(".config/dotfiles/mosh-pixi-hosts", {}).get("contents", "").strip()
         assert rec_cfg["digests"]["vpns_config"] == hashlib.sha256((ROOT / ".chezmoidata/vpns.toml").read_bytes()).hexdigest()
@@ -451,6 +453,37 @@ cacheDir = "/other"
             env=environment, capture_output=True, text=True,
         )
         assert bad_tpl.returncode != 0, (bad_override, bad_tpl.stdout)
+
+    mesh_spec = {"profile": "minimal", "extra_bundles": ["mesh"], "trust": "personal", "manageSystem": True}
+    mesh_override = {"host": "box", "profile": "", "hosts": {"box": mesh_spec}}
+    mesh_rec = json.loads(subprocess.check_output(
+        command + ["--override-data", json.dumps(mesh_override), "execute-template", "-f",
+                   str(ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl")],
+        env=environment, text=True,
+    ))
+    assert mesh_rec["mesh"] and "easytier" in mesh_rec["selection"]["downloads"]
+    assert mesh_rec["upgrade_catalog"]["groups"]["mesh"]["members"] == ["fetch:easytier"]
+    assert mesh_rec["digests"]["system_tree"]
+    collision = {"host": "mesh", "profile": "", "hosts": {"mesh": {"bundles": [], "manageSystem": True}}}
+    no_mesh = json.loads(subprocess.check_output(
+        command + ["--override-data", json.dumps(collision), "execute-template", "-f",
+                   str(ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl")],
+        env=environment, text=True,
+    ))
+    assert not no_mesh["mesh"] and not no_mesh["digests"]["system_tree"]
+    for override in (
+        {"profile": "bad", "host": "", "profiles": {"bad": {"bundles": ["mesh"]}}},
+        {**mesh_override, "profiles": {"minimal": {"bundles": ["mesh"]}}},
+        {**mesh_override, "local": {"exclude_downloads": ["easytier"]}},
+        *({**mesh_override, "hosts": {"box": {**mesh_spec, **patch}}} for patch in (
+            {"trust": "shared"}, {"manageSystem": False}, {"mesh": False}, {"exclude_downloads": ["easytier"]},
+        )),
+    ):
+        invalid = subprocess.run(
+            command + ["--override-data", json.dumps(override), "execute-template", '{{ includeTemplate "software-selection" . }}'],
+            env=environment, capture_output=True, text=True,
+        )
+        assert invalid.returncode != 0 and "mesh" in invalid.stderr, (override, invalid)
 
     # P2-6: hardware_providers preserves bundle declaration order (not alphabetical sort).
     hw_override = {
