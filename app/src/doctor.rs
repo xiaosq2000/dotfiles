@@ -1,4 +1,5 @@
 use crate::overlay::{self, State};
+use crate::mesh::CORE as MESH_CORE;
 use crate::model::{Trust,
     AgentEntry, AgentsCheck, ChezmoiCheck, ChezmoiData, DEFAULT_SYSTEM_MANIFEST_PATH,
     DoctorChecks, DoctorReport, FetchItemStatus, FullSnapshot, LooseKey, PolicyFile,
@@ -126,7 +127,8 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
         }
     };
     let wg_perm_issues = crate::wg::check_wg_secret_permissions(home, in_jail);
-    let bad_wg_mode = !wg_perm_issues.is_empty();
+    let mesh_perm_issues = crate::mesh::check_mesh_secret_permissions(home, in_jail);
+    let bad_network_mode = !wg_perm_issues.is_empty() || !mesh_perm_issues.is_empty();
     let before = issues.len();
     if let Err(err) = overlay::state() {
         issues.push(format!("{err:#}"));
@@ -157,6 +159,7 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
     }
     let bad_secrets = issues.len() != before;
     issues.extend(wg_perm_issues);
+    issues.extend(mesh_perm_issues);
     if !loose_keys.is_empty() {
         issues.push(format!(
             "{} ssh private key(s) readable by group/other",
@@ -176,7 +179,7 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
         }
     }
 
-    let status = if !loose_keys.is_empty() || bad_secrets || bad_wg_mode || bad_policy {
+    let status = if !loose_keys.is_empty() || bad_secrets || bad_network_mode || bad_policy {
         "error"
     } else if !issues.is_empty() {
         "warn"
@@ -1082,6 +1085,18 @@ pub fn check_reconcile(
     check_reconcile_with_xdg(home, &xdg_state_home(home), &xdg_data_home(home), bundles, data)
 }
 
+fn mesh_stale_issue((pid, exe): (u32, Option<PathBuf>)) -> Option<String> {
+    // An unreadable /proc entry is not evidence of a replaced executable.
+    let exe = exe?;
+    (exe.as_os_str().as_encoded_bytes().ends_with(b" (deleted)") || exe != Path::new(MESH_CORE))
+        .then(|| format!("mesh process {pid} is running a stale binary; run `dotfiles network mesh restart`"))
+}
+
+fn check_mesh_running_stale() -> Option<String> {
+    let unit = crate::mesh::unit_name()?;
+    mesh_stale_issue(crate::platform::active_system_main_process(&unit)?)
+}
+
 pub fn check_reconcile_with_xdg(
     home: &Path,
     xdg_state: &Path,
@@ -1171,6 +1186,14 @@ pub fn check_reconcile_with_xdg(
         issues.push(msg);
     }
 
+    let mut mesh_running_stale = false;
+    if bundles.iter().any(|bundle| bundle == "mesh") && !crate::infra::in_agent_jail()
+        && let Some(msg) = check_mesh_running_stale()
+    {
+        mesh_running_stale = true;
+        issues.push(msg);
+    }
+
     // Physical audit 3: generalized ~/.local/opt/dotfiles/bin/* shadowing selected mise tools.
     let mut selected_mise_bins = BTreeSet::new();
     if let Some(d) = data {
@@ -1213,6 +1236,7 @@ pub fn check_reconcile_with_xdg(
         deferred_domains,
         error_domains,
         alma_running_stale,
+        mesh_running_stale,
         zotero_skill_stale,
         shadowed_mise_bins,
         domains,
@@ -1227,7 +1251,6 @@ fn resolve_system_target(root_prefix: Option<&Path>, dst: &str) -> PathBuf {
     }
 }
 
-const MESH_CORE: &str = "/usr/local/libexec/dotfiles/easytier-core";
 const MESH_TEMPLATE: &str = "/etc/systemd/system/dotfiles-mesh@.service";
 
 fn managed_file(path: &Path, mode: u32, root_prefix: Option<&Path>) -> Option<fs::Metadata> {
@@ -1304,16 +1327,13 @@ fn check_system_with_probe(
     let mut pending_enables = Vec::new();
     if chezmoi.bundles.iter().any(|b| b == "mesh") {
         if merged.contains_key(MESH_TEMPLATE) {
-            // Match getpwuid(getuid()), not a potentially overridden USER.
-            let (rc, user, _) = probe("id", &["-run"]);
-            if rc != 0 || user.is_empty() {
-                pending_enables.push("dotfiles-mesh@<user>.service".to_string());
-            } else {
-                let unit = format!("dotfiles-mesh@{user}.service");
+            if let Some(unit) = crate::mesh::unit_name() {
                 let (rc, state, _) = probe("systemctl", &["is-enabled", &unit]);
                 if rc != 0 || state.trim() != "enabled" {
                     pending_enables.push(unit);
                 }
+            } else {
+                pending_enables.push("dotfiles-mesh@<user>.service".to_string());
             }
         }
         let home = root_prefix.map_or_else(home_dir, |root| root.join("home"));
@@ -1650,6 +1670,7 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
             agents,
             system,
             wg: None,
+            mesh: None,
             herdr: None,
         },
     };
@@ -1928,6 +1949,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         }
     });
 
+    let mesh = crate::mesh::evaluate_mesh_doctor(&home, bundles.iter().any(|b| b == "mesh"));
     let herdr_check = crate::herdr::evaluate_herdr_doctor(&herdr_rep);
 
     let mut statuses = vec![
@@ -1939,6 +1961,9 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         agents.status.as_str(),
         system.status.as_str(),
     ];
+    if let Some(check) = &mesh {
+        statuses.push(check.status.as_str());
+    }
     if let Some(wg_check) = &wg {
         statuses.push(wg_check.status.as_str());
     }
@@ -1965,6 +1990,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
             agents,
             system,
             wg,
+            mesh,
             herdr: herdr_check,
         },
     };
@@ -2022,6 +2048,7 @@ pub fn warning_footer_hint(checks: &DoctorChecks) -> String {
             .issues
             .iter()
             .any(|i| i.contains("dotfiles sync"))
+        || checks.mesh.as_ref().is_some_and(|m| m.issues.iter().any(|i| i.contains("dotfiles sync")))
         || checks
             .wg
             .as_ref()
@@ -2033,6 +2060,9 @@ pub fn warning_footer_hint(checks: &DoctorChecks) -> String {
 
     if sync_fixable {
         return "run `dotfiles sync`".to_string();
+    }
+    if checks.reconcile.mesh_running_stale {
+        return "run `dotfiles network mesh restart`".to_string();
     }
     if has_upgrade_pending && checks.reconcile.status != "warn" {
         return "run `dotfiles upgrade --recover`".to_string();
@@ -2266,6 +2296,9 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
         if rec.alma_running_stale {
             parts.push(u.yellow("alma stale"));
         }
+        if rec.mesh_running_stale {
+            parts.push(u.yellow("mesh stale"));
+        }
         if rec.zotero_skill_stale {
             parts.push(u.yellow("zotero-cli skill stale"));
         }
@@ -2434,6 +2467,18 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
     }
 
     // wireguard
+    if let Some(mesh) = &report.checks.mesh {
+        let parts = [
+            mesh.state.clone(), format!("intent {}", mesh.intent),
+            format!("mesh0 {}", if mesh.interface { "present" } else { "absent" }),
+            format!("SSH {}", if mesh.ssh { "mesh" } else { "fallback" }),
+            format!("{} peers", mesh.peers),
+        ];
+        u.print_status_row(&mesh.status, "mesh", &parts.join(&sep));
+        for issue in &mesh.issues {
+            u.print_detail(&mesh.status, issue);
+        }
+    }
     if let Some(wg) = &report.checks.wg {
         let mut wg_parts = vec![match wg.state.as_str() {
             "on" => u.green("on"),
@@ -2509,6 +2554,9 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
             ag.status.as_str(),
             sys.status.as_str(),
         ];
+        if let Some(mesh) = &report.checks.mesh {
+            statuses.push(mesh.status.as_str());
+        }
         if let Some(wg) = &report.checks.wg {
             statuses.push(wg.status.as_str());
         }
@@ -2637,8 +2685,25 @@ mod tests {
                 issues: vec![],
             },
             wg: None,
+            mesh: None,
             herdr: None,
         }
+    }
+
+    #[test]
+    fn mesh_system_main_pid_staleness_needs_explicit_restart() {
+        let core = super::MESH_CORE;
+        assert!(super::mesh_stale_issue((42, None)).is_none());
+        assert!(super::mesh_stale_issue((42, Some(core.into()))).is_none());
+        for exe in [format!("{core} (deleted)"), "/opt/example/old-core".to_string()] {
+            let issue = super::mesh_stale_issue((42, Some(exe.into()))).unwrap();
+            assert!(issue.contains("dotfiles network mesh restart"));
+        }
+        let mut checks = clean_checks();
+        assert!(serde_json::to_value(&checks).unwrap().get("mesh").is_none());
+        checks.reconcile.mesh_running_stale = true;
+        checks.reconcile.status = "warn".into();
+        assert_eq!(warning_footer_hint(&checks), "run `dotfiles network mesh restart`");
     }
 
     #[test]
@@ -3403,12 +3468,10 @@ mod tests {
         let paths = [super::MESH_TEMPLATE.to_string(), super::MESH_CORE.to_string()];
         fs::write(&manifest, super::format_expected_manifest_with_digests(&paths, None, None, false)).unwrap();
         fs::set_permissions(&manifest, fs::Permissions::from_mode(0o644)).unwrap();
-        let instance = "dotfiles-mesh@fixture.service";
+        let unit_name = crate::mesh::unit_name().unwrap();
+        let instance = unit_name.as_str();
         let check = |rc, state: &str| {
             super::check_system_with_probe(&chezmoi, Some(&data), Some(&base), false, |cmd, args| {
-                if cmd == "id" {
-                    return (0, "fixture".into(), String::new());
-                }
                 assert_eq!(cmd, "systemctl");
                 assert_eq!(args, ["is-enabled", instance]);
                 (rc, state.into(), String::new())

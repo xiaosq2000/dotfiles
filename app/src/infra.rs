@@ -36,10 +36,10 @@ fn nss_lookup<T>(mut lookup: impl FnMut(&mut [u8]) -> Result<T, i32>) -> Option<
     }
 }
 
-fn is_sole_member_private_group(uid: u32, gid: u32) -> bool {
+pub(crate) fn passwd_entry(uid: u32) -> Option<(Vec<u8>, u32)> {
     // SAFETY: The result and scratch space are live for the lookup. Copy the
     // NUL-terminated name before the scratch buffer is released.
-    let user = nss_lookup(|buf| unsafe {
+    nss_lookup(|buf| unsafe {
         let mut pw = std::mem::MaybeUninit::uninit();
         let mut result = std::ptr::null_mut();
         let rc = libc::getpwuid_r(
@@ -56,8 +56,11 @@ fn is_sole_member_private_group(uid: u32, gid: u32) -> bool {
             CStr::from_ptr((*result).pw_name).to_bytes().to_vec(),
             (*result).pw_gid,
         ))
-    });
-    let Some((name, primary_gid)) = user else {
+    })
+}
+
+fn is_sole_member_private_group(uid: u32, gid: u32) -> bool {
+    let Some((name, primary_gid)) = passwd_entry(uid) else {
         return false;
     };
     // SAFETY: On success gr_mem is a NULL-terminated array of C strings.

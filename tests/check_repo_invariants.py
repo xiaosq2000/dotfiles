@@ -929,13 +929,16 @@ def check_public_repo_independence(tracked: list[tuple[str, str]]) -> None:
 
 def check_rust_module_boundaries() -> None:
     """Prevent circular or personal-module imports between Rust domains."""
+    mesh = (APP_SRC / "mesh.rs").read_text(encoding="utf-8")
+    if "crate::vpn" in mesh:
+        fail("app/src/mesh.rs must not import crate::vpn")
     wg = (APP_SRC / "wg.rs").read_text(encoding="utf-8")
     if "crate::vpn" in wg:
         fail("app/src/wg.rs must use the underlay interface, not crate::vpn")
 
     for path in [
         *(APP_SRC / "upgrade").rglob("*.rs"),
-        *(APP_SRC / f"{name}.rs" for name in ("vpn", "wg", "alma", "herdr", "network", "host", "hardware_providers", "infra", "overlay")),
+        *(APP_SRC / f"{name}.rs" for name in ("vpn", "wg", "mesh", "alma", "herdr", "network", "host", "hardware_providers", "infra", "overlay")),
     ]:
         rel = path.relative_to(ROOT).as_posix()
         if "crate::doctor" in path.read_text(encoding="utf-8"):

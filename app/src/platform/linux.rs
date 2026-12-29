@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const SYSTEMCTL_QUERY_TIMEOUT: Duration = Duration::from_millis(1200);
@@ -50,6 +50,23 @@ fn format_uptime(secs: f64) -> String {
     } else {
         format!("{mins}m")
     }
+}
+
+/// System manager, not the per-user service manager.
+pub(crate) fn active_system_main_process(unit: &str) -> Option<(u32, Option<PathBuf>)> {
+    if !unit_is_active(unit, false).0 {
+        return None;
+    }
+    let (0, out, _) = run_capture_timeout(
+        "systemctl",
+        &["show", "-p", "MainPID", "--value", unit],
+        SYSTEMCTL_QUERY_TIMEOUT,
+    )?
+    else {
+        return None;
+    };
+    let pid = out.trim().parse::<u32>().ok().filter(|pid| *pid > 0)?;
+    Some((pid, fs::read_link(format!("/proc/{pid}/exe")).ok()))
 }
 
 pub(crate) fn unit_is_active(unit: &str, user: bool) -> (bool, String) {

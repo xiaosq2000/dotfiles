@@ -326,6 +326,40 @@ ipv4 = "192.0.2.2/24"
 
 
 class SystemTests(unittest.TestCase):
+    def test_mesh_dropin_refresh_and_deselection_without_user_bus(self):
+        self.assertNotIn("easytier", cli.FETCH_ROUTES)
+        with ReconcileEnv() as env:
+            env.write_cfg({"trust": "personal", "manage_system": True, "bundles": ["mesh"]})
+            log = env.home / "calls"
+            env.stub_cmd("dotfiles", 'echo "$*" >> "$HOME/calls"')
+            env.stub_cmd("systemctl", 'echo unexpected >> "$HOME/calls"; exit 1')
+            dropin = env.home / ".ssh/config.d/10-dotfiles-mesh.conf"
+            dropin.parent.mkdir(parents=True)
+            sync = ["--domain", "user-services"]
+            upgrade = ["--trigger", "mise", "--tool", "dotfiles"]
+            env.run(sync)
+            self.assertFalse(dropin.exists() or log.exists())
+            dropin.write_text("existing")
+            env.run([*sync, "--dry-run"])
+            env.run(["--trigger", "fetch", "--tool", "easytier"])
+            self.assertFalse(log.exists())
+            for args in (sync, upgrade):
+                result = env.run_json(args)[1]["domains"]["user-services"]
+                self.assertEqual(result["state"]["items"]["mesh"]["status"], "ok")
+            self.assertEqual(log.read_text().splitlines(), ["network mesh refresh-ssh"] * 2)
+            env.stub_cmd("dotfiles", "exit 1")
+            failed = env.run_json(upgrade, check=False)[1]["domains"]["user-services"]
+            self.assertEqual(failed["state"]["items"]["mesh"]["status"], "error")
+            self.assertEqual(dropin.read_text(), "existing")
+            env.write_cfg({"bundles": []})
+            env.run([*sync, "--dry-run"])
+            self.assertTrue(dropin.exists())
+            for args in (upgrade, sync):
+                dropin.touch()
+                env.run(args)
+                self.assertFalse(dropin.exists())
+            self.assertEqual(log.read_text().splitlines(), ["network mesh refresh-ssh"] * 2)
+
     def test_fetch_without_tools_merges_all_routes(self):
         ctx = cli._make_context({}, {}, "fetch")
         with patch.dict(cli.FETCH_ROUTES, {"other": (("skills", None),)}):
