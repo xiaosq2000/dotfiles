@@ -61,6 +61,13 @@ asset = { linux-amd64 = "alma-server-*-linux-x64.tar.gz", linux-arm64 = "alma-se
 strip = 1
 verify = ["bin/alma-server"]
 
+[downloads.easytier]
+tags = { roles = ["vpn", "remote-access"] }
+github = "EasyTier/EasyTier"
+asset = { linux-amd64 = "easytier-linux-x86_64-*.zip", linux-arm64 = "easytier-linux-aarch64-*.zip" }
+strip = 1
+verify = ["easytier-core", "easytier-cli"]
+
 ################################################################################
 # Fonts
 ################################################################################

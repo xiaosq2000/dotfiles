@@ -21,6 +21,7 @@
 #   research  LaTeX formatting, ML/Colab CLIs, and FFmpeg media tools
 #   desktop   GUI terminal (kitty), PDF viewer (zathura), Zotero, core fonts, notifications
 #   cjk       CJK fonts and Fcitx5 Chinese input method
+#   mesh      EasyTier overlay (personal hosts with manageSystem = true only)
 #   alma      sandboxed Alma outbound mobile relay (personal hosts with manageSystem = true only)
 #
 # Bundle selection: 2026-12-28.
@@ -206,6 +207,14 @@ config = [
     ".config/environment.d/im.conf",
     ".config/autostart/org.fcitx.Fcitx5.desktop",
 ]
+
+[bundles.mesh]
+description = "EasyTier relay mesh (personal hosts with manageSystem = true only)."
+packages = []
+mise = []
+downloads = ["easytier"]
+system_packages = []
+config = []
 
 [bundles.alma]
 description = "Sandboxed Alma outbound mobile relay (personal single-user hosts with manageSystem = true only)."

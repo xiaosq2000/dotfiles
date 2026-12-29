@@ -908,7 +908,7 @@ def _run_private(rust_app: str, real_chezmoi: str, archive: Path) -> None:
         assert jail_plan["home_allowlist"] is True, jail_plan
         assert jail_plan["gh_agent_active"] is False, jail_plan
         assert jail_plan["command"][:4] == ["codex", "-s", "danger-full-access", "--no-daemon"], jail_plan
-        assert jail_plan["blocked_tcp_ports"] == [23001], jail_plan
+        assert jail_plan["blocked_tcp_ports"] == [23001, 23004], jail_plan
         assert str(config / "fleet.json") in jail_plan["masked_files"]
         assert str(personal.parent) in jail_plan["masked_dirs"]
         assert str(home / ".local/share/dotfiles-private") in jail_plan["masked_dirs"]

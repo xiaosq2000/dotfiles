@@ -13,7 +13,7 @@
 {{- end -}}
 {{- $hostName := get . "host" | default "" -}}
 {{- $profileName := get . "profile" | default "" -}}
-{{- $forbiddenCommon := list "sudo" "virtual" "hardware_providers" "alma" -}}
+{{- $forbiddenCommon := list "sudo" "virtual" "hardware_providers" "alma" "mesh" -}}
 {{- if $hostName -}}
 {{-   if not (hasKey $hosts $hostName) -}}
 {{-     fail (printf "unknown host %q; known hosts are: %s" $hostName (keys $hosts | sortAlpha | join ", ")) -}}
@@ -53,6 +53,9 @@
 {{-     if and (hasKey $p "description") (not (kindIs "string" $p.description)) -}}
 {{-       fail (printf "profiles.%s.description must be a string" $parentName) -}}
 {{-     end -}}
+{{-     if has "mesh" $p.bundles -}}
+{{-       fail (printf "profiles.%s: mesh bundle is only allowed on concrete personal hosts" $parentName) -}}
+{{-     end -}}
 {{-     $baseBundles = $p.bundles -}}
 {{-     $manageSystem = get $p "manageSystem" | default false -}}
 {{-     $description = get $p "description" | default "" -}}
@@ -91,6 +94,10 @@
 {{-   if not (has $trust (list "public" "shared" "personal")) -}}
 {{-     fail (printf "hosts.%s: invalid trust %q (expected public, shared or personal)" $hostName $trust) -}}
 {{-   end -}}
+{{-   $hasMesh := has "mesh" $effBundles -}}
+{{-   if and $hasMesh (or (ne $trust "personal") (not $manageSystem)) -}}
+{{-     fail (printf "hosts.%s: mesh bundle requires trust = \"personal\" and manageSystem = true" $hostName) -}}
+{{-   end -}}
 {{-   $hasAlma := has "alma" $effBundles -}}
 {{-   if and $hasAlma (or (ne $trust "personal") (not $manageSystem)) -}}
 {{-     fail (printf "hosts.%s: alma bundle requires trust = \"personal\" and manageSystem = true" $hostName) -}}
@@ -108,6 +115,7 @@
         "trust" $trust
         "manageSystem" $manageSystem
         "bundles" $effBundles
+        "mesh" $hasMesh
         "alma" $hasAlma
         "almaAlwaysOn" $almaAlwaysOn
         "wg" (get $h "wg" | default false)
@@ -157,6 +165,9 @@
 {{-       $effBundles = append $effBundles $b -}}
 {{-     end -}}
 {{-   end -}}
+{{-   if has "mesh" $effBundles -}}
+{{-     fail (printf "profiles.%s: mesh bundle is only allowed on concrete personal hosts" $profileName) -}}
+{{-   end -}}
 {{-   if has "alma" $effBundles -}}
 {{-     fail (printf "profiles.%s: alma bundle is only allowed on concrete personal hosts" $profileName) -}}
 {{-   end -}}
@@ -169,6 +180,7 @@
         "trust" "public"
         "manageSystem" (get $p "manageSystem" | default false)
         "bundles" $effBundles
+        "mesh" false
         "alma" false
         "almaAlwaysOn" false
         "wg" false

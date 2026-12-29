@@ -731,7 +731,7 @@ class ChezmoiChecks(unittest.TestCase):
                         "target": "demo",
                         "kind": "host",
                         "host": "demo",
-                        "bundles": ["core"],
+                        "bundles": ["core", "demo"],
                         "manage_system": True,
                         "source_dir": str(partial_src),
                         "system_policy": {
@@ -838,7 +838,7 @@ class ChezmoiChecks(unittest.TestCase):
                         "target": "demo",
                         "kind": "host",
                         "host": "demo",
-                        "bundles": ["core"],
+                        "bundles": ["core", "demo"],
                         "manage_system": True,
                         "source_dir": str(p08_src),
                         "system_policy": {

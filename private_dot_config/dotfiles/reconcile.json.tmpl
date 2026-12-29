@@ -21,12 +21,7 @@ Digest the authoritative VPN source, including comments and whitespace.
 {{- if and (not $offline) $h.manageSystem -}}
 {{-   $sysRoots := list -}}
 {{-   range $b := $h.bundles -}}
-{{-     if or (eq $h.kind "profile") (ne $b $h.name) -}}
-{{-       $sysRoots = append $sysRoots (joinPath $.chezmoi.sourceDir "system" $b) -}}
-{{-     end -}}
-{{-   end -}}
-{{-   if eq $h.kind "host" -}}
-{{-     $sysRoots = append $sysRoots (joinPath $.chezmoi.sourceDir "system" $h.host) -}}
+{{-     $sysRoots = append $sysRoots (joinPath $.chezmoi.sourceDir "system" $b) -}}
 {{-   end -}}
 {{-   if stat (joinPath $privDir "system") -}}
 {{-     range $b := $h.bundles -}}
@@ -347,6 +342,7 @@ Digest the authoritative VPN source, including comments and whitespace.
       "manage_system" $h.manageSystem
       "refresh_service" (has "refresh" $selection.hardware_providers)
       "wg" $h.wg
+      "mesh" $h.mesh
       "alma" $h.alma
       "alma_always_on" $h.almaAlwaysOn
       "tunnels" $h.tunnels

@@ -905,15 +905,9 @@ fn walk_system_root(root: &Path, cur: &Path, out: &mut BTreeMap<String, (PathBuf
 fn system_sources(chezmoi: &ChezmoiCheck, private: Option<&Path>) -> std::io::Result<BTreeMap<String, (PathBuf, u32)>> {
     use std::io::Error;
     let target = chezmoi.machine.as_ref().ok_or_else(|| Error::other("missing target"))?;
-    let is_profile = chezmoi.kind.as_deref() == Some("profile");
+    let is_host = chezmoi.kind.as_deref() == Some("host");
     let public = Path::new(chezmoi.source_path.as_ref().ok_or_else(|| Error::other("missing source"))?).join("system");
-    let mut roots: Vec<_> = if is_profile {
-        chezmoi.bundles.iter().map(|b| public.join(b)).collect()
-    } else {
-        let mut r: Vec<_> = chezmoi.bundles.iter().filter(|b| *b != target).map(|b| public.join(b)).collect();
-        r.push(public.join(target));
-        r
-    };
+    let mut roots: Vec<_> = chezmoi.bundles.iter().map(|b| public.join(b)).collect();
     for base in std::iter::once(public.as_path()).chain(private) {
         if !base.symlink_metadata()?.is_dir() { return Err(Error::other("invalid system directory")); }
         for entry in base.read_dir()? { entry?; }
@@ -923,7 +917,7 @@ fn system_sources(chezmoi: &ChezmoiCheck, private: Option<&Path>) -> std::io::Re
             return Err(Error::other("symlinked private system directory"));
         }
         roots.extend(chezmoi.bundles.iter().map(|b| root.join("bundles").join(b)));
-        if !is_profile {
+        if is_host {
             roots.push(root.join("hosts").join(target));
         }
     }
@@ -1233,6 +1227,8 @@ fn resolve_system_target(root_prefix: Option<&Path>, dst: &str) -> PathBuf {
     }
 }
 
+const MESH_CORE: &str = "/usr/local/libexec/dotfiles/easytier-core";
+
 fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemCheck {
     check_system_with_root(chezmoi, data, None, false)
 }
@@ -1281,14 +1277,29 @@ fn check_system_with_root(
             "legacy private system/machines/ detected; rename to system/hosts/",
         );
     }
-    let merged = match system_sources(chezmoi, private.then_some(root.as_path())) {
+    let mut merged = match system_sources(chezmoi, private.then_some(root.as_path())) {
         Ok(files) => files,
         Err(_) if private => return frozen(),
         Err(_) => return skip("error", "system source unavailable"),
     };
 
-    let desired_paths: Vec<String> = merged.keys().cloned().collect();
-    let desired_set: BTreeSet<String> = desired_paths.iter().cloned().collect();
+    let mut mesh_pending = false;
+    if chezmoi.bundles.iter().any(|b| b == "mesh") {
+        let home = root_prefix.map_or_else(home_dir, |root| root.join("home"));
+        let core = home.join(".local/opt/dotfiles/easytier/current/easytier-core");
+        match core.symlink_metadata() {
+            Ok(m) if m.is_file() && m.mode() & 0o111 != 0 => {
+                merged.insert(MESH_CORE.into(), (core, 0o755));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => mesh_pending = true,
+            _ => return skip("error", "invalid EasyTier executable"),
+        }
+    }
+    let mut desired_set: BTreeSet<String> = merged.keys().cloned().collect();
+    if mesh_pending && parsed_manifest.entries.iter().any(|p| p == MESH_CORE) {
+        desired_set.insert(MESH_CORE.into());
+    }
+    let desired_paths: Vec<String> = desired_set.iter().cloned().collect();
     let mut source_read_errors = Vec::new();
     let expected_logind = match compute_logind_sha256(&merged) {
         Ok(digest) => Some(digest),
@@ -1323,6 +1334,12 @@ fn check_system_with_root(
     let mut drifted_files = Vec::new();
     for (dst, (src, expected_mode)) in &merged {
         let dst_path = resolve_system_target(root_prefix, dst);
+        if dst == MESH_CORE && !dst_path.symlink_metadata().is_ok_and(|m| {
+            m.is_file() && m.mode() & 0o7777 == *expected_mode && (root_prefix.is_some() || (m.uid() == 0 && m.gid() == 0))
+        }) {
+            drifted_files.push(dst.clone());
+            continue;
+        }
         let matches = match (fs::metadata(&dst_path), fs::read(&dst_path), fs::read(src)) {
             (_, _, Err(_)) if private => return frozen(),
             (Ok(meta), Ok(dst_bytes), Ok(src_bytes)) => {
@@ -1399,6 +1416,9 @@ fn check_system_with_root(
     let needs_initramfs = initramfs_file_change || initramfs_digest_mismatch;
 
     let mut issues = source_read_errors.clone();
+    if mesh_pending {
+        issues.push("EasyTier binary pending (run `dotfiles sync` after fetch completes)".into());
+    }
     if !drifted_files.is_empty() {
         issues.push(format!(
             "{} system/ file(s) differ from / (run `dotfiles sync`): {}",
@@ -1445,7 +1465,7 @@ fn check_system_with_root(
         status,
         skipped: false,
         skip_reason: None,
-        managed_files: merged.len(),
+        managed_files: desired_paths.len(),
         drifted_files,
         selected_system_packages,
         missing_packages,
@@ -3288,6 +3308,36 @@ mod tests {
     }
 
     #[test]
+    fn mesh_core_follows_bundle_not_host_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("dotfiles-mesh-system-{}", std::process::id()));
+        let src = base.join("src");
+        fs::create_dir_all(src.join("system/mesh/etc")).unwrap();
+        fs::write(src.join("system/mesh/etc/example"), "example").unwrap();
+        let mut chezmoi = clean_checks().chezmoi;
+        chezmoi.machine = Some("mesh".into());
+        chezmoi.source_path = Some(src.display().to_string());
+        assert!(super::system_sources(&chezmoi, None).unwrap().is_empty());
+        chezmoi.bundles.push("mesh".into());
+        let mut data = ChezmoiData::default();
+        data.system_policy.manifest_path = base.join("manifest").display().to_string();
+        let core = base.join("home/.local/opt/dotfiles/easytier/current/easytier-core");
+        let installed = base.join(super::MESH_CORE.trim_start_matches('/'));
+        for file in [&core, &installed] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "binary").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let check = || super::check_system_with_root(&chezmoi, Some(&data), Some(&base), false);
+        assert_eq!(check().drifted_files, ["/etc/example"]);
+        fs::write(&core, "upgrade").unwrap();
+        assert_eq!(check().drifted_files, ["/etc/example", super::MESH_CORE]);
+        fs::remove_file(core).unwrap();
+        assert!(check().issues.iter().any(|i| i.contains("EasyTier binary pending")));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn check_system_detects_missing_or_stale_keepalive_library() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -3306,6 +3356,7 @@ mod tests {
         data.system_policy.manifest_path = base.join("manifest").display().to_string();
         let mut chezmoi = clean_checks().chezmoi;
         chezmoi.machine = Some("demo".into());
+        chezmoi.bundles = vec!["demo".into()];
         chezmoi.source_path = Some(src.display().to_string());
         let drift = || {
             super::check_system_with_root(&chezmoi, Some(&data), Some(&root), false).drifted_files

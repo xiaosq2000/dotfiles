@@ -122,6 +122,8 @@ DEFAULT_POLICY = {
             ".local/share/dotfiles/wg",
             ALMA_OWN_DATA_REL,
             ".config/dotfiles/alma",
+            ".config/dotfiles/mesh",
+            ".local/share/dotfiles/mesh",
             ".config/dotfiles/wireguard",
             ".local/share/dotfiles/personal",
             ".local/share/dotfiles-private",
@@ -152,7 +154,8 @@ DEFAULT_POLICY = {
         ],
     },
     "jail": {
-        "hide_system_dirs": ["/etc/ssh/ssh_config.d"],
+        "hide_system_dirs": ["/etc/ssh/ssh_config.d", "/run/dbus"],
+        "blocked_tcp_ports": [23001, 23004],
     },
 }
 
@@ -268,7 +271,8 @@ def load_policy(home: Path, raw_env: dict[str, str]) -> dict:
             if any(_path_is_under(home / rel, root) or _path_is_under(root, home / rel) for root in roots):
                 raise ValueError(f"home_ro_files overlaps protected path: {rel}")
         hidden = DEFAULT_POLICY["jail"]["hide_system_dirs"] + jail.get("hide_system_dirs", [])
-        return {"secrets": secrets, "jail": {"hide_system_dirs": _dedupe_strs(hidden)}}
+        ports = DEFAULT_POLICY["jail"]["blocked_tcp_ports"] + jail.get("blocked_tcp_ports", [])
+        return {"secrets": secrets, "jail": {"hide_system_dirs": _dedupe_strs(hidden), "blocked_tcp_ports": sorted(set(ports))}}
     except (OSError, ValueError) as exc:
         raise SystemExit(f"alma-server-sandbox: invalid policy.json at {path}: {exc}") from exc
 

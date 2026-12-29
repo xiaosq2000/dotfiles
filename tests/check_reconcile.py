@@ -445,6 +445,10 @@ def test_overlay() -> None:
                       {"sudo": True}, {"virtual": True}, {"hardware_providers": ["keymap"]},
                       {"bundles": ["core"], "alma": True, "trust": "personal", "manage_system": True},
                       {"bundles": ["alma"], "trust": "shared", "manage_system": True},
+                      {"mesh": "true"}, {"mesh": True}, {"mesh": False, "bundles": ["mesh"], "manage_system": True},
+                      {"bundles": ["mesh"], "trust": "shared", "manage_system": True},
+                      {"bundles": ["mesh"], "manage_system": False},
+                      {"kind": "profile", "host": "", "trust": "public", "bundles": ["mesh"], "manage_system": True},
                       {"secrets": {"ageRecipient": "same", "personal": {"ageRecipient": "same"}}}):
             env.write_cfg({**cfg, **patch})
             assert env.run(args, check=False).returncode == 1, patch
@@ -2002,6 +2006,7 @@ def test_system_initramfs_and_disable_fail_closed() -> None:
             "target": "demo",
             "kind": "host",
             "host": "demo",
+            "bundles": ["demo"],
             "manage_system": True,
             "source_dir": str(src_root),
             "system_policy": {

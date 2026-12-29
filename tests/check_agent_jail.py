@@ -304,7 +304,8 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
     (config / "themes").mkdir()
     for name in ("env.sh", "context.json", "reconcile.json", "mosh-pixi-hosts", "downloads.json"):
         (config / name).write_text(name)
-    protected_dirs = (config / "wireguard", home / ".local/share/dotfiles/personal", home / ".local/share/dotfiles-private",
+    protected_dirs = (config / "mesh", home / ".local/share/dotfiles/mesh",
+                      config / "wireguard", home / ".local/share/dotfiles/personal", home / ".local/share/dotfiles-private",
                       home / ".local/state/dotfiles/overlay")
     protected_files = (config / "fleet.json", config / "local.toml", home / ".config/chezmoi/personal.key")
     for directory in protected_dirs:
@@ -411,7 +412,7 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
     assert str(home / ".local/share/dotfiles/wg") in plan["masked_dirs"]
     assert str(home / ".local/share/dotfiles/alma") in plan["masked_dirs"]
     assert str(home / ".config/dotfiles/alma") in plan["masked_dirs"]
-    assert plan["blocked_tcp_ports"] == [23001], plan
+    assert plan["blocked_tcp_ports"] == [23001, 23004], plan
     assert str(home / ".codex/auth.json") in plan["masked_files"]
     assert str(home / ".pi/agent/auth.json") in plan["masked_files"]
     assert str(ws / ".git/hooks") in plan["ro_overrides"]
@@ -464,13 +465,14 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
     partial = base / "jail-policy.json"
     partial.write_text(json.dumps({
         "secrets": {"masked_dirs": [], "masked_files": []},
-        "jail": {"home_ro_dirs": [], "blocked_tcp_ports": [22, 22]},
+        "jail": {"home_ro_dirs": [], "hide_system_dirs": [], "blocked_tcp_ports": [22, 22]},
     }))
     partial.chmod(0o644)
     dry_partial = run_jail("--policy", str(partial), "--backend", "bwrap", "--dry-run", "--", "/bin/true")
     assert dry_partial.returncode == 0, dry_partial.stderr
     partial_plan = json.loads(dry_partial.stdout)
-    assert partial_plan["blocked_tcp_ports"] == [22, 23001]
+    assert partial_plan["blocked_tcp_ports"] == [22, 23001, 23004]
+    assert str(config / "mesh") in partial_plan["masked_dirs"]
     assert str(home / ".config/git") not in partial_plan["ro_dirs"]
     assert str(home / ".cache") in partial_plan["rw_dirs"]
     assert str(home / ".config/dotfiles/alma") in partial_plan["masked_dirs"]
@@ -878,6 +880,8 @@ pi uninstall demo
             "    print('BLOCKED_EACCES')\n"
             "finally:\n"
             "    s1.close()\n"
+            "with socket.socket() as mesh:\n"
+            "    assert mesh.connect_ex(('127.0.0.1', 23004)) == errno.EACCES\n"
             "s2 = socket.socket()\n"
             f"s2.connect(('127.0.0.1', {allowed_port}))\n"
             "s2.close()\n"
@@ -902,6 +906,11 @@ pi uninstall demo
 
     try:
         if bwrap_ok:
+            if Path("/run/dbus").is_dir():
+                partial.write_text(json.dumps({"secrets": {}, "jail": {"hide_system_dirs": []}}))
+                hidden = run_jail("--policy", str(partial), "--backend", "bwrap", "--",
+                                  "sh", "-c", 'test ! -S /run/dbus/system_bus_socket')
+                assert hidden.returncode == 0, hidden.stderr
             for shell in ("bash", "zsh"):
                 if shutil.which(shell):
                     output = subprocess.check_output(
@@ -1500,6 +1509,9 @@ def check_alma(base, home, env, bwrap_ok, engine):
     merged_policy = alma_mod.load_policy(home, {"XDG_CONFIG_HOME": str(partial_cfg)})
     for entry in alma_mod.DEFAULT_POLICY["secrets"]["masked_dirs"]:
         assert entry in merged_policy["secrets"]["masked_dirs"], merged_policy
+    assert "/run/dbus" in merged_policy["jail"]["hide_system_dirs"]
+    assert 23004 in merged_policy["jail"]["blocked_tcp_ports"]
+    assert ".config/dotfiles/mesh" in merged_policy["secrets"]["masked_dirs"]
     assert ".custom-secret" in merged_policy["secrets"]["masked_dirs"], merged_policy
     for entry in alma_mod.DEFAULT_POLICY["secrets"]["masked_files"]:
         assert entry in merged_policy["secrets"]["masked_files"], merged_policy

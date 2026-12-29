@@ -218,7 +218,7 @@ def validate_config(data: Any, path: Path) -> dict[str, Any]:
     for retired in ("sudo", "virtual", "hardware_providers"):
         if retired in data:
             raise ConfigError(f"{path}: retired field {retired!r} is not allowed in schema v3")
-    for bf in ("manage_system", "alma", "alma_always_on", "wg", "refresh_service", "overlay_attached"):
+    for bf in ("manage_system", "mesh", "alma", "alma_always_on", "wg", "refresh_service", "overlay_attached"):
         if bf in data and type(data[bf]) is not bool:
             raise ConfigError(f"{path}: field {bf!r} must be a boolean, got {data[bf]!r}")
     if not isinstance(data.get("bundles"), list):
@@ -228,12 +228,13 @@ def validate_config(data: Any, path: Path) -> dict[str, Any]:
     trust = effective_trust(data)
     if kind == "profile" and trust != "public":
         raise ConfigError(f"{path}: profiles must use public trust")
-    has_alma_bundle = "alma" in data["bundles"]
-    if "alma" in data and data["alma"] is not has_alma_bundle:
-        raise ConfigError(f"{path}: alma flag ({data['alma']!r}) disagrees with bundles ({has_alma_bundle!r})")
-    if has_alma_bundle and (kind != "host" or trust != "personal" or data.get("manage_system") is not True):
-        raise ConfigError(f"{path}: alma requires a personal concrete host with manage_system=true")
-    if data.get("alma_always_on") is True and not has_alma_bundle:
+    for bundle in ("alma", "mesh"):
+        selected = bundle in data["bundles"]
+        if bundle in data and data[bundle] is not selected:
+            raise ConfigError(f"{path}: {bundle} flag ({data[bundle]!r}) disagrees with bundles ({selected!r})")
+        if selected and (kind != "host" or trust != "personal" or data.get("manage_system") is not True):
+            raise ConfigError(f"{path}: {bundle} requires a personal concrete host with manage_system=true")
+    if data.get("alma_always_on") is True and "alma" not in data["bundles"]:
         raise ConfigError(f"{path}: alma_always_on requires the 'alma' bundle")
     shared, personal = (age_key(data, tier) for tier in ("shared", "personal"))
     if (data.get("secrets") or {}).get("personal") is not None and (

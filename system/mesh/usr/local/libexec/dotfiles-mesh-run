@@ -1,0 +1,226 @@
+#!/usr/bin/python3 -I
+"""Compile the local node from the personal fleet manifest under PrivateTmp."""
+
+import ipaddress
+import json
+import os
+import pwd
+import re
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    tomllib = None
+
+CORE = Path("/usr/local/libexec/dotfiles/easytier-core")
+MANIFEST = ".local/share/dotfiles/personal/mesh/manifest.toml"
+NAME = r"[A-Za-z0-9_][A-Za-z0-9_-]*"
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("invalid mesh configuration")
+
+
+def read_manifest(home):
+    """Pin every directory before opening the next component relative to it."""
+    path = home / MANIFEST
+    require(path.is_absolute() and ".." not in path.parts)
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    parent = os.open("/", flags)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+            meta = os.fstat(parent)
+            require(meta.st_uid in (0, os.getuid()) and not meta.st_mode & 0o022)
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    finally:
+        os.close(parent)
+    with os.fdopen(fd, "rb") as stream:
+        meta = os.fstat(fd)
+        require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and stat.S_IMODE(meta.st_mode) == 0o600)
+        raw = stream.read(1024 * 1024 + 1)
+        require(len(raw) <= 1024 * 1024)
+    text = raw.decode("utf-8")
+    return tomllib.loads(text) if tomllib else parse_subset(text)
+
+
+def parse_subset(text):
+    """Python 3.10: only bare keys, plain strings, integers, peer arrays and inline proxies."""
+    root = table = {}
+    sections = set()
+    require(not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)", text))
+    lines = iter(line.partition("#")[0].strip(" \t") for line in text.replace("\r\n", "\n").split("\n"))
+
+    def string(raw):
+        require(re.fullmatch(r'"[^"\\]*"', raw))
+        return raw[1:-1]
+
+    def assignment(raw, dest):
+        key, sep, value = raw.partition("=")
+        key = key.strip()
+        require(sep and re.fullmatch(NAME, key) and key not in dest)
+        return key, value.strip()
+
+    for line in lines:
+        if not line:
+            continue
+        if line.startswith("["):
+            require(re.fullmatch(rf"\[(?:identity|nodes\.{NAME}(?:\.proxies)?)\]", line) and line not in sections)
+            sections.add(line)
+            table = root
+            for part in line[1:-1].split("."):
+                table = table.setdefault(part, {})
+                require(isinstance(table, dict))
+            continue
+        key, value = assignment(line, table)
+        if key == "relay_peers" and table is root:
+            require(value.startswith("["))
+            chunks = [value]
+            while not chunks[-1].endswith("]"):
+                more = next(lines, None)
+                require(more is not None)
+                chunks.append(more)
+            body = " ".join(chunks)[1:-1].strip().removesuffix(",")
+            table[key] = [string(item.strip()) for item in body.split(",")]
+        elif value.startswith("{") and value.endswith("}"):
+            proxy = {}
+            for item in value[1:-1].split(","):
+                field, raw = assignment(item, proxy)
+                proxy[field] = string(raw)
+            table[key] = proxy
+        elif re.fullmatch(r"0|[1-9][0-9]*", value):
+            table[key] = int(value)
+        else:
+            table[key] = string(value)
+    return root
+
+
+def active_host(home):
+    for name in ("context.json", "reconcile.json"):
+        try:
+            data = json.loads((home / ".config/dotfiles" / name).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        require(isinstance(data, dict))
+        host = data.get("host", "")
+        require(isinstance(host, str))
+        if host.strip():
+            return host
+    raise ValueError("missing active host")
+
+
+def check_peer(uri):
+    require(isinstance(uri, str))
+    match = re.fullmatch(r"(?:tcp|udp)://(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):([1-9][0-9]{0,4})", uri)
+    require(match and int(match[2]) <= 65535)
+    host = match[1]
+    if host.startswith("["):
+        ipaddress.IPv6Address(host[1:-1])
+    elif re.fullmatch(r"[0-9.]+", host):
+        ipaddress.IPv4Address(host)
+    else:
+        require(len(host) <= 253 and all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                                         for label in host.split(".")))
+
+
+def check_cidr(value, *, proxy=False):
+    require(isinstance(value, str) and re.fullmatch(r"[0-9.]+/[1-9][0-9]?", value))
+    interface = ipaddress.IPv4Interface(value)
+    require(not proxy or interface.network.prefixlen == 32)
+
+
+def render(manifest, host):
+    require(set(manifest) == {"schema_version", "relay_peers", "identity", "nodes"})
+    require(type(manifest["schema_version"]) is int and manifest["schema_version"] == 1)
+    peers = manifest["relay_peers"]
+    require(isinstance(peers, list) and peers)
+    for uri in peers:
+        check_peer(uri)
+    identity = manifest["identity"]
+    require(isinstance(identity, dict) and set(identity) == {"network_name", "network_secret"})
+    for key, minimum in (("network_name", 32), ("network_secret", 64)):
+        value = identity[key]
+        require(isinstance(value, str) and len(value) >= minimum and re.fullmatch(r"[0-9a-fA-F]+", value))
+    nodes = manifest["nodes"]
+    require(isinstance(nodes, dict) and host in nodes)
+    for name, node in nodes.items():
+        require(re.fullmatch(NAME, name) and isinstance(node, dict) and set(node) <= {"ipv4", "ssh_port", "proxies"})
+        check_cidr(node.get("ipv4"))
+        if "ssh_port" in node:
+            require(type(node["ssh_port"]) is int and 1 <= node["ssh_port"] <= 65535)
+        proxies = node.get("proxies", {})
+        require(isinstance(proxies, dict))
+        for alias, proxy in proxies.items():
+            require(re.fullmatch(NAME, alias) and isinstance(proxy, dict) and set(proxy) == {"cidr", "mapped"})
+            for cidr in proxy.values():
+                check_cidr(cidr, proxy=True)
+
+    local = nodes[host]
+    lines = [
+        'instance_name = "dotfiles-mesh"',
+        f'hostname = "{host}"',
+        f'ipv4 = "{local["ipv4"]}"',
+        'dhcp = false',
+        'listeners = ["udp://0.0.0.0:0", "tcp://0.0.0.0:0"]',
+        '[network_identity]',
+        f'network_name = "{identity["network_name"]}"',
+        f'network_secret = "{identity["network_secret"]}"',
+    ]
+    for uri in peers:
+        lines.extend(['[[peer]]', f'uri = "{uri}"'])
+    for proxy in local.get("proxies", {}).values():
+        lines.extend([
+            '[[proxy_network]]',
+            f'cidr = "{proxy["cidr"]}"',
+            f'mapped_cidr = "{proxy["mapped"]}"',
+            'allow = ["tcp", "udp", "icmp"]',
+        ])
+    lines.extend([
+        '[flags]',
+        'dev_name = "mesh0"',
+        'encryption_algorithm = "aes-gcm"',
+        'private_mode = true',
+        'latency_first = true',
+        'enable_kcp_proxy = false',
+        'enable_quic_proxy = false',
+        'no_tun = false',
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    try:
+        enabled = (home / ".local/state/dotfiles/mesh/enabled").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        enabled = "auto"
+    if enabled.strip().lower() in {"off", "0", "false"}:
+        sys.exit(0)
+    try:
+        manifest = read_manifest(home)
+    except FileNotFoundError:
+        return  # No personal overlay yet; do not enter a restart loop.
+    config = render(manifest, active_host(home))
+    meta = CORE.lstat()
+    require(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0 and not meta.st_mode & 0o022 and os.access(CORE, os.X_OK))
+    # PrivateTmp owns cleanup after exec; never use a caller-supplied TMPDIR.
+    with tempfile.TemporaryDirectory(prefix="dotfiles-mesh-", dir="/tmp") as directory:
+        fd, path = tempfile.mkstemp(dir=directory, suffix=".toml")
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(config)
+        os.execv(str(CORE), [str(CORE), "-c", path, "-r", "127.0.0.1:23004", "--rpc-portal-whitelist", "127.0.0.1/32"])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, RecursionError):
+        # Neither TOML diagnostics nor exception messages may expose identity data.
+        sys.exit("dotfiles-mesh-run: invalid or unsafe mesh configuration or executable")

@@ -36,6 +36,8 @@ pub fn default_policy() -> PolicyFile {
                 ".local/share/dotfiles/wg",
                 ".local/share/dotfiles/alma",
                 ".config/dotfiles/alma",
+                ".config/dotfiles/mesh",
+                ".local/share/dotfiles/mesh",
                 ".config/dotfiles/wireguard",
                 ".local/share/dotfiles/personal",
                 ".local/share/dotfiles-private",
@@ -66,9 +68,9 @@ pub fn default_policy() -> PolicyFile {
             ]),
         },
         jail: PolicyJail {
-            hide_system_dirs: strings(&["/etc/ssh/ssh_config.d"]),
+            hide_system_dirs: strings(&["/etc/ssh/ssh_config.d", "/run/dbus"]),
             hide_home_dirs: strings(&[".cache/zsh", ".cache/pre-commit", ".cache/nvim"]),
-            blocked_tcp_ports: vec![23001],
+            blocked_tcp_ports: vec![23001, 23004],
             gh_agent_dir: ".config/gh-agent".into(),
             home_ro_dirs: strings(&[
                 ".pixi",
@@ -236,6 +238,7 @@ fn merge_policy(bytes: &[u8]) -> Result<PolicyFile> {
     ensure!(!jail.blocked_tcp_ports.contains(&0), "invalid TCP port 0");
     jail.blocked_tcp_ports
         .extend(defaults.jail.blocked_tcp_ports);
+    jail.hide_system_dirs = union(defaults.jail.hide_system_dirs, jail.hide_system_dirs);
     secrets.masked_dirs = union(defaults.secrets.masked_dirs, secrets.masked_dirs);
     secrets.masked_files = union(defaults.secrets.masked_files, secrets.masked_files);
     if raw["secrets"].get("age_identity").is_none() {
@@ -565,6 +568,18 @@ mod tests {
     }
 
     #[test]
+    fn hidden_system_dirs_are_mandatory() {
+        for hidden in [json!([]), json!(["/etc/ssh/ssh_config.d"]), json!(["/run/dbus", "/extra"])] {
+            let raw = json!({"secrets": {}, "jail": {"hide_system_dirs": hidden}});
+            let policy = merge_policy(raw.to_string().as_bytes()).unwrap();
+            let dirs = policy.jail.hide_system_dirs;
+            assert!(dirs.contains(&"/etc/ssh/ssh_config.d".into()));
+            assert_eq!(dirs.iter().filter(|p| *p == "/run/dbus").count(), 1);
+            assert_eq!(dirs.contains(&"/extra".into()), hidden.as_array().unwrap().len() == 2);
+        }
+    }
+
+    #[test]
     fn partial_policy_keeps_denials_but_respects_empty_lists() {
         let policy = merge_policy(json!({
             "secrets": {"masked_dirs": ["custom", ".secrets"], "masked_files": [], "ssh_public_dirs": []},
@@ -574,7 +589,9 @@ mod tests {
         let mut expected = default_policy();
         expected.secrets.masked_dirs.push("custom".into());
         assert_eq!(policy.secrets, expected.secrets);
-        assert_eq!(policy.jail.blocked_tcp_ports, [22, 23001, 65535]);
+        assert_eq!(policy.jail.blocked_tcp_ports, [22, 23001, 23004, 65535]);
+        assert_eq!(policy.jail.hide_system_dirs, expected.jail.hide_system_dirs);
+        assert!(policy.secrets.masked_dirs.contains(&".config/dotfiles/mesh".into()));
         assert!(policy.jail.home_ro_dirs.is_empty() && policy.jail.common_rw_dirs.is_empty());
         assert_eq!(policy.jail.home_ro_files, expected.jail.home_ro_files);
         assert_eq!(policy.jail.hide_home_dirs, expected.jail.hide_home_dirs);
