@@ -1387,6 +1387,115 @@ fn observe_external_targets(
     }
 }
 
+fn effective_port(parsed: &ParsedUrl) -> Option<u16> {
+    parsed.port.or(match parsed.scheme.as_str() {
+        "https" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    })
+}
+
+fn percent_decode(input: &str) -> String {
+    let mut bytes = Vec::with_capacity(input.len());
+    let raw = input.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'+' {
+            bytes.push(b' ');
+            i += 1;
+        } else if raw[i] == b'%'
+            && i + 2 < raw.len()
+            && let Ok(hex) = std::str::from_utf8(&raw[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            bytes.push(val);
+            i += 3;
+        } else {
+            bytes.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn ivanti_blocking_url_error(raw_url: &str, portal: &ParsedUrl) -> Option<&'static str> {
+    let parsed = parse_portal_url(raw_url).ok()?;
+    if parsed.scheme != portal.scheme
+        || !parsed.host.eq_ignore_ascii_case(&portal.host)
+        || effective_port(&parsed) != effective_port(portal)
+    {
+        return None;
+    }
+    let (_, rest) = raw_url.split_once("://")?;
+    let no_frag = rest.split('#').next().unwrap_or("");
+    let (before_query, query) = no_frag.split_once('?')?;
+    let slash = before_query.find('/')?;
+    if !before_query[slash..].starts_with("/dana-na/") {
+        return None;
+    }
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == "p"
+        {
+            return match percent_decode(v).trim().to_ascii_lowercase().as_str() {
+                "max-sessions" => {
+                    Some("portal rejected login (max-sessions): gateway concurrent session limit reached")
+                }
+                "max-user-sessions" => Some(
+                    "portal rejected login (max-user-sessions): account concurrent session limit reached",
+                ),
+                "license-limit" => {
+                    Some("portal rejected login (license-limit): gateway license limit reached")
+                }
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// Return a static capacity-rejection message only when every open HTTP(S) tab
+/// is sitting on a known Ivanti blocking URL (so an active ADFS/Duo tab wins).
+fn detect_ivanti_portal_rejection(
+    tabs: &[(String, String)],
+    portal: &ParsedUrl,
+) -> Option<&'static str> {
+    let mut rejected = None;
+    for (_, raw_url) in tabs {
+        if parse_portal_url(raw_url).is_err() {
+            continue;
+        }
+        let msg = ivanti_blocking_url_error(raw_url, portal)?;
+        rejected.get_or_insert(msg);
+    }
+    rejected
+}
+
+/// Sanitized `host/path` of the active HTTP(S) tab (query/fragment stripped)
+/// so timeout messages show where sign-in stalled without leaking tokens.
+fn safe_page_location(tabs: &[(String, String)]) -> Option<String> {
+    for (_, raw_url) in tabs {
+        let Ok(parsed) = parse_portal_url(raw_url) else {
+            continue;
+        };
+        let (_, rest) = raw_url.split_once("://")?;
+        let before_query = rest.split(['?', '#']).next().unwrap_or("");
+        let path = before_query
+            .find('/')
+            .map(|i| &before_query[i..])
+            .unwrap_or("/");
+        let clean: String = format!("{}{}", parsed.host, path)
+            .chars()
+            .filter(|c| c.is_ascii_graphic())
+            .take(120)
+            .collect();
+        if !clean.is_empty() {
+            return Some(clean);
+        }
+    }
+    None
+}
+
 // In headless mode, auto-confirm Ivanti Connect Secure's `frmConfirmation`
 // (`welcome.cgi?p=user-confirm`) on the portal host only when continuing is unambiguous:
 // - if `btnContinue` is already enabled, submit directly without touching any session checkbox;
@@ -1861,6 +1970,7 @@ fn run_browser_attempt(
     let mut noted_submit = false;
     let mut submitted_confirm_origin: Option<String> = None;
     let mut mfa_tracker = MfaStabilityTracker::default();
+    let mut last_location: Option<String> = None;
     let started = Instant::now();
     let deadline = started + timeout;
 
@@ -1879,6 +1989,9 @@ fn run_browser_attempt(
                 thread::sleep(POLL_INTERVAL);
                 continue;
             };
+            if let Some(loc) = safe_page_location(&tabs) {
+                last_location = Some(loc);
+            }
 
             let step_timeout = remaining_call_timeout(deadline, PAGE_CALL_TIMEOUT);
             let progress = form.step(&mut devtools, &tabs, step_timeout).clone();
@@ -1935,6 +2048,18 @@ fn run_browser_attempt(
                     form.state = SignInProgress::Disabled;
                 }
                 _ => {}
+            }
+
+            if !matches!(form.state, SignInProgress::WatchingSubmit { .. })
+                && let Some(err_msg) = detect_ivanti_portal_rejection(&tabs, parsed_portal)
+            {
+                let recheck_timeout = remaining_call_timeout(deadline, BROWSER_CALL_TIMEOUT);
+                if let Some(dsid) =
+                    find_dsid(&mut devtools, &parsed_portal.host, recheck_timeout)?
+                {
+                    return Ok(AttemptResult::Authenticated(dsid));
+                }
+                return Err(VpnError::Message(err_msg.to_string()));
             }
 
             if headless {
@@ -2001,21 +2126,24 @@ fn run_browser_attempt(
             thread::sleep(POLL_INTERVAL);
         }
 
+        let suffix = last_location
+            .map(|loc| format!(" (last page: {loc})"))
+            .unwrap_or_default();
         if headless {
             // Do not convert a slow or stalled network load into a permanent `NeedsAuth`;
             // return a transient error so the supervisor retries with backoff.
             if !form.saw_loaded_page && !matches!(form.state, SignInProgress::PastPassword { .. }) {
-                Err(VpnError::Message(
-                    "portal unreachable or timed out loading".to_string(),
-                ))
+                Err(VpnError::Message(format!(
+                    "portal unreachable or timed out loading{suffix}"
+                )))
             } else {
-                Err(VpnError::Message(
-                    "headless sign-in timed out waiting for network navigation".to_string(),
-                ))
+                Err(VpnError::Message(format!(
+                    "headless sign-in timed out waiting for network navigation{suffix}"
+                )))
             }
         } else {
             Err(VpnError::Message(format!(
-                "no session from {} after {}s; gave up",
+                "no session from {} after {}s; gave up{suffix}",
                 parsed_portal.host,
                 timeout.as_secs()
             )))
@@ -4380,6 +4508,7 @@ var Login = {
         hang_duo: bool,
         confirm_html: Option<String>,
         reject_confirm: bool,
+        redirect_path: Option<String>,
         signed_in: bool,
         confirmed: bool,
         posts: Vec<(String, String)>,
@@ -4484,6 +4613,19 @@ var Login = {
                                             html
                                         )
                                     }
+                                } else if let Some(path) = guard.redirect_path.clone() {
+                                    if first.contains(&path) {
+                                        let html = "<!doctype html><title>SSL VPN</title>";
+                                        format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                            html.len(),
+                                            html
+                                        )
+                                    } else {
+                                        format!(
+                                            "HTTP/1.1 302 Found\r\nLocation: http://sslvpn.example.localhost:{port}{path}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                        )
+                                    }
                                 } else {
                                     format!(
                                         "HTTP/1.1 302 Found\r\nLocation: http://websso1.example.localhost:{port}/adfs/ls/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -4577,29 +4719,6 @@ var Login = {
             }
         });
         (port, stop)
-    }
-
-    fn percent_decode(input: &str) -> String {
-        let mut bytes = Vec::with_capacity(input.len());
-        let raw = input.as_bytes();
-        let mut i = 0;
-        while i < raw.len() {
-            if raw[i] == b'+' {
-                bytes.push(b' ');
-                i += 1;
-            } else if raw[i] == b'%'
-                && i + 2 < raw.len()
-                && let Ok(hex) = std::str::from_utf8(&raw[i + 1..i + 3])
-                && let Ok(val) = u8::from_str_radix(hex, 16)
-            {
-                bytes.push(val);
-                i += 3;
-            } else {
-                bytes.push(raw[i]);
-                i += 1;
-            }
-        }
-        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     fn make_headless_test_browser(dir: &Path) -> Option<PathBuf> {
@@ -5049,6 +5168,114 @@ function syncBtn() {
             "interactive mode must not auto-submit frmConfirmation"
         );
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ivanti_url_rejection_and_safe_location_helpers() {
+        let portal = parse_portal_url("https://sslvpn.example.edu/").unwrap();
+        let tab = |u: &str| vec![("t1".to_string(), u.to_string())];
+
+        assert!(
+            detect_ivanti_portal_rejection(
+                &tab("https://sslvpn.example.edu/dana-na/auth/url_default/welcome.cgi?p=max%2Dsessions"),
+                &portal,
+            )
+            .is_some_and(|m| m.contains("max-sessions"))
+        );
+        assert!(
+            detect_ivanti_portal_rejection(
+                &tab("https://sslvpn.example.edu:443/dana-na/auth/welcome.cgi?x=1&p=license%2Dlimit#top"),
+                &portal,
+            )
+            .is_some_and(|m| m.contains("license-limit"))
+        );
+        assert!(
+            detect_ivanti_portal_rejection(
+                &tab("https://sslvpn.example.edu/dana-na/auth/welcome.cgi?p=max%2Duser%2Dsessions"),
+                &portal,
+            )
+            .is_some_and(|m| m.contains("max-user-sessions"))
+        );
+
+        // Non-blocking codes, wrong port, or non-/dana-na/ paths never trip rejection.
+        for ignored in [
+            "https://sslvpn.example.edu/dana-na/auth/url_default/welcome.cgi?p=user%2Dconfirm",
+            "https://sslvpn.example.edu/dana-na/auth/url_default/welcome.cgi?p=failed",
+            "https://sslvpn.example.edu/dana-na/auth/url_default/welcome.cgi?p=logout",
+            "https://sslvpn.example.edu:8443/dana-na/auth/welcome.cgi?p=max%2Dsessions",
+            "https://sslvpn.example.edu/dana/user/index.cgi?p=max%2Dsessions",
+        ] {
+            assert_eq!(detect_ivanti_portal_rejection(&tab(ignored), &portal), None);
+        }
+
+        // Competing active auth tabs suppress stale error tabs; non-HTTP tabs do not.
+        let competing = vec![
+            (
+                "t1".to_string(),
+                "https://sslvpn.example.edu/dana-na/auth/welcome.cgi?p=max%2Dsessions".to_string(),
+            ),
+            (
+                "t2".to_string(),
+                "https://websso1.example.edu/adfs/ls/?SAMLRequest=secret".to_string(),
+            ),
+        ];
+        assert_eq!(detect_ivanti_portal_rejection(&competing, &portal), None);
+        let with_blank = vec![
+            ("t0".to_string(), "about:blank".to_string()),
+            competing[0].clone(),
+        ];
+        assert!(detect_ivanti_portal_rejection(&with_blank, &portal).is_some());
+
+        // Safe timeout location keeps host + path and strips query/fragment tokens.
+        assert_eq!(
+            safe_page_location(&tab(
+                "https://websso1.example.edu/adfs/ls/?SAMLRequest=secret-token#frag"
+            ))
+            .as_deref(),
+            Some("websso1.example.edu/adfs/ls/")
+        );
+    }
+
+    #[test]
+    fn headless_chrome_fails_fast_on_ivanti_max_sessions_redirect() {
+        let tmp = env::temp_dir().join(format!("dotfiles-vpn-max-sess-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let Some(wrapper) = make_headless_test_browser(&tmp) else {
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        };
+        let browser_str = wrapper.to_string_lossy().into_owned();
+        let state = Arc::new(Mutex::new(StandInState {
+            redirect_path: Some("/dana-na/auth/url_default/welcome.cgi?p=max%2Dsessions".into()),
+            ..Default::default()
+        }));
+        let (port, stop) = spawn_stand_in_portal(Arc::clone(&state));
+        let url = format!("http://sslvpn.example.localhost:{port}/");
+        let parsed = parse_portal_url(&url).unwrap();
+        let res = run_browser_attempt(
+            BrowserAttempt {
+                paths: &VpnPaths::under_root(&tmp),
+                profile_id: "campus",
+                browser: &browser_str,
+                profile_dir: &tmp.join("p"),
+                portal_url: &url,
+                parsed_portal: &parsed,
+                headless: true,
+                timeout: Duration::from_secs(20),
+                mfa_grace: Duration::from_millis(1200),
+                sign_in: Some(("s1234567".into(), "right-pw".into())),
+                clear_keyring_on_reject: false,
+            },
+            &Ui::stderr(),
+        );
+        stop.store(true, Ordering::Relaxed);
+        assert!(state.lock().unwrap().posts.is_empty());
+        match res {
+            Err(VpnError::Message(msg)) => assert!(msg.contains("max-sessions"), "got: {msg}"),
+            other => panic!("expected max-sessions error, got {other:?}"),
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 
