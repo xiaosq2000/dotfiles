@@ -143,4 +143,4 @@ access independently of software bundles; keep keys out of Git. Preview with
 - **Upgrade.** Use only `reconcile.json`’s `upgrade_catalog`. Apply only approved plan items after rechecking the catalog under lock. Retry pending reconciliation with `dotfiles upgrade --recover`. Keep Fetch and Reconcile independent.
 - **Releases.** Test by commit SHA without changing the installed version. Batch features into minor releases; reserve patches for fixes. Derive the mise pin, `v0.x.y` tag, and `dotfiles v0.x.y` title from `app/Cargo.toml`. From a reviewed version commit, `mise run app:release -- --publish` verifies both published Linux archives and their checksums before fast-forwarding an unchanged `origin/main` to the tagged commit.
 
-Active roadmap: [docs/refactor-roadmap.md](docs/refactor-roadmap.md). Feature designs: [docs/designs/remote-visual-workflow.md](docs/designs/remote-visual-workflow.md).
+Active roadmap: [docs/refactor-roadmap.md](docs/refactor-roadmap.md). Feature designs: [docs/designs/remote-visual-workflow.md](docs/designs/remote-visual-workflow.md), [docs/designs/easytier-relay-mesh.md](docs/designs/easytier-relay-mesh.md).
