@@ -3434,6 +3434,7 @@ fn can_reuse_active_tunnel(
 
 #[derive(Debug, Clone, Copy)]
 struct ConnectOptions {
+    abort_on_mesh: bool,
     allow_gui: bool,
     force_tcp: bool,
     wait_retry: Option<Duration>,
@@ -3471,6 +3472,9 @@ fn connect_profile_unlocked(
         return Ok(Some(rtt));
     }
 
+    if options.abort_on_mesh && mesh_dropin_present() {
+        return Ok(None);
+    }
     let browser = find_browser()?;
     ensure_nm_connection(profile, options.force_tcp)?;
     let profile_dir = paths.chrome_profile_dir(&profile.id);
@@ -3486,6 +3490,9 @@ fn connect_profile_unlocked(
         },
         uerr,
     )?;
+    if options.abort_on_mesh && mesh_dropin_present() {
+        return Ok(None);
+    }
     connect_nm(&profile.name, profile.provider, &dsid, &profile.portal)?;
     let rtt = probe_active_tunnel(profile, PROBE_TIMEOUT);
     let verified = rtt.map(|_| now_epoch());
@@ -3788,6 +3795,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                     &paths,
                     &profile,
                     ConnectOptions {
+                        abort_on_mesh: false,
                         allow_gui: false,
                         force_tcp: keep_tcp,
                         wait_retry: None,
@@ -4348,6 +4356,7 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 &paths,
                 &profile,
                 ConnectOptions {
+                    abort_on_mesh: false,
                     allow_gui: true,
                     force_tcp: want_tcp,
                     wait_retry: wait.then_some(WAIT_RETRY_BASE),
@@ -4573,7 +4582,7 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 if mesh_dropin_present() {
                     return Ok(0);
                 }
-                let _ = disconnect_nm(&profile.name);
+                let _ = nmcli_capture(&["connection", "down", &profile.name]);
                 profile.write_state(&paths, |st| {
                     st.rtt_ms = None;
                     st.last_verified_epoch = None;
@@ -4587,16 +4596,16 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 &format!("connecting {} VPN...", profile.name),
                 None,
             );
-            let rtt = connect_profile_unlocked(
-                &paths,
-                &profile,
-                ConnectOptions {
-                    allow_gui: true,
-                    force_tcp: false,
-                    wait_retry: None,
-                },
-                &uerr,
-            )?;
+            let options = ConnectOptions {
+                abort_on_mesh: true,
+                allow_gui: true,
+                force_tcp: false,
+                wait_retry: None,
+            };
+            let rtt = connect_profile_unlocked(&paths, &profile, options, &uerr)?;
+            if options.abort_on_mesh && mesh_dropin_present() {
+                return Ok(0);
+            }
             if which("systemctl").is_some() && !start_supervisor_unit(&profile.id) {
                 uerr.print_warn_stderr(
                     &format!("connected, but could not start {}", vpn_unit_name(&profile.id)),
@@ -4738,32 +4747,37 @@ mod tests {
         assert!(child.wait().unwrap().success());
         assert!(!home.join("calls").exists());
 
-        // Publish the drop-in from a post-lock probe. Any subsequent NM
-        // request (including the connect path's recheck) is unexpected.
+        // Publish from a probe or the inner reuse query. No NM, browser,
+        // or supervisor command may follow takeover.
         fs::write(
             &nmcli,
             r#"#!/bin/sh
-echo "$*" >> "$HOME/calls"
+echo "$0 $*" >> "$HOME/calls"
 case "$*" in
     *IP4.DNS*) [ "$TAKEOVER" = dns ] || exit 0 ;;
-    *NAME,STATE*) echo "sample:$TAKEOVER" ;;
+    *NAME,STATE*)
+        if [ "$TAKEOVER" = reuse ]; then
+            echo "sample:inactive"
+            [ -e "$HOME/queried" ] || { : > "$HOME/queried"; exit 0; }
+        else
+            echo "sample:$TAKEOVER"
+        fi ;;
     *) exit 1 ;;
 esac
 echo '# Managed by dotfiles network mesh' > "$HOME/.ssh/config.d/10-dotfiles-mesh.conf"
 "#,
         )
         .unwrap();
-        for phase in ["dns", "activated", "inactive"] {
+        for tool in ["google-chrome", "systemctl"] {
+            fs::hard_link(&nmcli, home.join(tool)).unwrap();
+        }
+        for (phase, expected) in [("dns", 1), ("activated", 2), ("inactive", 2), ("reuse", 3)] {
             fs::remove_file(&dropin).unwrap();
             fs::write(home.join("calls"), "").unwrap();
             assert!(command.env("TAKEOVER", phase).status().unwrap().success());
             assert!(dropin.is_file());
             let calls = fs::read_to_string(home.join("calls")).unwrap();
-            assert_eq!(
-                calls.lines().count(),
-                if phase == "dns" { 1 } else { 2 },
-                "{calls}"
-            );
+            assert_eq!(calls.lines().count(), expected, "{phase}: {calls}");
             assert!(!calls.contains("connection down"));
         }
         fs::remove_dir_all(home).unwrap();

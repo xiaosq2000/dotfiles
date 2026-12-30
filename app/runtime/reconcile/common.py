@@ -294,6 +294,14 @@ def _fsync_dir(directory: Path) -> None:
         os.close(dir_fd)
 
 
+def ensure_private_dir(directory: Path) -> None:
+    """Create each missing directory privately; mkdir(parents=True) only sets the leaf mode."""
+    for parent in reversed(directory.parents):
+        if not parent.exists():
+            parent.mkdir(mode=0o700, exist_ok=True)
+    directory.mkdir(mode=0o700, exist_ok=True)
+
+
 def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
     """Atomically write text to path, refusing symlinked parent dirs or directories."""
     if path.parent.is_symlink():
@@ -301,11 +309,7 @@ def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
     if path.is_dir() and not path.is_symlink():
         raise OSError(f"refusing directory at {path}")
     if mode & 0o077 == 0:
-        # mkdir(parents=True) applies mode to the leaf only. Keep every new
-        # ancestor private even under umask 0002, without chmod'ing existing dirs.
-        for parent in reversed(path.parents):
-            if not parent.exists():
-                parent.mkdir(mode=0o700, exist_ok=True)
+        ensure_private_dir(path.parent)
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.tmp.")

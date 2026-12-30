@@ -11,7 +11,10 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from .common import ConfigError, DomainOutcome, ReconcileContext, age_key, atomic_write_text, format_cmd_failure, run_cmd
+from .common import (
+    ConfigError, DomainOutcome, ReconcileContext, age_key, atomic_write_text, ensure_private_dir,
+    format_cmd_failure, run_cmd,
+)
 from .secrets import _inspect_identity_path, _parse_relative_identity
 
 
@@ -78,7 +81,7 @@ def _command(ctx, tier, directory):
     identity = _parse_relative_identity(key["ageIdentity"])
     if not identity:
         raise ConfigError("invalid age identity")
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_private_dir(directory)
     if directory.is_symlink():
         raise ConfigError("unsafe overlay directory")
     directory.chmod(0o700)

@@ -410,7 +410,12 @@ class SystemTests(unittest.TestCase):
                 self.assertIn(str(mesh.MANIFEST), check("--dry-run"))
                 check("--dry-run", "--json")
                 self.assertEqual(target.exists(), secret == new)
-                check("--json")
+                previous = os.umask(0o002)
+                try:
+                    check("--json")
+                finally:
+                    os.umask(previous)
+                self.assertEqual(mesh.read_intent(env.home), "auto")
                 self.assertTrue(target.read_bytes() == data)
 
             # Malicious diagnostics on either stream must not enter the report or ledger.
