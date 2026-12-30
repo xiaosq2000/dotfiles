@@ -560,67 +560,28 @@ def _reconcile_vpns(run: _ServiceRun, plan: _TemplatedPlan, phase: str, issues: 
 
 
 _WG_RETIRE = "retire wg (wg.service, nm wg0, 10-dotfiles-wg.conf)"
-_WG_HEADERS = (
-    b"# Managed by `dotfiles network wg` (kernel L3 wg0). Removed automatically on `wg off`.",
-    b"# Managed by `dotfiles network wg` (role: responder, kernel L3 wg0). Removed automatically on `wg off`.",
-)
 
 
-def _retire_wg_without_cli(run: _ServiceRun) -> None:
-    """Remove managed aliases, but never guess which NetworkManager UUID to delete."""
-    ctx = run.ctx
-    with contextlib.suppress(FileNotFoundError):
-        _remove_managed_dropin(ctx.home / ".ssh/config.d/10-dotfiles-wg.conf", run.actions, _WG_HEADERS)
-    state = ctx.state_dir / "wg"
-    if state.is_symlink():
-        raise OSError("refusing symlinked wg state directory")
-    (state / "enabled").unlink(missing_ok=True)
-    nmcli = resolve_tool("nmcli", ctx.env, ctx.home)
-    if not nmcli:
-        raise OSError("nmcli missing; cannot verify wg0 retirement")
-    inventory = run_cmd([nmcli, "-t", "-f", "UUID,TYPE", "connection", "show"], env=ctx.env, timeout=10)
-    if inventory.returncode:
-        raise OSError("cannot list NetworkManager profiles to verify wg0 retirement")
-    for line in inventory.stdout.splitlines():
-        uuid, _, kind = line.partition(":")
-        if not uuid or not kind or ":" in kind:
-            raise OSError("invalid NetworkManager inventory")
-        if kind == "wireguard":
-            probe = run_cmd([nmcli, "-g", "connection.interface-name", "connection", "show", "uuid", uuid], env=ctx.env, timeout=10)
-            if probe.returncode or probe.stdout.strip() in ("", "wg0") or "\n" in probe.stdout.strip():
-                raise OSError("cannot confirm wg0 retirement; install dotfiles and run `dotfiles sync`")
-
-
-def _reconcile_wg(run: _ServiceRun, plan: _SingleUnitPlan, phase: str, issues: list[str]) -> bool:
-    if phase != "pre":
-        return plan.selected and plan.changed and _reconcile_network_unit(run, "wg.service", "wg", plan.previously_managed, issues)
-    if not plan.removed:
-        return False
+def _retire_wg(run: _ServiceRun, plan: _SingleUnitPlan) -> str | None:
+    """Only the locked CLI can stop the keeper and verify profile retirement."""
+    if not run.df_bin:
+        return "WireGuard retirement needs the dotfiles CLI"
+    if "wg.service" in run.loaded_units:
+        run.actions.append("stop wg.service")
+    run.actions.append(_WG_RETIRE)
     try:
-        # The CLI stops the keeper under its lifecycle lock, even if it started
-        # after list-units. Only the thin fallback needs to stop it here.
-        if "wg.service" in run.loaded_units:
-            if run.df_bin:
-                run.actions.append("stop wg.service")
-            elif not _stop_and_reset_unit(run, "wg.service", issues):
-                return False
-        run.actions.append(_WG_RETIRE)
-        if not run.ctx.dry_run and run.df_bin:
-            if not run_checked(
-                run.ctx, [run.df_bin, "network", "wg", "off", "--retire"],
-                "failed to retire wg", issues, warn_prefix="user-services", timeout=30,
-            ):
-                return False
-        elif not run.ctx.dry_run:
-            _retire_wg_without_cli(run)
+        if not run.ctx.dry_run:
+            result = run_cmd([run.df_bin, "network", "wg", "off", "--retire"], env=run.ctx.env, timeout=30)
+            if result.returncode:
+                return format_cmd_failure("failed to retire wg", result)
         if plan.wants_to_remove:
             run.actions.append("disable wg.service")
             _remove_file_or_link(run.wants_dir / "wg.service", run.ctx.dry_run, run.actions)
         if plan.unit_to_remove:
             _remove_file_or_link(run.user_unit_dir / "wg.service", run.ctx.dry_run, run.actions)
     except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
-        issues.append(f"failed to retire wg: {exc}")
-    return False
+        return f"failed to retire wg: {exc}"
+    return None
 
 
 def _reconcile_alma(run: _ServiceRun, plan: _SingleUnitPlan, phase: str, issues: list[str]) -> None:
@@ -857,6 +818,7 @@ def reconcile_user_services(
         return _err(str(exc), [str(exc)], state={**prev_state, "items": items})
 
     pending: dict[str, list[str]] = {}
+    wg_deferred = _WG_MISSING_REC if wg_topology_missing else None
 
     def _update_in_scope_items(*, bus_deferred: bool = False, global_err: str | None = None) -> None:
         table = (
@@ -864,7 +826,7 @@ def reconcile_user_services(
             ("tunnels", do_tunnels, bool(tunnel_plan.removed_units or tunnel_plan.changed or tunnel_plan.missing_links), _SSH_MISSING_REC if ssh_config_missing else None, bool(tunnels)),
             ("vpns", do_vpns, bool(vpn_plan.removed_units or vpn_plan.changed), None, bool(vpns)),
             ("mesh", do_mesh, False, mesh_deferred, ctx.has_bundle("mesh")),
-            ("wg", do_wg, bool(wg_plan.removed or wg_plan.changed), _WG_MISSING_REC if wg_topology_missing else None, has_wg),
+            ("wg", do_wg, bool(wg_plan.removed or wg_plan.changed), wg_deferred, has_wg),
             ("alma", do_alma, bool(alma_plan.removed or alma_plan.changed or alma_plan.missing_link or (has_alma and not alma_enabled and alma_plan.wants_to_remove)), alma_deferred, has_alma),
         )
         for key, in_scope, needs_bus, deferred_rec, active in table:
@@ -982,15 +944,24 @@ def reconcile_user_services(
                 return _err(msg, [msg], state={**prev_state, "items": items})
             loaded_units = {line.split()[0] for line in (lu.stdout or "").splitlines() if line.strip()}
 
-        df_bin = resolve_tool("dotfiles", ctx.env, ctx.home) if ((do_vpns and vpn_plan.managed) or wg_plan.removed) else None
+        df_bin = None
+        if (do_vpns and vpn_plan.managed) or wg_plan.removed:
+            engine = ctx.env.get("DOTFILES_ENGINE_BIN")
+            df_bin = engine if engine and Path(engine).is_file() and os.access(engine, os.X_OK) else resolve_tool("dotfiles", ctx.env, ctx.home)
         run = _ServiceRun(ctx, systemctl, loaded_units, user_unit_dir, wants_dir, actions, df_bin, prev_digests, pending)
 
         if do_tunnels:
             _reconcile_tunnels(run, tunnel_plan, "pre", sub_issues["tunnels"])
         if do_vpns:
             _reconcile_vpns(run, vpn_plan, "pre", sub_issues["vpns"])
-        if do_wg:
-            _reconcile_wg(run, wg_plan, "pre", sub_issues["wg"])
+        if wg_plan.removed and (msg := _retire_wg(run, wg_plan)):
+            ctx.warn(f"user-services: {msg}")
+            wg_deferred = {
+                "status": "deferred", "reason": "wg_retirement_pending", "summary": msg,
+                "retry_hint": "Check the dotfiles CLI and run `dotfiles sync`", "issues": [msg],
+            }
+            persisted_wg = prev_wg
+            expected_digests.update({k: v for k, v in prev_digests.items() if k.startswith("wg-")})
         if do_alma:
             _reconcile_alma(run, alma_plan, "pre", sub_issues["alma"])
 
@@ -1008,8 +979,8 @@ def reconcile_user_services(
             _reconcile_tunnels(run, tunnel_plan, "post", sub_issues["tunnels"])
         if do_vpns:
             _reconcile_vpns(run, vpn_plan, "post", sub_issues["vpns"])
-        if do_wg:
-            wg_restarted = _reconcile_wg(run, wg_plan, "post", sub_issues["wg"])
+        if wg_plan.changed:
+            wg_restarted = _reconcile_network_unit(run, "wg.service", "wg", wg_plan.previously_managed, sub_issues["wg"])
         if do_alma:
             _reconcile_alma(run, alma_plan, "post", sub_issues["alma"])
 

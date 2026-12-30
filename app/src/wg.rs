@@ -15,7 +15,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -921,6 +921,10 @@ pub fn parse_topology_toml(text: &str) -> Result<WgTopology> {
     Ok(topo)
 }
 
+fn is_wg_host(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [100, 64, 0, 1..=254])
+}
+
 pub fn validate_topology(topo: &WgTopology) -> Result<()> {
     if let Some(name) = &topo.connection_name {
         validate_connection_name(name)?;
@@ -953,8 +957,7 @@ pub fn validate_topology(topo: &WgTopology) -> Result<()> {
             other => bail!("peer {name:?} has invalid role {other:?}"),
         }
         let ip = peer.ipv4().with_context(|| format!("peer {name:?}"))?;
-        let octets = ip.octets();
-        if octets[0] != 100 || octets[1] != 64 || octets[2] != 0 || octets[3] == 0 || octets[3] == 255 {
+        if !is_wg_host(ip) {
             bail!(
                 "peer {name:?} address {} must be a host /32 inside {WG_SUBNET_CIDR}",
                 peer.address
@@ -1309,79 +1312,35 @@ fn nm_permissions_owned_by(perms: &str, user: &str) -> bool {
     entries.len() == 1 && (entries[0] == expected || entries[0] == expected_colon)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct NmProfileMeta {
-    uuid: String,
-    conn_type: String,
-    iface: String,
-    perms: String,
-}
-
-fn parse_nm_profile_meta(output: &str) -> Vec<NmProfileMeta> {
-    let mut profiles = Vec::new();
-    let mut current: Option<NmProfileMeta> = None;
-    for line in output.lines() {
-        if let Some(v) = line.strip_prefix("connection.uuid:") {
-            if let Some(prev) = current.take()
-                && !prev.uuid.is_empty()
-            {
-                profiles.push(prev);
-            }
-            current = Some(NmProfileMeta {
-                uuid: v.trim().to_string(),
-                conn_type: String::new(),
-                iface: String::new(),
-                perms: String::new(),
-            });
-        } else if let Some(v) = line.strip_prefix("connection.type:")
-            && let Some(cur) = current.as_mut()
-        {
-            cur.conn_type = v.trim().to_string();
-        } else if let Some(v) = line.strip_prefix("connection.interface-name:")
-            && let Some(cur) = current.as_mut()
-        {
-            cur.iface = v.trim().to_string();
-        } else if let Some(v) = line.strip_prefix("connection.permissions:")
-            && let Some(cur) = current.as_mut()
-        {
-            cur.perms = v.trim().to_string();
+fn validate_nm_wg_profile(conn_id: &str, output: &str, user: &str) -> Result<String> {
+    // nmcli prints one set of fields per matching profile. Never combine duplicates.
+    let mut fields = BTreeMap::new();
+    for line in output.lines().filter(|line| !line.is_empty()) {
+        let (key, value) = line.split_once(':').context("invalid NetworkManager metadata")?;
+        if fields.insert(key, value).is_some() {
+            bail!("refusing to modify ambiguous NetworkManager profile '{conn_id}'");
         }
     }
-    if let Some(prev) = current
-        && !prev.uuid.is_empty()
-    {
-        profiles.push(prev);
+    let field = |key| fields.get(key).copied().unwrap_or_default();
+    let uuid = field("connection.uuid");
+    if uuid.is_empty() {
+        bail!("missing NetworkManager metadata for '{conn_id}'");
     }
-    profiles
-}
-
-fn validate_nm_wg_profile(
-    conn_id: &str,
-    profiles: &[NmProfileMeta],
-    user: &str,
-) -> Result<Option<String>> {
-    if profiles.is_empty() {
-        return Ok(None);
-    }
-    if profiles.len() > 1 {
-        bail!(
-            "refusing to modify ambiguous NetworkManager profile '{conn_id}' ({} connections share this name)",
-            profiles.len()
-        );
-    }
-    let p = &profiles[0];
-    if p.conn_type != "wireguard"
-        || p.iface != WG_IFACE
-        || !nm_permissions_owned_by(&p.perms, user)
+    let address = field("ipv4.addresses")
+        .split_once('/')
+        .filter(|(_, prefix)| prefix.parse() == Ok(WG_SUBNET_PREFIX))
+        .and_then(|(ip, _)| ip.parse().ok());
+    if field("connection.id") != conn_id
+        || field("connection.type") != "wireguard"
+        || field("connection.interface-name") != WG_IFACE
+        || !nm_permissions_owned_by(field("connection.permissions"), user)
+        || !address.is_some_and(is_wg_host)
     {
         bail!(
-            "refusing to modify unrelated NetworkManager profile '{conn_id}' (type={:?}, interface={:?}, permissions={:?}); expected user-owned wireguard profile on '{WG_IFACE}' for {user:?}",
-            p.conn_type,
-            p.iface,
-            p.perms
+            "refusing to modify unrelated NetworkManager profile '{conn_id}'; expected user-owned wireguard profile on '{WG_IFACE}' in {WG_SUBNET_CIDR} for {user:?}"
         );
     }
-    Ok(Some(p.uuid.clone()))
+    Ok(uuid.to_owned())
 }
 
 fn nm_wg_lookup_managed_uuid_by_id(nmcli: &str, conn_id: &str, user: &str) -> Result<Option<String>> {
@@ -1390,7 +1349,7 @@ fn nm_wg_lookup_managed_uuid_by_id(nmcli: &str, conn_id: &str, user: &str) -> Re
         &[
             "-t", "-e", "no",
             "-f",
-            "connection.uuid,connection.type,connection.interface-name,connection.permissions",
+            "connection.uuid,connection.id,connection.type,connection.interface-name,connection.permissions,ipv4.addresses",
             "connection",
             "show",
             "id",
@@ -1404,11 +1363,7 @@ fn nm_wg_lookup_managed_uuid_by_id(nmcli: &str, conn_id: &str, user: &str) -> Re
     if rc != 0 {
         bail!("nmcli connection show '{conn_id}' failed (exit {rc}): {err}");
     }
-    let profiles = parse_nm_profile_meta(&out);
-    if profiles.is_empty() {
-        bail!("missing NetworkManager metadata for '{conn_id}'");
-    }
-    validate_nm_wg_profile(conn_id, &profiles, user)
+    validate_nm_wg_profile(conn_id, &out, user).map(Some)
 }
 
 /// Inspect NetworkManager for an existing managed WireGuard connection (`conn_name`,
@@ -1626,14 +1581,9 @@ fn down_nm_wg0(nmcli: &str, conn_name: &str, user: &str, up: impl Fn() -> bool) 
 
 fn retire_nm_wg0(nmcli: &str, conn_name: &str, user: &str) -> Result<()> {
     validate_connection_name(conn_name)?;
-    // Check every candidate before deleting any. Never infer ownership from the device alone.
-    let mut retired = BTreeSet::new();
-    for id in BTreeSet::from([conn_name, DEFAULT_CONNECTION_NAME, WG_IFACE]) {
-        if let Some(uuid) = nm_wg_lookup_managed_uuid_by_id(nmcli, id, user)? {
-            retired.insert(uuid);
-        }
-    }
-    for uuid in &retired {
+    // Legacy name migration is not authorization to delete a different profile.
+    let retired = nm_wg_lookup_managed_uuid_by_id(nmcli, conn_name, user)?;
+    if let Some(uuid) = retired.as_deref() {
         let (rc, _, err) = run_probe(nmcli, &["connection", "delete", "uuid", uuid]);
         if rc != 0 {
             bail!("nmcli connection delete uuid {uuid} failed (exit {rc}): {err}");
@@ -1648,7 +1598,7 @@ fn retire_nm_wg0(nmcli: &str, conn_name: &str, user: &str) -> Result<()> {
     }
     for line in out.lines() {
         let (uuid, kind) = line.split_once(':').context("invalid NetworkManager inventory")?;
-        if uuid.is_empty() || kind.is_empty() || kind.contains(':') || retired.contains(uuid) {
+        if uuid.is_empty() || kind.is_empty() || kind.contains(':') || retired.as_deref() == Some(uuid) {
             bail!("cannot confirm removal of NetworkManager profile {uuid}");
         }
         if kind == "wireguard" {
@@ -1832,10 +1782,7 @@ fn write_ssh_dropin_file(paths: &WgPaths, content: &str) -> Result<()> {
         .ssh_dropin
         .parent()
         .ok_or_else(|| anyhow!("missing ssh drop-in parent"))?;
-    if !dropin_dir.exists() {
-        fs::create_dir_all(dropin_dir)?;
-        let _ = fs::set_permissions(dropin_dir, fs::Permissions::from_mode(0o700));
-    }
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dropin_dir)?;
     write_atomic_private(&paths.ssh_dropin, content)
 }
 
@@ -1977,7 +1924,13 @@ fn remove_ssh_dropin(paths: &WgPaths) -> Result<bool> {
         .with_context(|| format!("refusing unsafe {}", path.display()))? else {
         return Ok(false);
     };
-    if ![INITIATOR_HEADER, RESPONDER_HEADER].iter().any(|h| content.starts_with(h.as_bytes())) {
+    let headers = [
+        INITIATOR_HEADER,
+        RESPONDER_HEADER,
+        "# Managed by `dotfiles host wg` (kernel L3 wg0). Removed automatically on `wg off`.\n",
+        "# Managed by `dotfiles host wg` (role: responder, kernel L3 wg0). Removed automatically on `wg off`.\n",
+    ];
+    if !headers.iter().any(|h| content.starts_with(h.as_bytes())) {
         bail!("refusing to remove unmanaged {}", path.display());
     }
     fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;
@@ -3664,7 +3617,14 @@ fn retire_service() -> Result<()> {
         }
         let _ = systemctl_user(&["reset-failed", WG_UNIT]);
     }
-    if crate::platform::user_unit_enabled(WG_UNIT) && !systemctl_user(&["disable", WG_UNIT])? {
+    let (rc, state, err) = run_probe("systemctl", &["--user", "is-enabled", WG_UNIT]);
+    let disable: &[&str] = match (rc, state.as_str()) {
+        (1, "disabled") | (4, "not-found") => return Ok(()),
+        (0, "enabled") => &["disable", WG_UNIT],
+        (0, "enabled-runtime") => &["disable", "--runtime", WG_UNIT],
+        _ => bail!("cannot check whether {WG_UNIT} is enabled (exit {rc}, state {state:?}): {err}"),
+    };
+    if !systemctl_user(disable)? {
         bail!("failed to disable {WG_UNIT}");
     }
     Ok(())
@@ -4171,7 +4131,7 @@ case "$*" in
     *"connection show id dotfiles-wg")
         [ ! -e offline ] || exit 8
         [ -e profile ] || exit 10
-        printf 'connection.uuid:%s\nconnection.type:wireguard\nconnection.interface-name:wg0\nconnection.permissions:user:alice:\n' "$uuid" ;;
+        printf 'connection.uuid:%s\nconnection.id:dotfiles-wg\nconnection.type:wireguard\nconnection.interface-name:wg0\nconnection.permissions:user:alice:\nipv4.addresses:100.64.0.3/24\n' "$uuid" ;;
     *"connection show id wg0") exit 10 ;;
     "connection down uuid $uuid") rm up ;;
     "connection delete uuid $uuid")
@@ -4206,13 +4166,43 @@ esac
     }
 
     #[test]
+    fn retirement_leaves_unrelated_private_wg0_untouched() {
+        let dir = env::temp_dir().join(format!("wg-private-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let bin = dir.join("nmcli");
+        fs::write(&bin, r#"#!/bin/sh
+cd "${0%/*}" || exit 1
+case "$*" in
+    *"connection show id dotfiles-wg") exit 10 ;;
+    *"connection show id wg0")
+        touch queried
+        printf 'connection.uuid:private\nconnection.id:wg0\nconnection.type:wireguard\nconnection.interface-name:wg0\nconnection.permissions:user:alice:\nipv4.addresses:10.8.0.2/24\n' ;;
+    "connection delete uuid private") touch deleted ;;
+    "-t -f UUID,TYPE connection show") echo private:wireguard ;;
+    "-g connection.interface-name connection show uuid private") echo wg0 ;;
+    *) exit 2 ;;
+esac
+"#).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let retire = |id| retire_nm_wg0(bin.to_str().unwrap(), id, "alice").unwrap_err().to_string();
+        assert!(retire(DEFAULT_CONNECTION_NAME).contains("cannot confirm wg0 retirement"));
+        assert!(!dir.join("queried").exists());
+        assert!(retire(WG_IFACE).contains("unrelated NetworkManager profile"));
+        assert!(!dir.join("deleted").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn removes_only_regular_managed_wg_dropins() {
         let home = env::temp_dir().join(format!("wg-dropin-{}", std::process::id()));
         let paths = WgPaths::from_home(&home);
         let path = &paths.ssh_dropin;
         fs::create_dir(&home).unwrap();
-        ensure_private_dir(&home.join(".ssh")).unwrap();
-        ensure_private_dir(path.parent().unwrap()).unwrap();
+        write_ssh_dropin_file(&paths, INITIATOR_HEADER).unwrap();
+        for dir in [home.join(".ssh"), home.join(".ssh/config.d")] {
+            assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+        }
+        assert!(remove_ssh_dropin(&paths).unwrap());
         let target = home.join("target");
         write_atomic_private(&target, INITIATOR_HEADER).unwrap();
         std::os::unix::fs::symlink(&target, path).unwrap();
@@ -4221,9 +4211,11 @@ esac
         write_atomic_private(path, "Host mine\n").unwrap();
         assert!(remove_ssh_dropin(&paths).is_err() && path.exists());
         for header in [INITIATOR_HEADER, RESPONDER_HEADER] {
-            write_atomic_private(path, &format!("{header}Host peer\n")).unwrap();
-            assert!(remove_ssh_dropin(&paths).unwrap() && !path.exists());
-            assert!(!remove_ssh_dropin(&paths).unwrap());
+            for header in [header.to_owned(), header.replace("network wg", "host wg")] {
+                write_atomic_private(path, &format!("{header}Host peer\n")).unwrap();
+                assert!(remove_ssh_dropin(&paths).unwrap() && !path.exists());
+                assert!(!remove_ssh_dropin(&paths).unwrap());
+            }
         }
         fs::remove_dir_all(home).unwrap();
     }
@@ -4250,34 +4242,17 @@ esac
         assert!(gv.contains("'never-default': <true>"));
         assert!(!gv.contains("'uuid':"));
 
-        let valid_out = "connection.uuid:11111111-2222-3333-4444-555555555555\nconnection.type:wireguard\nconnection.interface-name:wg0\nconnection.permissions:user:alice\n";
-        let parsed = parse_nm_profile_meta(valid_out);
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(
-            validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, &parsed, "alice").unwrap().as_deref(),
-            Some("11111111-2222-3333-4444-555555555555")
-        );
-        assert!(validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, &[], "alice").unwrap().is_none());
-        assert!(validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, &parsed, "bob").is_err());
-
-        let wrong_iface = parse_nm_profile_meta(
-            "connection.uuid:11111111-2222-3333-4444-555555555555\nconnection.type:wireguard\nconnection.interface-name:wg1\nconnection.permissions:user:alice\n",
-        );
-        assert!(validate_nm_wg_profile(WG_IFACE, &wrong_iface, "alice").is_err());
-
-        let wrong_type = parse_nm_profile_meta(
-            "connection.uuid:11111111-2222-3333-4444-555555555555\nconnection.type:802-3-ethernet\nconnection.interface-name:wg0\nconnection.permissions:user:alice\n",
-        );
-        assert!(validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, &wrong_type, "alice").is_err());
-
-        let duplicate = parse_nm_profile_meta(&format!("{valid_out}{valid_out}"));
-        assert_eq!(duplicate.len(), 2);
-        assert!(
-            validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, &duplicate, "alice")
-                .unwrap_err()
-                .to_string()
-                .contains("ambiguous NetworkManager profile")
-        );
+        let valid = "connection.uuid:11111111-2222-3333-4444-555555555555\nconnection.id:dotfiles-wg\nconnection.type:wireguard\nconnection.interface-name:wg0\nconnection.permissions:user:alice\nipv4.addresses:100.64.0.3/24\n";
+        let validate = |out: &str| validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, out, "alice");
+        assert_eq!(validate(valid).unwrap(), "11111111-2222-3333-4444-555555555555");
+        assert!(validate("").is_err());
+        assert!(validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, valid, "bob").is_err());
+        assert!(validate(&valid.replace("dotfiles-wg", "wg0")).is_err());
+        assert!(validate(&valid.replace("wg0", "wg1")).is_err());
+        assert!(validate(&valid.replace("wireguard", "802-3-ethernet")).is_err());
+        assert!(validate(&valid.replace("100.64.0.3/24", "10.8.0.2/24")).is_err());
+        assert!(validate(&valid.replace("/24", "/32")).is_err());
+        assert!(validate(&format!("{valid}{valid}")).unwrap_err().to_string().contains("ambiguous NetworkManager profile"));
 
         assert_eq!(format_udp_host_port("198.51.100.1", 28518), "198.51.100.1:28518");
         assert_eq!(format_udp_host_port("2001:db8::1", 28518), "[2001:db8::1]:28518");
