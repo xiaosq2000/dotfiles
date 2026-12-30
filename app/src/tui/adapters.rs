@@ -74,6 +74,8 @@ pub fn hardware(h: &host::HostReport) -> Vec<ControlCard> {
         .collect()
 }
 
+pub(super) const VPN_TITLE: &str = "Campus SSL VPN";
+
 fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
     let net = &app.snapshot.network;
     let machine = if net.machine.is_empty() {
@@ -93,8 +95,8 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
             let first = v.entries.first();
             let title_name = first
                 .map(|e| e.name.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Campus SSL VPN")
+                .filter(|s| !mask && !s.is_empty())
+                .unwrap_or(VPN_TITLE)
                 .to_string();
             let st = first.map(|e| e.state.as_str()).unwrap_or("off");
             let tr = first.and_then(|e| e.transport.as_deref());
@@ -346,10 +348,10 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
     let lines = &mut card.content.rows;
     card.heading = match kind {
         Control::Vpn => {
-            let mut vpn_title = "Campus SSL VPN".to_string();
+            let mut vpn_title = VPN_TITLE.to_string();
             if let Some(vs) = &net.vpn {
-                if vs.entries.len() == 1 && !vs.entries[0].name.is_empty() {
-                    vpn_title = vs.entries[0].name.clone();
+                if vs.entries.len() == 1 {
+                    vpn_title = title;
                 }
                 lines.push(CardRow::kv(
                     "Template",
@@ -387,7 +389,12 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                     if let Some(ms) = e.rtt_ms {
                         detail.push_str(&format!(" · {ms}ms"));
                     }
-                    lines.push(CardRow::kv(&format!("{} ({})", e.id, e.name), &detail));
+                    let profile = if mask {
+                        e.id.clone()
+                    } else {
+                        format!("{} ({})", e.id, e.name)
+                    };
+                    lines.push(CardRow::kv(&profile, &detail));
                     lines.push(CardRow::kv("  Portal", &private(&e.portal, mask)));
                     if let Some(note) = &e.detail {
                         lines.push(CardRow::Warn(if mask {
@@ -808,6 +815,14 @@ pub fn host_label<'a>(app: &App, name: &'a str) -> &'a str {
 
 pub fn host_label_for<'a>(app: &App, name: &'a str, mask: bool) -> &'a str {
     if mask { private_host(&app.snapshot, name).unwrap_or(name) } else { name }
+}
+
+pub(super) fn vpn_disconnect_toasts(display: &str) -> [Toast; 3] {
+    [
+        Toast::private(format!("Disconnecting {display}..."), "Disconnecting campus VPN...".into()),
+        Toast::private(format!("{display}: OFF"), "Campus VPN: OFF".into()),
+        Toast::private(format!("Failed to disconnect {display}"), "Failed to disconnect campus VPN".into()),
+    ]
 }
 
 pub(super) fn tunnel_toast(app: &App, targets: &[String], verb: &str) -> Toast {

@@ -250,6 +250,8 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         },
     );
 
+    // Cached masked presentations cover rows and subtitles, not card titles or headings.
+    let hide_vpn_name = |card: &ControlCard| app.mask_ips && card.id == "vpn";
     let layout = ListLayout::new(lbody, p);
     let has_connections = app.network_items.iter().any(NetworkItemKind::is_connection);
     let has_herdr = app.network_items.iter().any(NetworkItemKind::is_herdr);
@@ -347,6 +349,17 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     _ => ("online", p.ok),
                 };
                 ("◉", c, st_lbl.to_string(), machine.to_string(), rate_txt)
+            }
+            NetworkItemKind::Connection(i) if hide_vpn_name(&app.connection_cards[*i]) => {
+                let card = &app.connection_cards[*i];
+                let (icon, color) = crate::tui::widgets::visual(app, p, card.state);
+                (
+                    icon,
+                    color,
+                    card.state_label.clone(),
+                    adapters::VPN_TITLE.into(),
+                    card.presentation(true).subtitle.clone(),
+                )
             }
             NetworkItemKind::Connection(i) => {
                 items.push(layout.control_card(idx, &app.connection_cards[*i], app));
@@ -464,7 +477,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             let card = &app.connection_cards[*i];
             push_card(&mut lines, card, app, p);
             push_card_telemetry(&mut lines, card, app, p);
-            card.heading.clone()
+            if hide_vpn_name(card) {
+                adapters::VPN_TITLE.into()
+            } else {
+                card.heading.clone()
+            }
         }
         Some(NetworkItemKind::Peer(name)) => {
             if let Some(peer) = net.peers.iter().find(|pr| pr.name == *name) {
@@ -767,7 +784,9 @@ pub(crate) fn toggle_topology(app: &mut App) {
 }
 
 fn herdr_label<'a>(app: &App, entry: &'a herdr::HerdrFederationEntry) -> &'a str {
-    if app.mask_ips && (!entry.declared || adapters::mask_host(app, &entry.target)) {
+    if app.mask_ips
+        && (!entry.declared || adapters::mask_host(app, &entry.target) || entry.name != entry.target)
+    {
         "***"
     } else {
         adapters::host_label(app, &entry.name)

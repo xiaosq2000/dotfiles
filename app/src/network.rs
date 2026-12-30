@@ -1110,20 +1110,21 @@ impl PeerStatus {
     }
 
     fn probe_target(&self, mode: &str, mesh: Option<&MeshStatusReport>) -> Option<ProbeTarget> {
-        if self.campus_paused(mode)
-            || (self.via_mesh() && !mesh.is_some_and(MeshStatusReport::active))
-        {
+        if self.campus_paused(mode) {
             return None;
         }
         let ip = self.probe_ip.as_ref()?;
-        // A TCP connection to a mapped address can terminate on the anchor itself.
-        let mapped = ip.parse().is_ok_and(|ip| {
-            mesh::is_mesh_proxy_ip(ip) || mesh.is_some_and(|m| m.proxy_anchor(ip).is_some())
-        });
+        // TCP to a mapped address can terminate on the anchor, even with incomplete RPC.
+        let allow_tcp = if self.via_mesh() {
+            let report = mesh.filter(|m| m.active())?;
+            ip.parse().is_ok_and(|addr| direct_mesh_peer(report, addr))
+        } else {
+            true
+        };
         Some(ProbeTarget {
             key: self.name.clone(),
             ip: ip.clone(),
-            tcp_port: (!mapped).then_some(self.port),
+            tcp_port: allow_tcp.then_some(self.port),
         })
     }
 }
@@ -1135,8 +1136,14 @@ fn rpc_route(m: &MeshStatusReport, ip: Ipv4Addr) -> Option<&mesh::MeshPeerInfo> 
         .or_else(|| m.proxy_anchor(ip))
 }
 
+fn direct_mesh_peer(report: &MeshStatusReport, ip: Ipv4Addr) -> bool {
+    !mesh::is_mesh_proxy_ip(ip)
+        && (mesh::is_mesh_ip(ip) || report.peers.iter().any(|p| p.ipv4 == ip))
+}
+
 fn missing_anchor(report: &MeshStatusReport, ip: Option<Ipv4Addr>) -> bool {
-    !report.rpc_partial && ip.is_some_and(|ip| mesh::is_mesh_proxy_ip(ip) && report.proxy_anchor(ip).is_none())
+    !report.rpc_partial
+        && ip.is_some_and(|addr| !direct_mesh_peer(report, addr) && report.proxy_anchor(addr).is_none())
 }
 
 fn mesh_route(
@@ -2003,7 +2010,7 @@ mod tests {
         let direct = peer("100.64.10.2", &status);
         assert_eq!(direct.route_kind, "mesh-direct");
         assert_eq!(direct.route_detail, "mesh0 p2p");
-        assert!(direct.probe_target("off-campus", Some(&status)).is_some());
+        assert_eq!(direct.probe_target("off-campus", Some(&status)).unwrap().tcp_port, Some(22));
         let mut shared = peer("100.64.11.1", &status);
         assert!(shared.is_campus && !shared.campus_paused("off-campus"));
         assert_eq!(shared.route_kind, "mesh-direct");
@@ -2035,6 +2042,21 @@ mod tests {
         assert_eq!(overlay_kind(ip, None, Some(&status), None, false), Some("mesh"));
         assert_eq!(overlay_kind(ip, Some("mesh1"), None, None, false), None);
         assert_eq!(overlay_kind(ip, Some("mesh0"), None, None, false), Some("mesh"));
+        let custom = "203.0.113.2";
+        status.rpc_partial = true;
+        let mut unknown = peer(custom, &status);
+        assert_eq!(unknown.probe_ip.as_deref(), Some(custom));
+        assert_eq!(unknown.probe_target("off-campus", Some(&status)).unwrap().tcp_port, None);
+        status.rpc_partial = false;
+        unknown.invalidate_mesh_route(&status);
+        assert_eq!(unknown.route_detail, "mesh0 unrouted");
+        assert!(unknown.probe_target("off-campus", Some(&status)).is_none());
+
+        status.peers[0].ipv4 = custom.parse().unwrap();
+        for addr in [custom, "100.64.10.2"] {
+            let direct = peer(addr, &status);
+            assert_eq!(direct.probe_target("off-campus", Some(&status)).unwrap().tcp_port, Some(22));
+        }
         status.interface = false;
         for addr in ["100.64.10.2", "100.64.11.1"] {
             let down = peer(addr, &status);

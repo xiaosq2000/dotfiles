@@ -61,8 +61,14 @@ fn mesh_privacy_covers_machines_herdr_and_live_tunnel_toasts_without_rpc() {
     app.set_tab(Tab::Network);
     app.network_idx = app.network_items.iter().position(NetworkItemKind::is_herdr).unwrap();
     hidden(&mut app);
+    let entry = &mut app.snapshot.herdr.entries[0];
+    entry.target = "host-a".into();
+    entry.name = "build 100.64.11.1".into();
+    hidden(&mut app);
     press(&mut app, KeyCode::Char('m'));
-    assert!(screen(&mut app).join("\n").contains("unreachable at 100.64.10.2"));
+    let raw = screen(&mut app).join("\n");
+    assert!(raw.contains("build 100.64.11.1"));
+    assert!(raw.contains("unreachable at 100.64.10.2"));
     app.apply_herdr_probe_update(HerdrProbeUpdate {
         error: Some("edge-demo: 100.64.10.2".into()), ..Default::default()
     });
@@ -78,6 +84,29 @@ fn mesh_privacy_covers_machines_herdr_and_live_tunnel_toasts_without_rpc() {
     press(&mut app, KeyCode::Char('m'));
     hidden(&mut app);
     assert!(app.status_msg.as_deref().unwrap().contains("Restarted reverse SSH tunnel"));
+}
+
+#[test]
+fn vpn_profile_and_disconnect_toasts_follow_live_privacy_toggles() {
+    use super::{App, Tab, adapters, tests::easytier_fixture};
+    use crossterm::event::KeyCode;
+
+    let mut snap = easytier_fixture();
+    let name = "Campus (192.0.2.8)";
+    snap.network.vpn.as_mut().unwrap().entries[0].name = name.into();
+    let mut app = App::new(snap);
+    app.set_tab(Tab::Network);
+    app.network_idx = app.connection_cards.iter().position(|c| c.id == "vpn").unwrap();
+    assert!(screen(&mut app).join("\n").contains(name));
+    for toast in adapters::vpn_disconnect_toasts(name) {
+        app.show_toast(toast);
+        press(&mut app, KeyCode::Char('m'));
+        let masked = screen(&mut app).join("\n");
+        assert!(masked.contains("Campus SSL VPN"), "{masked}");
+        assert!(!masked.contains("192.0.2.8"), "{masked}");
+        press(&mut app, KeyCode::Char('m'));
+        assert!(app.status_msg.as_deref().unwrap().contains(name));
+    }
 }
 
 #[test]

@@ -44,6 +44,7 @@ pub fn discover_machine_docs(
             return;
         };
         if !abs_path.starts_with(home.join(root))
+            || !abs_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
             || !abs_path.is_file()
             || !seen.insert(rel.clone())
         {
@@ -779,6 +780,21 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn machine_docs_reject_non_markdown_canonical_targets() {
+        let home = tmp_dir("non-markdown");
+        let manifest = ".local/share/dotfiles/personal/mesh/manifest.toml";
+        let path = home.join(manifest);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "private").unwrap();
+        std::os::unix::fs::symlink(&path, home.join(".local/share/dotfiles/personal/node.md")).unwrap();
+        assert_eq!(
+            discover_machine_docs(&home, "node", manifest),
+            MachineDocAvailability::EncryptedUnavailable
+        );
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

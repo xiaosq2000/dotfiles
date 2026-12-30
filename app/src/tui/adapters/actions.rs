@@ -74,13 +74,13 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
                 } else {
                     format!("campus VPN ({})", targets.join(", "))
                 };
-                app.status_msg = Some(format!("Disconnecting {display}..."));
+                let [pending, success, failure] = super::vpn_disconnect_toasts(&display);
+                app.show_toast(pending);
                 jobs.change(app, move || {
-                    let ok = crate::vpn::set_vpn_targets_off(&targets, &catalog);
-                    if ok {
-                        format!("{display}: OFF")
+                    if crate::vpn::set_vpn_targets_off(&targets, &catalog) {
+                        success
                     } else {
-                        format!("Failed to disconnect {display}")
+                        failure
                     }
                 });
             } else {

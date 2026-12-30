@@ -542,7 +542,7 @@ impl TopologyGraph {
                         && (e.state == EdgeState::Off
                             || (e.card.as_deref() == Some("vpn") && e.state == EdgeState::Info)))
             });
-            if !has_link {
+            if !has_link && !peer.is_some_and(|p| p.via_mesh()) {
                 let active = graph
                     .nodes
                     .get(cluster_id)
@@ -599,9 +599,8 @@ impl TopologyGraph {
 
         // Any remaining peer in a simple 2-node / single-tier fleet without edges connects to local.
         for peer in &net.peers {
-            if !edges
-                .iter()
-                .any(|e| e.from == peer.name || e.to == peer.name)
+            if !peer.via_mesh()
+                && !edges.iter().any(|e| e.from == peer.name || e.to == peer.name)
                 && !net.machine.is_empty()
                 && peer.name != net.machine
             {
@@ -1754,6 +1753,20 @@ mod tests {
     }
 
     #[test]
+    fn deselected_mesh_cluster_has_no_synthetic_lan_edge() {
+        let mut snap = crate::tui::tests::easytier_fixture();
+        snap.network.mesh = None;
+        let data = snap.data.as_mut().unwrap();
+        data.hosts.get_mut("host-b").unwrap().vpns.clear();
+        let cluster = &mut snap.network.peers[1];
+        cluster.route_kind = "mesh".into();
+        cluster.probe_ip = None;
+        let app = App::new(snap);
+        assert!(app.topology.nodes.contains_key("cluster"));
+        assert!(app.topology.edges.values().flatten().all(|e| e.to != "cluster"));
+    }
+
+    #[test]
     fn standby_vpn_leaves_room_for_live_campus_lan() {
         let mut snap = crate::tui::tests::easytier_fixture();
         snap.network.vpn.as_mut().unwrap().entries[0].state = "standby".into();
@@ -1923,6 +1936,7 @@ mod tests {
         assert!(preview(&app).contains("SSH jump"));
         for ip in ["127.0.0.1", "127.0.0.2"] {
             let socket = std::net::TcpListener::bind((ip, 0)).unwrap();
+            socket.set_nonblocking(true).unwrap();
             let port = socket.local_addr().unwrap().port();
             let tmp = dropin.with_extension("new");
             fs::write(&tmp, format!(
@@ -1936,9 +1950,13 @@ mod tests {
                 assert_eq!(peer.hostname, ip);
                 assert_eq!(peer.port, port);
                 assert!(peer.proxy_jump.is_none());
-                assert!(peer.rtt_ms.is_some());
-                assert_eq!(app.latency_history[&peer.name].samples.len(), 1);
+                assert_eq!(peer.route_kind, "mesh-direct");
+                assert_eq!(peer.route_detail, "mesh0 via host-a");
+                assert_eq!(peer.probe_ip.as_deref(), Some(ip));
+                assert_eq!(app.latency_history[&peer.name].samples, [peer.rtt_ms]);
             }
+            // Loopback ICMP may succeed, but TCP must never reach the proxy.
+            assert_eq!(socket.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         }
         fs::remove_file(dropin).unwrap();
         for _ in 0..2 {
