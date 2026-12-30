@@ -9,10 +9,12 @@ A repository's `AGENTS.md` overrides these defaults, including base branch,
 scopes, checks, worktree location, and autonomous PR or merge cadence on
 integration branches.
 
-Unless repository `AGENTS.md` grants autonomous shipping on an integration
-branch, do only the steps the user asked for. Creating a branch does not mean
-pushing it, and opening a PR does not mean merging it. Never push to or merge
-into a protected release branch (such as `main`) without explicit approval.
+Unless repository `AGENTS.md` or an explicit user-approved session contract
+grants autonomous shipping on a non-protected integration branch (such as
+`feat/<topic>`), do only the steps the user asked for. Creating a branch does
+not mean pushing it, and opening a PR does not mean merging it. Never push to
+or merge into a protected base or release branch (such as `main` or `dev`)
+without explicit approval.
 
 ## Commits
 
@@ -30,7 +32,7 @@ into a protected release branch (such as `main`) without explicit approval.
 
 | Step | Command |
 | --- | --- |
-| Create | `git worktree add .worktrees/<topic> -b <type>/<topic>` |
+| Create | `git worktree add .worktrees/<topic> -b <type>/<topic> [<base-ref>]` |
 | Remove | `git worktree remove .worktrees/<topic>`, then `git branch -d <type>/<topic>` |
 
 - Place worktrees outside the repository (e.g., `../` or `/tmp`) when repo
@@ -43,20 +45,27 @@ into a protected release branch (such as `main`) without explicit approval.
 
 ## Push and PR
 
-- Keep one PR to one verified, reversible logical unit: iterate with multiple
-  commits and pushes on the topic branch until local checks, CI, and
-  target-environment validation pass, then squash-merge once.
+- Keep one PR to one verified, reversible logical unit: iterate on the topic
+  branch until local checks, CI, and (for PRs targeting a protected base branch)
+  target-environment validation pass, then squash-merge once. For slice PRs
+  targeting a feature integration branch (`feat/<topic>`), rely on automated
+  checks and runtime proof per slice, and run full target-environment UAT before
+  merging `feat/<topic>` into the base branch.
 - Split into separate PRs only when changes are orthogonal and should be
   independently revertible.
-- Push a new branch with `git push -u origin <branch>`.
-- Open the PR with `gh pr create` against the base branch (default branch unless
-  `AGENTS.md` names another) using a Conventional Commit title, a 1-2 sentence
-  TL;DR, and concrete verification results. Follow `.github/PULL_REQUEST_TEMPLATE.md`
-  when present.
-- Wait for required checks (`gh pr checks <n> --watch`) to pass before merging.
+- Push a new branch with `git push -u origin <branch>`. When rebasing an
+  unshared slice branch onto an updated integration branch, use
+  `git push --force-with-lease`. Never force-push a shared or protected branch.
+- Open the PR with `gh pr create` against the target branch (use
+  `--base <target>` for a non-default or integration branch; otherwise the
+  default branch or `AGENTS.md` base branch) using a Conventional Commit title,
+  a 1-2 sentence TL;DR, and concrete verification results. Follow
+  `.github/PULL_REQUEST_TEMPLATE.md` when present.
+- Wait for required checks (`gh pr checks <n> --watch`) to pass before merging;
+  if an integration branch has no remote CI workflow configured, require full
+  local verification gates to pass instead.
 - Merge by squash with `gh pr merge <n> --squash --delete-branch` (omit
-  `--delete-branch` if the branch is checked out in a separate worktree). Never
-  force-push a shared branch.
+  `--delete-branch` if the branch is checked out in a separate worktree).
 
 Report the branch, the checks and their results, and the commit, PR URL or
 merge state.
