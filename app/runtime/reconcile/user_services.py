@@ -763,7 +763,7 @@ def reconcile_user_services(
         and (
             prev_digests.get("vpn-unit") != expected_digests.get("vpn-unit")
             or (old_config != new_config and not migrating)
-            or vpn_plan.prev_builtin != vpns
+            or set(vpn_plan.prev_builtin) != set(vpns)
         )
     )
     removed_wg = do_wg and evaluate_service_handoff("wg.service", selected=has_wg, previously_managed=prev_wg, companion_owner=wg_owner).allowed

@@ -69,6 +69,25 @@ pub enum TopologyContribution {
 }
 
 type Link = (String, String);
+// Left row, right node, right row, channel. Rows identify endpoints only within their column.
+type CorridorEdge<'a> = (usize, &'a str, usize, &'a TopologyEdge);
+
+fn corridor_components(mut edges: Vec<CorridorEdge<'_>>) -> Vec<Vec<CorridorEdge<'_>>> {
+    let mut groups = Vec::new();
+    while let Some(seed) = edges.pop() {
+        let mut group = vec![seed];
+        let mut i = 0;
+        while i < group.len() {
+            let (left, _, right, _) = group[i];
+            group.extend(edges.extract_if(.., |e| e.0 == left || e.2 == right));
+            i += 1;
+        }
+        groups.push(group);
+    }
+    // Paint straight bars last so a crossing spine cannot overwrite their captions.
+    groups.sort_by_key(|group| matches!(group.as_slice(), [(left, _, right, _)] if left == right));
+    groups
+}
 
 const BOX_H: u16 = 3;
 const ROW_STEP: u16 = 4;
@@ -144,6 +163,13 @@ fn layout_dimensions(
     scale: Scale,
 ) -> (Vec<u16>, Vec<u16>, u16, u16, u16) {
     let (col_w, corridor_w) = compute_column_widths(graph, geom, scale);
+    // Even in a dense fleet there can be at most one independent bus per ingress node.
+    let corridor_w = if geom.cols.first() == Some(&Rank::Ingress) {
+        let ingress = geom.placements.values().filter(|p| p.col == 0).count();
+        corridor_w.max(ingress as u16 + 6)
+    } else {
+        corridor_w
+    };
     let mut col_x = Vec::with_capacity(col_w.len());
     let mut cursor = 0u16;
     for (i, &w) in col_w.iter().enumerate() {
@@ -507,7 +533,7 @@ impl TopologyGraph {
             let right_x = ox + col_x[c + 1];
 
             // Gather all edges connecting Col `c` and Col `c+1` (in either direction).
-            let mut corridor_edges: Vec<(usize, &str, usize, &TopologyEdge)> = vec![];
+            let mut corridor_edges: Vec<CorridorEdge<'_>> = vec![];
             for ((from, to), chans) in &self.edges {
                 let (Some(pf), Some(pt)) =
                     (self.layout.placements.get(from), self.layout.placements.get(to))
@@ -530,16 +556,28 @@ impl TopologyGraph {
                 continue;
             }
 
-            // A shared bus keeps Alma and Mesh fan-outs from overwriting one another.
-            if let [(row, _, target, edge)] = corridor_edges.as_slice() && row == target {
-                let selected = selected_card.is_some() && selected_card == edge.card.as_deref();
-                let ch = if matches!(edge.state, EdgeState::Active | EdgeState::Warn) { '━' } else { '╌' };
-                let start = if edge.label == "direct" { "◀" } else { "" };
-                let styles = edge_styles(edge.state, selected, p);
-                let bar = fill_labeled(&edge.label, corridor_w, ch, (start, "▶"), styles);
-                buf.set_line(left_x, oy + (*row as u16) * ROW_STEP + 1, &bar, corridor_w);
+            let groups = if self.layout.cols[c] == Rank::Ingress {
+                corridor_components(corridor_edges)
             } else {
-                self.draw_bus_corridor(buf, oy, (left_x, right_x), &corridor_edges, selected_card, p);
+                vec![corridor_edges]
+            };
+            // Crossed links need separate horizontal tracks as well as separate spines.
+            let right_oy = oy + u16::from(groups.len() > 1);
+            let mut spine_x = right_x - 3 - groups.len() as u16;
+            for group in groups {
+                if let [(row, _, target, edge)] = group.as_slice() && row == target {
+                    let selected = selected_card.is_some() && selected_card == edge.card.as_deref();
+                    let ch = if matches!(edge.state, EdgeState::Active | EdgeState::Warn) { '━' } else { '╌' };
+                    let start = if edge.label == "direct" { "◀" } else { "" };
+                    let styles = edge_styles(edge.state, selected, p);
+                    let bar = fill_labeled(&edge.label, corridor_w, ch, (start, "▶"), styles);
+                    buf.set_line(left_x, oy + (*row as u16) * ROW_STEP + 1, &bar, corridor_w);
+                } else {
+                    self.draw_bus_corridor(
+                        buf, (oy, right_oy), (left_x, spine_x, right_x), &group, selected_card, p,
+                    );
+                    spine_x += 1;
+                }
             }
         }
 
@@ -656,21 +694,20 @@ impl TopologyGraph {
     fn draw_bus_corridor(
         &self,
         buf: &mut Buffer,
-        oy: u16,
-        (left_x, right_x): (u16, u16),
-        edges: &[(usize, &str, usize, &TopologyEdge)],
+        (oy, right_oy): (u16, u16),
+        (left_x, spine_x, right_x): (u16, u16, u16),
+        edges: &[CorridorEdge<'_>],
         selected_card: Option<&str>,
         p: TuiTheme,
     ) {
-        let spine_x = right_x.saturating_sub(4);
-        let left_span = spine_x.saturating_sub(left_x);
+        let left_span = spine_x - left_x;
         let right_span = right_x.saturating_sub(spine_x + 1) as usize;
 
         // Best outgoing edge per left row.
-        let mut left_taps: BTreeMap<usize, &TopologyEdge> = BTreeMap::new();
+        let mut left_taps: BTreeMap<u16, &TopologyEdge> = BTreeMap::new();
         for &(lr, _, _, edge) in edges {
             left_taps
-                .entry(lr)
+                .entry(oy + lr as u16 * ROW_STEP + 1)
                 .and_modify(|cur| {
                     if edge_rank(edge, selected_card) < edge_rank(cur, selected_card) {
                         *cur = edge;
@@ -680,7 +717,7 @@ impl TopologyGraph {
         }
 
         // Best incoming reachability state per right row (reflects each target's live status!).
-        let mut right_taps: BTreeMap<usize, (EdgeState, bool)> = BTreeMap::new();
+        let mut right_taps: BTreeMap<u16, (EdgeState, bool)> = BTreeMap::new();
         for &(_, rid, rr, edge) in edges {
             let is_sel = selected_card.is_some() && selected_card == edge.card.as_deref();
             let eff = match edge.state {
@@ -691,7 +728,7 @@ impl TopologyGraph {
                 state => state,
             };
             right_taps
-                .entry(rr)
+                .entry(right_oy + rr as u16 * ROW_STEP + 1)
                 .and_modify(|cur| {
                     if (!is_sel, state_ord(eff)) < (!cur.1, state_ord(cur.0)) {
                         *cur = (eff, is_sel);
@@ -704,7 +741,7 @@ impl TopologyGraph {
         let mut any_active = false;
         let mut spine_sel = false;
         let mut spine_state = EdgeState::Off;
-        for (&lr, &edge) in &left_taps {
+        for (&y, &edge) in &left_taps {
             let is_sel = selected_card.is_some() && selected_card == edge.card.as_deref();
             let active = matches!(edge.state, EdgeState::Active | EdgeState::Warn);
             if active {
@@ -721,12 +758,11 @@ impl TopologyGraph {
             let bidir = edge.card.as_deref() == Some("wg") || edge.card.as_deref() == Some("tunnel");
             let start = if bidir && left_span >= 4 { "◀" } else { "" };
             let text = fill_labeled(&edge.label, left_span, ch, (start, ""), styles);
-            let y = oy + (lr as u16) * ROW_STEP + 1;
             buf.set_line(left_x, y, &text, left_span);
         }
 
         // Draw right horizontal arrows out of the spine into each destination box.
-        for (&rr, &(st, is_sel)) in &right_taps {
+        for (&y, &(st, is_sel)) in &right_taps {
             let active = matches!(st, EdgeState::Active | EdgeState::Warn);
             if active {
                 any_active = true;
@@ -741,42 +777,28 @@ impl TopologyGraph {
             } else {
                 String::new()
             };
-            let y = oy + (rr as u16) * ROW_STEP + 1;
             buf.set_stringn(spine_x + 1, y, arrow, right_span, style);
         }
 
         // Draw vertical bus spine and exact junctions across [min_y..=max_y].
-        let min_row = left_taps
-            .keys()
-            .chain(right_taps.keys())
-            .copied()
-            .min()
-            .unwrap_or(0);
-        let max_row = left_taps
-            .keys()
-            .chain(right_taps.keys())
-            .copied()
-            .max()
-            .unwrap_or(0);
-        let min_y = oy + (min_row as u16) * ROW_STEP + 1;
-        let max_y = oy + (max_row as u16) * ROW_STEP + 1;
+        let taps = left_taps.keys().chain(right_taps.keys()).copied();
+        let min_y = taps.clone().min().unwrap();
+        let max_y = taps.max().unwrap();
         let spine_st = edge_style(spine_state, spine_sel, p);
         for y in min_y..=max_y {
-            let row_opt = (y > oy && (y - oy - 1).is_multiple_of(ROW_STEP))
-                .then(|| ((y - oy - 1) / ROW_STEP) as usize);
-            let has_l = row_opt.is_some_and(|r| left_taps.contains_key(&r));
-            let has_r = row_opt.is_some_and(|r| right_taps.contains_key(&r));
+            let has_l = left_taps.contains_key(&y);
+            let has_r = right_taps.contains_key(&y);
+            // Let an independent horizontal channel cross without drawing a junction.
+            if !has_l && !has_r && matches!(buf[(spine_x, y)].symbol(), "━" | "╌") {
+                continue;
+            }
             let has_u = y > min_y;
             let has_d = y < max_y;
             let glyph = junction_glyph(has_u, has_d, has_l, has_r, any_active);
             // Color junction by selected tap if present on this row, else spine style.
-            let j_style = row_opt
-                .and_then(|r| {
-                    left_taps
-                        .get(&r)
-                        .filter(|e| selected_card.is_some() && selected_card == e.card.as_deref())
-                        .map(|e| edge_style(e.state, true, p))
-                })
+            let j_style = left_taps.get(&y)
+                .filter(|e| selected_card.is_some() && selected_card == e.card.as_deref())
+                .map(|e| edge_style(e.state, true, p))
                 .unwrap_or(spine_st);
             buf.set_string(spine_x, y, glyph, j_style);
         }
@@ -1277,6 +1299,32 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_ingress_channels_do_not_share_a_spine_or_state() {
+        let mut snap = crate::tui::tests::easytier_fixture();
+        let data = snap.data.as_mut().unwrap();
+        data.hosts.remove("cluster");
+        snap.network.peers.clear();
+        data.hosts.get_mut("host-a").unwrap().bundles = Some(vec!["alma".into()]);
+        data.network.mesh.relays.push("edge".into());
+        data.hosts.insert("edge".into(), crate::model::HostSpec {
+            bundles: Some(vec![]), trust: Some(Trust::Public), ..Default::default()
+        });
+        snap.network.mesh.as_mut().unwrap().relays.clear();
+        snap.network.machine = "host-a".into();
+        snap.network.alma = relay_fixture().network.alma;
+        let mut app = App::new(snap);
+        let aligned = preview(&app);
+        assert!(aligned.contains("━ alma relay ━") && aligned.contains("╌ mesh relay ╌"), "{aligned}");
+        assert!(!aligned.contains(['┃', '╎']), "{aligned}");
+
+        app.snapshot.data.as_mut().unwrap().network.order = vec!["host-b".into()];
+        app.refresh_connections();
+        let crossed = preview(&app);
+        let gap = crossed.lines().nth(3).unwrap();
+        assert!(gap.contains('┃') && gap.contains('╎'), "{crossed}");
+    }
+
+    #[test]
     fn declared_roles_and_sparse_edges_override_trust_and_wg() {
         let mut snap = crate::tui::tests::easytier_fixture();
         let d = snap.data.as_mut().unwrap();
@@ -1438,6 +1486,37 @@ mod tests {
             assert_eq!(local.state, expected);
             assert_eq!(serde_json::to_value(app.snapshot.network.peers[0].route_class).unwrap(), route);
         }
+    }
+
+    #[test]
+    fn active_mesh_relay_requires_an_unambiguous_live_connection() {
+        let mut snap = crate::tui::tests::easytier_fixture();
+        let mesh = snap.network.mesh.as_mut().unwrap();
+        mesh.peers[0].route = "mesh-relay";
+        mesh.relays.clear();
+        let mut app = App::new(snap);
+        let state = |app: &App, id: &str| app.topology.edges[&(id.into(), "host-a".into())][0].state;
+        assert_eq!(state(&app, "@mesh"), EdgeState::Off);
+
+        let data = app.snapshot.data.as_mut().unwrap();
+        for id in ["east", "west"] {
+            data.network.mesh.relays.push(id.into());
+            data.hosts.insert(id.into(), crate::model::HostSpec {
+                bundles: Some(vec![]), trust: Some(Trust::Public), ..Default::default()
+            });
+        }
+        let connect = |app: &mut App, name: &str| {
+            app.snapshot.network.mesh.as_mut().unwrap().relays.push(crate::mesh::MeshRelayInfo {
+                name: name.into(), rtt_ms: None,
+            });
+            app.refresh_connections();
+        };
+        connect(&mut app, "EAST");
+        assert_eq!(state(&app, "east"), EdgeState::Active);
+        assert_eq!(state(&app, "west"), EdgeState::Off);
+        connect(&mut app, "west");
+        assert_eq!(state(&app, "east"), EdgeState::Info);
+        assert_eq!(state(&app, "west"), EdgeState::Info);
     }
 
     #[test]

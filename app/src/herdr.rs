@@ -869,11 +869,18 @@ fn cmd_status(probe: bool, json_out: bool) -> Result<i32> {
     })
 }
 
+fn sync_targets(data: &ChezmoiData) -> Result<&[String]> {
+    if !data.fleet_loaded {
+        bail!("fleet.json unavailable or rejected; run dotfiles sync outside the agent jail");
+    }
+    Ok(data.network.herdr_required_for(&data.host))
+}
+
 fn cmd_sync(dry_run: bool) -> Result<i32> {
-    let herdr_bin = require_herdr_bin()?;
     let (_, data) = deployed_context_strict(&home_dir())
         .ok_or_else(|| anyhow::anyhow!("missing deployed context; run dotfiles sync"))?;
-    let declared = data.network.herdr_required_for(&data.host);
+    let declared = sync_targets(&data)?;
+    let herdr_bin = require_herdr_bin()?;
     let saved = list_saved_machines(&herdr_bin).map_err(|e| anyhow::anyhow!(e))?;
     let plan = plan_sync(declared, &saved);
     let u = Ui::stdout();
@@ -1274,6 +1281,16 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_requires_an_accepted_fleet_even_for_an_empty_peer_list() {
+        let mut data: ChezmoiData = serde_json::from_value(serde_json::json!({
+            "host": "box", "overlay": {"attached": true}, "fleet_loaded": true
+        })).unwrap();
+        assert!(super::sync_targets(&data).is_err());
+        data.fleet_loaded = true;
+        assert!(super::sync_targets(&data).unwrap().is_empty());
     }
 
     #[test]

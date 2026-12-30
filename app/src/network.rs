@@ -1115,7 +1115,9 @@ impl PeerStatus {
         // TCP to a mapped address can terminate on the anchor, even with incomplete RPC.
         let allow_tcp = if self.via_mesh() {
             let report = mesh.filter(|m| m.active())?;
-            ip.parse().is_ok_and(|addr| direct_mesh_peer(report, addr))
+            ip.parse().is_ok_and(|addr| {
+                !mesh::is_mesh_proxy_ip(addr) && direct_mesh_peer(report, addr)
+            })
         } else {
             true
         };
@@ -1135,13 +1137,13 @@ fn rpc_route(m: &MeshStatusReport, ip: Ipv4Addr) -> Option<&mesh::MeshPeerInfo> 
 }
 
 fn direct_mesh_peer(report: &MeshStatusReport, ip: Ipv4Addr) -> bool {
-    !mesh::is_mesh_proxy_ip(ip)
-        && (mesh::is_mesh_ip(ip) || report.peers.iter().any(|p| p.ipv4 == ip))
+    report.proxy_anchor(ip).is_none()
+        && (report.peers.iter().any(|p| p.ipv4 == ip)
+            || (report.rpc_partial && mesh::is_mesh_ip(ip)))
 }
 
 fn missing_anchor(report: &MeshStatusReport, ip: Option<Ipv4Addr>) -> bool {
-    !report.rpc_partial
-        && ip.is_some_and(|addr| !direct_mesh_peer(report, addr) && report.proxy_anchor(addr).is_none())
+    !report.rpc_partial && ip.is_some_and(|addr| rpc_route(report, addr).is_none())
 }
 
 fn mesh_route(
@@ -2032,10 +2034,9 @@ mod tests {
         assert!(unknown.probe_target("off-campus", Some(&status)).is_none());
 
         status.peers[0].ipv4 = custom.parse().unwrap();
-        for addr in [custom, "100.64.10.2"] {
-            let direct = peer(addr, &status);
-            assert_eq!(direct.probe_target("off-campus", Some(&status)).unwrap().tcp_port, Some(22));
-        }
+        let direct = peer(custom, &status);
+        assert_eq!(direct.probe_target("off-campus", Some(&status)).unwrap().tcp_port, Some(22));
+        assert!(peer("100.64.10.2", &status).probe_ip.is_none());
         status.interface = false;
         for addr in ["100.64.10.2", "100.64.11.1"] {
             let down = peer(addr, &status);
@@ -2043,6 +2044,36 @@ mod tests {
             assert_eq!(down.route_class, RouteClass::Mesh);
             assert!(down.probe_target("off-campus", Some(&status)).is_none());
         }
+    }
+
+    #[test]
+    fn mapped_address_in_default_peer_subnet_never_allows_tcp() {
+        let address = "100.64.10.7";
+        let mut report = MeshStatusReport {
+            state: "active".into(),
+            interface: true,
+            peers: vec![mesh::MeshPeerInfo {
+                hostname: "anchor".into(),
+                ipv4: "192.0.2.2".parse().unwrap(),
+                route: "mesh-direct",
+                rtt_ms: None,
+                proxy_cidrs: vec![format!("{address}/32")],
+            }],
+            ..Default::default()
+        };
+        let cfg = SshHostConfig { hostname: address.into(), port: 22, ..Default::default() };
+        let spec = NetworkSpec::default();
+        let routes = PeerRoutes::new(&spec, Some(&report), |_| Some("mesh0".into()));
+        let mut peer = collect_peer_one("shared", None, &routes, false, Some(cfg), false, &[]).unwrap();
+        assert_eq!(peer.proxy_anchor.as_deref(), Some("anchor"));
+        for partial in [true, false] {
+            report.rpc_partial = partial;
+            assert_eq!(peer.probe_target("off-campus", Some(&report)).unwrap().tcp_port, None);
+        }
+        report.peers.clear();
+        peer.invalidate_mesh_route(&report);
+        assert_eq!(peer.route_detail, "mesh0 unrouted");
+        assert!(peer.probe_ip.is_none());
     }
 
     #[test]

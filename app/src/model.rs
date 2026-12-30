@@ -21,6 +21,9 @@ pub struct ChezmoiData {
     pub wireguard: WireguardDefaults,
     #[serde(default)]
     pub network: NetworkSpec,
+    /// Only set after accepting the private fleet paired with the deployed context.
+    #[serde(skip)]
+    pub fleet_loaded: bool,
     #[serde(default)]
     pub host: String,
     #[serde(default)]
@@ -498,6 +501,22 @@ pub struct HostSpec {
     pub legacy_alma: Option<serde_json::Value>,
     #[serde(rename = "mesh", default, skip_serializing)]
     pub legacy_mesh: Option<serde_json::Value>,
+    // Host extensions are allowed, but silently dropping old subscriptions can authorize WG.
+    #[serde(
+        rename = "networkTier",
+        alias = "networkOrder",
+        alias = "vpns",
+        alias = "tunnels",
+        alias = "herdrMachines",
+        default,
+        skip_serializing,
+        deserialize_with = "reject_host_relationship"
+    )]
+    pub _retired_network: (),
+}
+
+fn reject_host_relationship<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom("retired host relationship; use data/network.toml"))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1193,6 +1212,13 @@ pub struct FullSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_host_relationships_are_rejected_even_when_empty() {
+        for key in ["networkTier", "networkOrder", "vpns", "tunnels", "herdrMachines"] {
+            assert!(serde_json::from_value::<HostSpec>(serde_json::json!({(key): null})).is_err());
+        }
+    }
 
     #[test]
     fn trust_profiles_hosts_and_keys_are_orthogonal() {

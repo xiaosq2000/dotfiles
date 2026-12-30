@@ -1575,6 +1575,21 @@ def test_integrations_pnpm_herdr_git_and_zotero_isolation() -> None:
 
 
 class NetworkDigestTests(unittest.TestCase):
+    def test_vpn_migration_ignores_subscription_order(self) -> None:
+        with ReconcileEnv() as env:
+            log = env.home / "systemctl.log"
+            units = ("vpn@z.service", "vpn@a.service")
+            env.stub_systemctl(log=log, list_units=units, active_units=units)
+            env.stub_dotfiles()
+            env.write_state({"user-services": {"status": "ok", "state": {
+                "vpns": ["z", "a"], "digests": {"vpn-unit": "v1", "vpns-config": "a" * 64},
+            }}})
+            env.write_cfg({"vpns": ["a", "z"], "digests": {"vpn_unit": "v1", "vpns_config": "json:" + "b" * 64}})
+            _, result = env.run_json(["--domain", "user-services"])
+            assert result["status"] == "ok", result
+            assert "restart --no-block vpn@" not in log.read_text()
+            assert env.read_state()["domains"]["user-services"]["state"]["vpns"] == ["a", "z"]
+
     def test_vpn_catalog_restart_boundary(self) -> None:
         with ReconcileEnv() as env:
             log = env.home / "systemctl.log"
@@ -2610,6 +2625,7 @@ def main() -> int:
     test_handoff_apt_and_direct_contracts()
     test_skills_sync_and_cli()
     test_integrations_pnpm_herdr_git_and_zotero_isolation()
+    NetworkDigestTests("test_vpn_migration_ignores_subscription_order").debug()
     NetworkDigestTests("test_vpn_catalog_restart_boundary").debug()
     test_network_service_plans()
     test_user_services_scoping_bus_and_errors()

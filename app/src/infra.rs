@@ -509,6 +509,7 @@ pub fn deployed_context_strict(home: &Path) -> Option<(String, ChezmoiData)> {
             merged_hosts.insert(active_host, auth_host);
         }
         ctx.data.hosts = merged_hosts;
+        ctx.data.fleet_loaded = true;
         ctx.data.network = fleet.network;
         ctx.data.vpns = fleet.vpns;
         ctx.data.wireguard = fleet.wireguard;
@@ -791,7 +792,15 @@ mod tests {
             serde_json::json!({"server": {"description": "Server", "bundles": ["core"], "manageSystem": false}}),
         );
         let ctx_ok = read_context(&cfg.join("context.json")).unwrap();
-        assert!(read_fleet(&cfg.join("fleet.json"), &ctx_ok).is_some());
+        let path = cfg.join("fleet.json");
+        assert!(read_fleet(&path, &ctx_ok).is_some());
+
+        // The generation digest excludes network relationships, so a pre-cut v2 fleet can match.
+        let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        legacy["vpns"]["campus"].as_object_mut().unwrap().remove("clients");
+        legacy["hosts"]["box"]["vpns"] = serde_json::json!(["campus"]);
+        fs::write(&path, legacy.to_string()).unwrap();
+        assert!(read_fleet(&path, &ctx_ok).is_none());
 
         // 2. Tampering fleet.profiles.server.bundles while preserving generation is rejected.
         write_pair(

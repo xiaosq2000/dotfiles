@@ -406,6 +406,12 @@ clients = ["demo-box"]
     for file, entry, error in (
         ("vpns.toml", "", "private overlay data/vpns.toml is retired"),
         ("zz-bad.toml", 'network.order = ["192.0.2.1"]', "network.order"),
+        ("zz-bad.toml", 'network.order = ["relay", "relay"]', "network.order: duplicate host ID"),
+        ("zz-bad.toml", 'network.mesh.relays = ["relay", "relay"]', "network.mesh.relays: duplicate host ID"),
+        ("zz-bad.toml", 'network.mesh.proxies.anchor = ["relay", "relay"]', "network.mesh.proxies.anchor: duplicate host ID"),
+        ("zz-bad.toml", 'network.tunnels.anchor = ["relay", "relay"]', "network.tunnels.anchor: duplicate host ID"),
+        ("zz-bad.toml", 'network.herdr.required.anchor = ["relay", "relay"]', "network.herdr.required.anchor: duplicate host ID"),
+        ("zz-bad.toml", 'vpns.example.clients = ["anchor", "anchor"]', "vpns.example.clients: duplicate host ID"),
         ("zz-bad.toml", 'network.herdr.required.anchor = ["relay:22"]', "network.herdr.required"),
         ("zz-bad.toml", 'network.tunnels.anchor = "relay"', "network.tunnels"),
         ("zz-bad.toml", 'network.mesh.proxies.relay = ["demo-box"]', "anchor must select mesh"),

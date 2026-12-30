@@ -88,6 +88,24 @@ fn mesh_privacy_covers_machines_herdr_and_live_tunnel_toasts_without_rpc() {
 }
 
 #[test]
+fn wg_errors_follow_live_privacy_toggles() {
+    use super::{App, adapters, tests::mesh_fixture};
+
+    let mut app = App::new(mesh_fixture());
+    let err = anyhow::anyhow!("invalid topology address 192.0.2.7");
+    for action in ["toggle", "restart"] {
+        app.mask_ips = true;
+        app.show_toast(adapters::wg_failure("private-link", action, &err));
+        let masked = format!("Failed to {action} WireGuard.");
+        assert_eq!(app.status_msg.as_deref(), Some(masked.as_str()));
+        app.toggle_privacy();
+        assert!(app.status_msg.as_deref().unwrap().contains("192.0.2.7"));
+        app.toggle_privacy();
+        assert_eq!(app.status_msg.as_deref(), Some(masked.as_str()));
+    }
+}
+
+#[test]
 fn vpn_profile_and_disconnect_toasts_follow_live_privacy_toggles() {
     use super::{App, Tab, adapters, tests::easytier_fixture};
     use crossterm::event::KeyCode;

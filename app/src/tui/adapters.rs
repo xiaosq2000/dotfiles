@@ -825,6 +825,13 @@ pub(super) fn vpn_disconnect_toasts(display: &str) -> [Toast; 3] {
     ]
 }
 
+pub(super) fn wg_failure(name: &str, action: &str, err: &anyhow::Error) -> Toast {
+    Toast::private(
+        format!("Failed to {action} {name}: {err:#}"),
+        format!("Failed to {action} WireGuard."),
+    )
+}
+
 pub(super) fn tunnel_toast(app: &App, targets: &[String], verb: &str) -> Toast {
     let message = |mask| {
         let names = targets.iter().map(|t| host_label_for(app, t, mask)).collect::<Vec<_>>();
@@ -873,7 +880,8 @@ pub(super) fn topology(app: &App) -> Vec<TopologyContribution> {
     };
     let mesh_fleet = mesh_fleet(app, &resolved_hosts);
     let active_mesh = mesh.filter(|m| m.active());
-    let relay = active_mesh.and_then(|m| m.relays.first());
+    let live_relays = active_mesh.map(|m| m.relays.as_slice()).unwrap_or_default();
+    let relay = live_relays.first();
     let relays = data.map(|d| d.network.mesh.relays.as_slice()).unwrap_or_default();
     if mesh_fleet {
         let ingress: Vec<_> = if relays.is_empty() {
@@ -890,10 +898,13 @@ pub(super) fn topology(app: &App) -> Vec<TopologyContribution> {
                     || p.proxy_anchor.as_ref().unwrap_or(&p.name).eq_ignore_ascii_case(name))
             });
             for &from in &ingress {
-                let connected = active_mesh.is_some_and(|m| m.relays.iter().any(|r| {
-                    ingress.len() == 1 || r.name.eq_ignore_ascii_case(from)
-                }));
-                let state = if relayed && active_mesh.is_some() && (connected || ingress.len() == 1) {
+                let connected = live_relays.iter().any(|r| {
+                    from == "@mesh" || (ingress.len() == 1 && live_relays.len() == 1)
+                        || r.name.eq_ignore_ascii_case(from)
+                });
+                // The RPC projection retains route class, not the next hop. With multiple
+                // live relays a relayed route cannot identify which one carries traffic.
+                let state = if connected && relayed && live_relays.len() == 1 {
                     EdgeState::Active
                 } else if connected {
                     EdgeState::Info

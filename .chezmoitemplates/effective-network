@@ -43,6 +43,7 @@
 {{-   end -}}
 {{-   range $key, $ids := $lists -}}
 {{-     if not (kindIs "slice" $ids) -}}{{ fail (printf "%s must be a list" $key) }}{{- end -}}
+{{-     if ne (len $ids) (len (uniq $ids)) -}}{{ fail (printf "%s: duplicate host ID" $key) }}{{- end -}}
 {{-     range $id := $ids -}}
 {{-       if not (and (kindIs "string" $id) (regexMatch $symbol $id) (hasKey $.hosts $id)) -}}{{ fail (printf "%s: expected a symbolic host ID, got %v" $key $id) }}{{- end -}}
 {{-       if hasPrefix "network.mesh." $key -}}
