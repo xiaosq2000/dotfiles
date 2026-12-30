@@ -49,6 +49,7 @@ Digest the authoritative VPN source, including comments and whitespace.
 {{-   $systemTreeDigest = (join "\n" $sysParts | sha256sum) -}}
 {{- end -}}
 {{- $tmplDigests := dict
+      "alma_policy" (dict "rel" "private_dot_config/dotfiles/policy.json.tmpl" "required" $h.alma)
       "pixi_global" (dict "rel" "dot_pixi/manifests/pixi-global.toml.tmpl" "required" (gt (len $selection.packages) 0))
       "mise_config" (dict "rel" "private_dot_config/mise/config.toml.tmpl" "required" (gt (len $selection.mise) 0))
       "downloads" (dict "rel" "private_dot_config/dotfiles/downloads.json.tmpl" "required" (gt (len $selection.downloads) 0))
@@ -62,7 +63,6 @@ Digest the authoritative VPN source, including comments and whitespace.
       "vpn_unit" "private_dot_config/systemd/user/vpn@.service"
       "wg_unit" "private_dot_config/systemd/user/wg.service"
       "alma_unit" "private_dot_config/systemd/user/alma-server.service"
-      "alma_policy" ".chezmoidata/policy.toml"
       "pre_commit_config" ".pre-commit-config.yaml"
       "secret_hook" ".github/scripts/check-secrets.py"
 -}}

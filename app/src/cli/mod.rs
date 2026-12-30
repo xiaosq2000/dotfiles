@@ -69,6 +69,14 @@ enum Commands {
     #[command(name = "__runtime-check", hide = true)]
     RuntimeCheck,
 
+    #[command(name = "__alma-exec-bwrap", hide = true)]
+    AlmaExecBwrap {
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Vec<u16>,
+        #[arg(last = true, required = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+
     #[command(name = "alma-sandbox", hide = true)]
     AlmaSandbox {
         #[arg(long)]
@@ -535,6 +543,7 @@ pub fn run() -> anyhow::Result<i32> {
         Some(Commands::Fetch { args }) => commands::exec_helper("dotfiles-fetch", &args),
         Some(Commands::RuntimeCheck) => Ok(i32::from(commands::checked_runtime().is_none())),
         Some(Commands::AlmaSandbox { dry_run, args }) => commands::cmd_alma_sandbox(dry_run, &args),
+        Some(Commands::AlmaExecBwrap { port, args }) => crate::jail::exec_alma_bwrap(port, &args),
         Some(Commands::Jail { args }) => crate::jail::run(&args),
         Some(Commands::Agent { action }) => match action {
             AgentAction::Skills { args } => {

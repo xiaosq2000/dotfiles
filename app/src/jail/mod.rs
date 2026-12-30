@@ -400,16 +400,7 @@ fn launch(args: Args) -> Result<i32> {
     }
     let bin = crate::infra::which("bwrap").context("bwrap not found on PATH")?;
     stage_absent_rw_masks(&plan)?;
-    if !ports.is_empty() || (!plan.access.allow_x11 && landlock_abi_version() >= 6) {
-        if bin.metadata().context("cannot stat bwrap")?.mode() & libc::S_ISUID != 0 {
-            ensure!(
-                ports.is_empty(),
-                "setuid bwrap cannot inherit Landlock TCP port blocks for {ports:?} (use non-setuid bwrap)"
-            );
-        } else {
-            enforce_landlock_net_denylist(ports, !plan.access.allow_x11)?;
-        }
-    }
+    restrict_bwrap(&bin, ports, !plan.access.allow_x11)?;
     Err(Command::new(bin)
         .arg0(&argv[0])
         .args(&argv[1..])
@@ -417,6 +408,39 @@ fn launch(args: Args) -> Result<i32> {
         .envs(env)
         .exec())
     .context("cannot execute bwrap")
+}
+
+fn restrict_bwrap(bin: &Path, ports: &[u16], scope_abstract_unix: bool) -> Result<()> {
+    if !ports.is_empty() || (scope_abstract_unix && landlock_abi_version() >= 6) {
+        if bin.metadata().context("cannot stat bwrap")?.mode() & libc::S_ISUID != 0 {
+            ensure!(
+                ports.is_empty(),
+                "setuid bwrap cannot inherit Landlock TCP port blocks for {ports:?} (use non-setuid bwrap)"
+            );
+        } else {
+            enforce_landlock_net_denylist(ports, scope_abstract_unix)?;
+        }
+    }
+    Ok(())
+}
+
+// The runtime already pinned the mount FDs and sanitized the environment.
+// Restrict this process, then replace it without spawning or reopening paths.
+pub fn exec_alma_bwrap(mut ports: Vec<u16>, args: &[std::ffi::OsString]) -> Result<i32> {
+    let alma_port = std::env::var("ALMA_PORT")?.parse::<u16>()?;
+    ports.extend(policy::DEFAULT_BLOCKED_TCP_PORTS);
+    if alma_port == crate::alma::ALMA_DEFAULT_PORT {
+        ports.retain(|&p| p != alma_port);
+    }
+    ensure!(
+        alma_port != 0 && !ports.contains(&alma_port),
+        "invalid or reserved ALMA_PORT: {alma_port}"
+    );
+    ports.sort_unstable();
+    ports.dedup();
+    let bin = crate::infra::which("bwrap").context("bwrap not found on PATH")?;
+    restrict_bwrap(&bin, &ports, true)?;
+    Err(Command::new(bin).args(args).exec()).context("cannot execute bwrap")
 }
 
 pub fn run(args: &[String]) -> Result<i32> {

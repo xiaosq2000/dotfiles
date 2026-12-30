@@ -1873,6 +1873,40 @@ def test_user_services_scoping_bus_and_errors() -> None:
         assert r_c["status"] == "ok" and env.read_state()["domains"]["user-services"]["status"] == "error"
 
 
+def test_alma_rendered_policy_restart() -> None:
+    if not (chezmoi := shutil.which("chezmoi")):
+        return
+    with ReconcileEnv("dotfiles-alma-policy-") as env:
+        log = env.home / "systemctl.log"
+        env.stub_systemctl(log=log, active_units=("alma-server.service",))
+        env.install_alma_bin()
+        shim = env.home / ".local/share/mise/shims/dotfiles"
+        shim.parent.mkdir(parents=True)
+        shim.symlink_to(env.stub_dotfiles())
+
+        def reconcile(overlays: dict, *, restart: bool) -> None:
+            data = {"profile": "server", "host": "", "policy": {"overlays": overlays}}
+            cmd = [chezmoi, "--source", str(ROOT), "--no-tty", "--override-data",
+                   json.dumps(data), "execute-template", "--file"]
+            templates = ROOT / "private_dot_config/dotfiles"
+            policy = subprocess.check_output([*cmd, templates / "policy.json.tmpl"], env=env.env())
+            manifest = subprocess.check_output([*cmd, templates / "reconcile.json.tmpl"], env=env.env())
+            digest = json.loads(manifest)["digests"]["alma_policy"]
+            assert digest == hashlib.sha256(policy).hexdigest()
+            env.write_cfg({"bundles": ["core", "alma"], "alma": True, "alma_always_on": True,
+                           "digests": {"alma_policy": digest}})
+            log.write_text("")
+            _, result = env.run_json(["--domain", "user-services"])
+            assert result["status"] == "ok", result
+            assert ("restart alma-server.service" in log.read_text()) == restart, log.read_text()
+
+        reconcile({}, restart=True)
+        ports = {"local": {"jail": {"blocked_tcp_ports": [23456]}}}
+        reconcile(ports, restart=True)
+        reconcile(ports, restart=False)
+        reconcile({**ports, "shared": {"secrets": {"masked_dirs": ["Projects/private"]}}}, restart=True)
+
+
 def test_user_services_deployed_digests() -> None:
     with ReconcileEnv("dotfiles-rec-digests-") as env:
         sc_log, df_log = env.home / "sc.log", env.home / "df.log"
@@ -2535,6 +2569,7 @@ def main() -> int:
     test_integrations_pnpm_herdr_git_and_zotero_isolation()
     test_network_service_plans()
     test_user_services_scoping_bus_and_errors()
+    test_alma_rendered_policy_restart()
     test_user_services_deployed_digests()
     test_system_initramfs_and_disable_fail_closed()
     test_companion_execution()

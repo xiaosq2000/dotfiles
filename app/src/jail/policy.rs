@@ -12,6 +12,8 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
 }
 
+pub(super) const DEFAULT_BLOCKED_TCP_PORTS: &[u16] = &[crate::alma::ALMA_DEFAULT_PORT, 23004];
+
 /// Fallback for standalone installations. The denylist is also a floor for deployed policies.
 pub fn default_policy() -> PolicyFile {
     let agent = |dir: &str, auth: &[&str]| PolicyAgentJail {
@@ -70,7 +72,7 @@ pub fn default_policy() -> PolicyFile {
         jail: PolicyJail {
             hide_system_dirs: strings(&["/etc/ssh/ssh_config.d", "/run/dbus"]),
             hide_home_dirs: strings(&[".cache/zsh", ".cache/pre-commit", ".cache/nvim"]),
-            blocked_tcp_ports: vec![23001, 23004],
+            blocked_tcp_ports: DEFAULT_BLOCKED_TCP_PORTS.to_vec(),
             gh_agent_dir: ".config/gh-agent".into(),
             home_ro_dirs: strings(&[
                 ".pixi",
