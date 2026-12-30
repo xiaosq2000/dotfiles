@@ -1794,11 +1794,15 @@ exit 0
     stub_sc.write_text(
         f'#!/bin/sh\n'
         f'case "$2" in\n'
+        f'  list-units) if [ -f "{sc_state}" ]; then echo "wg.service loaded active running WG"; fi; exit 0 ;;\n'
         f'  enable) touch "{sc_state}"; exit 0 ;;\n'
-        f'  disable|stop) rm -f "{sc_state}"; exit 0 ;;\n'
+        f'  disable) rm -f "{sc_state}"; exit 0 ;;\n'
+        f'  stop) exit 0 ;;\n'
         f'  restart|try-restart) [ -f "{sc_state}" ] && exit 0; exit 0 ;;\n'
         f'  is-active) if [ -f "{sc_state}" ]; then echo active; exit 0; else echo inactive; exit 3; fi ;;\n'
-        f'  is-enabled) if [ -f "{sc_state}" ]; then echo enabled; exit 0; else echo disabled; exit 1; fi ;;\n'
+        f'  is-enabled)\n'
+        f'    if [ -n "$WG_TEST_ENABLE_ERROR" ]; then exit 124; fi\n'
+        f'    if [ -f "{sc_state}" ]; then echo enabled; exit 0; else echo disabled; exit 1; fi ;;\n'
         f'  *) exit 0 ;;\n'
         f'esac\n'
     )
@@ -1840,12 +1844,16 @@ exit 0
         f'    if [ -f "{nm_conn_created}" ] && [ "$req_id" = "$cur_id" ]; then\n'
         f'      ctype=$(cat "{nm_conn_type_file}" 2>/dev/null || echo wireguard)\n'
         f'      ciface=$(cat "{nm_conn_iface_file}" 2>/dev/null || echo wg0)\n'
-        f'      printf "connection.uuid:11111111-2222-3333-4444-555555555555\\nconnection.type:%s\\nconnection.interface-name:%s\\nconnection.permissions:user:%s\\n" "$ctype" "$ciface" "${{USER:-testuser}}"\n'
+        f'      printf "connection.uuid:11111111-2222-3333-4444-555555555555\\nconnection.id:%s\\nconnection.type:%s\\nconnection.interface-name:%s\\nconnection.permissions:user:%s\\nipv4.addresses:100.64.0.3/24\\n" "$cur_id" "$ctype" "$ciface" "${{USER:-testuser}}"\n'
         f'      exit 0\n'
         f'    else\n'
         f'      exit 10\n'
         f'    fi\n'
         f'    ;;\n'
+        f'  "connection delete uuid 11111111-2222-3333-4444-555555555555")\n'
+        f'    rm "{nm_conn_created}"; exit $? ;;\n'
+        f'  "-t -f UUID,TYPE connection show")\n'
+        f'    if [ -f "{nm_conn_created}" ]; then echo 11111111-2222-3333-4444-555555555555:wireguard; fi; exit 0 ;;\n'
         f'  *"connection up uuid 11111111-2222-3333-4444-555555555555"*)\n'
         f'    printf "%s\\n" "$@" > "{nm_up_argv}"\n'
         f'    last=""\n'
@@ -1905,6 +1913,7 @@ exit 0
         "DOTFILES_SING_BOX_BIN": str(stub_sb),
         "DOTFILES_WG_SSH_USER": "testuser",
         "DOTFILES_WG_SYS_NET": str(nm_sys_net),
+        "USER": pwd.getpwuid(os.getuid()).pw_name,
     }
     denied_wg = subprocess.run(
         [*CMD, "network", "wg", "on"],
@@ -2017,6 +2026,19 @@ exit 0
     subprocess.run([*CMD, "network", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
     assert not dropin.exists(), "wg off must remove 10-dotfiles-wg.conf"
     assert not (nm_sys_net / "wg0").exists(), "wg off must bring wg0 down"
+    assert nm_conn_created.exists(), "ordinary off must preserve the profile"
+    topology = topo_path.read_bytes()
+    sc_state.touch()
+    probe_error = subprocess.run(
+        [*CMD, "network", "wg", "off", "--retire"],
+        env={**wg_env, "WG_TEST_ENABLE_ERROR": "1"}, capture_output=True, text=True,
+    )
+    assert probe_error.returncode and "exit 124" in probe_error.stderr, probe_error
+    assert sc_state.exists() and nm_conn_created.exists()
+    for _ in range(2):
+        subprocess.run([*CMD, "network", "wg", "off", "--retire"], env=wg_env, capture_output=True, check=True)
+        assert not sc_state.exists() and not nm_conn_created.exists() and not dropin.exists()
+        assert wg_pk.read_text().strip() == gen_priv and topo_path.read_bytes() == topology
 
     # Legacy user-owned `wg0` NM profile is renamed in-place to `Test Mesh` preserving its UUID.
     gdbus_log.write_text("", encoding="utf-8")
@@ -2043,6 +2065,9 @@ exit 0
     assert "Host mesh-hub-wg\n" in ws_dropin_txt
     subprocess.run([*CMD, "network", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
     assert not dropin.exists(), "responder wg off must remove 10-dotfiles-wg.conf"
+    sc_state.touch()
+    subprocess.run([*CMD, "network", "wg", "off", "--retire"], env=wg_env, capture_output=True, check=True)
+    assert not sc_state.exists() and not nm_conn_created.exists()
     deploy_wg_host("host-b")
 
     # Unrelated NM profile named `Test Mesh` must be refused instead of overwritten.

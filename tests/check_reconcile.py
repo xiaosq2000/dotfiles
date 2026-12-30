@@ -15,7 +15,10 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from chezmoi_fixture import apply_container
+if __package__:
+    from .chezmoi_fixture import apply_container
+else:
+    from chezmoi_fixture import apply_container
 
 ROOT = Path(__file__).resolve().parents[1]
 LIBEXEC = ROOT / "app/runtime"
@@ -1634,6 +1637,69 @@ class NetworkDigestTests(unittest.TestCase):
                 assert stored["vpns-config"] == current
 
 
+class WgRetirementTests(unittest.TestCase):
+    args = ["--trigger", "sync", "--domain", "user-services"]
+
+    def setUp(self) -> None:
+        self.env = env = self.enterContext(ReconcileEnv())
+        self.log = env.home / "systemctl.log"
+        env.stub_systemctl(log=self.log)
+        self.digests = {"wg-unit": "previous", "wg-topology": "deployed", "wg-cli": "installed"}
+        env.write_state({"user-services": {"status": "ok", "state": {"wg": True, "digests": self.digests}}})
+        env.write_cfg({"wg": False})
+
+    def assert_pending(self, environ: dict[str, str]) -> None:
+        _, result = self.env.run_json(self.args, env=environ)
+        assert result["status"] == "deferred", result
+        state = self.env.read_state()["domains"]["user-services"]["state"]
+        assert state["wg"] is True and state["digests"] == self.digests
+        assert state["items"]["wg"]["status"] == "deferred"
+        assert state["items"]["wg"]["reason"] == "wg_retirement_pending"
+
+    def test_unloaded_without_dropin_previews_retries_and_converges(self) -> None:
+        env = self.env
+        calls = env.home / "calls"
+        env.stub_dotfiles(body="exit 0")
+        engine = env.stub_cmd("matched-engine", f'echo "$*" >> "{calls}"\n[ -f "$HOME/ready" ]')
+        environ = env.env(DOTFILES_ENGINE_BIN=str(engine))
+        before = env.state_path.read_bytes()
+        _, preview = env.run_json([*self.args, "--dry-run"], env=environ)
+        assert preview["actions"] == ["retire wg (wg.service, nm wg0, 10-dotfiles-wg.conf)"], preview
+        assert not calls.exists() and env.state_path.read_bytes() == before
+        assert "daemon-reload" not in self.log.read_text() and "stop " not in self.log.read_text()
+
+        self.assert_pending(environ)
+        assert calls.read_text().splitlines() == ["network wg off --retire"]
+        (env.home / "ready").touch()
+        assert env.run_json(self.args, env=environ)[1]["status"] == "ok"
+        state = env.read_state()["domains"]["user-services"]["state"]
+        assert state["wg"] is False and "wg" not in state["items"] and not state["digests"]
+        assert env.run_json(self.args, env=environ)[1]["actions"] == []
+        assert calls.read_text().splitlines() == ["network wg off --retire"] * 2
+
+    def test_missing_cli_defers_without_mutating_wg(self) -> None:
+        env = self.env
+        env.stub_systemctl(log=self.log, list_units=("wg.service",))
+        env.stub_cmd("nmcli", 'echo called > "$HOME/nmcli.log"')
+        isolated = env.env(include_sys_path=False, DOTFILES_ENGINE_BIN=str(env.cfg_path))
+        dropin = env.home / ".ssh/config.d/10-dotfiles-wg.conf"
+        enabled = env.state_path.parent / "wg/enabled"
+        unit = env.home / ".config/systemd/user/wg.service"
+        for path in (dropin, enabled, unit):
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            path.touch()
+        dropin.write_text("# Managed by `dotfiles network wg` (kernel L3 wg0). Removed automatically on `wg off`.\nHost peer\n")
+        self.assert_pending(isolated)
+        assert dropin.is_file() and enabled.is_file() and unit.is_file()
+        assert "stop wg.service" not in self.log.read_text() and not (env.home / "nmcli.log").exists()
+
+        calls = env.home / "calls"
+        env.stub_dotfiles(log=calls)
+        assert env.run_json(self.args, env=isolated)[1]["status"] == "ok"
+        assert calls.read_text().splitlines() == ["network wg off --retire"]
+        assert not unit.exists()
+
+
 def test_network_service_plans() -> None:
     with ReconcileEnv() as env:
         log, df_log = env.home / "systemctl.log", env.home / "dotfiles.log"
@@ -1685,7 +1751,7 @@ def test_network_service_plans() -> None:
             (wants / unit).symlink_to(f"../{unit}")
         env.write_cfg({"wg": False, "vpns": []})
         _, preview = env.run_json([*args, "--dry-run"])
-        assert {"vpn off campus", "wg off"} <= set(preview["actions"])
+        assert {"vpn off campus", "retire wg (wg.service, nm wg0, 10-dotfiles-wg.conf)"} <= set(preview["actions"])
         for unit in units:
             assert {f"stop {unit}", f"disable {unit}"} <= set(preview["actions"])
             assert (wants / unit).is_symlink()
@@ -1905,7 +1971,10 @@ def test_user_services_scoping_bus_and_errors() -> None:
         env.write_cfg({"tunnels": [], "vpns": [], "wg": False, "alma": False})
         df_mode.write_text("off-fail")
         sc_log.write_text("")
-        assert env.run(["--domain", "user-services", "--json"], check=False).returncode == 1
+        teardown_env = env.env(DOTFILES_ENGINE_BIN=str(working_engine))
+        assert env.run(["--domain", "user-services", "--json"], env=teardown_env, check=False).returncode == 1
+        items = env.read_state()["domains"]["user-services"]["state"]["items"]
+        assert items["wg"]["status"] == "deferred" and items["vpns"]["status"] == "error"
         assert wg_unit.is_file() and vpn_unit.is_file() and custom_t.is_symlink() and custom_v.is_symlink()
         assert "stop ssh-tunnel@custom.service" not in sc_log.read_text() and "stop vpn@custom.service" not in sc_log.read_text()
 
@@ -2630,6 +2699,7 @@ def main() -> int:
     test_integrations_pnpm_herdr_git_and_zotero_isolation()
     NetworkDigestTests("test_vpn_migration_ignores_subscription_order").debug()
     NetworkDigestTests("test_vpn_catalog_restart_boundary").debug()
+    unittest.defaultTestLoader.loadTestsFromTestCase(WgRetirementTests).debug()
     test_network_service_plans()
     test_user_services_scoping_bus_and_errors()
     test_alma_rendered_policy_restart()
