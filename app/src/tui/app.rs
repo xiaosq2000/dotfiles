@@ -317,7 +317,8 @@ impl App {
     pub fn update_snapshot(&mut self, snapshot: FullSnapshot, catalog: Option<Catalog>) {
         let select_defaults = self.initial_hydrating && !self.user_interacted;
         self.theme_generation = self.theme_generation.wrapping_add(1);
-        self.snapshot = snapshot;
+        let previous = std::mem::replace(&mut self.snapshot, snapshot);
+        self.reset_peer_latency(&previous.network.peers);
         self.sync_jail_panel();
         self.machine_doc_cache.clear();
         self.rebuild_derived(select_defaults, catalog);
@@ -577,6 +578,26 @@ impl App {
             self.set_tab(Tab::Network);
         }
     }
+    // RTT samples belong to one endpoint and route, not just an SSH alias.
+    pub(super) fn reset_peer_latency(&mut self, previous: &[crate::network::PeerStatus]) {
+        let net = &mut self.snapshot.network;
+        for old in previous {
+            let Some(index) = net.peers.iter().position(|p| p.name == old.name) else {
+                self.latency_history.remove(&old.name);
+                continue;
+            };
+            let peer = &net.peers[index];
+            if peer.unrouted(net)
+                || peer.hostname != old.hostname
+                || peer.port != old.port
+                || peer.route_kind != old.route_kind
+            {
+                self.latency_history.remove(&old.name);
+                net.peers[index].rtt_ms = None;
+            }
+        }
+    }
+
     pub fn refresh_connections(&mut self) {
         let mut prev_net_item = self.network_items.get(self.network_idx).cloned();
         let (cards, parts) = adapters::connections(self);
@@ -631,7 +652,9 @@ impl App {
             }
         }
         for p in &net.peers {
-            if let Some(ms) = p.rtt_ms {
+            if let Some(ms) = p.rtt_ms
+                && !p.unrouted(net)
+            {
                 let series = self.latency_history.entry(p.name.clone()).or_default();
                 if series.samples.is_empty() {
                     series.push(Some(ms));

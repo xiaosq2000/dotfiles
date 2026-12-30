@@ -731,13 +731,26 @@ fn mesh_ready(unit: &str) -> bool {
     })
 }
 
-fn control(home: &Path, action: MeshAction) -> Result<()> {
+fn service_action_captured(unit: &str, action: &str) -> Result<()> {
+    // capture closes stdin and drains both output pipes off the TUI terminal.
+    let result = capture(
+        Command::new("systemctl").args(["--no-ask-password", action, unit]),
+        Duration::from_secs(15),
+    );
+    ensure!(
+        matches!(result, Some((0, _, _))),
+        "Mesh service change failed; check authorization and service status"
+    );
+    Ok(())
+}
+
+fn control(home: &Path, action: MeshAction, change: fn(&str, &str) -> Result<()>) -> Result<()> {
     control_with(
         home,
         action,
         load_manifest,
         |unit| crate::platform::unit_is_active(unit, false).1,
-        service_action,
+        change,
         mesh_ready,
         ssh_user,
     )
@@ -841,6 +854,9 @@ pub struct MeshStatusReport {
     pub state: String,
     pub interface: bool,
     pub ssh: bool,
+    // Detect both atomic replacement and in-place edits without reading SSH config.
+    #[serde(skip)]
+    pub(crate) ssh_revision: Option<(u64, i64, i64)>,
     pub rpc_partial: bool,
     pub local: Option<MeshLocalInfo>,
     pub peers: Vec<MeshPeerInfo>,
@@ -974,7 +990,7 @@ impl MeshStatusReport {
                     }
                     "mesh-relay"
                 } else {
-                    "unknown"
+                    "mesh"
                 };
                 let proxy_cidrs = route["proxy_cidrs"]
                     .as_str()
@@ -1010,11 +1026,13 @@ pub fn collect_mesh_bootstrap(selected: bool) -> Option<MeshStatusReport> {
 }
 
 fn bootstrap(home: &Path) -> MeshStatusReport {
+    let ssh = home.join(DROPIN).metadata().ok().filter(|m| m.is_file());
     MeshStatusReport {
         intent: MeshIntent::from_home(home).ok(),
         state: "checking".into(),
         interface: crate::platform::read_iface_up("mesh0"),
-        ssh: home.join(DROPIN).is_file(),
+        ssh: ssh.is_some(),
+        ssh_revision: ssh.map(|m| (m.ino(), m.ctime(), m.ctime_nsec())),
         ..Default::default()
     }
 }
@@ -1022,6 +1040,9 @@ fn bootstrap(home: &Path) -> MeshStatusReport {
 // First paint cannot run ssh -G. Read only generated alias/address pairs,
 // never the manifest or arbitrary SSH includes.
 pub(crate) fn bootstrap_aliases(home: &Path) -> BTreeMap<String, (Ipv4Addr, u16)> {
+    if !home.join(".ssh/config").is_file() {
+        return BTreeMap::new();
+    }
     let Ok(Some(raw)) = crate::infra::read_config_file(&home.join(DROPIN), 0o022) else {
         return BTreeMap::new();
     };
@@ -1046,7 +1067,7 @@ pub(crate) fn bootstrap_aliases(home: &Path) -> BTreeMap<String, (Ipv4Addr, u16)
                 .strip_prefix("Port ")
                 .and_then(|s| s.parse().ok())
         {
-            aliases.insert(alias.to_owned(), (ip, port));
+            aliases.insert(alias.to_ascii_lowercase(), (ip, port));
         }
     }
     aliases
@@ -1054,13 +1075,13 @@ pub(crate) fn bootstrap_aliases(home: &Path) -> BTreeMap<String, (Ipv4Addr, u16)
 
 pub fn toggle_mesh_inline() -> Result<String> {
     ensure!(!in_agent_jail(), "Mesh changes require an unjailed session");
-    control(&home_dir(), MeshAction::Toggle)?;
+    control(&home_dir(), MeshAction::Toggle, service_action_captured)?;
     Ok("Mesh intent updated".into())
 }
 
 pub fn restart_mesh_inline() -> Result<String> {
     ensure!(!in_agent_jail(), "Mesh changes require an unjailed session");
-    control(&home_dir(), MeshAction::Restart)?;
+    control(&home_dir(), MeshAction::Restart, service_action_captured)?;
     Ok("Mesh restarted".into())
 }
 
@@ -1211,7 +1232,7 @@ pub fn cmd_mesh(action: Option<MeshAction>) -> Result<i32> {
                 .unwrap_or(1));
         }
         MeshAction::Init => init(&home)?,
-        action => control(&home, action)?,
+        action => control(&home, action, service_action)?,
     }
     Ok(0)
 }
@@ -1332,6 +1353,55 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
     }
 
     #[test]
+    fn inline_mesh_action_is_noninteractive_and_captures_systemctl() {
+        if std::env::var_os("TEST_MESH_CAPTURE_CHILD").is_some() {
+            let err = toggle_mesh_inline().unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "Mesh service change failed; check authorization and service status"
+            );
+            return;
+        }
+        let home = Home::new();
+        let stub = home.0.join("systemctl");
+        fs::write(
+            &stub,
+            r#"#!/bin/sh
+case "$*" in
+    *is-active*) echo active; exit 0 ;;
+esac
+echo sentinel-stdout
+echo sentinel-stderr >&2
+[ "$1 $2" = "--no-ask-password stop" ] && ! read -r line && : > "$HOME/captured"
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mesh::tests::inline_mesh_action_is_noninteractive_and_captures_systemctl",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("HOME", &home.0)
+            .env("PATH", &home.0)
+            .env("TEST_MESH_CAPTURE_CHILD", "1")
+            .output()
+            .unwrap();
+        for stream in [&result.stdout, &result.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains("sentinel-"));
+        }
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(home.0.join("captured").is_file());
+    }
+
+    #[test]
     fn ssh_compiler_is_remote_only_and_never_emits_vpn_triggers() {
         let m = parse_manifest(&fixture(), "first").unwrap();
         let out = compile_ssh(&m, "first", |alias| {
@@ -1342,7 +1412,9 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
         let home = Home::new();
         let dropin = home.0.join(DROPIN);
         fs::create_dir_all(dropin.parent().unwrap()).unwrap();
-        create_private(&dropin, &out).unwrap();
+        create_private(&dropin, &out.replace("Host second", "Host SeCoNd")).unwrap();
+        assert!(bootstrap_aliases(&home.0).is_empty());
+        create_private(&home.0.join(".ssh/config"), "Include config.d/*\n").unwrap();
         let aliases = bootstrap_aliases(&home.0);
         assert_eq!(aliases["second"], ("192.0.2.2".parse().unwrap(), 2222));
         assert_eq!(aliases["remote"], ("203.0.113.2".parse().unwrap(), 22));

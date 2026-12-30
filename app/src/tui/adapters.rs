@@ -4,7 +4,7 @@ use super::{app::App, cards::*, topology::TopologyContribution};
 use crate::{
     host,
     network::{
-        CAMPUS_WARN_RTT_MS, PeerStatus, ProbeUpdate, WAN_WARN_RTT_MS, format_ms,
+        CAMPUS_WARN_RTT_MS, MESH_RELAY_KEY, PeerStatus, ProbeUpdate, WAN_WARN_RTT_MS, format_ms,
         mask_client_device_name, mask_sensitive_addr, tunnel_is_running_or_retrying,
         tunnel_state_label, warn_rtt_threshold_ms,
     },
@@ -503,7 +503,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                 }
             }
             card.interface = Some(("mesh".into(), "Mesh Interface".into()));
-            card.latency_key = Some("mesh-relay".into());
+            card.latency_key = Some(MESH_RELAY_KEY.into());
             card.latency_title = Some("Mesh Relay RTT".into());
             card.latency_warn_ms = Some(CAMPUS_WARN_RTT_MS);
             card.latency_paused_msg = (!m.active()).then(|| "Mesh inactive".into());
@@ -757,7 +757,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
 
 pub fn route_card(peer: &PeerStatus) -> Option<&'static str> {
     match peer.route_kind.as_str() {
-        "mesh-direct" | "mesh-relay" => Some("mesh"),
+        "mesh" | "mesh-direct" | "mesh-relay" => Some("mesh"),
         "wg0" => Some("wg"),
         "vpn0" => Some("vpn"),
         "ssh-tunnel" => Some("tunnel"),
@@ -793,6 +793,34 @@ pub fn egress(app: &App) -> String {
         .map(|addr| private(addr, app.mask_ips))
         .unwrap_or_default();
     format!("{iface} {ip}")
+}
+
+pub(super) fn mesh_fleet(app: &App, hosts: &[crate::model::ResolvedTarget]) -> bool {
+    app.snapshot.network.mesh.is_some()
+        || (app
+            .snapshot
+            .data
+            .as_ref()
+            .is_some_and(|d| !d.host.trim().is_empty())
+            && hosts.iter().any(|s| s.mesh()))
+}
+
+pub fn mask_host(app: &App, name: &str) -> bool {
+    app.mask_ips
+        && (app.topology.public_mesh_edge(name)
+            || app.snapshot.network.mesh.as_ref().is_some_and(|m| {
+                m.relays
+                    .iter()
+                    .any(|r| !r.name.is_empty() && r.name.eq_ignore_ascii_case(name))
+            }))
+}
+
+pub fn host_label<'a>(app: &App, name: &'a str) -> &'a str {
+    if mask_host(app, name) {
+        "Edge Relay"
+    } else {
+        name
+    }
 }
 
 fn topology(app: &App) -> Vec<TopologyContribution> {
@@ -841,48 +869,69 @@ fn topology(app: &App) -> Vec<TopologyContribution> {
         Some(m) if m.active() => EdgeState::Active,
         _ => EdgeState::Off,
     };
-    let mesh_label = |route: &str| {
-        if route == "mesh-direct" {
-            "mesh p2p"
-        } else {
-            "mesh relay"
-        }
+    let mesh_fleet = mesh_fleet(app, &resolved_hosts);
+    let active_mesh = mesh.filter(|m| m.active());
+    let relay = active_mesh.and_then(|m| m.relays.first());
+    let mesh_label = |kind: &str| match kind {
+        "mesh-direct" => "mesh p2p",
+        "mesh-relay" => "mesh relay",
+        _ => "mesh",
     };
+    // A mapped cluster belongs to its advertiser, not to every personal node.
+    if let Some(m) = active_mesh {
+        for cluster in &clusters {
+            let Some(peer) = net
+                .peers
+                .iter()
+                .find(|p| p.name == cluster.name && p.via_mesh() && p.probe_ip.is_some())
+            else {
+                continue;
+            };
+            let anchor = peer
+                .probe_ip
+                .as_ref()
+                .and_then(|ip| ip.parse().ok())
+                .and_then(|ip| m.proxy_anchor(ip))
+                .and_then(|p| {
+                    resolved_hosts
+                        .iter()
+                        .find(|s| s.mesh() && s.name.eq_ignore_ascii_case(&p.hostname))
+                });
+            let from = anchor.map_or(net.machine.as_str(), |s| s.name.as_str());
+            link(
+                from,
+                &cluster.name,
+                "mesh",
+                mesh_label(&peer.route_kind),
+                mesh_state,
+            );
+        }
+    }
     for spec in &resolved_hosts {
         let name = spec.name.as_str();
-        if spec.mesh() {
-            let live = mesh.and_then(|m| m.peers.iter().find(|p| p.hostname == name));
-            let peer = net.peers.iter().find(|p| p.name == name && p.via_mesh());
-            let route = live
-                .map(|p| p.route)
-                .or_else(|| peer.map(|p| p.route_kind.as_str()))
-                .unwrap_or_default();
-            let state = if mesh_state == EdgeState::Active
-                && name != net.machine
-                && live.is_none()
-                && peer.is_none()
-            {
+        if mesh_fleet && spec.mesh() {
+            let local = name == net.machine;
+            let live = active_mesh.and_then(|m| {
+                m.peers
+                    .iter()
+                    .find(|p| p.hostname.eq_ignore_ascii_case(name))
+            });
+            let observed = if local {
+                relay.is_some()
+            } else {
+                live.is_some()
+            };
+            let state = if mesh_state == EdgeState::Active && !observed {
                 EdgeState::Warn
             } else {
                 mesh_state
             };
-            link("@mesh", name, "mesh", mesh_label(route), state);
-            for cluster in &clusters {
-                let target = &cluster.name;
-                let routed = net.peers.iter().find(|p| p.name == *target && p.via_mesh());
-                let claimed = hub == Some(target.as_str()) && resolved_hosts.iter().any(|p| p.wg)
-                    || resolved_hosts.iter().any(|p| p.tunnels.contains(target));
-                if routed.is_none() && claimed {
-                    continue;
-                }
-                let route = routed.map(|p| p.route_kind.as_str()).unwrap_or_default();
-                let state = if routed.is_some() {
-                    mesh_state
-                } else {
-                    EdgeState::Off
-                };
-                link(name, target, "mesh", mesh_label(route), state);
-            }
+            let label = if local && relay.is_some() {
+                "mesh relay"
+            } else {
+                mesh_label(live.map_or("mesh", |p| p.route))
+            };
+            link("@mesh", name, "mesh", label, state);
         }
         if spec.alma() {
             providers.insert(name);
@@ -987,8 +1036,7 @@ fn topology(app: &App) -> Vec<TopologyContribution> {
             route,
         }));
     }
-    if mesh.is_some() || resolved_hosts.iter().any(|s| s.mesh()) {
-        let relay = mesh.filter(|m| m.active()).and_then(|m| m.relays.first());
+    if mesh_fleet {
         let label = relay
             .filter(|r| !app.mask_ips && !r.name.is_empty())
             .map_or("Mesh Relay", |r| &r.name);
@@ -996,13 +1044,18 @@ fn topology(app: &App) -> Vec<TopologyContribution> {
             id: "@mesh".into(),
             label: label.into(),
             state: match mesh_state {
-                EdgeState::Active => NodeState::Live,
-                EdgeState::Warn => NodeState::Warn,
+                EdgeState::Active if relay.is_some() => NodeState::Live,
+                EdgeState::Active | EdgeState::Warn => NodeState::Warn,
                 _ => NodeState::Offline,
             },
             rtt: relay.and_then(|r| r.rtt_ms),
             card: Some("mesh".into()),
-            route: "mesh relay".into(),
+            route: if relay.is_some() {
+                "mesh relay"
+            } else {
+                "mesh"
+            }
+            .into(),
         }));
     }
     parts
@@ -1030,20 +1083,42 @@ pub fn connections(app: &App) -> (Vec<ControlCard>, Vec<TopologyContribution>) {
 impl App {
     pub fn apply_probe_update(&mut self, upd: ProbeUpdate) {
         self.last_probe_at = Some(Instant::now());
-        if let Some(mesh) = upd.mesh
-            && self.snapshot.network.mesh.is_some()
-        {
-            for peer in &mut self.snapshot.network.peers {
-                peer.refresh_mesh_route(&mesh);
+        let net = &mut self.snapshot.network;
+        let previous = if let Some(peers) = upd.peers {
+            std::mem::replace(&mut net.peers, peers)
+        } else {
+            let previous = net.peers.clone();
+            if let Some(mesh) = &upd.mesh {
+                for peer in &mut net.peers {
+                    peer.refresh_mesh_route(mesh, None);
+                }
             }
-            self.snapshot.network.mesh = Some(mesh);
+            previous
+        };
+        if net.mesh.is_some() && upd.mesh.is_some() {
+            net.mesh = upd.mesh;
         }
+        if let Some(active) = upd.wg_active
+            && let Some(wg) = &mut net.wg
+        {
+            wg.active = active;
+        }
+        self.reset_peer_latency(&previous);
         for (key, rtt) in upd.rtts {
+            if self
+                .snapshot
+                .network
+                .peers
+                .iter()
+                .any(|p| p.name == key && p.unrouted(&self.snapshot.network))
+            {
+                continue;
+            }
             self.latency_history
                 .entry(key.clone())
                 .or_default()
                 .push(rtt);
-            if key == "mesh-relay" {
+            if key == MESH_RELAY_KEY {
                 continue;
             }
             if key == "alma-relay" {
@@ -1087,11 +1162,6 @@ impl App {
                     .push(Some(ms as f64));
             }
         }
-        if let Some(active) = upd.wg_active
-            && let Some(wg) = &mut self.snapshot.network.wg
-        {
-            wg.active = active;
-        }
         if let Some(mut live_alma) = upd.alma {
             if live_alma.rtt_ms.is_none()
                 && live_alma.active
@@ -1119,7 +1189,7 @@ pub enum PeerVisualState {
 
 pub fn classify_peer_visual(app: &App, peer: &PeerStatus) -> (PeerVisualState, Option<f64>) {
     let net = &app.snapshot.network;
-    if peer.via_mesh() && !net.mesh.as_ref().is_some_and(|m| m.active()) {
+    if peer.unrouted(net) {
         return (PeerVisualState::Unrouted, None);
     }
     let latest = app
@@ -1134,12 +1204,6 @@ pub fn classify_peer_visual(app: &App, peer: &PeerStatus) -> (PeerVisualState, O
             PeerVisualState::Live
         };
         return (st, Some(ms));
-    }
-    let unrouted = peer.campus_paused(&net.underlay.mode)
-        || (peer.route_kind == "wg0" && !net.wg.as_ref().is_some_and(|w| w.active))
-        || (peer.probe_ip.is_none() && !peer.via_mesh() && peer.route_kind != "ssh-tunnel");
-    if unrouted {
-        return (PeerVisualState::Unrouted, None);
     }
     if peer.route_kind == "ssh-tunnel" {
         let campus_up = net.underlay.mode != "off-campus" && net.underlay.mode != "offline";

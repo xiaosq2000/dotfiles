@@ -235,17 +235,20 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
     };
     render_pane_header(frame, ctx, lhdr, "Network", live_rate_hint);
 
-    let machine = if net.machine.is_empty() {
-        app.snapshot
-            .report
-            .checks
-            .chezmoi
-            .machine
-            .as_deref()
-            .unwrap_or("host")
-    } else {
-        net.machine.as_str()
-    };
+    let machine = adapters::host_label(
+        app,
+        if net.machine.is_empty() {
+            app.snapshot
+                .report
+                .checks
+                .chezmoi
+                .machine
+                .as_deref()
+                .unwrap_or("host")
+        } else {
+            net.machine.as_str()
+        },
+    );
 
     let layout = ListLayout::new(lbody, p);
     let has_connections = app.network_items.iter().any(NetworkItemKind::is_connection);
@@ -385,13 +388,19 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                             format!("mosh×{}", peer.mosh_pids.len())
                         });
                     }
-                    (ic, col, state_s, peer.name.clone(), badges.join(" · "))
+                    (
+                        ic,
+                        col,
+                        state_s,
+                        adapters::host_label(app, &peer.name).into(),
+                        badges.join(" · "),
+                    )
                 } else {
                     (
                         app.glyphs.off,
                         p.fg_muted,
                         String::new(),
-                        name.clone(),
+                        adapters::host_label(app, name).into(),
                         String::new(),
                     )
                 }
@@ -459,7 +468,13 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         }
         Some(NetworkItemKind::Peer(name)) => {
             if let Some(peer) = net.peers.iter().find(|pr| pr.name == *name) {
-                lines.push(kv("SSH Alias", &peer.alias, p));
+                let hide_alias =
+                    adapters::mask_host(app, &peer.name) || adapters::mask_host(app, &peer.alias);
+                lines.push(kv(
+                    "SSH Alias",
+                    if hide_alias { "***" } else { &peer.alias },
+                    p,
+                ));
                 lines.push(kv(
                     "Endpoint",
                     &format!("{}:{}", private(&peer.hostname, app.mask_ips), peer.port),
@@ -480,6 +495,8 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 let paused_note =
                     if peer.via_mesh() && !net.mesh.as_ref().is_some_and(|m| m.active()) {
                         Some("mesh0 inactive")
+                    } else if peer.via_mesh() && peer.probe_ip.is_none() {
+                        Some("mesh0 unrouted")
                     } else if peer.campus_paused(&net.underlay.mode) {
                         Some("campus route unavailable")
                     } else if peer.probe_ip.is_none() {
@@ -523,7 +540,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 };
                 lines.push(kv("Mosh Clients", &mosh_str, p));
             }
-            "Peer Telemetry".to_string()
+            if adapters::mask_host(app, name) {
+                "Peer Telemetry · Edge Relay".into()
+            } else {
+                "Peer Telemetry".into()
+            }
         }
         Some(NetworkItemKind::HerdrFederation(key)) => {
             if let Some(entry) = app.snapshot.herdr.entries.iter().find(|e| &e.key == key) {

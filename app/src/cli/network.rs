@@ -554,6 +554,10 @@ fn cmd_status(json_out: bool) -> Result<i32> {
                     parts.push(u.green(&format_ms(ms)));
                     "on"
                 }
+                None if p.via_mesh() && p.probe_ip.is_none() => {
+                    parts.push(u.dim(&p.route_detail));
+                    "info"
+                }
                 None if p.campus_paused(&report.underlay.mode) => "off",
                 None if p.probe_ip.is_none() => "info",
                 None => {

@@ -678,6 +678,7 @@ mod tests {
             vpn_address: None,
             wg_active: None,
             mesh: None,
+            peers: None,
             alma: None,
         });
 
@@ -818,6 +819,59 @@ mod tests {
         ];
         snap
     }
+
+    #[test]
+    fn mesh_rtt_is_scoped_to_the_current_route_and_endpoint() {
+        use adapters::{PeerVisualState, classify_peer_visual};
+        let mut app = App::new(easytier_fixture());
+        assert_eq!(app.latency_history["cluster"].stats().latest_ms, Some(3.1));
+        let mut off = app.snapshot.clone();
+        off.network.mesh.as_mut().unwrap().state = "inactive".into();
+        let peer = &mut off.network.peers[1];
+        peer.hostname = "192.0.2.1".into();
+        peer.mesh_address = None;
+        peer.route_kind = "campus-lan".into();
+        peer.probe_ip = Some(peer.hostname.clone());
+        app.update_snapshot(off, None);
+        for _ in 0..2 {
+            app.apply_probe_update(ProbeUpdate::default());
+            let peer = &app.snapshot.network.peers[1];
+            assert!(matches!(
+                classify_peer_visual(&app, peer),
+                (PeerVisualState::Unrouted, None)
+            ));
+            assert!(!app.latency_history.contains_key("cluster") && peer.rtt_ms.is_none());
+        }
+        let mut net = easytier_fixture().network;
+        net.peers[0].name = "mesh-relay".into();
+        net.peers[0].rtt_ms = None;
+        app.apply_probe_update(ProbeUpdate {
+            mesh: net.mesh,
+            peers: Some(net.peers),
+            rtts: [
+                ("cluster".into(), Some(5.0)),
+                ("@mesh:relay".into(), Some(22.)),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        assert_eq!(app.latency_history["cluster"].stats().latest_ms, Some(5.0));
+        assert_eq!(app.latency_history["cluster"].samples.len(), 1);
+        assert!(app.snapshot.network.peers[0].rtt_ms.is_none());
+        assert!(!app.latency_history.contains_key("mesh-relay"));
+        assert_eq!(
+            app.latency_history["@mesh:relay"].stats().latest_ms,
+            Some(22.0)
+        );
+        let mut peers = app.snapshot.network.peers.clone();
+        peers[1].port += 1;
+        app.apply_probe_update(ProbeUpdate {
+            peers: Some(peers),
+            ..Default::default()
+        });
+        assert!(!app.latency_history.contains_key("cluster"));
+    }
+
     pub(super) fn easytier_fixture() -> crate::model::FullSnapshot {
         use crate::mesh::{
             MeshIntent, MeshLocalInfo, MeshPeerInfo, MeshRelayInfo, MeshStatusReport,
@@ -843,6 +897,7 @@ mod tests {
             interface: true,
             ssh: true,
             rpc_partial: false,
+            ssh_revision: None,
             local: Some(MeshLocalInfo {
                 hostname: "host-b".into(),
                 ipv4: "100.64.10.3".parse().unwrap(),
@@ -872,7 +927,7 @@ mod tests {
             p.fallback_alias = None;
             p.route_kind = "mesh-direct".into();
             p.mesh_address = Some(ip.into());
-            p.refresh_mesh_route(&mesh);
+            p.refresh_mesh_route(&mesh, None);
         }
         net.mesh = Some(mesh);
         snap

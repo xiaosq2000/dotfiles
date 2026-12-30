@@ -102,7 +102,8 @@ pub struct TopologyGraph {
     orders: BTreeMap<String, Option<u32>>,
     /// Parallel logical channels share one corridor entry.
     edges: BTreeMap<Link, Vec<TopologyEdge>>,
-    /// Explicit SSH `ProxyJump` pairs (only these draw intra-column vertical stems).
+    public_edges: BTreeSet<String>,
+    /// Runtime ProxyJump links are drawn, but never participate in layout.
     jump_edges: BTreeSet<Link>,
     layout: Geometry,
 }
@@ -215,7 +216,7 @@ fn layout_dimensions(
 
 fn dagre_y_order(graph: &TopologyGraph) -> BTreeMap<String, i64> {
     let mut out = BTreeMap::new();
-    if graph.nodes.is_empty() || graph.nodes.len() > 128 || graph.edges.len() > 512 {
+    if graph.nodes.is_empty() || graph.nodes.len() > 128 || graph.layout_links().count() > 512 {
         return out;
     }
     let mut g = Graph::with_options(GraphOptions {
@@ -232,7 +233,7 @@ fn dagre_y_order(graph: &TopologyGraph) -> BTreeMap<String, i64> {
             }),
         );
     }
-    for (a, b) in graph.edges.keys() {
+    for (a, b) in graph.layout_links() {
         g.set_edge(
             a,
             b,
@@ -265,10 +266,10 @@ fn dagre_y_order(graph: &TopologyGraph) -> BTreeMap<String, i64> {
 impl Geometry {
     fn calculate(graph: &TopologyGraph) -> Self {
         let mut result = Self::default();
-        if graph.nodes.is_empty() || graph.nodes.len() > 128 || graph.edges.len() > 512 {
+        if graph.nodes.is_empty() || graph.nodes.len() > 128 || graph.layout_links().count() > 512 {
             return result;
         }
-        result.edge_keys = graph.edges.keys().cloned().collect();
+        result.edge_keys = graph.layout_links().cloned().collect();
 
         let y_scores = dagre_y_order(graph);
         let mut by_tier: BTreeMap<Tier, Vec<String>> = BTreeMap::new();
@@ -326,8 +327,7 @@ impl Geometry {
             for (idx, id) in ids.iter().enumerate() {
                 let remaining = ids.len() - idx - 1;
                 let mut connected_rows: Vec<usize> = graph
-                    .edges
-                    .keys()
+                    .layout_links()
                     .filter_map(|(a, b)| {
                         let other = if a == id {
                             b
@@ -377,6 +377,16 @@ impl Geometry {
 }
 
 impl TopologyGraph {
+    fn layout_links(&self) -> impl Iterator<Item = &Link> {
+        self.edges
+            .keys()
+            .filter(|key| !self.jump_edges.contains(*key))
+    }
+
+    pub(super) fn public_mesh_edge(&self, id: &str) -> bool {
+        self.nodes.contains_key("@mesh") && self.public_edges.contains(&id.to_ascii_lowercase())
+    }
+
     pub fn build(app: &App, parts: Vec<TopologyContribution>) -> Self {
         let net = &app.snapshot.network;
         let mut graph = Self::default();
@@ -419,6 +429,9 @@ impl TopologyGraph {
                 (NodeState::Offline, None)
             };
             let tier = infer_tier(spec, false, hub_or_targets.contains(id));
+            if tier == Tier::Edge && spec.is_some_and(|s| s.trust == crate::model::Trust::Public) {
+                graph.public_edges.insert(id.to_ascii_lowercase());
+            }
             graph.tiers.insert(id.into(), tier);
             graph.orders.insert(id.into(), spec.and_then(|s| s.network_order));
             graph.nodes.insert(
@@ -523,12 +536,15 @@ impl TopologyGraph {
 
         // Cluster hosts without an explicit incoming channel (e.g. campus HPC login node)
         // are independently reachable from Personal hosts over campus LAN / SSH.
+        let mesh_fleet = adapters::mesh_fleet(app, &resolved_hosts);
         for cluster_id in &cluster_hosts {
-            let has_link = edges
-                .iter()
-                .any(|e| e.to == *cluster_id || e.from == *cluster_id);
+            let peer = net.peers.iter().find(|p| p.name == *cluster_id);
+            let campus_fallback = mesh_fleet && peer.is_some_and(|p| p.route_kind == "campus-lan");
+            let has_link = edges.iter().any(|e| {
+                (e.to == *cluster_id || e.from == *cluster_id)
+                    && !(campus_fallback && e.state == EdgeState::Off)
+            });
             if !has_link {
-                let peer = net.peers.iter().find(|p| p.name == *cluster_id);
                 let active = graph
                     .nodes
                     .get(cluster_id)
@@ -620,7 +636,7 @@ impl TopologyGraph {
 
         // Reserve corridors even when WG or a tunnel currently owns the route.
         // Empty channels participate in layout but draw no edge.
-        for spec in resolved_hosts.iter().filter(|s| s.mesh()) {
+        for spec in resolved_hosts.iter().filter(|s| mesh_fleet && s.mesh()) {
             for cluster in &cluster_hosts {
                 graph
                     .edges
@@ -632,7 +648,7 @@ impl TopologyGraph {
         graph.layout = if graph.nodes.keys().eq(prev.nodes.keys())
             && graph.tiers == prev.tiers
             && graph.orders == prev.orders
-            && graph.edges.keys().eq(prev.layout.edge_keys.iter())
+            && graph.layout_links().eq(prev.layout.edge_keys.iter())
         {
             prev.layout.clone()
         } else {
@@ -814,37 +830,65 @@ impl TopologyGraph {
             }
         }
 
-        // 2. Draw intra-column explicit SSH ProxyJump stems (ONLY when declared).
-        for (from, to) in &self.jump_edges {
-            let (Some(pf), Some(pt)) =
-                (self.layout.placements.get(from), self.layout.placements.get(to))
-            else {
+        // 2. Same-column links run between boxes, in either direction. For a
+        // longer link, go around intervening boxes in the column gutter.
+        for ((from, to), channels) in &self.edges {
+            let (Some(a), Some(b), Some(edge)) = (
+                self.layout.placements.get(from),
+                self.layout.placements.get(to),
+                best_edge(channels, selected_card),
+            ) else {
                 continue;
             };
-            if pf.col != pt.col || pt.row != pf.row + 1 {
+            if a.col != b.col || a.row == b.row {
                 continue;
             }
-            let Some(edge) = self
-                .edges
-                .get(&(from.clone(), to.clone()))
-                .and_then(|ch| best_edge(ch, selected_card))
-            else {
-                continue;
+            let (upper, lower, first, last) = if a.row < b.row {
+                (from, to, a.row, b.row)
+            } else {
+                (to, from, b.row, a.row)
             };
-            bot_connectors.insert(from.clone());
-            top_connectors.insert(to.clone());
-            let stem_x = ox + col_x[pf.col] + col_w[pf.col] / 2;
-            let gutter_y = oy + (pf.row as u16) * ROW_STEP + BOX_H;
+            bot_connectors.insert(upper.clone());
+            top_connectors.insert(lower.clone());
+            let left = ox + col_x[a.col];
+            let right = left + col_w[a.col];
+            let stem = left + col_w[a.col] / 2;
+            let y1 = oy + first as u16 * ROW_STEP + BOX_H;
+            let y2 = oy + last as u16 * ROW_STEP - 1;
             let active = matches!(edge.state, EdgeState::Active | EdgeState::Warn);
             let selected = selected_card.is_some() && selected_card == edge.card.as_deref();
             let (stroke, label) = edge_styles(edge.state, selected, p);
             let pipe = if active { "│" } else { "╎" };
-            let avail = area.right().saturating_sub(stem_x + 1) as usize;
-            let text = truncate_to_width(&format!(" {}", edge.label), avail);
-            buf.set_string(stem_x, gutter_y, pipe, stroke);
-            if avail > 0 {
-                buf.set_string(stem_x + 1, gutter_y, text, label);
+            if y1 == y2 {
+                buf.set_string(stem, y1, pipe, stroke);
+            } else {
+                let outside_right = right < area.right();
+                let x = if outside_right {
+                    right
+                } else {
+                    left.saturating_sub(1).max(area.x)
+                };
+                let (lo, hi) = (x.min(stem), x.max(stem));
+                let bar = if active { "─" } else { "╌" }.repeat((hi - lo - 1) as usize);
+                let (top, bottom) = if outside_right {
+                    (format!("╰{bar}╮"), format!("╭{bar}╯"))
+                } else {
+                    (format!("╭{bar}╯"), format!("╰{bar}╮"))
+                };
+                buf.set_string(lo, y1, top, stroke);
+                buf.set_string(lo, y2, bottom, stroke);
+                for y in y1 + 1..y2 {
+                    buf.set_string(x, y, pipe, stroke);
+                }
             }
+            let caption = format!(" {}", edge.label);
+            let width = Line::raw(&caption).width() as u16;
+            let x = if (y1 == y2 || right == area.right()) && stem + 1 + width <= area.right() {
+                stem + 1
+            } else {
+                stem.saturating_sub(width).max(area.x)
+            };
+            buf.set_stringn(x, y1, caption, (area.right() - x) as usize, label);
         }
 
         // 3. Draw rounded node boxes on top so borders stay crisp.
@@ -1050,7 +1094,7 @@ impl TopologyGraph {
             .saturating_sub(area.height.saturating_sub(2) as usize);
         let header = format!(
             "◉ {}   egress: {} · {}",
-            net.machine,
+            adapters::host_label(app, &net.machine),
             adapters::egress(app),
             net.underlay.mode
         );
@@ -1241,6 +1285,8 @@ impl TopologyNode {
     fn display_label(&self, app: &App) -> &str {
         if self.id == "@mesh" && app.mask_ips {
             "Mesh Relay"
+        } else if adapters::mask_host(app, &self.id) {
+            "Edge Relay"
         } else {
             &self.label
         }
@@ -1557,8 +1603,13 @@ mod tests {
                 channel(&app, "@mesh", host, "mesh").state,
                 EdgeState::Active
             );
-            assert_eq!(channel(&app, host, "cluster", "mesh").label, "mesh p2p");
         }
+        assert_eq!(channel(&app, "host-a", "cluster", "mesh").label, "mesh p2p");
+        assert!(
+            app.topology.edges[&("host-b".into(), "cluster".into())]
+                .iter()
+                .all(|e| e.card.as_deref() != Some("mesh"))
+        );
         assert_eq!(channel(&app, "@mesh", "host-a", "mesh").label, "mesh p2p");
         assert!(preview(&app).contains("relay.example"));
 
@@ -1568,7 +1619,7 @@ mod tests {
         app.topology = TopologyGraph::default();
         app.apply_probe_update(crate::network::ProbeUpdate {
             mesh: Some(mesh.clone()),
-            rtts: BTreeMap::from([("mesh-relay".into(), Some(22.))]),
+            rtts: BTreeMap::from([("@mesh:relay".into(), Some(22.))]),
             ..Default::default()
         });
         assert_eq!(app.topology.layout, before);
@@ -1579,7 +1630,7 @@ mod tests {
             "mesh relay"
         );
         assert_eq!(
-            app.latency_history["mesh-relay"].stats().latest_ms,
+            app.latency_history["@mesh:relay"].stats().latest_ms,
             Some(22.)
         );
 
@@ -1598,9 +1649,10 @@ mod tests {
             channel(&app, "@mesh", "host-b", "mesh").state,
             EdgeState::Off
         );
-        assert_eq!(
-            channel(&app, "host-a", "cluster", "mesh").state,
-            EdgeState::Off
+        assert!(
+            app.topology.edges[&("host-a".into(), "cluster".into())]
+                .iter()
+                .all(|e| e.card.as_deref() != Some("mesh"))
         );
         assert_eq!(
             channel(&app, "host-b", "cluster", "vpn").label,
@@ -1609,11 +1661,268 @@ mod tests {
     }
 
     #[test]
+    fn mesh_observations_drive_card_and_edges_without_inventing_relays() {
+        use crate::tui::{cards::State, tests::easytier_fixture};
+        let mut app = App::new(easytier_fixture());
+        let mut m = app.snapshot.network.mesh.clone().unwrap();
+        let relay = m.relays.pop().unwrap();
+        let mut peer = m.peers.pop().unwrap();
+        for (state, observed, route, expected, node) in [
+            ("checking", false, "mesh", "mesh", NodeState::Offline),
+            ("inactive", false, "mesh", "mesh", NodeState::Offline),
+            ("active", false, "mesh", "mesh", NodeState::Warn),
+            ("active", true, "mesh-direct", "mesh p2p", NodeState::Live),
+            ("active", true, "mesh-relay", "mesh relay", NodeState::Live),
+        ] {
+            m.state = state.into();
+            peer.route = route;
+            m.peers = observed.then(|| peer.clone()).into_iter().collect();
+            m.relays = observed.then(|| relay.clone()).into_iter().collect();
+            app.apply_probe_update(crate::network::ProbeUpdate {
+                mesh: Some(m.clone()),
+                ..Default::default()
+            });
+            assert_eq!(app.topology.nodes["@mesh"].state, node);
+            let card = app
+                .connection_cards
+                .iter()
+                .find(|c| c.id == "mesh")
+                .unwrap();
+            assert_eq!(matches!(card.state, State::On), state == "active");
+            let raw = serde_json::to_string(&card.content).unwrap();
+            assert!(raw.contains(state));
+            assert_eq!(raw.contains("mesh-relay"), route == "mesh-relay");
+            let remote = &app.topology.edges[&("@mesh".into(), "host-a".into())][0];
+            assert_eq!(remote.label, expected);
+            assert_eq!(remote.state == EdgeState::Active, observed);
+            let local = &app.topology.edges[&("@mesh".into(), "host-b".into())][0];
+            assert_eq!(local.state == EdgeState::Active, observed);
+            assert_eq!(app.snapshot.network.peers[0].route_kind, route);
+        }
+    }
+
+    #[test]
+    fn same_column_vpn_is_visible_in_both_directions_and_across_rows() {
+        use crate::tui::tests::easytier_fixture;
+        for (target, extra) in [
+            ("cluster", false),
+            ("", false),
+            ("host-a", false),
+            ("host-a", true),
+        ] {
+            let mut snap = easytier_fixture();
+            let data = snap.data.as_mut().unwrap();
+            let vpn = data.vpns.get_mut("campus").unwrap();
+            vpn.campus_ssh_host = target.into();
+            vpn.campus_probe_endpoint = "192.0.2.8:22".into();
+            if target == "host-a" && !extra {
+                data.hosts.get_mut("host-a").unwrap().network_order = Some(1);
+                data.hosts.get_mut("host-b").unwrap().network_order = Some(2);
+            }
+            if extra {
+                let mut middle = data.hosts["host-a"].clone();
+                middle.network_order = Some(2);
+                data.hosts.insert("middle".into(), middle);
+                data.hosts.get_mut("host-a").unwrap().network_order = Some(3);
+                data.hosts.get_mut("host-b").unwrap().network_order = Some(1);
+            }
+            let mut app = App::new(snap);
+            app.network_idx = app
+                .connection_cards
+                .iter()
+                .position(|c| c.id == "vpn")
+                .unwrap();
+            let dest = if target.is_empty() { "cluster" } else { target };
+            assert!(
+                app.topology.edges[&("host-b".into(), dest.into())]
+                    .iter()
+                    .any(|e| e.card.as_deref() == Some("vpn"))
+            );
+            let screen = preview(&app);
+            assert!(screen.contains("campus vpn"), "{target}: {screen}");
+            if extra {
+                let pos = &app.topology.layout.placements;
+                assert_eq!(pos["host-b"].row + 2, pos["host-a"].row);
+                assert!(screen.contains("middle"));
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_anchor_and_campus_fallback_keep_jump_geometry_stable() {
+        use crate::tui::tests::easytier_fixture;
+        let mut snap = easytier_fixture();
+        let data = snap.data.as_mut().unwrap();
+        data.hosts.get_mut("host-b").unwrap().vpns.clear();
+        data.hosts
+            .insert("other".into(), data.hosts["cluster"].clone());
+        let mut other = snap.network.peers[1].clone();
+        other.name = "other".into();
+        other.alias = "other".into();
+        other.hostname = "192.0.2.3".into();
+        other.mesh_address = None;
+        other.route_kind = "campus-lan".into();
+        other.probe_ip = Some(other.hostname.clone());
+        snap.network.peers.push(other);
+        let mut app = App::new(snap);
+        let before = app.topology.layout.clone();
+        let links = |app: &App, from: &str, to: &str, label: &str| {
+            app.topology.edges[&(from.into(), to.into())]
+                .iter()
+                .any(|e| e.label == label)
+        };
+        assert!(links(&app, "host-a", "cluster", "mesh p2p"));
+        assert!(!links(&app, "host-b", "cluster", "mesh p2p"));
+        assert!(links(&app, "host-b", "other", "campus lan"));
+        app.snapshot.network.mesh.as_mut().unwrap().state = "inactive".into();
+        let cluster = &mut app.snapshot.network.peers[1];
+        cluster.route_kind = "campus-lan".into();
+        cluster.mesh_address = None;
+        app.refresh_connections();
+        assert!(links(&app, "host-b", "cluster", "campus lan"));
+        assert!(preview(&app).contains("campus lan"));
+        assert_eq!(before, app.topology.layout);
+
+        app.snapshot.network.peers[2].proxy_jump = Some("cluster".into());
+        app.refresh_connections();
+        assert_eq!(before, app.topology.layout);
+        app.topology = TopologyGraph::default();
+        app.refresh_connections();
+        assert_eq!(before, app.topology.layout);
+        assert!(preview(&app).contains("SSH jump"));
+    }
+
+    #[test]
+    fn external_mesh_projection_reloads_ssh_before_probing() {
+        use crate::{mesh, network, tui::tests::easytier_fixture};
+        use std::{env, fs, process::Command};
+        // Run real ssh -G against an isolated config. Only loopback TCP is
+        // reachable; no systemctl, ping, VPN, or live Mesh daemon is needed.
+        if env::var_os("TEST_MESH_PROJECTION_CHILD").is_none() {
+            let Some(ssh) = crate::infra::which("ssh") else {
+                return;
+            };
+            let home = env::temp_dir().join(format!("mesh-projection-{}", std::process::id()));
+            fs::create_dir(&home).unwrap();
+            std::os::unix::fs::symlink(ssh, home.join("ssh")).unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tui::topology::tests::external_mesh_projection_reloads_ssh_before_probing",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", &home)
+                .env("TEST_MESH_PROJECTION_CHILD", "1")
+                .output()
+                .unwrap();
+            fs::remove_dir_all(&home).unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let home = crate::infra::home_dir();
+        let dropin = home.join(mesh::DROPIN);
+        fs::create_dir_all(dropin.parent().unwrap()).unwrap();
+        let mut snap = easytier_fixture();
+        let data = snap.data.as_mut().unwrap();
+        data.hosts
+            .insert("other".into(), data.hosts["cluster"].clone());
+        fs::write(&dropin, "# Managed by dotfiles network mesh\nHost ClUsTeR\n    HostName 127.0.0.1\n    Port 22\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dropin, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            network::collect_bootstrap_report(Some(data))
+                .peers
+                .is_empty()
+        );
+        fs::write(home.join(".ssh/config"), format!(
+            "Include {}\nHost cluster\n HostName 127.0.0.3\nHost other\n HostName 127.0.0.4\n ProxyJump cluster\n", dropin.display()
+        )).unwrap();
+        let bootstrap = network::collect_bootstrap_report(Some(data));
+        let cluster = bootstrap
+            .peers
+            .iter()
+            .find(|p| p.name == "cluster")
+            .unwrap();
+        assert_eq!(cluster.mesh_address.as_deref(), Some("127.0.0.1"));
+        assert_eq!(cluster.route_detail, "mesh0 checking");
+        fs::remove_file(&dropin).unwrap();
+        snap.network.peer_candidates = vec!["cluster".into(), "other".into()];
+        snap.network.mesh = mesh::collect_mesh_bootstrap(true);
+        let mut app = App::new(snap);
+        let cycle = |app: &mut App| {
+            let mut m = mesh::collect_mesh_bootstrap(true).unwrap();
+            m.state = if m.ssh { "active" } else { "inactive" }.into();
+            m.interface = m.ssh;
+            if m.ssh {
+                let mut anchor = easytier_fixture().network.mesh.unwrap().peers.remove(0);
+                anchor.proxy_cidrs = vec!["127.0.0.1/32".into(), "127.0.0.2/32".into()];
+                m.peers.push(anchor);
+            }
+            let update = if m.ssh {
+                network::run_probe_cycle_with_mesh(
+                    &app.snapshot.network,
+                    &[],
+                    &Default::default(),
+                    Some(m),
+                )
+            } else {
+                network::run_probe_cycle(&app.snapshot.network, &[], &Default::default())
+            };
+            app.apply_probe_update(update);
+        };
+        cycle(&mut app);
+        assert_eq!(app.snapshot.network.peers[1].route_kind, "ssh-tunnel");
+        assert!(!app.latency_history.contains_key("cluster"));
+        let layout = app.topology.layout.clone();
+        assert!(preview(&app).contains("SSH jump"));
+        for ip in ["127.0.0.1", "127.0.0.2"] {
+            let socket = std::net::TcpListener::bind((ip, 0)).unwrap();
+            let port = socket.local_addr().unwrap().port();
+            let tmp = dropin.with_extension("new");
+            fs::write(&tmp, format!(
+                "# Managed by dotfiles network mesh\nHost cluster other\n HostName {ip}\n Port {port}\n ProxyJump none\n"
+            )).unwrap();
+            fs::rename(tmp, &dropin).unwrap();
+            cycle(&mut app);
+            assert_eq!(app.topology.layout, layout);
+            assert!(!preview(&app).contains("SSH jump"));
+            for peer in &app.snapshot.network.peers {
+                assert_eq!(peer.hostname, ip);
+                assert_eq!(peer.port, port);
+                assert!(peer.proxy_jump.is_none());
+                assert!(peer.rtt_ms.is_some());
+                assert_eq!(app.latency_history[&peer.name].samples.len(), 1);
+            }
+        }
+        fs::remove_file(dropin).unwrap();
+        for _ in 0..2 {
+            cycle(&mut app);
+            assert_eq!(app.topology.layout, layout);
+            assert!(preview(&app).contains("SSH jump"));
+            assert_eq!(app.snapshot.network.peers[0].hostname, "127.0.0.3");
+            assert_eq!(
+                app.snapshot.network.peers[1].proxy_jump.as_deref(),
+                Some("cluster")
+            );
+            assert!(!app.latency_history.contains_key("cluster"));
+        }
+    }
+
+    #[test]
     fn public_profiles_have_no_mesh_nodes_or_controls() {
         let mut data: ChezmoiData =
             basic_toml::from_str(include_str!("../../../.chezmoidata/profiles.toml")).unwrap();
         for profile in ["minimal", "server", "desktop", "container"] {
             data.profile = profile.into();
+            data.hosts = crate::tui::tests::easytier_fixture().data.unwrap().hosts;
+            assert!(data.resolved_hosts().iter().any(|s| s.mesh()));
             let mut snap = crate::doctor::build_bootstrap_snapshot();
             snap.network = crate::network::collect_bootstrap_report(Some(&data));
             assert!(
@@ -1625,6 +1934,13 @@ mod tests {
             snap.data = Some(data.clone());
             let app = App::new(snap);
             assert!(!app.topology.nodes.contains_key("@mesh"));
+            assert!(
+                app.topology
+                    .edges
+                    .values()
+                    .all(|channels| !channels.is_empty()
+                        && channels.iter().all(|e| e.card.as_deref() != Some("mesh")))
+            );
             assert!(!app.connection_cards.iter().any(|c| c.id == "mesh"));
         }
     }
