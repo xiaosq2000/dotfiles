@@ -3,6 +3,7 @@ Pre-create private secret directories (0700) before apply using only static
 machine flags (zero $HOME lstat probes). Idempotent and hermetic.
 */ -}}
 {{- $h := includeTemplate "effective-host" . | fromJson -}}
+{{- $network := includeTemplate "effective-network" . | fromJson -}}
 {{- $dirs := list -}}
 {{- if $h.wg -}}
 {{-   $dirs = append $dirs ".local/share/dotfiles/wg" -}}
@@ -11,7 +12,7 @@ machine flags (zero $HOME lstat probes). Idempotent and hermetic.
 {{-   $dirs = append $dirs ".local/share/dotfiles/alma" -}}
 {{-   $dirs = append $dirs ".config/dotfiles/alma" -}}
 {{- end -}}
-{{- if $h.vpns -}}
+{{- if $network.vpns -}}
 {{-   $dirs = append $dirs ".local/share/dotfiles/vpn" -}}
 {{- end -}}
 {{- if $dirs -}}

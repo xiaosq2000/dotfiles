@@ -264,12 +264,7 @@ impl Jobs {
             .data
             .as_ref()
             .map(|d| {
-                let v = d
-                    .active_target()
-                    .ok()
-                    .map(|m| m.vpns)
-                    .unwrap_or_default();
-                (v, d.vpns.clone())
+                (d.vpns_for(&d.host), d.vpns.clone())
             })
             .unwrap_or_default();
         app.probe_in_flight = true;

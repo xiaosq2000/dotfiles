@@ -200,7 +200,7 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
                 .as_deref()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home_dir().join(".local/share/chezmoi"));
-            match crate::overlay::edit_path(&source_root, ".chezmoidata/vpns.toml") {
+            match crate::overlay::edit_path(&source_root, ".chezmoidata/network.toml") {
                 Ok(path) => app.pending_action = Some(edit_config(path)),
                 Err(err) => app.status_msg = Some(format!("VPN edit rejected: {err}")),
             }

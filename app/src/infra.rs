@@ -320,6 +320,8 @@ struct Fleet {
     #[serde(default)]
     hosts: BTreeMap<String, HostSpec>,
     #[serde(default)]
+    network: crate::model::NetworkSpec,
+    #[serde(default)]
     vpns: BTreeMap<String, VpnProfileSpec>,
     #[serde(default)]
     wireguard: WireguardDefaults,
@@ -497,24 +499,17 @@ pub fn deployed_context_strict(home: &Path) -> Option<(String, ChezmoiData)> {
     let mut ctx = read_context(&dir.join("context.json"))?;
     if !in_jail && let Some(fleet) = read_fleet(&dir.join("fleet.json"), &ctx) {
         // Retain authoritative profiles and active-host security fields from context.json.
-        // Only merge explicitly permitted fleet enrichment fields (sibling hosts, vpns,
-        // wireguard defaults, and active-host network metadata).
         let active_host = ctx.data.host.clone();
         let mut merged_hosts = fleet.hosts;
         if !active_host.is_empty()
             && let Some(mut auth_host) = ctx.data.hosts.get(&active_host).cloned()
         {
-            if let Some(fleet_host) = merged_hosts.get(&active_host) {
-                auth_host.vpns = fleet_host.vpns.clone();
-                auth_host.wg = fleet_host.wg;
-                auth_host.tunnels = fleet_host.tunnels.clone();
-                auth_host.network_order = fleet_host.network_order;
-                auth_host.network_tier = fleet_host.network_tier.clone();
-                auth_host.herdr_machines = fleet_host.herdr_machines.clone();
-            }
+            // Transitional WG authorization still requires an accepted private fleet.
+            auth_host.wg = merged_hosts[&active_host].wg;
             merged_hosts.insert(active_host, auth_host);
         }
         ctx.data.hosts = merged_hosts;
+        ctx.data.network = fleet.network;
         ctx.data.vpns = fleet.vpns;
         ctx.data.wireguard = fleet.wireguard;
     }
@@ -778,9 +773,9 @@ mod tests {
                 "profile": "",
                 "profiles": fleet_profiles,
                 "hosts": {
-                    "box": {"profile": "server", "trust": "shared", "vpns": ["campus"], "wg": true}
+                    "box": {"profile": "server", "trust": "shared", "wg": true}
                 },
-                "vpns": {"campus": {"provider": "ivanti-nc", "portal": "https://vpn.example.edu"}},
+                "vpns": {"campus": {"clients": ["box"], "provider": "ivanti-nc", "portal": "https://vpn.example.edu"}},
                 "wireguard": {}
             });
             fs::write(cfg.join("context.json"), ctx_json.to_string()).unwrap();

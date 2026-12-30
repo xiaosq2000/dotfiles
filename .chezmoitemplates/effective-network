@@ -1,0 +1,64 @@
+{{- /* Validate the merged catalog once at init. Project only subscriptions at render time. */ -}}
+{{- if get . "validate" -}}
+{{-   range $key := list "network" "vpns" -}}
+{{-     if and (hasKey $ $key) (not (kindIs "map" (get $ $key))) -}}{{ fail (printf "%s must be a table" $key) }}{{- end -}}
+{{-   end -}}
+{{-   $net := get . "network" | default dict -}}
+{{-   if omit $net "order" "mesh" "tunnels" "herdr" -}}{{ fail "unsupported field in [network]" }}{{- end -}}
+{{-   range $key, $allowed := dict "mesh" (list "relays" "proxies") "herdr" (list "required") -}}
+{{-     if hasKey $net $key -}}
+{{-       $table := get $net $key -}}
+{{-       if not (kindIs "map" $table) -}}{{ fail (printf "network.%s must be a table" $key) }}{{- end -}}
+{{-       range $field, $_ := $table -}}
+{{-         if not (has $field $allowed) -}}{{ fail (printf "unsupported network.%s.%s" $key $field) }}{{- end -}}
+{{-       end -}}
+{{-     end -}}
+{{-   end -}}
+{{-   $mesh := get $net "mesh" | default dict -}}
+{{-   $herdr := get $net "herdr" | default dict -}}
+{{-   $lists := dict "network.order" (dig "order" list $net) "network.mesh.relays" (dig "relays" list $mesh) -}}
+{{-   $symbol := `^[A-Za-z0-9_][A-Za-z0-9_-]*$` -}}
+{{-   range $key, $table := dict "network.tunnels" (dig "tunnels" dict $net) "network.mesh.proxies" (dig "proxies" dict $mesh) "network.herdr.required" (dig "required" dict $herdr) -}}
+{{-     if not (kindIs "map" $table) -}}{{ fail (printf "%s must be a table" $key) }}{{- end -}}
+{{-     range $from, $targets := $table -}}
+{{-       if not (and (regexMatch $symbol $from) (hasKey $.hosts $from)) -}}{{ fail (printf "%s: invalid initiator %q" $key $from) }}{{- end -}}
+{{-       if eq $key "network.mesh.proxies" -}}
+{{-         $anchor := includeTemplate "effective-host" (dict "host" $from "hosts" $.hosts "profiles" $.profiles "bundles" $.bundles) | fromJson -}}
+{{-         if not $anchor.mesh -}}{{ fail (printf "%s.%s: anchor must select mesh" $key $from) }}{{- end -}}
+{{-       end -}}
+{{-       $_ := set $lists (printf "%s.%s" $key $from) $targets -}}
+{{-     end -}}
+{{-   end -}}
+{{-   range $id, $vpn := get . "vpns" | default dict -}}
+{{-     if or (not (regexMatch $symbol $id)) (not (kindIs "map" $vpn)) (omit $vpn "name" "provider" "portal" "campus_ssh_host" "campus_probe_endpoint" "clients" "description") -}}
+{{-       fail (printf "invalid vpns.%s" $id) -}}
+{{-     end -}}
+{{-     range $field := list "name" "provider" "portal" "campus_ssh_host" "campus_probe_endpoint" "description" -}}
+{{-       if or (hasKey $vpn $field) (not (has $field (list "campus_probe_endpoint" "description"))) -}}
+{{-         $value := get $vpn $field -}}
+{{-         if not (and (kindIs "string" $value) (trim $value)) -}}{{ fail (printf "vpns.%s.%s must be a non-empty string" $id $field) }}{{- end -}}
+{{-       end -}}
+{{-     end -}}
+{{-     $_ := set $lists (printf "vpns.%s.clients" $id) (get $vpn "clients") -}}
+{{-   end -}}
+{{-   range $key, $ids := $lists -}}
+{{-     if not (kindIs "slice" $ids) -}}{{ fail (printf "%s must be a list" $key) }}{{- end -}}
+{{-     range $id := $ids -}}
+{{-       if not (and (kindIs "string" $id) (regexMatch $symbol $id) (hasKey $.hosts $id)) -}}{{ fail (printf "%s: expected a symbolic host ID, got %v" $key $id) }}{{- end -}}
+{{-       if hasPrefix "network.mesh." $key -}}
+{{-         $target := includeTemplate "effective-host" (dict "host" $id "hosts" $.hosts "profiles" $.profiles "bundles" $.bundles) | fromJson -}}
+{{-         if or $target.mesh (and (eq $key "network.mesh.relays") (ne $target.trust "public")) -}}{{ fail (printf "%s: %s must not select mesh and relays must have public trust" $key $id) }}{{- end -}}
+{{-       end -}}
+{{-     end -}}
+{{-   end -}}
+{{- end -}}
+{{- $host := get . "host" | default "" -}}
+{{- $tunnels := list -}}
+{{- $clients := list -}}
+{{- if $host -}}
+{{-   $tunnels = get (get (get . "network" | default dict) "tunnels" | default dict) $host | default list -}}
+{{-   range $id, $vpn := get . "vpns" | default dict -}}
+{{-     if has $host $vpn.clients -}}{{ $clients = append $clients $id }}{{- end -}}
+{{-   end -}}
+{{- end -}}
+{{- dict "tunnels" $tunnels "vpns" ($clients | sortAlpha) | toJson -}}

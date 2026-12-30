@@ -385,7 +385,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                         }
                     };
                     let mut badges: Vec<String> = Vec::new();
-                    let route_lbl = semantic_route_label(net, &peer.route_kind);
+                    let route_lbl = semantic_route_label(net, peer.route_class);
                     if !route_lbl.is_empty() {
                         badges.push(route_lbl.to_string());
                     }
@@ -527,7 +527,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     "Live RTT Latency",
                     app.latency_history.get(&peer.name),
                     paused_note,
-                    warn_rtt_threshold_ms(peer.is_campus),
+                    warn_rtt_threshold_ms(peer.route_class),
                     p,
                 );
 
@@ -574,7 +574,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 lines.push(kv(
                     "Origin",
                     if entry.declared {
-                        "declared in host config (herdrMachines)"
+                        "declared in network.herdr.required"
                     } else {
                         "manual / extra saved machine"
                     },

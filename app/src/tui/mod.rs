@@ -788,13 +788,13 @@ mod tests {
                 hostname: "100.64.0.2".to_string(),
                 port: 22,
                 proxy_jump: None,
-                route_kind: "wg0".to_string(),
+                route_class: network::RouteClass::Wg,
                 route_detail: "wg0 via mesh-hub".to_string(),
                 fallback_alias: Some("host-a-mesh-hub".to_string()),
                 wg_address: Some("100.64.0.2".to_string()),
                 mesh_address: None,
                 probe_ip: Some("100.64.0.2".to_string()),
-                is_campus: true,
+                proxy_anchor: None,
                 rtt_ms: Some(5.2),
                 control_path: Some("/tmp/cm-ws".to_string()),
                 mux_state: network::MuxState::Alive { pid: Some(4242) },
@@ -806,13 +806,13 @@ mod tests {
                 hostname: "10.0.0.1".to_string(),
                 port: 22,
                 proxy_jump: None,
-                route_kind: "vpn0".to_string(),
+                route_class: network::RouteClass::CampusVpn,
                 route_detail: "vpn0".to_string(),
                 fallback_alias: None,
                 wg_address: Some("100.64.0.1".to_string()),
                 mesh_address: None,
                 probe_ip: Some("10.0.0.1".to_string()),
-                is_campus: true,
+                proxy_anchor: None,
                 rtt_ms: Some(3.1),
                 control_path: None,
                 mux_state: network::MuxState::None,
@@ -867,7 +867,7 @@ mod tests {
         let peer = &mut off.network.peers[1];
         peer.hostname = "192.0.2.1".into();
         peer.mesh_address = None;
-        peer.route_kind = "campus-lan".into();
+        peer.route_class = network::RouteClass::CampusLan;
         peer.probe_ip = Some(peer.hostname.clone());
         app.update_snapshot(off, None);
         for _ in 0..2 {
@@ -917,11 +917,12 @@ mod tests {
         snap.data = Some(serde_json::from_value(serde_json::json!({
             "host": "host-b",
             "hosts": {
-                "host-b": {"bundles":["mesh"],"trust":"personal","manageSystem":true,"vpns":["campus"]},
+                "host-b": {"bundles":["mesh"],"trust":"personal","manageSystem":true},
                 "host-a": {"bundles":["mesh"],"trust":"personal","manageSystem":true},
-                "cluster": {"bundles":["dev"],"trust":"shared","networkTier":"cluster"}
+                "cluster": {"bundles":["dev"],"trust":"shared"}
             },
-            "vpns": {"campus": {"campus_ssh_host":"cluster"}}
+            "network": {"mesh":{"proxies":{"host-a":["cluster"]}}},
+            "vpns": {"campus": {"campus_ssh_host":"cluster","clients":["host-b"]}}
         })).unwrap());
         let net = &mut snap.network;
         net.wg = None;
@@ -962,7 +963,7 @@ mod tests {
             p.hostname = ip.into();
             p.wg_address = None;
             p.fallback_alias = None;
-            p.route_kind = "mesh-direct".into();
+            p.route_class = network::RouteClass::MeshDirect;
             p.mesh_address = Some(ip.into());
             p.refresh_mesh_route(&mesh, Some("mesh0"));
         }
@@ -1058,11 +1059,11 @@ mod tests {
 
         let snap = mesh_fixture();
         assert_eq!(
-            network::semantic_route_label(&snap.network, "wg0"),
+            network::semantic_route_label(&snap.network, network::RouteClass::Wg),
             "test mesh"
         );
         assert_eq!(
-            network::semantic_route_label(&snap.network, "vpn0"),
+            network::semantic_route_label(&snap.network, network::RouteClass::CampusVpn),
             "campus vpn"
         );
 
@@ -1349,7 +1350,6 @@ mod tests {
                 crate::model::HostSpec {
                     description: "Test host-b".to_string(),
                     bundles: Some(vec!["core".to_string(), "agents".to_string()]),
-                    herdr_machines: vec!["host-a".to_string(), "mesh-hub".to_string()],
                     ..Default::default()
                 },
             );
@@ -1358,7 +1358,6 @@ mod tests {
                 crate::model::HostSpec {
                     description: "Test host-a".to_string(),
                     bundles: Some(vec!["core".to_string(), "agents".to_string()]),
-                    herdr_machines: vec!["mesh-hub".to_string()],
                     ..Default::default()
                 },
             );
@@ -1370,7 +1369,11 @@ mod tests {
                     ..Default::default()
                 },
             );
+            let mut network = crate::model::NetworkSpec::default();
+            network.herdr.required.insert("host-b".into(), vec!["host-a".into(), "mesh-hub".into()]);
+            network.herdr.required.insert("host-a".into(), vec!["mesh-hub".into()]);
             crate::model::ChezmoiData {
+                network,
                 host: "host-b".to_string(),
                 theme: "rose-pine".to_string(),
                 hosts,

@@ -165,6 +165,7 @@ fi
 # Formatting happens in a chezmoi template rather than by parsing `chezmoi data`
 # with jq, so this works on a host whose bundle set does not include jq.
 describe='{{- $h := includeTemplate "effective-host" . | fromJson }}
+{{- $network := includeTemplate "effective-network" . | fromJson -}}
 {{- $bundles := $h.bundles }}
 {{- $pixi := includeTemplate "effective-pixi" . | fromJson }}
 {{- $cacheDir := get $pixi "cacheDir" | default "" }}
@@ -187,8 +188,8 @@ describe='{{- $h := includeTemplate "effective-host" . | fromJson }}
   '"${DIM}"'theme     '"${RESET}"'  '"${MAGENTA}"'{{ $theme }}'"${RESET}"'
   '"${DIM}"'bundles   '"${RESET}"'  {{ if $bundles }}{{ join " · " $bundles }}{{ else }}'"${DIM}"'(none; config files only)'"${RESET}"'{{ end }}
   '"${DIM}"'manage /  '"${RESET}"'  {{ $h.manageSystem }}
-{{- if $h.tunnels }}
-  '"${DIM}"'tunnels   '"${RESET}"'  {{ join " · " $h.tunnels }}
+{{- if $network.tunnels }}
+  '"${DIM}"'tunnels   '"${RESET}"'  {{ join " · " $network.tunnels }}
 {{- end }}
 {{- if or $cacheDir $detached }}
   '"${DIM}"'pixi cache'"${RESET}"'  {{ if $cacheDir }}{{ $cacheDir }}{{ else }}'"${DIM}"'(default)'"${RESET}"'{{ end }}

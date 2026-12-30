@@ -1,8 +1,0 @@
-# Define [vpns.<id>] in private data and select it with machines.<name>.vpns.
-# campus_ssh_host is an SSH alias, resolved locally with ssh -G.
-# [vpns.campus]
-# name = "Campus"
-# provider = "ivanti-nc"
-# portal = "https://vpn.example.edu"
-# campus_ssh_host = "lab-host"
-# description = "Campus VPN"

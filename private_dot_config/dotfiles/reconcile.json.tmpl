@@ -1,6 +1,5 @@
 {{- /*
 Hermetic declarative manifest for dotfiles-reconcile.
-Digest the authoritative VPN source, including comments and whitespace.
 */ -}}
 {{- $h := includeTemplate "effective-host" . | fromJson -}}
 {{- $dataHome := env "XDG_DATA_HOME" | default (joinPath .chezmoi.homeDir ".local/share") -}}
@@ -67,13 +66,11 @@ Digest the authoritative VPN source, including comments and whitespace.
       "secret_hook" ".github/scripts/check-secrets.py"
 -}}
 {{- $digests := dict "system_tree" $systemTreeDigest -}}
-{{- $vpnPath := joinPath $privDir "data/vpns.toml" -}}
-{{- if and (not $offline) (stat $vpnPath) -}}
-{{-   $_ := set $digests "vpns_config" (include $vpnPath | sha256sum) -}}
-{{- else if get $overlay "vpns_sha256" -}}
-{{-   $_ := set $digests "vpns_config" $overlay.vpns_sha256 -}}
-{{- else -}}
-{{-   $_ := set $staticDigests "vpns_config" ".chezmoidata/vpns.toml" -}}
+{{- $network := includeTemplate "effective-network" . | fromJson -}}
+{{- $vpns := get . "vpns" | default dict -}}
+{{- $_ := set $digests "vpns_config" "" -}}
+{{- if $vpns -}}
+{{-   $_ := set $digests "vpns_config" (printf "json:%s" ($vpns | toJson | sha256sum)) -}}
 {{- end -}}
 {{- range $k, $entry := $tmplDigests -}}
 {{-   if or $entry.required (stat (joinPath $.chezmoi.sourceDir $entry.rel)) -}}
@@ -345,8 +342,8 @@ Digest the authoritative VPN source, including comments and whitespace.
       "mesh" $h.mesh
       "alma" $h.alma
       "alma_always_on" $h.almaAlwaysOn
-      "tunnels" $h.tunnels
-      "vpns" $h.vpns
+      "tunnels" $network.tunnels
+      "vpns" $network.vpns
       "companions" $h.companions
       "pixi" (includeTemplate "effective-pixi" . | fromJson)
       "secrets" (get . "secrets" | default dict)

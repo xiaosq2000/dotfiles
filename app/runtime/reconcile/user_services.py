@@ -754,11 +754,15 @@ def reconcile_user_services(
             or tunnel_plan.prev_builtin != tunnels
         )
     )
+    # Adopt the canonical catalog digest without bouncing an active VPN for a format change.
+    old_config = prev_digests.get("vpns-config")
+    new_config = expected_digests.get("vpns-config", "")
+    migrating = isinstance(old_config, str) and re.fullmatch(r"[0-9a-fA-F]{64}", old_config) and new_config.startswith("json:")
     vpn_plan.changed = (
         do_vpns and bool(vpns)
         and (
             prev_digests.get("vpn-unit") != expected_digests.get("vpn-unit")
-            or prev_digests.get("vpns-config") != expected_digests.get("vpns-config")
+            or (old_config != new_config and not migrating)
             or vpn_plan.prev_builtin != vpns
         )
     )

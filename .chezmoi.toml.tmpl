@@ -25,6 +25,9 @@ so itself when the template no longer matches the generated config.
 {{- $configHome := env "XDG_CONFIG_HOME" | default (joinPath .chezmoi.homeDir ".config") -}}
 {{- $overlay := dict -}}
 {{- range $path := glob (joinPath $dataHome "dotfiles-private/data/*.toml") | sortAlpha -}}
+{{-   if eq (base $path) "vpns.toml" -}}
+{{-     fail "private overlay data/vpns.toml is retired; move [vpns.*] into data/network.toml" -}}
+{{-   end -}}
 {{-   $doc := include $path | fromToml -}}
 {{-   $overlay = mustMergeOverwrite (deepCopy $overlay) $doc -}}
 {{- end -}}
@@ -110,10 +113,6 @@ so itself when the template no longer matches the generated config.
 {{- $privDir := joinPath $dataHome "dotfiles-private" -}}
 {{- if stat $privDir -}}
 {{-   $meta := dict "attached" true "shared" (not (empty (stat (joinPath $privDir "shared")))) -}}
-{{-   $privVpns := joinPath $privDir "data/vpns.toml" -}}
-{{-   if stat $privVpns -}}
-{{-     $_ := set $meta "vpns_sha256" (include $privVpns | sha256sum) -}}
-{{-   end -}}
 {{-   $_ := set $overlay "overlay" $meta -}}
 {{- end -}}
 {{- $profiles := dict -}}
@@ -190,6 +189,11 @@ so itself when the template no longer matches the generated config.
 {{-   end -}}
 {{- end -}}
 {{- $resolved := includeTemplate "effective-host" (dict "profiles" $profiles "hosts" $hosts "bundles" $bundles "host" $host "profile" $selectedProfile) | fromJson -}}
+{{- $relations := pick $overlay "network" "vpns" -}}
+{{- if stat (joinPath .chezmoi.sourceDir ".chezmoidata/network.toml") -}}
+{{-   $relations = mustMergeOverwrite (include ".chezmoidata/network.toml" | fromToml) $relations -}}
+{{- end -}}
+{{- $_ := includeTemplate "effective-network" (mustMergeOverwrite $relations (dict "validate" true "profiles" $profiles "hosts" $hosts "bundles" $bundles)) -}}
 {{- $themes := dict -}}
 {{- range $f := (glob (joinPath .chezmoi.sourceDir ".chezmoidata/themes-*.toml")) -}}
 {{-   range $k, $v := (include $f | fromToml).themes -}}

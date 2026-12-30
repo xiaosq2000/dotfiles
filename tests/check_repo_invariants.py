@@ -1120,7 +1120,7 @@ def main() -> int:
     tools = tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text(encoding="utf-8"))
     downloads = tomllib.loads((ROOT / ".chezmoidata/downloads.toml").read_text(encoding="utf-8"))
     mise_catalog = tomllib.loads((ROOT / ".chezmoidata/mise.toml").read_text(encoding="utf-8")).get("mise", {})
-    vpns = tomllib.loads((ROOT / ".chezmoidata/vpns.toml").read_text(encoding="utf-8")).get("vpns", {})
+    vpns = tomllib.loads((ROOT / ".chezmoidata/network.toml").read_text(encoding="utf-8")).get("vpns", {})
 
     run_generic_invariants(tracked, policy, profiles, tools, downloads, mise_catalog, vpns)
 

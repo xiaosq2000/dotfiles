@@ -611,7 +611,8 @@ impl App {
             if peer.unrouted(net)
                 || peer.hostname != old.hostname
                 || peer.port != old.port
-                || peer.route_kind != old.route_kind
+                || peer.route_class != old.route_class
+                || peer.proxy_anchor != old.proxy_anchor
             {
                 self.latency_history.remove(&old.name);
                 net.peers[index].rtt_ms = None;

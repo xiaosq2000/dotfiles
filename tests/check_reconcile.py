@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 from pathlib import Path
 from typing import Any
 
@@ -1573,6 +1574,48 @@ def test_integrations_pnpm_herdr_git_and_zotero_isolation() -> None:
 # --- 7. User-Services Domain --------------------------------------------------------------------
 
 
+class NetworkDigestTests(unittest.TestCase):
+    def test_vpn_catalog_restart_boundary(self) -> None:
+        with ReconcileEnv() as env:
+            log = env.home / "systemctl.log"
+            units = ("vpn@campus.service",)
+            env.stub_systemctl(log=log, list_units=units, active_units=units)
+            env.stub_dotfiles()
+            config = env.home / "chezmoi.toml"
+            config.write_text('[data]\nprofile = "minimal"\ntheme = "rose-pine"\n')
+            catalog = {"campus": {
+                "name": "Campus", "provider": "ivanti-nc", "portal": "https://vpn.example.edu",
+                "campus_ssh_host": "hub", "clients": ["box"],
+            }}
+
+            def digest(order: list[str]) -> str:
+                data = {"vpns": catalog, "network": {"order": order}}
+                rendered = subprocess.check_output([
+                    "chezmoi", "--source", ROOT, "--destination", env.home, "--config", config,
+                    "--override-data", json.dumps(data), "execute-template", "--file",
+                    ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl",
+                ], env=env.env(PATH=os.environ["PATH"]))
+                return json.loads(rendered)["digests"]["vpns_config"]
+
+            initial = digest(["box", "hub"])
+            assert initial.startswith("json:") and digest(["hub", "box"]) == initial
+            old = hashlib.sha256(b"legacy file").hexdigest()
+            env.write_state({"user-services": {"status": "ok", "state": {
+                "vpns": ["campus"], "digests": {"vpn-unit": "v1", "vpns-config": old},
+            }}})
+            for changed in (False, True):
+                if changed:
+                    catalog["campus"]["portal"] = "https://new.example.edu"
+                current = digest(["hub", "box"])
+                assert (current != initial) == changed
+                env.write_cfg({"vpns": ["campus"], "digests": {"vpn_unit": "v1", "vpns_config": current}})
+                _, result = env.run_json(["--domain", "user-services"])
+                assert result["status"] == "ok", result
+                assert ("restart --no-block vpn@campus.service" in log.read_text()) == changed
+                stored = env.read_state()["domains"]["user-services"]["state"]["digests"]
+                assert stored["vpns-config"] == current
+
+
 def test_network_service_plans() -> None:
     with ReconcileEnv() as env:
         log, df_log = env.home / "systemctl.log", env.home / "dotfiles.log"
@@ -2567,6 +2610,7 @@ def main() -> int:
     test_handoff_apt_and_direct_contracts()
     test_skills_sync_and_cli()
     test_integrations_pnpm_herdr_git_and_zotero_isolation()
+    NetworkDigestTests("test_vpn_catalog_restart_boundary").debug()
     test_network_service_plans()
     test_user_services_scoping_bus_and_errors()
     test_alma_rendered_policy_restart()

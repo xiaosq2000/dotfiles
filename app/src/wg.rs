@@ -1,5 +1,5 @@
 use crate::infra::{
-    current_machine, deployed_context_strict, deployed_local_target, home_dir, which,
+    active_machine_name, deployed_context, deployed_context_strict, deployed_local_target, home_dir, which,
     xdg_state_home,
 };
 use crate::process::{run_capture, run_probe};
@@ -280,10 +280,10 @@ impl WgPaths {
 
 // Missing fleet data is not evidence that the initiator needs no VPN.
 fn local_machine_and_vpns() -> Result<(String, Vec<String>)> {
-    let (machine, spec) = deployed_local_target();
-    let spec = spec.filter(|m| m.wg)
+    let (_, data) = deployed_context_strict(&home_dir())
+        .filter(|(_, d)| d.active_target().is_ok_and(|m| m.wg))
         .context("WireGuard not configured for this machine; check fleet.json or run `dotfiles sync`")?;
-    Ok((machine, spec.vpns))
+    Ok((data.active_target_name().to_owned(), data.vpns_for(&data.host)))
 }
 
 fn connection_name(topo: Option<&WgTopology>) -> String {
@@ -2746,9 +2746,10 @@ pub fn cmd_wg(action: Option<WgAction>) -> Result<i32> {
 }
 
 fn cmd_status(json_out: bool) -> Result<i32> {
-    let (machine, spec) = current_machine();
-    let wg_declared = spec.as_ref().is_none_or(|m| m.wg);
-    let vpns = spec.map(|m| m.vpns).unwrap_or_default();
+    let (_, data) = deployed_context(&home_dir());
+    let machine = active_machine_name(&data);
+    let wg_declared = data.resolve_target(&machine).map_or(true, |m| m.wg);
+    let vpns = data.vpns_for(&machine);
     let report = collect_wg(&machine, wg_declared, &vpns, true).unwrap_or_else(|| WgStatusReport {
         machine: machine.clone(),
         role: None,
@@ -3275,7 +3276,8 @@ fn cmd_run() -> Result<i32> {
         bail!("another `dotfiles network wg run` instance is already running");
     };
 
-    let (machine, spec) = deployed_local_target();
+    let (_, data) = deployed_context_strict(&paths.home).unwrap_or_default();
+    let machine = data.active_target_name().to_owned();
     if machine.is_empty() {
         bail!("unable to determine machine name for `dotfiles network wg run`");
     }
@@ -3297,7 +3299,7 @@ fn cmd_run() -> Result<i32> {
                 let _ = ensure_private_dir(&paths.state_dir);
                 let _ = write_atomic_private(&paths.enabled_file, "1\n");
                 let _ = write_initiator_ssh_dropin(&paths, &topo);
-                let vpns = spec.map(|m| m.vpns).unwrap_or_default();
+                let vpns = data.vpns_for(&machine);
                 let campus_ok = (!vpns.is_empty() && underlay::active(&vpns))
                     || underlay::endpoint(&topo.hub)
                         .is_some_and(|ep| tcp_reachable(&ep, CAMPUS_PROBE_TIMEOUT));
