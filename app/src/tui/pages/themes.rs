@@ -53,6 +53,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let Some(item) = app.themes.get(app.theme_idx) {
         let s = &item.spec;
+        lines.push(Line::styled(
+            "Preview palette and prompt; press Space or Enter to apply across managed apps.",
+            Style::default().fg(p.fg_muted),
+        ));
+        lines.push(Line::raw(""));
         lines.push(kv("Variant", &item.slug, p));
         lines.push(kv("Scheme", &s.scheme, p));
         lines.push(kv("Appearance", &s.appearance, p));

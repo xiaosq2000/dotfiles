@@ -1219,7 +1219,7 @@ mod tests {
         assert!(local_screen.contains("host-a"), "{local_screen}");
         assert!(local_screen.contains("alma relay"), "{local_screen}");
         assert!(local_screen.contains("Demo's iPhone"), "{local_screen}");
-        assert!(local_screen.contains("egress:"), "{local_screen}");
+        assert!(local_screen.contains("◉ host-a"), "{local_screen}");
 
         // Narrow (78 cols) width renders cleanly in both Local and Global views without panic.
         let narrow_local = render_text(&mut app, 82, 24);

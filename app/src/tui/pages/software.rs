@@ -45,9 +45,9 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         format!("{}/{}", filtered.len(), app.toolchain_rows.len())
     };
     let heading = if app.library.focused {
-        "Software  ]"
+        "Software (] focus)"
     } else {
-        "Software  ●"
+        "Software"
     };
     render_pane_header(frame, ctx, header, heading, count_label);
     render_filter_bar(
@@ -91,7 +91,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     Span::styled(format!("cooldown {ver}").trim_end().to_owned(), p.warn)
                 }
                 Some("pinned") => Span::styled("pinned", p.warn),
-                Some("failed") => Span::styled("probe err", p.error),
+                Some("failed") => Span::styled("check failed", p.error),
                 _ => Span::styled(row.status.clone(), if row.ok { p.fg } else { p.warn }),
             };
             items.push(layout.single_line_row(idx, (icon, icon_col), title, status));
@@ -117,11 +117,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             {
                 lines.push(kv("Collection", &group.path, p));
             }
-            lines.push(kv("Layer", row.layer, p));
+            lines.push(kv("Installer", row.layer, p));
             lines.push(kv("Source", &row.detail, p));
             lines.push(kv("Status", &row.status, p));
             for name in app.inventory.plugins(row) {
-                lines.push(kv("Declared plugin", name, p));
+                lines.push(kv("Linked Plugin", name, p));
             }
             if row.managed_by_sync() {
                 lines.push(kv("Managed by", "dotfiles sync", p));
@@ -134,7 +134,16 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     .as_deref()
                     .map(|b| format!(" [{b}]"))
                     .unwrap_or_default();
-                lines.push(kv("Upstream", &format!("{ust} → {target}{bump}"), p));
+                let suffix = if ust == "cooldown" {
+                    " (waiting for release cooldown)"
+                } else {
+                    ""
+                };
+                lines.push(kv(
+                    "Upstream",
+                    &format!("{ust} → {target}{bump}{suffix}"),
+                    p,
+                ));
                 if let Some(note) = upgrade.note.as_deref()
                     && !note.is_empty()
                 {
@@ -149,11 +158,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             }
         }
         lines.push(Line::raw(""));
-        lines.push(section_heading("Managers", p));
+        lines.push(section_heading("Package Managers", p));
         lines.push(kv("pixi", tc.pixi.as_deref().unwrap_or("missing"), p));
         lines.push(kv("mise", tc.mise.as_deref().unwrap_or("missing"), p));
         if let Some(sum) = app.upgrade_probe_summary.as_deref() {
-            lines.push(kv("Probe", sum, p));
+            lines.push(kv("Last Check", sum, p));
         }
         "Package Detail".to_string()
     } else {
@@ -174,7 +183,7 @@ fn render_collections(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Re
         ctx,
         header,
         "Collections",
-        if tree.focused { "●" } else { "[" },
+        if tree.focused { "active" } else { "[ focus" },
     );
     let layout = ListLayout::new(body, ctx.p);
     let rows = tree

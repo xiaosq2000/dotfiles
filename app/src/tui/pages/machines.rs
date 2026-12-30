@@ -132,14 +132,19 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                         vec![Span::styled(format!("{} docs", pages.len()), p.vcs)]
                     }
                     Some(MachineDocAvailability::EncryptedUnavailable) => {
-                        vec![Span::styled("locked", p.fg_muted)]
+                        vec![Span::styled("notes locked", p.fg_muted)]
                     }
                     _ => Vec::new(),
                 };
+                let bundles_lbl = if bundle_count == 1 {
+                    "1 bundle".to_string()
+                } else {
+                    format!("{bundle_count} bundles")
+                };
                 if status.is_empty() {
-                    status.push(Span::styled(format!("{bundle_count}b"), p.info));
+                    status.push(Span::styled(bundles_lbl, p.info));
                 } else if !is_virtual {
-                    status.push(Span::styled(format!(" · {bundle_count}b"), p.fg));
+                    status.push(Span::styled(format!(" · {bundles_lbl}"), p.fg));
                 }
                 let label = adapters::host_label(app, name);
                 let title = if is_virtual {
@@ -231,11 +236,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         };
         if !pixi.cache_dir.is_empty() || !pixi.detached_environments.is_empty() {
             lines.push(Line::raw(""));
-            lines.push(section_heading("Pixi Relocations (RW in agent-jail)", p));
+            lines.push(section_heading("Pixi Storage Paths (writable in sandbox)", p));
             for (key, path) in [
-                ("cacheDir", &pixi.cache_dir),
-                ("detachedEnvs", &pixi.detached_environments),
-                ("repodataDir", &pixi.repodata_dir),
+                ("Package Cache", &pixi.cache_dir),
+                ("Environments", &pixi.detached_environments),
+                ("Channel Index", &pixi.repodata_dir),
             ] {
                 if !path.is_empty() {
                     lines.push(kv(key, path, p));
@@ -253,9 +258,9 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         }
         let mut meta: Vec<String> = Vec::new();
         meta.push(if s.manage_system {
-            "manage /".to_string()
+            "system (/) managed".to_string()
         } else {
-            "~ only".to_string()
+            "home (~) only".to_string()
         });
         if !s.is_profile {
             meta.push(format!("{:?}", s.trust).to_ascii_lowercase());
@@ -377,13 +382,22 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 {
                     lines.push(kv("Profile", prof, p));
                 }
-                lines.push(kv("Trust", &format!("{:?}", s.trust).to_ascii_lowercase(), p));
+                let trust_desc = match s.trust {
+                    crate::model::Trust::Personal => "personal (full secrets & system)",
+                    crate::model::Trust::Shared => "shared (shared server, no personal secrets)",
+                    crate::model::Trust::Public => "public (zero secrets)",
+                };
+                lines.push(kv("Trust", trust_desc, p));
                 if !app.mask_ips {
                     lines.push(kv("Role", &s.description, p));
                 }
                 lines.push(kv(
                     "System (/)",
-                    if s.manage_system { "managed" } else { "~ only" },
+                    if s.manage_system {
+                        "managed"
+                    } else {
+                        "home (~) only"
+                    },
                     p,
                 ));
                 if !tunnels.is_empty() {

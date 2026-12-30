@@ -818,7 +818,7 @@ impl TopologyGraph {
             .unwrap_or(0)
             .saturating_sub(area.height.saturating_sub(2) as usize);
         let header = format!(
-            "◉ {}   egress: {} · {}",
+            "◉ {}   {} · {}",
             adapters::host_label(app, &net.machine),
             adapters::egress(app),
             net.underlay.mode

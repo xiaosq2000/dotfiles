@@ -107,6 +107,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
     }
     let mut lines = Vec::new();
     let title = if let Some(ToolItemKind::Agent(selected_agent)) = filtered.get(selected).copied() {
+        lines.push(Line::styled(
+            "Runs inside an OS sandbox (agent-jail) that hides private keys and limits home writes.",
+            Style::default().fg(p.fg_muted),
+        ));
+        lines.push(Line::raw(""));
         if let Some(entry) = ag.agents.get(selected_agent) {
             lines.push(kv(
                 "Binary",
@@ -123,8 +128,8 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 p,
             ));
             lines.push(kv(
-                "Wrapper",
-                "agent-jail --wrap ($HOME allowlist; escape: unjail <agent>)",
+                "Sandbox Wrapper",
+                "agent-jail (run `unjail <agent>` to bypass)",
                 p,
             ));
             if selected_agent == "codex" {
@@ -155,24 +160,24 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         ));
         if let Some(policy) = &app.snapshot.policy {
             if let Some(pa) = policy.jail.agents.get(selected_agent) {
-                lines.push(kv("Agent RW dirs", &pa.rw_dirs.join(", "), p));
+                lines.push(kv("Writable (Agent)", &pa.rw_dirs.join(", "), p));
                 if !pa.rw_files.is_empty() {
-                    lines.push(kv("Agent RW files", &pa.rw_files.join(", "), p));
+                    lines.push(kv("Writable Files", &pa.rw_files.join(", "), p));
                 }
                 let own = if pa.own_auth_files.is_empty() {
                     "(none)".to_string()
                 } else {
                     pa.own_auth_files.join(", ")
                 };
-                lines.push(kv("Own Auth", &own, p));
+                lines.push(kv("Allowed Auth", &own, p));
             }
-            lines.push(kv("Common RW", &policy.jail.common_rw_dirs.join(", "), p));
+            lines.push(kv("Writable (Shared)", &policy.jail.common_rw_dirs.join(", "), p));
             if !policy.jail.machine_rw_dirs.is_empty() {
-                lines.push(kv("Pixi RW", &policy.jail.machine_rw_dirs.join(", "), p));
+                lines.push(kv("Writable (Pixi)", &policy.jail.machine_rw_dirs.join(", "), p));
             }
-            lines.push(kv("Masked Dirs", &policy.secrets.masked_dirs.join(", "), p));
+            lines.push(kv("Hidden Secrets", &policy.secrets.masked_dirs.join(", "), p));
             lines.push(kv(
-                "Masked Files",
+                "Hidden Files",
                 &format!(
                     "{} entries + ~/.ssh private keys",
                     policy.secrets.masked_files.len()
@@ -195,14 +200,20 @@ fn render_defaults(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
     let p = ctx.p;
     let summary = &app.snapshot.report.checks.agents.jail_overrides;
     let mut lines = Vec::new();
+    lines.push(Line::styled(
+        "Default permissions granted inside agent-jail; press Enter/Space to toggle.",
+        Style::default().fg(p.fg_muted),
+    ));
+    lines.push(Line::raw(""));
     if let Some(error) = &summary.error {
         lines.push(Line::styled(masked_text(error, app.mask_ips), p.warn));
         lines.push(Line::raw("Press R to reset overrides"));
     } else {
         let panel = app.jail_panel;
         let (_, body) = split_pane_header(area);
+        let row_offset = lines.len();
         let mut push = |row: CheckRow<'_>| {
-            let selected = panel.focused && panel.index == lines.len();
+            let selected = panel.focused && panel.index == lines.len() - row_offset;
             lines.push(render_check_row(&row, selected, body.width as usize, p));
         };
         let ov = &summary.overrides;
@@ -223,9 +234,9 @@ fn render_defaults(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
         for (i, entry) in ov.extra_ro.iter().chain(&ov.extra_rw).enumerate() {
             push(CheckRow {
                 label: if i < ov.extra_ro.len() {
-                    "Extra RO"
+                    "Extra Read-Only"
                 } else {
-                    "Extra RW"
+                    "Extra Read-Write"
                 },
                 detail: &masked_text(&entry.path, app.mask_ips),
                 checked: entry.enabled,
@@ -239,7 +250,7 @@ fn render_defaults(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
             });
         }
         if panel.focused {
-            clamp_scroll_to_row(&mut app.inspector_scroll, panel.index, body.height);
+            clamp_scroll_to_row(&mut app.inspector_scroll, panel.index + row_offset, body.height);
         }
         lines.push(Line::raw(""));
         lines.push(Line::styled(
@@ -248,7 +259,7 @@ fn render_defaults(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect)
         ));
     }
     lines.push(Line::raw(""));
-    lines.push(section_heading("Always Enforced (Locked)", p));
+    lines.push(section_heading("Always Blocked (Cannot Override)", p));
     lines.push(Line::raw(overrides::LOCKED));
     let title = if app.jail_panel.focused {
         "Jail Defaults · editing"

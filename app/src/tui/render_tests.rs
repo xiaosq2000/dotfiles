@@ -638,7 +638,7 @@ fn jail_defaults_focus_persistence_and_recovery() {
     assert!(
         view.contains("Jail Defaults")
             && view.contains("strict")
-            && view.contains("Always Enforced")
+            && view.contains("Always Blocked (Cannot Override)")
     );
     assert!(view.contains("dotfiles agent jail add-ro|add-rw"));
     press(&mut app, Enter);
@@ -2793,7 +2793,7 @@ fn safety_drift_renders_companion_domain_and_pending_initramfs_cleanly() {
 
     assert!(rendered.contains("Setup & Sync"), "{rendered}");
     assert!(rendered.contains("1 pending"), "{rendered}");
-    assert!(rendered.contains("/ initramfs pending"), "{rendered}");
+    assert!(rendered.contains("sys initramfs"), "{rendered}");
     assert!(
         rendered.contains("Companion (example-net)")
             && rendered.contains("Pending")
