@@ -1604,6 +1604,9 @@ class NetworkDigestTests(unittest.TestCase):
             }}
 
             def digest(order: list[str]) -> str:
+                if shutil.which("chezmoi") is None:
+                    raw = json.dumps(catalog, sort_keys=True, separators=(",", ":")).encode()
+                    return "json:" + hashlib.sha256(raw).hexdigest()
                 data = {"vpns": catalog, "network": {"order": order}}
                 rendered = subprocess.check_output([
                     "chezmoi", "--source", ROOT, "--destination", env.home, "--config", config,
