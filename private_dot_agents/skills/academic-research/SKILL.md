@@ -11,7 +11,7 @@ description: >-
 
 # Academic Research
 
-Checked on 2026-12-25.
+Checked on 2026-12-30.
 
 Choose task references directly. Links are lookup choices, not required reading.
 
@@ -32,4 +32,5 @@ Choose task references directly. Links are lookup choices, not required reading.
 | **`.bib` vs. Zotero** | Never edit, overwrite, regenerate, or delete `.bib` files directly (Better BibTeX exports `.bib` one-way from Zotero). Keep Zotero read-only during routine drafting and builds; when adding or upgrading entries (e.g., arXiv/OpenReview to PMLR), use `zotero-cli` or `zotero-pmlr` with user confirmation. |
 | **Git & worktrees (`git-shipping`)** | Use Conventional Commits in engineering repos and on manuscript `dev`. When squashing `publish/<topic>` into Overleaf-synced `main`, override `git-shipping`: write natural human commit messages and place worktrees outside the repository (`../<paper>-publish`), never inside `.worktrees/`. |
 | **Compute & downloads** | Run multi-seed sweeps and heavy diagnostics in persistent `herdr` panes (or Slurm on cluster hosts). Check `nvidia-smi` foreign UIDs and single-job host PSS RAM before scaling concurrency, and strip metered proxy variables before large downloads. |
+| **Shipyard (`/shipyard`)** | Invoke manually for parallel engineering in `<code-repo>` (multi-baseline implementation, training/eval/figure pipelines, forensic scripts, and Stage 1–3 pilots up to single-seed `seed=0` in `overnight` mode). Never use it to rewrite human-authored manuscript prose, launch unapproved multi-seed Stage 4 sweeps, or bypass `publish/<topic>` Overleaf sync. |
 | **Project vs. global scope** | Keep project-specific notation, banned terms, and page-layout locks in each repository's own `AGENTS.md`, not in shared skills. |

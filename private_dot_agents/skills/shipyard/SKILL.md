@@ -170,8 +170,33 @@ Run wave by wave (parallel within each orthogonal wave, sequential on integratio
      external side effects.
    - Perceptual/ergonomic UX (TUI/GUI layout, keybindings, rendered figures/PDFs,
      CLI feel) or real hardware/network behavior.
-   - Taste & implicit trade-offs (Decision Log), critical `Reject`/`Simplify`
-     audits, and trunk accountability.
+   - Research inspection: W&B/TensorBoard training curves, rollout media,
+     rendered paper figures/PDF pages, and multi-seed compute promotion.
+   - Taste, scientific assumptions, and implicit trade-offs (Decision Log),
+     critical `Reject`/`Simplify` audits, and trunk accountability.
 2. Deliver the ROI-ordered G3 handoff via [references/prompts.md](references/prompts.md).
 3. Merge into `<base>` only on explicit user approval; run **G4** only when in
    contract and after G3 sign-off.
+
+## Research Repos (`academic-research` Overlay)
+
+When invoked in a research `<code-repo>` or `<paper-repo>`, layer
+`academic-research` rules automatically:
+
+- **Proof & compute ceiling**: map Phase 2 runtime proof to `academic-research`
+  Stage 1 CPU probes (nonzero grad, zero split intersection, schema/unit checks,
+  headless render non-blank check) and Stage 2 (`5–10` min real-update pilot).
+  When authorized in G1, `overnight` runs may advance through a Stage 3
+  **single-seed pilot (`seed=0`)** inside a persistent `herdr` pane (after GPU
+  and host-RAM checks) with live curves and rollout media. Never launch
+  multi-seed Stage 4 sweeps without G3 human approval.
+- **Scientific control**: record unprompted local hyperparameter, initialization,
+  preprocessing, or plotting choices in `decisions.md`. Any change affecting
+  baseline fairness, data splits, evaluation metrics, or theorem hypotheses
+  triggers **G2** (never resolved silently).
+- **Audit persistence**: keep routine engineering slice diffs in
+  `/tmp/<topic>-review/`; archive Pre-GPU protocol/math-to-code or
+  pre-submission audits under `<code-repo>/reviews/YYYY-MM-DD-<stage>-audit/`.
+- **Hard exclusions**: never use `/shipyard` to autonomously rewrite
+  human-authored manuscript prose or merge `<paper-repo>` `dev` directly into
+  Overleaf `main` (use `academic-research` `publish/<topic>` allowlist sync).

@@ -50,8 +50,9 @@ Required verification before reporting:
 
 Taste & Design Decisions (MANDATORY):
 While implementing this, keep a running list of the taste and design decisions
-you run into that weren't in this prompt. Output them for me at the end, along
-with the other options you considered for each one.
+you run into that weren't in this prompt (in research repos, include unprompted
+hyperparameter, preprocessing, or metric-plumbing defaults). Output them for me
+at the end, along with the other options you considered for each one.
 
 Return concisely:
 - Summary of changes & net added prod LOC vs test LOC
