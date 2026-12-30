@@ -3079,11 +3079,7 @@ fn has_active_tcp_ssh_or_transfer() -> bool {
 /// Corroborate whether campus SSH is reachable *through the VPN* (not physical LAN) so a
 /// campus DNS-only hiccup does not tear down an otherwise healthy tunnel.
 fn campus_reachable_over_vpn(profile: &ResolvedVpnProfile) -> bool {
-    let Some(endpoint) = resolve_campus_probe_endpoint(profile).and_then(campus_destination) else {
-        return false;
-    };
-    !route_uses_physical_lan(&endpoint)
-        && tcp_probe_reachable(&endpoint, Duration::from_millis(600))
+    campus_probe(profile, RouteKind::Vpn, Duration::from_millis(600))
 }
 
 pub fn tcp_probe_reachable(host_port: &str, timeout: Duration) -> bool {
@@ -3135,14 +3131,14 @@ fn resolve_ssh_campus_endpoint(ssh_alias: &str) -> Option<String> {
     })
 }
 
-// Pin a hostname to one vetted destination so the route lookup and TCP
-// connect cannot choose different interfaces from a multi-address answer.
-fn campus_destination(endpoint: String) -> Option<String> {
+// Route lookup and TCP connect must use the same address, but a failed
+// IPv6 candidate must not prevent trying a working IPv4 destination.
+fn campus_destinations(endpoint: Option<impl ToSocketAddrs>) -> impl Iterator<Item = SocketAddr> {
     endpoint
-        .to_socket_addrs()
-        .ok()?
-        .find(|a| campus_address(a.ip()))
-        .map(|a| a.to_string())
+        .and_then(|s| s.to_socket_addrs().ok())
+        .into_iter()
+        .flatten()
+        .filter(|a| campus_address(a.ip()))
 }
 
 fn campus_address(ip: IpAddr) -> bool {
@@ -3252,31 +3248,42 @@ fn is_physical_lan_dev(dev: &str) -> bool {
             .any(|prefix| dev.starts_with(prefix))
 }
 
-fn route_uses_physical_lan(endpoint: &str) -> bool {
-    let Ok(addr) = endpoint.parse::<SocketAddr>() else {
-        return false;
-    };
-    if !campus_address(addr.ip()) || which("ip").is_none() {
-        return false;
+#[derive(Debug, PartialEq, Eq)]
+enum RouteKind {
+    Physical,
+    Vpn,
+    Other,
+}
+
+fn classify_route(out: &str) -> RouteKind {
+    match parse_route_get_dev(out) {
+        Some(dev) if dev.starts_with("vpn") || dev.starts_with("tun") => RouteKind::Vpn,
+        Some(dev) if is_physical_lan_dev(dev) => RouteKind::Physical,
+        _ => RouteKind::Other,
     }
+}
+
+fn route_dev_kind(addr: SocketAddr) -> RouteKind {
     let family = if addr.is_ipv4() { "-4" } else { "-6" };
     let (rc, out, _) = run_probe(
         "ip",
         &[family, "-o", "route", "get", &addr.ip().to_string()],
     );
-    rc == 0 && parse_route_get_dev(&out).is_some_and(is_physical_lan_dev)
+    if rc == 0 {
+        classify_route(&out)
+    } else {
+        RouteKind::Other
+    }
 }
 
-/// True when the campus endpoint is directly reachable over a physical LAN/Wi-Fi link
-/// (not through `vpn0`/`tun*`), allowing the supervisor to stand by while on campus.
+fn campus_probe(profile: &ResolvedVpnProfile, kind: RouteKind, timeout: Duration) -> bool {
+    campus_destinations(resolve_campus_probe_endpoint(profile)).any(|addr| {
+        route_dev_kind(addr) == kind && TcpStream::connect_timeout(&addr, timeout).is_ok()
+    })
+}
+
 pub fn is_directly_on_campus(profile: &ResolvedVpnProfile, _nm_vpn_active: bool) -> bool {
-    let Some(endpoint) = resolve_campus_probe_endpoint(profile).and_then(campus_destination) else {
-        return false;
-    };
-    if !route_uses_physical_lan(&endpoint) {
-        return false;
-    }
-    tcp_probe_reachable(&endpoint, Duration::from_millis(350))
+    campus_probe(profile, RouteKind::Physical, Duration::from_millis(350))
 }
 
 fn has_non_vpn_default_route() -> bool {
@@ -4530,22 +4537,22 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
             }
 
             let profile = select_single_target(target.as_deref(), &configured, &catalog)?;
-            let probe_target = probe.as_deref().and_then(campus_endpoint)
-                .or_else(|| resolve_campus_probe_endpoint(&profile))
-                .and_then(campus_destination);
-
-            // Direct TCP check (handles campus LAN or active VPN whose cache just rolled over).
-            if let Some(hp) = &probe_target
-                && tcp_probe_reachable(hp, Duration::from_millis(350))
-            {
+            let endpoint = probe.as_deref().and_then(campus_endpoint)
+                .or_else(|| resolve_campus_probe_endpoint(&profile));
+            let targets: Vec<_> = campus_destinations(endpoint).collect();
+            let reachable = || targets.iter().any(|addr| {
+                TcpStream::connect_timeout(addr, Duration::from_millis(350)).is_ok()
+            });
+            if reachable() {
                 return Ok(0);
             }
 
-            // Serialize all recovery and teardown with `vpn@<id>.service` via `connect_lock`.
+            // Mesh may have taken over while another VPN operation held the lock.
             let _connect_lock = acquire_connect_lock(&paths, &profile.id)?;
-            if let Some(hp) = &probe_target
-                && tcp_probe_reachable(hp, Duration::from_millis(350))
-            {
+            if mesh_dropin_present() {
+                return Ok(0);
+            }
+            if reachable() {
                 return Ok(0);
             }
             if let Some(rtt) = probe_active_tunnel(&profile, Duration::from_millis(1200)) {
@@ -4663,12 +4670,93 @@ mod tests {
     }
 
     #[test]
+    fn ensure_rechecks_mesh_after_waiting_for_connect_lock() {
+        if env::var_os("TEST_MESH_LOCK_CHILD").is_some() {
+            let action = VpnAction::Ensure {
+                target: Some("sample".into()),
+                probe: None,
+            };
+            assert_eq!(cmd_vpn(Some(action)).unwrap(), 0);
+            return;
+        }
+        let home = env::temp_dir().join(format!("mesh-lock-{}", std::process::id()));
+        let config = home.join(".config/dotfiles/context.json");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            &config,
+            json!({
+                "schema_version":2,"source_dir":"source","working_tree":"home","host":"first",
+                "hosts":{"first":{"bundles":[],"vpns":["sample"]}},
+                "vpns":{"sample":{"portal":"https://vpn.invalid"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let nmcli = home.join("nmcli");
+        fs::write(
+            &nmcli,
+            "#!/bin/sh\necho called >> \"$HOME/calls\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&nmcli, fs::Permissions::from_mode(0o755)).unwrap();
+        let paths = VpnPaths::under_root(&home);
+        let lock = acquire_connect_lock(&paths, "sample").unwrap();
+        let mut child = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "vpn::tests::ensure_rechecks_mesh_after_waiting_for_connect_lock",
+            ])
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", &home)
+            .env("TEST_MESH_LOCK_CHILD", "1")
+            .env("DOTFILES_VPN_FORCE_TTY", "1")
+            .spawn()
+            .unwrap();
+        let fds = format!("/proc/{}/fd", child.id());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !fs::read_dir(&fds).unwrap().flatten().any(|fd| {
+            fs::read_link(fd.path()).is_ok_and(|p| p == paths.connect_lock_path("sample"))
+        }) {
+            assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let dropin = home.join(crate::mesh::DROPIN);
+        fs::create_dir_all(dropin.parent().unwrap()).unwrap();
+        fs::write(dropin, "# Managed by dotfiles network mesh\n").unwrap();
+        drop(lock);
+        assert!(child.wait().unwrap().success());
+        assert!(!home.join("calls").exists());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn campus_candidates_keep_both_families_and_skip_overlay_addresses() {
+        let answers: [SocketAddr; 4] = [
+            "[2001:db8::1]:22".parse().unwrap(),
+            "100.64.10.1:22".parse().unwrap(),
+            "127.0.0.1:22".parse().unwrap(),
+            "192.0.2.1:22".parse().unwrap(),
+        ];
+        let targets: Vec<_> = campus_destinations(Some(&answers[..])).collect();
+        assert_eq!(targets, [answers[0], answers[3]]);
+    }
+
+    #[test]
     fn physical_route_and_mesh_ensure_guard() {
         assert!(
             parse_route_get_dev("192.0.2.1 via 192.0.2.2 dev wlan0 src 192.0.2.3")
                 .is_some_and(is_physical_lan_dev)
         );
-        assert_eq!(parse_route_get_dev("unreachable"), None);
+        assert_eq!(classify_route("unreachable"), RouteKind::Other);
+        for dev in ["mesh0", "wg0", "lo", "tap1", "ppp0"] {
+            assert_eq!(classify_route(&format!("dev {dev}")), RouteKind::Other);
+        }
+        for dev in ["vpn0", "tun2"] {
+            assert_eq!(classify_route(&format!("dev {dev}")), RouteKind::Vpn);
+        }
+        assert_eq!(classify_route("dev wlan0"), RouteKind::Physical);
         for dev in [
             "mesh0",
             "mesh-test",

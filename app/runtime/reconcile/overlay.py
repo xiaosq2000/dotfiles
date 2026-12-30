@@ -99,10 +99,12 @@ def _command(ctx, tier, directory):
             "--persistent-state", str(db), "--less-interactive", "--error-on-conflict"]
 
 
-def _managed(ctx, cmd, include="files,symlinks"):
+def _managed(ctx, cmd, include="files,symlinks", *, tier=None):
     exclude = "externals" if include == "scripts" else "externals,scripts"
     result = run_cmd([*cmd, "--no-tty", "managed", f"--include={include}", "--path-style=relative", f"--exclude={exclude}", "-0"], ctx.env)
     if result.returncode:
+        if tier == "personal":
+            raise ConfigError("personal managed failed")
         raise ConfigError(format_cmd_failure("chezmoi managed failed", result))
     return {Path(p) for p in result.stdout.rstrip("\0").split("\0") if p}
 
@@ -229,7 +231,7 @@ def _load_effective_policy(ctx: ReconcileContext, public_cmd: list[str] | None =
         if tmpl.is_file():
             res = run_cmd([*public_cmd, "--no-tty", "execute-template", "-f", str(tmpl)], ctx.env)
             if res.returncode != 0:
-                raise ConfigError(format_cmd_failure("personal overlay failed to preview policy.json", res))
+                raise ConfigError("personal overlay failed to preview policy.json")
             raw_text = res.stdout
     if raw_text is None:
         raise ConfigError(f"personal overlay requires a deployed policy.json at {policy_path}")
@@ -348,7 +350,7 @@ def _personal_jail_exposed_zones(
     return exposed_dirs, unconditional_exposed, masked
 
 
-def _preflight(ctx, temp, adding=None, targets=()):
+def _preflight(ctx, temp, adding=None, targets=(), *, personal_paths=None):
     public = ["chezmoi", "-S", ctx.config["source_dir"]]
     if ctx.dry_run and (config := ctx.env.get("DOTFILES_PREVIEW_CONFIG")):
         public.extend(["--config", config])
@@ -373,10 +375,12 @@ def _preflight(ctx, temp, adding=None, targets=()):
         if root.exists():
             _check_source(root)
             cmd = _command(ctx, tier, temp)
-            if _managed(ctx, cmd, "scripts"):
+            if _managed(ctx, cmd, "scripts", tier=tier):
                 raise ConfigError(f"scripts forbidden in {tier} overlay")
-            dirs = _managed(ctx, cmd, "dirs")
-            leaves = _managed(ctx, cmd)
+            dirs = _managed(ctx, cmd, "dirs", tier=tier)
+            leaves = _managed(ctx, cmd, tier=tier)
+            if tier == "personal" and personal_paths is not None:
+                personal_paths.update(map(str, leaves | dirs))
         elif tier != adding:
             continue
         if tier == adding:
@@ -461,21 +465,37 @@ def reconcile_overlay(ctx: ReconcileContext) -> DomainOutcome:
                 continue
             ready.append(tier)
         with tempfile.TemporaryDirectory() as tmp:
-            _preflight(ctx, Path(tmp) / "scan")
+            personal_paths: set[str] = set()
+            _preflight(ctx, Path(tmp) / "scan", personal_paths=personal_paths)
             state_dir = ctx.state_dir / "overlay"
             for tier in ready:
                 if ctx.dry_run:
                     db = f"{tier}.boltdb"
                     _preview_db(state_dir / db, Path(tmp) / db)
                 cmd = _command(ctx, tier, Path(tmp) if ctx.dry_run else state_dir)
-                for action in (["apply"] if ctx.dry_run else ["apply", "verify"]):
+                personal = tier == "personal"
+                actions = ["apply", "verify"]
+                if ctx.dry_run:
+                    actions = ["apply", "status"] if personal else ["apply"]
+                for action in actions:
                     args = [*cmd, "--no-tty", action, "--exclude=externals,scripts"]
-                    if ctx.dry_run:
-                        args.extend(["--dry-run", "--verbose"])
+                    if ctx.dry_run and action == "apply":
+                        args.append("--dry-run")
+                        if not personal:
+                            args.append("--verbose")
                     res = run_cmd(args, ctx.env)
                     if res.returncode:
+                        if personal:
+                            raise ConfigError(f"personal {action} failed (exit {res.returncode})")
                         raise ConfigError(format_cmd_failure(f"{tier} {action} failed", res))
-                    if ctx.dry_run and res.stdout.strip():
+                    # Even failed templates and successful dry-run diffs can contain
+                    # plaintext. Only report status codes for preflighted paths.
+                    if action == "status":
+                        for line in res.stdout.splitlines():
+                            if (line[2:3] == " " and all(c in " ADM" for c in line[:2])
+                                    and line[3:] in personal_paths):
+                                ctx.log(line)
+                    elif ctx.dry_run and not personal and res.stdout.strip():
                         ctx.log(res.stdout.rstrip())
                 result.actions.append(f"apply {tier}")
         return result

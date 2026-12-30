@@ -8,7 +8,9 @@ import os
 import pwd
 import runpy
 import secrets
+import shutil
 import stat
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -219,12 +221,13 @@ ipv4 = "192.0.2.2/24"
             with (
                 patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.home))),
                 patch.object(os, "execv") as execute,
-                patch.object(os, "open", side_effect=AssertionError("unexpected manifest access")),
+                patch.object(os, "open", wraps=os.open) as opened,
                 patch("sys.stderr", new_callable=io.StringIO) as stderr,
                 self.assertRaises(SystemExit) as stopped,
             ):
                 runpy.run_path(str(LAUNCHER), run_name="__main__")
             execute.assert_not_called()
+            self.assertFalse(any(call.args[0] == "/" for call in opened.call_args_list))
             self.assertEqual(stopped.exception.code, code)
             self.assertEqual(bool(stderr.getvalue()), code == 78)
             self.assertNotIn(self.secret, stderr.getvalue())
@@ -264,6 +267,27 @@ ipv4 = "192.0.2.2/24"
         launch(78)
         reconcile.unlink()
         launch(78)
+
+    def test_unsafe_intent_is_config_error(self):
+        intent = self.home / ".local/state/dotfiles/mesh/enabled"
+        intent.parent.mkdir(parents=True)
+        for case in ("on", "auto", "bad", "", "0" * 65, "symlink", "fifo"):
+            with self.subTest(case=case):
+                if case == "symlink":
+                    intent.symlink_to(self.root / "missing")
+                elif case == "fifo":
+                    os.mkfifo(intent)
+                else:
+                    intent.write_text(case)
+                    intent.chmod(0o666 if case in ("on", "auto") else 0o600)
+                with (
+                    patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.home))),
+                    patch("sys.stderr", new_callable=io.StringIO),
+                    self.assertRaises(SystemExit) as stopped,
+                ):
+                    runpy.run_path(str(LAUNCHER), run_name="__main__")
+                self.assertEqual(stopped.exception.code, 78)
+                intent.unlink()
 
     def test_intent_host_resolution_and_exec_boundary(self):
         intent = self.home / ".local/state/dotfiles/mesh/enabled"
@@ -326,39 +350,104 @@ ipv4 = "192.0.2.2/24"
 
 
 class SystemTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("chezmoi"), "requires chezmoi with builtin age")
+    def test_personal_overlay_never_logs_decrypted_manifest(self):
+        with ReconcileEnv() as env:
+            chezmoi = shutil.which("chezmoi")
+            (env.stubs / "chezmoi").symlink_to(chezmoi)
+            public = env.home / ".local/share/chezmoi"
+            public.mkdir(parents=True)
+            key = env.home / ".config/chezmoi/personal.key"
+            key.parent.mkdir(mode=0o700, parents=True)
+            subprocess.run([chezmoi, "age-keygen", "-o", key], env=env.env(), capture_output=True, check=True)
+            key.chmod(0o600)
+            recipient = next(s.split()[-1] for s in key.read_text().splitlines() if s.startswith("# public key:"))
+            cfg = env.home / "encrypt.toml"
+            cfg.write_text(f'encryption="age"\nuseBuiltinAge=true\n[age]\nrecipient="{recipient}"\n')
+            env.write_cfg({"trust": "personal", "source_dir": str(public),
+                           "secrets": {"personal": {"ageRecipient": recipient}}})
+            env.cfg_path.with_name("policy.json").write_text('{"jail": {}, "secrets": {}}')
+            source = env.home / ".local/share/dotfiles-private/personal/dot_local/share/dotfiles/private_personal/private_mesh/encrypted_private_manifest.toml.age"
+            source.parent.mkdir(parents=True)
+            target = env.home / mesh.MANIFEST
+            old, new = secrets.token_hex(32), secrets.token_hex(32)
+
+            def check(*args, fail=False):
+                result = env.run(["--domain", "overlay", *args], check=False)
+                ledger = env.state_path.read_text() if env.state_path.exists() else ""
+                for sentinel in (old, new):
+                    self.assertFalse(sentinel in result.stdout + result.stderr + ledger)
+                self.assertEqual(result.returncode, int(fail), result.stdout + result.stderr)
+                return result.stdout
+
+            for secret in (old, new):
+                data = f'[identity]\nnetwork_secret = "{secret}"\n'.encode()
+                source.write_bytes(subprocess.run([chezmoi, "encrypt", "-c", cfg], env=env.env(), input=data,
+                                                  capture_output=True, check=True).stdout)
+                self.assertIn(str(mesh.MANIFEST), check("--dry-run"))
+                check("--dry-run", "--json")
+                self.assertEqual(target.exists(), secret == new)
+                check("--json")
+                self.assertTrue(target.read_bytes() == data)
+
+            # Malicious diagnostics on either stream must not enter the report or ledger.
+            (env.stubs / "chezmoi").unlink()
+            for action in ("apply", "status", "verify", "managed"):
+                env.stub_cmd("chezmoi", f'''case " $* " in
+  *"/personal "*" {action} "*) echo "{old}"; echo "{new}" >&2; exit 1 ;;
+esac
+exec "{chezmoi}" "$@"''')
+                flags = [] if action == "verify" else ["--dry-run"]
+                check(*flags, fail=True)
+                report = json.loads(check(*flags, "--json", fail=True))
+                self.assertIn(f"personal {action} failed", report["domains"]["overlay"]["summary"])
+
     def test_mesh_dropin_refresh_and_deselection_without_user_bus(self):
         self.assertNotIn("easytier", cli.FETCH_ROUTES)
         with ReconcileEnv() as env:
             env.write_cfg({"trust": "personal", "manage_system": True, "bundles": ["mesh"]})
             log = env.home / "calls"
-            env.stub_cmd("dotfiles", 'echo "$*" >> "$HOME/calls"')
+            tool = env.stub_cmd("dotfiles", 'echo "$*" >> "$HOME/calls"')
             env.stub_cmd("systemctl", 'echo unexpected >> "$HOME/calls"; exit 1')
             dropin = env.home / ".ssh/config.d/10-dotfiles-mesh.conf"
-            dropin.parent.mkdir(parents=True)
+            dropin.parent.parent.mkdir(mode=0o700)
+            dropin.parent.mkdir(mode=0o700)
             sync = ["--domain", "user-services"]
             upgrade = ["--trigger", "mise", "--tool", "dotfiles"]
             env.run(sync)
-            self.assertFalse(dropin.exists() or log.exists())
-            dropin.write_text("existing")
+            self.assertFalse(dropin.exists())
+            managed = "# Managed by dotfiles network mesh\n"
+            dropin.write_text(managed)
             env.run([*sync, "--dry-run"])
             env.run(["--trigger", "fetch", "--tool", "easytier"])
-            self.assertFalse(log.exists())
+            self.assertEqual(log.read_text().splitlines(), ["network mesh refresh-ssh"])
             for args in (sync, upgrade):
                 result = env.run_json(args)[1]["domains"]["user-services"]
                 self.assertEqual(result["state"]["items"]["mesh"]["status"], "ok")
-            self.assertEqual(log.read_text().splitlines(), ["network mesh refresh-ssh"] * 2)
             env.stub_cmd("dotfiles", "exit 1")
             failed = env.run_json(upgrade, check=False)[1]["domains"]["user-services"]
             self.assertEqual(failed["state"]["items"]["mesh"]["status"], "error")
-            self.assertEqual(dropin.read_text(), "existing")
+            self.assertEqual(dropin.read_text(), managed)
             env.write_cfg({"bundles": []})
+            env.stub_cmd("dotfiles", 'echo "$*" >> "$HOME/calls"')
             env.run([*sync, "--dry-run"])
-            self.assertTrue(dropin.exists())
-            for args in (upgrade, sync):
-                dropin.touch()
-                env.run(args)
-                self.assertFalse(dropin.exists())
-            self.assertEqual(log.read_text().splitlines(), ["network mesh refresh-ssh"] * 2)
+            env.run(upgrade)
+            self.assertEqual(log.read_text().splitlines(), ["network mesh refresh-ssh"] * 4)
+            self.assertTrue(dropin.exists())  # Only the CLI may remove it when installed.
+            tool.unlink()
+            dropin.write_text("handwritten")
+            self.assertEqual(env.run(sync, check=False).returncode, 1)
+            self.assertEqual(dropin.read_text(), "handwritten")
+            dropin.unlink()
+            other = env.home / "other"
+            other.write_text(managed)
+            dropin.symlink_to(other)
+            self.assertEqual(env.run(sync, check=False).returncode, 1)
+            self.assertTrue(dropin.is_symlink())
+            dropin.unlink()
+            dropin.write_text(managed)
+            env.run(sync)
+            self.assertFalse(dropin.exists())
 
     def test_fetch_without_tools_merges_all_routes(self):
         ctx = cli._make_context({}, {}, "fetch")

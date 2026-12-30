@@ -20,6 +20,7 @@ const PERSONAL: &str = ".local/share/dotfiles/personal/mesh";
 const STATE: &str = ".local/state/dotfiles/mesh";
 pub(crate) const DROPIN: &str = ".ssh/config.d/10-dotfiles-mesh.conf";
 pub(crate) const CORE: &str = "/usr/local/libexec/dotfiles/easytier-core";
+const DROPIN_HEADER: &str = "# Managed by dotfiles network mesh";
 const CLI: &str = ".local/opt/dotfiles/easytier/current/easytier-cli";
 const MAX_MANIFEST: u64 = 1024 * 1024;
 
@@ -151,6 +152,10 @@ fn proxy_ip(raw: &str) -> Result<Ipv4Addr> {
 }
 
 fn parse_manifest(text: &str, local: &str) -> Result<Manifest> {
+    ensure!(
+        !text.starts_with('\u{feff}'),
+        "unexpected BOM in mesh manifest"
+    );
     // Never propagate TOML diagnostics: they can include the original source.
     let m: Manifest =
         basic_toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid mesh manifest format"))?;
@@ -363,6 +368,12 @@ fn replace_private(dir: &File, name: &str, contents: &str) -> Result<()> {
 }
 
 fn init(home: &Path) -> Result<()> {
+    if let Some(host) = deployed_target(home)? {
+        ensure!(
+            host.trust == Trust::Personal,
+            "mesh init requires a personal target"
+        );
+    }
     let dir = secure_dir(home, Path::new(PERSONAL), true)?;
     let meta = dir.metadata()?;
     ensure!(
@@ -469,19 +480,26 @@ fn ssh_user(alias: &str) -> Option<String> {
 }
 
 fn compile_ssh(m: &Manifest, local: &str, user: impl Fn(&str) -> Option<String>) -> Result<String> {
-    let mut out = String::from("# Managed by dotfiles network mesh\n");
+    let mut out = format!("{DROPIN_HEADER}\n");
     let mut emit = |alias: &str, ip: Ipv4Addr, port: u16| {
-        let mut options = format!("    HostName {ip}\n");
-        if port != 22 {
-            options.push_str(&format!("    Port {port}\n"));
+        let login = user(alias).filter(|s| safe_token(s));
+        for suffix in ["", "-mesh", "-bulk"] {
+            out.push_str(&format!(
+                "\nHost {alias}{suffix}\n    HostName {ip}\n    Port {port}\n"
+            ));
+            // Let later Host blocks supply the bare alias's current login.
+            if !suffix.is_empty()
+                && let Some(login) = &login
+            {
+                out.push_str(&format!("    User {login}\n"));
+            }
+            out.push_str(&format!("    HostKeyAlias {alias}\n    ProxyJump none\n    ProxyCommand none\n    ConnectTimeout 4\n"));
+            if suffix == "-bulk" {
+                out.push_str("    ControlMaster no\n    ControlPath none\n");
+            } else {
+                out.push_str("    ControlPath ~/.ssh/cm-mesh-%C\n");
+            }
         }
-        if let Some(login) = user(alias).filter(|s| safe_token(s)) {
-            options.push_str(&format!("    User {login}\n"));
-        }
-        options.push_str(&format!(
-            "    HostKeyAlias {alias}\n    ProxyJump none\n    ConnectTimeout 4\n"
-        ));
-        out.push_str(&format!("\nHost {alias} {alias}-mesh\n{options}    ControlPath ~/.ssh/cm-mesh-%C\n\nHost {alias}-bulk\n{options}    ControlMaster no\n    ControlPath none\n"));
     };
     for (name, node) in &m.nodes {
         if name == local {
@@ -508,22 +526,36 @@ enum MeshIntent {
 }
 
 impl MeshIntent {
-    fn read(home: &Path) -> Result<Self> {
+    fn from_home(home: &Path) -> Result<Self> {
+        match secure_dir(home, Path::new(STATE), false) {
+            Ok(dir) => Self::read(&dir),
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == ErrorKind::NotFound) =>
+            {
+                Ok(Self::Auto)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn read(state: &File) -> Result<Self> {
         let f = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(home.join(STATE).join("enabled"))
+            .open(child(state, "enabled"))
         {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::Auto),
             r => r?,
         };
         let meta = f.metadata()?;
         ensure!(
-            meta.is_file() && meta.uid() == uid() && meta.len() <= 64,
+            meta.is_file() && meta.uid() == uid() && meta.mode() & 0o022 == 0 && meta.len() <= 64,
             "unsafe mesh intent file"
         );
         let mut text = String::new();
         f.take(65).read_to_string(&mut text)?;
+        ensure!(text.len() <= 64, "oversized mesh intent");
         match text.trim().to_ascii_lowercase().as_str() {
             "on" | "1" | "true" => Ok(Self::On),
             "off" | "0" | "false" => Ok(Self::Off),
@@ -550,22 +582,135 @@ fn service_action(unit: &str, action: &str) -> Result<()> {
     Ok(())
 }
 
+fn managed_dropin(path: &Path) -> Result<bool> {
+    let meta = match path.symlink_metadata() {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    const REFUSE: &str = "refusing to modify unmanaged 10-dotfiles-mesh.conf";
+    ensure!(meta.is_file() && meta.uid() == uid(), REFUSE);
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let opened = file.metadata()?;
+    ensure!(
+        (opened.dev(), opened.ino()) == (meta.dev(), meta.ino()),
+        REFUSE
+    );
+    let mut header = Vec::new();
+    file.take(DROPIN_HEADER.len() as u64 + 1)
+        .read_to_end(&mut header)?;
+    ensure!(
+        header.strip_suffix(b"\n").unwrap_or(&header) == DROPIN_HEADER.as_bytes(),
+        REFUSE
+    );
+    Ok(true)
+}
+
 fn remove_ssh(home: &Path) -> Result<()> {
     let path = home.join(DROPIN);
     if !path.is_symlink() && !path.try_exists()? {
         return Ok(());
     }
     let dir = secure_dir(home, Path::new(".ssh/config.d"), false)?;
-    fs::remove_file(child(&dir, "10-dotfiles-mesh.conf"))?;
+    let path = child(&dir, "10-dotfiles-mesh.conf");
+    if managed_dropin(&path)? {
+        fs::remove_file(path)?;
+    }
     Ok(())
 }
 
-fn selected_host(home: &Path) -> Option<String> {
-    // Like the launcher, never consult a host override or an undeployed source.
-    let data = crate::infra::read_context_data(&home.join(".config/dotfiles/context.json"))?;
-    let host = data.active_target().ok()?;
-    (!host.is_profile && host.trust == Trust::Personal && host.manage_system && host.mesh())
-        .then_some(host.name)
+fn deployed_target(home: &Path) -> Result<Option<crate::model::ResolvedTarget>> {
+    let path = home.join(".config/dotfiles/context.json");
+    match path.symlink_metadata() {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        result => {
+            result.context("cannot inspect context.json")?;
+        }
+    }
+    let data =
+        crate::infra::read_context_data(&path).context("invalid or unreadable context.json")?;
+    Ok(Some(data.active_target()?))
+}
+
+enum HostSelection {
+    Selected(String),
+    Unselected,
+    Unknown(String),
+}
+
+fn selected_host(home: &Path) -> HostSelection {
+    match deployed_target(home) {
+        Ok(Some(host))
+            if !host.is_profile
+                && host.trust == Trust::Personal
+                && host.manage_system
+                && host.mesh() =>
+        {
+            HostSelection::Selected(host.name)
+        }
+        Ok(Some(_)) => HostSelection::Unselected,
+        Ok(None) => HostSelection::Unknown("missing context.json".into()),
+        Err(err) => HostSelection::Unknown(err.to_string()),
+    }
+}
+
+fn verify_reconcile(home: &Path, host: &str) -> Result<()> {
+    let Some(raw) =
+        crate::infra::read_config_file(&home.join(".config/dotfiles/reconcile.json"), 0o022)?
+    else {
+        return Ok(());
+    };
+    let data: serde_json::Value = serde_json::from_slice(&raw).context("invalid reconcile.json")?;
+    ensure!(
+        data["schema_version"] == 3
+            && data["kind"] == "host"
+            && data["target"] == host
+            && data["host"] == host
+            && data["trust"] == "personal"
+            && data["manage_system"] == true
+            && data["mesh"] == true
+            && data["bundles"]
+                .as_array()
+                .is_some_and(|list| list.iter().any(|b| b == "mesh")
+                    && list
+                        .iter()
+                        .all(|b| b.as_str().is_some_and(|s| !s.trim().is_empty()))),
+        "reconcile.json disagrees with deployed mesh selection; run `dotfiles sync`"
+    );
+    Ok(())
+}
+
+// Type=simple may report active as soon as the launcher forks. Require two
+// consecutive ready samples, not a remote peer or a successful start job alone.
+fn wait_ready(mut sample: impl FnMut(Duration) -> Option<(String, bool)>) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let mut previous = false;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let Some((state, up)) = sample(remaining) else {
+            return false;
+        };
+        if matches!(state.as_str(), "failed" | "inactive") {
+            return false;
+        }
+        let ready = state == "active" && up;
+        if previous && ready {
+            return true;
+        }
+        previous = ready;
+        std::thread::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    false
+}
+
+fn mesh_ready(unit: &str) -> bool {
+    wait_ready(|budget| {
+        let (rc, state, _) = capture(Command::new("systemctl").args(["is-active", unit]), budget)?;
+        Some((state, rc == 0 && crate::platform::read_iface_up("mesh0")))
+    })
 }
 
 fn control(home: &Path, action: MeshAction) -> Result<()> {
@@ -575,6 +720,7 @@ fn control(home: &Path, action: MeshAction) -> Result<()> {
         load_manifest,
         |unit| crate::platform::unit_is_active(unit, false).1,
         service_action,
+        mesh_ready,
         ssh_user,
     )
 }
@@ -585,18 +731,16 @@ fn control_with(
     load: impl Fn(&Path, &str) -> Result<Manifest>,
     service_state: impl Fn(&str) -> String,
     change: impl Fn(&str, &str) -> Result<()>,
+    ready: impl Fn(&str) -> bool,
     user: impl Fn(&str) -> Option<String>,
 ) -> Result<()> {
-    // Reject an explicit on before creating state on unselected hosts.
-    // Toggle must first read intent under the lock.
-    let preflight = if matches!(action, MeshAction::On) {
-        let host = selected_host(home).context(
-            "mesh requires a deployed personal host with manageSystem and the mesh bundle",
-        )?;
-        Some((load(home, &host)?, host))
-    } else {
-        None
-    };
+    // Avoid creating state on unauthorized hosts. Read the manifest only under lock.
+    if matches!(action, MeshAction::On) {
+        ensure!(
+            matches!(selected_host(home), HostSelection::Selected(_)),
+            "mesh requires a deployed personal host with manageSystem and the mesh bundle"
+        );
+    }
     let state = secure_dir(home, Path::new(STATE), true)?;
     let lock = OpenOptions::new()
         .write(true)
@@ -612,7 +756,7 @@ fn control_with(
     );
     lock.lock()?;
     let action = match action {
-        MeshAction::Toggle => MeshIntent::read(home)?.toggle(),
+        MeshAction::Toggle => MeshIntent::read(&state)?.toggle(),
         other => other,
     };
     if matches!(action, MeshAction::Off) {
@@ -627,44 +771,47 @@ fn control_with(
             _ => bail!("cannot determine {unit} state; verify with systemctl status {unit}"),
         };
     }
-    let local = selected_host(home);
     let refresh = matches!(action, MeshAction::RefreshSsh);
-    if refresh && (local.is_none() || MeshIntent::read(home)? == MeshIntent::Off) {
+    let selection = selected_host(home);
+    if refresh
+        && (matches!(selection, HostSelection::Unselected)
+            || MeshIntent::read(&state)? == MeshIntent::Off)
+    {
         return remove_ssh(home);
     }
-    if matches!(action, MeshAction::Restart) && MeshIntent::read(home)? == MeshIntent::Off {
+    if matches!(action, MeshAction::Restart) && MeshIntent::read(&state)? == MeshIntent::Off {
         bail!("mesh is off; run `dotfiles network mesh on`");
     }
-    let local = local
-        .context("mesh requires a deployed personal host with manageSystem and the mesh bundle")?;
-    let m = match preflight {
-        Some((manifest, host)) if host == local => manifest,
-        _ => load(home, &local)?,
+    let local = match selection {
+        HostSelection::Selected(host) => host,
+        HostSelection::Unselected => {
+            bail!("mesh requires a deployed personal host with manageSystem and the mesh bundle")
+        }
+        HostSelection::Unknown(reason) => bail!("cannot determine mesh selection: {reason}"),
     };
     let unit = unit_name().context("cannot identify mesh service user")?;
-    match action {
-        MeshAction::On => {
-            replace_private(&state, "enabled", "on\n")?;
-            change(&unit, "start")?;
-        }
-        MeshAction::Restart => change(&unit, "restart")?,
-        MeshAction::RefreshSsh => {
-            if !home.join(DROPIN).is_file() && service_state(&unit) != "active" {
-                return Ok(());
-            }
-        }
-        _ => unreachable!("not a mesh activation or refresh"),
+    let existing = managed_dropin(&home.join(DROPIN))?;
+    if refresh && !existing && service_state(&unit) != "active" {
+        return Ok(());
     }
-    // A skipped ConditionFileIsExecutable can return success without a
-    // running service. Do not suppress the campus fallback in that case.
+    let m = load(home, &local)?;
     if !refresh {
+        verify_reconcile(home, &local)?;
+        let verb = if matches!(action, MeshAction::On) {
+            replace_private(&state, "enabled", "on\n")?;
+            "start"
+        } else {
+            "restart"
+        };
+        change(&unit, verb)?;
         ensure!(
-            service_state(&unit) == "active",
-            "{unit} did not become active; check `dotfiles network mesh logs`"
+            ready(&unit),
+            "{unit} or mesh0 not ready; check `dotfiles network mesh logs`"
         );
     }
     let config = compile_ssh(&m, &local, user)?;
     let ssh = secure_dir(home, Path::new(".ssh/config.d"), true)?;
+    managed_dropin(&child(&ssh, "10-dotfiles-mesh.conf"))?;
     replace_private(&ssh, "10-dotfiles-mesh.conf", &config)
 }
 
@@ -731,17 +878,21 @@ impl Status {
         }
     }
 
-    fn parse_rpc(&mut self, peers: &str, routes: &str) {
+    fn parse_rpc(
+        &mut self,
+        peers: &[serde_json::Value],
+        routes: &[serde_json::Value],
+        routes_ok: bool,
+    ) {
         use serde_json::Value;
-        let rows = |s: &str| serde_json::from_str::<Vec<Value>>(s).unwrap_or_default();
-        let routes: BTreeMap<_, _> = rows(routes)
-            .into_iter()
-            .filter_map(|row| Some((rpc_ip(&row)?, row)))
+        let routes: BTreeMap<_, _> = routes
+            .iter()
+            .filter_map(|row| Some((rpc_ip(row)?, row)))
             .collect();
-        for row in rows(peers) {
+        for row in peers {
             let name = row["hostname"].as_str().unwrap_or_default();
             let cost = row["cost"].as_str().unwrap_or_default();
-            let ip = rpc_ip(&row);
+            let ip = rpc_ip(row);
             let mut rtt_ms = row["lat_ms"]
                 .as_f64()
                 .or_else(|| row["lat_ms"].as_str()?.parse().ok())
@@ -758,12 +909,14 @@ impl Status {
                     rtt_ms,
                 });
             } else if let Some(ipv4) = ip {
-                let route = routes.get(&ipv4).unwrap_or(&Value::Null);
+                let route = routes.get(&ipv4).copied().unwrap_or(&Value::Null);
                 let kind = if cost == "p2p" {
                     "mesh-direct"
                 } else if cost.starts_with("relay") {
                     // v2.7.2 adds a synthetic metric to foreign relay paths.
-                    if route["next_hop_hostname"]
+                    if !routes_ok {
+                        rtt_ms = None;
+                    } else if route["next_hop_hostname"]
                         .as_str()
                         .is_some_and(|h| h.starts_with("PublicServer_"))
                         && let Some(ms) = &mut rtt_ms
@@ -803,7 +956,7 @@ impl Status {
 fn probe(home: &Path) -> Status {
     let deadline = Instant::now() + Duration::from_millis(190);
     let mut status = Status {
-        intent: MeshIntent::read(home).ok(),
+        intent: MeshIntent::from_home(home).ok(),
         state: "unavailable",
         interface: crate::platform::read_iface_up("mesh0"),
         ssh: home.join(DROPIN).is_file(),
@@ -835,14 +988,14 @@ fn probe(home: &Path) -> Status {
         let query = |what: &str| {
             let budget = remaining();
             if budget.is_zero() {
-                return String::new();
+                return None;
             }
             match capture(
                 Command::new(&cli).args(["-p", "127.0.0.1:23004", "-o", "json", what]),
                 budget,
             ) {
-                Some((0, text, _)) => text,
-                _ => String::new(),
+                Some((0, text, _)) => serde_json::from_str::<Vec<serde_json::Value>>(&text).ok(),
+                _ => None,
             }
         };
         let (peers, routes) = std::thread::scope(|scope| {
@@ -850,7 +1003,11 @@ fn probe(home: &Path) -> Status {
             let routes = query("route");
             (peers.join().unwrap_or_default(), routes)
         });
-        status.parse_rpc(&peers, &routes);
+        status.parse_rpc(
+            peers.as_deref().unwrap_or_default(),
+            routes.as_deref().unwrap_or_default(),
+            routes.is_some(),
+        );
     }
     status
 }
@@ -896,7 +1053,14 @@ pub fn evaluate_mesh_doctor(home: &Path, selected: bool) -> Option<MeshDoctorChe
 
 pub fn cmd_mesh(action: Option<MeshAction>) -> Result<i32> {
     let home = home_dir();
-    match action.unwrap_or(MeshAction::Status { json: false }) {
+    let action = action.unwrap_or(MeshAction::Status { json: false });
+    if !matches!(action, MeshAction::Status { .. }) {
+        ensure!(
+            !in_agent_jail(),
+            "mesh logs/changes require an unjailed session"
+        );
+    }
+    match action {
         MeshAction::Status { json } => {
             let report = probe(&home);
             if json {
@@ -937,14 +1101,8 @@ pub fn cmd_mesh(action: Option<MeshAction>) -> Result<i32> {
                 .code()
                 .unwrap_or(1));
         }
-        action => {
-            ensure!(!in_agent_jail(), "mesh changes require an unjailed session");
-            if matches!(action, MeshAction::Init) {
-                init(&home)?;
-            } else {
-                control(&home, action)?;
-            }
-        }
+        MeshAction::Init => init(&home)?,
+        action => control(&home, action)?,
     }
     Ok(0)
 }
@@ -996,6 +1154,7 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
         let text = fixture();
         let m = parse_manifest(&text, "first").unwrap();
         assert!(parse_manifest(&text, "missing").is_err());
+        assert!(parse_manifest(&format!("\u{feff}{text}"), "first").is_err());
         for (from, to) in [
             ("schema_version = 1", "schema_version = 2"),
             ("network_name =", "other ="),
@@ -1072,16 +1231,19 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
         })
         .unwrap();
         for (name, ip) in [("second", "192.0.2.2"), ("remote", "203.0.113.2")] {
-            assert!(out.contains(&format!("Host {name} {name}-mesh\n    HostName {ip}\n")));
+            assert!(out.contains(&format!("Host {name}\n    HostName {ip}\n")));
+            assert!(out.contains(&format!("Host {name}-mesh\n    HostName {ip}\n")));
             assert!(out.contains(&format!("Host {name}-bulk\n    HostName {ip}\n")));
-            assert_eq!(out.matches(&format!("HostKeyAlias {name}\n")).count(), 2);
+            assert_eq!(out.matches(&format!("HostKeyAlias {name}\n")).count(), 3);
         }
         for (option, count) in [
-            ("Port 2222", 2),
+            ("Port 2222", 3),
+            ("Port 22\n", 3),
             ("User login", 4),
-            ("ProxyJump none", 4),
-            ("ConnectTimeout 4", 4),
-            ("ControlPath ~/.ssh/cm-mesh-%C", 2),
+            ("ProxyJump none", 6),
+            ("ProxyCommand none", 6),
+            ("ConnectTimeout 4", 6),
+            ("ControlPath ~/.ssh/cm-mesh-%C", 4),
             ("ControlMaster no\n    ControlPath none", 2),
         ] {
             assert_eq!(out.matches(option).count(), count);
@@ -1102,6 +1264,76 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
                 .unwrap()
                 .contains("User ")
         );
+    }
+
+    #[test]
+    fn openssh_matrix_blocks_late_ports_and_proxies_but_inherits_bare_user() {
+        if crate::infra::which("ssh").is_none() {
+            return;
+        }
+        let home = Home::new();
+        let path = home.0.join("config");
+        let m = parse_manifest(&fixture(), "first").unwrap();
+        let config = compile_ssh(&m, "first", |_| Some("pinned".into())).unwrap();
+        fs::write(&path, format!("{config}\nHost remote\n    User updated\n    Port 2222\nHost *\n    ProxyCommand false\n    ControlMaster auto\n    ControlPath /tmp/later-%C\n")).unwrap();
+        for alias in ["remote", "remote-mesh", "remote-bulk"] {
+            let (rc, out, err) = capture(
+                Command::new("ssh")
+                    .args(["-G", "-F"])
+                    .arg(&path)
+                    .arg(alias)
+                    .env("DOTFILES_PASSIVE_PROBE", "1")
+                    .env("DOTFILES_VPN_AUTO", "0"),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            assert_eq!(rc, 0, "{err}");
+            let fields: BTreeMap<_, _> = out
+                .lines()
+                .filter_map(|line| line.split_once(' '))
+                .collect();
+            assert_eq!(fields["hostname"], "203.0.113.2");
+            assert_eq!(fields["port"], "22");
+            assert_eq!(fields["hostkeyalias"], "remote");
+            assert_eq!(
+                fields["user"],
+                if alias == "remote" {
+                    "updated"
+                } else {
+                    "pinned"
+                }
+            );
+            for field in ["proxyjump", "proxycommand"] {
+                assert!(fields.get(field).is_none_or(|v| *v == "none"));
+            }
+            if alias == "remote-bulk" {
+                assert!(matches!(fields["controlmaster"], "false" | "no"));
+                assert!(fields.get("controlpath").is_none_or(|v| *v == "none"));
+            } else {
+                assert!(fields["controlpath"].contains("/.ssh/cm-mesh-"));
+            }
+        }
+    }
+
+    #[test]
+    fn init_refuses_deployed_non_personal_or_invalid_context() {
+        let home = Home::new();
+        let context = home.0.join(".config/dotfiles/context.json");
+        fs::create_dir_all(context.parent().unwrap()).unwrap();
+        for trust in ["public", "shared"] {
+            fs::write(
+                &context,
+                json!({"schema_version":2,"source_dir":"source","working_tree":"home",
+                "host":"first","hosts":{"first":{"trust":trust,"bundles":[]}}})
+                .to_string(),
+            )
+            .unwrap();
+            assert!(matches!(selected_host(&home.0), HostSelection::Unselected));
+            assert!(init(&home.0).is_err());
+        }
+        fs::write(context, "invalid").unwrap();
+        assert!(init(&home.0).is_err());
+        assert!(!home.0.join(PERSONAL).exists());
     }
 
     #[test]
@@ -1165,7 +1397,7 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
     fn intent_tokens_and_symlink_refusal() {
         let home = Home::new();
         let state = secure_dir(&home.0, Path::new(STATE), true).unwrap();
-        let read = || MeshIntent::read(&home.0).unwrap();
+        let read = || MeshIntent::read(&state).unwrap();
         assert!(matches!(read().toggle(), MeshAction::Off));
         for (token, expected) in [
             ("on", MeshIntent::On),
@@ -1183,11 +1415,28 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
             );
         }
         let path = home.0.join(STATE).join("enabled");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(MeshIntent::read(&state).is_err());
         fs::remove_file(&path).unwrap();
         symlink(home.0.join("other"), &path).unwrap();
         assert!(replace_private(&state, "enabled", "on\n").is_err());
-        assert!(MeshIntent::read(&home.0).is_err());
+        assert!(MeshIntent::read(&state).is_err());
         assert!(!home.0.join("other").exists());
+    }
+
+    #[test]
+    fn readiness_requires_stable_service_and_interface() {
+        for state in ["failed", "inactive"] {
+            let mut samples = [("active", true), (state, true)].into_iter();
+            assert!(!wait_ready(|_| samples
+                .next()
+                .map(|(s, up)| (s.into(), up))));
+        }
+        let mut samples = [false, true, true].into_iter();
+        assert!(wait_ready(|_| samples
+            .next()
+            .map(|up| ("active".into(), up))));
+        assert_eq!(samples.len(), 0);
     }
 
     #[test]
@@ -1207,7 +1456,11 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
             control_with(
                 home,
                 action,
-                |_, host| parse_manifest(&text, host),
+                |home, host| {
+                    let other = File::open(home.join(STATE).join("lifecycle.lock")).unwrap();
+                    assert!(other.try_lock().is_err());
+                    parse_manifest(&text, host)
+                },
                 |_| active.get().to_owned(),
                 |unit, verb| {
                     assert_eq!(unit, unit_name().unwrap());
@@ -1221,6 +1474,7 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
                     ensure!(!denied.get(), "polkit");
                     Ok(())
                 },
+                |_| active.get() == "active",
                 |_| None,
             )
         };
@@ -1232,18 +1486,45 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
         }).to_string()).unwrap();
         run(MeshAction::RefreshSsh).unwrap();
         assert!(!ssh.exists() && !intent.exists());
+        let reconcile = context.with_file_name("reconcile.json");
+        let good = json!({"schema_version":3, "kind":"host","host":"first","target":"first",
+            "trust":"personal","manage_system":true,"mesh":true,"bundles":["mesh"]});
+        for (key, value) in [
+            ("host", json!("second")),
+            ("trust", json!("shared")),
+            ("mesh", json!(false)),
+            ("bundles", json!([])),
+            ("manage_system", json!(false)),
+            ("schema_version", json!(2)),
+        ] {
+            let mut stale = good.clone();
+            stale[key] = value;
+            fs::write(&reconcile, stale.to_string()).unwrap();
+            assert!(run(MeshAction::On).is_err());
+            assert!(run(MeshAction::Restart).is_err());
+            assert!(changes.borrow().is_empty() && !intent.exists());
+        }
+        fs::write(reconcile, good.to_string()).unwrap();
         denied.set(true);
         assert!(run(MeshAction::On).is_err());
         assert!(!ssh.exists());
         denied.set(false);
         assert!(run(MeshAction::On).is_err());
         assert!(!ssh.exists());
+        fs::remove_file(&intent).unwrap(); // Auto: the instance came up independently.
         active.set("active");
+        run(MeshAction::RefreshSsh).unwrap();
+        assert!(ssh.is_file() && !intent.exists());
+        fs::write(&ssh, "handwritten").unwrap();
+        assert!(run(MeshAction::RefreshSsh).is_err());
+        assert!(run(MeshAction::Off).is_err());
+        assert_eq!(fs::read_to_string(&ssh).unwrap(), "handwritten");
+        fs::remove_file(&ssh).unwrap();
         run(MeshAction::On).unwrap();
         assert_eq!(ssh.metadata().unwrap().mode() & 0o777, 0o600);
         assert_eq!(intent.metadata().unwrap().mode() & 0o777, 0o600);
         active.set("inactive");
-        fs::write(&ssh, "previous").unwrap();
+        fs::write(&ssh, DROPIN_HEADER).unwrap();
         run(MeshAction::RefreshSsh).unwrap();
         active.set("active");
         assert!(fs::read_to_string(&ssh).unwrap().contains("second-mesh"));
@@ -1251,13 +1532,23 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
         active.set("failed");
         run(MeshAction::Toggle).unwrap();
         assert!(run(MeshAction::Restart).is_err());
-        assert_eq!(MeshIntent::read(home).unwrap(), MeshIntent::Off);
-        fs::write(&ssh, "previous").unwrap();
+        assert_eq!(MeshIntent::from_home(home).unwrap(), MeshIntent::Off);
+        fs::write(&ssh, DROPIN_HEADER).unwrap();
         run(MeshAction::RefreshSsh).unwrap();
         assert!(!ssh.exists());
         active.set("active");
         run(MeshAction::Toggle).unwrap();
-        fs::remove_file(context).unwrap();
+        fs::remove_file(&context).unwrap();
+        assert!(run(MeshAction::RefreshSsh).is_err() && ssh.exists());
+        fs::write(&context, "invalid").unwrap();
+        assert!(run(MeshAction::RefreshSsh).is_err() && ssh.exists());
+        fs::write(
+            &context,
+            json!({"schema_version":2,"source_dir":"source","working_tree":"home",
+            "host":"first","hosts":{"first":{"trust":"personal","bundles":[]}}})
+            .to_string(),
+        )
+        .unwrap();
         run(MeshAction::RefreshSsh).unwrap();
         assert!(!ssh.exists());
         active.set("inactive");
@@ -1286,7 +1577,12 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
             {"ipv4":"192.0.2.5","next_hop_hostname":"PublicServer_edge"}
         ]);
         let mut status = Status::default();
-        status.parse_rpc(&peers.to_string(), &routes.to_string());
+        let peers = peers.as_array().unwrap();
+        let mut degraded = Status::default();
+        degraded.parse_rpc(peers, &[], false);
+        assert_eq!(degraded.peers[0].rtt_ms, Some(510.5));
+        assert!(degraded.peers[1].rtt_ms.is_none());
+        status.parse_rpc(peers, routes.as_array().unwrap(), true);
         let out = serde_json::to_string_pretty(&status).unwrap();
         assert!(
             !out.contains(&secret) && !out.contains("network_secret") && !out.contains("config")

@@ -151,6 +151,8 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-mesh-cli-") as td:
         exe.write_text('#!/bin/sh\necho "$*" >> "$HOME/calls"\n' + body + "\n")
         exe.chmod(0o755)
     assert json.loads(mesh_run("status", "--json", jailed=True).stdout)["state"] == "unavailable"
+    denied = subprocess.run([*mesh_cmd, "logs"], env={**env, "DOTFILES_AGENT_JAIL": "1"}, text=True, capture_output=True)
+    assert denied.returncode and "unjailed session" in denied.stderr
     assert not log.exists()
     result = mesh_run("status", "--json")
     assert json.loads(result.stdout)["local"]["hostname"] == "example"
@@ -162,8 +164,14 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-mesh-cli-") as td:
     assert set(lines[1:3]) == {"-p 127.0.0.1:23004 -o json peer", "-p 127.0.0.1:23004 -o json route"}
     assert lines[3:] == [f"-u {unit} -n 7 --no-pager"]
     dropin = home / ".ssh/config.d/10-dotfiles-mesh.conf"
-    dropin.parent.mkdir(parents=True)
-    dropin.touch()
+    dropin.parent.parent.mkdir(mode=0o700)
+    dropin.parent.mkdir(mode=0o700)
+    managed = "# Managed by dotfiles network mesh\n"
+    dropin.write_text(managed)
+    dropin.parent.chmod(0o775)
+    unsafe = subprocess.run([*mesh_cmd, "off"], env=env, text=True, capture_output=True)
+    assert unsafe.returncode and dropin.read_text() == managed
+    dropin.parent.chmod(0o700)
     subprocess.run([*CMD, "network", "vpn", "ensure"], env=env, check=True, capture_output=True)
     # Explicit on must still validate the requested (unconfigured) target.
     assert subprocess.run([*CMD, "network", "vpn", "on", "missing"], env=env, capture_output=True).returncode

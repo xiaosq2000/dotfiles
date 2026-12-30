@@ -157,6 +157,15 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
             issues.push(format!("unsafe permissions or unauthorized age identity: {path}"));
         }
     }
+    if let Ok(meta) = home.join(".local/share/dotfiles/personal/mesh/manifest.toml").symlink_metadata()
+        && !(in_jail && meta.file_type().is_char_device())
+    {
+        let deployed = crate::infra::read_context_data(&home.join(".config/dotfiles/context.json"))
+            .and_then(|d| d.active_target().ok()).map(|t| t.trust);
+        if trust.is_some_and(|t| t < Trust::Personal) || deployed.is_some_and(|t| t < Trust::Personal) {
+            issues.push("unauthorized personal mesh manifest on a non-personal target".to_string());
+        }
+    }
     let bad_secrets = issues.len() != before;
     issues.extend(wg_perm_issues);
     issues.extend(mesh_perm_issues);
@@ -1085,16 +1094,31 @@ pub fn check_reconcile(
     check_reconcile_with_xdg(home, &xdg_state_home(home), &xdg_data_home(home), bundles, data)
 }
 
-fn mesh_stale_issue((pid, exe): (u32, Option<PathBuf>)) -> Option<String> {
-    // An unreadable /proc entry is not evidence of a replaced executable.
-    let exe = exe?;
-    (exe.as_os_str().as_encoded_bytes().ends_with(b" (deleted)") || exe != Path::new(MESH_CORE))
-        .then(|| format!("mesh process {pid} is running a stale binary; run `dotfiles network mesh restart`"))
+fn mesh_stale_issue(
+    (pid, exe, started): (u32, Option<PathBuf>, Option<i64>),
+    core_ctime: Option<i64>,
+) -> Option<String> {
+    // CAP_NET_ADMIN can deny readlink even to the daemon's own uid. Allow
+    // one second of rounding when comparing boot-relative ticks with ctime.
+    let stale = match exe {
+        Some(path) => {
+            path.as_os_str().as_encoded_bytes().ends_with(b" (deleted)")
+                || path != Path::new(MESH_CORE)
+        }
+        None => core_ctime? > started?.saturating_add(1),
+    };
+    stale.then(|| {
+        format!("mesh process {pid} is running a stale binary; run `dotfiles network mesh restart`")
+    })
 }
 
 fn check_mesh_running_stale() -> Option<String> {
     let unit = crate::mesh::unit_name()?;
-    mesh_stale_issue(crate::platform::active_system_main_process(&unit)?)
+    let process = crate::platform::active_system_main_process(&unit)?;
+    mesh_stale_issue(
+        process,
+        fs::metadata(MESH_CORE).ok().map(|meta| meta.ctime()),
+    )
 }
 
 pub fn check_reconcile_with_xdg(
@@ -2691,19 +2715,59 @@ mod tests {
     }
 
     #[test]
+    fn personal_mesh_manifest_requires_personal_trust() {
+        use std::os::unix::fs::PermissionsExt;
+        let home =
+            std::env::temp_dir().join(format!("dotfiles-secret-check-{}", std::process::id()));
+        let path = home.join(".local/share/dotfiles/personal/mesh/manifest.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        for trust in ["public", "shared", "personal"] {
+            let data: ChezmoiData = serde_json::from_value(serde_json::json!({
+                "host":"first","hosts":{"first":{"trust":trust,"bundles":[]}}
+            }))
+            .unwrap();
+            let (check, _) = super::check_secrets(&home, Some(&data));
+            assert_eq!(
+                check
+                    .issues
+                    .iter()
+                    .any(|s| s.contains("unauthorized personal mesh")),
+                trust != "personal"
+            );
+            if trust != "personal" {
+                assert_eq!(check.status, "error");
+            }
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn mesh_system_main_pid_staleness_needs_explicit_restart() {
         let core = super::MESH_CORE;
-        assert!(super::mesh_stale_issue((42, None)).is_none());
-        assert!(super::mesh_stale_issue((42, Some(core.into()))).is_none());
-        for exe in [format!("{core} (deleted)"), "/opt/example/old-core".to_string()] {
-            let issue = super::mesh_stale_issue((42, Some(exe.into()))).unwrap();
+        assert!(super::mesh_stale_issue((42, None, None), Some(500)).is_none());
+        assert!(super::mesh_stale_issue((42, None, Some(100)), None).is_none());
+        assert!(super::mesh_stale_issue((42, None, Some(100)), Some(99)).is_none());
+        assert!(super::mesh_stale_issue((42, None, Some(100)), Some(101)).is_none());
+        assert!(super::mesh_stale_issue((42, None, Some(100)), Some(102)).is_some());
+        assert!(super::mesh_stale_issue((42, Some(core.into()), Some(100)), Some(500)).is_none());
+        for exe in [
+            format!("{core} (deleted)"),
+            "/opt/example/old-core".to_string(),
+        ] {
+            let issue = super::mesh_stale_issue((42, Some(exe.into()), None), None).unwrap();
             assert!(issue.contains("dotfiles network mesh restart"));
         }
         let mut checks = clean_checks();
         assert!(serde_json::to_value(&checks).unwrap().get("mesh").is_none());
         checks.reconcile.mesh_running_stale = true;
         checks.reconcile.status = "warn".into();
-        assert_eq!(warning_footer_hint(&checks), "run `dotfiles network mesh restart`");
+        assert_eq!(
+            warning_footer_hint(&checks),
+            "run `dotfiles network mesh restart`"
+        );
     }
 
     #[test]
