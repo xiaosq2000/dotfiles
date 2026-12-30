@@ -234,6 +234,8 @@ pub struct App {
     pub user_interacted: bool,
     pub tick: usize,
     pub status_msg: Option<String>,
+    // Both forms survive a privacy toggle, even if the action finished earlier.
+    host_status: Option<(String, String)>,
     last_toast: Option<String>,
     toast_tick: usize,
     toast_age: usize,
@@ -303,6 +305,7 @@ impl App {
             user_interacted: false,
             tick: 0,
             status_msg: None,
+            host_status: None,
             last_toast: None,
             toast_tick: 0,
             toast_age: 0,
@@ -600,7 +603,9 @@ impl App {
 
     pub fn refresh_connections(&mut self) {
         let mut prev_net_item = self.network_items.get(self.network_idx).cloned();
-        let (cards, parts) = adapters::connections(self);
+        // Build public Edge identities before projecting either card presentation.
+        self.topology = TopologyGraph::build(self, adapters::topology(self));
+        let cards = adapters::connections(self);
         if let Some(NetworkItemKind::Connection(i)) = prev_net_item {
             prev_net_item = self
                 .connection_cards
@@ -609,7 +614,6 @@ impl App {
                 .map(NetworkItemKind::Connection);
         }
         self.connection_cards = cards;
-        self.topology = TopologyGraph::build(self, parts);
         let net = &self.snapshot.network;
         let mut net_items: Vec<_> = (0..self.connection_cards.len())
             .map(NetworkItemKind::Connection)
@@ -933,6 +937,23 @@ impl App {
         self.active_theme_palette
     }
 
+    pub fn set_host_status(&mut self, messages: (String, String)) {
+        let (raw, masked) = &messages;
+        self.status_msg = Some(if self.mask_ips { masked } else { raw }.clone());
+        self.host_status = Some(messages);
+    }
+
+    pub fn remask_host_status(&mut self) -> bool {
+        if let Some((raw, masked)) = &self.host_status
+            && self.status_msg.as_ref() == Some(if self.mask_ips { raw } else { masked })
+        {
+            self.status_msg = Some(if self.mask_ips { masked } else { raw }.clone());
+            return true;
+        }
+        self.host_status = None;
+        false
+    }
+
     pub fn expire_toast(&mut self) {
         let elapsed = self.tick.wrapping_sub(self.toast_tick);
         self.toast_tick = self.tick;
@@ -949,6 +970,7 @@ impl App {
             self.toast_age = self.toast_age.saturating_add(elapsed);
             if self.toast_age >= 55 {
                 self.status_msg = None;
+                self.host_status = None;
                 self.last_toast = None;
             }
         }

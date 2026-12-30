@@ -43,8 +43,13 @@ impl Dashboard {
     }
 }
 
+pub(super) enum SnapshotMessage {
+    Plain(String),
+    Hosts((String, String)),
+}
+
 pub(super) enum Update {
-    Snapshot(Box<Dashboard>, Option<String>),
+    Snapshot(Box<Dashboard>, Option<SnapshotMessage>),
     Theme {
         generation: u64,
         slug: String,
@@ -55,7 +60,7 @@ pub(super) enum Update {
         message: String,
         masked_message: Option<String>,
     },
-    Mux(Vec<(String, MuxState)>, String),
+    Mux(Vec<(String, MuxState)>, (String, String)),
     Foreground(PendingAction),
     Message {
         raw: String,
@@ -128,13 +133,27 @@ impl Jobs {
 
     pub(super) fn refresh(&mut self, app: &mut App, message: Option<String>) {
         self.run(app, move || {
-            Update::Snapshot(Box::new(Dashboard::load()), message)
+            Update::Snapshot(
+                Box::new(Dashboard::load()),
+                message.map(SnapshotMessage::Plain),
+            )
         });
     }
 
     pub(super) fn change(&mut self, app: &mut App, work: impl FnOnce() -> String + Send + 'static) {
         self.run(app, move || {
-            let message = work();
+            let message = SnapshotMessage::Plain(work());
+            Update::Snapshot(Box::new(Dashboard::load()), Some(message))
+        });
+    }
+
+    pub(super) fn change_hosts(
+        &mut self,
+        app: &mut App,
+        work: impl FnOnce() -> (String, String) + Send + 'static,
+    ) {
+        self.run(app, move || {
+            let message = SnapshotMessage::Hosts(work());
             Update::Snapshot(Box::new(Dashboard::load()), Some(message))
         });
     }
@@ -150,8 +169,10 @@ impl Jobs {
                 app.machine_docs = dashboard.docs;
                 app.shared_network_docs = dashboard.shared;
                 app.update_snapshot(dashboard.state, dashboard.catalog);
-                if message.is_some() {
-                    app.status_msg = message;
+                match message {
+                    Some(SnapshotMessage::Plain(raw)) => app.status_msg = Some(raw),
+                    Some(SnapshotMessage::Hosts(messages)) => app.set_host_status(messages),
+                    None => {}
                 }
             }
             Update::Theme { generation, slug, result } => {
@@ -180,7 +201,7 @@ impl Jobs {
                         peer.mux_state = state;
                     }
                 }
-                app.status_msg = Some(message);
+                app.set_host_status(message);
             }
             Update::Hardware {
                 report,

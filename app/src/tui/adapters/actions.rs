@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
     use ActionKey::*;
     match (kind, key) {
-        (Control::Tunnel, Toggle) => {
+        (Control::Tunnel, Toggle | Restart) => {
             let Some(ts) = &app.snapshot.network.tunnel else {
                 return;
             };
@@ -26,31 +26,37 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
                 app.status_msg = Some("No reverse SSH tunnel targets configured.".to_string());
                 return;
             }
-            let any_running = ts
+            let enable = !ts
                 .entries
                 .iter()
                 .any(|e| network::tunnel_is_running_or_retrying(&e.service_state));
-            let enable = !any_running;
-            app.status_msg = Some(if enable {
-                format!("Starting reverse SSH tunnel(s): {}...", targets.join(", "))
-            } else {
-                format!("Stopping reverse SSH tunnel(s): {}...", targets.join(", "))
-            });
-            jobs.change(app, move || {
-                let ok = matches!(network::set_tunnel_targets(&targets, enable), Ok(true));
-                if ok {
-                    format!(
-                        "Reverse SSH tunnel(s) ({}): {}",
-                        targets.join(", "),
-                        if enable { "ON" } else { "OFF" }
-                    )
+            let (action, pending, done) = match key {
+                Restart => ("restart", "Restarting", "Restarted"),
+                _ if enable => ("start", "Starting", "Started"),
+                _ => ("stop", "Stopping", "Stopped"),
+            };
+            let raw = targets.join(", ");
+            let masked = targets
+                .iter()
+                .map(|name| super::host_label_for(app, name, true))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let progress = |names: &str| format!("{pending} reverse SSH tunnel(s): {names}...");
+            app.set_host_status((progress(&raw), progress(&masked)));
+            jobs.change_hosts(app, move || {
+                let result = if key == Restart {
+                    network::restart_tunnel_targets(&targets)
                 } else {
-                    format!(
-                        "Failed to {} reverse SSH tunnel(s): {}",
-                        if enable { "start" } else { "stop" },
-                        targets.join(", ")
-                    )
-                }
+                    network::set_tunnel_targets(&targets, enable)
+                };
+                let message = |names: &str| {
+                    if matches!(result, Ok(true)) {
+                        format!("{done} reverse SSH tunnel(s): {names}.")
+                    } else {
+                        format!("Failed to {action} reverse SSH tunnel(s): {names}.")
+                    }
+                };
+                (message(&raw), message(&masked))
             });
         }
         (Control::Vpn, Toggle) => {
@@ -170,31 +176,6 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
                 match crate::alma::set_alma_inline(&machine, enable) {
                     Ok(done) => done,
                     Err(err) => format!("Failed to toggle {display}: {err:#}"),
-                }
-            });
-        }
-        (Control::Tunnel, Restart) => {
-            let Some(ts) = &app.snapshot.network.tunnel else {
-                return;
-            };
-            let targets: Vec<String> = ts.entries.iter().map(|e| e.target.clone()).collect();
-            if targets.is_empty() {
-                app.status_msg = Some("No reverse SSH tunnel targets configured.".to_string());
-                return;
-            }
-            app.status_msg = Some(format!(
-                "Restarting reverse SSH tunnel(s): {}...",
-                targets.join(", ")
-            ));
-            jobs.change(app, move || {
-                let ok = matches!(network::restart_tunnel_targets(&targets), Ok(true));
-                if ok {
-                    format!("Restarted reverse SSH tunnel(s): {}.", targets.join(", "))
-                } else {
-                    format!(
-                        "Failed to restart reverse SSH tunnel(s): {}.",
-                        targets.join(", ")
-                    )
                 }
             });
         }

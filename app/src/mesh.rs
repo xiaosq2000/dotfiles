@@ -922,13 +922,9 @@ impl MeshStatusReport {
     }
 
     pub fn proxy_anchor(&self, ip: Ipv4Addr) -> Option<&MeshPeerInfo> {
-        self.peers.iter().find(|p| {
-            p.proxy_cidrs.iter().any(|raw| {
-                cidr(raw).is_some_and(|(base, bits)| {
-                    (ip.to_bits() ^ base.to_bits()).leading_zeros() >= u32::from(bits)
-                })
-            })
-        })
+        self.peers
+            .iter()
+            .find(|p| p.proxy_cidrs.iter().any(|raw| cidr(raw) == Some((ip, 32))))
     }
 
     pub fn intent_label(&self) -> &'static str {
@@ -998,7 +994,7 @@ impl MeshStatusReport {
                     .split(|c: char| c == ',' || c.is_whitespace())
                     .filter_map(|token| {
                         // v2.7.2 omits the prefix on single-host proxy routes.
-                        if cidr(token).is_some() {
+                        if matches!(cidr(token), Some((_, 32))) {
                             Some(token.to_owned())
                         } else {
                             token.parse::<Ipv4Addr>().ok().map(|ip| format!("{ip}/32"))
@@ -1037,10 +1033,60 @@ fn bootstrap(home: &Path) -> MeshStatusReport {
     }
 }
 
+// Recognize direct includes of the managed file or its config.d glob.
+// Do not follow arbitrary includes or execute Match commands during bootstrap.
+fn includes_mesh_dropin(home: &Path, config: &str) -> bool {
+    let ssh = home.join(".ssh");
+    let target = home.join(DROPIN);
+    let Some(name) = target.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let mut global = true;
+    for line in config.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        let Some((key, args)) = line.split_once([' ', '\t', '=']) else {
+            continue;
+        };
+        let args = args.trim_start_matches([' ', '\t', '=']);
+        if key.eq_ignore_ascii_case("host") {
+            global = args == "*";
+        } else if key.eq_ignore_ascii_case("match") {
+            global = args.eq_ignore_ascii_case("all");
+        } else if global && key.eq_ignore_ascii_case("include") {
+            for arg in args.split_whitespace() {
+                let arg = arg.trim_matches(['"', '\'']);
+                let pattern = match arg.strip_prefix("~/") {
+                    Some(rel) => home.join(rel),
+                    None => ssh.join(arg),
+                };
+                if pattern.parent() != target.parent() {
+                    continue;
+                }
+                if let Some(glob) = pattern.file_name().and_then(|s| s.to_str())
+                    && (glob == name
+                        || glob.split_once('*').is_some_and(|(prefix, suffix)| {
+                            name.strip_prefix(prefix)
+                                .is_some_and(|rest| rest.ends_with(suffix))
+                        }))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 // First paint cannot run ssh -G. Read only generated alias/address pairs,
 // never the manifest or arbitrary SSH includes.
 pub(crate) fn bootstrap_aliases(home: &Path) -> BTreeMap<String, (Ipv4Addr, u16)> {
-    if !home.join(".ssh/config").is_file() {
+    let Ok(Some(config)) = crate::infra::read_config_file(&home.join(".ssh/config"), 0o022) else {
+        return BTreeMap::new();
+    };
+    let Ok(config) = std::str::from_utf8(&config) else {
+        return BTreeMap::new();
+    };
+    if !includes_mesh_dropin(home, config) {
         return BTreeMap::new();
     }
     let Ok(Some(raw)) = crate::infra::read_config_file(&home.join(DROPIN), 0o022) else {
@@ -1414,7 +1460,16 @@ exit 1
         fs::create_dir_all(dropin.parent().unwrap()).unwrap();
         create_private(&dropin, &out.replace("Host second", "Host SeCoNd")).unwrap();
         assert!(bootstrap_aliases(&home.0).is_empty());
-        create_private(&home.0.join(".ssh/config"), "Include config.d/*\n").unwrap();
+        let config = home.0.join(".ssh/config");
+        create_private(
+            &config,
+            "# Include config.d/*.conf\nInclude config.d/other.conf\n",
+        )
+        .unwrap();
+        assert!(bootstrap_aliases(&home.0).is_empty());
+        fs::write(&config, "Host unrelated\n  Include config.d/*\n").unwrap();
+        assert!(bootstrap_aliases(&home.0).is_empty());
+        fs::write(&config, "Host *\niNcLuDe ~/.ssh/config.d/*.conf # local\n").unwrap();
         let aliases = bootstrap_aliases(&home.0);
         assert_eq!(aliases["second"], ("192.0.2.2".parse().unwrap(), 2222));
         assert_eq!(aliases["remote"], ("203.0.113.2".parse().unwrap(), 22));
@@ -1822,7 +1877,7 @@ exit 1
             {"hostname":secret,"ipv4":"192.0.2.5","lat_ms":"30","cost":"relay"}
         ]);
         let routes = json!([
-            {"ipv4":"192.0.2.2/24","next_hop_hostname":"PublicServer_edge","proxy_cidrs":"192.0.2.0/24 invalid\t203.0.113.3"},
+            {"ipv4":"192.0.2.2/24","next_hop_hostname":"PublicServer_edge","proxy_cidrs":"0.0.0.0/0 100.64.0.0/24 192.0.2.0/24 invalid\t203.0.113.3"},
             {"ipv4":"192.0.2.3/24","next_hop_hostname":"PublicServer_edge","proxy_cidrs":"203.0.113.1, 203.0.113.2/32","config":{"network_secret":secret}},
             {"ipv4":"192.0.2.4","next_hop_hostname":"direct","proxy_cidrs":secret},
             {"ipv4":"192.0.2.5","next_hop_hostname":"PublicServer_edge"}
@@ -1842,16 +1897,14 @@ exit 1
         assert!(
             !out.contains(&secret) && !out.contains("network_secret") && !out.contains("config")
         );
+        assert!(status.proxy_anchor("100.64.0.2".parse().unwrap()).is_none());
         let local = status.local.unwrap();
         assert_eq!(local.hostname, "first");
         assert_eq!(local.version, "v2.7.2");
         assert_eq!(status.relays[0].name, "edge");
         assert_eq!(status.relays[0].rtt_ms, Some(9.5));
         assert_eq!(status.peers[0].route, "mesh-direct");
-        assert_eq!(
-            status.peers[0].proxy_cidrs,
-            ["192.0.2.0/24", "203.0.113.3/32"]
-        );
+        assert_eq!(status.peers[0].proxy_cidrs, ["203.0.113.3/32"]);
         assert!(status.peers[2].proxy_cidrs.is_empty());
         assert_eq!(status.peers[1].route, "mesh-relay");
         assert_eq!(

@@ -97,6 +97,141 @@ fn easytier_card_and_both_topologies_mask_addresses_and_relay() {
 }
 
 #[test]
+fn bootstrap_peer_inspector_reports_mesh_checking() {
+    use super::{
+        app::{App, NetworkItemKind, Tab},
+        tests::easytier_fixture,
+        ui,
+    };
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut snap = easytier_fixture();
+    let mesh = snap.network.mesh.as_mut().unwrap();
+    mesh.state = "checking".into();
+    mesh.interface = false;
+    snap.network.peers[1].refresh_mesh_route(mesh, None);
+    let mut app = App::new(snap);
+    app.set_tab(Tab::Network);
+    app.network_idx = app
+        .network_items
+        .iter()
+        .position(|item| matches!(item, NetworkItemKind::Peer(name) if name == "cluster"))
+        .unwrap();
+    app.mask_ips = true;
+    let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
+    terminal.draw(|f| ui::render(f, &mut app)).unwrap();
+    let screen = (0..50)
+        .map(|y| buffer_row(terminal.backend().buffer(), y, 160))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        screen.contains("mesh0 checking") && !screen.contains("mesh0 inactive"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn mux_results_and_tunnel_targets_follow_live_privacy_toggles() {
+    use super::{
+        app::{App, NetworkItemKind, Tab},
+        clean_mux_in_tui, handle_key,
+        jobs::Jobs,
+        tests::easytier_fixture,
+        ui,
+    };
+    use crate::network::{TunnelEntry, TunnelStatus};
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use ratatui::{Terminal, backend::TestBackend};
+    use std::time::{Duration, Instant};
+
+    let mut snap = easytier_fixture();
+    let name = "edge-demo";
+    snap.data.as_mut().unwrap().hosts.insert(
+        name.into(),
+        serde_json::from_value(serde_json::json!({
+            "trust": "public", "networkTier": "edge", "bundles": []
+        }))
+        .unwrap(),
+    );
+    snap.network.mesh.as_mut().unwrap().relays.clear();
+    let peer = &mut snap.network.peers[0];
+    peer.name = name.into();
+    peer.alias = name.into();
+    peer.control_path = None;
+    snap.network.tunnel = Some(TunnelStatus {
+        template_present: true,
+        entries: vec![TunnelEntry {
+            target: name.to_ascii_uppercase(),
+            unit: String::new(),
+            active: false,
+            service_state: "inactive".into(),
+            enabled: false,
+        }],
+    });
+    let mut app = App::new(snap);
+    app.set_tab(Tab::Network);
+    app.user_interacted = true;
+    let card = app
+        .connection_cards
+        .iter()
+        .find(|c| c.id == "tunnel")
+        .unwrap();
+    let content = |mask| {
+        serde_json::to_string(card.presentation(mask))
+            .unwrap()
+            .to_ascii_lowercase()
+    };
+    assert!(content(false).contains(name));
+    assert!(content(true).contains("edge relay") && !content(true).contains(name));
+    app.network_idx = app
+        .network_items
+        .iter()
+        .position(|item| matches!(item, NetworkItemKind::Peer(n) if n == name))
+        .unwrap();
+
+    let mut jobs = Jobs::default();
+    let toggle = |app: &mut App, jobs: &mut Jobs| {
+        handle_key(app, KeyCode::Char('m'), KeyModifiers::NONE, jobs);
+    };
+    let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
+    let mut check = |app: &mut App, expected: &str| {
+        terminal.draw(|f| ui::render(f, app)).unwrap();
+        let screen = (0..50)
+            .map(|y| buffer_row(terminal.backend().buffer(), y, 160))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains(expected), "{screen}");
+        assert_eq!(
+            screen.to_ascii_lowercase().contains(name),
+            !app.mask_ips,
+            "{screen}"
+        );
+    };
+    toggle(&mut app, &mut jobs);
+    clean_mux_in_tui(&mut app, &mut jobs);
+    check(&mut app, "No SSH ControlPath configured for Edge Relay");
+    toggle(&mut app, &mut jobs);
+    check(&mut app, "No SSH ControlPath configured for edge-demo");
+
+    app.snapshot.network.peers[0].control_path = Some("/dev/null/missing".into());
+    for _ in 0..2 {
+        clean_mux_in_tui(&mut app, &mut jobs);
+        assert!(app.refreshing);
+        toggle(&mut app, &mut jobs);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.refreshing && Instant::now() < deadline {
+            jobs.poll(&mut app);
+            std::thread::yield_now();
+        }
+        assert!(!app.refreshing);
+        for _ in 0..2 {
+            let label = if app.mask_ips { "Edge Relay" } else { name };
+            check(&mut app, &format!("No SSH mux socket present for {label}"));
+            toggle(&mut app, &mut jobs);
+        }
+    }
+}
+
+#[test]
 fn declared_edge_is_private_even_when_relay_rpc_disappears() {
     use super::{
         adapters,

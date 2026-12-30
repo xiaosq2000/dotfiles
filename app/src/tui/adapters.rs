@@ -227,7 +227,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
             let targets = t
                 .entries
                 .iter()
-                .map(|e| format!("via {}", e.target))
+                .map(|e| format!("via {}", host_label_for(app, &e.target, mask)))
                 .collect::<Vec<_>>()
                 .join(" · ");
             let sub = if targets.is_empty() {
@@ -581,13 +581,14 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                 lines.push(CardRow::Text(String::new()));
                 lines.push(CardRow::section("Configured Targets"));
                 for e in &ts.entries {
+                    let target = host_label_for(app, &e.target, mask);
                     lines.push(CardRow::kv(
-                        &e.target,
+                        target,
                         &format!(
                             "{} ({}) · Host tunnel-{} · boot {}",
                             tunnel_state_label(&e.service_state),
                             e.service_state,
-                            e.target,
+                            target,
                             if e.enabled { "enabled" } else { "disabled" }
                         ),
                     ));
@@ -805,25 +806,32 @@ pub(super) fn mesh_fleet(app: &App, hosts: &[crate::model::ResolvedTarget]) -> b
             && hosts.iter().any(|s| s.mesh()))
 }
 
+fn sensitive_host(app: &App, name: &str) -> bool {
+    app.topology.public_mesh_edge(name)
+        || app.snapshot.network.mesh.as_ref().is_some_and(|m| {
+            m.relays
+                .iter()
+                .any(|r| !r.name.is_empty() && r.name.eq_ignore_ascii_case(name))
+        })
+}
+
 pub fn mask_host(app: &App, name: &str) -> bool {
-    app.mask_ips
-        && (app.topology.public_mesh_edge(name)
-            || app.snapshot.network.mesh.as_ref().is_some_and(|m| {
-                m.relays
-                    .iter()
-                    .any(|r| !r.name.is_empty() && r.name.eq_ignore_ascii_case(name))
-            }))
+    app.mask_ips && sensitive_host(app, name)
 }
 
 pub fn host_label<'a>(app: &App, name: &'a str) -> &'a str {
-    if mask_host(app, name) {
+    host_label_for(app, name, app.mask_ips)
+}
+
+pub fn host_label_for<'a>(app: &App, name: &'a str, mask: bool) -> &'a str {
+    if mask && sensitive_host(app, name) {
         "Edge Relay"
     } else {
         name
     }
 }
 
-fn topology(app: &App) -> Vec<TopologyContribution> {
+pub(super) fn topology(app: &App) -> Vec<TopologyContribution> {
     use super::topology::{
         EdgeState, NodeState, Tier, TopologyContribution::*, TopologyEdge, TopologyNode, infer_tier,
     };
@@ -1060,9 +1068,9 @@ fn topology(app: &App) -> Vec<TopologyContribution> {
     }
     parts
 }
-pub fn connections(app: &App) -> (Vec<ControlCard>, Vec<TopologyContribution>) {
+pub fn connections(app: &App) -> Vec<ControlCard> {
     let n = &app.snapshot.network;
-    let cards = [
+    [
         (n.vpn.is_some(), Control::Vpn),
         (n.mesh.is_some(), Control::Mesh),
         (n.wg.is_some(), Control::Wg),
@@ -1076,8 +1084,7 @@ pub fn connections(app: &App) -> (Vec<ControlCard>, Vec<TopologyContribution>) {
         card.masked = Some(connection(app, kind, true).content);
         card
     })
-    .collect();
-    (cards, topology(app))
+    .collect()
 }
 
 impl App {

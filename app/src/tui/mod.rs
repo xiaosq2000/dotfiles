@@ -413,6 +413,9 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
             if app.snapshot.network.mesh.is_some() {
                 app.refresh_connections();
             }
+            if app.remask_host_status() {
+                return;
+            }
             app.status_msg = Some(if app.mask_ips {
                 "Privacy mask: ON (IPs & skill docs hidden)".to_string()
             } else {
@@ -791,6 +794,7 @@ mod tests {
                 fallback_alias: Some("host-a-mesh-hub".to_string()),
                 wg_address: Some("100.64.0.2".to_string()),
                 mesh_address: None,
+                mesh_proxy: false,
                 probe_ip: Some("100.64.0.2".to_string()),
                 is_campus: true,
                 rtt_ms: Some(5.2),
@@ -809,6 +813,7 @@ mod tests {
                 fallback_alias: None,
                 wg_address: Some("100.64.0.1".to_string()),
                 mesh_address: None,
+                mesh_proxy: false,
                 probe_ip: Some("10.0.0.1".to_string()),
                 is_campus: true,
                 rtt_ms: Some(3.1),
@@ -927,7 +932,7 @@ mod tests {
             p.fallback_alias = None;
             p.route_kind = "mesh-direct".into();
             p.mesh_address = Some(ip.into());
-            p.refresh_mesh_route(&mesh, None);
+            p.refresh_mesh_route(&mesh, Some("mesh0"));
         }
         net.mesh = Some(mesh);
         snap

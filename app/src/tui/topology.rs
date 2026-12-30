@@ -496,7 +496,11 @@ impl TopologyGraph {
                         .iter()
                         .find(|p| p.alias == alias)
                         .map_or(alias, |p| p.name.as_str());
-                    graph.jump_edges.insert((from.into(), to.clone()));
+                    // Only jump-only links are transient. A declared link sharing
+                    // these endpoints must still participate in layout.
+                    if !edges.iter().any(|e| e.from == from && e.to == to) {
+                        graph.jump_edges.insert((from.into(), to.clone()));
+                    }
                     edges.push(TopologyEdge {
                         from: from.into(),
                         to,
@@ -542,7 +546,9 @@ impl TopologyGraph {
             let campus_fallback = mesh_fleet && peer.is_some_and(|p| p.route_kind == "campus-lan");
             let has_link = edges.iter().any(|e| {
                 (e.to == *cluster_id || e.from == *cluster_id)
-                    && !(campus_fallback && e.state == EdgeState::Off)
+                    && !(campus_fallback
+                        && (e.state == EdgeState::Off
+                            || (e.card.as_deref() == Some("vpn") && e.state == EdgeState::Info)))
             });
             if !has_link {
                 let active = graph
@@ -638,10 +644,9 @@ impl TopologyGraph {
         // Empty channels participate in layout but draw no edge.
         for spec in resolved_hosts.iter().filter(|s| mesh_fleet && s.mesh()) {
             for cluster in &cluster_hosts {
-                graph
-                    .edges
-                    .entry((spec.name.clone(), cluster.clone()))
-                    .or_default();
+                let corridor = (spec.name.clone(), cluster.clone());
+                graph.jump_edges.remove(&corridor);
+                graph.edges.entry(corridor).or_default();
             }
         }
         let prev = &app.topology;
@@ -1616,9 +1621,14 @@ mod tests {
         app.mask_ips = true;
         let mut mesh = app.snapshot.network.mesh.clone().unwrap();
         mesh.peers[0].route = "mesh-relay";
+        let mut peers = app.snapshot.network.peers.clone();
+        for peer in &mut peers {
+            peer.refresh_mesh_route(&mesh, Some("mesh0"));
+        }
         app.topology = TopologyGraph::default();
         app.apply_probe_update(crate::network::ProbeUpdate {
             mesh: Some(mesh.clone()),
+            peers: Some(peers),
             rtts: BTreeMap::from([("@mesh:relay".into(), Some(22.))]),
             ..Default::default()
         });
@@ -1678,8 +1688,13 @@ mod tests {
             peer.route = route;
             m.peers = observed.then(|| peer.clone()).into_iter().collect();
             m.relays = observed.then(|| relay.clone()).into_iter().collect();
+            let mut peers = app.snapshot.network.peers.clone();
+            for p in &mut peers {
+                p.refresh_mesh_route(&m, Some("mesh0"));
+            }
             app.apply_probe_update(crate::network::ProbeUpdate {
                 mesh: Some(m.clone()),
+                peers: Some(peers),
                 ..Default::default()
             });
             assert_eq!(app.topology.nodes["@mesh"].state, node);
@@ -1749,6 +1764,24 @@ mod tests {
     }
 
     #[test]
+    fn standby_vpn_leaves_room_for_live_campus_lan() {
+        let mut snap = crate::tui::tests::easytier_fixture();
+        snap.network.vpn.as_mut().unwrap().entries[0].state = "standby".into();
+        snap.network.mesh.as_mut().unwrap().state = "inactive".into();
+        snap.network.underlay.mode = "campus-lan".into();
+        let cluster = &mut snap.network.peers[1];
+        cluster.route_kind = "campus-lan".into();
+        cluster.mesh_address = None;
+        let app = App::new(snap);
+        let channels = &app.topology.edges[&("host-b".into(), "cluster".into())];
+        assert!(channels.iter().any(|e| e.state == EdgeState::Info));
+        let best = best_edge(channels, None).unwrap();
+        assert_eq!(best.label, "campus lan");
+        assert_eq!(best.state, EdgeState::Active);
+        assert!(preview(&app).contains("campus lan"));
+    }
+
+    #[test]
     fn mesh_anchor_and_campus_fallback_keep_jump_geometry_stable() {
         use crate::tui::tests::easytier_fixture;
         let mut snap = easytier_fixture();
@@ -1783,12 +1816,26 @@ mod tests {
         assert!(preview(&app).contains("campus lan"));
         assert_eq!(before, app.topology.layout);
 
+        app.snapshot.network.peers[1].proxy_jump = Some("host-a".into());
+        app.snapshot.network.peers[1].route_kind = "ssh-tunnel".into();
         app.snapshot.network.peers[2].proxy_jump = Some("cluster".into());
         app.refresh_connections();
         assert_eq!(before, app.topology.layout);
         app.topology = TopologyGraph::default();
         app.refresh_connections();
         assert_eq!(before, app.topology.layout);
+        assert!(
+            app.topology
+                .layout
+                .edge_keys
+                .contains(&("host-a".into(), "cluster".into()))
+        );
+        assert!(
+            !app.topology
+                .layout
+                .edge_keys
+                .contains(&("cluster".into(), "other".into()))
+        );
         assert!(preview(&app).contains("SSH jump"));
     }
 
@@ -1844,6 +1891,7 @@ mod tests {
         fs::write(home.join(".ssh/config"), format!(
             "Include {}\nHost cluster\n HostName 127.0.0.3\nHost other\n HostName 127.0.0.4\n ProxyJump cluster\n", dropin.display()
         )).unwrap();
+        fs::set_permissions(home.join(".ssh/config"), fs::Permissions::from_mode(0o600)).unwrap();
         let bootstrap = network::collect_bootstrap_report(Some(data));
         let cluster = bootstrap
             .peers
@@ -1871,6 +1919,7 @@ mod tests {
                     &[],
                     &Default::default(),
                     Some(m),
+                    |_| Some("mesh0".into()),
                 )
             } else {
                 network::run_probe_cycle(&app.snapshot.network, &[], &Default::default())
@@ -1913,6 +1962,43 @@ mod tests {
             );
             assert!(!app.latency_history.contains_key("cluster"));
         }
+
+        // No SSH revision or service transition: RPC alone can add and withdraw
+        // ownership of a previously ordinary SSH destination.
+        let mut current = app.snapshot.network.mesh.clone().unwrap();
+        current.state = "active".into();
+        current.interface = true;
+        app.snapshot.network.mesh = Some(current.clone());
+        let refresh = |app: &mut App, current: &mesh::MeshStatusReport| {
+            let update = network::run_probe_cycle_with_mesh(
+                &app.snapshot.network,
+                &[],
+                &Default::default(),
+                Some(current.clone()),
+                |_| Some("lo".into()),
+            );
+            app.apply_probe_update(update);
+        };
+        let mut anchor = easytier_fixture().network.mesh.unwrap().peers.remove(0);
+        anchor.proxy_cidrs = vec!["127.0.0.3/32".into()];
+        current.peers.push(anchor);
+        refresh(&mut app, &current);
+        let peer = &app.snapshot.network.peers[0];
+        assert!(peer.mesh_proxy && peer.via_mesh() && peer.probe_ip.is_none());
+        // RTT jitter must not run ssh -G again.
+        app.snapshot.network.peers[0].alias = "cached".into();
+        current.peers[0].rtt_ms = Some(99.);
+        refresh(&mut app, &current);
+        assert_eq!(app.snapshot.network.peers[0].alias, "cached");
+        current.peers[0].proxy_cidrs.clear();
+        refresh(&mut app, &current);
+        assert!(!app.snapshot.network.peers[0].via_mesh());
+        current.peers[0].ipv4 = "127.0.0.3".parse().unwrap();
+        refresh(&mut app, &current);
+        assert!(app.snapshot.network.peers[0].via_mesh());
+        current.peers.clear();
+        refresh(&mut app, &current);
+        assert!(!app.snapshot.network.peers[0].via_mesh());
     }
 
     #[test]

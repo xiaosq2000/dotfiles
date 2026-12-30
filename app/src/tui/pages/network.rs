@@ -492,18 +492,21 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     push_rows(&mut lines, &[row], app, p);
                 }
 
-                let paused_note =
-                    if peer.via_mesh() && !net.mesh.as_ref().is_some_and(|m| m.active()) {
-                        Some("mesh0 inactive")
-                    } else if peer.via_mesh() && peer.probe_ip.is_none() {
-                        Some("mesh0 unrouted")
-                    } else if peer.campus_paused(&net.underlay.mode) {
-                        Some("campus route unavailable")
-                    } else if peer.probe_ip.is_none() {
-                        Some("indirect route (no direct L3 ICMP probe IP)")
-                    } else {
-                        None
-                    };
+                let paused_note = if peer.via_mesh()
+                    && net.mesh.as_ref().is_some_and(|m| m.state == "checking")
+                {
+                    Some("mesh0 checking")
+                } else if peer.via_mesh() && !net.mesh.as_ref().is_some_and(|m| m.active()) {
+                    Some("mesh0 inactive")
+                } else if peer.via_mesh() && peer.probe_ip.is_none() {
+                    Some("mesh0 unrouted")
+                } else if peer.campus_paused(&net.underlay.mode) {
+                    Some("campus route unavailable")
+                } else if peer.probe_ip.is_none() {
+                    Some("indirect route (no direct L3 ICMP probe IP)")
+                } else {
+                    None
+                };
                 push_latency_block(
                     &mut lines,
                     "Live RTT Latency",
@@ -888,6 +891,7 @@ pub(crate) fn clean_mux_in_tui(app: &mut App, jobs: &mut Jobs) {
         .filter_map(|peer| {
             Some((
                 peer.name.clone(),
+                adapters::host_label_for(app, &peer.name, true).to_owned(),
                 peer.alias.clone(),
                 peer.control_path.clone()?,
             ))
@@ -896,19 +900,24 @@ pub(crate) fn clean_mux_in_tui(app: &mut App, jobs: &mut Jobs) {
     if let Some(name) = &selected
         && targets.is_empty()
     {
-        app.status_msg = Some(format!("No SSH ControlPath configured for {name}."));
+        let message = |name: &str| format!("No SSH ControlPath configured for {name}.");
+        app.set_host_status((
+            message(name),
+            message(adapters::host_label_for(app, name, true)),
+        ));
         return;
     }
     app.status_msg = Some("Checking SSH mux sockets...".into());
     jobs.run(app, move || {
         let mut cleaned = Vec::new();
+        let mut masked = Vec::new();
         let mut states = Vec::new();
-        for (name, alias, path) in targets {
+        for (name, label, alias, path) in targets {
             let result = network::clean_mux_socket(&alias, &path, selected.is_some());
             let state = network::inspect_control_socket(&alias, &path);
             states.push((name.clone(), state));
             if selected.is_some() {
-                let message = match result {
+                let message = |name: &str| match result {
                     MuxCleanResult::Closed => format!("Closed SSH mux master for {name}."),
                     MuxCleanResult::RemovedStale => {
                         format!("Removed stale SSH mux socket for {name}.")
@@ -917,17 +926,20 @@ pub(crate) fn clean_mux_in_tui(app: &mut App, jobs: &mut Jobs) {
                     MuxCleanResult::SkippedAlive => format!("Kept active SSH mux for {name}."),
                     MuxCleanResult::Failed => format!("Failed to clean SSH mux socket for {name}."),
                 };
-                return Update::Mux(states, message);
+                return Update::Mux(states, (message(&name), message(&label)));
             }
             if result == MuxCleanResult::RemovedStale {
                 cleaned.push(name);
+                masked.push(label);
             }
         }
-        let message = if cleaned.is_empty() {
-            "No stale SSH mux sockets found.".to_string()
-        } else {
-            format!("Removed stale SSH mux socket(s): {}.", cleaned.join(", "))
+        let message = |cleaned: &[String]| {
+            if cleaned.is_empty() {
+                "No stale SSH mux sockets found.".to_string()
+            } else {
+                format!("Removed stale SSH mux socket(s): {}.", cleaned.join(", "))
+            }
         };
-        Update::Mux(states, message)
+        Update::Mux(states, (message(&cleaned), message(&masked)))
     });
 }
