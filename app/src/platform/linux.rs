@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const SYSTEMCTL_QUERY_TIMEOUT: Duration = Duration::from_millis(1200);
@@ -50,6 +50,50 @@ fn format_uptime(secs: f64) -> String {
     } else {
         format!("{mins}m")
     }
+}
+
+fn process_started_sec(pid: u32) -> Option<i64> {
+    // comm (field 2) can contain spaces and closing parentheses.
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let ticks: i64 = stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(22 - 3)?
+        .parse()
+        .ok()?;
+    // SAFETY: sysconf takes a valid constant and no pointers.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if hz <= 0 {
+        return None;
+    }
+    let system = fs::read_to_string("/proc/stat").ok()?;
+    let boot: i64 = system
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .parse()
+        .ok()?;
+    boot.checked_add(ticks / hz)
+}
+
+/// System manager, not the per-user service manager.
+pub(crate) fn active_system_main_process(
+    unit: &str,
+) -> Option<(u32, Option<PathBuf>, Option<i64>)> {
+    if !unit_is_active(unit, false).0 {
+        return None;
+    }
+    let (0, out, _) = run_capture_timeout(
+        "systemctl",
+        &["show", "-p", "MainPID", "--value", unit],
+        SYSTEMCTL_QUERY_TIMEOUT,
+    )?
+    else {
+        return None;
+    };
+    let pid = out.trim().parse::<u32>().ok().filter(|pid| *pid > 0)?;
+    let exe = fs::read_link(format!("/proc/{pid}/exe")).ok();
+    Some((pid, exe, process_started_sec(pid)))
 }
 
 pub(crate) fn unit_is_active(unit: &str, user: bool) -> (bool, String) {
@@ -370,6 +414,16 @@ pub(crate) fn active_user_processes(unit: &str) -> Option<Vec<ProcessInfo>> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[test]
+    fn proc_start_ticks_convert_to_wall_clock_seconds() {
+        let started = super::process_started_sec(std::process::id()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!((now - 300..=now + 1).contains(&started));
+    }
+
     #[test]
     fn collect_cgroup_pids_walks_child_cgroups_recursively() {
         let base = std::env::temp_dir().join(format!("dotfiles-cg-walk-{}", std::process::id()));

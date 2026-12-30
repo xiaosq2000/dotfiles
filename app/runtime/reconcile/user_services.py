@@ -494,6 +494,43 @@ def _alma_runtime_version(ctx: ReconcileContext) -> str:
     return version.stdout.strip() if version.returncode == 0 else ""
 
 
+def _remove_managed_mesh_dropin(dropin: Path, actions: list[str]) -> None:
+    """Fallback only when the lifecycle CLI is unavailable."""
+    header = b"# Managed by dotfiles network mesh"
+    for directory in (dropin.parent.parent, dropin.parent):
+        meta = directory.lstat()
+        if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o022:
+            raise OSError("unsafe mesh SSH directory")
+    meta = dropin.lstat()
+    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid():
+        raise OSError("refusing to remove unmanaged mesh SSH drop-in")
+    with os.fdopen(os.open(dropin, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        if not os.path.samestat(meta, os.fstat(f.fileno())) or f.readline(len(header) + 1).rstrip(b"\n") != header:
+            raise OSError("refusing to remove unmanaged mesh SSH drop-in")
+        dropin.unlink()
+    actions.append(f"removed {dropin.name}")
+
+
+def _reconcile_mesh_dropin(ctx: ReconcileContext, actions: list[str]) -> dict[str, Any] | None:
+    """Let the locked CLI project active auto instances or retire managed aliases."""
+    dropin = ctx.home / ".ssh/config.d/10-dotfiles-mesh.conf"
+    selected = ctx.has_bundle("mesh")
+    if not selected and not _path_present_for_removal(dropin):
+        return None
+    if ctx.dry_run:
+        actions.append(f"refresh {dropin.name}")
+    elif df_bin := resolve_tool("dotfiles", ctx.env, ctx.home):
+        if run_cmd([df_bin, "network", "mesh", "refresh-ssh"], env=ctx.env, timeout=15).returncode:
+            raise OSError("failed to refresh mesh aliases; run 'dotfiles network mesh refresh-ssh'")
+        actions.append(f"refreshed {dropin.name}")
+    elif not selected:
+        _remove_managed_mesh_dropin(dropin, actions)
+    else:
+        return {"status": "deferred", "reason": "mesh_cli_missing", "summary": "mesh SSH refresh needs dotfiles",
+                "retry_hint": "Run `dotfiles sync` after installing dotfiles"}
+    return None
+
+
 def _refresh_wg_dropin(ctx: ReconcileContext, actions: list[str], issues: list[str]) -> bool:
     dropin = ctx.home / ".ssh/config.d/10-dotfiles-wg.conf"
     if not dropin.is_file():
@@ -602,6 +639,7 @@ def reconcile_user_services(
     do_tunnels = run_all or "tunnels" in only
     do_vpns = run_all or "vpns" in only
     do_wg = run_all or "wg" in only
+    do_mesh = run_all or "mesh" in only
     do_alma = run_all or "alma" in only
 
     prev_state = (prev_entry or {}).get("state")
@@ -769,7 +807,14 @@ def reconcile_user_services(
         *([ctx.xdg_data / "dotfiles/wg"] if do_wg and has_wg else []),
         *([ctx.xdg_data / "dotfiles/alma", ctx.xdg_config / "dotfiles/alma"] if do_alma and has_alma else []),
     ]
-    sub_issues: dict[str, list[str]] = {k: [] for k in ("refresh", "tunnels", "vpns", "wg", "alma")}
+    sub_issues: dict[str, list[str]] = {k: [] for k in ("refresh", "tunnels", "vpns", "wg", "mesh", "alma")}
+
+    # This item needs neither a user bus nor a systemd restart.
+    try:
+        mesh_deferred = _reconcile_mesh_dropin(ctx, actions) if do_mesh else None
+    except OSError as exc:
+        items["mesh"] = error_item_record([str(exc)], reason="service_failed", plural_noun="service")
+        return _err(str(exc), [str(exc)], state={**prev_state, "items": items})
 
     pending: dict[str, list[str]] = {}
 
@@ -778,6 +823,7 @@ def reconcile_user_services(
             ("refresh", do_refresh, refresh_changed, None, has_refresh),
             ("tunnels", do_tunnels, bool(tunnel_plan.removed_units or tunnel_plan.changed or tunnel_plan.missing_links), _SSH_MISSING_REC if ssh_config_missing else None, bool(tunnels)),
             ("vpns", do_vpns, bool(vpn_plan.removed_units or vpn_plan.changed), None, bool(vpns)),
+            ("mesh", do_mesh, False, mesh_deferred, ctx.has_bundle("mesh")),
             ("wg", do_wg, bool(wg_plan.removed or wg_plan.changed), _WG_MISSING_REC if wg_topology_missing else None, has_wg),
             ("alma", do_alma, bool(alma_plan.removed or alma_plan.changed or alma_plan.missing_link or (has_alma and not alma_enabled and alma_plan.wants_to_remove)), alma_deferred, has_alma),
         )
@@ -827,6 +873,10 @@ def reconcile_user_services(
 
     if not has_scoped_unit and not needs_systemd:
         _update_in_scope_items()
+        if actions or "mesh" in items:
+            state_out = {"items": items} if run_all else {**prev_state, "items": items}
+            return _deferred_missing(state_out) or DomainOutcome(
+                "user-services", status="ok", summary=", ".join(actions) or "up to date", actions=actions, state=state_out)
         if run_all:
             return DomainOutcome("user-services", status="ok", summary="no user services declared", reason="not_selected", state={"items": {}})
         scoped_state = _build_final_state(prev_state, persisted_tunnels, vpns, persisted_wg, has_alma, _merge_digests(prev_digests, expected_digests, only), items, only)

@@ -766,6 +766,8 @@ pub struct DoctorChecks {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wg: Option<WgDoctorCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<MeshDoctorCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub herdr: Option<HerdrDoctorCheck>,
 }
 
@@ -911,6 +913,7 @@ pub struct ReconcileCheck {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub error_domains: Vec<String>,
     pub alma_running_stale: bool,
+    pub mesh_running_stale: bool,
     pub zotero_skill_stale: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shadowed_mise_bins: Vec<String>,
@@ -930,6 +933,17 @@ pub struct HerdrDoctorCheck {
     pub enabled_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_declared: Vec<String>,
+    pub issues: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MeshDoctorCheck {
+    pub status: String,
+    pub intent: String,
+    pub state: String,
+    pub interface: bool,
+    pub ssh: bool,
+    pub peers: usize,
     pub issues: Vec<String>,
 }
 

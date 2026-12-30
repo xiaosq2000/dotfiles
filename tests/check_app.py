@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
 import shlex
 import shutil
 import socket
@@ -120,8 +121,63 @@ for hw_cmd in ("hardware", "hw", "host"):
 
 for net_cmd in ("network", "net"):
     net_help = subprocess.run([*CMD, net_cmd, "--help"], text=True, capture_output=True, check=True)
-    for sub in ("status", "tui", "vpn", "wg", "tunnel", "alma", "herdr", "mux"):
+    for sub in ("status", "tui", "vpn", "mesh", "wg", "tunnel", "alma", "herdr", "mux"):
         assert sub in net_help.stdout, net_help.stdout
+
+with tempfile.TemporaryDirectory(prefix="dotfiles-mesh-cli-") as td:
+    home = Path(td)
+    stubs = home / "bin"
+    stubs.mkdir()
+    log = home / "calls"
+    unit = f"dotfiles-mesh@{pwd.getpwuid(os.getuid()).pw_name}.service"
+    env = {"HOME": td, "USER": "ignored", "PATH": str(stubs), "DOTFILES_VPN_FORCE_TTY": "1",
+           "XDG_DATA_HOME": str(home / "data"), "XDG_STATE_HOME": str(home / "state")}
+    mesh_cmd = [*CMD, "network", "mesh"]
+
+    def mesh_run(*args, jailed=False):
+        return subprocess.run([*mesh_cmd, *args], env={**env, "DOTFILES_AGENT_JAIL": "1" if jailed else "0"},
+                              capture_output=True, text=True, check=True, timeout=3)
+
+    assert "refresh-ssh" not in mesh_run("--help").stdout
+    starter = mesh_run("init")
+    manifest = home / ".local/share/dotfiles/personal/mesh/manifest.toml"
+    identity = tomllib.loads(manifest.read_text())["identity"]
+    assert identity["network_secret"] not in starter.stdout + starter.stderr
+    assert "dotfiles overlay add --tier personal" in starter.stdout
+    cli = home / ".local/opt/dotfiles/easytier/current/easytier-cli"
+    cli.parent.mkdir(parents=True)
+    for exe, body in [(stubs / "systemctl", 'echo active'), (stubs / "journalctl", ":"),
+                      (cli, 'echo \'[{"cost":"Local","hostname":"example","ipv4":"192.0.2.1"}]\'')]:
+        exe.write_text('#!/bin/sh\necho "$*" >> "$HOME/calls"\n' + body + "\n")
+        exe.chmod(0o755)
+    assert json.loads(mesh_run("status", "--json", jailed=True).stdout)["state"] == "unavailable"
+    denied = subprocess.run([*mesh_cmd, "logs"], env={**env, "DOTFILES_AGENT_JAIL": "1"}, text=True, capture_output=True)
+    assert denied.returncode and "unjailed session" in denied.stderr
+    assert not log.exists()
+    result = mesh_run("status", "--json")
+    assert json.loads(result.stdout)["local"]["hostname"] == "example"
+    assert identity["network_secret"] not in result.stdout + result.stderr
+    assert not (home / ".local/state").exists()
+    mesh_run("logs", "-n", "7")
+    lines = log.read_text().splitlines()
+    assert lines[0] == f"is-active {unit}"
+    assert set(lines[1:3]) == {"-p 127.0.0.1:23004 -o json peer", "-p 127.0.0.1:23004 -o json route"}
+    assert lines[3:] == [f"-u {unit} -n 7 --no-pager"]
+    dropin = home / ".ssh/config.d/10-dotfiles-mesh.conf"
+    dropin.parent.parent.mkdir(mode=0o700)
+    dropin.parent.mkdir(mode=0o700)
+    managed = "# Managed by dotfiles network mesh\n"
+    dropin.write_text(managed)
+    dropin.parent.chmod(0o775)
+    unsafe = subprocess.run([*mesh_cmd, "off"], env=env, text=True, capture_output=True)
+    assert unsafe.returncode and dropin.read_text() == managed
+    dropin.parent.chmod(0o700)
+    subprocess.run([*CMD, "network", "vpn", "ensure"], env=env, check=True, capture_output=True)
+    # Explicit on must still validate the requested (unconfigured) target.
+    assert subprocess.run([*CMD, "network", "vpn", "on", "missing"], env=env, capture_output=True).returncode
+    mesh_run("off")
+    assert not dropin.exists() and (home / ".local/state/dotfiles/mesh/enabled").read_text() == "off\n"
+    assert log.read_text().splitlines()[-2:] == [f"is-active {unit}", f"stop {unit}"]
 
 vpn_help = subprocess.run([*CMD, "network", "vpn", "--help"], text=True, capture_output=True, check=True)
 for sub in ("status", "on", "off", "toggle", "remember", "forget", "logs"):

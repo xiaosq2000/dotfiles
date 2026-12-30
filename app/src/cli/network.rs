@@ -1,4 +1,5 @@
 use crate::alma::{self, AlmaAction};
+use crate::mesh::{self, MeshAction};
 use crate::platform::unit_is_active;
 use crate::network::{
     MuxCleanResult, MuxState, MuxReportEntry, collect_mux, clean_mux_socket, collect_tunnel, current_report,
@@ -26,6 +27,11 @@ pub enum NetworkAction {
     Vpn {
         #[command(subcommand)]
         action: Option<VpnAction>,
+    },
+    /// Manage the EasyTier relay mesh and its SSH aliases
+    Mesh {
+        #[command(subcommand)]
+        action: Option<MeshAction>,
     },
     /// Manage WireGuard L3 mesh (kernel wg0 via NetworkManager on peers; sing-box on the hub)
     Wg {
@@ -316,6 +322,7 @@ pub fn cmd_network(action: Option<NetworkAction>) -> Result<i32> {
         NetworkAction::Status { json } => cmd_status(json),
         NetworkAction::Tui => crate::tui::run_with_tab(crate::tui::app::Tab::Network),
         NetworkAction::Vpn { action } => vpn::cmd_vpn(action),
+        NetworkAction::Mesh { action } => mesh::cmd_mesh(action),
         NetworkAction::Wg { action } => wg::cmd_wg(action),
         NetworkAction::Tunnel { action } => cmd_tunnel(action.unwrap_or(TunnelAction::Status)),
         NetworkAction::Alma { action } => alma::cmd_alma(action),

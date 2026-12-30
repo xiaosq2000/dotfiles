@@ -472,6 +472,11 @@ def check_mosh_wrapper_invariants() -> None:
 
         custom = run_mosh("mosh user@dev", {"DOTFILES_MOSH_PIXI_HOSTS": "gpu dev"})
         assert custom[-3:] == ["--", "zsh", "-l"] and ".pixi/bin/mosh-server" in custom[1]
+        for target in ("lab-node-mesh", "user@lab-node-mesh"):
+            assert ".pixi/bin/mosh-server" in run_mosh(f"mosh {target}")[1]
+        for hosts in ("dev", "dev-mesh"):
+            assert ".pixi/bin/mosh-server" in run_mosh("mosh user@dev-mesh", {"DOTFILES_MOSH_PIXI_HOSTS": hosts})[1]
+        assert ".pixi/" not in run_mosh("mosh lab-node-campus")[1]
         lab_node_port = run_mosh("mosh -p 60001 lab-node")
         assert lab_node_port == [
             "--ssh=ssh -o ControlMaster=no -o ControlPath=none",

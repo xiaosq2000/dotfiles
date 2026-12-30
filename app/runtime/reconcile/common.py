@@ -294,13 +294,24 @@ def _fsync_dir(directory: Path) -> None:
         os.close(dir_fd)
 
 
+def ensure_private_dir(directory: Path) -> None:
+    """Create each missing directory privately; mkdir(parents=True) only sets the leaf mode."""
+    for parent in reversed(directory.parents):
+        if not parent.exists():
+            parent.mkdir(mode=0o700, exist_ok=True)
+    directory.mkdir(mode=0o700, exist_ok=True)
+
+
 def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
     """Atomically write text to path, refusing symlinked parent dirs or directories."""
     if path.parent.is_symlink():
         raise OSError(f"refusing symlinked parent directory {path.parent}")
     if path.is_dir() and not path.is_symlink():
         raise OSError(f"refusing directory at {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if mode & 0o077 == 0:
+        ensure_private_dir(path.parent)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.tmp.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:

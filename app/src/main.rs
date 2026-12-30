@@ -7,6 +7,7 @@ mod platform;
 mod herdr;
 mod host;
 mod jail;
+mod mesh;
 mod model;
 mod network;
 mod overlay;
