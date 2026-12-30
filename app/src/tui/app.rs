@@ -762,8 +762,8 @@ impl App {
             .map(|e| match (e.saved, e.enabled, e.origin) {
                 (true, true, _) => "herdr",
                 (true, false, _) => "herdr off",
-                (false, _, HerdrOrigin::Required) => "herdr +",
-                _ => "herdr avail",
+                (false, _, HerdrOrigin::Required) => "herdr missing",
+                _ => "herdr ready",
             })
     }
 

@@ -3590,6 +3590,7 @@ mod tests {
         assert_eq!(drift(), [library]);
         fs::create_dir_all(so.parent().unwrap()).unwrap();
         let file = fs::File::create(so).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o644)).unwrap();
         assert!(drift().is_empty());
         file.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
         assert_eq!(drift(), [library]);

@@ -1427,8 +1427,8 @@ mod tests {
 
         let saved_screen = render_text(&mut app, 110, 34);
         let fed_pos = saved_screen
-            .find("Herdr Federation")
-            .expect("Herdr Federation header");
+            .find("Herdr Machines")
+            .expect("Herdr Machines header");
         let hosts_pos = saved_screen.find("Hosts").expect("Hosts header");
         assert!(fed_pos < hosts_pos, "{saved_screen}");
         assert!(saved_screen.contains("Herdr · host-a"), "{saved_screen}");
@@ -1515,7 +1515,7 @@ mod tests {
         let mut non_dev_app = App::new(non_dev_snap);
         let non_dev_screen = render_text(&mut non_dev_app, 110, 34);
         assert!(
-            !non_dev_screen.contains("Herdr Federation"),
+            !non_dev_screen.contains("Herdr Machines"),
             "{non_dev_screen}"
         );
         assert!(non_dev_screen.contains("Hosts"), "{non_dev_screen}");
@@ -1614,8 +1614,8 @@ mod tests {
         let screen = render_text(&mut app, 120, 34);
         assert!(screen.contains("Managed Hosts"), "{screen}");
         assert!(screen.contains("Profiles"), "{screen}");
-        assert!(!screen.contains("Herdr Federation"), "{screen}");
-        assert!(screen.contains("herdr-server:off"), "{screen}");
+        assert!(!screen.contains("Herdr Machines"), "{screen}");
+        assert!(screen.contains("no-herdr"), "{screen}");
         assert!(screen.contains("Host A Overview"), "{screen}");
         assert!(screen.contains("RTX 4080"), "{screen}");
         app.snapshot.data.as_mut().unwrap().overlay.attached = true;

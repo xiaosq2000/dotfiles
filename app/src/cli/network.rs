@@ -28,7 +28,7 @@ pub enum NetworkAction {
         #[command(subcommand)]
         action: Option<VpnAction>,
     },
-    /// Manage the EasyTier relay mesh and its SSH aliases
+    /// Manage the EasyTier overlay mesh (mesh0) and its SSH aliases
     Mesh {
         #[command(subcommand)]
         action: Option<MeshAction>,
@@ -48,7 +48,7 @@ pub enum NetworkAction {
         #[command(subcommand)]
         action: Option<AlmaAction>,
     },
-    /// Manage Herdr SSH machine federation (status, sync, add, enable, disable, reconnect, remove)
+    /// Manage remote Herdr terminal machines over SSH (status, sync, add, enable, disable, reconnect, remove)
     Herdr {
         #[command(subcommand)]
         action: Option<crate::herdr::HerdrAction>,

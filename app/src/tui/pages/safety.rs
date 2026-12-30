@@ -728,7 +728,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             }
             if let Some(check) = herdr {
                 lines.push(Line::raw(""));
-                lines.push(section_heading("Herdr Federation & Plugin", p));
+                lines.push(section_heading("Herdr Remote Terminals & Plugin", p));
                 let binary = if !check.installed {
                     "missing (run `mise install`)"
                 } else if check.local_bin_symlink_ok {
@@ -737,8 +737,8 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     "symlink missing or broken (run `dotfiles sync`)"
                 };
                 lines.push(kv("Binary", binary, p));
-                lines.push(kv("Nav/SB Plugin", if check.plugin_ok {
-                    "dotfiles.herdr-nav enabled (overlay ready)"
+                lines.push(kv("Nav Plugin", if check.plugin_ok {
+                    "dotfiles.herdr-nav enabled (scrollback overlay ready)"
                 } else {
                     "needs sync or enable"
                 }, p));
@@ -747,9 +747,9 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     summary.push_str(&format!(" · {} missing", check.missing_declared.len()));
                 }
                 if check.available_count > 0 {
-                    summary.push_str(&format!(" · {} available", check.available_count));
+                    summary.push_str(&format!(" · {} ready to add", check.available_count));
                 }
-                lines.push(kv("Federation", &summary, p));
+                lines.push(kv("Machines", &summary, p));
                 for issue in &check.issues {
                     lines.push(Line::styled(
                         format!("{}  {}", glyph_for_status(&check.status, app), masked_text(issue, app.mask_ips)),

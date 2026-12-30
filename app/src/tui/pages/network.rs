@@ -277,7 +277,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             emitted_connections = true;
         } else if kind.is_herdr() && !emitted_herdr {
             items.push(
-                layout.group_header("Herdr Federation", emitted_connections && group_top_gap),
+                layout.group_header("Herdr Machines", emitted_connections && group_top_gap),
             );
             emitted_herdr = true;
         } else if kind.is_host() && !emitted_hosts {
@@ -506,7 +506,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     if entries.len() > 1 {
                         detail.push_str(&format!(" · {}", herdr_label(app, entry)));
                     }
-                    lines.push(kv("Herdr", &detail, p));
+                    lines.push(kv("Herdr Machine", &detail, p));
                 }
 
                 let paused_note = if peer.via_mesh() && peer.unrouted(net) {
@@ -566,28 +566,39 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         }
         Some(NetworkItemKind::HerdrFederation(key)) => {
             if let Some(entry) = app.snapshot.herdr.entries.iter().find(|e| &e.key == key) {
-                lines.push(section_heading("Herdr SSH Federation", p));
+                lines.push(section_heading("Remote Terminal (Herdr)", p));
+                let summary = if !entry.saved && entry.origin == HerdrOrigin::Fleet {
+                    "Discovered from SSH config and host list; press Space to add to Herdr."
+                } else if !entry.saved {
+                    "Required by this host's config; press Space to add or s to sync."
+                } else if entry.enabled {
+                    "Saved in Herdr for remote panes (Space to disable, p to test SSH)."
+                } else {
+                    "Saved in Herdr but disabled (kept as-is by sync; press Space to enable)."
+                };
+                lines.push(Line::styled(summary, Style::default().fg(p.fg_muted)));
+                lines.push(Line::raw(""));
                 let label = herdr_label(app, entry);
                 lines.push(kv("Label", label, p));
                 lines.push(kv("SSH Target", &masked_text(&entry.target, app.mask_ips), p));
                 lines.push(kv("Remote Session", &masked_text(&entry.session, app.mask_ips), p));
                 lines.push(kv(
-                    "Origin",
+                    "Source",
                     match entry.origin {
-                        HerdrOrigin::Required => "declared in network.herdr.required",
-                        HerdrOrigin::Fleet => "auto-discovered fleet peer (SSH + Herdr)",
-                        HerdrOrigin::Extra => "manual / extra saved machine",
+                        HerdrOrigin::Required => "required by host config (network.herdr.required)",
+                        HerdrOrigin::Fleet => "auto-discovered from SSH config + host list",
+                        HerdrOrigin::Extra => "manually added in Herdr",
                     },
                     p,
                 ));
                 let state_desc = if !entry.saved && entry.origin == HerdrOrigin::Fleet {
-                    "available (opt-in — press Space to add)"
+                    "ready to add (opt-in — press Space)"
                 } else if !entry.saved {
-                    "not added (Space to add, s to sync required peers)"
+                    "not added yet (Space to add, s to sync)"
                 } else if entry.enabled {
                     "saved · enabled"
                 } else {
-                    "saved · disabled (preserved by sync)"
+                    "saved · disabled (kept by sync)"
                 };
                 lines.push(kv("State", state_desc, p));
                 if let Some(peer) = net.peers.iter().find(|peer| entry.matches_peer(&peer.name)) {
@@ -634,9 +645,9 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     p,
                 ));
                 lines.push(kv(
-                    "Nav/SB Plugin",
+                    "Nav Plugin",
                     if h.plugin_linked && h.plugin_enabled && h.plugin_scrollback_overlay {
-                        "dotfiles.herdr-nav enabled (overlay ready)"
+                        "dotfiles.herdr-nav enabled (scrollback overlay ready)"
                     } else if !h.plugin_linked {
                         "not linked (run dotfiles sync)"
                     } else if !h.plugin_enabled {
@@ -668,7 +679,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 }
                 format!("Herdr · {label}")
             } else {
-                "Herdr Federation".to_string()
+                "Herdr Machines".to_string()
             }
         }
         None => "Network".to_string(),

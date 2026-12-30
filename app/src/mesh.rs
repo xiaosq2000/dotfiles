@@ -26,22 +26,22 @@ const MAX_MANIFEST: u64 = 1024 * 1024;
 
 #[derive(Debug, Subcommand)]
 pub enum MeshAction {
-    /// Inspect local service and routes without making a connection
+    /// Show EasyTier mesh status, relays, and peer routes (read-only)
     Status {
         #[arg(long)]
         json: bool,
     },
-    /// Generate a private starter manifest and a public relay example offline
+    /// Generate a private starter manifest and public relay example offline
     Init,
-    /// Start the system instance and install mesh SSH aliases
+    /// Start EasyTier mesh (mesh0) and enable mesh SSH aliases
     On,
-    /// Restore normal SSH routing and stop the mesh
+    /// Stop EasyTier mesh and restore normal SSH routing
     Off,
-    /// Flip persisted intent, regardless of interface state
+    /// Toggle saved EasyTier mesh auto-start intent (on/off)
     Toggle,
-    /// Restart the mesh without changing intent
+    /// Restart the EasyTier mesh service without changing saved intent
     Restart,
-    /// Show recent system unit logs
+    /// Show recent EasyTier mesh systemd logs
     Logs {
         #[arg(short = 'n', long, default_value_t = 30)]
         lines: usize,
@@ -1200,11 +1200,11 @@ pub fn cmd_mesh(action: Option<MeshAction>) -> Result<i32> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!(
-                    "mesh: {}  intent: {}  mesh0: {}  SSH: {}",
+                    "EasyTier mesh: {}  auto-start: {}  mesh0: {}  SSH aliases: {}",
                     report.state,
                     report.intent_label(),
-                    report.interface,
-                    report.ssh
+                    if report.interface { "up" } else { "down" },
+                    if report.ssh { "active" } else { "fallback" }
                 );
                 if let Some(local) = report.local {
                     println!("local: {} {} {}", local.hostname, local.ipv4, local.version);

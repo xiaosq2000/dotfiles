@@ -1111,7 +1111,7 @@ mod tests {
         app.network_idx = app.network_items.iter().position(NetworkItemKind::is_herdr).unwrap();
         app.user_interacted = true;
         let p = app.active_palette();
-        for (saved, badge) in [(None, "herdr avail"), (Some(false), "herdr off"), (Some(true), "herdr")] {
+        for (saved, badge) in [(None, "herdr ready"), (Some(false), "herdr off"), (Some(true), "herdr")] {
             let profiles = saved.map(|enabled| SavedHerdrMachine {
                 id: "ssh:a".into(),
                 label: "work".into(),

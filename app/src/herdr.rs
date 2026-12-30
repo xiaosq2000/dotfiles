@@ -17,7 +17,7 @@ pub const SCROLLBACK_PANE_ID: &str = "scrollback";
 
 #[derive(Subcommand, Debug)]
 pub enum HerdrAction {
-    /// Show Herdr health, required machines, opt-in fleet peers and saved profiles (default)
+    /// Show Herdr health, saved remote terminals, and auto-discovered SSH machines (default)
     Status {
         /// Actively probe SSH reachability via `herdr machine status --json`
         #[arg(short = 'p', long)]
@@ -26,13 +26,13 @@ pub enum HerdrAction {
         #[arg(long)]
         json: bool,
     },
-    /// Add declared `network.herdr.required` that are not yet saved (non-destructive; keeps disabled & extra machines)
+    /// Add required Herdr machines from network.herdr.required (non-destructive; keeps disabled and manual machines)
     Sync {
         /// Preview planned additions without invoking `herdr machine add`
         #[arg(long)]
         dry_run: bool,
     },
-    /// Add an SSH machine to Herdr interactively (`herdr machine add`)
+    /// Add a remote SSH machine to Herdr interactively (`herdr machine add`)
     Add {
         /// SSH target host or alias (e.g. `gpu-box`, `dev-host`, `gpu-box-dev-host`)
         target: String,
@@ -129,11 +129,19 @@ pub enum HerdrOrigin {
 }
 
 impl HerdrOrigin {
-    pub fn label(self) -> &'static str {
+    pub fn key_prefix(self) -> &'static str {
         match self {
             Self::Required => "declared",
             Self::Fleet => "fleet",
             Self::Extra => "extra",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Fleet => "discovered",
+            Self::Extra => "manual",
         }
     }
 
@@ -400,7 +408,7 @@ pub fn build_federation_entries(
                 continue;
             }
             // The sidebar key must survive hydration and adding a saved profile.
-            let key = format!("{}:{peer}", origin.label());
+            let key = format!("{}:{peer}", origin.key_prefix());
             if let Some(m) = pick_saved_match(peer, saved, &used_ids) {
                 used_ids.insert(m.id.clone());
                 entries.push(saved_entry(m, origin, key));
@@ -649,7 +657,7 @@ pub fn evaluate_herdr_doctor(report: &HerdrReport) -> Option<HerdrDoctorCheck> {
     let missing_declared: Vec<_> = missing_required(&report.entries).cloned().collect();
     if h.installed && h.list_error.is_none() && !missing_declared.is_empty() {
         issues.push(format!(
-            "missing declared Herdr machine(s): {} (run `dotfiles network herdr sync`)",
+            "missing required Herdr machine(s): {} (run `dotfiles network herdr sync`)",
             missing_declared.join(", ")
         ));
     }
@@ -714,11 +722,11 @@ pub fn completion_candidates(data: Option<&ChezmoiData>) -> Vec<(String, String)
     for entry in &entries {
         if seen.insert(entry.name.clone()) {
             let desc = if !entry.saved {
-                format!("{} (not added, target={})", entry.origin.label(), entry.target)
+                format!("{} (not added yet, ssh={})", entry.origin.label(), entry.target)
             } else if entry.enabled {
-                format!("saved enabled (target={}, session={})", entry.target, entry.session)
+                format!("saved · enabled (ssh={}, session={})", entry.target, entry.session)
             } else {
-                format!("saved disabled (target={}, session={})", entry.target, entry.session)
+                format!("saved · disabled (ssh={}, session={})", entry.target, entry.session)
             };
             items.push((entry.name.clone(), desc));
         }
@@ -778,9 +786,9 @@ fn print_status_pretty(report: &HerdrReport) {
         "plugin outdated".to_string()
     };
     let declared_part = if report.required_peers.is_empty() {
-        "no declared peers".to_string()
+        "no required machines".to_string()
     } else {
-        format!("declared: {}", report.required_peers.join(", "))
+        format!("required: {}", report.required_peers.join(", "))
     };
     u.print_submeta(&format!("{bin_part} · {plugin_part} · {declared_part}"));
     println!();
@@ -792,7 +800,7 @@ fn print_status_pretty(report: &HerdrReport) {
 
     if report.entries.is_empty() {
         u.print_submeta(
-            "No declared or saved Herdr SSH machines on this host (use `dotfiles network herdr add <ssh-target>`).",
+            "No required or saved Herdr SSH machines on this host (use `dotfiles network herdr add <ssh-target>`).",
         );
         return;
     }
@@ -839,17 +847,17 @@ fn print_status_pretty(report: &HerdrReport) {
     let available_count = report.available_count();
     if available_count > 0 {
         u.print_submeta(&format!(
-            "{available_count} fleet peer(s) available — opt in with `dotfiles network herdr add <host>`."
+            "{available_count} auto-discovered machine(s) ready to add — run `dotfiles network herdr add <host>` to opt in."
         ));
     }
     if missing_count > 0 {
         println!();
         u.print_submeta(&format!(
-            "{missing_count} declared machine(s) not yet added — run `dotfiles network herdr sync` to add interactively."
+            "{missing_count} required machine(s) not yet added — run `dotfiles network herdr sync` to add interactively."
         ));
     } else if !report.probed && report.entries.iter().any(|e| e.saved && e.enabled) {
         println!();
-        u.print_submeta("Showing local catalog only — pass `--probe` / `-p` for live SSH checks.");
+        u.print_submeta("Showing saved local status — pass `--probe` / `-p` to test live SSH reachability.");
     }
 }
 
@@ -886,7 +894,8 @@ fn cmd_sync(dry_run: bool) -> Result<i32> {
     let declared = sync_targets(&data)?;
     let herdr_bin = require_herdr_bin()?;
     let saved = list_saved_machines(&herdr_bin).map_err(|e| anyhow::anyhow!(e))?;
-    let entries = build_federation_entries(declared, &[], &saved, &[]);
+    let fleet = configured_peers(&home, &eligible_fleet_peers(&data));
+    let entries = build_federation_entries(declared, &fleet, &saved, &[]);
     let to_add: Vec<_> = missing_required(&entries).collect();
     let u = Ui::stdout();
     let active = data.active_target_name();
@@ -905,19 +914,19 @@ fn cmd_sync(dry_run: bool) -> Result<i32> {
         let origin = entry.origin.label();
         if entry.saved {
             let state = if entry.enabled { "enabled" } else { "disabled" };
-            u.print_detail("dim", &format!("{name:<16} {origin} saved ({state} — kept)"));
+            u.print_detail("dim", &format!("{name:<16} {origin} · saved ({state}, kept)"));
         } else if entry.origin == HerdrOrigin::Fleet {
             u.print_detail("dim", &format!(
-                "{name:<16} fleet peer available (opt-in; run `dotfiles network herdr add {name}`)"
+                "{name:<16} discovered · not added (opt-in: `dotfiles network herdr add {name}`)"
             ));
         }
     }
 
     if to_add.is_empty() {
         u.print_ok(if declared.is_empty() {
-            "No required Herdr machines; fleet peers stay opt-in."
+            "No required Herdr machines configured; discovered machines stay opt-in."
         } else {
-            "All declared Herdr machines are already present."
+            "All required Herdr machines are already saved."
         }, None);
         return Ok(0);
     }

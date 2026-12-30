@@ -261,7 +261,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             meta.push(format!("{:?}", s.trust).to_ascii_lowercase());
         }
         if !s.is_profile && !s.herdr_server {
-            meta.push("herdr-server:off".into());
+            meta.push("no-herdr".into());
         }
         adapters::machine_tags(s, &mut meta);
         let vpns = data.map(|d| d.vpns_for(&name)).unwrap_or_default();
@@ -390,10 +390,18 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     lines.push(kv("Tunnels", &labels(tunnels, " · "), p));
                 }
                 if !s.is_profile {
-                    lines.push(kv("Herdr Server", if s.herdr_server { "enabled" } else { "disabled" }, p));
+                    lines.push(kv(
+                        "Herdr Server",
+                        if s.herdr_server {
+                            "enabled (eligible for Herdr discovery)"
+                        } else {
+                            "disabled (excluded from Herdr discovery)"
+                        },
+                        p,
+                    ));
                 }
                 if !required.is_empty() {
-                    lines.push(kv("Herdr Peers", &labels(required, " · "), p));
+                    lines.push(kv("Required Herdr", &labels(required, " · "), p));
                 }
                 if !app.mask_ips && !s.docs.is_empty() {
                     lines.push(kv("Skill Doc", &s.docs, p));

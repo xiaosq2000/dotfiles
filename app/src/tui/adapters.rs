@@ -425,9 +425,17 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
         Control::Mesh => {
             let m = net.mesh.as_ref().expect("mesh present");
             let rtt = |ms: Option<f64>| ms.map(format_ms).unwrap_or_else(|| "–".into());
+            lines.push(CardRow::Dim(
+                if m.active() {
+                    "Encrypted P2P/relay overlay network (mesh0) for cross-machine SSH."
+                } else {
+                    "Encrypted P2P/relay overlay network (mesh0) — press Space to start."
+                }
+                .into(),
+            ));
             lines.push(CardRow::kv(
                 "Service",
-                &format!("{} · intent {}", m.state, m.intent_label()),
+                &format!("{} (auto-start: {})", m.state, m.intent_label()),
             ));
             if let Some(local) = &m.local {
                 lines.push(CardRow::kv(
@@ -448,9 +456,13 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                     "mesh0 down"
                 },
             ));
-            let ssh = if m.ssh { "active" } else { "fallback" };
+            let ssh = if m.ssh {
+                "mesh routes active"
+            } else {
+                "fallback routes"
+            };
             lines.push(CardRow::kv(
-                "SSH Drop-In",
+                "SSH Aliases",
                 &format!("~/{} ({ssh})", crate::mesh::DROPIN),
             ));
             if m.rpc_partial {
@@ -480,7 +492,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                         ),
                     ));
                     for cidr in &peer.proxy_cidrs {
-                        lines.push(CardRow::kv("Mapped Proxy", &private(cidr, mask)));
+                        lines.push(CardRow::kv("Proxied Target", &private(cidr, mask)));
                     }
                 }
             }

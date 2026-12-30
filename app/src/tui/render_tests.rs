@@ -45,7 +45,7 @@ fn herdr_fleet_links_hosts_routes_and_actions_without_sync_or_mux_cleanup() {
     app.topology_view = TopologyView::Layered;
     app.network_idx = app.network_items.iter().position(NetworkItemKind::is_herdr).unwrap() + 1;
     let text = screen(&mut app).join("\n");
-    for token in ["available · fleet", "auto-discovered fleet peer", "Live Route", "vpn0"] {
+    for token in ["available · discovered", "auto-discovered from SSH config", "Live Route", "vpn0"] {
         assert!(text.contains(token), "{token}: {text}");
     }
     let footer = text.lines().last().unwrap();
@@ -79,7 +79,7 @@ fn herdr_fleet_links_hosts_routes_and_actions_without_sync_or_mux_cleanup() {
     app.network_idx = app.network_items.iter()
         .position(|i| *i == NetworkItemKind::Peer("host-a".into())).unwrap();
     let text = screen(&mut app).join("\n");
-    assert!(text.contains("herdr off") && text.contains("disabled (fleet)"), "{text}");
+    assert!(text.contains("herdr off") && text.contains("disabled (discovered)"), "{text}");
     assert!(!text.contains("192.0.2."), "{text}");
 
     // Extra sessions must not bypass the label/status mask in Peer Telemetry.
@@ -94,7 +94,7 @@ fn herdr_fleet_links_hosts_routes_and_actions_without_sync_or_mux_cleanup() {
     app.user_interacted = true;
     app.refresh_connections();
     let text = screen(&mut app).join("\n");
-    assert!(text.contains("enabled (extra) · ***"), "{text}");
+    assert!(text.contains("enabled (manual) · ***"), "{text}");
     assert!(!text.contains("private-session") && !text.contains("192.0.2."), "{text}");
 }
 
@@ -135,8 +135,8 @@ fn herdr_server_opt_out_and_safety_drift_are_visible_and_masked() {
     app.set_tab(Tab::Safety);
     app.safety_idx = SafetySection::ALL.iter().position(|s| *s == SafetySection::Drift).unwrap();
     let text = screen(&mut app).join("\n");
-    for token in ["3/4 ok", "herdr warn", "Herdr Federation & Plugin", "0/1 enabled", "1 missing",
-                  "2 available", "missing private-peer"] {
+    for token in ["3/4 ok", "herdr warn", "Herdr Remote Terminals & Plugin", "0/1 enabled", "1 missing",
+                  "2 ready to add", "missing private-peer"] {
         assert!(text.contains(token), "{token}: {text}");
     }
     press(&mut app, KeyCode::Char('m'));
