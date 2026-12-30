@@ -267,7 +267,7 @@ def read_intent(home):
     with os.fdopen(fd, "rb") as stream:
         meta = os.fstat(fd)
         require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
-                and not meta.st_mode & 0o022 and meta.st_size <= 64)
+                and stat.S_IMODE(meta.st_mode) == 0o600 and meta.st_size <= 64)
         raw = stream.read(65)
     require(len(raw) <= 64)
     intent = raw.decode("utf-8").strip().lower()

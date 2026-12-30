@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from check_reconcile import ROOT, ReconcileEnv, _write_sudo_stub
-from app.runtime.reconcile import cli, system
+from app.runtime.reconcile import cli, common, system
 
 try:
     import tomllib
@@ -268,10 +268,15 @@ ipv4 = "192.0.2.2/24"
         reconcile.unlink()
         launch(78)
 
+    def intent_path(self):
+        state = self.home / ".local/state"
+        for directory in (state, state / "dotfiles", state / "dotfiles/mesh"):
+            directory.mkdir(mode=0o700)
+        return state / "dotfiles/mesh/enabled"
+
     def test_unsafe_intent_is_config_error(self):
-        intent = self.home / ".local/state/dotfiles/mesh/enabled"
-        intent.parent.mkdir(parents=True)
-        for case in ("on", "auto", "bad", "", "0" * 65, "symlink", "fifo"):
+        intent = self.intent_path()
+        for case in ("off", "auto", "bad", "", "0" * 65, "symlink", "fifo"):
             with self.subTest(case=case):
                 if case == "symlink":
                     intent.symlink_to(self.root / "missing")
@@ -279,7 +284,7 @@ ipv4 = "192.0.2.2/24"
                     os.mkfifo(intent)
                 else:
                     intent.write_text(case)
-                    intent.chmod(0o666 if case in ("on", "auto") else 0o600)
+                    intent.chmod({"off": 0o644, "auto": 0o666}.get(case, 0o600))
                 with (
                     patch.object(pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.home))),
                     patch("sys.stderr", new_callable=io.StringIO),
@@ -290,8 +295,7 @@ ipv4 = "192.0.2.2/24"
                 intent.unlink()
 
     def test_intent_host_resolution_and_exec_boundary(self):
-        intent = self.home / ".local/state/dotfiles/mesh/enabled"
-        intent.parent.mkdir(parents=True)
+        intent = self.intent_path()
         spec = {"trust": "personal", "manageSystem": True, "bundles": ["mesh"]}
         (self.config / "context.json").write_text(json.dumps({"host": "first", "hosts": {"first": spec}}))
         manifest = self.read()
@@ -302,6 +306,7 @@ ipv4 = "192.0.2.2/24"
         ):
             for value in ("0", " off\n", "false"):
                 intent.write_text(value)
+                intent.chmod(0o600)
                 with self.assertRaises(SystemExit) as stopped:
                     mesh.main()
                 self.assertEqual(stopped.exception.code, 0)
@@ -350,13 +355,31 @@ ipv4 = "192.0.2.2/24"
 
 
 class SystemTests(unittest.TestCase):
+    def test_save_state_creates_private_mesh_ancestors_under_group_umask(self):
+        with ReconcileEnv() as env:
+            local = env.home / ".local"
+            local.mkdir(mode=0o755)
+            previous = os.umask(0o002)
+            try:
+                common.save_state(env.state_path, {})
+            finally:
+                os.umask(previous)
+            self.assertEqual(stat.S_IMODE(local.stat().st_mode), 0o755)
+            for directory in (local / "state", env.state_path.parent):
+                self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(env.state_path.stat().st_mode), 0o600)
+            self.assertEqual(mesh.read_intent(env.home), "auto")
+            common.atomic_write_text(env.state_path.parent / "mesh/enabled", "on\n")
+            self.assertEqual(mesh.read_intent(env.home), "on")
+
     @unittest.skipUnless(shutil.which("chezmoi"), "requires chezmoi with builtin age")
     def test_personal_overlay_never_logs_decrypted_manifest(self):
         with ReconcileEnv() as env:
             chezmoi = shutil.which("chezmoi")
             (env.stubs / "chezmoi").symlink_to(chezmoi)
             public = env.home / ".local/share/chezmoi"
-            public.mkdir(parents=True)
+            for directory in (public.parent.parent, public.parent, public):
+                directory.mkdir(mode=0o755)
             key = env.home / ".config/chezmoi/personal.key"
             key.parent.mkdir(mode=0o700, parents=True)
             subprocess.run([chezmoi, "age-keygen", "-o", key], env=env.env(), capture_output=True, check=True)

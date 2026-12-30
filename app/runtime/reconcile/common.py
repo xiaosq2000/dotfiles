@@ -300,7 +300,14 @@ def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
         raise OSError(f"refusing symlinked parent directory {path.parent}")
     if path.is_dir() and not path.is_symlink():
         raise OSError(f"refusing directory at {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if mode & 0o077 == 0:
+        # mkdir(parents=True) applies mode to the leaf only. Keep every new
+        # ancestor private even under umask 0002, without chmod'ing existing dirs.
+        for parent in reversed(path.parents):
+            if not parent.exists():
+                parent.mkdir(mode=0o700, exist_ok=True)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.tmp.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:

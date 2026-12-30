@@ -4565,8 +4565,14 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 return Ok(0);
             }
 
-            // If NM claims `activated` while probes failed, cycle the stalled connection.
+            // Mesh can take over during the post-lock probes or the NM query.
+            if mesh_dropin_present() {
+                return Ok(0);
+            }
             if nm_connection_state_checked(&profile.name)?.as_deref() == Some("activated") {
+                if mesh_dropin_present() {
+                    return Ok(0);
+                }
                 let _ = disconnect_nm(&profile.name);
                 profile.write_state(&paths, |st| {
                     st.rtt_ms = None;
@@ -4574,6 +4580,9 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 });
             }
 
+            if mesh_dropin_present() {
+                return Ok(0);
+            }
             uerr.print_note_stderr(
                 &format!("connecting {} VPN...", profile.name),
                 None,
@@ -4702,7 +4711,8 @@ mod tests {
         fs::set_permissions(&nmcli, fs::Permissions::from_mode(0o755)).unwrap();
         let paths = VpnPaths::under_root(&home);
         let lock = acquire_connect_lock(&paths, "sample").unwrap();
-        let mut child = Command::new(env::current_exe().unwrap())
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
             .args([
                 "--exact",
                 "vpn::tests::ensure_rechecks_mesh_after_waiting_for_connect_lock",
@@ -4711,9 +4721,8 @@ mod tests {
             .env("HOME", &home)
             .env("PATH", &home)
             .env("TEST_MESH_LOCK_CHILD", "1")
-            .env("DOTFILES_VPN_FORCE_TTY", "1")
-            .spawn()
-            .unwrap();
+            .env("DOTFILES_VPN_FORCE_TTY", "1");
+        let mut child = command.spawn().unwrap();
         let fds = format!("/proc/{}/fd", child.id());
         let deadline = Instant::now() + Duration::from_secs(3);
         while !fs::read_dir(&fds).unwrap().flatten().any(|fd| {
@@ -4724,10 +4733,39 @@ mod tests {
         }
         let dropin = home.join(crate::mesh::DROPIN);
         fs::create_dir_all(dropin.parent().unwrap()).unwrap();
-        fs::write(dropin, "# Managed by dotfiles network mesh\n").unwrap();
+        fs::write(&dropin, "# Managed by dotfiles network mesh\n").unwrap();
         drop(lock);
         assert!(child.wait().unwrap().success());
         assert!(!home.join("calls").exists());
+
+        // Publish the drop-in from a post-lock probe. Any subsequent NM
+        // request (including the connect path's recheck) is unexpected.
+        fs::write(
+            &nmcli,
+            r#"#!/bin/sh
+echo "$*" >> "$HOME/calls"
+case "$*" in
+    *IP4.DNS*) [ "$TAKEOVER" = dns ] || exit 0 ;;
+    *NAME,STATE*) echo "sample:$TAKEOVER" ;;
+    *) exit 1 ;;
+esac
+echo '# Managed by dotfiles network mesh' > "$HOME/.ssh/config.d/10-dotfiles-mesh.conf"
+"#,
+        )
+        .unwrap();
+        for phase in ["dns", "activated", "inactive"] {
+            fs::remove_file(&dropin).unwrap();
+            fs::write(home.join("calls"), "").unwrap();
+            assert!(command.env("TAKEOVER", phase).status().unwrap().success());
+            assert!(dropin.is_file());
+            let calls = fs::read_to_string(home.join("calls")).unwrap();
+            assert_eq!(
+                calls.lines().count(),
+                if phase == "dns" { 1 } else { 2 },
+                "{calls}"
+            );
+            assert!(!calls.contains("connection down"));
+        }
         fs::remove_dir_all(home).unwrap();
     }
 

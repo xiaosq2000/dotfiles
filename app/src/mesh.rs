@@ -238,16 +238,23 @@ fn secure_dir(base: &Path, relative: &Path, create: bool) -> Result<File> {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_PATH)
             .open(p)
     };
-    let verify = |dir: &File| -> Result<()> {
+    let verify = |dir: &File, path: &Path| -> Result<()> {
         let meta = dir.metadata()?;
         ensure!(
-            (meta.uid() == 0 || meta.uid() == uid()) && meta.mode() & 0o022 == 0,
-            "unsafe mesh directory ownership or permissions"
+            meta.uid() == 0 || meta.uid() == uid(),
+            "unsafe mesh directory owner: {}",
+            path.display()
+        );
+        ensure!(
+            meta.mode() & 0o022 == 0,
+            "unsafe mesh directory permissions; run `chmod go-w {}`",
+            path.display()
         );
         Ok(())
     };
     let mut dir = open(base)?;
-    verify(&dir)?;
+    let mut current = base.to_path_buf();
+    verify(&dir, &current)?;
     for part in relative.components() {
         let Component::Normal(name) = part else {
             bail!("invalid mesh path")
@@ -260,7 +267,8 @@ fn secure_dir(base: &Path, relative: &Path, create: bool) -> Result<File> {
             }
         }
         dir = open(&path)?;
-        verify(&dir)?;
+        current.push(name);
+        verify(&dir, &current)?;
     }
     Ok(dir)
 }
@@ -372,6 +380,12 @@ fn init(home: &Path) -> Result<()> {
         ensure!(
             host.trust == Trust::Personal,
             "mesh init requires a personal target"
+        );
+    }
+    if let Some(data) = read_reconcile(home)? {
+        ensure!(
+            data["kind"] == "host" && data["trust"] == "personal",
+            "mesh init requires a personal host in reconcile.json"
         );
     }
     let dir = secure_dir(home, Path::new(PERSONAL), true)?;
@@ -550,8 +564,11 @@ impl MeshIntent {
         };
         let meta = f.metadata()?;
         ensure!(
-            meta.is_file() && meta.uid() == uid() && meta.mode() & 0o022 == 0 && meta.len() <= 64,
-            "unsafe mesh intent file"
+            meta.is_file()
+                && meta.uid() == uid()
+                && meta.mode() & 0o7777 == 0o600
+                && meta.len() <= 64,
+            "unsafe mesh intent file (expected mode 0600)"
         );
         let mut text = String::new();
         f.take(65).read_to_string(&mut text)?;
@@ -656,13 +673,14 @@ fn selected_host(home: &Path) -> HostSelection {
     }
 }
 
+fn read_reconcile(home: &Path) -> Result<Option<serde_json::Value>> {
+    crate::infra::read_config_file(&home.join(".config/dotfiles/reconcile.json"), 0o022)?
+        .map(|raw| serde_json::from_slice(&raw).context("invalid reconcile.json"))
+        .transpose()
+}
+
 fn verify_reconcile(home: &Path, host: &str) -> Result<()> {
-    let Some(raw) =
-        crate::infra::read_config_file(&home.join(".config/dotfiles/reconcile.json"), 0o022)?
-    else {
-        return Ok(());
-    };
-    let data: serde_json::Value = serde_json::from_slice(&raw).context("invalid reconcile.json")?;
+    let data = read_reconcile(home)?.context("missing reconcile.json; run `dotfiles sync`")?;
     ensure!(
         data["schema_version"] == 3
             && data["kind"] == "host"
@@ -791,12 +809,12 @@ fn control_with(
     };
     let unit = unit_name().context("cannot identify mesh service user")?;
     let existing = managed_dropin(&home.join(DROPIN))?;
-    if refresh && !existing && service_state(&unit) != "active" {
+    if refresh && !existing && (service_state(&unit) != "active" || !ready(&unit)) {
         return Ok(());
     }
+    verify_reconcile(home, &local)?;
     let m = load(home, &local)?;
     if !refresh {
-        verify_reconcile(home, &local)?;
         let verb = if matches!(action, MeshAction::On) {
             replace_private(&state, "enabled", "on\n")?;
             "start"
@@ -914,7 +932,7 @@ impl Status {
                     "mesh-direct"
                 } else if cost.starts_with("relay") {
                     // v2.7.2 adds a synthetic metric to foreign relay paths.
-                    if !routes_ok {
+                    if !routes_ok || route.is_null() {
                         rtt_ms = None;
                     } else if route["next_hop_hostname"]
                         .as_str()
@@ -1328,12 +1346,36 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
                 .to_string(),
             )
             .unwrap();
+            fs::set_permissions(&context, fs::Permissions::from_mode(0o600)).unwrap();
             assert!(matches!(selected_host(&home.0), HostSelection::Unselected));
             assert!(init(&home.0).is_err());
         }
         fs::write(context, "invalid").unwrap();
         assert!(init(&home.0).is_err());
         assert!(!home.0.join(PERSONAL).exists());
+    }
+
+    #[test]
+    fn init_checks_reconcile_even_without_context() {
+        let home = Home::new();
+        let path = home.0.join(".config/dotfiles/reconcile.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for (kind, trust) in [
+            ("host", "shared"),
+            ("host", "public"),
+            ("profile", "personal"),
+        ] {
+            create_private(&path, &json!({"kind":kind, "trust":trust}).to_string()).unwrap();
+            assert!(init(&home.0).is_err());
+            assert!(!home.0.join(PERSONAL).exists());
+            fs::remove_file(&path).unwrap();
+        }
+        create_private(
+            &path,
+            &json!({"kind":"host", "trust":"personal"}).to_string(),
+        )
+        .unwrap();
+        init(&home.0).unwrap();
     }
 
     #[test]
@@ -1378,7 +1420,13 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
         assert!(check_mesh_secret_permissions(root, false).is_empty());
         for (p, mode, restore) in [(&dir, 0o770, 0o700), (&file, 0o640, 0o600)] {
             fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
-            assert!(open().is_err());
+            let err = open().unwrap_err();
+            if p == &dir {
+                assert!(
+                    err.to_string()
+                        .contains(&format!("chmod go-w {}", dir.display()))
+                );
+            }
             assert!(!check_mesh_secret_permissions(root, false).is_empty());
             fs::set_permissions(p, fs::Permissions::from_mode(restore)).unwrap();
         }
@@ -1415,8 +1463,10 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
             );
         }
         let path = home.0.join(STATE).join("enabled");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(MeshIntent::read(&state).is_err());
+        for mode in [0o644, 0o666] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(MeshIntent::read(&state).is_err());
+        }
         fs::remove_file(&path).unwrap();
         symlink(home.0.join("other"), &path).unwrap();
         assert!(replace_private(&state, "enabled", "on\n").is_err());
@@ -1451,6 +1501,8 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
         let intent = home.join(STATE).join("enabled");
         let changes = RefCell::new(Vec::new());
         let active = Cell::new("inactive");
+        let interface_up = Cell::new(true);
+        let probes = Cell::new(0);
         let denied = Cell::new(false);
         let run = |action| {
             control_with(
@@ -1461,7 +1513,10 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
                     assert!(other.try_lock().is_err());
                     parse_manifest(&text, host)
                 },
-                |_| active.get().to_owned(),
+                |_| {
+                    probes.set(probes.get() + 1);
+                    active.get().to_owned()
+                },
                 |unit, verb| {
                     assert_eq!(unit, unit_name().unwrap());
                     changes.borrow_mut().push(verb.to_owned());
@@ -1474,7 +1529,10 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
                     ensure!(!denied.get(), "polkit");
                     Ok(())
                 },
-                |_| active.get() == "active",
+                |_| {
+                    probes.set(probes.get() + 1);
+                    active.get() == "active" && interface_up.get()
+                },
                 |_| None,
             )
         };
@@ -1484,11 +1542,19 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
             "schema_version":2,"source_dir":"source","working_tree":"home",
             "host":"first","hosts":{"first":{"trust":"personal","manageSystem":true,"bundles":["mesh"]}}
         }).to_string()).unwrap();
+        for action in [MeshAction::On, MeshAction::Restart] {
+            let err = run(action).unwrap_err();
+            assert!(err.to_string().contains("missing reconcile.json"));
+            assert!(changes.borrow().is_empty() && !intent.exists());
+            assert_eq!(probes.get(), 0);
+        }
         run(MeshAction::RefreshSsh).unwrap();
         assert!(!ssh.exists() && !intent.exists());
         let reconcile = context.with_file_name("reconcile.json");
         let good = json!({"schema_version":3, "kind":"host","host":"first","target":"first",
             "trust":"personal","manage_system":true,"mesh":true,"bundles":["mesh"]});
+        create_private(&reconcile, &good.to_string()).unwrap();
+        active.set("active");
         for (key, value) in [
             ("host", json!("second")),
             ("trust", json!("shared")),
@@ -1502,9 +1568,15 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
             fs::write(&reconcile, stale.to_string()).unwrap();
             assert!(run(MeshAction::On).is_err());
             assert!(run(MeshAction::Restart).is_err());
-            assert!(changes.borrow().is_empty() && !intent.exists());
+            assert!(run(MeshAction::RefreshSsh).is_err());
+            assert!(changes.borrow().is_empty() && !intent.exists() && !ssh.exists());
         }
-        fs::write(reconcile, good.to_string()).unwrap();
+        fs::write(&reconcile, good.to_string()).unwrap();
+        interface_up.set(false);
+        run(MeshAction::RefreshSsh).unwrap();
+        assert!(!ssh.exists() && !intent.exists());
+        interface_up.set(true);
+        active.set("inactive");
         denied.set(true);
         assert!(run(MeshAction::On).is_err());
         assert!(!ssh.exists());
@@ -1525,6 +1597,12 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
         assert_eq!(intent.metadata().unwrap().mode() & 0o777, 0o600);
         active.set("inactive");
         fs::write(&ssh, DROPIN_HEADER).unwrap();
+        let mut drift = good.clone();
+        drift["trust"] = json!("shared");
+        fs::write(&reconcile, drift.to_string()).unwrap();
+        assert!(run(MeshAction::RefreshSsh).is_err());
+        assert_eq!(fs::read_to_string(&ssh).unwrap(), DROPIN_HEADER);
+        fs::write(&reconcile, good.to_string()).unwrap();
         run(MeshAction::RefreshSsh).unwrap();
         active.set("active");
         assert!(fs::read_to_string(&ssh).unwrap().contains("second-mesh"));
@@ -1540,7 +1618,7 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
         run(MeshAction::Toggle).unwrap();
         fs::remove_file(&context).unwrap();
         assert!(run(MeshAction::RefreshSsh).is_err() && ssh.exists());
-        fs::write(&context, "invalid").unwrap();
+        create_private(&context, "invalid").unwrap();
         assert!(run(MeshAction::RefreshSsh).is_err() && ssh.exists());
         fs::write(
             &context,
@@ -1578,10 +1656,12 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
         ]);
         let mut status = Status::default();
         let peers = peers.as_array().unwrap();
-        let mut degraded = Status::default();
-        degraded.parse_rpc(peers, &[], false);
-        assert_eq!(degraded.peers[0].rtt_ms, Some(510.5));
-        assert!(degraded.peers[1].rtt_ms.is_none());
+        for routes_ok in [false, true] {
+            let mut degraded = Status::default();
+            degraded.parse_rpc(peers, &[], routes_ok);
+            assert_eq!(degraded.peers[0].rtt_ms, Some(510.5));
+            assert!(degraded.peers[1].rtt_ms.is_none());
+        }
         status.parse_rpc(peers, routes.as_array().unwrap(), true);
         let out = serde_json::to_string_pretty(&status).unwrap();
         assert!(
