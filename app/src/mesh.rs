@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 const PERSONAL: &str = ".local/share/dotfiles/personal/mesh";
 const STATE: &str = ".local/state/dotfiles/mesh";
-pub(crate) const DROPIN: &str = ".ssh/config.d/10-dotfiles-mesh.conf";
+pub(crate) use crate::ssh_config::MESH_DROPIN as DROPIN;
 pub(crate) const CORE: &str = "/usr/local/libexec/dotfiles/easytier-core";
 const DROPIN_HEADER: &str = "# Managed by dotfiles network mesh";
 const CLI: &str = ".local/opt/dotfiles/easytier/current/easytier-cli";
@@ -449,21 +449,10 @@ relay_network_whitelist = "{name}"
     Ok(())
 }
 
-fn passive_ssh_config(alias: &str) -> Option<String> {
-    let (0, out, _) = capture(
-        Command::new("ssh")
-            .args(["-G", alias])
-            .env("DOTFILES_PASSIVE_PROBE", "1")
-            .env("DOTFILES_VPN_AUTO", "0"),
-        Duration::from_secs(1),
-    )?
-    else {
-        return None;
-    };
-    Some(out)
-}
-
-fn ssh_user_with(alias: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+fn ssh_user_with(
+    alias: &str,
+    lookup: impl Fn(&str) -> Option<crate::ssh_config::SshHostConfig>,
+) -> Option<String> {
     // The existing mesh drop-in can shadow a changed User on the default alias.
     // An unconfigured -campus alias echoes its own name and the local login.
     let campus = format!("{alias}-campus");
@@ -471,26 +460,16 @@ fn ssh_user_with(alias: &str, lookup: impl Fn(&str) -> Option<String>) -> Option
         let Some(config) = lookup(candidate) else {
             continue;
         };
-        let field = |key: &str| {
-            config
-                .lines()
-                .find_map(|line| line.strip_prefix(key))
-                .map(str::trim)
-        };
         if candidate == campus
-            && field("hostname ").is_none_or(|h| h.is_empty() || h.eq_ignore_ascii_case(candidate))
+            && (config.hostname.is_empty() || config.hostname.eq_ignore_ascii_case(candidate))
         {
             continue;
         }
-        if let Some(user) = field("user ").filter(|s| safe_token(s)) {
-            return Some(user.to_owned());
+        if let Some(user) = config.user.filter(|s| safe_token(s)) {
+            return Some(user);
         }
     }
     None
-}
-
-fn ssh_user(alias: &str) -> Option<String> {
-    ssh_user_with(alias, passive_ssh_config)
 }
 
 fn compile_ssh(m: &Manifest, local: &str, user: impl Fn(&str) -> Option<String>) -> Result<String> {
@@ -739,7 +718,7 @@ fn control(home: &Path, action: MeshAction) -> Result<()> {
         |unit| crate::platform::unit_is_active(unit, false).1,
         service_action,
         mesh_ready,
-        ssh_user,
+        |alias| ssh_user_with(alias, |candidate| crate::ssh_config::resolve(home, candidate)),
     )
 }
 
@@ -1357,19 +1336,24 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
 
     #[test]
     fn ssh_user_prefers_explicit_campus_alias_over_shadowed_default() {
+        let config = |user: &str, hostname: &str| crate::ssh_config::SshHostConfig {
+            user: Some(user.into()),
+            hostname: hostname.into(),
+            ..Default::default()
+        };
         let user = ssh_user_with("peer", |alias| {
             assert_eq!(alias, "peer-campus");
-            Some("user current\nhostname 192.0.2.1\n".into())
+            Some(config("current", "192.0.2.1"))
         });
         assert_eq!(user.as_deref(), Some("current"));
         for campus in [
             None,
-            Some("user local\nhostname peer-campus\n"),
-            Some("user local\n"),
+            Some(config("local", "peer-campus")),
+            Some(config("local", "")),
         ] {
             let user = ssh_user_with("peer", |alias| match alias {
-                "peer-campus" => campus.map(str::to_owned),
-                "peer" => Some("user fallback\n".into()),
+                "peer-campus" => campus.clone(),
+                "peer" => Some(config("fallback", "peer")),
                 _ => panic!("unexpected SSH alias"),
             });
             assert_eq!(user.as_deref(), Some("fallback"));
@@ -1447,22 +1431,13 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
             return;
         }
         let home = Home::new();
-        let path = home.0.join("config");
+        fs::create_dir(home.0.join(".ssh")).unwrap();
+        let path = home.0.join(".ssh/config");
         let m = parse_manifest(&fixture(), "first").unwrap();
         let config = compile_ssh(&m, "first", |_| Some("pinned".into())).unwrap();
         fs::write(&path, format!("{config}\nHost remote\n    User updated\n    Port 2222\nHost *\n    ProxyCommand false\n    ControlMaster auto\n    ControlPath /tmp/later-%C\n")).unwrap();
         for alias in ["remote", "remote-mesh", "remote-bulk"] {
-            let (rc, out, err) = capture(
-                Command::new("ssh")
-                    .args(["-G", "-F"])
-                    .arg(&path)
-                    .arg(alias)
-                    .env("DOTFILES_PASSIVE_PROBE", "1")
-                    .env("DOTFILES_VPN_AUTO", "0"),
-                Duration::from_secs(2),
-            )
-            .unwrap();
-            assert_eq!(rc, 0, "{err}");
+            let out = crate::ssh_config::dump(&home.0, alias).expect("ssh -G");
             let fields: BTreeMap<_, _> = out
                 .lines()
                 .filter_map(|line| line.split_once(' '))

@@ -10,6 +10,7 @@ use crate::platform::{MoshSession, default_physical_iface, ip_route_dev, read_if
 #[cfg(test)]
 use crate::platform::{parse_mosh_cmdline, parse_proc_net_dev};
 use crate::model::{ChezmoiData, VpnProfileSpec};
+use crate::ssh_config::SshHostConfig;
 use crate::vpn::{self, VpnStatusReport};
 use crate::wg::{self, WgStatusReport, WgTopology};
 use anyhow::Result;
@@ -388,14 +389,6 @@ pub enum MuxCleanResult {
     Failed,
 }
 
-#[derive(Debug, Clone, Default)]
-struct SshHostConfig {
-    hostname: String,
-    port: u16,
-    proxy_jump: Option<String>,
-    control_path: Option<String>,
-}
-
 struct NetworkInputs {
     machine: String,
     tunnels: Vec<String>,
@@ -681,67 +674,14 @@ fn underlay_with_addresses(
     }
 }
 
-fn parse_ssh_g_output(output: &str) -> SshHostConfig {
-    let mut cfg = SshHostConfig {
-        port: 22,
-        ..Default::default()
-    };
-    for line in output.lines() {
-        let mut parts = line.splitn(2, ' ');
-        let Some(key) = parts.next() else {
-            continue;
-        };
-        let val = parts.next().unwrap_or("").trim();
-        match key {
-            "hostname" => cfg.hostname = val.to_string(),
-            "port" => {
-                if let Ok(p) = val.parse::<u16>() {
-                    cfg.port = p;
-                }
-            }
-            "proxyjump" if !val.is_empty() && val != "none" => {
-                cfg.proxy_jump = Some(val.to_string());
-            }
-            "controlpath" if !val.is_empty() && val != "none" => {
-                cfg.control_path = Some(expand_tilde(val));
-            }
-            _ => {}
-        }
-    }
-    cfg
-}
-
-fn expand_tilde(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("~/") {
-        home_dir().join(rest).to_string_lossy().into_owned()
-    } else {
-        path.to_string()
-    }
-}
-
-fn run_ssh_passive(args: &[&str]) -> (i32, String, String) {
-    run_ssh_passive_with_timeout(args, Duration::from_secs(10))
-        .unwrap_or_else(|| (124, String::new(), "ssh probe failed or timed out".into()))
-}
-
 pub fn resolve_control_path(alias: &str) -> Option<String> {
     resolve_ssh_config(alias)?.control_path
 }
 
 fn resolve_ssh_config(alias: &str) -> Option<SshHostConfig> {
-    which("ssh")?;
-    let cfg_path = home_dir().join(".ssh/config");
-    if !cfg_path.is_file() {
-        return None;
-    }
-    let cfg_str = cfg_path.to_string_lossy().into_owned();
-    let (rc, out, _) = run_ssh_passive(&["-F", &cfg_str, "-G", alias]);
-    if rc != 0 || out.is_empty() {
-        return None;
-    }
-    let cfg = parse_ssh_g_output(&out);
+    let cfg = crate::ssh_config::resolve(&home_dir(), alias)?;
     // An unconfigured alias returns `hostname == alias` with no ProxyJump.
-    if cfg.hostname.is_empty() || (cfg.hostname == alias && cfg.proxy_jump.is_none()) {
+    if cfg.hostname == alias && cfg.proxy_jump.is_none() {
         return None;
     }
     Some(cfg)
@@ -859,11 +799,12 @@ fn matching_sessions(
             let ip_match = s.target_ip.as_deref().is_some_and(|ip| {
                 (!hostname.is_empty() && ip == hostname) || wg_ip == Some(ip) || mesh_ip == Some(ip)
             });
-            let lbl_match = s.label.as_deref().is_some_and(|l| {
-                l == name
-                    || l == alias
-                    || l.starts_with(&format!("{} ", name))
-                    || l.ends_with(&format!("@{}", name))
+            let lbl_match = s.label.as_deref().is_some_and(|label| {
+                let target = label.split_once(' ').map_or(label, |(host, _)| host);
+                let host = target.rsplit_once('@').map_or(target, |(_, host)| host);
+                [name, alias].iter().any(|&base| {
+                    matches!(host.strip_prefix(base), Some("" | "-mesh" | "-campus"))
+                })
             });
             ip_match || lbl_match
         })
@@ -2374,20 +2315,27 @@ Inter-|   Receive                                                |  Transmit
     }
 
     #[test]
-    fn parses_ssh_g_and_mosh_cmdline() {
-        let ssh_out = "\
-hostname 100.64.0.2
-port 22
-proxyjump none
-controlmaster auto
-controlpath /tmp/ssh-1000-deadbeef
-";
-        let cfg = parse_ssh_g_output(ssh_out);
-        assert_eq!(cfg.hostname, "100.64.0.2");
-        assert_eq!(cfg.port, 22);
-        assert_eq!(cfg.proxy_jump, None);
-        assert_eq!(cfg.control_path.as_deref(), Some("/tmp/ssh-1000-deadbeef"));
+    fn matching_sessions_recognizes_rescue_aliases_without_partial_matches() {
+        let sessions: Vec<_> = [
+            "peer", "peer-mesh", "peer-campus", "user@peer-campus", "user@alt-mesh zsh",
+            "other-peer-campus", "peer-campus-extra", "peer-bulk", "other peer-mesh",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, label)| MoshSession {
+            pid: i as u32 + 1,
+            label: Some(label.into()),
+            target_ip: None,
+        })
+        .collect();
+        assert_eq!(
+            matching_sessions("peer", "alt", "", None, None, &sessions),
+            [1, 2, 3, 4, 5]
+        );
+    }
 
+    #[test]
+    fn parses_mosh_cmdline_and_mux_pid() {
         let raw_mosh = b"/usr/bin/mosh-client\0-#\0host-a\0|\x00100.64.0.2\x0060001\0";
         let sess = parse_mosh_cmdline(4321, raw_mosh).expect("parsed mosh-client");
         assert_eq!(sess.pid, 4321);

@@ -1,5 +1,6 @@
 """Offline EasyTier privilege boundary, Fetch handoff, and system service lifecycle."""
 
+import errno
 import importlib.machinery
 import importlib.util
 import io
@@ -11,12 +12,16 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+if __package__:  # Match unittest discover -s tests for direct tests.test_mesh runs.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_repo_invariants as invariants
 from check_reconcile import ROOT, ReconcileEnv, _write_sudo_stub
 from app.runtime.reconcile import cli, common, system
 
@@ -207,7 +212,9 @@ ipv4 = "192.0.2.2/24"
         unit = (ROOT / "system/mesh" / system.MESH_TEMPLATE[1:]).read_text()
         self.assertIn(f"ConditionFileIsExecutable={mesh.CORE}", unit.split("[Service]")[0])
         self.assertIn("RestartPreventExitStatus=78", unit.split("[Service]")[1])
-        self.assertNotIn("CAP_NET_RAW", unit)
+        for key in ("CapabilityBoundingSet", "AmbientCapabilities"):
+            self.assertIn(f"{key}=CAP_NET_ADMIN CAP_NET_RAW", unit.splitlines())
+        self.assertIn("RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX", unit.splitlines())
         self.assertEqual(mesh.active_host(self.home), "first")
         context = self.config / "context.json"
         reconcile = self.config / "reconcile.json"
@@ -294,6 +301,36 @@ ipv4 = "192.0.2.2/24"
                 self.assertEqual(stopped.exception.code, 78)
                 intent.unlink()
 
+    def test_only_local_proxies_keep_raw_capability_at_exec(self):
+        manifest = self.read()
+        trusted = SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=0)
+        with (
+            patch.object(mesh.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(self.home))),
+            patch.object(mesh, "read_manifest", return_value=manifest),
+            patch.object(Path, "lstat", return_value=trusted),
+            patch.object(os, "access", return_value=True),
+            patch.object(mesh, "drop_cap_net_raw") as drop,
+            patch.object(os, "execv") as execute,
+        ):
+            mesh.main()
+            drop.assert_not_called()
+            execute.assert_called_once()
+            self.selection.update(host="second", target="second")
+            (self.config / "reconcile.json").write_text(json.dumps(self.selection))
+            for explicit in (False, True):
+                if explicit:
+                    manifest["nodes"]["second"]["proxies"] = {}
+                drop.reset_mock()
+                execute.reset_mock()
+                execute.side_effect = lambda *_: drop.assert_called_once_with()
+                mesh.main()
+                execute.assert_called_once()
+            execute.reset_mock()
+            drop.side_effect = PermissionError
+            with self.assertRaises(PermissionError):
+                mesh.main()
+            execute.assert_not_called()
+
     def test_intent_host_resolution_and_exec_boundary(self):
         intent = self.intent_path()
         spec = {"trust": "personal", "manageSystem": True, "bundles": ["mesh"]}
@@ -349,9 +386,83 @@ ipv4 = "192.0.2.2/24"
             self.assertEqual(parsed["network_identity"], manifest["identity"])
             self.assertEqual([p["uri"] for p in parsed["peer"]], manifest["relay_peers"])
             self.assertEqual(parsed["listeners"], ["udp://0.0.0.0:0", "tcp://0.0.0.0:0"])
-            self.assertEqual(parsed["proxy_network"], [{"cidr": "198.51.100.1/32", "mapped_cidr": "203.0.113.1/32", "allow": ["tcp", "udp"]}])
+            self.assertEqual(parsed["proxy_network"], [{"cidr": "198.51.100.1/32", "mapped_cidr": "203.0.113.1/32", "allow": ["tcp", "udp", "icmp"]}])
             self.assertEqual(parsed["flags"], {"dev_name": "mesh0", "encryption_algorithm": "aes-gcm", "private_mode": True,
                                                "latency_first": True, "enable_kcp_proxy": False, "enable_quic_proxy": False, "no_tun": False})
+
+
+class CapabilityTests(unittest.TestCase):
+    def setUp(self):
+        def mock(module, name):
+            patcher = patch.object(module, name)
+            self.addCleanup(patcher.stop)
+            return patcher.start()
+
+        self.libc = mock(mesh.ctypes, "CDLL").return_value
+        self.libc.prctl.return_value = self.libc.capset.return_value = 0
+        self.status = mock(mesh, "capabilities")
+        self.get_errno = mock(mesh.ctypes, "get_errno")
+
+    def test_lower_and_clear_preserves_other_capabilities_in_both_words(self):
+        admin, raw = 1 << 12, 1 << 13
+        other = (admin, admin | (1 << 40), 1 << 33, admin)
+        self.status.side_effect = [tuple(bits | raw for bits in other), other]
+        mesh.drop_cap_net_raw()
+        self.libc.prctl.assert_called_once_with(47, 3, 13, 0, 0)
+        self.libc.capset.assert_called_once()
+        header, data = self.libc.capset.call_args.args
+        self.assertEqual(list(header), [0x20080522, 0])
+        self.assertEqual([(word.effective, word.permitted, word.inheritable) for word in data],
+                         [(admin, admin, 0), (0, 256, 2)])
+        self.assertEqual(self.libc.method_calls[0][0], "prctl")
+
+    def test_drop_fails_closed_for_each_held_set_and_false_success(self):
+        for i in range(4):
+            self.status.return_value = tuple(1 << 13 if j == i else 0 for j in range(4))
+            for call in (self.libc.prctl, self.libc.capset):
+                call.return_value = -1
+                for error in (errno.EPERM, errno.EINVAL):
+                    self.get_errno.return_value = error
+                    with self.assertRaises(OSError):
+                        mesh.drop_cap_net_raw()
+                call.return_value = 0
+            with self.assertRaises(ValueError):
+                mesh.drop_cap_net_raw()
+
+    def test_only_expected_unprivileged_errors_are_tolerated(self):
+        self.status.return_value = (0, 0, 0, 0)
+        self.libc.prctl.return_value = self.libc.capset.return_value = -1
+        for error in (errno.EPERM, errno.EINVAL):
+            self.get_errno.return_value = error
+            mesh.drop_cap_net_raw()
+        self.assertEqual(self.libc.capset.call_count, 2)
+        self.get_errno.return_value = errno.EIO
+        with self.assertRaises(OSError):
+            mesh.drop_cap_net_raw()
+
+
+class PrivilegeBoundaryTests(unittest.TestCase):
+    def test_raw_socket_invariant_requires_positive_packet_free_allowlist(self):
+        for key in ("AmbientCapabilities", "CapabilityBoundingSet"):
+            unit = f"[Service]\n{key}=CAP_NET_ADMIN CAP_NET_RAW\n"
+            safe = "RestrictAddressFamilies=AF_INET AF_UNIX\n"
+            for restriction in ("", "# " + safe, safe + "RestrictAddressFamilies=",
+                                "RestrictAddressFamilies=~AF_INET", safe + "RestrictAddressFamilies=AF_PACKET",
+                                "[Unit]\n" + safe):
+                with self.subTest(key=key, restriction=restriction), patch.object(invariants, "fail") as fail:
+                    invariants.check_raw_socket_families("test.service", unit + restriction)
+                    fail.assert_called()
+            with patch.object(invariants, "fail") as fail:
+                invariants.check_raw_socket_families("test.service", unit + safe)
+                fail.assert_not_called()
+
+    def test_status_requires_all_four_sets(self):
+        status = "CapEff:\t1000\nCapPrm:\t3000\nCapInh:\t0010\nCapBnd:\tffff\n"
+        with patch.object(Path, "read_text", return_value=status) as read:
+            with self.assertRaises(KeyError):
+                mesh.capabilities()
+            read.return_value += "CapAmb:\t2000\n"
+            self.assertEqual(mesh.capabilities(), (4096, 12288, 16, 8192))
 
 
 class SystemTests(unittest.TestCase):

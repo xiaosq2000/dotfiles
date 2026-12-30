@@ -609,10 +609,13 @@ def check_systemd_unit_compatibility(tracked: list[tuple[str, str]]) -> None:
             rel.startswith("private_dot_config/systemd/")
             or (rel.startswith("system/") and "/systemd/" in rel)
         )
-        if not is_unit or Path(rel).suffix not in {".service", ".socket", ".timer", ".conf"}:
+        suffix = Path(rel.removesuffix(".tmpl")).suffix
+        if not is_unit or suffix not in {".service", ".socket", ".timer", ".mount", ".swap", ".conf"}:
             continue
 
-        for lineno, raw in enumerate((ROOT / rel).read_text(encoding="utf-8").splitlines(), start=1):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        check_raw_socket_families(rel, text)
+        for lineno, raw in enumerate(text.splitlines(), start=1):
             stripped = raw.strip()
             if not stripped or stripped.startswith(("#", ";", "[")) or "=" not in stripped:
                 continue
@@ -623,6 +626,28 @@ def check_systemd_unit_compatibility(tracked: list[tuple[str, str]]) -> None:
                     f"{rel}:{lineno}: systemd directive {key!r} requires systemd {min_ver}+ "
                     "(incompatible with systemd 249)"
                 )
+
+
+def check_raw_socket_families(rel: str, text: str) -> None:
+    """Require a positive address-family allowlist, not a reset or a denylist."""
+    lines = [line.strip() for line in text.splitlines() if not line.lstrip().startswith(("#", ";"))]
+    section = ""
+    grants_raw = set()
+    allowlists: dict[str, list[str]] = {}
+    for line in "\n".join(lines).replace("\\\n", " ").splitlines():
+        if line.startswith("["):
+            section = line
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip().upper()
+        if key in ("CapabilityBoundingSet", "AmbientCapabilities") and re.search(r"\bCAP_NET_RAW\b", value):
+            grants_raw.add(section)
+        if key == "RestrictAddressFamilies":
+            allowlists.setdefault(section, []).append(value)
+    for section in grants_raw:
+        values = allowlists.get(section, [])
+        if not values or any("AF_PACKET" in v or not re.fullmatch(r"AF_\w+(?:\s+AF_\w+)*", v) for v in values):
+            fail(f"{rel}: CAP_NET_RAW requires a RestrictAddressFamilies= allowlist without AF_PACKET")
 
 
 def _unescape_rust_string(raw: str) -> str:
@@ -929,12 +954,21 @@ def check_public_repo_independence(tracked: list[tuple[str, str]]) -> None:
 
 def check_rust_module_boundaries() -> None:
     """Prevent circular or personal-module imports between Rust domains."""
-    mesh = (APP_SRC / "mesh.rs").read_text(encoding="utf-8")
-    if "crate::vpn" in mesh:
-        fail("app/src/mesh.rs must not import crate::vpn")
-    wg = (APP_SRC / "wg.rs").read_text(encoding="utf-8")
-    if "crate::vpn" in wg:
-        fail("app/src/wg.rs must use the underlay interface, not crate::vpn")
+    ssh_cfg = (APP_SRC / "ssh_config.rs").read_text(encoding="utf-8")
+    for match in re.finditer(r"\b(?:crate|super)\s*::\s*([A-Za-z_][A-Za-z0-9_]*)", ssh_cfg):
+        if match.group(1) != "process":
+            fail(f"app/src/ssh_config.rs must only depend on crate::process, found crate::{match.group(1)}")
+    forbidden = {
+        "mesh": ("vpn", "network"),
+        "vpn": ("network",),
+        "herdr": ("network",),
+        "wg": ("vpn",),
+    }
+    for module, dependencies in forbidden.items():
+        source = (APP_SRC / f"{module}.rs").read_text(encoding="utf-8")
+        for dep in dependencies:
+            if re.search(rf"\b(?:crate|super)\s*::\s*(?:\{{[^;]*?\b)?{dep}\b", source):
+                fail(f"app/src/{module}.rs must not import crate::{dep}")
 
     for path in [
         *(APP_SRC / "upgrade").rglob("*.rs"),

@@ -1,6 +1,8 @@
 #!/usr/bin/python3 -I
 """Compile the local node from the personal fleet manifest under PrivateTmp."""
 
+import ctypes
+import errno
 import ipaddress
 import json
 import os
@@ -234,7 +236,7 @@ def render(manifest, host):
             '[[proxy_network]]',
             f'cidr = "{proxy["cidr"]}"',
             f'mapped_cidr = "{proxy["mapped"]}"',
-            'allow = ["tcp", "udp"]',
+            'allow = ["tcp", "udp", "icmp"]',
         ])
     lines.extend([
         '[flags]',
@@ -275,6 +277,45 @@ def read_intent(home):
     return intent
 
 
+CAP_NET_RAW = 13
+PR_CAP_AMBIENT = 47
+PR_CAP_AMBIENT_LOWER = 3
+_LINUX_CAPABILITY_VERSION_3 = 0x20080522
+
+
+class CapData(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in ("effective", "permitted", "inheritable")]
+
+
+def capabilities():
+    # Read all four sets, including ambient (not returned by capget).
+    fields = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines()
+                  if line.startswith("Cap"))
+    return tuple(int(fields[key], 16) for key in ("CapEff", "CapPrm", "CapInh", "CapAmb"))
+
+
+def drop_cap_net_raw():
+    libc = ctypes.CDLL(None, use_errno=True)
+    mask = 1 << CAP_NET_RAW
+    before = capabilities()
+    held = any(bits & mask for bits in before)
+
+    def check(result):
+        if result != 0:
+            error = ctypes.get_errno()
+            if held or error not in (errno.EINVAL, errno.EPERM):
+                raise OSError(error, "could not drop CAP_NET_RAW")
+
+    check(libc.prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, CAP_NET_RAW, 0, 0))
+    # Linux v3 header (version, current thread) and two 32-bit words per set.
+    header = (ctypes.c_uint32 * 2)(_LINUX_CAPABILITY_VERSION_3, 0)
+    data = (CapData * 2)()
+    for i in range(2):
+        data[i] = CapData(*((bits & ~mask) >> (32 * i) for bits in before[:3]))
+    check(libc.capset(header, data))
+    require(not any(bits & mask for bits in capabilities()))
+
+
 def main():
     home = Path(pwd.getpwuid(os.getuid()).pw_dir)
     if read_intent(home) in {"off", "0", "false"}:
@@ -285,6 +326,8 @@ def main():
     except FileNotFoundError:
         return  # No personal overlay yet; do not enter a restart loop.
     config = render(manifest, host)
+    if not manifest["nodes"][host].get("proxies"):
+        drop_cap_net_raw()
     meta = CORE.lstat()
     require(stat.S_ISREG(meta.st_mode) and meta.st_uid == 0 and not meta.st_mode & 0o022 and os.access(CORE, os.X_OK))
     # PrivateTmp owns cleanup after exec; never use a caller-supplied TMPDIR.

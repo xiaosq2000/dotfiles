@@ -3097,30 +3097,9 @@ pub fn tcp_probe_reachable(host_port: &str, timeout: Duration) -> bool {
 /// Resolve `(hostname, port)` from local `~/.ssh/config` via `ssh -G <alias>` without
 /// hardcoding private campus IP addresses in this public repository.
 fn resolve_ssh_campus_endpoint(ssh_alias: &str) -> Option<String> {
-    if ssh_alias.is_empty() || ssh_alias.starts_with('-')
-        || ssh_alias.chars().any(char::is_control) || which("ssh").is_none()
-    {
-        return None;
-    }
-    let (rc, out, _) = crate::process::capture(
-        Command::new("ssh").args(["-G", ssh_alias]).env("DOTFILES_PASSIVE_PROBE", "1").env("DOTFILES_VPN_AUTO", "0"),
-        Duration::from_secs(10),
-    )?;
-    if rc != 0 {
-        return None;
-    }
-    let mut hostname = None;
-    let mut port: u16 = 22;
-    for line in out.lines() {
-        if let Some(h) = line.strip_prefix("hostname ") {
-            hostname = Some(h.trim().to_string());
-        } else if let Some(p) = line.strip_prefix("port ")
-            && let Ok(parsed) = p.trim().parse::<u16>()
-        {
-            port = parsed;
-        }
-    }
-    let host = hostname?;
+    let cfg = crate::ssh_config::resolve(&home_dir(), ssh_alias)?;
+    let host = cfg.hostname;
+    let port = cfg.port;
     // Ignore unresolved alias echoes or local ProxyJump loopback listeners.
     if host == ssh_alias || is_loopback_host(&host) {
         return None;
