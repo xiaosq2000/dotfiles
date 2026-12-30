@@ -680,6 +680,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     merged_fleet = json.loads(original_fleet)
     merged_fleet["hosts"].update(fleet_data["hosts"])
     merged_fleet["vpns"].update(fleet_data.get("vpns", {}))
+    merged_fleet["network"] = fleet_data["network"]
     merged_fleet["wireguard"] = fleet_data.get("wireguard", {})
     fleet_file.write_text(json.dumps(merged_fleet))
     context_file.write_text(context_with_fleet_bundles)
@@ -1207,6 +1208,13 @@ exit 0
         "PATH": f"{herdr_stub_dir}{os.pathsep}{env['PATH']}",
     }
 
+    for dest, template in (("context", "context"), ("fleet", "private_fleet")):
+        path = herdr_home / f".config/dotfiles/{dest}.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(subprocess.check_output(
+            [herdr_cz, "execute-template", "--file", ROOT / f"private_dot_config/dotfiles/{template}.json.tmpl"], env=herdr_env,
+        ))
+        path.chmod(0o600)
     hs_res = subprocess.run([*CMD, "network", "herdr", "status", "--json"], env=herdr_env, text=True, capture_output=True, check=True)
     hs_rep = json.loads(hs_res.stdout)
     assert hs_rep["machine"] == "host-b" and hs_rep["probed"] is False, hs_rep
@@ -1273,8 +1281,8 @@ exit 0
     campus_fleet = {
         "host": "demo", "profile": "", "schema_version": 2, "generation": campus_context["generation"],
         "wireguard": {}, "profiles": campus_context["profiles"],
-        "hosts": {"demo": {"vpns": ["campus"], "trust": "shared", "bundles": ["crypto"]}},
-        "vpns": {"campus": {"provider": "ivanti-nc", "portal": "https://vpn.example.edu"}},
+        "hosts": {"demo": {"trust": "shared", "bundles": ["crypto"]}},
+        "vpns": {"campus": {"clients": ["demo"], "name": "Campus", "campus_ssh_host": "demo", "provider": "ivanti-nc", "portal": "https://vpn.example.edu"}},
     }
     campus_ctx_file = campus_config / "dotfiles/context.json"
     campus_ctx_file.write_text(json.dumps(campus_context))
@@ -1859,13 +1867,13 @@ exit 0
         ctx_obj = json.loads(context_with_fleet_bundles)
         ctx_obj["host"] = host_name
         ctx_obj["profile"] = ""
-        # Mirror context.json.tmpl: strip fleet-only network fields (vpns, wg, tunnels, etc.) from context.json.
+        # Mirror context.json.tmpl: strip fleet-only relationships from context.json.
         ctx_host = {
             k: v
             for k, v in fleet_data["hosts"][host_name].items()
             if k in (
                 "profile", "trust", "description", "bundles", "extra_bundles",
-                "exclude_bundles", "manageSystem", "almaAlwaysOn", "pixi", "docs",
+                "exclude_bundles", "manageSystem", "almaAlwaysOn", "herdrServer", "pixi", "docs",
                 "extra_packages", "exclude_packages", "extra_mise", "exclude_mise",
                 "extra_downloads", "exclude_downloads",
             )

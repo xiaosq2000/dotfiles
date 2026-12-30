@@ -15,9 +15,10 @@ fn edge_fixture() -> crate::model::FullSnapshot {
     snap.data.as_mut().unwrap().hosts.insert(
         "edge-demo".into(),
         serde_json::from_value(serde_json::json!({
-            "trust": "public", "networkTier": "edge", "bundles": []
+            "trust": "public", "bundles": []
         })).unwrap(),
     );
+    snap.data.as_mut().unwrap().network.mesh.relays.push("edge-demo".into());
     snap
 }
 
@@ -29,9 +30,9 @@ fn mesh_privacy_covers_machines_herdr_and_live_tunnel_toasts_without_rpc() {
 
     let mut snap = edge_fixture();
     snap.network.mesh = None;
-    let local = snap.data.as_mut().unwrap().hosts.get_mut("host-b").unwrap();
-    local.tunnels = vec!["100.64.11.1".into(), "EDGE-DEMO".into()];
-    local.herdr_machines = vec!["edge-demo".into()];
+    let network = &mut snap.data.as_mut().unwrap().network;
+    network.tunnels.insert("host-b".into(), vec!["100.64.11.1".into(), "EDGE-DEMO".into()]);
+    network.herdr.required.insert("host-b".into(), vec!["edge-demo".into()]);
     snap.herdr.dev_selected = true;
     snap.herdr.entries = vec![HerdrFederationEntry {
         key: "saved:ssh:edge-demo".into(),
@@ -87,6 +88,24 @@ fn mesh_privacy_covers_machines_herdr_and_live_tunnel_toasts_without_rpc() {
 }
 
 #[test]
+fn wg_errors_follow_live_privacy_toggles() {
+    use super::{App, adapters, tests::mesh_fixture};
+
+    let mut app = App::new(mesh_fixture());
+    let err = anyhow::anyhow!("invalid topology address 192.0.2.7");
+    for action in ["toggle", "restart"] {
+        app.mask_ips = true;
+        app.show_toast(adapters::wg_failure("private-link", action, &err));
+        let masked = format!("Failed to {action} WireGuard.");
+        assert_eq!(app.status_msg.as_deref(), Some(masked.as_str()));
+        app.toggle_privacy();
+        assert!(app.status_msg.as_deref().unwrap().contains("192.0.2.7"));
+        app.toggle_privacy();
+        assert_eq!(app.status_msg.as_deref(), Some(masked.as_str()));
+    }
+}
+
+#[test]
 fn vpn_profile_and_disconnect_toasts_follow_live_privacy_toggles() {
     use super::{App, Tab, adapters, tests::easytier_fixture};
     use crossterm::event::KeyCode;
@@ -133,6 +152,7 @@ fn easytier_card_and_both_topologies_mask_addresses_and_relay() {
         [ActionKey::Toggle, ActionKey::Restart]
     );
     assert_eq!(card.latency_key.as_deref(), Some("@mesh:relay"));
+    assert_eq!(card.rtt_ms, Some(12.));
     let raw = serde_json::to_string(card.presentation(false)).unwrap();
     let masked = serde_json::to_string(card.masked.as_ref().unwrap()).unwrap();
     let sensitive = ["100.64.10.", "100.64.11.", "relay.example"];
@@ -148,7 +168,7 @@ fn easytier_card_and_both_topologies_mask_addresses_and_relay() {
     let screen = render(&mut app);
     for label in [
         "EasyTier Mesh",
-        "Mesh Relay RTT",
+        "Mesh RTT",
         "100.64.11.1/32",
         "relay.example",
     ] {
@@ -312,7 +332,7 @@ fn declared_edge_is_private_even_when_relay_rpc_disappears() {
     let mut peer = snap.network.peers[0].clone();
     peer.name = name.into();
     peer.alias = name.into();
-    peer.route_kind = "wan".into();
+    peer.route_class = crate::network::RouteClass::WanDirect;
     peer.mesh_address = None;
     peer.hostname = "192.0.2.1".into();
     peer.fallback_alias = Some(format!("{name}-campus"));

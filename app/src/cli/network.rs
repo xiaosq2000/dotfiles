@@ -543,10 +543,10 @@ fn cmd_status(json_out: bool) -> Result<i32> {
     if !report.peers.is_empty() {
         println!();
         for p in &report.peers {
-            let route_lbl = semantic_route_label(&report, &p.route_kind);
+            let route_lbl = semantic_route_label(&report, p.route_class);
             let mut parts: Vec<String> = Vec::new();
             let st = match p.rtt_ms {
-                Some(ms) if ms >= warn_rtt_threshold_ms(p.is_campus) => {
+                Some(ms) if ms >= warn_rtt_threshold_ms(p.route_class) => {
                     parts.push(u.yellow(&format_ms(ms)));
                     "ok"
                 }

@@ -12,7 +12,7 @@
 {{- $hostsOut := dict -}}
 {{- if eq $h.kind "host" -}}
 {{-   $raw := index (get . "hosts" | default dict) $h.host -}}
-{{-   $spec := pick $raw "profile" "trust" "description" "bundles" "extra_bundles" "exclude_bundles" "manageSystem" "almaAlwaysOn" "pixi" "docs"
+{{-   $spec := pick $raw "profile" "trust" "description" "bundles" "extra_bundles" "exclude_bundles" "manageSystem" "almaAlwaysOn" "herdrServer" "pixi" "docs"
         "extra_packages" "exclude_packages" "extra_mise" "exclude_mise" "extra_downloads" "exclude_downloads" -}}
 {{-   $_ := set $hostsOut $h.host $spec -}}
 {{- end -}}

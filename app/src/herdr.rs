@@ -1,4 +1,4 @@
-use crate::infra::{find_tool, home_dir, load_chezmoi_data, which, xdg_config_home};
+use crate::infra::{find_tool, home_dir, deployed_context_strict, which, xdg_config_home};
 use crate::process::{run_capture, run_probe};
 use crate::model::{ChezmoiData, HerdrDoctorCheck};
 use crate::ui::{Spinner, Ui};
@@ -26,7 +26,7 @@ pub enum HerdrAction {
         #[arg(long)]
         json: bool,
     },
-    /// Add declared `herdrMachines` that are not yet saved (non-destructive; keeps disabled & extra machines)
+    /// Add declared `network.herdr.required` that are not yet saved (non-destructive; keeps disabled & extra machines)
     Sync {
         /// Preview planned additions without invoking `herdr machine add`
         #[arg(long)]
@@ -541,7 +541,7 @@ fn machine_selects_herdr(target: &str, data: &ChezmoiData) -> bool {
     {
         return false;
     }
-    !spec.herdr_machines.is_empty()
+    !data.network.herdr_required_for(target).is_empty()
         || (data.bundles.is_empty() && spec.has_bundle("agents"))
         || data.effective_selection(target).mise.contains("herdr")
 }
@@ -551,9 +551,8 @@ fn current_machine_herdr_meta(data: Option<&ChezmoiData>) -> (String, bool, Vec<
         return (String::new(), false, Vec::new());
     };
     let name = d.active_target_name().to_string();
-    let spec = d.active_target().ok();
     let dev_selected = machine_selects_herdr(&name, d);
-    let declared = spec.map(|m| m.herdr_machines).unwrap_or_default();
+    let declared = d.network.herdr_required_for(&d.host).to_vec();
     (name, dev_selected, declared)
 }
 
@@ -852,12 +851,7 @@ fn print_status_pretty(report: &HerdrReport) {
 }
 
 fn cmd_status(probe: bool, json_out: bool) -> Result<i32> {
-    let data = if crate::infra::in_agent_jail() {
-        let (_, d) = crate::infra::deployed_context(&home_dir());
-        d.has_targets().then_some(d)
-    } else {
-        load_chezmoi_data().ok()
-    };
+    let data = deployed_context_strict(&home_dir()).map(|(_, d)| d);
     let spinner = (probe && !json_out).then(|| Spinner::start("Probing Herdr SSH machines..."));
     let report = collect_report_from_data(data.as_ref(), probe);
     if let Some(s) = spinner {
@@ -875,16 +869,20 @@ fn cmd_status(probe: bool, json_out: bool) -> Result<i32> {
     })
 }
 
+fn sync_targets(data: &ChezmoiData) -> Result<&[String]> {
+    if !data.fleet_loaded {
+        bail!("fleet.json unavailable or rejected; run dotfiles sync outside the agent jail");
+    }
+    Ok(data.network.herdr_required_for(&data.host))
+}
+
 fn cmd_sync(dry_run: bool) -> Result<i32> {
+    let (_, data) = deployed_context_strict(&home_dir())
+        .ok_or_else(|| anyhow::anyhow!("missing deployed context; run dotfiles sync"))?;
+    let declared = sync_targets(&data)?;
     let herdr_bin = require_herdr_bin()?;
-    let data = load_chezmoi_data().map_err(|e| anyhow::anyhow!(e))?;
-    let declared = data
-        .active_target()
-        .ok()
-        .map(|m| m.herdr_machines)
-        .unwrap_or_default();
     let saved = list_saved_machines(&herdr_bin).map_err(|e| anyhow::anyhow!(e))?;
-    let plan = plan_sync(&declared, &saved);
+    let plan = plan_sync(declared, &saved);
     let u = Ui::stdout();
     let active = data.active_target_name();
 
@@ -1286,6 +1284,16 @@ mod tests {
     }
 
     #[test]
+    fn sync_requires_an_accepted_fleet_even_for_an_empty_peer_list() {
+        let mut data: ChezmoiData = serde_json::from_value(serde_json::json!({
+            "host": "box", "overlay": {"attached": true}, "fleet_loaded": true
+        })).unwrap();
+        assert!(super::sync_targets(&data).is_err());
+        data.fleet_loaded = true;
+        assert!(super::sync_targets(&data).unwrap().is_empty());
+    }
+
+    #[test]
     fn machine_selects_herdr_checks_bundle_contents_and_declared_peers() {
         let mut data = ChezmoiData::default();
         data.bundles.insert("core".to_string(), crate::model::BundleSpec::default());
@@ -1309,13 +1317,13 @@ mod tests {
         data.local.exclude_mise.insert("herdr".into());
         assert!(!super::machine_selects_herdr("host", &data));
 
-        // Explicit herdrMachines also opts in even without herdr in bundles.
+        // Explicit network.herdr.required also opts in even without herdr in bundles.
         data.bundles.get_mut("agents").unwrap().mise.clear();
         let peer_spec = crate::model::HostSpec {
             bundles: Some(vec!["core".to_string()]),
-            herdr_machines: vec!["peer-a".to_string()],
             ..Default::default()
         };
+        data.network.herdr.required.insert("peer".into(), vec!["peer-a".into()]);
         data.hosts.insert("peer".into(), peer_spec.clone());
         assert!(super::machine_selects_herdr("peer", &data));
         data.hosts.insert("host".into(), peer_spec);

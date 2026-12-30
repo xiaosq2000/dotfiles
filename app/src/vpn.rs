@@ -391,7 +391,7 @@ pub fn login_domain(host: &str) -> Option<String> {
 pub fn load_catalog_and_configured() -> (BTreeMap<String, VpnProfileSpec>, Vec<String>) {
     let (_, data) = deployed_context(&home_dir());
     let machine = active_machine_name(&data);
-    let configured = data.resolve_target(&machine).map(|m| m.vpns).unwrap_or_default();
+    let configured = data.vpns_for(&machine);
     (data.vpns, configured)
 }
 
@@ -401,7 +401,7 @@ pub fn load_local_catalog_and_configured() -> (BTreeMap<String, VpnProfileSpec>,
     let Some((_, data)) = deployed_context_strict(&home_dir()) else {
         return (BTreeMap::new(), Vec::new());
     };
-    let configured = data.active_target().map(|m| m.vpns).unwrap_or_default();
+    let configured = data.vpns_for(&data.host);
     (data.vpns, configured)
 }
 
@@ -411,9 +411,9 @@ pub fn resolve_profile(
 ) -> Result<ResolvedVpnProfile, VpnError> {
     let spec = catalog.get(id).cloned().ok_or_else(|| {
         let path = if matches!(crate::overlay::state(), Ok(crate::overlay::State::Unattached)) {
-            ".chezmoidata/vpns.toml".to_owned()
+            ".chezmoidata/network.toml".to_owned()
         } else {
-            crate::overlay::repo().join("data/vpns.toml").display().to_string()
+            crate::overlay::repo().join("data/network.toml").display().to_string()
         };
         VpnError::Message(format!("unknown VPN profile '{id}' (declare `[vpns.{id}]` in {path})"))
     })?;
@@ -4679,17 +4679,22 @@ mod tests {
         let home = env::temp_dir().join(format!("mesh-lock-{}", std::process::id()));
         let config = home.join(".config/dotfiles/context.json");
         fs::create_dir_all(config.parent().unwrap()).unwrap();
-        fs::write(
-            &config,
-            json!({
-                "schema_version":2,"source_dir":"source","working_tree":"home","host":"first",
-                "hosts":{"first":{"bundles":[],"vpns":["sample"]}},
-                "vpns":{"sample":{"portal":"https://vpn.invalid"}}
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let mut context = json!({
+            "schema_version":2,"source_dir":"source","working_tree":"home","host":"first",
+            "hosts":{"first":{"bundles":[]}}
+        });
+        context["generation"] = json!(crate::infra::canonical_generation(
+            &serde_json::from_value(context.clone()).unwrap()
+        ).unwrap());
+        fs::write(&config, context.to_string()).unwrap();
         fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let fleet = config.with_file_name("fleet.json");
+        context["vpns"] = json!({"sample": {
+            "clients":["first"], "name":"sample", "provider":"ivanti-nc",
+            "portal":"https://vpn.invalid", "campus_ssh_host":"first"
+        }});
+        fs::write(&fleet, context.to_string()).unwrap();
+        fs::set_permissions(&fleet, fs::Permissions::from_mode(0o600)).unwrap();
         let nmcli = home.join("nmcli");
         fs::write(
             &nmcli,

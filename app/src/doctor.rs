@@ -1877,7 +1877,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
             let (v, w) = d
                 .active_target()
                 .ok()
-                .map(|m| (m.vpns, m.wg))
+                .map(|m| (d.vpns_for(&m.name), m.wg))
                 .unwrap_or_default();
             (d.active_target_name().to_string(), v, w)
         })

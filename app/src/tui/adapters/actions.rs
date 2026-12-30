@@ -111,30 +111,30 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
             };
             let wg_name = app.snapshot.network.wg_name().to_owned();
             if wg.state == "uninitialized" {
-                app.status_msg = Some(format!(
-                    "{wg_name} uninitialized: run `dotfiles network wg bootstrap` on an initiator host."
-                ));
+                let hint = "uninitialized: run `dotfiles network wg bootstrap` on an initiator host.";
+                app.show_toast(Toast::private(format!("{wg_name} {hint}"), format!("WireGuard {hint}")));
                 return;
             }
             let enable = !(wg.active
                 || wg.enabled
                 || matches!(wg.service_state.as_str(), "activating" | "reloading"));
-            app.status_msg = Some(if enable {
-                format!("Enabling {wg_name}...")
-            } else {
-                format!("Disabling {wg_name}...")
-            });
+            let verb = if enable { "Enabling" } else { "Disabling" };
+            app.show_toast(Toast::private(
+                format!("{verb} {wg_name}..."),
+                format!("{verb} WireGuard..."),
+            ));
             jobs.change(app, move || match crate::wg::set_wg_inline(enable) {
                 Ok(title) => {
-                    if !enable {
-                        format!("{wg_name}: OFF (fallback active)")
+                    let state = if !enable {
+                        "OFF (fallback active)"
                     } else if title.contains("standby") {
-                        format!("{wg_name}: STANDBY (armed for campus)")
+                        "STANDBY (armed for campus)"
                     } else {
-                        format!("{wg_name}: ON")
-                    }
+                        "ON"
+                    };
+                    Toast::private(format!("{wg_name}: {state}"), format!("WireGuard: {state}"))
                 }
-                Err(err) => format!("Failed to toggle {wg_name}: {err:#}"),
+                Err(err) => super::wg_failure(&wg_name, "toggle", &err),
             });
         }
         (Control::Alma, Toggle) => {
@@ -165,10 +165,13 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
         }
         (Control::Wg, Restart) => {
             let wg_name = app.snapshot.network.wg_name().to_owned();
-            app.status_msg = Some(format!("Restarting {wg_name}..."));
+            app.show_toast(Toast::private(
+                format!("Restarting {wg_name}..."),
+                "Restarting WireGuard...".into(),
+            ));
             jobs.change(app, move || match crate::wg::restart_wg_inline() {
-                Ok(_) => format!("Restarted {wg_name}."),
-                Err(err) => format!("Failed to restart {wg_name}: {err:#}"),
+                Ok(_) => Toast::private(format!("Restarted {wg_name}."), "Restarted WireGuard.".into()),
+                Err(err) => super::wg_failure(&wg_name, "restart", &err),
             });
         }
         (Control::Alma, Restart) => {
@@ -200,7 +203,7 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
                 .as_deref()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home_dir().join(".local/share/chezmoi"));
-            match crate::overlay::edit_path(&source_root, ".chezmoidata/vpns.toml") {
+            match crate::overlay::edit_path(&source_root, ".chezmoidata/network.toml") {
                 Ok(path) => app.pending_action = Some(edit_config(path)),
                 Err(err) => app.status_msg = Some(format!("VPN edit rejected: {err}")),
             }

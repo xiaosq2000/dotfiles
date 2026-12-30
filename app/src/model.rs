@@ -20,6 +20,11 @@ pub struct ChezmoiData {
     #[serde(default)]
     pub wireguard: WireguardDefaults,
     #[serde(default)]
+    pub network: NetworkSpec,
+    /// Only set after accepting the private fleet paired with the deployed context.
+    #[serde(skip)]
+    pub fleet_loaded: bool,
+    #[serde(default)]
     pub host: String,
     #[serde(default)]
     pub profile: String,
@@ -77,7 +82,50 @@ pub struct EffectiveSelection {
     pub system_packages: BTreeSet<String>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkSpec {
+    pub order: Vec<String>,
+    pub mesh: MeshSpec,
+    pub tunnels: BTreeMap<String, Vec<String>>,
+    pub herdr: HerdrSpec,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MeshSpec {
+    pub relays: Vec<String>,
+    pub proxies: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HerdrSpec {
+    pub required: BTreeMap<String, Vec<String>>,
+}
+
+impl NetworkSpec {
+    pub fn tunnels_for(&self, host: &str) -> &[String] {
+        self.tunnels.get(host).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    pub fn herdr_required_for(&self, host: &str) -> &[String] {
+        self.herdr.required.get(host).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    pub fn order_index(&self, host: &str) -> usize {
+        self.order.iter().position(|id| id == host).unwrap_or(usize::MAX)
+    }
+}
+
 impl ChezmoiData {
+    pub fn vpns_for(&self, host: &str) -> Vec<String> {
+        self.vpns.iter()
+            .filter(|(_, vpn)| vpn.clients.iter().any(|id| id == host))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// Active target name: concrete host if set, otherwise public profile.
     pub fn active_target_name(&self) -> &str {
         if !self.host.is_empty() {
@@ -173,13 +221,9 @@ impl ChezmoiData {
             bundles,
             software: host.software.clone(),
             manage_system,
-            tunnels: host.tunnels.clone(),
-            vpns: host.vpns.clone(),
+            herdr_server: host.herdr_server.unwrap_or(true),
             wg: host.wg,
             alma_always_on: host.alma_always_on,
-            network_order: host.network_order,
-            network_tier: host.network_tier.clone(),
-            herdr_machines: host.herdr_machines.clone(),
             docs: host.docs.clone(),
             pixi: host.pixi.clone(),
         };
@@ -303,6 +347,8 @@ impl ChezmoiData {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct VpnProfileSpec {
+    #[serde(default)]
+    pub clients: Vec<String>,
     #[serde(default)]
     pub name: String,
     #[serde(default)]
@@ -435,20 +481,12 @@ pub struct HostSpec {
     pub software: SoftwareOverrides,
     #[serde(rename = "manageSystem", default, skip_serializing_if = "Option::is_none")]
     pub manage_system: Option<bool>,
-    #[serde(default)]
-    pub tunnels: Vec<String>,
-    #[serde(default)]
-    pub vpns: Vec<String>,
+    #[serde(rename = "herdrServer", default, skip_serializing_if = "Option::is_none")]
+    pub herdr_server: Option<bool>,
     #[serde(default)]
     pub wg: bool,
     #[serde(rename = "almaAlwaysOn", default)]
     pub alma_always_on: bool,
-    #[serde(rename = "networkOrder", default)]
-    pub network_order: Option<u32>,
-    #[serde(rename = "networkTier", default)]
-    pub network_tier: Option<String>,
-    #[serde(rename = "herdrMachines", default)]
-    pub herdr_machines: Vec<String>,
     #[serde(default)]
     pub docs: String,
     #[serde(default)]
@@ -463,6 +501,22 @@ pub struct HostSpec {
     pub legacy_alma: Option<serde_json::Value>,
     #[serde(rename = "mesh", default, skip_serializing)]
     pub legacy_mesh: Option<serde_json::Value>,
+    // Host extensions are allowed, but silently dropping old subscriptions can authorize WG.
+    #[serde(
+        rename = "networkTier",
+        alias = "networkOrder",
+        alias = "vpns",
+        alias = "tunnels",
+        alias = "herdrMachines",
+        default,
+        skip_serializing,
+        deserialize_with = "reject_host_relationship"
+    )]
+    pub _retired_network: (),
+}
+
+fn reject_host_relationship<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom("retired host relationship; use data/network.toml"))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -475,13 +529,9 @@ pub struct ResolvedTarget {
     pub bundles: Vec<String>,
     pub software: SoftwareOverrides,
     pub manage_system: bool,
-    pub tunnels: Vec<String>,
-    pub vpns: Vec<String>,
+    pub herdr_server: bool,
     pub wg: bool,
     pub alma_always_on: bool,
-    pub network_order: Option<u32>,
-    pub network_tier: Option<String>,
-    pub herdr_machines: Vec<String>,
     pub docs: String,
     pub pixi: PixiRelocation,
 }
@@ -1164,6 +1214,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retired_host_relationships_are_rejected_even_when_empty() {
+        for key in ["networkTier", "networkOrder", "vpns", "tunnels", "herdrMachines"] {
+            assert!(serde_json::from_value::<HostSpec>(serde_json::json!({(key): null})).is_err());
+        }
+    }
+
+    #[test]
     fn trust_profiles_hosts_and_keys_are_orthogonal() {
         let mut data = ChezmoiData::default();
         data.profiles.insert(
@@ -1190,6 +1247,10 @@ mod tests {
         assert_eq!(resolved.trust, Trust::Personal);
         assert!(resolved.manage_system);
         assert!(resolved.alma());
+        assert!(resolved.herdr_server);
+        assert!(!data.resolve_profile("desktop").unwrap().herdr_server);
+        data.hosts.get_mut("box").unwrap().herdr_server = Some(false);
+        assert!(!data.active_target().unwrap().herdr_server);
         assert_eq!(resolved.bundles, vec!["core", "desktop", "crypto", "keyring", "alma"]);
 
         // Trust is independent of bundles: a shared host can have no crypto bundle, and a public host can have crypto.

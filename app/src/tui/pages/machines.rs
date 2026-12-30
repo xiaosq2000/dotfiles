@@ -213,6 +213,9 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             "Shared · Network Docs".to_string(),
         ),
     };
+    let data = app.snapshot.data.as_ref();
+    let tunnels = data.map(|d| d.network.tunnels_for(&name)).unwrap_or_default();
+    let required = data.map(|d| d.network.herdr_required_for(&name)).unwrap_or_default();
     let availability = app.selected_machine_docs();
     let labels = |names: &[String], sep: &str| {
         names.iter().map(|n| adapters::host_label(app, n)).collect::<Vec<_>>().join(sep)
@@ -258,11 +261,15 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             meta.push(format!("{:?}", s.trust).to_ascii_lowercase());
         }
         adapters::machine_tags(s, &mut meta);
-        if !s.tunnels.is_empty() {
-            meta.push(format!("tunnel:{}", labels(&s.tunnels, ",")));
+        let vpns = data.map(|d| d.vpns_for(&name)).unwrap_or_default();
+        if !vpns.is_empty() {
+            meta.push(format!("vpn:{}", vpns.join(",")));
         }
-        if !s.herdr_machines.is_empty() {
-            meta.push(format!("herdr:{}", labels(&s.herdr_machines, ",")));
+        if !tunnels.is_empty() {
+            meta.push(format!("tunnel:{}", labels(tunnels, ",")));
+        }
+        if !required.is_empty() {
+            meta.push(format!("herdr:{}", labels(required, ",")));
         }
         let bundles_txt = if s.bundles.is_empty() {
             "(none)".to_string()
@@ -376,11 +383,14 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     if s.manage_system { "managed" } else { "~ only" },
                     p,
                 ));
-                if !s.tunnels.is_empty() {
-                    lines.push(kv("Tunnels", &labels(&s.tunnels, " · "), p));
+                if !tunnels.is_empty() {
+                    lines.push(kv("Tunnels", &labels(tunnels, " · "), p));
                 }
-                if !s.herdr_machines.is_empty() {
-                    lines.push(kv("Herdr Peers", &labels(&s.herdr_machines, " · "), p));
+                if !s.is_profile {
+                    lines.push(kv("Herdr Server", if s.herdr_server { "enabled" } else { "disabled" }, p));
+                }
+                if !required.is_empty() {
+                    lines.push(kv("Herdr Peers", &labels(required, " · "), p));
                 }
                 if !app.mask_ips && !s.docs.is_empty() {
                     lines.push(kv("Skill Doc", &s.docs, p));

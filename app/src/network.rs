@@ -9,7 +9,7 @@ use crate::platform::{MoshSession, default_physical_iface, ip_route_dev, read_if
     read_iface_mtu, read_iface_up, scan_mosh_clients, unit_is_active};
 #[cfg(test)]
 use crate::platform::{parse_mosh_cmdline, parse_proc_net_dev};
-use crate::model::{ChezmoiData, VpnProfileSpec};
+use crate::model::{ChezmoiData, NetworkSpec, VpnProfileSpec};
 use crate::ssh_config::SshHostConfig;
 use crate::vpn::{self, VpnStatusReport};
 use crate::wg::{self, WgStatusReport, WgTopology};
@@ -39,8 +39,8 @@ const SPARK_CHARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇',
 
 static ICMP_BLOCKED_IPS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
 
-pub fn warn_rtt_threshold_ms(is_campus: bool) -> f64 {
-    if is_campus {
+pub fn warn_rtt_threshold_ms(route: RouteClass) -> f64 {
+    if !matches!(route, RouteClass::WanDirect | RouteClass::Unrouted) {
         CAMPUS_WARN_RTT_MS
     } else {
         WAN_WARN_RTT_MS
@@ -131,6 +131,62 @@ pub enum MuxState {
     Stale,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RouteClass {
+    MeshDirect,
+    MeshRelay,
+    Mesh,
+    Wg,
+    CampusLan,
+    CampusVpn,
+    SshTunnel,
+    WanDirect,
+    Unrouted,
+}
+
+impl RouteClass {
+    pub fn from_mesh(peer: &mesh::MeshPeerInfo) -> Self {
+        match peer.route {
+            "mesh-direct" => Self::MeshDirect,
+            "mesh-relay" => Self::MeshRelay,
+            _ => Self::Mesh,
+        }
+    }
+
+    pub fn via_mesh(self) -> bool {
+        matches!(self, Self::MeshDirect | Self::MeshRelay | Self::Mesh)
+    }
+
+    fn fallback_alias(self, name: &str, spec: &NetworkSpec, hub: &str) -> Option<String> {
+        if self.via_mesh() {
+            return Some(format!("{name}-campus"));
+        }
+        if self == Self::SshTunnel {
+            return None;
+        }
+        if let Some(tunnel) = spec.tunnels_for(name).first() {
+            return Some(format!("{name}-{tunnel}"));
+        }
+        if matches!(self, Self::Wg | Self::CampusLan | Self::CampusVpn) && !hub.is_empty() && name != hub {
+            let alias = format!("{name}-{hub}");
+            return resolve_ssh_config(&alias).map(|_| alias);
+        }
+        None
+    }
+}
+
+pub fn mesh_rtt_ms(mesh: &MeshStatusReport) -> Option<f64> {
+    if !mesh.active() {
+        return None;
+    }
+    mesh.peers.iter()
+        .filter(|p| matches!(RouteClass::from_mesh(p), RouteClass::MeshDirect | RouteClass::MeshRelay))
+        .filter_map(|p| p.rtt_ms)
+        .min_by(f64::total_cmp)
+        .or_else(|| mesh.relays.iter().filter_map(|r| r.rtt_ms).min_by(f64::total_cmp))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PeerStatus {
     pub name: String,
@@ -139,8 +195,9 @@ pub struct PeerStatus {
     pub port: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_jump: Option<String>,
-    /// `"mesh"`, `"mesh-direct"`, `"mesh-relay"`, `"wg0"`, `"ssh-tunnel"`, `"vpn0"`, `"campus-lan"`, `"wan"`, or `"unknown"`
-    pub route_kind: String,
+    pub route_class: RouteClass,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_anchor: Option<String>,
     pub route_detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_alias: Option<String>,
@@ -150,7 +207,6 @@ pub struct PeerStatus {
     pub mesh_address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub probe_ip: Option<String>,
-    pub is_campus: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rtt_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -179,6 +235,8 @@ pub struct NetworkReport {
     pub alma: Option<AlmaStatusReport>,
     pub peers: Vec<PeerStatus>,
     // Retain candidates even if ssh -G has no matching alias while Mesh is off.
+    #[serde(skip)]
+    pub(crate) network_spec: NetworkSpec,
     #[serde(skip)]
     pub(crate) peer_candidates: Vec<String>,
 }
@@ -391,6 +449,7 @@ pub enum MuxCleanResult {
 
 struct NetworkInputs {
     machine: String,
+    network_spec: NetworkSpec,
     tunnels: Vec<String>,
     vpns: Vec<String>,
     wg: bool,
@@ -413,8 +472,8 @@ fn inputs_from_data(d: &ChezmoiData) -> NetworkInputs {
         .ok()
         .map(|m| {
             (
-                m.tunnels.clone(),
-                m.vpns.clone(),
+                d.network.tunnels_for(&m.name).to_vec(),
+                d.vpns_for(&m.name),
                 m.wg,
                 m.mesh(),
                 m.alma().then_some(m.alma_always_on),
@@ -425,6 +484,7 @@ fn inputs_from_data(d: &ChezmoiData) -> NetworkInputs {
     let alma_hosts = ordered_alma_hosts(d);
     NetworkInputs {
         machine: target_name,
+        network_spec: d.network.clone(),
         tunnels,
         vpns,
         wg,
@@ -439,7 +499,7 @@ fn inputs_from_data(d: &ChezmoiData) -> NetworkInputs {
 
 fn ordered_hosts(d: &ChezmoiData) -> Vec<crate::model::ResolvedTarget> {
     let mut hosts = d.resolved_hosts();
-    hosts.sort_by_key(|m| m.network_order.unwrap_or(u32::MAX));
+    hosts.sort_by_key(|m| d.network.order_index(&m.name));
     hosts
 }
 
@@ -502,14 +562,14 @@ impl NetworkReport {
     }
 }
 
-pub fn semantic_route_label(report: &NetworkReport, route_kind: &str) -> String {
-    match route_kind {
-        "mesh" => "mesh".into(),
-        "mesh-direct" => "mesh p2p".into(),
-        "mesh-relay" => "mesh relay".into(),
-        "wg0" => report.wg_name().to_lowercase(),
-        "ssh-tunnel" => "ssh tunnel".into(),
-        "vpn0" => report.vpn.as_ref().and_then(|v| {
+pub fn semantic_route_label(report: &NetworkReport, route: RouteClass) -> String {
+    match route {
+        RouteClass::Mesh => "mesh".into(),
+        RouteClass::MeshDirect => "mesh p2p".into(),
+        RouteClass::MeshRelay => "mesh relay".into(),
+        RouteClass::Wg => report.wg_name().to_lowercase(),
+        RouteClass::SshTunnel => "ssh tunnel".into(),
+        RouteClass::CampusVpn => report.vpn.as_ref().and_then(|v| {
             v.entries.iter().find(|e| e.state == "on").or_else(|| v.entries.first())
         }).map(|e| {
             if e.id.is_empty() {
@@ -518,9 +578,9 @@ pub fn semantic_route_label(report: &NetworkReport, route_kind: &str) -> String 
                 format!("{} vpn", e.id.to_lowercase())
             }
         }).unwrap_or_else(|| "vpn".into()),
-        "campus-lan" => "campus lan".into(),
-        "wan" => "direct".into(),
-        _ => String::new(),
+        RouteClass::CampusLan => "campus lan".into(),
+        RouteClass::WanDirect => "direct".into(),
+        RouteClass::Unrouted => String::new(),
     }
 }
 
@@ -1018,21 +1078,18 @@ pub fn collect_tunnel(configured_tunnels: &[String]) -> Option<TunnelStatus> {
 
 impl PeerStatus {
     pub fn via_mesh(&self) -> bool {
-        matches!(
-            self.route_kind.as_str(),
-            "mesh" | "mesh-direct" | "mesh-relay"
-        )
+        self.route_class.via_mesh()
     }
 
     pub fn campus_paused(&self, mode: &str) -> bool {
-        mode == "off-campus" && self.is_campus && !self.via_mesh()
+        mode == "off-campus" && matches!(self.route_class, RouteClass::CampusLan | RouteClass::CampusVpn | RouteClass::Wg)
     }
 
     pub fn unrouted(&self, net: &NetworkReport) -> bool {
         self.campus_paused(&net.underlay.mode)
             || (self.via_mesh() && !net.mesh.as_ref().is_some_and(MeshStatusReport::active))
-            || (self.route_kind == "wg0" && !net.wg.as_ref().is_some_and(|w| w.active))
-            || (self.probe_ip.is_none() && self.route_kind != "ssh-tunnel")
+            || (self.route_class == RouteClass::Wg && !net.wg.as_ref().is_some_and(|w| w.active))
+            || (self.probe_ip.is_none() && self.route_class != RouteClass::SshTunnel)
     }
 
     pub fn invalidate_mesh_route(&mut self, report: &MeshStatusReport) {
@@ -1045,7 +1102,7 @@ impl PeerStatus {
 
     pub fn refresh_mesh_route(&mut self, report: &MeshStatusReport, dev: Option<&str>) {
         if let Some(address) = &self.mesh_address {
-            (self.route_kind, self.route_detail, self.probe_ip) =
+            (self.route_class, self.route_detail, self.probe_ip, self.proxy_anchor) =
                 mesh_route(address, Some(report), dev);
         }
     }
@@ -1058,7 +1115,9 @@ impl PeerStatus {
         // TCP to a mapped address can terminate on the anchor, even with incomplete RPC.
         let allow_tcp = if self.via_mesh() {
             let report = mesh.filter(|m| m.active())?;
-            ip.parse().is_ok_and(|addr| direct_mesh_peer(report, addr))
+            ip.parse().is_ok_and(|addr| {
+                !mesh::is_mesh_proxy_ip(addr) && direct_mesh_peer(report, addr)
+            })
         } else {
             true
         };
@@ -1078,36 +1137,32 @@ fn rpc_route(m: &MeshStatusReport, ip: Ipv4Addr) -> Option<&mesh::MeshPeerInfo> 
 }
 
 fn direct_mesh_peer(report: &MeshStatusReport, ip: Ipv4Addr) -> bool {
-    !mesh::is_mesh_proxy_ip(ip)
-        && (mesh::is_mesh_ip(ip) || report.peers.iter().any(|p| p.ipv4 == ip))
+    report.proxy_anchor(ip).is_none()
+        && (report.peers.iter().any(|p| p.ipv4 == ip)
+            || (report.rpc_partial && mesh::is_mesh_ip(ip)))
 }
 
 fn missing_anchor(report: &MeshStatusReport, ip: Option<Ipv4Addr>) -> bool {
-    !report.rpc_partial
-        && ip.is_some_and(|addr| !direct_mesh_peer(report, addr) && report.proxy_anchor(addr).is_none())
+    !report.rpc_partial && ip.is_some_and(|addr| rpc_route(report, addr).is_none())
 }
 
 fn mesh_route(
     address: &str,
     report: Option<&MeshStatusReport>,
     dev: Option<&str>,
-) -> (String, String, Option<String>) {
+) -> (RouteClass, String, Option<String>, Option<String>) {
     if report.is_some_and(|m| m.state == "checking") {
-        return ("mesh".into(), "mesh0 checking".into(), None);
+        return (RouteClass::Mesh, "mesh0 checking".into(), None, None);
     }
     let Some(report) = report.filter(|m| m.active()) else {
-        return ("mesh".into(), "mesh0 down".into(), None);
+        return (RouteClass::Mesh, "mesh0 down".into(), None, None);
     };
     let ip = address.parse::<Ipv4Addr>().ok();
     if dev != Some("mesh0") || missing_anchor(report, ip) {
-        return ("mesh".into(), "mesh0 unrouted".into(), None);
+        return (RouteClass::Mesh, "mesh0 unrouted".into(), None, None);
     }
     let peer = ip.and_then(|ip| rpc_route(report, ip));
-    let kind = match peer.map(|p| p.route) {
-        Some("mesh-direct") => "mesh-direct",
-        Some("mesh-relay") => "mesh-relay",
-        _ => "mesh",
-    };
+    let kind = peer.map_or(RouteClass::Mesh, RouteClass::from_mesh);
     let anchor = peer.filter(|p| Some(p.ipv4) != ip);
     let detail = if let Some(anchor) = anchor.filter(|p| !p.hostname.is_empty()) {
         format!("mesh0 via {}", anchor.hostname)
@@ -1115,13 +1170,13 @@ fn mesh_route(
         "mesh0 proxy".into()
     } else {
         match kind {
-            "mesh-direct" => "mesh0 p2p",
-            "mesh-relay" => "mesh0 relay",
+            RouteClass::MeshDirect => "mesh0 p2p",
+            RouteClass::MeshRelay => "mesh0 relay",
             _ => "mesh0",
         }
         .into()
     };
-    (kind.into(), detail, Some(address.into()))
+    (kind, detail, Some(address.into()), anchor.map(|p| p.hostname.clone()).filter(|id| !id.is_empty()))
 }
 
 fn overlay_kind(
@@ -1130,29 +1185,31 @@ fn overlay_kind(
     report: Option<&MeshStatusReport>,
     wg_ip: Option<&str>,
     managed: bool,
-) -> Option<&'static str> {
+) -> Option<RouteClass> {
     if managed || mesh::is_mesh_ip(ip) || dev == Some("mesh0")
         || report.is_some_and(|m| rpc_route(m, ip).is_some())
     {
-        Some("mesh")
+        Some(RouteClass::Mesh)
     } else if matches!(ip.octets(), [100, 64, 0, _])
         || wg_ip.and_then(|addr| addr.parse().ok()) == Some(ip)
     {
-        Some("wg")
+        Some(RouteClass::Wg)
     } else {
         None
     }
 }
 
 struct PeerRoutes<'a> {
+    spec: &'a NetworkSpec,
     mesh: Option<&'a MeshStatusReport>,
     device: fn(&str) -> Option<String>,
     aliases: BTreeMap<String, (Ipv4Addr, u16)>,
 }
 
 impl<'a> PeerRoutes<'a> {
-    fn new(mesh: Option<&'a MeshStatusReport>, device: fn(&str) -> Option<String>) -> Self {
+    fn new(spec: &'a NetworkSpec, mesh: Option<&'a MeshStatusReport>, device: fn(&str) -> Option<String>) -> Self {
         Self {
+            spec,
             mesh,
             device,
             aliases: BTreeMap::new(),
@@ -1169,6 +1226,7 @@ fn collect_peer_one(
     vpn_on: bool,
     mosh_sessions: &[MoshSession],
 ) -> Option<PeerStatus> {
+    let spec = routes.spec;
     let hub_name = wg_topo.map(|t| t.hub.as_str()).unwrap_or_default();
     let wg_ip = wg_topo
         .and_then(|t| t.peers.get(name))
@@ -1183,21 +1241,17 @@ fn collect_peer_one(
             hostname: ip.clone(),
             port: 22,
             proxy_jump: None,
-            route_kind: if wg_active {
-                "wg0".to_string()
-            } else {
-                "unknown".to_string()
-            },
+            route_class: RouteClass::Wg,
+            proxy_anchor: None,
             route_detail: if wg_active {
                 format!("wg0 ({ip})")
             } else {
                 "wg0 off".to_string()
             },
-            fallback_alias: None,
+            fallback_alias: RouteClass::Wg.fallback_alias(name, spec, hub_name),
             wg_address: Some(ip.clone()),
             mesh_address: None,
             probe_ip: wg_active.then_some(ip),
-            is_campus: true,
             rtt_ms: None,
             control_path: None,
             mux_state: MuxState::None,
@@ -1210,12 +1264,12 @@ fn collect_peer_one(
     let parsed_ip = cfg.hostname.parse::<Ipv4Addr>().ok();
     let mesh_report = routes.mesh;
     let mut mesh_address = None;
-    let (route_kind, route_detail, probe_ip, is_campus) = if let Some(jump) = &cfg.proxy_jump {
+    let (route_class, route_detail, probe_ip, proxy_anchor) = if let Some(jump) = &cfg.proxy_jump {
         (
-            "ssh-tunnel".to_string(),
+            RouteClass::SshTunnel,
             format!("via {jump} (:{})", cfg.port),
             None,
-            true,
+            None,
         )
     } else if let Some(ip) = parsed_ip {
         let dev = (routes.device)(&cfg.hostname);
@@ -1224,11 +1278,10 @@ fn collect_peer_one(
                 Path::new(path).file_name().is_some_and(|s| s.as_encoded_bytes().starts_with(b"cm-mesh-"))
             });
         let overlay = overlay_kind(ip, dev.as_deref(), mesh_report, wg_ip.as_deref(), managed);
-        if overlay == Some("mesh") {
+        if overlay == Some(RouteClass::Mesh) {
             mesh_address = Some(cfg.hostname.clone());
-            let (kind, detail, probe) = mesh_route(&cfg.hostname, mesh_report, dev.as_deref());
-            (kind, detail, probe, true)
-        } else if overlay == Some("wg") {
+            mesh_route(&cfg.hostname, mesh_report, dev.as_deref())
+        } else if overlay == Some(RouteClass::Wg) {
             let detail = if wg_active {
                 if name == hub_name {
                     "wg0 hub".to_string()
@@ -1239,37 +1292,31 @@ fn collect_peer_one(
                 "wg0 down".to_string()
             };
             (
-                "wg0".to_string(),
+                RouteClass::Wg,
                 detail,
                 wg_active.then(|| cfg.hostname.clone()),
-                true,
+                None,
             )
         } else {
             let campus = is_private_or_mesh_ipv4(ip);
             let (kind, detail) = match dev.as_deref() {
                 Some(d) if d.starts_with("vpn") || d.starts_with("tun") => {
-                    ("vpn0".to_string(), format!("{d} tunnel"))
+                    (RouteClass::CampusVpn, format!("{d} tunnel"))
                 }
-                Some(d) if d.starts_with("wg") => ("wg0".to_string(), format!("{d} mesh")),
-                Some(d) if campus => ("campus-lan".to_string(), format!("campus LAN ({d})")),
-                Some(d) => ("wan".to_string(), format!("WAN ({d})")),
-                None if campus && vpn_on => ("vpn0".to_string(), "vpn0".to_string()),
-                None if campus => ("campus-lan".to_string(), "campus".to_string()),
-                None => ("wan".to_string(), "WAN".to_string()),
+                Some(d) if d.starts_with("wg") => (RouteClass::Wg, format!("{d} mesh")),
+                Some(d) if campus => (RouteClass::CampusLan, format!("campus LAN ({d})")),
+                Some(d) => (RouteClass::WanDirect, format!("WAN ({d})")),
+                None if campus && vpn_on => (RouteClass::CampusVpn, "vpn0".to_string()),
+                None if campus => (RouteClass::CampusLan, "campus".to_string()),
+                None => (RouteClass::WanDirect, "WAN".to_string()),
             };
-            (kind, detail, Some(cfg.hostname.clone()), campus)
+            (kind, detail, Some(cfg.hostname.clone()), None)
         }
     } else {
-        ("unknown".to_string(), cfg.hostname.clone(), None, false)
+        (RouteClass::Unrouted, cfg.hostname.clone(), None, None)
     };
 
-    let fallback_alias =
-        if mesh_address.is_none() && !hub_name.is_empty() && name != hub_name && is_campus {
-            let fb = format!("{name}-{hub_name}");
-            resolve_ssh_config(&fb).map(|_| fb)
-        } else {
-            None
-        };
+    let fallback_alias = route_class.fallback_alias(name, spec, hub_name);
 
     let mux_state = cfg
         .control_path
@@ -1283,13 +1330,13 @@ fn collect_peer_one(
         hostname: cfg.hostname,
         port: cfg.port,
         proxy_jump: cfg.proxy_jump,
-        route_kind,
+        route_class,
         route_detail,
         fallback_alias,
         wg_address: wg_ip,
         mesh_address,
         probe_ip,
-        is_campus,
+        proxy_anchor,
         rtt_ms: None,
         control_path: cfg.control_path,
         mux_state,
@@ -1490,7 +1537,7 @@ fn collect_report_with_inputs(inputs: &NetworkInputs, live_probe: bool) -> Netwo
             collect_peers(
                 peer_candidates,
                 topo_ref,
-                PeerRoutes::new(mesh_ref, ip_route_dev),
+                PeerRoutes::new(&inputs.network_spec, mesh_ref, ip_route_dev),
                 wg_ref,
                 vpn_ref,
                 mosh_ref,
@@ -1530,6 +1577,7 @@ fn collect_report_with_inputs(inputs: &NetworkInputs, live_probe: bool) -> Netwo
         tunnel,
         alma,
         peers,
+        network_spec: inputs.network_spec.clone(),
         peer_candidates: inputs.peer_candidates.clone(),
     }
 }
@@ -1561,13 +1609,6 @@ fn collect_tunnel_bootstrap(configured_tunnels: &[String]) -> Option<TunnelStatu
         template_present,
         entries,
     })
-}
-
-fn peer_is_campus(data: &ChezmoiData, name: &str) -> bool {
-    data.hosts
-        .get(name)
-        .and_then(|m| m.network_tier.as_deref())
-        != Some("edge")
 }
 
 /// Zero-subprocess bootstrap network report for instant TUI first paint (<2 ms).
@@ -1606,25 +1647,20 @@ pub fn collect_bootstrap_report(data: Option<&ChezmoiData>) -> NetworkReport {
         if !ssh_present && wg_ip.is_none() {
             continue;
         }
-        let is_campus = mesh_address.is_some() || peer_is_campus(d, name);
-        let (route_kind, route_detail) = if let Some(address) = &mesh_address {
-            let (kind, detail, _) = mesh_route(address, mesh.as_ref(), None);
+        let (route_class, route_detail) = if let Some(address) = &mesh_address {
+            let (kind, detail, _, _) = mesh_route(address, mesh.as_ref(), None);
             (kind, detail)
         } else if wg_ip.is_some() && name != hub_name {
             (
-                "wg0".to_string(),
+                RouteClass::Wg,
                 if wg_active {
                     format!("wg0 via {hub_name}")
                 } else {
                     "wg0 down".to_string()
                 },
             )
-        } else if !is_campus {
-            ("wan".to_string(), "WAN".to_string())
-        } else if vpn_on {
-            ("vpn0".to_string(), "vpn0".to_string())
         } else {
-            ("campus-lan".to_string(), "campus".to_string())
+            (RouteClass::Unrouted, "checking".into())
         };
         peers.push(PeerStatus {
             name: name.clone(),
@@ -1635,13 +1671,13 @@ pub fn collect_bootstrap_report(data: Option<&ChezmoiData>) -> NetworkReport {
                 .unwrap_or_default(),
             port: alias.map_or(22, |(_, port)| *port),
             proxy_jump: None,
-            route_kind,
+            route_class,
             route_detail,
-            fallback_alias: None,
+            fallback_alias: route_class.fallback_alias(name, &d.network, ""),
             wg_address: wg_ip,
             mesh_address,
             probe_ip: None,
-            is_campus,
+            proxy_anchor: None,
             rtt_ms: None,
             control_path: None,
             mux_state: MuxState::None,
@@ -1664,6 +1700,7 @@ pub fn collect_bootstrap_report(data: Option<&ChezmoiData>) -> NetworkReport {
         tunnel,
         alma,
         peers,
+        network_spec: inputs.network_spec,
         peer_candidates: inputs.peer_candidates,
     }
 }
@@ -1735,7 +1772,7 @@ pub(crate) fn run_probe_cycle_with_mesh(
             return collect_peers(
                 &names,
                 report.wg_topology.as_ref(),
-                PeerRoutes::new(Some(current), device),
+                PeerRoutes::new(&report.network_spec, Some(current), device),
                 report.wg.as_ref(),
                 report.vpn.as_ref(),
                 &mosh_sessions,
@@ -1772,7 +1809,7 @@ pub(crate) fn run_probe_cycle_with_mesh(
     if let Some(m) = &mesh {
         rtts.insert(
             MESH_RELAY_KEY.into(),
-            m.relays.first().and_then(|r| r.rtt_ms),
+            mesh_rtt_ms(m),
         );
     }
     let mut mux_states = BTreeMap::new();
@@ -1865,7 +1902,7 @@ pub fn resolve_tunnel_targets(explicit: Option<&str>) -> Vec<String> {
         return vec![t.to_string()];
     }
     let (_, data) = deployed_context(&home_dir());
-    data.active_target().ok().map(|m| m.tunnels).unwrap_or_default()
+    data.network.tunnels_for(&data.host).to_vec()
 }
 
 pub fn set_tunnel_targets(targets: &[String], enable: bool) -> Result<bool> {
@@ -1938,23 +1975,26 @@ mod tests {
                 port: 22,
                 ..Default::default()
             };
-            let routes = PeerRoutes::new(Some(report), |ip| {
+            let spec = NetworkSpec::default();
+            let routes = PeerRoutes::new(&spec, Some(report), |ip| {
                 (ip != "100.64.0.2").then(|| "mesh0".into())
             });
             collect_peer_one("remote", None, &routes, false, Some(cfg), false, &[]).unwrap()
         };
         let wg = peer("100.64.0.2", &status);
-        assert_eq!(wg.route_kind, "wg0");
+        assert_eq!(wg.route_class, RouteClass::Wg);
         assert_eq!(wg.route_detail, "wg0 down");
         assert!(wg.campus_paused("off-campus"));
 
         let direct = peer("100.64.10.2", &status);
-        assert_eq!(direct.route_kind, "mesh-direct");
+        assert_eq!(direct.route_class, RouteClass::MeshDirect);
         assert_eq!(direct.route_detail, "mesh0 p2p");
         assert_eq!(direct.probe_target("off-campus", Some(&status)).unwrap().tcp_port, Some(22));
         let mut shared = peer("100.64.11.1", &status);
-        assert!(shared.is_campus && !shared.campus_paused("off-campus"));
-        assert_eq!(shared.route_kind, "mesh-direct");
+        assert!(!shared.campus_paused("off-campus"));
+        assert_eq!(shared.route_class, RouteClass::MeshDirect);
+        assert_eq!(shared.proxy_anchor.as_deref(), Some("anchor"));
+        assert_eq!(shared.fallback_alias.as_deref(), Some("remote-campus"));
         assert_eq!(shared.route_detail, "mesh0 via anchor");
         let target = shared.probe_target("off-campus", Some(&status)).unwrap();
         assert_eq!(target.ip, "100.64.11.1");
@@ -1976,13 +2016,13 @@ mod tests {
 
         status.peers[0].route = "mesh-relay";
         shared.refresh_mesh_route(&status, Some("mesh0"));
-        assert_eq!(shared.route_kind, "mesh-relay");
+        assert_eq!(shared.route_class, RouteClass::MeshRelay);
         assert_eq!(shared.route_detail, "mesh0 via anchor");
         assert_eq!(peer("100.64.10.2", &status).route_detail, "mesh0 relay");
         let ip = "192.0.2.5".parse().unwrap();
-        assert_eq!(overlay_kind(ip, None, Some(&status), None, false), Some("mesh"));
+        assert_eq!(overlay_kind(ip, None, Some(&status), None, false), Some(RouteClass::Mesh));
         assert_eq!(overlay_kind(ip, Some("mesh1"), None, None, false), None);
-        assert_eq!(overlay_kind(ip, Some("mesh0"), None, None, false), Some("mesh"));
+        assert_eq!(overlay_kind(ip, Some("mesh0"), None, None, false), Some(RouteClass::Mesh));
         let custom = "203.0.113.2";
         status.rpc_partial = true;
         let mut unknown = peer(custom, &status);
@@ -1994,17 +2034,46 @@ mod tests {
         assert!(unknown.probe_target("off-campus", Some(&status)).is_none());
 
         status.peers[0].ipv4 = custom.parse().unwrap();
-        for addr in [custom, "100.64.10.2"] {
-            let direct = peer(addr, &status);
-            assert_eq!(direct.probe_target("off-campus", Some(&status)).unwrap().tcp_port, Some(22));
-        }
+        let direct = peer(custom, &status);
+        assert_eq!(direct.probe_target("off-campus", Some(&status)).unwrap().tcp_port, Some(22));
+        assert!(peer("100.64.10.2", &status).probe_ip.is_none());
         status.interface = false;
         for addr in ["100.64.10.2", "100.64.11.1"] {
             let down = peer(addr, &status);
             assert_eq!(down.route_detail, "mesh0 down");
-            assert_eq!(down.route_kind, "mesh");
+            assert_eq!(down.route_class, RouteClass::Mesh);
             assert!(down.probe_target("off-campus", Some(&status)).is_none());
         }
+    }
+
+    #[test]
+    fn mapped_address_in_default_peer_subnet_never_allows_tcp() {
+        let address = "100.64.10.7";
+        let mut report = MeshStatusReport {
+            state: "active".into(),
+            interface: true,
+            peers: vec![mesh::MeshPeerInfo {
+                hostname: "anchor".into(),
+                ipv4: "192.0.2.2".parse().unwrap(),
+                route: "mesh-direct",
+                rtt_ms: None,
+                proxy_cidrs: vec![format!("{address}/32")],
+            }],
+            ..Default::default()
+        };
+        let cfg = SshHostConfig { hostname: address.into(), port: 22, ..Default::default() };
+        let spec = NetworkSpec::default();
+        let routes = PeerRoutes::new(&spec, Some(&report), |_| Some("mesh0".into()));
+        let mut peer = collect_peer_one("shared", None, &routes, false, Some(cfg), false, &[]).unwrap();
+        assert_eq!(peer.proxy_anchor.as_deref(), Some("anchor"));
+        for partial in [true, false] {
+            report.rpc_partial = partial;
+            assert_eq!(peer.probe_target("off-campus", Some(&report)).unwrap().tcp_port, None);
+        }
+        report.peers.clear();
+        peer.invalidate_mesh_route(&report);
+        assert_eq!(peer.route_detail, "mesh0 unrouted");
+        assert!(peer.probe_ip.is_none());
     }
 
     #[test]
@@ -2024,21 +2093,21 @@ mod tests {
         let jump = collect_peer_one(
             "remote",
             None,
-            &PeerRoutes::new(Some(&m), |_| panic!("jump")),
+            &PeerRoutes::new(&NetworkSpec::default(), Some(&m), |_| panic!("jump")),
             false,
             Some(cfg),
             false,
             &[],
         )
         .unwrap();
-        assert_eq!(jump.route_kind, "ssh-tunnel");
+        assert_eq!(jump.route_class, RouteClass::SshTunnel);
         assert!(jump.mesh_address.is_none() && jump.probe_ip.is_none());
         assert!(jump.probe_target("campus-lan", Some(&m)).is_none());
 
         let mut peer = jump;
         peer.proxy_jump = None;
         peer.mesh_address = Some(address.into());
-        peer.route_kind = "mesh".into();
+        peer.route_class = RouteClass::Mesh;
         for (state, dev, detail, probeable) in [
             ("checking", "mesh0", "mesh0 checking", false),
             ("inactive", "mesh0", "mesh0 down", false),
@@ -2053,9 +2122,9 @@ mod tests {
                 peer.probe_target("off-campus", Some(&m)).is_some(),
                 probeable
             );
-            assert_eq!(serde_json::to_value(&peer).unwrap()["route_kind"], "mesh");
+            assert_eq!(serde_json::to_value(&peer).unwrap()["route_class"], "mesh");
             assert_eq!(
-                semantic_route_label(&NetworkReport::default(), &peer.route_kind),
+                semantic_route_label(&NetworkReport::default(), peer.route_class),
                 "mesh"
             );
         }
@@ -2085,17 +2154,18 @@ mod tests {
             peer.refresh_mesh_route(&m, Some("mesh0"));
             assert_eq!(peer.route_detail, "mesh0 via relay-anchor");
             assert_eq!(
-                semantic_route_label(&NetworkReport::default(), &peer.route_kind),
+                semantic_route_label(&NetworkReport::default(), peer.route_class),
                 label
             );
-            assert_eq!(serde_json::to_value(&peer).unwrap()["route_kind"], route);
+            assert_eq!(serde_json::to_value(&peer).unwrap()["route_class"], route);
             assert_eq!(peer.probe_target("off-campus", Some(&m)).unwrap().tcp_port, None);
         }
     }
 
     #[test]
     fn deselected_mesh_aliases_never_fall_back_to_lan() {
-        let routes = PeerRoutes::new(None, |_| Some("eth0".into()));
+        let spec = NetworkSpec::default();
+        let routes = PeerRoutes::new(&spec, None, |_| Some("eth0".into()));
         for address in ["100.64.10.2", "100.64.11.1", "192.168.1.2"] {
             let cfg = SshHostConfig {
                 hostname: address.into(),
@@ -2131,7 +2201,8 @@ mod tests {
             port: socket.local_addr().unwrap().port(),
             ..Default::default()
         };
-        let routes = PeerRoutes::new(Some(&status), |_| Some("lo".into()));
+        let spec = NetworkSpec::default();
+        let routes = PeerRoutes::new(&spec, Some(&status), |_| Some("lo".into()));
         let mut peer =
             collect_peer_one("shared", None, &routes, false, Some(cfg), false, &[]).unwrap();
         assert_eq!(peer.route_detail, "mesh0 unrouted");
@@ -2196,13 +2267,14 @@ mod tests {
     fn peer_and_provider_order_uses_machine_capabilities() {
         let data: ChezmoiData = serde_json::from_value(serde_json::json!({
             "host": "dev",
+            "network": {"order": ["node", "box"]},
             "profiles": {
                 "skip": {"bundles": ["core"]}
             },
             "hosts": {
                 "dev": {"bundles": ["core", "alma"], "trust": "personal", "manageSystem": true},
-                "box": {"bundles": ["core", "alma"], "trust": "personal", "manageSystem": true, "almaAlwaysOn": true, "networkOrder": 2},
-                "node": {"bundles": ["core"], "networkOrder": 1}
+                "box": {"bundles": ["core", "alma"], "trust": "personal", "manageSystem": true, "almaAlwaysOn": true},
+                "node": {"bundles": ["core"]}
             }
         })).unwrap();
         let inputs = inputs_from_data(&data);
@@ -2297,12 +2369,12 @@ Inter-|   Receive                                                |  Transmit
         assert_eq!(spark[2], ('×', SparkSampleKind::Loss));
 
         // Trans-oceanic WAN peers (e.g. US server) treat 350ms as normal Ok and only warn >= 600ms.
-        assert_eq!(warn_rtt_threshold_ms(true), CAMPUS_WARN_RTT_MS);
-        assert_eq!(warn_rtt_threshold_ms(false), WAN_WARN_RTT_MS);
+        assert_eq!(warn_rtt_threshold_ms(RouteClass::CampusLan), CAMPUS_WARN_RTT_MS);
+        assert_eq!(warn_rtt_threshold_ms(RouteClass::WanDirect), WAN_WARN_RTT_MS);
         let mut wan_series = LatencySeries::default();
         wan_series.push(Some(350.0));
         wan_series.push(Some(650.0));
-        let wan_spark = wan_series.sparkline(10, warn_rtt_threshold_ms(false));
+        let wan_spark = wan_series.sparkline(10, warn_rtt_threshold_ms(RouteClass::WanDirect));
         assert_eq!(wan_spark[0].1, SparkSampleKind::Ok);
         assert_eq!(wan_spark[1].1, SparkSampleKind::Warn);
 
@@ -2400,32 +2472,33 @@ Inter-|   Receive                                                |  Transmit
     }
 
     #[test]
-    fn bootstrap_peer_campus_follows_network_tier() {
-        use crate::model::HostSpec;
-        let mut hosts = BTreeMap::new();
-        hosts.insert(
-            "gateway".to_string(),
-            HostSpec {
-                network_tier: Some("edge".to_string()),
-                ..Default::default()
-            },
-        );
-        hosts.insert(
-            "compute".to_string(),
-            HostSpec {
-                network_tier: Some("cluster".to_string()),
-                ..Default::default()
-            },
-        );
-        hosts.insert("plain".to_string(), HostSpec { bundles: Some(vec![]), ..Default::default() });
-        let data = ChezmoiData {
-            host: "compute".to_string(),
-            hosts,
+    fn mesh_latency_prefers_peers_then_the_fastest_relay() {
+        let mut mesh = MeshStatusReport {
+            state: "active".into(),
+            interface: true,
+            relays: [24., 7.].map(|ms| mesh::MeshRelayInfo { name: String::new(), rtt_ms: Some(ms) }).into(),
             ..Default::default()
         };
-        assert!(!peer_is_campus(&data, "gateway"));
-        assert!(peer_is_campus(&data, "compute"));
-        assert!(peer_is_campus(&data, "plain"));
-        assert!(peer_is_campus(&data, "unknown"));
+        assert_eq!(mesh_rtt_ms(&mesh), Some(7.));
+        mesh.peers = [28., 11.].map(|ms| mesh::MeshPeerInfo {
+            hostname: String::new(), ipv4: Ipv4Addr::LOCALHOST, route: "mesh-direct",
+            rtt_ms: Some(ms), proxy_cidrs: vec![],
+        }).into();
+        assert_eq!(mesh_rtt_ms(&mesh), Some(11.));
+        mesh.interface = false;
+        assert_eq!(mesh_rtt_ms(&mesh), None);
+    }
+
+    #[test]
+    fn fallback_follows_transport_and_declared_reverse_tunnel() {
+        let spec = NetworkSpec {
+            tunnels: BTreeMap::from([("box".into(), vec!["jump".into()])]),
+            ..Default::default()
+        };
+        for class in [RouteClass::MeshDirect, RouteClass::MeshRelay, RouteClass::Mesh] {
+            assert_eq!(class.fallback_alias("box", &spec, "hub").as_deref(), Some("box-campus"));
+        }
+        assert_eq!(RouteClass::Wg.fallback_alias("box", &spec, "hub").as_deref(), Some("box-jump"));
+        assert!(RouteClass::SshTunnel.fallback_alias("box", &spec, "hub").is_none());
     }
 }

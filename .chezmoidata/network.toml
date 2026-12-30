@@ -1,0 +1,5 @@
+# Private data/network.toml owns fleet relationships. Use symbolic host IDs:
+# [network] order; [network.mesh] relays; [network.mesh.proxies] anchor = [targets];
+# [network.tunnels] and [network.herdr.required] initiator = [peers].
+# [vpns.<id>] name, provider, portal, campus_ssh_host, optional campus_probe_endpoint,
+# and clients = [host IDs]. Leave empty for public profiles.

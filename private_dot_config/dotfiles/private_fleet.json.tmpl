@@ -23,6 +23,7 @@
     "profile" (ternary "" $h.profile (eq $h.kind "host"))
     "profiles" $profilesOut
     "hosts" (get . "hosts" | default dict)
+    "network" (get . "network" | default dict)
     "vpns" (get . "vpns" | default dict)
     "wireguard" (get . "wireguard" | default dict)
     | toJson }}

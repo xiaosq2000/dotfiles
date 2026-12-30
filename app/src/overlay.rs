@@ -275,9 +275,9 @@ fn edit_path_in(
     data: Option<&ChezmoiData>,
 ) -> Result<PathBuf> {
     if let Some(data) = data {
-        if rel == ".chezmoidata/vpns.toml" {
+        if rel == ".chezmoidata/network.toml" {
             secure_dir(&root.join("data"))?;
-            return resolve(root, "data/vpns.toml");
+            return resolve(root, "data/network.toml");
         }
         if let Some((bundle, rest)) = rel.strip_prefix("system/").and_then(|s| s.split_once('/')) {
             return system_edit_path(public, root, data, bundle, rest);
@@ -376,8 +376,8 @@ impl Prepared {
             "manage_system": spec.manage_system,
             "wg": spec.wg,
             "alma": spec.alma(),
-            "tunnels": spec.tunnels,
-            "vpns": spec.vpns
+            "tunnels": data.network.tunnels_for(&data.host),
+            "vpns": data.vpns_for(&data.host)
         });
         let new_shared = tier == Tier::Shared && !targets.is_empty() && !repo().join("shared").try_exists()?;
         let mut child = Command::new(ValidatedRuntime::resolve()?.helper("dotfiles-reconcile"))
@@ -545,7 +545,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("dotfiles-vpn-edit-{}", std::process::id()));
         let public = base.join("public");
         fs::create_dir_all(public.join(".chezmoidata")).unwrap();
-        let rel = ".chezmoidata/vpns.toml";
+        let rel = ".chezmoidata/network.toml";
         fs::write(base.join("outside"), "").unwrap();
         std::os::unix::fs::symlink(base.join("outside"), public.join(rel)).unwrap();
         assert!(edit_path_in(&public, rel, &base, None).is_err());

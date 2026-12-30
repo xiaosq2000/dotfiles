@@ -129,7 +129,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         assert context["profiles"] == profiles and context["hosts"] == {}
         assert context["themes"] == themes and "vpns" not in context and "wireguard" not in context
         fleet = json.loads(entries[".config/dotfiles/fleet.json"]["contents"])
-        assert set(fleet) == {"schema_version", "generation", "host", "profile", "profiles", "hosts", "vpns", "wireguard"}
+        assert set(fleet) == {"schema_version", "generation", "host", "profile", "profiles", "hosts", "network", "vpns", "wireguard"}
         assert fleet["schema_version"] == 2 and fleet["generation"] == context["generation"]
         assert fleet["profile"] == prof and fleet["host"] == ""
         assert fleet["profiles"] == profiles and fleet["hosts"] == {} and not fleet["vpns"]
@@ -149,7 +149,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         assert not rec_cfg["mesh"] and "easytier" not in rec_cfg["selection"]["downloads"]
         assert not rec_cfg["alma_always_on"] and not fleet["wireguard"]
         assert not entries.get(".config/dotfiles/mosh-pixi-hosts", {}).get("contents", "").strip()
-        assert rec_cfg["digests"]["vpns_config"] == hashlib.sha256((ROOT / ".chezmoidata/vpns.toml").read_bytes()).hexdigest()
+        assert rec_cfg["digests"]["vpns_config"] == ""
         assert rec_cfg["schema_version"] == 3 and not rec_cfg["overlay_attached"]
         assert rec_cfg["trust"] == "public" and rec_cfg["kind"] == "profile"
         assert rec_cfg["target"] == prof and "sudo" not in rec_cfg
@@ -337,8 +337,34 @@ editor = "other"
 [local.pixi]
 cacheDir = "/other"
 """)
-    vpn = private / "vpns.toml"
-    vpn.write_bytes(b"# Raw bytes matter\r\n[vpns.example]\r\nname = 'Demo'  \r\n")
+    (private / "hosts.toml").write_text("""
+[hosts.anchor]
+profile = "minimal"
+trust = "personal"
+manageSystem = true
+extra_bundles = ["mesh"]
+[hosts.relay]
+profile = "minimal"
+trust = "public"
+[hosts.demo-box]
+herdrServer = false
+""")
+    vpn = private / "network.toml"
+    vpn.write_text("""
+[network.mesh]
+relays = ["relay"]
+[network.mesh.proxies]
+anchor = ["demo-box"]
+[network.tunnels]
+demo-box = ["relay"]
+[vpns.example]
+name = "Demo"
+provider = "ivanti-nc"
+portal = "https://vpn.example.edu"
+campus_ssh_host = "demo-box"
+campus_probe_endpoint = "192.0.2.1:22"
+clients = ["demo-box"]
+""")
     config.unlink()
     subprocess.run(command + ["init", "--promptString", "host=demo-box", "--promptDefaults"], env=environment, check=True)
     cfg = tomllib.loads(config.read_text())
@@ -365,9 +391,45 @@ cacheDir = "/other"
     assert rec["bundles"] == profiles["minimal"]["bundles"]
     masked = json.loads(render("private_dot_config/dotfiles/policy.json.tmpl"))["secrets"]["masked_files"]
     assert masked.count(".config/chezmoi/other.key") == masked.count(".config/custom/personal.key") == 1
-    assert rec["digests"]["vpns_config"] == hashlib.sha256(vpn.read_bytes()).hexdigest()
+    context = json.loads(render("private_dot_config/dotfiles/context.json.tmpl"))
+    assert context["hosts"]["demo-box"]["herdrServer"] is False
+    assert not {"network", "vpns", "wireguard"}.intersection(context)
+    assert rec["vpns"] == ["example"] and rec["tunnels"] == ["relay"]
+    canonical = json.dumps(merged["vpns"], sort_keys=True, separators=(",", ":")).encode()
+    assert rec["digests"]["vpns_config"] == "json:" + hashlib.sha256(canonical).hexdigest()
+    for key in ("networkTier", "networkOrder", "vpns", "tunnels", "herdrMachines"):
+        bad = private / "legacy.toml"
+        bad.write_text(f"hosts.relay.{key} = []")
+        result = subprocess.run(command + ["init", "--promptDefaults"], env=environment, capture_output=True, text=True)
+        assert result.returncode and "data/network.toml" in result.stderr, result
+        bad.unlink()
+    for file, entry, error in (
+        ("vpns.toml", "", "private overlay data/vpns.toml is retired"),
+        ("zz-bad.toml", 'network.order = ["192.0.2.1"]', "network.order"),
+        ("zz-bad.toml", 'network.order = ["relay", "relay"]', "network.order: duplicate host ID"),
+        ("zz-bad.toml", 'network.mesh.relays = ["relay", "relay"]', "network.mesh.relays: duplicate host ID"),
+        ("zz-bad.toml", 'network.mesh.proxies.anchor = ["relay", "relay"]', "network.mesh.proxies.anchor: duplicate host ID"),
+        ("zz-bad.toml", 'network.tunnels.anchor = ["relay", "relay"]', "network.tunnels.anchor: duplicate host ID"),
+        ("zz-bad.toml", 'network.herdr.required.anchor = ["relay", "relay"]', "network.herdr.required.anchor: duplicate host ID"),
+        ("zz-bad.toml", 'vpns.example.clients = ["anchor", "anchor"]', "vpns.example.clients: duplicate host ID"),
+        ("zz-bad.toml", 'network.herdr.required.anchor = ["relay:22"]', "network.herdr.required"),
+        ("zz-bad.toml", 'network.tunnels.anchor = "relay"', "network.tunnels"),
+        ("zz-bad.toml", 'network.mesh.proxies.relay = ["demo-box"]', "anchor must select mesh"),
+        ("zz-bad.toml", 'network.mesh.proxies.anchor = ["anchor"]', "must not select mesh"),
+        ("zz-bad.toml", 'network.mesh.relays = ["anchor"]', "public trust"),
+        ("zz-bad.toml", 'network.mesh.relays = ["unknown"]', "symbolic host ID"),
+        ("zz-bad.toml", 'vpns.bad.name = "missing"', "vpns.bad"),
+    ):
+        bad = private / file
+        bad.write_text(entry)
+        result = subprocess.run(command + ["init", "--promptDefaults"], env=environment, capture_output=True, text=True)
+        assert result.returncode and error in result.stderr, result
+        bad.unlink()
     vpn.rename(private / "offline")
+    environment["DOTFILES_OVERLAY_OFFLINE"] = "1"
     frozen = json.loads(render("private_dot_config/dotfiles/reconcile.json.tmpl"))
+    del environment["DOTFILES_OVERLAY_OFFLINE"]
+    assert frozen["vpns"] == rec["vpns"] and frozen["tunnels"] == rec["tunnels"]
     assert frozen["digests"]["vpns_config"] == rec["digests"]["vpns_config"]
     assert "uv" in rec["selection"]["mise"] and "herdr" in rec["selection"]["mise"]
     assert rec["pixi"] == {"cacheDir": "", "detachedEnvironments": "/envs", "repodataDir": "/index"}
