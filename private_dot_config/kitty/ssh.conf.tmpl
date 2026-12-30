@@ -3,7 +3,7 @@
 {{- range $name, $h := (get . "hosts" | default dict) }}
 {{- if get $h "moshPixi" }}
 
-hostname {{ $name }}
+hostname {{ $name }} {{ $name }}-mesh {{ $name }}-campus
 login_shell $HOME/.pixi/bin/zsh
 env SHELL=$HOME/.pixi/bin/zsh
 {{- end }}

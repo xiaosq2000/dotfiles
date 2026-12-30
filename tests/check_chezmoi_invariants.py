@@ -240,7 +240,9 @@ def main() -> int:
             env=env, text=True,
         )
         assert [line for line in ssh.splitlines() if line.startswith("hostname ")] == [
-            "hostname alpha", "hostname lab-node", "hostname zulu",
+            "hostname alpha alpha-mesh alpha-campus",
+            "hostname lab-node lab-node-mesh lab-node-campus",
+            "hostname zulu zulu-mesh zulu-campus",
         ]
         assert ssh.count("login_shell $HOME/.pixi/bin/zsh") == ssh.count("env SHELL=$HOME/.pixi/bin/zsh") == 3
 

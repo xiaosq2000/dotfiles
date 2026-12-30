@@ -13,6 +13,7 @@ mod network;
 mod overlay;
 mod process;
 mod provider_exec;
+mod ssh_config;
 mod theme;
 mod tui;
 mod ui;
