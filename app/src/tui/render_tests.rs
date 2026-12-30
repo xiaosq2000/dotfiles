@@ -11,6 +11,92 @@ fn buffer_row(buf: &ratatui::buffer::Buffer, y: u16, w: u16) -> String {
 }
 
 #[test]
+fn easytier_card_and_both_topologies_mask_addresses_and_relay() {
+    use crate::tui::{
+        adapters::{PeerVisualState, classify_peer_visual},
+        app::{App, Tab, TopologyView},
+        cards::{ActionKey, State},
+        tests::easytier_fixture,
+        ui,
+    };
+    use ratatui::{Terminal, backend::TestBackend};
+
+    let mut app = App::new(easytier_fixture());
+    app.set_tab(Tab::Network);
+    app.network_idx = app
+        .connection_cards
+        .iter()
+        .position(|c| c.id == "mesh")
+        .unwrap();
+    let card = app.selected_card().unwrap();
+    assert_eq!(card.title, "EasyTier Mesh");
+    assert!(matches!(card.state, State::On));
+    assert_eq!(
+        card.actions.iter().map(|a| a.key).collect::<Vec<_>>(),
+        [ActionKey::Toggle, ActionKey::Restart]
+    );
+    assert_eq!(card.latency_key.as_deref(), Some("mesh-relay"));
+    let raw = serde_json::to_string(card.presentation(false)).unwrap();
+    let masked = serde_json::to_string(card.masked.as_ref().unwrap()).unwrap();
+    let sensitive = ["100.64.10.", "100.64.11.", "relay.example"];
+    for token in sensitive {
+        assert!(raw.contains(token) && !masked.contains(token), "{token}");
+    }
+    let cluster = &app.snapshot.network.peers[1];
+    assert!(matches!(
+        classify_peer_visual(&app, cluster).0,
+        PeerVisualState::Live
+    ));
+    let (w, h) = (160, 50);
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    let mut render = |app: &mut App| {
+        terminal.draw(|f| ui::render(f, app)).unwrap();
+        (0..h)
+            .map(|y| buffer_row(terminal.backend().buffer(), y, w))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let screen = render(&mut app);
+    for label in [
+        "EasyTier Mesh",
+        "Mesh Relay RTT",
+        "100.64.11.1/32",
+        "relay.example",
+    ] {
+        assert!(screen.contains(label), "{screen}");
+    }
+    // Mask immediately, before a background refresh rebuilds the topology.
+    app.mask_ips = true;
+    for view in [TopologyView::Layered, TopologyView::Local] {
+        app.topology_view = view;
+        for i in 0..app.network_items.len() {
+            app.network_idx = i;
+            let screen = render(&mut app);
+            assert!(!sensitive.iter().any(|s| screen.contains(s)), "{screen}");
+            assert!(!screen.chars().any(is_pua) && !screen.contains('\u{2605}'));
+        }
+    }
+    app.snapshot.network.mesh.as_mut().unwrap().rpc_partial = true;
+    app.refresh_connections();
+    assert!(
+        app.connection_cards
+            .iter()
+            .any(|c| c.id == "mesh" && matches!(c.state, State::Warn))
+    );
+    app.snapshot.network.mesh.as_mut().unwrap().state = "inactive".into();
+    app.refresh_connections();
+    assert!(
+        app.connection_cards
+            .iter()
+            .any(|c| c.id == "mesh" && matches!(c.state, State::Muted))
+    );
+    assert!(matches!(
+        classify_peer_visual(&app, &app.snapshot.network.peers[1]).0,
+        PeerVisualState::Unrouted
+    ));
+}
+
+#[test]
 fn hex_parser_works() {
     assert_eq!(parse_hex("#eb6f92"), Some(Color::Rgb(0xeb, 0x6f, 0x92)));
     assert_eq!(parse_hex("#191724"), Some(Color::Rgb(0x19, 0x17, 0x24)));

@@ -410,6 +410,9 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
         KeyCode::Char('K') | KeyCode::PageUp => app.scroll_inspector_up(3),
         KeyCode::Char('m') => {
             app.mask_ips = !app.mask_ips;
+            if app.snapshot.network.mesh.is_some() {
+                app.refresh_connections();
+            }
             app.status_msg = Some(if app.mask_ips {
                 "Privacy mask: ON (IPs & skill docs hidden)".to_string()
             } else {
@@ -674,6 +677,7 @@ mod tests {
             vpn_service_state: Some("inactive".to_string()),
             vpn_address: None,
             wg_active: None,
+            mesh: None,
             alma: None,
         });
 
@@ -785,6 +789,7 @@ mod tests {
                 route_detail: "wg0 via mesh-hub".to_string(),
                 fallback_alias: Some("host-a-mesh-hub".to_string()),
                 wg_address: Some("100.64.0.2".to_string()),
+                mesh_address: None,
                 probe_ip: Some("100.64.0.2".to_string()),
                 is_campus: true,
                 rtt_ms: Some(5.2),
@@ -802,6 +807,7 @@ mod tests {
                 route_detail: "vpn0".to_string(),
                 fallback_alias: None,
                 wg_address: Some("100.64.0.1".to_string()),
+                mesh_address: None,
                 probe_ip: Some("10.0.0.1".to_string()),
                 is_campus: true,
                 rtt_ms: Some(3.1),
@@ -812,6 +818,66 @@ mod tests {
         ];
         snap
     }
+    pub(super) fn easytier_fixture() -> crate::model::FullSnapshot {
+        use crate::mesh::{
+            MeshIntent, MeshLocalInfo, MeshPeerInfo, MeshRelayInfo, MeshStatusReport,
+        };
+        let mut snap = mesh_fixture();
+        snap.data = Some(serde_json::from_value(serde_json::json!({
+            "host": "host-b",
+            "hosts": {
+                "host-b": {"bundles":["mesh"],"trust":"personal","manageSystem":true,"vpns":["campus"]},
+                "host-a": {"bundles":["mesh"],"trust":"personal","manageSystem":true},
+                "cluster": {"bundles":["dev"],"trust":"shared","networkTier":"cluster"}
+            },
+            "vpns": {"campus": {"campus_ssh_host":"cluster"}}
+        })).unwrap());
+        let net = &mut snap.network;
+        net.wg = None;
+        net.wg_topology = None;
+        net.underlay.mode = "off-campus".into();
+        net.vpn.as_mut().unwrap().entries[0].state = "off".into();
+        let mesh = MeshStatusReport {
+            intent: Some(MeshIntent::Auto),
+            state: "active".into(),
+            interface: true,
+            ssh: true,
+            rpc_partial: false,
+            local: Some(MeshLocalInfo {
+                hostname: "host-b".into(),
+                ipv4: "100.64.10.3".parse().unwrap(),
+                version: "v2.7.2".into(),
+            }),
+            peers: vec![MeshPeerInfo {
+                hostname: "host-a".into(),
+                ipv4: "100.64.10.2".parse().unwrap(),
+                route: "mesh-direct",
+                rtt_ms: Some(12.),
+                proxy_cidrs: vec!["100.64.11.1/32".into()],
+            }],
+            relays: vec![MeshRelayInfo {
+                name: "relay.example".into(),
+                rtt_ms: Some(22.),
+            }],
+        };
+        for (p, (name, ip)) in net
+            .peers
+            .iter_mut()
+            .zip([("host-a", "100.64.10.2"), ("cluster", "100.64.11.1")])
+        {
+            p.name = name.into();
+            p.alias = name.into();
+            p.hostname = ip.into();
+            p.wg_address = None;
+            p.fallback_alias = None;
+            p.route_kind = "mesh-direct".into();
+            p.mesh_address = Some(ip.into());
+            p.refresh_mesh_route(&mesh);
+        }
+        net.mesh = Some(mesh);
+        snap
+    }
+
     pub(super) fn relay_fixture() -> crate::model::FullSnapshot {
         let mut snap = build_bootstrap_snapshot();
         snap.data = None;

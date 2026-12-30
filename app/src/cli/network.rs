@@ -423,6 +423,35 @@ fn cmd_status(json_out: bool) -> Result<i32> {
         }
     }
 
+    if let Some(mesh) = &report.mesh {
+        let (st, state) = if mesh.degraded() {
+            ("warn", u.yellow(&mesh.state))
+        } else if mesh.active() {
+            ("on", u.green(&mesh.state))
+        } else {
+            ("off", u.dim(&mesh.state))
+        };
+        let mut parts = vec![
+            state,
+            u.dim(&format!("intent {}", mesh.intent_label())),
+            u.dim(if mesh.interface {
+                "mesh0 up"
+            } else {
+                "mesh0 down"
+            }),
+            u.dim(if mesh.ssh {
+                "SSH active"
+            } else {
+                "SSH fallback"
+            }),
+            u.dim(&format!("{} peers", mesh.peers.len())),
+        ];
+        if mesh.rpc_partial {
+            parts.push(u.yellow("partial RPC"));
+        }
+        u.print_status_row(st, "mesh", &parts.join(&sep));
+    }
+
     // WireGuard
     if let Some(wg) = &report.wg {
         let (st, styled) = match wg.state.as_str() {
@@ -525,7 +554,7 @@ fn cmd_status(json_out: bool) -> Result<i32> {
                     parts.push(u.green(&format_ms(ms)));
                     "on"
                 }
-                None if p.is_campus && report.underlay.mode == "off-campus" => "off",
+                None if p.campus_paused(&report.underlay.mode) => "off",
                 None if p.probe_ip.is_none() => "info",
                 None => {
                     parts.push(u.yellow("unreachable"));

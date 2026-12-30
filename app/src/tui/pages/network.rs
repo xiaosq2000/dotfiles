@@ -477,13 +477,16 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     push_rows(&mut lines, &[row], app, p);
                 }
 
-                let paused_note = if peer.is_campus && net.underlay.mode == "off-campus" {
-                    Some("campus route unavailable")
-                } else if peer.probe_ip.is_none() {
-                    Some("indirect route (no direct L3 ICMP probe IP)")
-                } else {
-                    None
-                };
+                let paused_note =
+                    if peer.via_mesh() && !net.mesh.as_ref().is_some_and(|m| m.active()) {
+                        Some("mesh0 inactive")
+                    } else if peer.campus_paused(&net.underlay.mode) {
+                        Some("campus route unavailable")
+                    } else if peer.probe_ip.is_none() {
+                        Some("indirect route (no direct L3 ICMP probe IP)")
+                    } else {
+                        None
+                    };
                 push_latency_block(
                     &mut lines,
                     "Live RTT Latency",

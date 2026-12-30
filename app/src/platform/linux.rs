@@ -158,7 +158,7 @@ fn parse_default_physical_iface(route_txt: &str) -> Option<String> {
         if !is_tunnel_iface(iface) {
             return Some(iface.to_string());
         }
-        if fallback.is_none() {
+        if fallback.is_none() && !iface.starts_with("mesh") {
             fallback = Some(iface.to_string());
         }
     }
@@ -169,6 +169,7 @@ fn is_tunnel_iface(name: &str) -> bool {
     name.starts_with("tun")
         || name.starts_with("vpn")
         || name.starts_with("wg")
+        || name.starts_with("mesh")
         || name.starts_with("docker")
         || name.starts_with("br-")
         || name.starts_with("veth")
@@ -414,6 +415,17 @@ pub(crate) fn active_user_processes(unit: &str) -> Option<Vec<ProcessInfo>> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[test]
+    fn mesh_is_never_a_default_physical_interface() {
+        let routes = "Iface Destination\nmesh0 00000000\n";
+        assert!(super::is_tunnel_iface("mesh0"));
+        assert_eq!(super::parse_default_physical_iface(routes), None);
+        assert_eq!(
+            super::parse_default_physical_iface(&format!("{routes}eth0 00000000\n")).as_deref(),
+            Some("eth0")
+        );
+    }
+
     #[test]
     fn proc_start_ticks_convert_to_wall_clock_seconds() {
         let started = super::process_started_sec(std::process::id()).unwrap();

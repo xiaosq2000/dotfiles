@@ -17,6 +17,7 @@ use std::time::Instant;
 #[serde(rename_all = "kebab-case")]
 pub enum Control {
     Vpn,
+    Mesh,
     Wg,
     Tunnel,
     Alma,
@@ -26,7 +27,7 @@ impl Control {
         use ActionKey::*;
         let bindings: &[(ActionKey, &str)] = match self {
             Self::Vpn => &[(Toggle, "toggle"), (Edit, "edit")],
-            Self::Wg | Self::Tunnel => &[(Toggle, "toggle"), (Restart, "restart")],
+            Self::Mesh | Self::Wg | Self::Tunnel => &[(Toggle, "toggle"), (Restart, "restart")],
             Self::Alma => &[
                 (Toggle, "toggle"),
                 (Restart, "restart"),
@@ -159,6 +160,22 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                 }
             };
             (state, lbl, title_name, sub)
+        }
+        Control::Mesh => {
+            let m = net.mesh.as_ref().expect("mesh present");
+            let state = if m.degraded() {
+                State::Warn
+            } else if m.active() {
+                State::On
+            } else {
+                State::Muted
+            };
+            (
+                state,
+                m.state.clone(),
+                "EasyTier Mesh".into(),
+                format!("mesh0 · {} peers", m.peers.len()),
+            )
         }
         Control::Wg => {
             let w = net.wg.as_ref().expect("wg present");
@@ -423,6 +440,76 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
             }
             vpn_title
         }
+        Control::Mesh => {
+            let m = net.mesh.as_ref().expect("mesh present");
+            let rtt = |ms: Option<f64>| ms.map(format_ms).unwrap_or_else(|| "–".into());
+            lines.push(CardRow::kv(
+                "Service",
+                &format!("{} · intent {}", m.state, m.intent_label()),
+            ));
+            if let Some(local) = &m.local {
+                lines.push(CardRow::kv(
+                    "Local Node",
+                    &format!(
+                        "{} · {} · {}",
+                        private(&local.hostname, mask),
+                        private(&local.ipv4.to_string(), mask),
+                        if mask { "–" } else { &local.version }
+                    ),
+                ));
+            }
+            lines.push(CardRow::kv(
+                "Interface",
+                if m.interface {
+                    "mesh0 up"
+                } else {
+                    "mesh0 down"
+                },
+            ));
+            let ssh = if m.ssh { "active" } else { "fallback" };
+            lines.push(CardRow::kv(
+                "SSH Drop-In",
+                &format!("~/{} ({ssh})", crate::mesh::DROPIN),
+            ));
+            if m.rpc_partial {
+                lines.push(CardRow::Warn("Partial EasyTier RPC data".into()));
+            }
+            if app.snapshot.report.checks.reconcile.mesh_running_stale {
+                lines.push(CardRow::Warn(
+                    "Stale Mesh binary — restart to update".into(),
+                ));
+            }
+            if !m.relays.is_empty() {
+                lines.push(CardRow::section("Relays"));
+                for relay in &m.relays {
+                    lines.push(CardRow::kv(&private(&relay.name, mask), &rtt(relay.rtt_ms)));
+                }
+            }
+            if !m.peers.is_empty() {
+                lines.push(CardRow::section("Peers"));
+                for peer in &m.peers {
+                    lines.push(CardRow::kv(
+                        &private(&peer.hostname, mask),
+                        &format!(
+                            "{} · {} · {}",
+                            peer.route,
+                            private(&peer.ipv4.to_string(), mask),
+                            rtt(peer.rtt_ms)
+                        ),
+                    ));
+                    for cidr in &peer.proxy_cidrs {
+                        lines.push(CardRow::kv("Mapped Proxy", &private(cidr, mask)));
+                    }
+                }
+            }
+            card.interface = Some(("mesh".into(), "Mesh Interface".into()));
+            card.latency_key = Some("mesh-relay".into());
+            card.latency_title = Some("Mesh Relay RTT".into());
+            card.latency_warn_ms = Some(CAMPUS_WARN_RTT_MS);
+            card.latency_paused_msg = (!m.active()).then(|| "Mesh inactive".into());
+            card.rtt_ms = m.relays.first().and_then(|r| r.rtt_ms);
+            "EasyTier Mesh".into()
+        }
         Control::Wg => {
             if let Some(wg) = &net.wg {
                 lines.push(CardRow::kv("Backend", &wg.backend));
@@ -670,6 +757,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
 
 pub fn route_card(peer: &PeerStatus) -> Option<&'static str> {
     match peer.route_kind.as_str() {
+        "mesh-direct" | "mesh-relay" => Some("mesh"),
         "wg0" => Some("wg"),
         "vpn0" => Some("vpn"),
         "ssh-tunnel" => Some("tunnel"),
@@ -679,6 +767,14 @@ pub fn route_card(peer: &PeerStatus) -> Option<&'static str> {
 
 pub fn egress(app: &App) -> String {
     let n = &app.snapshot.network;
+    if let Some(m) = n.mesh.as_ref().filter(|m| m.active()) {
+        let ip = m
+            .local
+            .as_ref()
+            .map(|l| private(&l.ipv4.to_string(), app.mask_ips))
+            .unwrap_or_else(|| "active".into());
+        return format!("mesh0 {ip}");
+    }
     if let Some(w) = n.wg.as_ref().filter(|w| w.active) {
         let ip = w
             .address
@@ -701,7 +797,7 @@ pub fn egress(app: &App) -> String {
 
 fn topology(app: &App) -> Vec<TopologyContribution> {
     use super::topology::{
-        EdgeState, NodeState, TopologyContribution::*, TopologyEdge, TopologyNode,
+        EdgeState, NodeState, Tier, TopologyContribution::*, TopologyEdge, TopologyNode, infer_tier,
     };
     let net = &app.snapshot.network;
     let data = app.snapshot.data.as_ref();
@@ -719,7 +815,7 @@ fn topology(app: &App) -> Vec<TopologyContribution> {
             state,
         }));
     };
-    let mesh = net.wg.as_ref().map_or(EdgeState::Off, |w| {
+    let wg_state = net.wg.as_ref().map_or(EdgeState::Off, |w| {
         if w.state == "warn" {
             EdgeState::Warn
         } else if w.active {
@@ -731,16 +827,79 @@ fn topology(app: &App) -> Vec<TopologyContribution> {
     let resolved_hosts: Vec<_> = data
         .map(crate::model::ChezmoiData::resolved_hosts)
         .unwrap_or_default();
+    let clusters: Vec<_> = resolved_hosts
+        .iter()
+        .filter(|s| {
+            let target = hub == Some(s.name.as_str())
+                || resolved_hosts.iter().any(|p| p.tunnels.contains(&s.name));
+            infer_tier(Some(s), false, target) == Tier::Cluster
+        })
+        .collect();
+    let mesh = net.mesh.as_ref();
+    let mesh_state = match mesh {
+        Some(m) if m.degraded() => EdgeState::Warn,
+        Some(m) if m.active() => EdgeState::Active,
+        _ => EdgeState::Off,
+    };
+    let mesh_label = |route: &str| {
+        if route == "mesh-direct" {
+            "mesh p2p"
+        } else {
+            "mesh relay"
+        }
+    };
     for spec in &resolved_hosts {
         let name = spec.name.as_str();
+        if spec.mesh() {
+            let live = mesh.and_then(|m| m.peers.iter().find(|p| p.hostname == name));
+            let peer = net.peers.iter().find(|p| p.name == name && p.via_mesh());
+            let route = live
+                .map(|p| p.route)
+                .or_else(|| peer.map(|p| p.route_kind.as_str()))
+                .unwrap_or_default();
+            let state = if mesh_state == EdgeState::Active
+                && name != net.machine
+                && live.is_none()
+                && peer.is_none()
+            {
+                EdgeState::Warn
+            } else {
+                mesh_state
+            };
+            link("@mesh", name, "mesh", mesh_label(route), state);
+            for cluster in &clusters {
+                let target = &cluster.name;
+                let routed = net.peers.iter().find(|p| p.name == *target && p.via_mesh());
+                let claimed = hub == Some(target.as_str()) && resolved_hosts.iter().any(|p| p.wg)
+                    || resolved_hosts.iter().any(|p| p.tunnels.contains(target));
+                if routed.is_none() && claimed {
+                    continue;
+                }
+                let route = routed.map(|p| p.route_kind.as_str()).unwrap_or_default();
+                let state = if routed.is_some() {
+                    mesh_state
+                } else {
+                    EdgeState::Off
+                };
+                link(name, target, "mesh", mesh_label(route), state);
+            }
+        }
         if spec.alma() {
             providers.insert(name);
         }
-        if let Some(hub) = hub {
-            if spec.wg {
-                link(name, hub, "wg", &net.wg_name().to_lowercase(), mesh);
-            }
-            for id in &spec.vpns {
+        if spec.wg
+            && let Some(hub) = hub
+        {
+            link(name, hub, "wg", &net.wg_name().to_lowercase(), wg_state);
+        }
+        for id in &spec.vpns {
+            let target = data
+                .and_then(|d| d.vpns.get(id))
+                .map(|v| v.campus_ssh_host.as_str())
+                .filter(|host| resolved_hosts.iter().any(|s| s.name == *host))
+                .or_else(|| hub.filter(|h| resolved_hosts.iter().any(|s| s.name == *h)))
+                .or_else(|| clusters.first().map(|s| s.name.as_str()));
+            if let Some(target) = target {
                 let state = net
                     .vpn
                     .as_ref()
@@ -752,7 +911,7 @@ fn topology(app: &App) -> Vec<TopologyContribution> {
                         "stalled" | "needs-auth" => EdgeState::Warn,
                         _ => EdgeState::Off,
                     });
-                link(name, hub, "vpn", &format!("{id} vpn"), state);
+                link(name, target, "vpn", &format!("{id} vpn"), state);
             }
         }
         for target in &spec.tunnels {
@@ -828,12 +987,31 @@ fn topology(app: &App) -> Vec<TopologyContribution> {
             route,
         }));
     }
+    if mesh.is_some() || resolved_hosts.iter().any(|s| s.mesh()) {
+        let relay = mesh.filter(|m| m.active()).and_then(|m| m.relays.first());
+        let label = relay
+            .filter(|r| !app.mask_ips && !r.name.is_empty())
+            .map_or("Mesh Relay", |r| &r.name);
+        parts.push(Node(TopologyNode {
+            id: "@mesh".into(),
+            label: label.into(),
+            state: match mesh_state {
+                EdgeState::Active => NodeState::Live,
+                EdgeState::Warn => NodeState::Warn,
+                _ => NodeState::Offline,
+            },
+            rtt: relay.and_then(|r| r.rtt_ms),
+            card: Some("mesh".into()),
+            route: "mesh relay".into(),
+        }));
+    }
     parts
 }
 pub fn connections(app: &App) -> (Vec<ControlCard>, Vec<TopologyContribution>) {
     let n = &app.snapshot.network;
     let cards = [
         (n.vpn.is_some(), Control::Vpn),
+        (n.mesh.is_some(), Control::Mesh),
         (n.wg.is_some(), Control::Wg),
         (n.tunnel.is_some(), Control::Tunnel),
         (n.alma.is_some(), Control::Alma),
@@ -852,11 +1030,22 @@ pub fn connections(app: &App) -> (Vec<ControlCard>, Vec<TopologyContribution>) {
 impl App {
     pub fn apply_probe_update(&mut self, upd: ProbeUpdate) {
         self.last_probe_at = Some(Instant::now());
+        if let Some(mesh) = upd.mesh
+            && self.snapshot.network.mesh.is_some()
+        {
+            for peer in &mut self.snapshot.network.peers {
+                peer.refresh_mesh_route(&mesh);
+            }
+            self.snapshot.network.mesh = Some(mesh);
+        }
         for (key, rtt) in upd.rtts {
             self.latency_history
                 .entry(key.clone())
                 .or_default()
                 .push(rtt);
+            if key == "mesh-relay" {
+                continue;
+            }
             if key == "alma-relay" {
                 if let Some(a) = &mut self.snapshot.network.alma {
                     a.rtt_ms = rtt;
@@ -929,6 +1118,10 @@ pub enum PeerVisualState {
 }
 
 pub fn classify_peer_visual(app: &App, peer: &PeerStatus) -> (PeerVisualState, Option<f64>) {
+    let net = &app.snapshot.network;
+    if peer.via_mesh() && !net.mesh.as_ref().is_some_and(|m| m.active()) {
+        return (PeerVisualState::Unrouted, None);
+    }
     let latest = app
         .latency_history
         .get(&peer.name)
@@ -942,10 +1135,9 @@ pub fn classify_peer_visual(app: &App, peer: &PeerStatus) -> (PeerVisualState, O
         };
         return (st, Some(ms));
     }
-    let net = &app.snapshot.network;
-    let unrouted = (peer.is_campus && net.underlay.mode == "off-campus")
+    let unrouted = peer.campus_paused(&net.underlay.mode)
         || (peer.route_kind == "wg0" && !net.wg.as_ref().is_some_and(|w| w.active))
-        || (peer.probe_ip.is_none() && peer.route_kind != "ssh-tunnel");
+        || (peer.probe_ip.is_none() && !peer.via_mesh() && peer.route_kind != "ssh-tunnel");
     if unrouted {
         return (PeerVisualState::Unrouted, None);
     }
@@ -972,6 +1164,9 @@ pub fn classify_peer_visual(app: &App, peer: &PeerStatus) -> (PeerVisualState, O
 }
 
 pub fn machine_tags(s: &crate::model::ResolvedTarget, meta: &mut Vec<String>) {
+    if s.mesh() {
+        meta.push("mesh".into());
+    }
     if s.wg {
         meta.push("wg".to_string());
     }
@@ -1062,8 +1257,11 @@ pub fn peer_rows(peer: &PeerStatus, mask: bool) -> Vec<CardRow> {
         "Active Route",
         &private(&peer.route_detail, mask),
     )];
-    if let Some(ip) = &peer.wg_address {
+    if let Some(ip) = &peer.mesh_address {
         rows.push(CardRow::kv("Mesh Address", &private(ip, mask)));
+    }
+    if let Some(ip) = &peer.wg_address {
+        rows.push(CardRow::kv("WG Address", &private(ip, mask)));
     }
     if let Some(jump) = &peer.proxy_jump {
         rows.push(CardRow::kv("ProxyJump", &private(jump, mask)));

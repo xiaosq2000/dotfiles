@@ -102,6 +102,19 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
                 });
             }
         }
+        (Control::Mesh, Toggle | Restart) => {
+            app.status_msg = Some("Updating EasyTier Mesh...".into());
+            jobs.change(app, move || {
+                let result = if key == Toggle {
+                    crate::mesh::toggle_mesh_inline()
+                } else {
+                    crate::mesh::restart_mesh_inline()
+                };
+                result.unwrap_or_else(|_| {
+                    "Mesh change failed; check `dotfiles network mesh status`".into()
+                })
+            });
+        }
         (Control::Wg, Toggle) => {
             let Some(wg) = &app.snapshot.network.wg else {
                 return;
