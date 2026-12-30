@@ -20,14 +20,14 @@ Audit strictly through MIT Axiomatic Design:
    blocks clean parallel PR slicing.)
 2. Information Axiom: count core concepts, state machines, and abstractions.
    What can be deleted, merged, or replaced with an existing repo helper or
-   policy-compliant library to solve the same problem with less code?
+   approved/existing dependency to solve the same problem with less code?
 3. Top Recommendation: give the single highest-leverage simplification.
 
 Output rules: concise bullet points only; skip formatting, naming nitpicks, and
 out-of-boundary defensive suggestions.
 ```
 
-## 2. Implementer Brief (`pi` High-Reasoning Model, Read-Write)
+## 2. Implementer Brief (Coding Worker, Read-Write)
 
 Use for each slice worktree in Phase 2.
 
@@ -39,8 +39,8 @@ Out of scope: <explicit do-not-touch files, interfaces, or refactors>
 Trust boundary: <in-scope vs out-of-scope; do NOT add guards for out-of-scope threats>
 
 Requirements:
-- Reuse existing repo helpers and policy-compliant libraries before writing new code.
-- Keep the mental model simple and reviewable (MIT Information Axiom).
+- Reuse existing repo helpers and approved/existing dependencies before writing new code.
+- Keep the mental model simple, orthogonal, and easy to review (MIT Axiomatic Design).
 - Remove dead code, unused branches, and explanatory filler comments before finishing.
 - Do NOT run git push, gh pr merge, version bumps, or release commands.
 
@@ -50,17 +50,17 @@ Required verification before reporting:
 
 Taste & Design Decisions (MANDATORY):
 While implementing this, keep a running list of the taste and design decisions
-you run into that weren't in this prompt (in research repos, include unprompted
-hyperparameter, preprocessing, or metric-plumbing defaults). Output them for me
-at the end, along with the other options you considered for each one.
+you run into that weren't in this prompt (including any domain defaults required
+by active skills or repo AGENTS.md). Output them for me at the end, along with
+the other options you considered for each one.
 
 Return concisely:
-- Summary of changes & net added prod LOC vs test LOC
+- Summary of changes & diff stat (touched files and prod vs test scope)
 - Exact commands run and key observed outputs (gates + runtime proof)
 - Running list of unprompted taste/design decisions + alternatives considered
 ```
 
-## 3. Red-Team Blind Review (`pi` XHigh-Reasoning Model, Read-Only)
+## 3. Red-Team Blind Review (Independent Reviewer, Read-Only)
 
 Save only the clean diff (or design doc) and this brief; omit implementation
 history, previous review threads, and self-justifications.
@@ -74,8 +74,9 @@ Trust boundary:
 - OUT OF SCOPE (DO NOT report or suggest guards for): <excluded threats>
 
 Hard Evidence Bar:
-- Every [P0] or [P1] finding MUST cite exact `file:line`, a concrete failure or
-  trigger path (or counterexample), and the minimal fix or deletion.
+- Every [P0] or [P1] finding MUST cite exact `file:line` (or design section), a
+  concrete failure or trigger path (or counterexample), and the minimal fix or
+  deletion.
 - Do NOT report speculative or out-of-boundary defensive findings as P0/P1.
 - Prefer eliminating failure modes via simplification over adding defensive checks.
 
@@ -108,8 +109,8 @@ Present sections in this exact ROI order:
 ### 3. Human UAT Checklist *(<= 5 items; omit commands if pure internal change)*
 - [ ] `<exact copy-paste command or UI action>` — Expected: `<observable result>`
 
-### 4. Merged Slices & Anti-Bloat Verdicts
-| PR | SHA | Net LOC (prod / test) | Verdicts (Fix / Simplify / Reject) | Key Simplify / Reject rationale | CI |
+### 4. Merged Slices & Triage Verdicts
+| PR | SHA | Diff (files / +/-) | Verdicts (Fix / Simplify / Reject) | Key Simplify / Reject rationale | CI |
 | --- | --- | --- | --- | --- | --- |
 | ... | ... | ... | ... | ... | ... |
 
