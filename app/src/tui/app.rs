@@ -178,6 +178,27 @@ pub(super) struct Browser {
     pub before_search: Option<usize>,
 }
 
+pub(super) struct Toast {
+    raw: String,
+    masked: Option<String>,
+}
+
+impl From<String> for Toast {
+    fn from(raw: String) -> Self {
+        Self { raw, masked: None }
+    }
+}
+
+impl Toast {
+    pub fn private(raw: String, masked: String) -> Self {
+        Self { raw, masked: Some(masked) }
+    }
+
+    fn display(&self, mask: bool) -> &str {
+        if mask { self.masked.as_ref().unwrap_or(&self.raw) } else { &self.raw }
+    }
+}
+
 pub struct App {
     pub snapshot: FullSnapshot,
     pub preview_user: String,
@@ -234,7 +255,7 @@ pub struct App {
     pub user_interacted: bool,
     pub tick: usize,
     pub status_msg: Option<String>,
-    last_toast: Option<String>,
+    last_toast: Option<Toast>,
     toast_tick: usize,
     toast_age: usize,
     pub should_quit: bool,
@@ -317,7 +338,8 @@ impl App {
     pub fn update_snapshot(&mut self, snapshot: FullSnapshot, catalog: Option<Catalog>) {
         let select_defaults = self.initial_hydrating && !self.user_interacted;
         self.theme_generation = self.theme_generation.wrapping_add(1);
-        self.snapshot = snapshot;
+        let previous = std::mem::replace(&mut self.snapshot, snapshot);
+        self.reset_peer_latency(&previous.network.peers);
         self.sync_jail_panel();
         self.machine_doc_cache.clear();
         self.rebuild_derived(select_defaults, catalog);
@@ -577,9 +599,30 @@ impl App {
             self.set_tab(Tab::Network);
         }
     }
+    // RTT samples belong to one endpoint and route, not just an SSH alias.
+    pub(super) fn reset_peer_latency(&mut self, previous: &[crate::network::PeerStatus]) {
+        let net = &mut self.snapshot.network;
+        for old in previous {
+            let Some(index) = net.peers.iter().position(|p| p.name == old.name) else {
+                self.latency_history.remove(&old.name);
+                continue;
+            };
+            let peer = &net.peers[index];
+            if peer.unrouted(net)
+                || peer.hostname != old.hostname
+                || peer.port != old.port
+                || peer.route_kind != old.route_kind
+            {
+                self.latency_history.remove(&old.name);
+                net.peers[index].rtt_ms = None;
+            }
+        }
+    }
+
     pub fn refresh_connections(&mut self) {
         let mut prev_net_item = self.network_items.get(self.network_idx).cloned();
-        let (cards, parts) = adapters::connections(self);
+        self.topology = TopologyGraph::build(self, adapters::topology(self));
+        let cards = adapters::connections(self);
         if let Some(NetworkItemKind::Connection(i)) = prev_net_item {
             prev_net_item = self
                 .connection_cards
@@ -588,7 +631,6 @@ impl App {
                 .map(NetworkItemKind::Connection);
         }
         self.connection_cards = cards;
-        self.topology = TopologyGraph::build(self, parts);
         let net = &self.snapshot.network;
         let mut net_items: Vec<_> = (0..self.connection_cards.len())
             .map(NetworkItemKind::Connection)
@@ -631,7 +673,9 @@ impl App {
             }
         }
         for p in &net.peers {
-            if let Some(ms) = p.rtt_ms {
+            if let Some(ms) = p.rtt_ms
+                && !p.unrouted(net)
+            {
                 let series = self.latency_history.entry(p.name.clone()).or_default();
                 if series.samples.is_empty() {
                     series.push(Some(ms));
@@ -657,7 +701,7 @@ impl App {
 
     pub fn apply_herdr_probe_update(&mut self, upd: HerdrProbeUpdate) {
         if let Some(err) = upd.error {
-            self.status_msg = Some(format!("Herdr probe failed: {err}"));
+            self.show_toast(Toast::private(format!("Herdr probe failed: {err}"), "Herdr probe failed.".into()));
             return;
         }
         for entry in &mut self.snapshot.herdr.entries {
@@ -910,11 +954,28 @@ impl App {
         self.active_theme_palette
     }
 
+    pub(super) fn show_toast(&mut self, toast: Toast) {
+        self.status_msg = Some(toast.display(self.mask_ips).into());
+        self.last_toast = Some(toast);
+        self.toast_age = 0;
+        self.toast_tick = self.tick;
+    }
+
+    pub(super) fn toggle_privacy(&mut self) {
+        self.mask_ips = !self.mask_ips;
+        self.status_msg = Some(match &self.last_toast {
+            Some(t) if t.masked.is_some() && self.status_msg.as_deref() == Some(t.display(!self.mask_ips)) =>
+                t.display(self.mask_ips).into(),
+            _ if self.mask_ips => "Privacy mask: ON (IPs & skill docs hidden)".into(),
+            _ => "Privacy mask: OFF".into(),
+        });
+    }
+
     pub fn expire_toast(&mut self) {
         let elapsed = self.tick.wrapping_sub(self.toast_tick);
         self.toast_tick = self.tick;
-        if self.last_toast != self.status_msg {
-            self.last_toast.clone_from(&self.status_msg);
+        if self.last_toast.as_ref().map(|t| t.display(self.mask_ips)) != self.status_msg.as_deref() {
+            self.last_toast = self.status_msg.clone().map(Toast::from);
             self.toast_age = 0;
         } else if self.status_msg.is_some()
             && !(self.refreshing

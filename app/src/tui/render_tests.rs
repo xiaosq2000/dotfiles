@@ -10,6 +10,353 @@ fn buffer_row(buf: &ratatui::buffer::Buffer, y: u16, w: u16) -> String {
     (0..w).map(|x| buf[(x, y)].symbol()).collect()
 }
 
+fn edge_fixture() -> crate::model::FullSnapshot {
+    let mut snap = super::tests::easytier_fixture();
+    snap.data.as_mut().unwrap().hosts.insert(
+        "edge-demo".into(),
+        serde_json::from_value(serde_json::json!({
+            "trust": "public", "networkTier": "edge", "bundles": []
+        })).unwrap(),
+    );
+    snap
+}
+
+#[test]
+fn mesh_privacy_covers_machines_herdr_and_live_tunnel_toasts_without_rpc() {
+    use super::{adapters, app::{App, NetworkItemKind, Tab}};
+    use crate::herdr::{HerdrFederationEntry, HerdrProbeUpdate};
+    use crossterm::event::KeyCode;
+
+    let mut snap = edge_fixture();
+    snap.network.mesh = None;
+    let local = snap.data.as_mut().unwrap().hosts.get_mut("host-b").unwrap();
+    local.tunnels = vec!["100.64.11.1".into(), "EDGE-DEMO".into()];
+    local.herdr_machines = vec!["edge-demo".into()];
+    snap.herdr.dev_selected = true;
+    snap.herdr.entries = vec![HerdrFederationEntry {
+        key: "saved:ssh:edge-demo".into(),
+        name: "edge-demo".into(),
+        target: "user@100.64.11.1".into(),
+        profile_id: Some("ssh:edge-demo".into()),
+        declared: true,
+        saved: true,
+        enabled: true,
+        probe_error: Some("edge-demo unreachable at 100.64.10.2".into()),
+        ..Default::default()
+    }];
+    let mut app = App::new(snap);
+    let hidden = |app: &mut App| {
+        let text = screen(app).join("\n").to_lowercase();
+        for token in ["edge-demo", "100.64.10.", "100.64.11.", "user@", "unreachable at"] {
+            assert!(!text.contains(token), "{text}");
+        }
+    };
+    app.set_tab(Tab::Machines);
+    assert!(screen(&mut app).join("\n").contains("edge-demo"));
+    press(&mut app, KeyCode::Char('m'));
+    for name in ["host-b", "edge-demo"] {
+        app.machine_idx = app.machine_names.iter().position(|n| n == name).unwrap();
+        hidden(&mut app);
+    }
+    app.set_tab(Tab::Network);
+    app.network_idx = app.network_items.iter().position(NetworkItemKind::is_herdr).unwrap();
+    hidden(&mut app);
+    let entry = &mut app.snapshot.herdr.entries[0];
+    entry.target = "host-a".into();
+    entry.name = "build 100.64.11.1".into();
+    hidden(&mut app);
+    press(&mut app, KeyCode::Char('m'));
+    let raw = screen(&mut app).join("\n");
+    assert!(raw.contains("build 100.64.11.1"));
+    assert!(raw.contains("unreachable at 100.64.10.2"));
+    app.apply_herdr_probe_update(HerdrProbeUpdate {
+        error: Some("edge-demo: 100.64.10.2".into()), ..Default::default()
+    });
+    press(&mut app, KeyCode::Char('m'));
+    assert_eq!(app.status_msg.as_deref(), Some("Herdr probe failed."));
+    app.snapshot.report.checks.chezmoi.machine = Some("edge-demo".into());
+    hidden(&mut app);
+    let targets = ["100.64.11.1".into(), "EDGE-DEMO".into()];
+    app.show_toast(adapters::tunnel_toast(&app, &targets, "Restarted"));
+    hidden(&mut app);
+    press(&mut app, KeyCode::Char('m'));
+    assert!(app.status_msg.as_deref().unwrap().contains("100.64.11.1, EDGE-DEMO"));
+    press(&mut app, KeyCode::Char('m'));
+    hidden(&mut app);
+    assert!(app.status_msg.as_deref().unwrap().contains("Restarted reverse SSH tunnel"));
+}
+
+#[test]
+fn vpn_profile_and_disconnect_toasts_follow_live_privacy_toggles() {
+    use super::{App, Tab, adapters, tests::easytier_fixture};
+    use crossterm::event::KeyCode;
+
+    let mut snap = easytier_fixture();
+    let name = "Campus (192.0.2.8)";
+    snap.network.vpn.as_mut().unwrap().entries[0].name = name.into();
+    let mut app = App::new(snap);
+    app.set_tab(Tab::Network);
+    app.network_idx = app.connection_cards.iter().position(|c| c.id == "vpn").unwrap();
+    assert!(screen(&mut app).join("\n").contains(name));
+    for toast in adapters::vpn_disconnect_toasts(name) {
+        app.show_toast(toast);
+        press(&mut app, KeyCode::Char('m'));
+        let masked = screen(&mut app).join("\n");
+        assert!(masked.contains("Campus SSL VPN"), "{masked}");
+        assert!(!masked.contains("192.0.2.8"), "{masked}");
+        press(&mut app, KeyCode::Char('m'));
+        assert!(app.status_msg.as_deref().unwrap().contains(name));
+    }
+}
+
+#[test]
+fn easytier_card_and_both_topologies_mask_addresses_and_relay() {
+    use crate::tui::{
+        adapters::{PeerVisualState, classify_peer_visual},
+        app::{App, Tab, TopologyView},
+        cards::{ActionKey, State},
+        tests::easytier_fixture,
+    };
+
+    let mut app = App::new(easytier_fixture());
+    app.set_tab(Tab::Network);
+    app.network_idx = app
+        .connection_cards
+        .iter()
+        .position(|c| c.id == "mesh")
+        .unwrap();
+    let card = app.selected_card().unwrap();
+    assert_eq!(card.title, "EasyTier Mesh");
+    assert!(matches!(card.state, State::On));
+    assert_eq!(
+        card.actions.iter().map(|a| a.key).collect::<Vec<_>>(),
+        [ActionKey::Toggle, ActionKey::Restart]
+    );
+    assert_eq!(card.latency_key.as_deref(), Some("@mesh:relay"));
+    let raw = serde_json::to_string(card.presentation(false)).unwrap();
+    let masked = serde_json::to_string(card.masked.as_ref().unwrap()).unwrap();
+    let sensitive = ["100.64.10.", "100.64.11.", "relay.example"];
+    for token in sensitive {
+        assert!(raw.contains(token) && !masked.contains(token), "{token}");
+    }
+    let cluster = &app.snapshot.network.peers[1];
+    assert!(matches!(
+        classify_peer_visual(&app, cluster).0,
+        PeerVisualState::Live
+    ));
+    let render = |app: &mut App| screen(app).join("\n");
+    let screen = render(&mut app);
+    for label in [
+        "EasyTier Mesh",
+        "Mesh Relay RTT",
+        "100.64.11.1/32",
+        "relay.example",
+    ] {
+        assert!(screen.contains(label), "{screen}");
+    }
+    // Mask immediately, before a background refresh rebuilds the topology.
+    app.mask_ips = true;
+    for view in [TopologyView::Layered, TopologyView::Local] {
+        app.topology_view = view;
+        for i in 0..app.network_items.len() {
+            app.network_idx = i;
+            let screen = render(&mut app);
+            assert!(!sensitive.iter().any(|s| screen.contains(s)), "{screen}");
+            assert!(!screen.chars().any(is_pua) && !screen.contains('\u{2605}'));
+        }
+    }
+    app.snapshot.network.mesh.as_mut().unwrap().rpc_partial = true;
+    app.refresh_connections();
+    assert!(
+        app.connection_cards
+            .iter()
+            .any(|c| c.id == "mesh" && matches!(c.state, State::Warn))
+    );
+    app.snapshot.network.mesh.as_mut().unwrap().state = "inactive".into();
+    app.refresh_connections();
+    assert!(
+        app.connection_cards
+            .iter()
+            .any(|c| c.id == "mesh" && matches!(c.state, State::Muted))
+    );
+    assert!(matches!(
+        classify_peer_visual(&app, &app.snapshot.network.peers[1]).0,
+        PeerVisualState::Unrouted
+    ));
+}
+
+#[test]
+fn bootstrap_peer_inspector_reports_mesh_checking() {
+    use super::{
+        app::{App, NetworkItemKind, Tab},
+        tests::easytier_fixture,
+    };
+    let mut snap = easytier_fixture();
+    let mesh = snap.network.mesh.as_mut().unwrap();
+    mesh.state = "checking".into();
+    mesh.interface = false;
+    snap.network.peers[1].refresh_mesh_route(mesh, None);
+    let mut app = App::new(snap);
+    app.set_tab(Tab::Network);
+    app.network_idx = app
+        .network_items
+        .iter()
+        .position(|item| matches!(item, NetworkItemKind::Peer(name) if name == "cluster"))
+        .unwrap();
+    app.mask_ips = true;
+    let screen = screen(&mut app).join("\n");
+    assert!(
+        screen.contains("mesh0 checking") && !screen.contains("mesh0 inactive"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn mux_results_and_tunnel_targets_follow_live_privacy_toggles() {
+    use super::{
+        app::{App, NetworkItemKind, Tab},
+        clean_mux_in_tui, handle_key,
+        jobs::Jobs,
+    };
+    use crate::network::{TunnelEntry, TunnelStatus};
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use std::time::{Duration, Instant};
+
+    let mut snap = edge_fixture();
+    let name = "edge-demo";
+    snap.network.mesh.as_mut().unwrap().relays.clear();
+    let peer = &mut snap.network.peers[0];
+    peer.name = name.into();
+    peer.alias = name.into();
+    peer.control_path = None;
+    snap.network.tunnel = Some(TunnelStatus {
+        template_present: true,
+        entries: vec![TunnelEntry {
+            target: name.to_ascii_uppercase(),
+            unit: String::new(),
+            active: false,
+            service_state: "inactive".into(),
+            enabled: false,
+        }],
+    });
+    let mut app = App::new(snap);
+    app.set_tab(Tab::Network);
+    app.user_interacted = true;
+    let card = app
+        .connection_cards
+        .iter()
+        .find(|c| c.id == "tunnel")
+        .unwrap();
+    let content = |mask| {
+        serde_json::to_string(card.presentation(mask))
+            .unwrap()
+            .to_ascii_lowercase()
+    };
+    assert!(content(false).contains(name));
+    assert!(content(true).contains("edge relay") && !content(true).contains(name));
+    app.network_idx = app
+        .network_items
+        .iter()
+        .position(|item| matches!(item, NetworkItemKind::Peer(n) if n == name))
+        .unwrap();
+
+    let mut jobs = Jobs::default();
+    let toggle = |app: &mut App, jobs: &mut Jobs| {
+        handle_key(app, KeyCode::Char('m'), KeyModifiers::NONE, jobs);
+    };
+    let check = |app: &mut App, expected: &str| {
+        let screen = screen(app).join("\n");
+        assert!(screen.contains(expected), "{screen}");
+        assert_eq!(
+            screen.to_ascii_lowercase().contains(name),
+            !app.mask_ips,
+            "{screen}"
+        );
+    };
+    toggle(&mut app, &mut jobs);
+    clean_mux_in_tui(&mut app, &mut jobs);
+    check(&mut app, "No SSH ControlPath configured for Edge Relay");
+    toggle(&mut app, &mut jobs);
+    check(&mut app, "No SSH ControlPath configured for edge-demo");
+
+    app.snapshot.network.peers[0].control_path = Some("/dev/null/missing".into());
+    for _ in 0..2 {
+        clean_mux_in_tui(&mut app, &mut jobs);
+        assert!(app.refreshing);
+        toggle(&mut app, &mut jobs);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.refreshing && Instant::now() < deadline {
+            jobs.poll(&mut app);
+            std::thread::yield_now();
+        }
+        assert!(!app.refreshing);
+        for _ in 0..2 {
+            let label = if app.mask_ips { "Edge Relay" } else { name };
+            check(&mut app, &format!("No SSH mux socket present for {label}"));
+            toggle(&mut app, &mut jobs);
+        }
+    }
+}
+
+#[test]
+fn declared_edge_is_private_even_when_relay_rpc_disappears() {
+    use super::{
+        adapters,
+        app::{App, NetworkItemKind, Tab, TopologyView},
+        tests::easytier_fixture,
+    };
+    use crossterm::event::KeyCode;
+
+    let mut snap = edge_fixture();
+    let name = "edge-demo";
+    let mut peer = snap.network.peers[0].clone();
+    peer.name = name.into();
+    peer.alias = name.into();
+    peer.route_kind = "wan".into();
+    peer.mesh_address = None;
+    peer.hostname = "192.0.2.1".into();
+    peer.fallback_alias = Some(format!("{name}-campus"));
+    snap.network.peers.push(peer);
+    snap.network.mesh.as_mut().unwrap().relays[0].name = name.to_uppercase();
+    let mut app = App::new(snap);
+    app.set_tab(Tab::Network);
+    app.user_interacted = true;
+    app.network_idx = app
+        .network_items
+        .iter()
+        .position(|k| matches!(k, NetworkItemKind::Peer(id) if id == name))
+        .unwrap();
+    let render = |app: &mut App| screen(app).join("\n");
+    assert!(render(&mut app).contains(name));
+    press(&mut app, KeyCode::Char('m'));
+    assert!(app.mask_ips);
+    for phase in 0..4 {
+        if phase == 1 {
+            app.refresh_connections();
+        } else if phase == 2 {
+            let mesh = app.snapshot.network.mesh.as_mut().unwrap();
+            mesh.relays.clear();
+            mesh.state = "inactive".into();
+            app.refresh_connections();
+        } else if phase == 3 {
+            app.snapshot.network.mesh = None;
+            app.refresh_connections();
+        }
+        for view in [TopologyView::Layered, TopologyView::Local] {
+            app.topology_view = view;
+            let screen = render(&mut app);
+            assert!(
+                screen.contains("SSH Alias") && screen.contains("Edge Relay"),
+                "{screen}"
+            );
+            assert!(!screen.to_ascii_lowercase().contains(name), "{screen}");
+        }
+    }
+    let mut rpc_only = App::new(easytier_fixture());
+    rpc_only.mask_ips = true;
+    assert!(adapters::mask_host(&rpc_only, "RELAY.EXAMPLE"));
+}
+
 #[test]
 fn hex_parser_works() {
     assert_eq!(parse_hex("#eb6f92"), Some(Color::Rgb(0xeb, 0x6f, 0x92)));
@@ -113,7 +460,7 @@ fn tui_visible_tabs_render_and_hit_test() {
 
 fn screen(app: &mut super::App) -> Vec<String> {
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(150, 42)).unwrap();
-    term.draw(|f| super::ui::render(f, app)).unwrap();
+    term.draw(|f| super::render_dashboard(f, app)).unwrap();
     (0..42)
         .map(|y| {
             (0..150)

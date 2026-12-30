@@ -533,7 +533,7 @@ fn compile_ssh(m: &Manifest, local: &str, user: impl Fn(&str) -> Option<String>)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum MeshIntent {
+pub enum MeshIntent {
     Auto,
     On,
     Off,
@@ -835,37 +835,41 @@ fn control_with(
 
 // Project only known, validated fields into status. Never serialize a raw CLI
 // response, stderr, manifest, or config, even when a probe fails.
-#[derive(Default, Serialize)]
-struct Status {
-    intent: Option<MeshIntent>,
-    state: &'static str,
-    interface: bool,
-    ssh: bool,
-    local: Option<Local>,
-    peers: Vec<Peer>,
-    relays: Vec<Relay>,
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MeshStatusReport {
+    pub intent: Option<MeshIntent>,
+    pub state: String,
+    pub interface: bool,
+    pub ssh: bool,
+    // Detect both atomic replacement and in-place edits without reading SSH config.
+    #[serde(skip)]
+    pub(crate) ssh_revision: Option<(u64, i64, i64)>,
+    pub rpc_partial: bool,
+    pub local: Option<MeshLocalInfo>,
+    pub peers: Vec<MeshPeerInfo>,
+    pub relays: Vec<MeshRelayInfo>,
 }
 
-#[derive(Serialize)]
-struct Local {
-    hostname: String,
-    ipv4: Ipv4Addr,
-    version: String,
+#[derive(Debug, Clone, Serialize)]
+pub struct MeshLocalInfo {
+    pub hostname: String,
+    pub ipv4: Ipv4Addr,
+    pub version: String,
 }
 
-#[derive(Serialize)]
-struct Peer {
-    hostname: String,
-    ipv4: Ipv4Addr,
-    route: &'static str,
-    rtt_ms: Option<f64>,
-    proxy_cidrs: Vec<String>,
+#[derive(Debug, Clone, Serialize)]
+pub struct MeshPeerInfo {
+    pub hostname: String,
+    pub ipv4: Ipv4Addr,
+    pub route: &'static str,
+    pub rtt_ms: Option<f64>,
+    pub proxy_cidrs: Vec<String>,
 }
 
-#[derive(Serialize)]
-struct Relay {
-    name: String,
-    rtt_ms: Option<f64>,
+#[derive(Debug, Clone, Serialize)]
+pub struct MeshRelayInfo {
+    pub name: String,
+    pub rtt_ms: Option<f64>,
 }
 
 fn label(s: &str) -> String {
@@ -886,8 +890,31 @@ fn rpc_ip(row: &serde_json::Value) -> Option<Ipv4Addr> {
     s.parse().ok().or_else(|| cidr(s).map(|v| v.0))
 }
 
-impl Status {
-    fn intent_label(&self) -> &'static str {
+pub fn is_mesh_proxy_ip(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [100, 64, 11, _])
+}
+
+pub fn is_mesh_ip(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [100, 64, 10, _]) || is_mesh_proxy_ip(ip)
+}
+
+impl MeshStatusReport {
+    pub fn active(&self) -> bool {
+        self.state == "active" && self.interface
+    }
+
+    pub fn degraded(&self) -> bool {
+        matches!(self.state.as_str(), "activating" | "failed")
+            || (self.state == "active" && (!self.interface || !self.ssh || self.rpc_partial))
+    }
+
+    pub fn proxy_anchor(&self, ip: Ipv4Addr) -> Option<&MeshPeerInfo> {
+        self.peers
+            .iter()
+            .find(|p| p.proxy_cidrs.iter().any(|raw| cidr(raw) == Some((ip, 32))))
+    }
+
+    pub fn intent_label(&self) -> &'static str {
         match self.intent {
             Some(MeshIntent::Auto) => "auto",
             Some(MeshIntent::On) => "on",
@@ -903,6 +930,7 @@ impl Status {
         routes_ok: bool,
     ) {
         use serde_json::Value;
+        self.rpc_partial = !routes_ok || peers.is_empty();
         let routes: BTreeMap<_, _> = routes
             .iter()
             .filter_map(|row| Some((rpc_ip(row)?, row)))
@@ -916,13 +944,13 @@ impl Status {
                 .or_else(|| row["lat_ms"].as_str()?.parse().ok())
                 .filter(|n| n.is_finite() && *n >= 0.);
             if cost == "Local" {
-                self.local = ip.map(|ipv4| Local {
+                self.local = ip.map(|ipv4| MeshLocalInfo {
                     ipv4,
                     hostname: label(name),
                     version: label(row["version"].as_str().unwrap_or_default()),
                 });
             } else if row["ipv4"] == "" || name.starts_with("PublicServer_") {
-                self.relays.push(Relay {
+                self.relays.push(MeshRelayInfo {
                     name: label(name.strip_prefix("PublicServer_").unwrap_or(name)),
                     rtt_ms,
                 });
@@ -933,6 +961,7 @@ impl Status {
                 } else if cost.starts_with("relay") {
                     // v2.7.2 adds a synthetic metric to foreign relay paths.
                     if !routes_ok || route.is_null() {
+                        self.rpc_partial = true;
                         rtt_ms = None;
                     } else if route["next_hop_hostname"]
                         .as_str()
@@ -944,7 +973,7 @@ impl Status {
                     }
                     "mesh-relay"
                 } else {
-                    "unknown"
+                    "mesh"
                 };
                 let proxy_cidrs = route["proxy_cidrs"]
                     .as_str()
@@ -952,14 +981,14 @@ impl Status {
                     .split(|c: char| c == ',' || c.is_whitespace())
                     .filter_map(|token| {
                         // v2.7.2 omits the prefix on single-host proxy routes.
-                        if cidr(token).is_some() {
+                        if matches!(cidr(token), Some((_, 32))) {
                             Some(token.to_owned())
                         } else {
                             token.parse::<Ipv4Addr>().ok().map(|ip| format!("{ip}/32"))
                         }
                     })
                     .collect();
-                self.peers.push(Peer {
+                self.peers.push(MeshPeerInfo {
                     ipv4,
                     hostname: label(name),
                     route: kind,
@@ -971,15 +1000,119 @@ impl Status {
     }
 }
 
-fn probe(home: &Path) -> Status {
-    let deadline = Instant::now() + Duration::from_millis(190);
-    let mut status = Status {
+pub fn collect_mesh(selected: bool) -> Option<MeshStatusReport> {
+    selected.then(|| probe(&home_dir()))
+}
+
+pub fn collect_mesh_bootstrap(selected: bool) -> Option<MeshStatusReport> {
+    selected.then(|| bootstrap(&home_dir()))
+}
+
+fn bootstrap(home: &Path) -> MeshStatusReport {
+    let ssh = home.join(DROPIN).metadata().ok().filter(|m| m.is_file());
+    MeshStatusReport {
         intent: MeshIntent::from_home(home).ok(),
-        state: "unavailable",
+        state: "checking".into(),
         interface: crate::platform::read_iface_up("mesh0"),
-        ssh: home.join(DROPIN).is_file(),
+        ssh: ssh.is_some(),
+        ssh_revision: ssh.map(|m| (m.ino(), m.ctime(), m.ctime_nsec())),
         ..Default::default()
+    }
+}
+
+// Recognize direct includes of the managed file or its config.d glob.
+// Do not follow arbitrary includes or execute Match commands during bootstrap.
+fn includes_mesh_dropin(home: &Path, config: &str) -> bool {
+    let ssh = home.join(".ssh");
+    let target = home.join(DROPIN);
+    let Some(name) = target.file_name().and_then(|s| s.to_str()) else {
+        return false;
     };
+    let mut global = true;
+    for line in config.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        let Some((key, args)) = line.split_once([' ', '\t', '=']) else {
+            continue;
+        };
+        let args = args.trim_start_matches([' ', '\t', '=']);
+        if key.eq_ignore_ascii_case("host") {
+            global = args == "*";
+        } else if key.eq_ignore_ascii_case("match") {
+            global = args.eq_ignore_ascii_case("all");
+        } else if global && key.eq_ignore_ascii_case("include") {
+            for arg in args.split_whitespace() {
+                let arg = arg.trim_matches(['"', '\'']);
+                let pattern = match arg.strip_prefix("~/") {
+                    Some(rel) => home.join(rel),
+                    None => ssh.join(arg),
+                };
+                if pattern.parent() != target.parent() {
+                    continue;
+                }
+                if let Some(glob) = pattern.file_name().and_then(|s| s.to_str())
+                    && (glob == name
+                        || glob.split_once('*').is_some_and(|(prefix, suffix)| {
+                            name.strip_prefix(prefix)
+                                .is_some_and(|rest| rest.ends_with(suffix))
+                        }))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// First paint cannot run ssh -G. Read only generated alias/address pairs,
+// never the manifest or arbitrary SSH includes.
+pub(crate) fn bootstrap_aliases(home: &Path) -> BTreeMap<String, (Ipv4Addr, u16)> {
+    if !home.join(DROPIN).is_file() {
+        return BTreeMap::new();
+    }
+    let Ok(Some(config)) = crate::infra::read_config_file(&home.join(".ssh/config"), 0o022) else {
+        return BTreeMap::new();
+    };
+    let Ok(config) = std::str::from_utf8(&config) else {
+        return BTreeMap::new();
+    };
+    if !includes_mesh_dropin(home, config) {
+        return BTreeMap::new();
+    }
+    let Ok(Some(raw)) = crate::infra::read_config_file(&home.join(DROPIN), 0o022) else {
+        return BTreeMap::new();
+    };
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return BTreeMap::new();
+    };
+    let mut lines = text.lines();
+    if lines.next() != Some(DROPIN_HEADER) {
+        return BTreeMap::new();
+    }
+    let mut aliases = BTreeMap::new();
+    while let Some(line) = lines.next() {
+        if let Some(alias) = line.strip_prefix("Host ")
+            && let Some(addr) = lines.next()
+            && let Some(ip) = addr
+                .trim()
+                .strip_prefix("HostName ")
+                .and_then(|s| s.parse().ok())
+            && let Some(line) = lines.next()
+            && let Some(port) = line
+                .trim()
+                .strip_prefix("Port ")
+                .and_then(|s| s.parse().ok())
+        {
+            aliases.insert(alias.to_ascii_lowercase(), (ip, port));
+        }
+    }
+    aliases
+}
+
+fn probe(home: &Path) -> MeshStatusReport {
+    let deadline = Instant::now() + Duration::from_millis(190);
+    let mut status = bootstrap(home);
+    status.state = "unavailable".into();
     if in_agent_jail() {
         return status;
     }
@@ -1000,7 +1133,9 @@ fn probe(home: &Path) -> Status {
         "inactive" => "inactive",
         "failed" => "failed",
         _ => "unavailable",
-    };
+    }
+    .into();
+    status.rpc_partial = status.state == "active";
     let cli = home.join(CLI);
     if status.state == "active" && cli.is_file() {
         let query = |what: &str| {
@@ -1030,17 +1165,18 @@ fn probe(home: &Path) -> Status {
     status
 }
 
-pub fn evaluate_mesh_doctor(home: &Path, selected: bool) -> Option<MeshDoctorCheck> {
-    if !selected {
-        return None;
-    }
-    let report = probe(home);
+pub fn evaluate_mesh_doctor(home: &Path, report: Option<&MeshStatusReport>) -> MeshDoctorCheck {
+    let report = match report {
+        Some(report) if report.state != "checking" => report,
+        _ => &probe(home),
+    };
     let mut issues = Vec::new();
     if !in_agent_jail() {
         match report.intent {
             None => issues.push("invalid or unreadable mesh intent".into()),
             Some(MeshIntent::Off) => {
-                if report.ssh || matches!(report.state, "active" | "activating" | "failed") {
+                if report.ssh || matches!(report.state.as_str(), "active" | "activating" | "failed")
+                {
                     issues.push(
                         "mesh is disabled but still configured; run `dotfiles network mesh off`"
                             .into(),
@@ -1058,15 +1194,15 @@ pub fn evaluate_mesh_doctor(home: &Path, selected: bool) -> Option<MeshDoctorChe
             }
         }
     }
-    Some(MeshDoctorCheck {
+    MeshDoctorCheck {
         status: if issues.is_empty() { "ok" } else { "warn" }.into(),
         intent: report.intent_label().into(),
-        state: report.state.into(),
+        state: report.state.clone(),
         interface: report.interface,
         ssh: report.ssh,
         peers: report.peers.len(),
         issues,
-    })
+    }
 }
 
 pub fn cmd_mesh(action: Option<MeshAction>) -> Result<i32> {
@@ -1248,6 +1384,27 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
             Some("login".into())
         })
         .unwrap();
+        let home = Home::new();
+        let dropin = home.0.join(DROPIN);
+        fs::create_dir_all(dropin.parent().unwrap()).unwrap();
+        create_private(&dropin, &out.replace("Host second", "Host SeCoNd")).unwrap();
+        assert!(bootstrap_aliases(&home.0).is_empty());
+        let config = home.0.join(".ssh/config");
+        create_private(
+            &config,
+            "# Include config.d/*.conf\nInclude config.d/other.conf\n",
+        )
+        .unwrap();
+        assert!(bootstrap_aliases(&home.0).is_empty());
+        fs::write(&config, "Host unrelated\n  Include config.d/*\n").unwrap();
+        assert!(bootstrap_aliases(&home.0).is_empty());
+        fs::write(&config, "Host *\niNcLuDe ~/.ssh/config.d/*.conf # local\n").unwrap();
+        let aliases = bootstrap_aliases(&home.0);
+        assert_eq!(aliases["second"], ("192.0.2.2".parse().unwrap(), 2222));
+        assert_eq!(aliases["remote"], ("203.0.113.2".parse().unwrap(), 22));
+        assert!(bootstrap(&home.0).ssh);
+        assert!(collect_mesh_bootstrap(false).is_none());
+        assert!(collect_mesh(false).is_none());
         for (name, ip) in [("second", "192.0.2.2"), ("remote", "203.0.113.2")] {
             assert!(out.contains(&format!("Host {name}\n    HostName {ip}\n")));
             assert!(out.contains(&format!("Host {name}-mesh\n    HostName {ip}\n")));
@@ -1649,34 +1806,34 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
             {"hostname":secret,"ipv4":"192.0.2.5","lat_ms":"30","cost":"relay"}
         ]);
         let routes = json!([
-            {"ipv4":"192.0.2.2/24","next_hop_hostname":"PublicServer_edge","proxy_cidrs":"192.0.2.0/24 invalid\t203.0.113.3"},
+            {"ipv4":"192.0.2.2/24","next_hop_hostname":"PublicServer_edge","proxy_cidrs":"0.0.0.0/0 100.64.0.0/24 192.0.2.0/24 invalid\t203.0.113.3"},
             {"ipv4":"192.0.2.3/24","next_hop_hostname":"PublicServer_edge","proxy_cidrs":"203.0.113.1, 203.0.113.2/32","config":{"network_secret":secret}},
             {"ipv4":"192.0.2.4","next_hop_hostname":"direct","proxy_cidrs":secret},
             {"ipv4":"192.0.2.5","next_hop_hostname":"PublicServer_edge"}
         ]);
-        let mut status = Status::default();
+        let mut status = MeshStatusReport::default();
         let peers = peers.as_array().unwrap();
         for routes_ok in [false, true] {
-            let mut degraded = Status::default();
+            let mut degraded = MeshStatusReport::default();
             degraded.parse_rpc(peers, &[], routes_ok);
             assert_eq!(degraded.peers[0].rtt_ms, Some(510.5));
+            assert!(degraded.rpc_partial);
             assert!(degraded.peers[1].rtt_ms.is_none());
         }
         status.parse_rpc(peers, routes.as_array().unwrap(), true);
+        assert!(!status.rpc_partial);
         let out = serde_json::to_string_pretty(&status).unwrap();
         assert!(
             !out.contains(&secret) && !out.contains("network_secret") && !out.contains("config")
         );
+        assert!(status.proxy_anchor("100.64.0.2".parse().unwrap()).is_none());
         let local = status.local.unwrap();
         assert_eq!(local.hostname, "first");
         assert_eq!(local.version, "v2.7.2");
         assert_eq!(status.relays[0].name, "edge");
         assert_eq!(status.relays[0].rtt_ms, Some(9.5));
         assert_eq!(status.peers[0].route, "mesh-direct");
-        assert_eq!(
-            status.peers[0].proxy_cidrs,
-            ["192.0.2.0/24", "203.0.113.3/32"]
-        );
+        assert_eq!(status.peers[0].proxy_cidrs, ["203.0.113.3/32"]);
         assert!(status.peers[2].proxy_cidrs.is_empty());
         assert_eq!(status.peers[1].route, "mesh-relay");
         assert_eq!(
