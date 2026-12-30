@@ -211,7 +211,8 @@ def main() -> int:
         data = private / "data"
         data.mkdir(parents=True)
         shutil.copyfile(ROOT / "tests/fixtures/fleet.toml", data / "fleet.toml")
-        hosts = tomllib.loads((data / "fleet.toml").read_text())["hosts"]
+        fleet = tomllib.loads((data / "fleet.toml").read_text())
+        hosts = fleet["hosts"]
         key = Path(tmp) / "identity"
         subprocess.run(["chezmoi", "age-keygen", "-o", key], env=env, capture_output=True, check=True)
         secrets["ageRecipient"] = next(line.split()[-1] for line in key.read_text().splitlines()
@@ -240,7 +241,9 @@ def main() -> int:
             env=env, text=True,
         )
         assert [line for line in ssh.splitlines() if line.startswith("hostname ")] == [
-            "hostname alpha", "hostname lab-node", "hostname zulu",
+            "hostname alpha alpha-mesh alpha-campus",
+            "hostname lab-node lab-node-mesh lab-node-campus",
+            "hostname zulu zulu-mesh zulu-campus",
         ]
         assert ssh.count("login_shell $HOME/.pixi/bin/zsh") == ssh.count("env SHELL=$HOME/.pixi/bin/zsh") == 3
 
@@ -392,7 +395,7 @@ def main() -> int:
             spec = hosts[host]
             if "alma" in spec.get("extra_bundles", []) or "alma" in spec.get("bundles", []):
                 shutil.copyfile(ROOT / "private_dot_config/systemd/user/alma-server.service", units / "alma-server.service")
-            if spec.get("tunnels"):
+            if fleet["network"]["tunnels"].get(host):
                 shutil.copyfile(ROOT / "private_dot_config/systemd/user/ssh-tunnel@.service", units / "ssh-tunnel@.service")
             stub_bin = case_home / "stub-bin"
             stub_bin.mkdir()
@@ -506,7 +509,7 @@ def main() -> int:
         assert not any("restart --no-block wg.service" in line for line in sc_ws_d), sc_ws_d
         assert "network wg refresh-ssh" in df_ws_d, df_ws_d
 
-        # 6. Minimal source tree without app/, secrets.toml, vpns.toml, encrypted files, or pixi subtables
+        # 6. Minimal source tree without app/, secrets.toml, network.toml, encrypted files, or pixi subtables
         #    renders core templates cleanly, enforces fail-closed guards, and supports `theme --no-externals`.
         min_root = Path(tmp) / "minimal-src"
         min_home = Path(tmp) / "minimal-home"
@@ -514,7 +517,7 @@ def main() -> int:
         for rel in (
             ".chezmoi.toml.tmpl",
             ".chezmoiignore",
-            ".chezmoitemplates/effective-host",
+            ".chezmoitemplates/effective-host", ".chezmoitemplates/effective-network",
             ".chezmoitemplates/effective-pixi",
             ".chezmoitemplates/software-selection",
             ".chezmoitemplates/theme-targets",

@@ -40,7 +40,7 @@ MISE_ROUTES: dict[str, tuple[tuple[str, frozenset[str] | None], ...]] = {
     "zotero-mcp-server": (("skills", None),),
     "herdr": (("integrations", frozenset({"herdr"})),),
     "pnpm": (("integrations", frozenset({"pnpm"})),),
-    "dotfiles": (("user-services", frozenset({"wg"})),),
+    "dotfiles": (("user-services", frozenset({"wg", "mesh"})),),
 }
 FETCH_ROUTES: dict[str, tuple[tuple[str, frozenset[str] | None], ...]] = {
     "alma-server": (("user-services", frozenset({"alma"})),),
@@ -49,7 +49,7 @@ FETCH_ROUTES: dict[str, tuple[tuple[str, frozenset[str] | None], ...]] = {
 _STATUS_SEVERITY = {"skipped": 0, "ok": 1, "deferred": 2, "error": 3}
 _ITEMIZED_DOMAIN_META: dict[str, tuple[tuple[str, ...], str, str, str]] = {
     "integrations": (("pnpm", "herdr", "source_repo", "zotero"), "integration", "integration_failed", "Zotero setup deferred"),
-    "user-services": (("refresh", "tunnels", "vpns", "wg", "alma"), "service", "service_failed", "user services deferred"),
+    "user-services": (("refresh", "tunnels", "vpns", "wg", "mesh", "alma"), "service", "service_failed", "user services deferred"),
 }
 _DOMAIN_HANDLERS: dict[str, Callable[[ReconcileContext, dict[str, Any] | None, set[str] | None], DomainOutcome]] = {
     "secrets": lambda ctx, _prev, _sub: reconcile_secrets(ctx),
@@ -137,7 +137,7 @@ def _plan_domains(ctx: ReconcileContext, explicit_domains: list[str] | None) -> 
             _merge_route_targets(allowed, targets)
     elif ctx.trigger == "fetch":
         req_tools = _requested_tools(ctx)
-        for targets in ([FETCH_ROUTES[t] for t in req_tools if t in FETCH_ROUTES] if req_tools else [FETCH_ROUTES["alma-server"]]):
+        for targets in ([FETCH_ROUTES[t] for t in req_tools if t in FETCH_ROUTES] if req_tools else FETCH_ROUTES.values()):
             _merge_route_targets(allowed, targets)
     elif ctx.trigger == "upgrade":
         layers = ctx.layers or {"mise", "pixi", "fetch", "sheldon"}

@@ -1,4 +1,5 @@
 use crate::alma::{self, AlmaAction};
+use crate::mesh::{self, MeshAction};
 use crate::platform::unit_is_active;
 use crate::network::{
     MuxCleanResult, MuxState, MuxReportEntry, collect_mux, clean_mux_socket, collect_tunnel, current_report,
@@ -27,6 +28,11 @@ pub enum NetworkAction {
         #[command(subcommand)]
         action: Option<VpnAction>,
     },
+    /// Manage the EasyTier overlay mesh (mesh0) and its SSH aliases
+    Mesh {
+        #[command(subcommand)]
+        action: Option<MeshAction>,
+    },
     /// Manage WireGuard L3 mesh (kernel wg0 via NetworkManager on peers; sing-box on the hub)
     Wg {
         #[command(subcommand)]
@@ -42,7 +48,7 @@ pub enum NetworkAction {
         #[command(subcommand)]
         action: Option<AlmaAction>,
     },
-    /// Manage Herdr SSH machine federation (status, sync, add, enable, disable, reconnect, remove)
+    /// Manage remote Herdr terminal machines over SSH (status, sync, add, enable, disable, reconnect, remove)
     Herdr {
         #[command(subcommand)]
         action: Option<crate::herdr::HerdrAction>,
@@ -316,6 +322,7 @@ pub fn cmd_network(action: Option<NetworkAction>) -> Result<i32> {
         NetworkAction::Status { json } => cmd_status(json),
         NetworkAction::Tui => crate::tui::run_with_tab(crate::tui::app::Tab::Network),
         NetworkAction::Vpn { action } => vpn::cmd_vpn(action),
+        NetworkAction::Mesh { action } => mesh::cmd_mesh(action),
         NetworkAction::Wg { action } => wg::cmd_wg(action),
         NetworkAction::Tunnel { action } => cmd_tunnel(action.unwrap_or(TunnelAction::Status)),
         NetworkAction::Alma { action } => alma::cmd_alma(action),
@@ -416,6 +423,35 @@ fn cmd_status(json_out: bool) -> Result<i32> {
         }
     }
 
+    if let Some(mesh) = &report.mesh {
+        let (st, state) = if mesh.degraded() {
+            ("warn", u.yellow(&mesh.state))
+        } else if mesh.active() {
+            ("on", u.green(&mesh.state))
+        } else {
+            ("off", u.dim(&mesh.state))
+        };
+        let mut parts = vec![
+            state,
+            u.dim(&format!("intent {}", mesh.intent_label())),
+            u.dim(if mesh.interface {
+                "mesh0 up"
+            } else {
+                "mesh0 down"
+            }),
+            u.dim(if mesh.ssh {
+                "SSH active"
+            } else {
+                "SSH fallback"
+            }),
+            u.dim(&format!("{} peers", mesh.peers.len())),
+        ];
+        if mesh.rpc_partial {
+            parts.push(u.yellow("partial RPC"));
+        }
+        u.print_status_row(st, "mesh", &parts.join(&sep));
+    }
+
     // WireGuard
     if let Some(wg) = &report.wg {
         let (st, styled) = match wg.state.as_str() {
@@ -507,10 +543,10 @@ fn cmd_status(json_out: bool) -> Result<i32> {
     if !report.peers.is_empty() {
         println!();
         for p in &report.peers {
-            let route_lbl = semantic_route_label(&report, &p.route_kind);
+            let route_lbl = semantic_route_label(&report, p.route_class);
             let mut parts: Vec<String> = Vec::new();
             let st = match p.rtt_ms {
-                Some(ms) if ms >= warn_rtt_threshold_ms(p.is_campus) => {
+                Some(ms) if ms >= warn_rtt_threshold_ms(p.route_class) => {
                     parts.push(u.yellow(&format_ms(ms)));
                     "ok"
                 }
@@ -518,7 +554,11 @@ fn cmd_status(json_out: bool) -> Result<i32> {
                     parts.push(u.green(&format_ms(ms)));
                     "on"
                 }
-                None if p.is_campus && report.underlay.mode == "off-campus" => "off",
+                None if p.via_mesh() && p.probe_ip.is_none() => {
+                    parts.push(u.dim(&p.route_detail));
+                    "info"
+                }
+                None if p.campus_paused(&report.underlay.mode) => "off",
                 None if p.probe_ip.is_none() => "info",
                 None => {
                     parts.push(u.yellow("unreachable"));

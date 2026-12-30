@@ -3,6 +3,8 @@
 
 Enforces defense-in-depth isolation aligned with .chezmoidata/policy.toml
 (deployed to ~/.config/dotfiles/policy.json):
+  - Landlock denies TCP connects to reserved and policy-blocked ports,
+    except Alma's own default port when in use.
   - Private PID namespace (`--unshare-pid`) hides host `/proc` processes.
   - System root `/` is mounted read-only (`--ro-bind / /`), `/run`, `/var/tmp`,
     `/mnt`, and `/media` are replaced with empty tmpfs mounts (recreating any
@@ -35,7 +37,6 @@ import os
 from pathlib import Path
 import shutil
 import stat
-import subprocess
 import sys
 import urllib.parse
 
@@ -122,6 +123,8 @@ DEFAULT_POLICY = {
             ".local/share/dotfiles/wg",
             ALMA_OWN_DATA_REL,
             ".config/dotfiles/alma",
+            ".config/dotfiles/mesh",
+            ".local/share/dotfiles/mesh",
             ".config/dotfiles/wireguard",
             ".local/share/dotfiles/personal",
             ".local/share/dotfiles-private",
@@ -152,7 +155,8 @@ DEFAULT_POLICY = {
         ],
     },
     "jail": {
-        "hide_system_dirs": ["/etc/ssh/ssh_config.d"],
+        "hide_system_dirs": ["/etc/ssh/ssh_config.d", "/run/dbus"],
+        "blocked_tcp_ports": [int(ALMA_DEFAULT_PORT), 23004],
     },
 }
 
@@ -268,7 +272,11 @@ def load_policy(home: Path, raw_env: dict[str, str]) -> dict:
             if any(_path_is_under(home / rel, root) or _path_is_under(root, home / rel) for root in roots):
                 raise ValueError(f"home_ro_files overlaps protected path: {rel}")
         hidden = DEFAULT_POLICY["jail"]["hide_system_dirs"] + jail.get("hide_system_dirs", [])
-        return {"secrets": secrets, "jail": {"hide_system_dirs": _dedupe_strs(hidden)}}
+        ports = set(DEFAULT_POLICY["jail"]["blocked_tcp_ports"]).union(jail.get("blocked_tcp_ports", []))
+        return {"secrets": secrets, "jail": {
+            "hide_system_dirs": _dedupe_strs(hidden),
+            "blocked_tcp_ports": sorted(ports),
+        }}
     except (OSError, ValueError) as exc:
         raise SystemExit(f"alma-server-sandbox: invalid policy.json at {path}: {exc}") from exc
 
@@ -490,9 +498,9 @@ def open_verified_private_data_dir(home: Path, data_dir: Path) -> int:
 
 def validate_port(raw: str | None) -> str:
     cand = (raw or "").strip() or ALMA_DEFAULT_PORT
-    if cand.isdigit() and 1 <= int(cand) <= 65535:
-        return cand
-    return ALMA_DEFAULT_PORT
+    if not cand.isascii() or not cand.isdigit() or len(cand) > 5 or not 1 <= int(cand) <= 65535:
+        raise SystemExit("alma-server-sandbox: invalid ALMA_PORT")
+    return str(int(cand))
 
 
 def validate_proxy_env_var(key: str, raw: str) -> str | None:
@@ -602,6 +610,11 @@ def collect_plan(
     alma_data_dir = home / ALMA_OWN_DATA_REL
     alma_data_real = Path(os.path.realpath(alma_data_dir))
     alma_port = env["ALMA_PORT"]
+    blocked_ports = set(jail["blocked_tcp_ports"])
+    if alma_port == ALMA_DEFAULT_PORT:
+        blocked_ports.discard(int(alma_port))
+    elif int(alma_port) in blocked_ports:
+        raise SystemExit(f"alma-server-sandbox: reserved ALMA_PORT: {alma_port}")
     herdr_socket = Path(env["HERDR_SOCKET_PATH"])
     home_real = Path(os.path.realpath(home))
 
@@ -808,6 +821,7 @@ def collect_plan(
         "alma_bin": Path(alma_bin),
         "alma_data_dir": alma_data_dir,
         "alma_port": str(alma_port),
+        "blocked_tcp_ports": sorted(blocked_ports),
         "herdr_socket": herdr_socket,
         "run_dns_file": run_dns_file,
         "run_dns_symlinks": run_dns_symlinks,
@@ -913,32 +927,20 @@ def build_bwrap_argv(
     return argv
 
 
-def bwrap_available(path_env: str | None) -> bool:
-    if not shutil.which("bwrap", path=path_env):
-        return False
-    try:
-        res = subprocess.run(
-            [
-                "bwrap",
-                "--unshare-pid",
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--",
-                "/bin/true",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-            check=False,
-        )
-        return res.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+def resolve_dotfiles(raw_env: dict[str, str]) -> str:
+    runtime = Path(__file__).resolve().parent
+    target = runtime.parent / "target"
+    for candidate in (
+        raw_env.get("DOTFILES_ENGINE_BIN"),
+        raw_env.get("DOTFILES_APP_BIN"),
+        runtime.parent.parent / "dotfiles",
+        target / "release/dotfiles",
+        target / "debug/dotfiles",
+        "dotfiles",
+    ):
+        if candidate and (binary := shutil.which(str(candidate), path=raw_env.get("PATH", ""))):
+            return binary
+    raise SystemExit("alma-server-sandbox: dotfiles engine required for Landlock TCP isolation")
 
 
 def main() -> int:
@@ -967,6 +969,7 @@ def main() -> int:
             "backend": plan["backend"],
             "alma_data_dir": str(plan["alma_data_dir"]),
             "alma_port": plan["alma_port"],
+            "blocked_tcp_ports": plan["blocked_tcp_ports"],
             "herdr_socket": str(plan["herdr_socket"]),
             "run_dns_file": str(plan["run_dns_file"]) if plan["run_dns_file"] else None,
             "run_dns_symlinks": [[tgt, str(link)] for tgt, link in plan["run_dns_symlinks"]],
@@ -991,12 +994,18 @@ def main() -> int:
         )
         return 1
 
-    if not bwrap_available(env.get("PATH")):
-        sys.stderr.write(
-            "alma-server-sandbox: bubblewrap (bwrap --unshare-pid) is unavailable; "
-            "refusing to run closed-source alma-server unsandboxed\n"
-        )
-        return 1
+    engine = resolve_dotfiles(raw_env)
+    helper = [engine, "__alma-exec-bwrap"]
+    for port in plan["blocked_tcp_ports"]:
+        helper.extend(["--port", str(port)])
+
+    for entry in os.listdir("/proc/self/fd"):
+        try:
+            fd = int(entry)
+            if fd > 2:
+                os.set_inheritable(fd, False)
+        except OSError:
+            pass
 
     opened_fds: list[int] = []
     try:
@@ -1022,7 +1031,8 @@ def main() -> int:
             dns_file_fd=dns_file_fd,
             herdr_sock_fd=herdr_sock_fd,
         )
-        os.execvpe("bwrap", argv, env)
+        # The engine resolves and checks bwrap itself; pass only its arguments.
+        os.execvpe(engine, [*helper, "--", *argv[1:]], env)
     except BaseException:
         for fd in opened_fds:
             try:

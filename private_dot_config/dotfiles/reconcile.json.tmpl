@@ -1,6 +1,5 @@
 {{- /*
 Hermetic declarative manifest for dotfiles-reconcile.
-Digest the authoritative VPN source, including comments and whitespace.
 */ -}}
 {{- $h := includeTemplate "effective-host" . | fromJson -}}
 {{- $dataHome := env "XDG_DATA_HOME" | default (joinPath .chezmoi.homeDir ".local/share") -}}
@@ -21,12 +20,7 @@ Digest the authoritative VPN source, including comments and whitespace.
 {{- if and (not $offline) $h.manageSystem -}}
 {{-   $sysRoots := list -}}
 {{-   range $b := $h.bundles -}}
-{{-     if or (eq $h.kind "profile") (ne $b $h.name) -}}
-{{-       $sysRoots = append $sysRoots (joinPath $.chezmoi.sourceDir "system" $b) -}}
-{{-     end -}}
-{{-   end -}}
-{{-   if eq $h.kind "host" -}}
-{{-     $sysRoots = append $sysRoots (joinPath $.chezmoi.sourceDir "system" $h.host) -}}
+{{-     $sysRoots = append $sysRoots (joinPath $.chezmoi.sourceDir "system" $b) -}}
 {{-   end -}}
 {{-   if stat (joinPath $privDir "system") -}}
 {{-     range $b := $h.bundles -}}
@@ -54,6 +48,7 @@ Digest the authoritative VPN source, including comments and whitespace.
 {{-   $systemTreeDigest = (join "\n" $sysParts | sha256sum) -}}
 {{- end -}}
 {{- $tmplDigests := dict
+      "alma_policy" (dict "rel" "private_dot_config/dotfiles/policy.json.tmpl" "required" $h.alma)
       "pixi_global" (dict "rel" "dot_pixi/manifests/pixi-global.toml.tmpl" "required" (gt (len $selection.packages) 0))
       "mise_config" (dict "rel" "private_dot_config/mise/config.toml.tmpl" "required" (gt (len $selection.mise) 0))
       "downloads" (dict "rel" "private_dot_config/dotfiles/downloads.json.tmpl" "required" (gt (len $selection.downloads) 0))
@@ -67,18 +62,15 @@ Digest the authoritative VPN source, including comments and whitespace.
       "vpn_unit" "private_dot_config/systemd/user/vpn@.service"
       "wg_unit" "private_dot_config/systemd/user/wg.service"
       "alma_unit" "private_dot_config/systemd/user/alma-server.service"
-      "alma_policy" ".chezmoidata/policy.toml"
       "pre_commit_config" ".pre-commit-config.yaml"
       "secret_hook" ".github/scripts/check-secrets.py"
 -}}
 {{- $digests := dict "system_tree" $systemTreeDigest -}}
-{{- $vpnPath := joinPath $privDir "data/vpns.toml" -}}
-{{- if and (not $offline) (stat $vpnPath) -}}
-{{-   $_ := set $digests "vpns_config" (include $vpnPath | sha256sum) -}}
-{{- else if get $overlay "vpns_sha256" -}}
-{{-   $_ := set $digests "vpns_config" $overlay.vpns_sha256 -}}
-{{- else -}}
-{{-   $_ := set $staticDigests "vpns_config" ".chezmoidata/vpns.toml" -}}
+{{- $network := includeTemplate "effective-network" . | fromJson -}}
+{{- $vpns := get . "vpns" | default dict -}}
+{{- $_ := set $digests "vpns_config" "" -}}
+{{- if $vpns -}}
+{{-   $_ := set $digests "vpns_config" (printf "json:%s" ($vpns | toJson | sha256sum)) -}}
 {{- end -}}
 {{- range $k, $entry := $tmplDigests -}}
 {{-   if or $entry.required (stat (joinPath $.chezmoi.sourceDir $entry.rel)) -}}
@@ -347,10 +339,11 @@ Digest the authoritative VPN source, including comments and whitespace.
       "manage_system" $h.manageSystem
       "refresh_service" (has "refresh" $selection.hardware_providers)
       "wg" $h.wg
+      "mesh" $h.mesh
       "alma" $h.alma
       "alma_always_on" $h.almaAlwaysOn
-      "tunnels" $h.tunnels
-      "vpns" $h.vpns
+      "tunnels" $network.tunnels
+      "vpns" $network.vpns
       "companions" $h.companions
       "pixi" (includeTemplate "effective-pixi" . | fromJson)
       "secrets" (get . "secrets" | default dict)

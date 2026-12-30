@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
 import shlex
 import shutil
 import socket
@@ -120,8 +121,63 @@ for hw_cmd in ("hardware", "hw", "host"):
 
 for net_cmd in ("network", "net"):
     net_help = subprocess.run([*CMD, net_cmd, "--help"], text=True, capture_output=True, check=True)
-    for sub in ("status", "tui", "vpn", "wg", "tunnel", "alma", "herdr", "mux"):
+    for sub in ("status", "tui", "vpn", "mesh", "wg", "tunnel", "alma", "herdr", "mux"):
         assert sub in net_help.stdout, net_help.stdout
+
+with tempfile.TemporaryDirectory(prefix="dotfiles-mesh-cli-") as td:
+    home = Path(td)
+    stubs = home / "bin"
+    stubs.mkdir()
+    log = home / "calls"
+    unit = f"dotfiles-mesh@{pwd.getpwuid(os.getuid()).pw_name}.service"
+    env = {"HOME": td, "USER": "ignored", "PATH": str(stubs), "DOTFILES_VPN_FORCE_TTY": "1",
+           "XDG_DATA_HOME": str(home / "data"), "XDG_STATE_HOME": str(home / "state")}
+    mesh_cmd = [*CMD, "network", "mesh"]
+
+    def mesh_run(*args, jailed=False):
+        return subprocess.run([*mesh_cmd, *args], env={**env, "DOTFILES_AGENT_JAIL": "1" if jailed else "0"},
+                              capture_output=True, text=True, check=True, timeout=3)
+
+    assert "refresh-ssh" not in mesh_run("--help").stdout
+    starter = mesh_run("init")
+    manifest = home / ".local/share/dotfiles/personal/mesh/manifest.toml"
+    identity = tomllib.loads(manifest.read_text())["identity"]
+    assert identity["network_secret"] not in starter.stdout + starter.stderr
+    assert "dotfiles overlay add --tier personal" in starter.stdout
+    cli = home / ".local/opt/dotfiles/easytier/current/easytier-cli"
+    cli.parent.mkdir(parents=True)
+    for exe, body in [(stubs / "systemctl", 'echo active'), (stubs / "journalctl", ":"),
+                      (cli, 'echo \'[{"cost":"Local","hostname":"example","ipv4":"192.0.2.1"}]\'')]:
+        exe.write_text('#!/bin/sh\necho "$*" >> "$HOME/calls"\n' + body + "\n")
+        exe.chmod(0o755)
+    assert json.loads(mesh_run("status", "--json", jailed=True).stdout)["state"] == "unavailable"
+    denied = subprocess.run([*mesh_cmd, "logs"], env={**env, "DOTFILES_AGENT_JAIL": "1"}, text=True, capture_output=True)
+    assert denied.returncode and "unjailed session" in denied.stderr
+    assert not log.exists()
+    result = mesh_run("status", "--json")
+    assert json.loads(result.stdout)["local"]["hostname"] == "example"
+    assert identity["network_secret"] not in result.stdout + result.stderr
+    assert not (home / ".local/state").exists()
+    mesh_run("logs", "-n", "7")
+    lines = log.read_text().splitlines()
+    assert lines[0] == f"is-active {unit}"
+    assert set(lines[1:3]) == {"-p 127.0.0.1:23004 -o json peer", "-p 127.0.0.1:23004 -o json route"}
+    assert lines[3:] == [f"-u {unit} -n 7 --no-pager"]
+    dropin = home / ".ssh/config.d/10-dotfiles-mesh.conf"
+    dropin.parent.parent.mkdir(mode=0o700)
+    dropin.parent.mkdir(mode=0o700)
+    managed = "# Managed by dotfiles network mesh\n"
+    dropin.write_text(managed)
+    dropin.parent.chmod(0o775)
+    unsafe = subprocess.run([*mesh_cmd, "off"], env=env, text=True, capture_output=True)
+    assert unsafe.returncode and dropin.read_text() == managed
+    dropin.parent.chmod(0o700)
+    subprocess.run([*CMD, "network", "vpn", "ensure"], env=env, check=True, capture_output=True)
+    # Explicit on must still validate the requested (unconfigured) target.
+    assert subprocess.run([*CMD, "network", "vpn", "on", "missing"], env=env, capture_output=True).returncode
+    mesh_run("off")
+    assert not dropin.exists() and (home / ".local/state/dotfiles/mesh/enabled").read_text() == "off\n"
+    assert log.read_text().splitlines()[-2:] == [f"is-active {unit}", f"stop {unit}"]
 
 vpn_help = subprocess.run([*CMD, "network", "vpn", "--help"], text=True, capture_output=True, check=True)
 for sub in ("status", "on", "off", "toggle", "remember", "forget", "logs"):
@@ -624,6 +680,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     merged_fleet = json.loads(original_fleet)
     merged_fleet["hosts"].update(fleet_data["hosts"])
     merged_fleet["vpns"].update(fleet_data.get("vpns", {}))
+    merged_fleet["network"] = fleet_data["network"]
     merged_fleet["wireguard"] = fleet_data.get("wireguard", {})
     fleet_file.write_text(json.dumps(merged_fleet))
     context_file.write_text(context_with_fleet_bundles)
@@ -1151,6 +1208,13 @@ exit 0
         "PATH": f"{herdr_stub_dir}{os.pathsep}{env['PATH']}",
     }
 
+    for dest, template in (("context", "context"), ("fleet", "private_fleet")):
+        path = herdr_home / f".config/dotfiles/{dest}.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(subprocess.check_output(
+            [herdr_cz, "execute-template", "--file", ROOT / f"private_dot_config/dotfiles/{template}.json.tmpl"], env=herdr_env,
+        ))
+        path.chmod(0o600)
     hs_res = subprocess.run([*CMD, "network", "herdr", "status", "--json"], env=herdr_env, text=True, capture_output=True, check=True)
     hs_rep = json.loads(hs_res.stdout)
     assert hs_rep["machine"] == "host-b" and hs_rep["probed"] is False, hs_rep
@@ -1217,8 +1281,8 @@ exit 0
     campus_fleet = {
         "host": "demo", "profile": "", "schema_version": 2, "generation": campus_context["generation"],
         "wireguard": {}, "profiles": campus_context["profiles"],
-        "hosts": {"demo": {"vpns": ["campus"], "trust": "shared", "bundles": ["crypto"]}},
-        "vpns": {"campus": {"provider": "ivanti-nc", "portal": "https://vpn.example.edu"}},
+        "hosts": {"demo": {"trust": "shared", "bundles": ["crypto"]}},
+        "vpns": {"campus": {"clients": ["demo"], "name": "Campus", "campus_ssh_host": "demo", "provider": "ivanti-nc", "portal": "https://vpn.example.edu"}},
     }
     campus_ctx_file = campus_config / "dotfiles/context.json"
     campus_ctx_file.write_text(json.dumps(campus_context))
@@ -1730,11 +1794,15 @@ exit 0
     stub_sc.write_text(
         f'#!/bin/sh\n'
         f'case "$2" in\n'
+        f'  list-units) if [ -f "{sc_state}" ]; then echo "wg.service loaded active running WG"; fi; exit 0 ;;\n'
         f'  enable) touch "{sc_state}"; exit 0 ;;\n'
-        f'  disable|stop) rm -f "{sc_state}"; exit 0 ;;\n'
+        f'  disable) rm -f "{sc_state}"; exit 0 ;;\n'
+        f'  stop) exit 0 ;;\n'
         f'  restart|try-restart) [ -f "{sc_state}" ] && exit 0; exit 0 ;;\n'
         f'  is-active) if [ -f "{sc_state}" ]; then echo active; exit 0; else echo inactive; exit 3; fi ;;\n'
-        f'  is-enabled) if [ -f "{sc_state}" ]; then echo enabled; exit 0; else echo disabled; exit 1; fi ;;\n'
+        f'  is-enabled)\n'
+        f'    if [ -n "$WG_TEST_ENABLE_ERROR" ]; then exit 124; fi\n'
+        f'    if [ -f "{sc_state}" ]; then echo enabled; exit 0; else echo disabled; exit 1; fi ;;\n'
         f'  *) exit 0 ;;\n'
         f'esac\n'
     )
@@ -1776,12 +1844,16 @@ exit 0
         f'    if [ -f "{nm_conn_created}" ] && [ "$req_id" = "$cur_id" ]; then\n'
         f'      ctype=$(cat "{nm_conn_type_file}" 2>/dev/null || echo wireguard)\n'
         f'      ciface=$(cat "{nm_conn_iface_file}" 2>/dev/null || echo wg0)\n'
-        f'      printf "connection.uuid:11111111-2222-3333-4444-555555555555\\nconnection.type:%s\\nconnection.interface-name:%s\\nconnection.permissions:user:%s\\n" "$ctype" "$ciface" "${{USER:-testuser}}"\n'
+        f'      printf "connection.uuid:11111111-2222-3333-4444-555555555555\\nconnection.id:%s\\nconnection.type:%s\\nconnection.interface-name:%s\\nconnection.permissions:user:%s\\nipv4.addresses:100.64.0.3/24\\n" "$cur_id" "$ctype" "$ciface" "${{USER:-testuser}}"\n'
         f'      exit 0\n'
         f'    else\n'
         f'      exit 10\n'
         f'    fi\n'
         f'    ;;\n'
+        f'  "connection delete uuid 11111111-2222-3333-4444-555555555555")\n'
+        f'    rm "{nm_conn_created}"; exit $? ;;\n'
+        f'  "-t -f UUID,TYPE connection show")\n'
+        f'    if [ -f "{nm_conn_created}" ]; then echo 11111111-2222-3333-4444-555555555555:wireguard; fi; exit 0 ;;\n'
         f'  *"connection up uuid 11111111-2222-3333-4444-555555555555"*)\n'
         f'    printf "%s\\n" "$@" > "{nm_up_argv}"\n'
         f'    last=""\n'
@@ -1803,13 +1875,13 @@ exit 0
         ctx_obj = json.loads(context_with_fleet_bundles)
         ctx_obj["host"] = host_name
         ctx_obj["profile"] = ""
-        # Mirror context.json.tmpl: strip fleet-only network fields (vpns, wg, tunnels, etc.) from context.json.
+        # Mirror context.json.tmpl: strip fleet-only relationships from context.json.
         ctx_host = {
             k: v
             for k, v in fleet_data["hosts"][host_name].items()
             if k in (
                 "profile", "trust", "description", "bundles", "extra_bundles",
-                "exclude_bundles", "manageSystem", "almaAlwaysOn", "pixi", "docs",
+                "exclude_bundles", "manageSystem", "almaAlwaysOn", "herdrServer", "pixi", "docs",
                 "extra_packages", "exclude_packages", "extra_mise", "exclude_mise",
                 "extra_downloads", "exclude_downloads",
             )
@@ -1841,6 +1913,7 @@ exit 0
         "DOTFILES_SING_BOX_BIN": str(stub_sb),
         "DOTFILES_WG_SSH_USER": "testuser",
         "DOTFILES_WG_SYS_NET": str(nm_sys_net),
+        "USER": pwd.getpwuid(os.getuid()).pw_name,
     }
     denied_wg = subprocess.run(
         [*CMD, "network", "wg", "on"],
@@ -1953,6 +2026,19 @@ exit 0
     subprocess.run([*CMD, "network", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
     assert not dropin.exists(), "wg off must remove 10-dotfiles-wg.conf"
     assert not (nm_sys_net / "wg0").exists(), "wg off must bring wg0 down"
+    assert nm_conn_created.exists(), "ordinary off must preserve the profile"
+    topology = topo_path.read_bytes()
+    sc_state.touch()
+    probe_error = subprocess.run(
+        [*CMD, "network", "wg", "off", "--retire"],
+        env={**wg_env, "WG_TEST_ENABLE_ERROR": "1"}, capture_output=True, text=True,
+    )
+    assert probe_error.returncode and "exit 124" in probe_error.stderr, probe_error
+    assert sc_state.exists() and nm_conn_created.exists()
+    for _ in range(2):
+        subprocess.run([*CMD, "network", "wg", "off", "--retire"], env=wg_env, capture_output=True, check=True)
+        assert not sc_state.exists() and not nm_conn_created.exists() and not dropin.exists()
+        assert wg_pk.read_text().strip() == gen_priv and topo_path.read_bytes() == topology
 
     # Legacy user-owned `wg0` NM profile is renamed in-place to `Test Mesh` preserving its UUID.
     gdbus_log.write_text("", encoding="utf-8")
@@ -1979,6 +2065,9 @@ exit 0
     assert "Host mesh-hub-wg\n" in ws_dropin_txt
     subprocess.run([*CMD, "network", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
     assert not dropin.exists(), "responder wg off must remove 10-dotfiles-wg.conf"
+    sc_state.touch()
+    subprocess.run([*CMD, "network", "wg", "off", "--retire"], env=wg_env, capture_output=True, check=True)
+    assert not sc_state.exists() and not nm_conn_created.exists()
     deploy_wg_host("host-b")
 
     # Unrelated NM profile named `Test Mesh` must be refused instead of overwritten.

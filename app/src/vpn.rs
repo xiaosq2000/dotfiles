@@ -253,6 +253,7 @@ pub struct ResolvedVpnProfile {
     pub provider: VpnProviderKind,
     pub portal: String,
     pub campus_ssh_host: String,
+    pub campus_probe_endpoint: String,
     pub allow_stored_credentials: bool,
 }
 
@@ -390,7 +391,7 @@ pub fn login_domain(host: &str) -> Option<String> {
 pub fn load_catalog_and_configured() -> (BTreeMap<String, VpnProfileSpec>, Vec<String>) {
     let (_, data) = deployed_context(&home_dir());
     let machine = active_machine_name(&data);
-    let configured = data.resolve_target(&machine).map(|m| m.vpns).unwrap_or_default();
+    let configured = data.vpns_for(&machine);
     (data.vpns, configured)
 }
 
@@ -400,7 +401,7 @@ pub fn load_local_catalog_and_configured() -> (BTreeMap<String, VpnProfileSpec>,
     let Some((_, data)) = deployed_context_strict(&home_dir()) else {
         return (BTreeMap::new(), Vec::new());
     };
-    let configured = data.active_target().map(|m| m.vpns).unwrap_or_default();
+    let configured = data.vpns_for(&data.host);
     (data.vpns, configured)
 }
 
@@ -410,9 +411,9 @@ pub fn resolve_profile(
 ) -> Result<ResolvedVpnProfile, VpnError> {
     let spec = catalog.get(id).cloned().ok_or_else(|| {
         let path = if matches!(crate::overlay::state(), Ok(crate::overlay::State::Unattached)) {
-            ".chezmoidata/vpns.toml".to_owned()
+            ".chezmoidata/network.toml".to_owned()
         } else {
-            crate::overlay::repo().join("data/vpns.toml").display().to_string()
+            crate::overlay::repo().join("data/network.toml").display().to_string()
         };
         VpnError::Message(format!("unknown VPN profile '{id}' (declare `[vpns.{id}]` in {path})"))
     })?;
@@ -438,6 +439,7 @@ pub fn resolve_profile(
         provider,
         portal,
         campus_ssh_host: spec.campus_ssh_host,
+        campus_probe_endpoint: spec.campus_probe_endpoint,
         allow_stored_credentials,
     })
 }
@@ -3077,11 +3079,7 @@ fn has_active_tcp_ssh_or_transfer() -> bool {
 /// Corroborate whether campus SSH is reachable *through the VPN* (not physical LAN) so a
 /// campus DNS-only hiccup does not tear down an otherwise healthy tunnel.
 fn campus_reachable_over_vpn(profile: &ResolvedVpnProfile) -> bool {
-    let Some(endpoint) = resolve_ssh_campus_endpoint(&profile.campus_ssh_host) else {
-        return false;
-    };
-    !route_uses_physical_lan(&endpoint)
-        && tcp_probe_reachable(&endpoint, Duration::from_millis(600))
+    campus_probe(profile, RouteKind::Vpn, Duration::from_millis(600))
 }
 
 pub fn tcp_probe_reachable(host_port: &str, timeout: Duration) -> bool {
@@ -3099,33 +3097,91 @@ pub fn tcp_probe_reachable(host_port: &str, timeout: Duration) -> bool {
 /// Resolve `(hostname, port)` from local `~/.ssh/config` via `ssh -G <alias>` without
 /// hardcoding private campus IP addresses in this public repository.
 fn resolve_ssh_campus_endpoint(ssh_alias: &str) -> Option<String> {
-    if ssh_alias.is_empty() || which("ssh").is_none() {
-        return None;
-    }
-    let (rc, out, _) = crate::process::capture(
-        Command::new("ssh").args(["-G", ssh_alias]).env("DOTFILES_PASSIVE_PROBE", "1").env("DOTFILES_VPN_AUTO", "0"),
-        Duration::from_secs(10),
-    )?;
-    if rc != 0 {
-        return None;
-    }
-    let mut hostname = None;
-    let mut port: u16 = 22;
-    for line in out.lines() {
-        if let Some(h) = line.strip_prefix("hostname ") {
-            hostname = Some(h.trim().to_string());
-        } else if let Some(p) = line.strip_prefix("port ")
-            && let Ok(parsed) = p.trim().parse::<u16>()
-        {
-            port = parsed;
-        }
-    }
-    let host = hostname?;
+    let cfg = crate::ssh_config::resolve(&home_dir(), ssh_alias)?;
+    let host = cfg.hostname;
+    let port = cfg.port;
     // Ignore unresolved alias echoes or local ProxyJump loopback listeners.
     if host == ssh_alias || is_loopback_host(&host) {
         return None;
     }
+    Some(match host.parse::<IpAddr>() {
+        Ok(ip) => SocketAddr::new(ip, port).to_string(),
+        Err(_) => format!("{host}:{port}"),
+    })
+}
+
+// Route lookup and TCP connect must use the same address, but a failed
+// IPv6 candidate must not prevent trying a working IPv4 destination.
+fn campus_destinations(endpoint: Option<impl ToSocketAddrs>) -> impl Iterator<Item = SocketAddr> {
+    endpoint
+        .and_then(|s| s.to_socket_addrs().ok())
+        .into_iter()
+        .flatten()
+        .filter(|a| campus_address(a.ip()))
+}
+
+fn campus_address(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+}
+
+fn campus_endpoint(raw: &str) -> Option<String> {
+    if let Ok(ip) = raw.parse::<IpAddr>() {
+        return campus_address(ip).then(|| SocketAddr::new(ip, 22).to_string());
+    }
+    if let Ok(addr) = raw.parse::<SocketAddr>() {
+        return (addr.port() != 0 && campus_address(addr.ip())).then(|| addr.to_string());
+    }
+    let (host, port) = match raw.rsplit_once(':') {
+        Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => (h, p.parse::<u16>().ok()?),
+        Some(_) => return None,
+        None => (raw, 22),
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if port == 0
+        || is_loopback_host(&host.to_ascii_lowercase())
+        || host.bytes().all(|b| b == b'.' || b.is_ascii_digit())
+        || host.len() > 253
+        || !host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return None;
+    }
     Some(format!("{host}:{port}"))
+}
+
+fn resolve_campus_with(
+    explicit: &str,
+    alias: &str,
+    mut ssh: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
+    // A configured endpoint is authoritative, even if invalid. Never fall back
+    // to running SSH Match clauses when the operator supplied a physical probe.
+    if !explicit.is_empty() {
+        return campus_endpoint(explicit);
+    }
+    if alias.is_empty() {
+        return None;
+    }
+    ssh(&format!("{alias}-campus"))
+        .and_then(|s| campus_endpoint(&s))
+        .or_else(|| ssh(alias).and_then(|s| campus_endpoint(&s)))
+}
+
+pub fn resolve_campus_probe_endpoint(profile: &ResolvedVpnProfile) -> Option<String> {
+    resolve_campus_with(
+        &profile.campus_probe_endpoint,
+        &profile.campus_ssh_host,
+        resolve_ssh_campus_endpoint,
+    )
 }
 
 pub fn has_active_campus_vpn(vpns: &[String]) -> bool {
@@ -3143,7 +3199,7 @@ pub fn has_active_campus_vpn(vpns: &[String]) -> bool {
 }
 
 pub fn resolve_ssh_campus_endpoint_pub(ssh_alias: &str) -> Option<String> {
-    resolve_ssh_campus_endpoint(ssh_alias)
+    resolve_campus_with("", ssh_alias, resolve_ssh_campus_endpoint)
 }
 
 pub fn is_fast_path_ready(target: Option<&str>) -> bool {
@@ -3157,40 +3213,56 @@ pub fn ensure_campus_for_wg(target: Option<&str>, probe: Option<String>) -> Resu
     }))
 }
 
-fn route_uses_physical_lan(host: &str) -> bool {
-    if which("ip").is_none() {
-        return false;
-    }
-    let host_only = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
-    let (rc, out, _) = run_probe("ip", &["-4", "-o", "route", "get", host_only]);
-    if rc != 0 {
-        return false;
-    }
-    let tokens: Vec<&str> = out.split_whitespace().collect();
-    for win in tokens.windows(2) {
-        if win[0] == "dev" {
-            let dev = win[1];
-            return dev != "lo"
-                && !dev.starts_with("vpn")
-                && !dev.starts_with("tun")
-                && !dev.starts_with("tap")
-                && !dev.starts_with("wg")
-                && !dev.starts_with("ppp");
-        }
-    }
-    false
+fn parse_route_get_dev(out: &str) -> Option<&str> {
+    let mut parts = out.split_whitespace();
+    parts.find(|s| *s == "dev")?;
+    parts.next()
 }
 
-/// True when the campus endpoint is directly reachable over a physical LAN/Wi-Fi link
-/// (not through `vpn0`/`tun*`), allowing the supervisor to stand by while on campus.
-pub fn is_directly_on_campus(profile: &ResolvedVpnProfile, nm_vpn_active: bool) -> bool {
-    let Some(endpoint) = resolve_ssh_campus_endpoint(&profile.campus_ssh_host) else {
-        return false;
-    };
-    if nm_vpn_active && !route_uses_physical_lan(&endpoint) {
-        return false;
+fn is_physical_lan_dev(dev: &str) -> bool {
+    !dev.is_empty()
+        && dev != "lo"
+        && !["mesh", "vpn", "tun", "tap", "wg", "ppp"]
+            .iter()
+            .any(|prefix| dev.starts_with(prefix))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RouteKind {
+    Physical,
+    Vpn,
+    Other,
+}
+
+fn classify_route(out: &str) -> RouteKind {
+    match parse_route_get_dev(out) {
+        Some(dev) if dev.starts_with("vpn") || dev.starts_with("tun") => RouteKind::Vpn,
+        Some(dev) if is_physical_lan_dev(dev) => RouteKind::Physical,
+        _ => RouteKind::Other,
     }
-    tcp_probe_reachable(&endpoint, Duration::from_millis(350))
+}
+
+fn route_dev_kind(addr: SocketAddr) -> RouteKind {
+    let family = if addr.is_ipv4() { "-4" } else { "-6" };
+    let (rc, out, _) = run_probe(
+        "ip",
+        &[family, "-o", "route", "get", &addr.ip().to_string()],
+    );
+    if rc == 0 {
+        classify_route(&out)
+    } else {
+        RouteKind::Other
+    }
+}
+
+fn campus_probe(profile: &ResolvedVpnProfile, kind: RouteKind, timeout: Duration) -> bool {
+    campus_destinations(resolve_campus_probe_endpoint(profile)).any(|addr| {
+        route_dev_kind(addr) == kind && TcpStream::connect_timeout(&addr, timeout).is_ok()
+    })
+}
+
+pub fn is_directly_on_campus(profile: &ResolvedVpnProfile, _nm_vpn_active: bool) -> bool {
+    campus_probe(profile, RouteKind::Physical, Duration::from_millis(350))
 }
 
 fn has_non_vpn_default_route() -> bool {
@@ -3341,6 +3413,7 @@ fn can_reuse_active_tunnel(
 
 #[derive(Debug, Clone, Copy)]
 struct ConnectOptions {
+    abort_on_mesh: bool,
     allow_gui: bool,
     force_tcp: bool,
     wait_retry: Option<Duration>,
@@ -3378,6 +3451,9 @@ fn connect_profile_unlocked(
         return Ok(Some(rtt));
     }
 
+    if options.abort_on_mesh && mesh_dropin_present() {
+        return Ok(None);
+    }
     let browser = find_browser()?;
     ensure_nm_connection(profile, options.force_tcp)?;
     let profile_dir = paths.chrome_profile_dir(&profile.id);
@@ -3393,6 +3469,9 @@ fn connect_profile_unlocked(
         },
         uerr,
     )?;
+    if options.abort_on_mesh && mesh_dropin_present() {
+        return Ok(None);
+    }
     connect_nm(&profile.name, profile.provider, &dsid, &profile.portal)?;
     let rtt = probe_active_tunnel(profile, PROBE_TIMEOUT);
     let verified = rtt.map(|_| now_epoch());
@@ -3695,6 +3774,7 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                     &paths,
                     &profile,
                     ConnectOptions {
+                        abort_on_mesh: false,
                         allow_gui: false,
                         force_tcp: keep_tcp,
                         wait_retry: None,
@@ -3777,6 +3857,7 @@ pub fn collect_vpn(
                 provider: VpnProviderKind::IvantiPulse,
                 portal: String::new(),
                 campus_ssh_host: String::new(),
+                campus_probe_endpoint: String::new(),
                 allow_stored_credentials: false,
             });
             let (svc_active, service_state) = unit_service_state(id);
@@ -3916,6 +3997,7 @@ pub(crate) fn collect_vpn_bootstrap(
                 provider: VpnProviderKind::IvantiPulse,
                 portal: String::new(),
                 campus_ssh_host: String::new(),
+                campus_probe_endpoint: String::new(),
                 allow_stored_credentials: false,
             });
             let rt = read_runtime_state(&paths, id);
@@ -4049,8 +4131,17 @@ pub fn set_vpn_targets_off(targets: &[String], catalog: &BTreeMap<String, VpnPro
 
 /// Zero-subprocess `<1ms` fast-path for SSH `Match ... exec "dotfiles network vpn ensure ..."`.
 /// Runs before loading deployed data or invoking `nmcli`.
+fn mesh_dropin_at(home: &Path) -> bool {
+    home.join(crate::mesh::DROPIN).is_file()
+}
+
+pub fn mesh_dropin_present() -> bool {
+    mesh_dropin_at(&home_dir())
+}
+
 fn try_ensure_fast_path(target: Option<&str>) -> bool {
-    if env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1")
+    if mesh_dropin_present()
+        || env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1")
         || env::var("DOTFILES_VPN_AUTO").as_deref() == Ok("0")
         || env::var("DOTFILES_PASSIVE_PROBE").as_deref() == Ok("1")
     {
@@ -4244,6 +4335,7 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 &paths,
                 &profile,
                 ConnectOptions {
+                    abort_on_mesh: false,
                     allow_gui: true,
                     force_tcp: want_tcp,
                     wait_retry: wait.then_some(WAIT_RETRY_BASE),
@@ -4418,7 +4510,7 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
         }
         VpnAction::Ensure { target, probe } => {
             // Residual SSH drop-ins must not reactivate deselected profiles.
-            if configured.is_empty()
+            if mesh_dropin_present() || configured.is_empty()
                 || target.as_ref().is_some_and(|id| !configured.contains(id))
                 || env::var("DOTFILES_AGENT_JAIL").as_deref() == Ok("1")
                 || env::var("DOTFILES_VPN_AUTO").as_deref() == Ok("0")
@@ -4433,20 +4525,22 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
             }
 
             let profile = select_single_target(target.as_deref(), &configured, &catalog)?;
-            let probe_target = probe.or_else(|| resolve_ssh_campus_endpoint(&profile.campus_ssh_host));
-
-            // Direct TCP check (handles campus LAN or active VPN whose cache just rolled over).
-            if let Some(hp) = &probe_target
-                && tcp_probe_reachable(hp, Duration::from_millis(350))
-            {
+            let endpoint = probe.as_deref().and_then(campus_endpoint)
+                .or_else(|| resolve_campus_probe_endpoint(&profile));
+            let targets: Vec<_> = campus_destinations(endpoint).collect();
+            let reachable = || targets.iter().any(|addr| {
+                TcpStream::connect_timeout(addr, Duration::from_millis(350)).is_ok()
+            });
+            if reachable() {
                 return Ok(0);
             }
 
-            // Serialize all recovery and teardown with `vpn@<id>.service` via `connect_lock`.
+            // Mesh may have taken over while another VPN operation held the lock.
             let _connect_lock = acquire_connect_lock(&paths, &profile.id)?;
-            if let Some(hp) = &probe_target
-                && tcp_probe_reachable(hp, Duration::from_millis(350))
-            {
+            if mesh_dropin_present() {
+                return Ok(0);
+            }
+            if reachable() {
                 return Ok(0);
             }
             if let Some(rtt) = probe_active_tunnel(&profile, Duration::from_millis(1200)) {
@@ -4459,29 +4553,38 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 return Ok(0);
             }
 
-            // If NM claims `activated` while probes failed, cycle the stalled connection.
+            // Mesh can take over during the post-lock probes or the NM query.
+            if mesh_dropin_present() {
+                return Ok(0);
+            }
             if nm_connection_state_checked(&profile.name)?.as_deref() == Some("activated") {
-                let _ = disconnect_nm(&profile.name);
+                if mesh_dropin_present() {
+                    return Ok(0);
+                }
+                let _ = nmcli_capture(&["connection", "down", &profile.name]);
                 profile.write_state(&paths, |st| {
                     st.rtt_ms = None;
                     st.last_verified_epoch = None;
                 });
             }
 
+            if mesh_dropin_present() {
+                return Ok(0);
+            }
             uerr.print_note_stderr(
                 &format!("connecting {} VPN...", profile.name),
                 None,
             );
-            let rtt = connect_profile_unlocked(
-                &paths,
-                &profile,
-                ConnectOptions {
-                    allow_gui: true,
-                    force_tcp: false,
-                    wait_retry: None,
-                },
-                &uerr,
-            )?;
+            let options = ConnectOptions {
+                abort_on_mesh: true,
+                allow_gui: true,
+                force_tcp: false,
+                wait_retry: None,
+            };
+            let rtt = connect_profile_unlocked(&paths, &profile, options, &uerr)?;
+            if options.abort_on_mesh && mesh_dropin_present() {
+                return Ok(0);
+            }
             if which("systemctl").is_some() && !start_supervisor_unit(&profile.id) {
                 uerr.print_warn_stderr(
                     &format!("connected, but could not start {}", vpn_unit_name(&profile.id)),
@@ -4505,6 +4608,211 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn campus_probe_prefers_explicit_then_rescue_and_never_mesh() {
+        for (raw, want) in [
+            ("probe.invalid", "probe.invalid:22"),
+            ("192.0.2.1:2345", "192.0.2.1:2345"),
+            ("100.63.255.255", "100.63.255.255:22"),
+            ("100.128.0.0", "100.128.0.0:22"),
+        ] {
+            assert_eq!(
+                resolve_campus_with(raw, "peer", |_| panic!("unexpected SSH")).as_deref(),
+                Some(want)
+            );
+        }
+        for bad in [
+            "localhost",
+            "127.1.0.2",
+            "::1",
+            "[::ffff:100.64.0.1]:22",
+            "probe.invalid\n",
+            "100.64.0.0",
+            "100.127.255.255:22",
+            "peer:0",
+            "peer:65536",
+            "-oBad",
+        ] {
+            assert!(
+                resolve_campus_with(bad, "peer", |_| panic!("unexpected SSH")).is_none(),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            resolve_campus_with("", "peer", |s| {
+                assert_eq!(s, "peer-campus");
+                Some("192.0.2.2:2222".into())
+            })
+            .as_deref(),
+            Some("192.0.2.2:2222")
+        );
+        for rescue in [None, Some("100.64.10.1:22")] {
+            let mut calls = Vec::new();
+            assert_eq!(
+                resolve_campus_with("", "peer", |s| {
+                    calls.push(s.to_string());
+                    if s == "peer" {
+                        Some("192.0.2.3:22".into())
+                    } else {
+                        rescue.map(str::to_owned)
+                    }
+                })
+                .as_deref(),
+                Some("192.0.2.3:22")
+            );
+            assert_eq!(calls, ["peer-campus", "peer"]);
+        }
+        assert!(resolve_campus_with("", "peer", |_| Some("100.64.11.2:22".into())).is_none());
+    }
+
+    #[test]
+    fn ensure_rechecks_mesh_after_waiting_for_connect_lock() {
+        if env::var_os("TEST_MESH_LOCK_CHILD").is_some() {
+            let action = VpnAction::Ensure {
+                target: Some("sample".into()),
+                probe: None,
+            };
+            assert_eq!(cmd_vpn(Some(action)).unwrap(), 0);
+            return;
+        }
+        let home = env::temp_dir().join(format!("mesh-lock-{}", std::process::id()));
+        let config = home.join(".config/dotfiles/context.json");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let mut context = json!({
+            "schema_version":2,"source_dir":"source","working_tree":"home","host":"first",
+            "hosts":{"first":{"bundles":[]}}
+        });
+        context["generation"] = json!(crate::infra::canonical_generation(
+            &serde_json::from_value(context.clone()).unwrap()
+        ).unwrap());
+        fs::write(&config, context.to_string()).unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let fleet = config.with_file_name("fleet.json");
+        context["vpns"] = json!({"sample": {
+            "clients":["first"], "name":"sample", "provider":"ivanti-nc",
+            "portal":"https://vpn.invalid", "campus_ssh_host":"first"
+        }});
+        fs::write(&fleet, context.to_string()).unwrap();
+        fs::set_permissions(&fleet, fs::Permissions::from_mode(0o600)).unwrap();
+        let nmcli = home.join("nmcli");
+        fs::write(
+            &nmcli,
+            "#!/bin/sh\necho called >> \"$HOME/calls\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&nmcli, fs::Permissions::from_mode(0o755)).unwrap();
+        let paths = VpnPaths::under_root(&home);
+        let lock = acquire_connect_lock(&paths, "sample").unwrap();
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "vpn::tests::ensure_rechecks_mesh_after_waiting_for_connect_lock",
+            ])
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", &home)
+            .env("TEST_MESH_LOCK_CHILD", "1")
+            .env("DOTFILES_VPN_FORCE_TTY", "1");
+        let mut child = command.spawn().unwrap();
+        let fds = format!("/proc/{}/fd", child.id());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !fs::read_dir(&fds).unwrap().flatten().any(|fd| {
+            fs::read_link(fd.path()).is_ok_and(|p| p == paths.connect_lock_path("sample"))
+        }) {
+            assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let dropin = home.join(crate::mesh::DROPIN);
+        fs::create_dir_all(dropin.parent().unwrap()).unwrap();
+        fs::write(&dropin, "# Managed by dotfiles network mesh\n").unwrap();
+        drop(lock);
+        assert!(child.wait().unwrap().success());
+        assert!(!home.join("calls").exists());
+
+        // Publish from a probe or the inner reuse query. No NM, browser,
+        // or supervisor command may follow takeover.
+        fs::write(
+            &nmcli,
+            r#"#!/bin/sh
+echo "$0 $*" >> "$HOME/calls"
+case "$*" in
+    *IP4.DNS*) [ "$TAKEOVER" = dns ] || exit 0 ;;
+    *NAME,STATE*)
+        if [ "$TAKEOVER" = reuse ]; then
+            echo "sample:inactive"
+            [ -e "$HOME/queried" ] || { : > "$HOME/queried"; exit 0; }
+        else
+            echo "sample:$TAKEOVER"
+        fi ;;
+    *) exit 1 ;;
+esac
+echo '# Managed by dotfiles network mesh' > "$HOME/.ssh/config.d/10-dotfiles-mesh.conf"
+"#,
+        )
+        .unwrap();
+        for tool in ["google-chrome", "systemctl"] {
+            fs::hard_link(&nmcli, home.join(tool)).unwrap();
+        }
+        for (phase, expected) in [("dns", 1), ("activated", 2), ("inactive", 2), ("reuse", 3)] {
+            fs::remove_file(&dropin).unwrap();
+            fs::write(home.join("calls"), "").unwrap();
+            assert!(command.env("TAKEOVER", phase).status().unwrap().success());
+            assert!(dropin.is_file());
+            let calls = fs::read_to_string(home.join("calls")).unwrap();
+            assert_eq!(calls.lines().count(), expected, "{phase}: {calls}");
+            assert!(!calls.contains("connection down"));
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn campus_candidates_keep_both_families_and_skip_overlay_addresses() {
+        let answers: [SocketAddr; 4] = [
+            "[2001:db8::1]:22".parse().unwrap(),
+            "100.64.10.1:22".parse().unwrap(),
+            "127.0.0.1:22".parse().unwrap(),
+            "192.0.2.1:22".parse().unwrap(),
+        ];
+        let targets: Vec<_> = campus_destinations(Some(&answers[..])).collect();
+        assert_eq!(targets, [answers[0], answers[3]]);
+    }
+
+    #[test]
+    fn physical_route_and_mesh_ensure_guard() {
+        assert!(
+            parse_route_get_dev("192.0.2.1 via 192.0.2.2 dev wlan0 src 192.0.2.3")
+                .is_some_and(is_physical_lan_dev)
+        );
+        assert_eq!(classify_route("unreachable"), RouteKind::Other);
+        for dev in ["mesh0", "wg0", "lo", "tap1", "ppp0"] {
+            assert_eq!(classify_route(&format!("dev {dev}")), RouteKind::Other);
+        }
+        for dev in ["vpn0", "tun2"] {
+            assert_eq!(classify_route(&format!("dev {dev}")), RouteKind::Vpn);
+        }
+        assert_eq!(classify_route("dev wlan0"), RouteKind::Physical);
+        for dev in [
+            "mesh0",
+            "mesh-test",
+            "lo",
+            "vpn0",
+            "tun1",
+            "tap0",
+            "wg0",
+            "ppp0",
+        ] {
+            assert!(!is_physical_lan_dev(dev));
+        }
+        let home = std::env::temp_dir().join(format!("vpn-mesh-test-{}", std::process::id()));
+        let file = home.join(crate::mesh::DROPIN);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        assert!(!mesh_dropin_at(&home));
+        fs::write(&file, "").unwrap();
+        assert!(mesh_dropin_at(&home));
+        fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn url_and_domain_boundaries_enforce_https_and_suffix_rules() {

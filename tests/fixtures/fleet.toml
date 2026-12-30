@@ -4,7 +4,21 @@ hub = "mesh-hub"
 responder = "host-a"
 connection_name = "Test Mesh"
 
+[network]
+order = ["mesh-hub", "host-a", "lab-node", "host-b", "edge-node"]
+
+[network.mesh]
+relays = ["edge-node"]
+
+[network.tunnels]
+host-a = ["mesh-hub"]
+
+[network.herdr.required]
+host-a = ["mesh-hub"]
+host-b = ["host-a", "mesh-hub"]
+
 [vpns.campus]
+clients = ["host-b"]
 name = "Campus"
 provider = "ivanti-nc"
 portal = "https://vpn.example.edu"
@@ -22,43 +36,29 @@ hardware_providers = ["dgpu", "battery", "refresh"]
 profile = "desktop"
 extra_bundles = ["crypto", "keyring", "alma"]
 trust = "personal"
-networkTier = "personal"
-networkOrder = 20
-tunnels = ["mesh-hub"]
 wg = true
 almaAlwaysOn = true
-herdrMachines = ["mesh-hub"]
 docs = ".agents/skills/machines/references/host-a.md"
 
 [hosts.host-b]
 profile = "desktop"
 extra_bundles = ["crypto", "keyring", "alma", "hw-input", "hw-power"]
 trust = "personal"
-networkTier = "personal"
-networkOrder = 40
-vpns = ["campus"]
 wg = true
-herdrMachines = ["host-a", "mesh-hub"]
 docs = ".agents/skills/machines/references/host-b.md"
 
 [hosts.mesh-hub]
 profile = "server"
 extra_bundles = ["crypto"]
 trust = "shared"
-networkTier = "cluster"
-networkOrder = 10
 wg = true
 
 [hosts.lab-node]
 profile = "server"
 extra_bundles = ["crypto"]
 trust = "shared"
-networkTier = "cluster"
-networkOrder = 30
 moshPixi = true
 
 [hosts.edge-node]
 profile = "minimal"
 trust = "public"
-networkTier = "edge"
-networkOrder = 50

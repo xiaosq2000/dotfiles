@@ -164,6 +164,14 @@ def resolve_tool(name: str, env: dict[str, str], home: Path) -> str | None:
     return shutil.which(name, path=env.get("PATH"))
 
 
+def resolve_engine(env: dict[str, str], home: Path) -> str | None:
+    """Resolve the invoking dotfiles binary, honoring DOTFILES_ENGINE_BIN first."""
+    cand = (env.get("DOTFILES_ENGINE_BIN") or "").strip()
+    if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
+        return cand
+    return resolve_tool("dotfiles", env, home)
+
+
 class ConfigError(ValueError):
     """Raised when reconcile.json is missing, unreadable, or malformed."""
 
@@ -218,7 +226,7 @@ def validate_config(data: Any, path: Path) -> dict[str, Any]:
     for retired in ("sudo", "virtual", "hardware_providers"):
         if retired in data:
             raise ConfigError(f"{path}: retired field {retired!r} is not allowed in schema v3")
-    for bf in ("manage_system", "alma", "alma_always_on", "wg", "refresh_service", "overlay_attached"):
+    for bf in ("manage_system", "mesh", "alma", "alma_always_on", "wg", "refresh_service", "overlay_attached"):
         if bf in data and type(data[bf]) is not bool:
             raise ConfigError(f"{path}: field {bf!r} must be a boolean, got {data[bf]!r}")
     if not isinstance(data.get("bundles"), list):
@@ -228,12 +236,13 @@ def validate_config(data: Any, path: Path) -> dict[str, Any]:
     trust = effective_trust(data)
     if kind == "profile" and trust != "public":
         raise ConfigError(f"{path}: profiles must use public trust")
-    has_alma_bundle = "alma" in data["bundles"]
-    if "alma" in data and data["alma"] is not has_alma_bundle:
-        raise ConfigError(f"{path}: alma flag ({data['alma']!r}) disagrees with bundles ({has_alma_bundle!r})")
-    if has_alma_bundle and (kind != "host" or trust != "personal" or data.get("manage_system") is not True):
-        raise ConfigError(f"{path}: alma requires a personal concrete host with manage_system=true")
-    if data.get("alma_always_on") is True and not has_alma_bundle:
+    for bundle in ("alma", "mesh"):
+        selected = bundle in data["bundles"]
+        if bundle in data and data[bundle] is not selected:
+            raise ConfigError(f"{path}: {bundle} flag ({data[bundle]!r}) disagrees with bundles ({selected!r})")
+        if selected and (kind != "host" or trust != "personal" or data.get("manage_system") is not True):
+            raise ConfigError(f"{path}: {bundle} requires a personal concrete host with manage_system=true")
+    if data.get("alma_always_on") is True and "alma" not in data["bundles"]:
         raise ConfigError(f"{path}: alma_always_on requires the 'alma' bundle")
     shared, personal = (age_key(data, tier) for tier in ("shared", "personal"))
     if (data.get("secrets") or {}).get("personal") is not None and (
@@ -293,13 +302,24 @@ def _fsync_dir(directory: Path) -> None:
         os.close(dir_fd)
 
 
+def ensure_private_dir(directory: Path) -> None:
+    """Create each missing directory privately; mkdir(parents=True) only sets the leaf mode."""
+    for parent in reversed(directory.parents):
+        if not parent.exists():
+            parent.mkdir(mode=0o700, exist_ok=True)
+    directory.mkdir(mode=0o700, exist_ok=True)
+
+
 def atomic_write_text(path: Path, text: str, mode: int = 0o600) -> None:
     """Atomically write text to path, refusing symlinked parent dirs or directories."""
     if path.parent.is_symlink():
         raise OSError(f"refusing symlinked parent directory {path.parent}")
     if path.is_dir() and not path.is_symlink():
         raise OSError(f"refusing directory at {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if mode & 0o077 == 0:
+        ensure_private_dir(path.parent)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.tmp.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:

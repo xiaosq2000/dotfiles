@@ -11,10 +11,14 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 from pathlib import Path
 from typing import Any
 
-from chezmoi_fixture import apply_container
+if __package__:
+    from .chezmoi_fixture import apply_container
+else:
+    from chezmoi_fixture import apply_container
 
 ROOT = Path(__file__).resolve().parents[1]
 LIBEXEC = ROOT / "app/runtime"
@@ -76,7 +80,7 @@ class ReconcileEnv:
             "DOTFILES_SYSTEM_ENGINE_BIN": str(self.home / "system-bin/dotfiles"),
             "PATH": os.pathsep.join(parts),
         }
-        if HAS_ENGINE:
+        if HAS_ENGINE and not (self.stubs / "dotfiles").exists() and not (self.home / ".local/share/mise/shims/dotfiles").exists():
             base["DOTFILES_ENGINE_BIN"] = str(ENGINE)
         base.update(extra)
         return base
@@ -277,11 +281,12 @@ if cmd == "install":
     os.chmod(dst, mode)
     sys.exit(0)
 if cmd == "mktemp":
-    p = Path(args[1]).parent
+    template = Path(args[1])
+    p = map_p(str(template.parent))
     p.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=str(p), prefix=".manifest.")
+    fd, name = tempfile.mkstemp(dir=str(p), prefix=template.name.removesuffix("XXXXXX"))
     os.close(fd)
-    print(name)
+    print(template.parent / Path(name).name)
     sys.exit(0)
 if cmd == "mv":
     if mv_count is not None:
@@ -290,7 +295,7 @@ if cmd == "mv":
         if n == fail_mv_n:
             print("mv fail", file=sys.stderr)
             sys.exit(1)
-    os.replace(args[-2], args[-1])
+    os.replace(map_p(args[-2]), map_p(args[-1]))
     sys.exit(0)
 if cmd == "rm":
     target = map_p(args[-1])
@@ -445,6 +450,10 @@ def test_overlay() -> None:
                       {"sudo": True}, {"virtual": True}, {"hardware_providers": ["keymap"]},
                       {"bundles": ["core"], "alma": True, "trust": "personal", "manage_system": True},
                       {"bundles": ["alma"], "trust": "shared", "manage_system": True},
+                      {"mesh": "true"}, {"mesh": True}, {"mesh": False, "bundles": ["mesh"], "manage_system": True},
+                      {"bundles": ["mesh"], "trust": "shared", "manage_system": True},
+                      {"bundles": ["mesh"], "manage_system": False},
+                      {"kind": "profile", "host": "", "trust": "public", "bundles": ["mesh"], "manage_system": True},
                       {"secrets": {"ageRecipient": "same", "personal": {"ageRecipient": "same"}}}):
             env.write_cfg({**cfg, **patch})
             assert env.run(args, check=False).returncode == 1, patch
@@ -1568,6 +1577,129 @@ def test_integrations_pnpm_herdr_git_and_zotero_isolation() -> None:
 # --- 7. User-Services Domain --------------------------------------------------------------------
 
 
+class NetworkDigestTests(unittest.TestCase):
+    def test_vpn_migration_ignores_subscription_order(self) -> None:
+        with ReconcileEnv() as env:
+            log = env.home / "systemctl.log"
+            units = ("vpn@z.service", "vpn@a.service")
+            env.stub_systemctl(log=log, list_units=units, active_units=units)
+            env.stub_dotfiles()
+            env.write_state({"user-services": {"status": "ok", "state": {
+                "vpns": ["z", "a"], "digests": {"vpn-unit": "v1", "vpns-config": "a" * 64},
+            }}})
+            env.write_cfg({"vpns": ["a", "z"], "digests": {"vpn_unit": "v1", "vpns_config": "json:" + "b" * 64}})
+            _, result = env.run_json(["--domain", "user-services"])
+            assert result["status"] == "ok", result
+            assert "restart --no-block vpn@" not in log.read_text()
+            assert env.read_state()["domains"]["user-services"]["state"]["vpns"] == ["a", "z"]
+
+    def test_vpn_catalog_restart_boundary(self) -> None:
+        with ReconcileEnv() as env:
+            log = env.home / "systemctl.log"
+            units = ("vpn@campus.service",)
+            env.stub_systemctl(log=log, list_units=units, active_units=units)
+            env.stub_dotfiles()
+            config = env.home / "chezmoi.toml"
+            config.write_text('[data]\nprofile = "minimal"\ntheme = "rose-pine"\n')
+            catalog = {"campus": {
+                "name": "Campus", "provider": "ivanti-nc", "portal": "https://vpn.example.edu",
+                "campus_ssh_host": "hub", "clients": ["box"],
+            }}
+
+            def digest(order: list[str]) -> str:
+                if shutil.which("chezmoi") is None:
+                    raw = json.dumps(catalog, sort_keys=True, separators=(",", ":")).encode()
+                    return "json:" + hashlib.sha256(raw).hexdigest()
+                data = {"vpns": catalog, "network": {"order": order}}
+                rendered = subprocess.check_output([
+                    "chezmoi", "--source", ROOT, "--destination", env.home, "--config", config,
+                    "--override-data", json.dumps(data), "execute-template", "--file",
+                    ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl",
+                ], env=env.env(PATH=os.environ["PATH"]))
+                return json.loads(rendered)["digests"]["vpns_config"]
+
+            initial = digest(["box", "hub"])
+            assert initial.startswith("json:") and digest(["hub", "box"]) == initial
+            old = hashlib.sha256(b"legacy file").hexdigest()
+            env.write_state({"user-services": {"status": "ok", "state": {
+                "vpns": ["campus"], "digests": {"vpn-unit": "v1", "vpns-config": old},
+            }}})
+            for changed in (False, True):
+                if changed:
+                    catalog["campus"]["portal"] = "https://new.example.edu"
+                current = digest(["hub", "box"])
+                assert (current != initial) == changed
+                env.write_cfg({"vpns": ["campus"], "digests": {"vpn_unit": "v1", "vpns_config": current}})
+                _, result = env.run_json(["--domain", "user-services"])
+                assert result["status"] == "ok", result
+                assert ("restart --no-block vpn@campus.service" in log.read_text()) == changed
+                stored = env.read_state()["domains"]["user-services"]["state"]["digests"]
+                assert stored["vpns-config"] == current
+
+
+class WgRetirementTests(unittest.TestCase):
+    args = ["--trigger", "sync", "--domain", "user-services"]
+
+    def setUp(self) -> None:
+        self.env = env = self.enterContext(ReconcileEnv())
+        self.log = env.home / "systemctl.log"
+        env.stub_systemctl(log=self.log)
+        self.digests = {"wg-unit": "previous", "wg-topology": "deployed", "wg-cli": "installed"}
+        env.write_state({"user-services": {"status": "ok", "state": {"wg": True, "digests": self.digests}}})
+        env.write_cfg({"wg": False})
+
+    def assert_pending(self, environ: dict[str, str]) -> None:
+        _, result = self.env.run_json(self.args, env=environ)
+        assert result["status"] == "deferred", result
+        state = self.env.read_state()["domains"]["user-services"]["state"]
+        assert state["wg"] is True and state["digests"] == self.digests
+        assert state["items"]["wg"]["status"] == "deferred"
+        assert state["items"]["wg"]["reason"] == "wg_retirement_pending"
+
+    def test_unloaded_without_dropin_previews_retries_and_converges(self) -> None:
+        env = self.env
+        calls = env.home / "calls"
+        env.stub_dotfiles(body="exit 0")
+        engine = env.stub_cmd("matched-engine", f'echo "$*" >> "{calls}"\n[ -f "$HOME/ready" ]')
+        environ = env.env(DOTFILES_ENGINE_BIN=str(engine))
+        before = env.state_path.read_bytes()
+        _, preview = env.run_json([*self.args, "--dry-run"], env=environ)
+        assert preview["actions"] == ["retire wg (wg.service, nm wg0, 10-dotfiles-wg.conf)"], preview
+        assert not calls.exists() and env.state_path.read_bytes() == before
+        assert "daemon-reload" not in self.log.read_text() and "stop " not in self.log.read_text()
+
+        self.assert_pending(environ)
+        assert calls.read_text().splitlines() == ["network wg off --retire"]
+        (env.home / "ready").touch()
+        assert env.run_json(self.args, env=environ)[1]["status"] == "ok"
+        state = env.read_state()["domains"]["user-services"]["state"]
+        assert state["wg"] is False and "wg" not in state["items"] and not state["digests"]
+        assert env.run_json(self.args, env=environ)[1]["actions"] == []
+        assert calls.read_text().splitlines() == ["network wg off --retire"] * 2
+
+    def test_missing_cli_defers_without_mutating_wg(self) -> None:
+        env = self.env
+        env.stub_systemctl(log=self.log, list_units=("wg.service",))
+        env.stub_cmd("nmcli", 'echo called > "$HOME/nmcli.log"')
+        isolated = env.env(include_sys_path=False, DOTFILES_ENGINE_BIN=str(env.cfg_path))
+        dropin = env.home / ".ssh/config.d/10-dotfiles-wg.conf"
+        enabled = env.state_path.parent / "wg/enabled"
+        unit = env.home / ".config/systemd/user/wg.service"
+        for path in (dropin, enabled, unit):
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            path.touch()
+        dropin.write_text("# Managed by `dotfiles network wg` (kernel L3 wg0). Removed automatically on `wg off`.\nHost peer\n")
+        self.assert_pending(isolated)
+        assert dropin.is_file() and enabled.is_file() and unit.is_file()
+        assert "stop wg.service" not in self.log.read_text() and not (env.home / "nmcli.log").exists()
+
+        calls = env.home / "calls"
+        env.stub_dotfiles(log=calls)
+        assert env.run_json(self.args, env=isolated)[1]["status"] == "ok"
+        assert calls.read_text().splitlines() == ["network wg off --retire"]
+        assert not unit.exists()
+
+
 def test_network_service_plans() -> None:
     with ReconcileEnv() as env:
         log, df_log = env.home / "systemctl.log", env.home / "dotfiles.log"
@@ -1619,7 +1751,7 @@ def test_network_service_plans() -> None:
             (wants / unit).symlink_to(f"../{unit}")
         env.write_cfg({"wg": False, "vpns": []})
         _, preview = env.run_json([*args, "--dry-run"])
-        assert {"vpn off campus", "wg off"} <= set(preview["actions"])
+        assert {"vpn off campus", "retire wg (wg.service, nm wg0, 10-dotfiles-wg.conf)"} <= set(preview["actions"])
         for unit in units:
             assert {f"stop {unit}", f"disable {unit}"} <= set(preview["actions"])
             assert (wants / unit).is_symlink()
@@ -1839,7 +1971,10 @@ def test_user_services_scoping_bus_and_errors() -> None:
         env.write_cfg({"tunnels": [], "vpns": [], "wg": False, "alma": False})
         df_mode.write_text("off-fail")
         sc_log.write_text("")
-        assert env.run(["--domain", "user-services", "--json"], check=False).returncode == 1
+        teardown_env = env.env(DOTFILES_ENGINE_BIN=str(working_engine))
+        assert env.run(["--domain", "user-services", "--json"], env=teardown_env, check=False).returncode == 1
+        items = env.read_state()["domains"]["user-services"]["state"]["items"]
+        assert items["wg"]["status"] == "deferred" and items["vpns"]["status"] == "error"
         assert wg_unit.is_file() and vpn_unit.is_file() and custom_t.is_symlink() and custom_v.is_symlink()
         assert "stop ssh-tunnel@custom.service" not in sc_log.read_text() and "stop vpn@custom.service" not in sc_log.read_text()
 
@@ -1866,6 +2001,40 @@ def test_user_services_scoping_bus_and_errors() -> None:
         sc_mode.write_text("ok")
         _, r_c = env.run_json(["--trigger", "fetch"])
         assert r_c["status"] == "ok" and env.read_state()["domains"]["user-services"]["status"] == "error"
+
+
+def test_alma_rendered_policy_restart() -> None:
+    if not (chezmoi := shutil.which("chezmoi")):
+        return
+    with ReconcileEnv("dotfiles-alma-policy-") as env:
+        log = env.home / "systemctl.log"
+        env.stub_systemctl(log=log, active_units=("alma-server.service",))
+        env.install_alma_bin()
+        shim = env.home / ".local/share/mise/shims/dotfiles"
+        shim.parent.mkdir(parents=True)
+        shim.symlink_to(env.stub_dotfiles())
+
+        def reconcile(overlays: dict, *, restart: bool) -> None:
+            data = {"profile": "server", "host": "", "policy": {"overlays": overlays}}
+            cmd = [chezmoi, "--source", str(ROOT), "--no-tty", "--override-data",
+                   json.dumps(data), "execute-template", "--file"]
+            templates = ROOT / "private_dot_config/dotfiles"
+            policy = subprocess.check_output([*cmd, templates / "policy.json.tmpl"], env=env.env())
+            manifest = subprocess.check_output([*cmd, templates / "reconcile.json.tmpl"], env=env.env())
+            digest = json.loads(manifest)["digests"]["alma_policy"]
+            assert digest == hashlib.sha256(policy).hexdigest()
+            env.write_cfg({"bundles": ["core", "alma"], "alma": True, "alma_always_on": True,
+                           "digests": {"alma_policy": digest}})
+            log.write_text("")
+            _, result = env.run_json(["--domain", "user-services"])
+            assert result["status"] == "ok", result
+            assert ("restart alma-server.service" in log.read_text()) == restart, log.read_text()
+
+        reconcile({}, restart=True)
+        ports = {"local": {"jail": {"blocked_tcp_ports": [23456]}}}
+        reconcile(ports, restart=True)
+        reconcile(ports, restart=False)
+        reconcile({**ports, "shared": {"secrets": {"masked_dirs": ["Projects/private"]}}}, restart=True)
 
 
 def test_user_services_deployed_digests() -> None:
@@ -2002,6 +2171,7 @@ def test_system_initramfs_and_disable_fail_closed() -> None:
             "target": "demo",
             "kind": "host",
             "host": "demo",
+            "bundles": ["demo"],
             "manage_system": True,
             "source_dir": str(src_root),
             "system_policy": {
@@ -2104,6 +2274,7 @@ echo '{json.dumps(reply)}' ''')
 
         if not HAS_ENGINE:
             return  # Provider output validation, size limits and timeouts belong to Rust.
+        (env.stubs / "dotfiles").unlink(missing_ok=True)
 
         valid = {"schema_version": 1, "status": "ok", "summary": "done"}
         for patch in ({"schema_version": 2}, {"status": "unknown"}, {"actions": [1]}, {"issues": None}, {"summary": False}, {}):
@@ -2140,7 +2311,7 @@ def test_companions_boundary_and_transfer() -> None:
         env.stub_systemctl(log=sc_log, list_units=("wg.service", "alma-server.service", "ssh-tunnel@foo.service", "vpn@corp.service"), active_units=("wg.service", "alma-server.service", "ssh-tunnel@foo.service", "vpn@corp.service"))
         reconcile_d = env.make_reconcile_d()
         if HAS_ENGINE:
-            env.stub_dotfiles(log=df_log)
+            env.stub_dotfiles(body=f'if [ "$1" = __companion ]; then exec "{ENGINE}" "$@"; fi\necho "$*" >> "{df_log}"\nexit 0')
         else:
             env.stub_dotfiles(body=f'''if [ "$1" != __companion ]; then
     echo "$*" >> "{df_log}"
@@ -2527,8 +2698,12 @@ def main() -> int:
     test_handoff_apt_and_direct_contracts()
     test_skills_sync_and_cli()
     test_integrations_pnpm_herdr_git_and_zotero_isolation()
+    NetworkDigestTests("test_vpn_migration_ignores_subscription_order").debug()
+    NetworkDigestTests("test_vpn_catalog_restart_boundary").debug()
+    unittest.defaultTestLoader.loadTestsFromTestCase(WgRetirementTests).debug()
     test_network_service_plans()
     test_user_services_scoping_bus_and_errors()
+    test_alma_rendered_policy_restart()
     test_user_services_deployed_digests()
     test_system_initramfs_and_disable_fail_closed()
     test_companion_execution()

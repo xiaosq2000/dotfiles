@@ -1,4 +1,5 @@
 use crate::overlay::{self, State};
+use crate::mesh::CORE as MESH_CORE;
 use crate::model::{Trust,
     AgentEntry, AgentsCheck, ChezmoiCheck, ChezmoiData, DEFAULT_SYSTEM_MANIFEST_PATH,
     DoctorChecks, DoctorReport, FetchItemStatus, FullSnapshot, LooseKey, PolicyFile,
@@ -126,7 +127,8 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
         }
     };
     let wg_perm_issues = crate::wg::check_wg_secret_permissions(home, in_jail);
-    let bad_wg_mode = !wg_perm_issues.is_empty();
+    let mesh_perm_issues = crate::mesh::check_mesh_secret_permissions(home, in_jail);
+    let bad_network_mode = !wg_perm_issues.is_empty() || !mesh_perm_issues.is_empty();
     let before = issues.len();
     if let Err(err) = overlay::state() {
         issues.push(format!("{err:#}"));
@@ -155,8 +157,18 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
             issues.push(format!("unsafe permissions or unauthorized age identity: {path}"));
         }
     }
+    if let Ok(meta) = home.join(".local/share/dotfiles/personal/mesh/manifest.toml").symlink_metadata()
+        && !(in_jail && meta.file_type().is_char_device())
+    {
+        let deployed = crate::infra::read_context_data(&home.join(".config/dotfiles/context.json"))
+            .and_then(|d| d.active_target().ok()).map(|t| t.trust);
+        if trust.is_some_and(|t| t < Trust::Personal) || deployed.is_some_and(|t| t < Trust::Personal) {
+            issues.push("unauthorized personal mesh manifest on a non-personal target".to_string());
+        }
+    }
     let bad_secrets = issues.len() != before;
     issues.extend(wg_perm_issues);
+    issues.extend(mesh_perm_issues);
     if !loose_keys.is_empty() {
         issues.push(format!(
             "{} ssh private key(s) readable by group/other",
@@ -176,7 +188,7 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
         }
     }
 
-    let status = if !loose_keys.is_empty() || bad_secrets || bad_wg_mode || bad_policy {
+    let status = if !loose_keys.is_empty() || bad_secrets || bad_network_mode || bad_policy {
         "error"
     } else if !issues.is_empty() {
         "warn"
@@ -905,15 +917,9 @@ fn walk_system_root(root: &Path, cur: &Path, out: &mut BTreeMap<String, (PathBuf
 fn system_sources(chezmoi: &ChezmoiCheck, private: Option<&Path>) -> std::io::Result<BTreeMap<String, (PathBuf, u32)>> {
     use std::io::Error;
     let target = chezmoi.machine.as_ref().ok_or_else(|| Error::other("missing target"))?;
-    let is_profile = chezmoi.kind.as_deref() == Some("profile");
+    let is_host = chezmoi.kind.as_deref() == Some("host");
     let public = Path::new(chezmoi.source_path.as_ref().ok_or_else(|| Error::other("missing source"))?).join("system");
-    let mut roots: Vec<_> = if is_profile {
-        chezmoi.bundles.iter().map(|b| public.join(b)).collect()
-    } else {
-        let mut r: Vec<_> = chezmoi.bundles.iter().filter(|b| *b != target).map(|b| public.join(b)).collect();
-        r.push(public.join(target));
-        r
-    };
+    let mut roots: Vec<_> = chezmoi.bundles.iter().map(|b| public.join(b)).collect();
     for base in std::iter::once(public.as_path()).chain(private) {
         if !base.symlink_metadata()?.is_dir() { return Err(Error::other("invalid system directory")); }
         for entry in base.read_dir()? { entry?; }
@@ -923,7 +929,7 @@ fn system_sources(chezmoi: &ChezmoiCheck, private: Option<&Path>) -> std::io::Re
             return Err(Error::other("symlinked private system directory"));
         }
         roots.extend(chezmoi.bundles.iter().map(|b| root.join("bundles").join(b)));
-        if !is_profile {
+        if is_host {
             roots.push(root.join("hosts").join(target));
         }
     }
@@ -1088,6 +1094,33 @@ pub fn check_reconcile(
     check_reconcile_with_xdg(home, &xdg_state_home(home), &xdg_data_home(home), bundles, data)
 }
 
+fn mesh_stale_issue(
+    (pid, exe, started): (u32, Option<PathBuf>, Option<i64>),
+    core_ctime: Option<i64>,
+) -> Option<String> {
+    // CAP_NET_ADMIN can deny readlink even to the daemon's own uid. Allow
+    // one second of rounding when comparing boot-relative ticks with ctime.
+    let stale = match exe {
+        Some(path) => {
+            path.as_os_str().as_encoded_bytes().ends_with(b" (deleted)")
+                || path != Path::new(MESH_CORE)
+        }
+        None => core_ctime? > started?.saturating_add(1),
+    };
+    stale.then(|| {
+        format!("mesh process {pid} is running a stale binary; run `dotfiles network mesh restart`")
+    })
+}
+
+fn check_mesh_running_stale() -> Option<String> {
+    let unit = crate::mesh::unit_name()?;
+    let process = crate::platform::active_system_main_process(&unit)?;
+    mesh_stale_issue(
+        process,
+        fs::metadata(MESH_CORE).ok().map(|meta| meta.ctime()),
+    )
+}
+
 pub fn check_reconcile_with_xdg(
     home: &Path,
     xdg_state: &Path,
@@ -1177,6 +1210,14 @@ pub fn check_reconcile_with_xdg(
         issues.push(msg);
     }
 
+    let mut mesh_running_stale = false;
+    if bundles.iter().any(|bundle| bundle == "mesh") && !crate::infra::in_agent_jail()
+        && let Some(msg) = check_mesh_running_stale()
+    {
+        mesh_running_stale = true;
+        issues.push(msg);
+    }
+
     // Physical audit 3: generalized ~/.local/opt/dotfiles/bin/* shadowing selected mise tools.
     let mut selected_mise_bins = BTreeSet::new();
     if let Some(d) = data {
@@ -1219,6 +1260,7 @@ pub fn check_reconcile_with_xdg(
         deferred_domains,
         error_domains,
         alma_running_stale,
+        mesh_running_stale,
         zotero_skill_stale,
         shadowed_mise_bins,
         domains,
@@ -1233,6 +1275,14 @@ fn resolve_system_target(root_prefix: Option<&Path>, dst: &str) -> PathBuf {
     }
 }
 
+const MESH_TEMPLATE: &str = "/etc/systemd/system/dotfiles-mesh@.service";
+
+fn managed_file(path: &Path, mode: u32, root_prefix: Option<&Path>) -> Option<fs::Metadata> {
+    path.symlink_metadata().ok().filter(|m| {
+        m.is_file() && m.mode() & 0o7777 == mode && (root_prefix.is_some() || (m.uid() == 0 && m.gid() == 0))
+    })
+}
+
 fn check_system(chezmoi: &ChezmoiCheck, data: Option<&ChezmoiData>) -> SystemCheck {
     check_system_with_root(chezmoi, data, None, false)
 }
@@ -1242,6 +1292,16 @@ fn check_system_with_root(
     data: Option<&ChezmoiData>,
     root_prefix: Option<&Path>,
     offline: bool,
+) -> SystemCheck {
+    check_system_with_probe(chezmoi, data, root_prefix, offline, run_probe)
+}
+
+fn check_system_with_probe(
+    chezmoi: &ChezmoiCheck,
+    data: Option<&ChezmoiData>,
+    root_prefix: Option<&Path>,
+    offline: bool,
+    probe: impl Fn(&str, &[&str]) -> (i32, String, String),
 ) -> SystemCheck {
     let default_policy = SystemPolicy::default();
     let policy = data.map(|d| &d.system_policy).unwrap_or(&default_policy);
@@ -1281,14 +1341,40 @@ fn check_system_with_root(
             "legacy private system/machines/ detected; rename to system/hosts/",
         );
     }
-    let merged = match system_sources(chezmoi, private.then_some(root.as_path())) {
+    let mut merged = match system_sources(chezmoi, private.then_some(root.as_path())) {
         Ok(files) => files,
         Err(_) if private => return frozen(),
         Err(_) => return skip("error", "system source unavailable"),
     };
 
-    let desired_paths: Vec<String> = merged.keys().cloned().collect();
-    let desired_set: BTreeSet<String> = desired_paths.iter().cloned().collect();
+    let mut mesh_pending = false;
+    let mut pending_enables = Vec::new();
+    if chezmoi.bundles.iter().any(|b| b == "mesh") {
+        if merged.contains_key(MESH_TEMPLATE) {
+            if let Some(unit) = crate::mesh::unit_name() {
+                let (rc, state, _) = probe("systemctl", &["is-enabled", &unit]);
+                if rc != 0 || state.trim() != "enabled" {
+                    pending_enables.push(unit);
+                }
+            } else {
+                pending_enables.push("dotfiles-mesh@<user>.service".to_string());
+            }
+        }
+        let home = root_prefix.map_or_else(home_dir, |root| root.join("home"));
+        let core = home.join(".local/opt/dotfiles/easytier/current/easytier-core");
+        match core.symlink_metadata() {
+            Ok(m) if m.is_file() && m.mode() & 0o111 != 0 => {
+                merged.insert(MESH_CORE.into(), (core, 0o755));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => mesh_pending = true,
+            _ => return skip("error", "invalid EasyTier executable"),
+        }
+    }
+    let mut desired_set: BTreeSet<String> = merged.keys().cloned().collect();
+    if mesh_pending && parsed_manifest.entries.iter().any(|p| p == MESH_CORE) {
+        desired_set.insert(MESH_CORE.into());
+    }
+    let desired_paths: Vec<String> = desired_set.iter().cloned().collect();
     let mut source_read_errors = Vec::new();
     let expected_logind = match compute_logind_sha256(&merged) {
         Ok(digest) => Some(digest),
@@ -1323,11 +1409,13 @@ fn check_system_with_root(
     let mut drifted_files = Vec::new();
     for (dst, (src, expected_mode)) in &merged {
         let dst_path = resolve_system_target(root_prefix, dst);
-        let matches = match (fs::metadata(&dst_path), fs::read(&dst_path), fs::read(src)) {
-            (_, _, Err(_)) if private => return frozen(),
-            (Ok(meta), Ok(dst_bytes), Ok(src_bytes)) => {
-                (meta.permissions().mode() & 0o777) == *expected_mode && dst_bytes == src_bytes
-            }
+        if managed_file(&dst_path, *expected_mode, root_prefix).is_none() {
+            drifted_files.push(dst.clone());
+            continue;
+        }
+        let matches = match (fs::read(&dst_path), fs::read(src)) {
+            (_, Err(_)) if private => return frozen(),
+            (Ok(dst_bytes), Ok(src_bytes)) => dst_bytes == src_bytes,
             _ => false,
         };
         if !matches {
@@ -1343,8 +1431,8 @@ fn check_system_with_root(
             resolve_system_target(root_prefix, "/usr/lib/dotfiles/libopenconnect-keepalive.so");
         let src_path =
             resolve_system_target(root_prefix, "/usr/share/dotfiles/openconnect-keepalive.c");
-        let so_stale = match (fs::metadata(&so_path), fs::metadata(&src_path)) {
-            (Ok(so_m), Ok(src_m)) => match (so_m.modified(), src_m.modified()) {
+        let so_stale = match (managed_file(&so_path, 0o644, root_prefix), src_path.symlink_metadata()) {
+            (Some(so_m), Ok(src_m)) => match (so_m.modified(), src_m.modified()) {
                 (Ok(so_t), Ok(src_t)) => so_t < src_t,
                 _ => false,
             },
@@ -1399,6 +1487,12 @@ fn check_system_with_root(
     let needs_initramfs = initramfs_file_change || initramfs_digest_mismatch;
 
     let mut issues = source_read_errors.clone();
+    for unit in &pending_enables {
+        issues.push(format!("persistent enablement pending for {unit} (run `dotfiles sync`)"));
+    }
+    if mesh_pending {
+        issues.push("EasyTier binary pending (run `dotfiles sync` after fetch completes)".into());
+    }
     if !drifted_files.is_empty() {
         issues.push(format!(
             "{} system/ file(s) differ from / (run `dotfiles sync`): {}",
@@ -1445,8 +1539,9 @@ fn check_system_with_root(
         status,
         skipped: false,
         skip_reason: None,
-        managed_files: merged.len(),
+        managed_files: desired_paths.len(),
         drifted_files,
+        pending_enables,
         selected_system_packages,
         missing_packages,
         stale_sbin_files,
@@ -1571,6 +1666,7 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
         skip_reason: None,
         managed_files: 0,
         drifted_files: Vec::new(),
+        pending_enables: Vec::new(),
         selected_system_packages: Vec::new(),
         missing_packages: Vec::new(),
         stale_sbin_files: Vec::new(),
@@ -1598,6 +1694,7 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
             agents,
             system,
             wg: None,
+            mesh: None,
             herdr: None,
         },
     };
@@ -1780,7 +1877,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
             let (v, w) = d
                 .active_target()
                 .ok()
-                .map(|m| (m.vpns, m.wg))
+                .map(|m| (d.vpns_for(&m.name), m.wg))
                 .unwrap_or_default();
             (d.active_target_name().to_string(), v, w)
         })
@@ -1876,6 +1973,8 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         }
     });
 
+    let mesh = bundles.iter().any(|b| b == "mesh")
+        .then(|| crate::mesh::evaluate_mesh_doctor(&home, network.mesh.as_ref()));
     let herdr_check = crate::herdr::evaluate_herdr_doctor(&herdr_rep);
 
     let mut statuses = vec![
@@ -1887,6 +1986,9 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         agents.status.as_str(),
         system.status.as_str(),
     ];
+    if let Some(check) = &mesh {
+        statuses.push(check.status.as_str());
+    }
     if let Some(wg_check) = &wg {
         statuses.push(wg_check.status.as_str());
     }
@@ -1913,6 +2015,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
             agents,
             system,
             wg,
+            mesh,
             herdr: herdr_check,
         },
     };
@@ -1970,6 +2073,7 @@ pub fn warning_footer_hint(checks: &DoctorChecks) -> String {
             .issues
             .iter()
             .any(|i| i.contains("dotfiles sync"))
+        || checks.mesh.as_ref().is_some_and(|m| m.issues.iter().any(|i| i.contains("dotfiles sync")))
         || checks
             .wg
             .as_ref()
@@ -1981,6 +2085,9 @@ pub fn warning_footer_hint(checks: &DoctorChecks) -> String {
 
     if sync_fixable {
         return "run `dotfiles sync`".to_string();
+    }
+    if checks.reconcile.mesh_running_stale {
+        return "run `dotfiles network mesh restart`".to_string();
     }
     if has_upgrade_pending && checks.reconcile.status != "warn" {
         return "run `dotfiles upgrade --recover`".to_string();
@@ -2214,6 +2321,9 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
         if rec.alma_running_stale {
             parts.push(u.yellow("alma stale"));
         }
+        if rec.mesh_running_stale {
+            parts.push(u.yellow("mesh stale"));
+        }
         if rec.zotero_skill_stale {
             parts.push(u.yellow("zotero-cli skill stale"));
         }
@@ -2365,6 +2475,9 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
             )
         };
         let mut parts = vec![files_part, pkgs_part];
+        if !sys.pending_enables.is_empty() {
+            parts.push(u.yellow(&format!("{} enable pending", sys.pending_enables.len())));
+        }
         if !sys.prune_files.is_empty() {
             parts.push(u.yellow(&format!("{} obsolete", sys.prune_files.len())));
         }
@@ -2379,6 +2492,18 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
     }
 
     // wireguard
+    if let Some(mesh) = &report.checks.mesh {
+        let parts = [
+            mesh.state.clone(), format!("intent {}", mesh.intent),
+            format!("mesh0 {}", if mesh.interface { "present" } else { "absent" }),
+            format!("SSH {}", if mesh.ssh { "mesh" } else { "fallback" }),
+            format!("{} peers", mesh.peers),
+        ];
+        u.print_status_row(&mesh.status, "mesh", &parts.join(&sep));
+        for issue in &mesh.issues {
+            u.print_detail(&mesh.status, issue);
+        }
+    }
     if let Some(wg) = &report.checks.wg {
         let mut wg_parts = vec![match wg.state.as_str() {
             "on" => u.green("on"),
@@ -2435,8 +2560,11 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
             } else {
                 u.yellow(&fed)
             });
-        } else {
+        } else if hc.available_count == 0 {
             h_parts.push(u.dim("no peers declared"));
+        }
+        if hc.available_count > 0 {
+            h_parts.push(u.dim(&format!("{} available", hc.available_count)));
         }
         u.print_status_row(&hc.status, "herdr", &h_parts.join(&sep));
         for issue in &hc.issues {
@@ -2454,6 +2582,9 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
             ag.status.as_str(),
             sys.status.as_str(),
         ];
+        if let Some(mesh) = &report.checks.mesh {
+            statuses.push(mesh.status.as_str());
+        }
         if let Some(wg) = &report.checks.wg {
             statuses.push(wg.status.as_str());
         }
@@ -2570,6 +2701,7 @@ mod tests {
                 skip_reason: None,
                 managed_files: 0,
                 drifted_files: vec![],
+                pending_enables: vec![],
                 selected_system_packages: vec![],
                 missing_packages: vec![],
                 stale_sbin_files: vec![],
@@ -2581,8 +2713,65 @@ mod tests {
                 issues: vec![],
             },
             wg: None,
+            mesh: None,
             herdr: None,
         }
+    }
+
+    #[test]
+    fn personal_mesh_manifest_requires_personal_trust() {
+        use std::os::unix::fs::PermissionsExt;
+        let home =
+            std::env::temp_dir().join(format!("dotfiles-secret-check-{}", std::process::id()));
+        let path = home.join(".local/share/dotfiles/personal/mesh/manifest.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        for trust in ["public", "shared", "personal"] {
+            let data: ChezmoiData = serde_json::from_value(serde_json::json!({
+                "host":"first","hosts":{"first":{"trust":trust,"bundles":[]}}
+            }))
+            .unwrap();
+            let (check, _) = super::check_secrets(&home, Some(&data));
+            assert_eq!(
+                check
+                    .issues
+                    .iter()
+                    .any(|s| s.contains("unauthorized personal mesh")),
+                trust != "personal"
+            );
+            if trust != "personal" {
+                assert_eq!(check.status, "error");
+            }
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn mesh_system_main_pid_staleness_needs_explicit_restart() {
+        let core = super::MESH_CORE;
+        assert!(super::mesh_stale_issue((42, None, None), Some(500)).is_none());
+        assert!(super::mesh_stale_issue((42, None, Some(100)), None).is_none());
+        assert!(super::mesh_stale_issue((42, None, Some(100)), Some(99)).is_none());
+        assert!(super::mesh_stale_issue((42, None, Some(100)), Some(101)).is_none());
+        assert!(super::mesh_stale_issue((42, None, Some(100)), Some(102)).is_some());
+        assert!(super::mesh_stale_issue((42, Some(core.into()), Some(100)), Some(500)).is_none());
+        for exe in [
+            format!("{core} (deleted)"),
+            "/opt/example/old-core".to_string(),
+        ] {
+            let issue = super::mesh_stale_issue((42, Some(exe.into()), None), None).unwrap();
+            assert!(issue.contains("dotfiles network mesh restart"));
+        }
+        let mut checks = clean_checks();
+        assert!(serde_json::to_value(&checks).unwrap().get("mesh").is_none());
+        checks.reconcile.mesh_running_stale = true;
+        checks.reconcile.status = "warn".into();
+        assert_eq!(
+            warning_footer_hint(&checks),
+            "run `dotfiles network mesh restart`"
+        );
     }
 
     #[test]
@@ -2633,6 +2822,7 @@ mod tests {
             local_bin_symlink_ok: true,
             plugin_ok: true,
             declared_count: 1,
+            available_count: 0,
             saved_count: 0,
             enabled_count: 0,
             missing_declared: vec!["mesh-hub".to_string()],
@@ -2650,6 +2840,7 @@ mod tests {
             local_bin_symlink_ok: false,
             plugin_ok: true,
             declared_count: 0,
+            available_count: 0,
             saved_count: 0,
             enabled_count: 0,
             missing_declared: vec![],
@@ -3288,6 +3479,91 @@ mod tests {
     }
 
     #[test]
+    fn mesh_core_follows_bundle_not_host_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("dotfiles-mesh-system-{}", std::process::id()));
+        let src = base.join("src");
+        fs::create_dir_all(src.join("system/mesh/etc")).unwrap();
+        fs::write(src.join("system/mesh/etc/example"), "example").unwrap();
+        let mut chezmoi = clean_checks().chezmoi;
+        chezmoi.machine = Some("mesh".into());
+        chezmoi.source_path = Some(src.display().to_string());
+        assert!(super::system_sources(&chezmoi, None).unwrap().is_empty());
+        chezmoi.bundles.push("mesh".into());
+        let mut data = ChezmoiData::default();
+        data.system_policy.manifest_path = base.join("manifest").display().to_string();
+        let core = base.join("home/.local/opt/dotfiles/easytier/current/easytier-core");
+        let installed = base.join(super::MESH_CORE.trim_start_matches('/'));
+        for file in [&core, &installed] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "binary").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let check = || super::check_system_with_root(&chezmoi, Some(&data), Some(&base), false);
+        assert_eq!(check().drifted_files, ["/etc/example"]);
+        fs::write(&core, "upgrade").unwrap();
+        assert_eq!(check().drifted_files, ["/etc/example", super::MESH_CORE]);
+        fs::remove_file(core).unwrap();
+        assert!(check().issues.iter().any(|i| i.contains("EasyTier binary pending")));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn mesh_enable_drift_alone_requires_system_sync() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let base = std::env::temp_dir().join(format!("dotfiles-mesh-enable-{}", std::process::id()));
+        let src = base.join("src");
+        let rel = super::MESH_TEMPLATE.trim_start_matches('/');
+        let unit = base.join(rel);
+        let source = src.join("system/mesh").join(rel);
+        for file in [&unit, &source] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "[Install]").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let mut chezmoi = clean_checks().chezmoi;
+        chezmoi.bundles.push("mesh".into());
+        chezmoi.source_path = Some(src.display().to_string());
+        let mut data = ChezmoiData::default();
+        let manifest = base.join("manifest");
+        data.system_policy.manifest_path = manifest.display().to_string();
+        for executable in [
+            base.join("home/.local/opt/dotfiles/easytier/current/easytier-core"),
+            base.join(super::MESH_CORE.trim_start_matches('/')),
+        ] {
+            fs::create_dir_all(executable.parent().unwrap()).unwrap();
+            fs::write(&executable, "binary").unwrap();
+            fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let paths = [super::MESH_TEMPLATE.to_string(), super::MESH_CORE.to_string()];
+        fs::write(&manifest, super::format_expected_manifest_with_digests(&paths, None, None, false)).unwrap();
+        fs::set_permissions(&manifest, fs::Permissions::from_mode(0o644)).unwrap();
+        let unit_name = crate::mesh::unit_name().unwrap();
+        let instance = unit_name.as_str();
+        let check = |rc, state: &str| {
+            super::check_system_with_probe(&chezmoi, Some(&data), Some(&base), false, |cmd, args| {
+                assert_eq!(cmd, "systemctl");
+                assert_eq!(args, ["is-enabled", instance]);
+                (rc, state.into(), String::new())
+            })
+        };
+        let clean = check(0, "enabled");
+        assert_eq!(clean.status, "ok", "{clean:?}");
+        assert!(!clean.has_pending_changes());
+        for (rc, state) in [(0, "enabled-runtime"), (0, "static"), (1, "disabled"), (1, "enabled"), (0, "")] {
+            let report = check(rc, state);
+            assert!(report.drifted_files.is_empty() && !report.manifest_needs_update);
+            assert_eq!(report.status, "warn");
+            assert_eq!(report.pending_enables, [instance]);
+            assert!(report.has_pending_changes());
+        }
+        fs::remove_file(&unit).unwrap();
+        symlink(source, &unit).unwrap();
+        assert_eq!(check(0, "enabled").drifted_files, [super::MESH_TEMPLATE]);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn check_system_detects_missing_or_stale_keepalive_library() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -3306,6 +3582,7 @@ mod tests {
         data.system_policy.manifest_path = base.join("manifest").display().to_string();
         let mut chezmoi = clean_checks().chezmoi;
         chezmoi.machine = Some("demo".into());
+        chezmoi.bundles = vec!["demo".into()];
         chezmoi.source_path = Some(src.display().to_string());
         let drift = || {
             super::check_system_with_root(&chezmoi, Some(&data), Some(&root), false).drifted_files
@@ -3313,6 +3590,7 @@ mod tests {
         assert_eq!(drift(), [library]);
         fs::create_dir_all(so.parent().unwrap()).unwrap();
         let file = fs::File::create(so).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o644)).unwrap();
         assert!(drift().is_empty());
         file.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
         assert_eq!(drift(), [library]);

@@ -55,6 +55,8 @@ masked_dirs = [
     ".local/share/dotfiles/wg",
     ".local/share/dotfiles/alma",
     ".config/dotfiles/alma",
+    ".config/dotfiles/mesh",
+    ".local/share/dotfiles/mesh",
     ".config/dotfiles/wireguard",
     ".local/share/dotfiles/personal",
     ".local/share/dotfiles-private",
@@ -88,7 +90,7 @@ masked_files = [
 [policy.jail]
 # OpenSSH 10 user-namespace fix: hide /etc/ssh/ssh_config.d inside bwrap so ssh
 # does not abort with "Bad owner or permissions" on root-owned drop-ins.
-hide_system_dirs = ["/etc/ssh/ssh_config.d"]
+hide_system_dirs = ["/etc/ssh/ssh_config.d", "/run/dbus"]
 # Non-secret $HOME subdirectories hidden from jailed agents even inside a
 # mounted parent (.cache/zsh holds host zsh completion dumps sourced on host
 # startup; .cache/pre-commit holds host Git hook envs; .cache/nvim holds
@@ -97,7 +99,7 @@ hide_home_dirs = [".cache/zsh", ".cache/pre-commit", ".cache/nvim"]
 # Localhost control ports blocked from jailed coding agents via Linux Landlock
 # ABI v4+ (LANDLOCK_ACCESS_NET_CONNECT_TCP). All other localhost ports remain
 # open so torchrun/DDP, wandb-core, Zotero MCP (23119), and unit tests work.
-blocked_tcp_ports = [23001]
+blocked_tcp_ports = [23001, 23004]
 # Dedicated Fine-Grained PAT config directory mounted RO as GH_CONFIG_DIR inside
 # agent-jail (fail-closed: personal ~/.config/gh is never exposed to agents).
 gh_agent_dir = ".config/gh-agent"

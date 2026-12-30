@@ -17,6 +17,9 @@ pub fn ready(profiles: &[String]) -> bool {
 }
 
 pub fn ensure(profiles: &[String], hub: &str, reachable: impl FnOnce(&str) -> bool) {
+    if vpn::mesh_dropin_present() {
+        return;
+    }
     let Some(profile) = profiles.first() else {
         return;
     };

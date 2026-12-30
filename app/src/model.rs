@@ -20,6 +20,11 @@ pub struct ChezmoiData {
     #[serde(default)]
     pub wireguard: WireguardDefaults,
     #[serde(default)]
+    pub network: NetworkSpec,
+    /// Only set after accepting the private fleet paired with the deployed context.
+    #[serde(skip)]
+    pub fleet_loaded: bool,
+    #[serde(default)]
     pub host: String,
     #[serde(default)]
     pub profile: String,
@@ -77,7 +82,50 @@ pub struct EffectiveSelection {
     pub system_packages: BTreeSet<String>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkSpec {
+    pub order: Vec<String>,
+    pub mesh: MeshSpec,
+    pub tunnels: BTreeMap<String, Vec<String>>,
+    pub herdr: HerdrSpec,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MeshSpec {
+    pub relays: Vec<String>,
+    pub proxies: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HerdrSpec {
+    pub required: BTreeMap<String, Vec<String>>,
+}
+
+impl NetworkSpec {
+    pub fn tunnels_for(&self, host: &str) -> &[String] {
+        self.tunnels.get(host).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    pub fn herdr_required_for(&self, host: &str) -> &[String] {
+        self.herdr.required.get(host).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    pub fn order_index(&self, host: &str) -> usize {
+        self.order.iter().position(|id| id == host).unwrap_or(usize::MAX)
+    }
+}
+
 impl ChezmoiData {
+    pub fn vpns_for(&self, host: &str) -> Vec<String> {
+        self.vpns.iter()
+            .filter(|(_, vpn)| vpn.clients.iter().any(|id| id == host))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// Active target name: concrete host if set, otherwise public profile.
     pub fn active_target_name(&self) -> &str {
         if !self.host.is_empty() {
@@ -106,6 +154,7 @@ impl ChezmoiData {
             ("virtual", host.legacy_virtual.is_some()),
             ("hardware_providers", host.legacy_hardware_providers.is_some()),
             ("alma", host.legacy_alma.is_some()),
+            ("mesh", host.legacy_mesh.is_some()),
         ] {
             anyhow::ensure!(!present, "hosts.{name}: field {field:?} is not allowed in the M7 schema");
         }
@@ -147,11 +196,13 @@ impl ChezmoiData {
         }
         let trust = host.trust.unwrap_or_default();
         let manage_system = host.manage_system.unwrap_or(base_manage_system);
+        for bundle in ["alma", "mesh"] {
+            anyhow::ensure!(
+                !bundles.iter().any(|b| b == bundle) || (trust == Trust::Personal && manage_system),
+                "hosts.{name}: {bundle} bundle requires trust = personal and manageSystem = true"
+            );
+        }
         let has_alma = bundles.iter().any(|b| b == "alma");
-        anyhow::ensure!(
-            !has_alma || (trust == Trust::Personal && manage_system),
-            "hosts.{name}: alma bundle requires trust = personal and manageSystem = true"
-        );
         anyhow::ensure!(
             !host.alma_always_on || has_alma,
             "hosts.{name}: almaAlwaysOn requires the alma bundle"
@@ -161,7 +212,7 @@ impl ChezmoiData {
         } else {
             host.description.clone()
         };
-        Ok(ResolvedTarget {
+        let resolved = ResolvedTarget {
             name: name.to_string(),
             is_profile: false,
             profile: host.profile.clone().filter(|p| !p.is_empty()),
@@ -170,16 +221,20 @@ impl ChezmoiData {
             bundles,
             software: host.software.clone(),
             manage_system,
-            tunnels: host.tunnels.clone(),
-            vpns: host.vpns.clone(),
+            herdr_server: host.herdr_server.unwrap_or(true),
             wg: host.wg,
             alma_always_on: host.alma_always_on,
-            network_order: host.network_order,
-            network_tier: host.network_tier.clone(),
-            herdr_machines: host.herdr_machines.clone(),
             docs: host.docs.clone(),
             pixi: host.pixi.clone(),
-        })
+        };
+        if resolved.mesh() {
+            let excludes_core = |s: &SoftwareOverrides| s.exclude_downloads.iter().any(|id| id == "easytier");
+            anyhow::ensure!(
+                !excludes_core(&host.software) && (name != self.host || !excludes_core(&self.local)),
+                "exclude_downloads cannot remove easytier while the mesh bundle is selected"
+            );
+        }
+        Ok(resolved)
     }
 
     pub fn resolve_profile(&self, name: &str) -> anyhow::Result<ResolvedTarget> {
@@ -197,6 +252,7 @@ impl ChezmoiData {
             ("virtual", prof.legacy_virtual.is_some()),
             ("hardware_providers", prof.legacy_hardware_providers.is_some()),
             ("alma", prof.legacy_alma.is_some()),
+            ("mesh", prof.legacy_mesh.is_some()),
             ("trust", prof.legacy_trust.is_some()),
         ] {
             anyhow::ensure!(!present, "profiles.{name}: field {field:?} is not allowed");
@@ -215,10 +271,12 @@ impl ChezmoiData {
                 bundles.push(b.clone());
             }
         }
-        anyhow::ensure!(
-            !bundles.iter().any(|b| b == "alma"),
-            "profiles.{name}: alma bundle is only allowed on concrete personal hosts"
-        );
+        for bundle in ["alma", "mesh"] {
+            anyhow::ensure!(
+                !bundles.iter().any(|b| b == bundle),
+                "profiles.{name}: {bundle} bundle is only allowed on concrete personal hosts"
+            );
+        }
         Ok(ResolvedTarget {
             name: name.to_string(),
             is_profile: true,
@@ -290,6 +348,8 @@ impl ChezmoiData {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct VpnProfileSpec {
     #[serde(default)]
+    pub clients: Vec<String>,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub provider: String,
@@ -297,6 +357,8 @@ pub struct VpnProfileSpec {
     pub portal: String,
     #[serde(default)]
     pub campus_ssh_host: String,
+    #[serde(default)]
+    pub campus_probe_endpoint: String,
     #[serde(default)]
     pub description: String,
 }
@@ -395,6 +457,8 @@ pub struct ProfileSpec {
     pub legacy_hardware_providers: Option<serde_json::Value>,
     #[serde(rename = "alma", default, skip_serializing)]
     pub legacy_alma: Option<serde_json::Value>,
+    #[serde(rename = "mesh", default, skip_serializing)]
+    pub legacy_mesh: Option<serde_json::Value>,
     #[serde(rename = "trust", default, skip_serializing)]
     pub legacy_trust: Option<serde_json::Value>,
 }
@@ -417,20 +481,12 @@ pub struct HostSpec {
     pub software: SoftwareOverrides,
     #[serde(rename = "manageSystem", default, skip_serializing_if = "Option::is_none")]
     pub manage_system: Option<bool>,
-    #[serde(default)]
-    pub tunnels: Vec<String>,
-    #[serde(default)]
-    pub vpns: Vec<String>,
+    #[serde(rename = "herdrServer", default, skip_serializing_if = "Option::is_none")]
+    pub herdr_server: Option<bool>,
     #[serde(default)]
     pub wg: bool,
     #[serde(rename = "almaAlwaysOn", default)]
     pub alma_always_on: bool,
-    #[serde(rename = "networkOrder", default)]
-    pub network_order: Option<u32>,
-    #[serde(rename = "networkTier", default)]
-    pub network_tier: Option<String>,
-    #[serde(rename = "herdrMachines", default)]
-    pub herdr_machines: Vec<String>,
     #[serde(default)]
     pub docs: String,
     #[serde(default)]
@@ -443,6 +499,24 @@ pub struct HostSpec {
     pub legacy_hardware_providers: Option<serde_json::Value>,
     #[serde(rename = "alma", default, skip_serializing)]
     pub legacy_alma: Option<serde_json::Value>,
+    #[serde(rename = "mesh", default, skip_serializing)]
+    pub legacy_mesh: Option<serde_json::Value>,
+    // Host extensions are allowed, but silently dropping old subscriptions can authorize WG.
+    #[serde(
+        rename = "networkTier",
+        alias = "networkOrder",
+        alias = "vpns",
+        alias = "tunnels",
+        alias = "herdrMachines",
+        default,
+        skip_serializing,
+        deserialize_with = "reject_host_relationship"
+    )]
+    pub _retired_network: (),
+}
+
+fn reject_host_relationship<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom("retired host relationship; use data/network.toml"))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -455,13 +529,9 @@ pub struct ResolvedTarget {
     pub bundles: Vec<String>,
     pub software: SoftwareOverrides,
     pub manage_system: bool,
-    pub tunnels: Vec<String>,
-    pub vpns: Vec<String>,
+    pub herdr_server: bool,
     pub wg: bool,
     pub alma_always_on: bool,
-    pub network_order: Option<u32>,
-    pub network_tier: Option<String>,
-    pub herdr_machines: Vec<String>,
     pub docs: String,
     pub pixi: PixiRelocation,
 }
@@ -473,6 +543,10 @@ impl ResolvedTarget {
 
     pub fn has_bundle(&self, name: &str) -> bool {
         self.bundles.iter().any(|b| b == name)
+    }
+
+    pub fn mesh(&self) -> bool {
+        self.has_bundle("mesh")
     }
 
     pub fn alma(&self) -> bool {
@@ -742,6 +816,8 @@ pub struct DoctorChecks {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wg: Option<WgDoctorCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh: Option<MeshDoctorCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub herdr: Option<HerdrDoctorCheck>,
 }
 
@@ -887,6 +963,7 @@ pub struct ReconcileCheck {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub error_domains: Vec<String>,
     pub alma_running_stale: bool,
+    pub mesh_running_stale: bool,
     pub zotero_skill_stale: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shadowed_mise_bins: Vec<String>,
@@ -902,10 +979,22 @@ pub struct HerdrDoctorCheck {
     pub local_bin_symlink_ok: bool,
     pub plugin_ok: bool,
     pub declared_count: usize,
+    pub available_count: usize,
     pub saved_count: usize,
     pub enabled_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_declared: Vec<String>,
+    pub issues: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MeshDoctorCheck {
+    pub status: String,
+    pub intent: String,
+    pub state: String,
+    pub interface: bool,
+    pub ssh: bool,
+    pub peers: usize,
     pub issues: Vec<String>,
 }
 
@@ -1076,6 +1165,8 @@ pub struct SystemCheck {
     pub skip_reason: Option<String>,
     pub managed_files: usize,
     pub drifted_files: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_enables: Vec<String>,
     pub selected_system_packages: Vec<String>,
     pub missing_packages: Vec<String>,
     pub stale_sbin_files: Vec<String>,
@@ -1091,6 +1182,7 @@ impl SystemCheck {
     pub fn has_pending_changes(&self) -> bool {
         !self.skipped
             && (!self.drifted_files.is_empty()
+                || !self.pending_enables.is_empty()
                 || !self.prune_files.is_empty()
                 || !self.missing_packages.is_empty()
                 || self.manifest_needs_update
@@ -1123,6 +1215,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retired_host_relationships_are_rejected_even_when_empty() {
+        for key in ["networkTier", "networkOrder", "vpns", "tunnels", "herdrMachines"] {
+            assert!(serde_json::from_value::<HostSpec>(serde_json::json!({(key): null})).is_err());
+        }
+    }
+
+    #[test]
     fn trust_profiles_hosts_and_keys_are_orthogonal() {
         let mut data = ChezmoiData::default();
         data.profiles.insert(
@@ -1149,6 +1248,10 @@ mod tests {
         assert_eq!(resolved.trust, Trust::Personal);
         assert!(resolved.manage_system);
         assert!(resolved.alma());
+        assert!(resolved.herdr_server);
+        assert!(!data.resolve_profile("desktop").unwrap().herdr_server);
+        data.hosts.get_mut("box").unwrap().herdr_server = Some(false);
+        assert!(!data.active_target().unwrap().herdr_server);
         assert_eq!(resolved.bundles, vec!["core", "desktop", "crypto", "keyring", "alma"]);
 
         // Trust is independent of bundles: a shared host can have no crypto bundle, and a public host can have crypto.
@@ -1187,6 +1290,25 @@ mod tests {
         // Host with neither profile nor bundles must be rejected (matches Go effective-host).
         data.hosts.insert("empty".into(), HostSpec::default());
         assert!(data.resolve_host("empty").is_err());
+
+        let mut mesh = HostSpec {
+            bundles: Some(vec!["mesh".into()]),
+            trust: Some(Trust::Personal),
+            manage_system: Some(true),
+            ..Default::default()
+        };
+        data.hosts.insert("node".into(), mesh.clone());
+        assert!(data.resolve_host("node").unwrap().mesh());
+        for (trust, manage) in [(Trust::Shared, true), (Trust::Public, true), (Trust::Personal, false)] {
+            mesh.trust = Some(trust);
+            mesh.manage_system = Some(manage);
+            data.hosts.insert("node".into(), mesh.clone());
+            assert!(data.resolve_host("node").is_err());
+        }
+        data.hosts.insert("node".into(), serde_json::from_str(r#"{"bundles":[],"mesh":false}"#).unwrap());
+        assert!(data.resolve_host("node").is_err());
+        data.profiles.insert("bad-mesh".into(), ProfileSpec { bundles: vec!["mesh".into()], ..Default::default() });
+        assert!(data.resolve_profile("bad-mesh").is_err());
 
         // Retired M6 fields (sudo, alma) must be rejected fail-closed.
         data.hosts.insert(
@@ -1292,6 +1414,7 @@ mod tests {
             skip_reason: None,
             managed_files: 1,
             drifted_files: vec![],
+            pending_enables: vec![],
             selected_system_packages: vec![],
             missing_packages: vec![],
             stale_sbin_files: vec![],

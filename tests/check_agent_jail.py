@@ -2,6 +2,7 @@
 """Test agent-jail planning, policy unification, and live bwrap + Landlock net/socket isolation."""
 
 import ctypes
+import errno
 import itertools
 import json
 import os
@@ -13,8 +14,10 @@ import sys
 import tempfile
 import threading
 import time
+import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_shell_invariants import AGENTS, agent_wrappers, check_agent_wrappers
 from policy_data import effective_policy
 
@@ -304,7 +307,8 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
     (config / "themes").mkdir()
     for name in ("env.sh", "context.json", "reconcile.json", "mosh-pixi-hosts", "downloads.json"):
         (config / name).write_text(name)
-    protected_dirs = (config / "wireguard", home / ".local/share/dotfiles/personal", home / ".local/share/dotfiles-private",
+    protected_dirs = (config / "mesh", home / ".local/share/dotfiles/mesh",
+                      config / "wireguard", home / ".local/share/dotfiles/personal", home / ".local/share/dotfiles-private",
                       home / ".local/state/dotfiles/overlay")
     protected_files = (config / "fleet.json", config / "local.toml", home / ".config/chezmoi/personal.key")
     for directory in protected_dirs:
@@ -411,7 +415,7 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
     assert str(home / ".local/share/dotfiles/wg") in plan["masked_dirs"]
     assert str(home / ".local/share/dotfiles/alma") in plan["masked_dirs"]
     assert str(home / ".config/dotfiles/alma") in plan["masked_dirs"]
-    assert plan["blocked_tcp_ports"] == [23001], plan
+    assert plan["blocked_tcp_ports"] == [23001, 23004], plan
     assert str(home / ".codex/auth.json") in plan["masked_files"]
     assert str(home / ".pi/agent/auth.json") in plan["masked_files"]
     assert str(ws / ".git/hooks") in plan["ro_overrides"]
@@ -464,13 +468,14 @@ def check_jail(base, home, env, bwrap_ok, dotfiles_bin):
     partial = base / "jail-policy.json"
     partial.write_text(json.dumps({
         "secrets": {"masked_dirs": [], "masked_files": []},
-        "jail": {"home_ro_dirs": [], "blocked_tcp_ports": [22, 22]},
+        "jail": {"home_ro_dirs": [], "hide_system_dirs": [], "blocked_tcp_ports": [22, 22]},
     }))
     partial.chmod(0o644)
     dry_partial = run_jail("--policy", str(partial), "--backend", "bwrap", "--dry-run", "--", "/bin/true")
     assert dry_partial.returncode == 0, dry_partial.stderr
     partial_plan = json.loads(dry_partial.stdout)
-    assert partial_plan["blocked_tcp_ports"] == [22, 23001]
+    assert partial_plan["blocked_tcp_ports"] == [22, 23001, 23004]
+    assert str(config / "mesh") in partial_plan["masked_dirs"]
     assert str(home / ".config/git") not in partial_plan["ro_dirs"]
     assert str(home / ".cache") in partial_plan["rw_dirs"]
     assert str(home / ".config/dotfiles/alma") in partial_plan["masked_dirs"]
@@ -878,6 +883,8 @@ pi uninstall demo
             "    print('BLOCKED_EACCES')\n"
             "finally:\n"
             "    s1.close()\n"
+            "with socket.socket() as mesh:\n"
+            "    assert mesh.connect_ex(('127.0.0.1', 23004)) == errno.EACCES\n"
             "s2 = socket.socket()\n"
             f"s2.connect(('127.0.0.1', {allowed_port}))\n"
             "s2.close()\n"
@@ -902,6 +909,11 @@ pi uninstall demo
 
     try:
         if bwrap_ok:
+            if Path("/run/dbus").is_dir():
+                partial.write_text(json.dumps({"secrets": {}, "jail": {"hide_system_dirs": []}}))
+                hidden = run_jail("--policy", str(partial), "--backend", "bwrap", "--",
+                                  "sh", "-c", 'test ! -S /run/dbus/system_bus_socket')
+                assert hidden.returncode == 0, hidden.stderr
             for shell in ("bash", "zsh"):
                 if shutil.which(shell):
                     output = subprocess.check_output(
@@ -1494,12 +1506,16 @@ def check_alma(base, home, env, bwrap_ok, engine):
     partial_cfg = base / "partial-policy-cfg"
     (partial_cfg / "dotfiles").mkdir(parents=True)
     (partial_cfg / "dotfiles/policy.json").write_text(
-        json.dumps({"secrets": {"masked_dirs": [".custom-secret"]}, "jail": {}})
+        json.dumps({"secrets": {"masked_dirs": [".custom-secret"]}, "jail": {"blocked_tcp_ports": [23456, 23456]}})
     )
     (partial_cfg / "dotfiles/policy.json").chmod(0o644)
     merged_policy = alma_mod.load_policy(home, {"XDG_CONFIG_HOME": str(partial_cfg)})
     for entry in alma_mod.DEFAULT_POLICY["secrets"]["masked_dirs"]:
         assert entry in merged_policy["secrets"]["masked_dirs"], merged_policy
+    assert "/run/dbus" in merged_policy["jail"]["hide_system_dirs"]
+    assert alma_mod.DEFAULT_POLICY["jail"]["blocked_tcp_ports"] == POLICY["jail"]["blocked_tcp_ports"]
+    assert merged_policy["jail"]["blocked_tcp_ports"] == [23001, 23004, 23456]
+    assert ".config/dotfiles/mesh" in merged_policy["secrets"]["masked_dirs"]
     assert ".custom-secret" in merged_policy["secrets"]["masked_dirs"], merged_policy
     for entry in alma_mod.DEFAULT_POLICY["secrets"]["masked_files"]:
         assert entry in merged_policy["secrets"]["masked_files"], merged_policy
@@ -1552,7 +1568,7 @@ def check_alma(base, home, env, bwrap_ok, engine):
     alma_env = {
         k: v
         for k, v in env.items()
-        if k not in ("HERDR_SOCKET_PATH", "HERDR_SOCKET")
+        if k not in ("HERDR_SOCKET_PATH", "HERDR_SOCKET", "ALMA_PORT", "DOTFILES_ENGINE_BIN")
     }
     alma_env.update({
         "SSH_AUTH_SOCK": "/run/user/999999/gcr/ssh",
@@ -1584,6 +1600,18 @@ def check_alma(base, home, env, bwrap_ok, engine):
     for leaked in ("dry-run-tok", "reg-secret-2", "short-tok-3", "short-tok-4"):
         assert leaked not in alma_dry.stdout, (leaked, alma_dry.stdout)
     alma_plan = json.loads(alma_dry.stdout)
+    assert alma_plan["blocked_tcp_ports"] == [23004], alma_plan
+    for port in ("23004", "23456", "23002"):
+        result = subprocess.run(
+            [sys.executable, str(ALMA_SANDBOX), "--dry-run"],
+            env={**alma_env, "XDG_CONFIG_HOME": str(partial_cfg), "ALMA_PORT": port},
+            capture_output=True, text=True,
+        )
+        if port == "23002":
+            assert result.returncode == 0, result.stderr
+            assert json.loads(result.stdout)["blocked_tcp_ports"] == [23001, 23004, 23456]
+        else:
+            assert result.returncode and "reserved ALMA_PORT" in result.stderr, result
     assert "<REDACTED>" in alma_plan["command"] and "-t<REDACTED>" in alma_plan["command"], alma_plan
     assert "<REDACTED>" in alma_plan["bwrap_argv"] and "-t<REDACTED>" in alma_plan["bwrap_argv"], alma_plan
     assert alma_plan["alma_data_dir"] == str(home / ".local/share/dotfiles/alma"), alma_plan
@@ -1635,7 +1663,8 @@ def check_alma(base, home, env, bwrap_ok, engine):
     )
     assert str(fake_tmp_sock) not in json.loads(fake_sock_dry.stdout)["bwrap_argv"]
 
-    if bwrap_ok:
+    if bwrap_ok and engine is not None and landlock_abi_version() >= 4:
+        alma_env = {**alma_env, "DOTFILES_ENGINE_BIN": str(engine)}
         herdr_sock = home / ".config/herdr/herdr.sock"
         herdr_sock.unlink(missing_ok=True)
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1797,6 +1826,7 @@ def check_alma(base, home, env, bwrap_ok, engine):
             "msg = s.recv(32).decode()\n"
             "s.close()\n"
             "assert msg == 'HERDR_TMP_OK', msg\n"
+            "assert len(os.listdir('/proc/self/fd')) <= 4, os.listdir('/proc/self/fd')\n"
             "(Path(os.environ['ALMA_DATA_DIR']) / 'highfd.ok').write_text(msg)\n"
             "print(msg)\n"
         )
@@ -1904,14 +1934,14 @@ def check_alma(base, home, env, bwrap_ok, engine):
     stub_sb.parent.mkdir(parents=True, exist_ok=True)
     if engine is not None:
         # Exercise both real parsers even on hosts without user namespaces.
-        # Only the bwrap probe and our fixture payload may run in this stub.
+        # Only our fixture payload may run in this stub.
         payload = wrapper_home / "payload"
         payload.write_text('#!/bin/sh\necho "ARGS:$*"\n')
         payload.chmod(0o755)
         bwrap = wrapper_home / "bwrap"
         bwrap.write_text(
             '#!/bin/sh\nwhile [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done\n'
-            'shift\ncase "$1" in\n  /bin/true) exit 0 ;;\n'
+            'shift\ncase "$1" in\n'
             '  "$HOME/payload") exec "$@" ;;\n  *) exit 1 ;;\nesac\n'
         )
         bwrap.chmod(0o755)
@@ -1922,7 +1952,13 @@ def check_alma(base, home, env, bwrap_ok, engine):
         stub_sb.symlink_to(engine)
         for args in (["pair", "--help"], ["--dry-run"]):
             forwarded = subprocess.run([str(alma_wrapper), *args], env=forwarding_env, text=True, capture_output=True, check=False)
-            assert forwarded.returncode == 0 and forwarded.stdout.strip() == "ARGS:" + " ".join(args), forwarded
+            if landlock_abi_version() < 4:
+                assert forwarded.returncode and "Landlock" in forwarded.stderr, forwarded
+            else:
+                assert forwarded.returncode == 0 and forwarded.stdout.strip() == "ARGS:" + " ".join(args), forwarded
+        bwrap.chmod(0o4755)
+        refused = subprocess.run([str(alma_wrapper), "pair"], env=forwarding_env, text=True, capture_output=True)
+        assert refused.returncode and "setuid bwrap" in refused.stderr and not refused.stdout, refused
         stub_sb.unlink()
     stub_sb.write_text("#!/bin/sh\nprintf 'SANDBOX:%s\\n' \"$*\"\n", encoding="utf-8")
     stub_sb.chmod(0o755)
@@ -2148,24 +2184,94 @@ assert(not vim.o.rtp:find("/opt/friendly-snippets", 1, true))
             body = lls_proc.stdout.read(clen) if clen else b""
         finally:
             lls_proc.terminate()
-            lls_proc.wait(timeout=5)
-        lls_err = lls_proc.stderr.read().decode(errors="replace") if lls_proc.stderr else ""
+            _, stderr = lls_proc.communicate(timeout=5)
+        lls_err = stderr.decode(errors="replace")
         assert clen > 0 and "jsonrpc" in json.loads(body), (hdr, body, lls_err)
         assert lls_err == "", f"lua-language-server emitted stderr with jailed cache paths: {lls_err!r}"
 
 
-dotfiles_bin = resolve_dotfiles()
-check_agent_wrappers()
-bwrap_ok = check_bwrap()
-with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
-    base = Path(tmp)
-    home = base / "home"
-    env = setup_home(base, home)
-    if dotfiles_bin is not None:
-        check_jail(base, home, env, bwrap_ok, dotfiles_bin)
-    else:
-        print("skip     dotfiles jail binary tests (build the app or set DOTFILES_APP_BIN)")
-    check_alma(base, home, env, bwrap_ok, dotfiles_bin)
-    check_editors(base, home)
+class AgentJailTests(unittest.TestCase):
+    def test_agent_jail_and_alma(self):
+        dotfiles_bin = resolve_dotfiles()
+        check_agent_wrappers()
+        bwrap_ok = check_bwrap()
+        with tempfile.TemporaryDirectory(prefix="dotfiles-jail-") as tmp:
+            base = Path(tmp)
+            home = base / "home"
+            env = setup_home(base, home)
+            if dotfiles_bin is not None:
+                check_jail(base, home, env, bwrap_ok, dotfiles_bin)
+            else:
+                print("skip     dotfiles jail binary tests (build the app or set DOTFILES_APP_BIN)")
+            check_alma(base, home, env, bwrap_ok, dotfiles_bin)
+            check_editors(base, home)
 
-print("ok       agent-jail policy unification and sandbox checks passed")
+        print("ok       agent-jail policy unification and sandbox checks passed")
+
+    def check_alma_tcp(self, *, real_bwrap):
+        engine = resolve_dotfiles()
+        if engine is None or landlock_abi_version() < 4:
+            self.skipTest("requires the Rust engine and Landlock ABI v4+")
+        with tempfile.TemporaryDirectory(prefix="dotfiles-alma-tcp-") as tmp, socket.socket() as listener:
+            home = Path(tmp)
+            env = {"HOME": tmp, "PATH": os.environ["PATH"], "DOTFILES_APP_BIN": str(engine),
+                   "ALMA_SERVER_BIN": sys.executable}
+            if real_bwrap:
+                if not check_bwrap():
+                    self.skipTest("bwrap --unshare-pid unavailable")
+                # An installed daemon may already be listening. Never send it data.
+                try:
+                    listener.bind(("127.0.0.1", 23001))
+                    listener.listen()
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE:
+                        raise
+            else:
+                # Exercise real Landlock and pinned FD inheritance even without user namespaces.
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                env["ALMA_PORT"] = str(listener.getsockname()[1])
+                env["PATH"] = tmp + os.pathsep + env["PATH"]
+                stub = home / "bwrap"
+                stub.write_text(
+                    f"#!{sys.executable}\n"
+                    "import os, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "for i, arg in enumerate(args):\n"
+                    "    if arg in ('--bind-fd', '--ro-bind-fd'):\n"
+                    "        fd = int(args[i+1])\n"
+                    "        assert os.path.samefile(fd, args[i+2])\n"
+                    "        os.close(fd)\n"
+                    "cmd = args[args.index('--')+1:]\n"
+                    "os.execv(cmd[0], cmd)\n"
+                )
+                stub.chmod(0o755)
+            policy = home / ".config/dotfiles/policy.json"
+            policy.parent.mkdir(parents=True)
+            policy.write_text(json.dumps({"secrets": {}, "jail": {"blocked_tcp_ports": [23456]}}))
+            policy.chmod(0o600)
+            probe = """
+import os, socket, json
+def connect(port):
+    with socket.socket() as s:
+        s.settimeout(2)
+        return s.connect_ex(('127.0.0.1', port))
+print(json.dumps([connect(23004), connect(23456), connect(int(os.environ['ALMA_PORT'])),
+                  len(os.listdir('/proc/self/fd'))]))
+"""
+            result = subprocess.run([sys.executable, str(ALMA_SANDBOX), "--", "-c", probe],
+                                    env=env, text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            mesh, configured, alma, fd_count = json.loads(result.stdout)
+            self.assertEqual((mesh, configured, alma), (errno.EACCES, errno.EACCES, 0))
+            self.assertLessEqual(fd_count, 4)
+
+    def test_alma_bwrap_landlock_denies_23004_allows_23001(self):
+        self.check_alma_tcp(real_bwrap=True)
+
+    def test_alma_landlock_custom_port_and_inherited_fds(self):
+        self.check_alma_tcp(real_bwrap=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

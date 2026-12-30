@@ -1,5 +1,5 @@
 use crate::infra::{
-    current_machine, deployed_context_strict, deployed_local_target, home_dir, which,
+    active_machine_name, deployed_context, deployed_context_strict, deployed_local_target, home_dir, which,
     xdg_state_home,
 };
 use crate::process::{run_capture, run_probe};
@@ -15,7 +15,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -145,7 +145,11 @@ pub enum WgAction {
     /// Enable WireGuard mesh (kernel wg0 via NetworkManager on peers; wg.service on hub/responder)
     On,
     /// Remove SSH drop-in and deactivate WireGuard mesh
-    Off,
+    Off {
+        /// Retire managed NetworkManager profiles too, preserving keys and topology
+        #[arg(long)]
+        retire: bool,
+    },
     /// Toggle WireGuard mesh on or off
     Toggle,
     /// Refresh WireGuard configuration and reactivate
@@ -280,10 +284,10 @@ impl WgPaths {
 
 // Missing fleet data is not evidence that the initiator needs no VPN.
 fn local_machine_and_vpns() -> Result<(String, Vec<String>)> {
-    let (machine, spec) = deployed_local_target();
-    let spec = spec.filter(|m| m.wg)
+    let (_, data) = deployed_context_strict(&home_dir())
+        .filter(|(_, d)| d.active_target().is_ok_and(|m| m.wg))
         .context("WireGuard not configured for this machine; check fleet.json or run `dotfiles sync`")?;
-    Ok((machine, spec.vpns))
+    Ok((data.active_target_name().to_owned(), data.vpns_for(&data.host)))
 }
 
 fn connection_name(topo: Option<&WgTopology>) -> String {
@@ -917,6 +921,10 @@ pub fn parse_topology_toml(text: &str) -> Result<WgTopology> {
     Ok(topo)
 }
 
+fn is_wg_host(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [100, 64, 0, 1..=254])
+}
+
 pub fn validate_topology(topo: &WgTopology) -> Result<()> {
     if let Some(name) = &topo.connection_name {
         validate_connection_name(name)?;
@@ -949,8 +957,7 @@ pub fn validate_topology(topo: &WgTopology) -> Result<()> {
             other => bail!("peer {name:?} has invalid role {other:?}"),
         }
         let ip = peer.ipv4().with_context(|| format!("peer {name:?}"))?;
-        let octets = ip.octets();
-        if octets[0] != 100 || octets[1] != 64 || octets[2] != 0 || octets[3] == 0 || octets[3] == 255 {
+        if !is_wg_host(ip) {
             bail!(
                 "peer {name:?} address {} must be a host /32 inside {WG_SUBNET_CIDR}",
                 peer.address
@@ -1305,114 +1312,70 @@ fn nm_permissions_owned_by(perms: &str, user: &str) -> bool {
     entries.len() == 1 && (entries[0] == expected || entries[0] == expected_colon)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct NmProfileMeta {
-    uuid: String,
-    conn_type: String,
-    iface: String,
-    perms: String,
-}
-
-fn parse_nm_profile_meta(output: &str) -> Vec<NmProfileMeta> {
-    let mut profiles = Vec::new();
-    let mut current: Option<NmProfileMeta> = None;
-    for line in output.lines() {
-        if let Some(v) = line.strip_prefix("connection.uuid:") {
-            if let Some(prev) = current.take()
-                && !prev.uuid.is_empty()
-            {
-                profiles.push(prev);
-            }
-            current = Some(NmProfileMeta {
-                uuid: v.trim().to_string(),
-                conn_type: String::new(),
-                iface: String::new(),
-                perms: String::new(),
-            });
-        } else if let Some(v) = line.strip_prefix("connection.type:")
-            && let Some(cur) = current.as_mut()
-        {
-            cur.conn_type = v.trim().to_string();
-        } else if let Some(v) = line.strip_prefix("connection.interface-name:")
-            && let Some(cur) = current.as_mut()
-        {
-            cur.iface = v.trim().to_string();
-        } else if let Some(v) = line.strip_prefix("connection.permissions:")
-            && let Some(cur) = current.as_mut()
-        {
-            cur.perms = v.trim().to_string();
+fn validate_nm_wg_profile(conn_id: &str, output: &str, user: &str) -> Result<String> {
+    // nmcli prints one set of fields per matching profile. Never combine duplicates.
+    let mut fields = BTreeMap::new();
+    for line in output.lines().filter(|line| !line.is_empty()) {
+        let (key, value) = line.split_once(':').context("invalid NetworkManager metadata")?;
+        if fields.insert(key, value).is_some() {
+            bail!("refusing to modify ambiguous NetworkManager profile '{conn_id}'");
         }
     }
-    if let Some(prev) = current
-        && !prev.uuid.is_empty()
-    {
-        profiles.push(prev);
+    let field = |key| fields.get(key).copied().unwrap_or_default();
+    let uuid = field("connection.uuid");
+    if uuid.is_empty() {
+        bail!("missing NetworkManager metadata for '{conn_id}'");
     }
-    profiles
-}
-
-fn validate_nm_wg_profile(
-    conn_id: &str,
-    profiles: &[NmProfileMeta],
-    user: &str,
-) -> Result<Option<String>> {
-    if profiles.is_empty() {
-        return Ok(None);
-    }
-    if profiles.len() > 1 {
-        bail!(
-            "refusing to modify ambiguous NetworkManager profile '{conn_id}' ({} connections share this name)",
-            profiles.len()
-        );
-    }
-    let p = &profiles[0];
-    if p.conn_type != "wireguard"
-        || p.iface != WG_IFACE
-        || !nm_permissions_owned_by(&p.perms, user)
+    let address = field("ipv4.addresses")
+        .split_once('/')
+        .filter(|(_, prefix)| prefix.parse() == Ok(WG_SUBNET_PREFIX))
+        .and_then(|(ip, _)| ip.parse().ok());
+    if field("connection.id") != conn_id
+        || field("connection.type") != "wireguard"
+        || field("connection.interface-name") != WG_IFACE
+        || !nm_permissions_owned_by(field("connection.permissions"), user)
+        || !address.is_some_and(is_wg_host)
     {
         bail!(
-            "refusing to modify unrelated NetworkManager profile '{conn_id}' (type={:?}, interface={:?}, permissions={:?}); expected user-owned wireguard profile on '{WG_IFACE}' for {user:?}",
-            p.conn_type,
-            p.iface,
-            p.perms
+            "refusing to modify unrelated NetworkManager profile '{conn_id}'; expected user-owned wireguard profile on '{WG_IFACE}' in {WG_SUBNET_CIDR} for {user:?}"
         );
     }
-    Ok(Some(p.uuid.clone()))
+    Ok(uuid.to_owned())
 }
 
-fn nm_wg_lookup_managed_uuid_by_id(conn_id: &str, user: &str) -> Result<Option<String>> {
-    if which("nmcli").is_none() {
-        return Ok(None);
-    }
-    let (rc, out, _) = run_probe(
-        "nmcli",
+fn nm_wg_lookup_managed_uuid_by_id(nmcli: &str, conn_id: &str, user: &str) -> Result<Option<String>> {
+    let (rc, out, err) = run_probe(
+        nmcli,
         &[
-            "-t",
+            "-t", "-e", "no",
             "-f",
-            "connection.uuid,connection.type,connection.interface-name,connection.permissions",
+            "connection.uuid,connection.id,connection.type,connection.interface-name,connection.permissions,ipv4.addresses",
             "connection",
             "show",
             "id",
             conn_id,
         ],
     );
-    if rc != 0 {
+    // Only nmcli's documented NOT_FOUND status means the ID is absent.
+    if rc == 10 {
         return Ok(None);
     }
-    let profiles = parse_nm_profile_meta(&out);
-    validate_nm_wg_profile(conn_id, &profiles, user)
+    if rc != 0 {
+        bail!("nmcli connection show '{conn_id}' failed (exit {rc}): {err}");
+    }
+    validate_nm_wg_profile(conn_id, &out, user).map(Some)
 }
 
 /// Inspect NetworkManager for an existing managed WireGuard connection (`conn_name`,
 /// falling back to legacy `WG_IFACE` for seamless in-place rename) owned exclusively by `user`
 /// with type `wireguard` and interface `wg0`. Returns `Err` on collision with an
 /// unrelated/system profile so we never overwrite or disconnect another connection.
-fn nm_wg_existing_managed_uuid(conn_name: &str, user: &str) -> Result<Option<String>> {
-    if let Some(uuid) = nm_wg_lookup_managed_uuid_by_id(conn_name, user)? {
+fn nm_wg_existing_managed_uuid(nmcli: &str, conn_name: &str, user: &str) -> Result<Option<String>> {
+    if let Some(uuid) = nm_wg_lookup_managed_uuid_by_id(nmcli, conn_name, user)? {
         return Ok(Some(uuid));
     }
     if conn_name != WG_IFACE {
-        return nm_wg_lookup_managed_uuid_by_id(WG_IFACE, user);
+        return nm_wg_lookup_managed_uuid_by_id(nmcli, WG_IFACE, user);
     }
     Ok(None)
 }
@@ -1456,7 +1419,7 @@ fn ensure_nm_wg_connection(
     let user = current_username();
     let conn_name = connection_name(Some(topo));
     validate_connection_name(&conn_name)?;
-    let existing_uuid = nm_wg_existing_managed_uuid(&conn_name, &user)?;
+    let existing_uuid = nm_wg_existing_managed_uuid("nmcli", &conn_name, &user)?;
     let gvariant = format_nm_wg_gvariant(
         &conn_name,
         &user,
@@ -1525,7 +1488,7 @@ fn ensure_nm_wg_connection(
         if a_rc != 0 {
             bail!("NetworkManager AddConnection('{conn_name}') failed: {a_err}");
         }
-        nm_wg_lookup_managed_uuid_by_id(&conn_name, &user)?
+        nm_wg_lookup_managed_uuid_by_id("nmcli", &conn_name, &user)?
             .ok_or_else(|| anyhow!("NetworkManager created '{conn_name}' but UUID lookup failed"))
     }
 }
@@ -1596,18 +1559,56 @@ fn deactivate_nm_wg0(topo: Option<&WgTopology>) -> Result<()> {
     let user = current_username();
     let conn_name = connection_name(topo);
     validate_connection_name(&conn_name)?;
-    let Some(uuid) = nm_wg_existing_managed_uuid(&conn_name, &user)? else {
+    down_nm_wg0("nmcli", &conn_name, &user, wg0_iface_up)
+}
+
+fn down_nm_wg0(nmcli: &str, conn_name: &str, user: &str, up: impl Fn() -> bool) -> Result<()> {
+    let Some(uuid) = nm_wg_existing_managed_uuid(nmcli, conn_name, user)? else {
         return Ok(());
     };
-    if !wg0_iface_up() {
+    if !up() {
         return Ok(());
     }
-    let (rc, _, err) = run_capture("nmcli", &["connection", "down", "uuid", &uuid]);
-    if rc != 0 && wg0_iface_up() {
+    let (rc, _, err) = run_capture(nmcli, &["connection", "down", "uuid", &uuid]);
+    if rc != 0 && up() {
         bail!(
             "nmcli connection down '{conn_name}' ({uuid}) failed: {}",
             err.trim()
         );
+    }
+    Ok(())
+}
+
+fn retire_nm_wg0(nmcli: &str, conn_name: &str, user: &str) -> Result<()> {
+    validate_connection_name(conn_name)?;
+    // Legacy name migration is not authorization to delete a different profile.
+    let retired = nm_wg_lookup_managed_uuid_by_id(nmcli, conn_name, user)?;
+    if let Some(uuid) = retired.as_deref() {
+        let (rc, _, err) = run_probe(nmcli, &["connection", "delete", "uuid", uuid]);
+        if rc != 0 {
+            bail!("nmcli connection delete uuid {uuid} failed (exit {rc}): {err}");
+        }
+    }
+
+    // A successful delete isn't proof. Include inactive profiles, and catch renamed
+    // or recreated wg0 connections even if the old topology is no longer deployed.
+    let (rc, out, err) = run_probe(nmcli, &["-t", "-f", "UUID,TYPE", "connection", "show"]);
+    if rc != 0 {
+        bail!("cannot verify NetworkManager retirement (exit {rc}): {err}");
+    }
+    for line in out.lines() {
+        let (uuid, kind) = line.split_once(':').context("invalid NetworkManager inventory")?;
+        if uuid.is_empty() || kind.is_empty() || kind.contains(':') || retired.as_deref() == Some(uuid) {
+            bail!("cannot confirm removal of NetworkManager profile {uuid}");
+        }
+        if kind == "wireguard" {
+            let (rc, iface, _) = run_probe(nmcli, &[
+                "-g", "connection.interface-name", "connection", "show", "uuid", uuid,
+            ]);
+            if rc != 0 || iface.is_empty() || iface.contains('\n') || iface == WG_IFACE {
+                bail!("cannot confirm {WG_IFACE} retirement: check NetworkManager profile {uuid}");
+            }
+        }
     }
     Ok(())
 }
@@ -1682,7 +1683,7 @@ pub fn render_ssh_dropin(responder: SshPeerTarget<'_>, hub: SshPeerTarget<'_>) -
     };
 
     let mut out = String::new();
-    out.push_str("# Managed by `dotfiles network wg` (kernel L3 wg0). Removed automatically on `wg off`.\n");
+    out.push_str(INITIATOR_HEADER);
     out.push_str(&format!(
         "Match host {},{wg_alias},{bulk_alias},{hub_wg_alias} exec \"test x$DOTFILES_AGENT_JAIL != x1 && test x$DOTFILES_PASSIVE_PROBE != x1 && test x$DOTFILES_VPN_AUTO != x0 && PATH=$HOME/.local/share/mise/shims:$HOME/.local/opt/dotfiles/bin:$PATH dotfiles network wg ensure\"\n\n",
         responder.alias
@@ -1743,7 +1744,7 @@ pub fn render_responder_ssh_dropin(
     };
 
     let mut out = String::new();
-    out.push_str("# Managed by `dotfiles network wg` (role: responder, kernel L3 wg0). Removed automatically on `wg off`.\n");
+    out.push_str(RESPONDER_HEADER);
     out.push_str(&format!(
         "Match host {},{wg_alias},{bulk_alias},{hub_wg_alias} exec \"test x$DOTFILES_AGENT_JAIL != x1 && test x$DOTFILES_PASSIVE_PROBE != x1 && test x$DOTFILES_VPN_AUTO != x0 && PATH=$HOME/.local/share/mise/shims:$HOME/.local/opt/dotfiles/bin:$PATH dotfiles network wg ensure\"\n\n",
         initiator.alias
@@ -1781,10 +1782,7 @@ fn write_ssh_dropin_file(paths: &WgPaths, content: &str) -> Result<()> {
         .ssh_dropin
         .parent()
         .ok_or_else(|| anyhow!("missing ssh drop-in parent"))?;
-    if !dropin_dir.exists() {
-        fs::create_dir_all(dropin_dir)?;
-        let _ = fs::set_permissions(dropin_dir, fs::Permissions::from_mode(0o700));
-    }
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dropin_dir)?;
     write_atomic_private(&paths.ssh_dropin, content)
 }
 
@@ -1906,12 +1904,37 @@ pub fn is_ssh_dropin_stale(
     !dropin_content.contains("dotfiles network wg ensure")
 }
 
-fn remove_ssh_dropin(paths: &WgPaths) -> Result<()> {
-    if paths.ssh_dropin.exists() || fs::symlink_metadata(&paths.ssh_dropin).is_ok() {
-        fs::remove_file(&paths.ssh_dropin)
-            .with_context(|| format!("remove {}", paths.ssh_dropin.display()))?;
+const INITIATOR_HEADER: &str = "# Managed by `dotfiles network wg` (kernel L3 wg0). Removed automatically on `wg off`.\n";
+const RESPONDER_HEADER: &str = "# Managed by `dotfiles network wg` (role: responder, kernel L3 wg0). Removed automatically on `wg off`.\n";
+
+fn remove_ssh_dropin(paths: &WgPaths) -> Result<bool> {
+    let path = &paths.ssh_dropin;
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    for dir in [paths.home.join(".ssh"), paths.home.join(".ssh/config.d")] {
+        let meta = match dir.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            result => result?,
+        };
+        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+            bail!("unsafe SSH directory {}", dir.display());
+        }
     }
-    Ok(())
+    let Some(content) = crate::infra::read_config_file(path, 0o022)
+        .with_context(|| format!("refusing unsafe {}", path.display()))? else {
+        return Ok(false);
+    };
+    let headers = [
+        INITIATOR_HEADER,
+        RESPONDER_HEADER,
+        "# Managed by `dotfiles host wg` (kernel L3 wg0). Removed automatically on `wg off`.\n",
+        "# Managed by `dotfiles host wg` (role: responder, kernel L3 wg0). Removed automatically on `wg off`.\n",
+    ];
+    if !headers.iter().any(|h| content.starts_with(h.as_bytes())) {
+        bail!("refusing to remove unmanaged {}", path.display());
+    }
+    fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;
+    Ok(true)
 }
 
 fn primary_responder_name(topo: &WgTopology) -> Result<String> {
@@ -2737,7 +2760,7 @@ pub fn cmd_wg(action: Option<WgAction>) -> Result<i32> {
         ),
         WgAction::Run => cmd_run(),
         WgAction::On => cmd_on(),
-        WgAction::Off => cmd_off(),
+        WgAction::Off { retire } => cmd_off(retire),
         WgAction::Toggle => cmd_toggle(),
         WgAction::Restart => cmd_restart(),
         WgAction::Ensure => cmd_ensure(),
@@ -2746,9 +2769,10 @@ pub fn cmd_wg(action: Option<WgAction>) -> Result<i32> {
 }
 
 fn cmd_status(json_out: bool) -> Result<i32> {
-    let (machine, spec) = current_machine();
-    let wg_declared = spec.as_ref().is_none_or(|m| m.wg);
-    let vpns = spec.map(|m| m.vpns).unwrap_or_default();
+    let (_, data) = deployed_context(&home_dir());
+    let machine = active_machine_name(&data);
+    let wg_declared = data.resolve_target(&machine).map_or(true, |m| m.wg);
+    let vpns = data.vpns_for(&machine);
     let report = collect_wg(&machine, wg_declared, &vpns, true).unwrap_or_else(|| WgStatusReport {
         machine: machine.clone(),
         role: None,
@@ -3275,7 +3299,8 @@ fn cmd_run() -> Result<i32> {
         bail!("another `dotfiles network wg run` instance is already running");
     };
 
-    let (machine, spec) = deployed_local_target();
+    let (_, data) = deployed_context_strict(&paths.home).unwrap_or_default();
+    let machine = data.active_target_name().to_owned();
     if machine.is_empty() {
         bail!("unable to determine machine name for `dotfiles network wg run`");
     }
@@ -3297,7 +3322,7 @@ fn cmd_run() -> Result<i32> {
                 let _ = ensure_private_dir(&paths.state_dir);
                 let _ = write_atomic_private(&paths.enabled_file, "1\n");
                 let _ = write_initiator_ssh_dropin(&paths, &topo);
-                let vpns = spec.map(|m| m.vpns).unwrap_or_default();
+                let vpns = data.vpns_for(&machine);
                 let campus_ok = (!vpns.is_empty() && underlay::active(&vpns))
                     || underlay::endpoint(&topo.hub)
                         .is_some_and(|ep| tcp_reachable(&ep, CAMPUS_PROBE_TIMEOUT));
@@ -3576,18 +3601,58 @@ fn cmd_on() -> Result<i32> {
     run_cli_op(on_inner(&paths))
 }
 
-fn off_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
+fn retire_service() -> Result<()> {
+    let (rc, units, err) = run_probe("systemctl", &[
+        "--user", "list-units", "--all", "--plain", "--no-legend", WG_UNIT,
+    ]);
+    if rc != 0 {
+        bail!("cannot check {WG_UNIT}: {err}");
+    }
+    // A dangling dependency may leave an unloaded, inactive entry in --all.
+    let mut fields = units.split_whitespace();
+    let unloaded = fields.nth(1) == Some("not-found") && fields.next() == Some("inactive");
+    if !units.is_empty() && !unloaded {
+        if !systemctl_user(&["stop", WG_UNIT])? {
+            bail!("failed to stop {WG_UNIT}");
+        }
+        let _ = systemctl_user(&["reset-failed", WG_UNIT]);
+    }
+    let (rc, state, err) = run_probe("systemctl", &["--user", "is-enabled", WG_UNIT]);
+    let disable: &[&str] = match (rc, state.as_str()) {
+        (1, "disabled") | (4, "not-found") => return Ok(()),
+        (0, "enabled") => &["disable", WG_UNIT],
+        (0, "enabled-runtime") => &["disable", "--runtime", WG_UNIT],
+        _ => bail!("cannot check whether {WG_UNIT} is enabled (exit {rc}, state {state:?}): {err}"),
+    };
+    if !systemctl_user(disable)? {
+        bail!("failed to disable {WG_UNIT}");
+    }
+    Ok(())
+}
+
+fn off_inner(paths: &WgPaths, retire: bool) -> Result<(String, Option<String>)> {
     let _lock = FileLock::acquire_blocking(&paths.lifecycle_lock)?;
-    let (machine, _) = deployed_local_target();
+    if retire {
+        retire_service()?;
+    }
+    let dropin_removed = remove_ssh_dropin(paths)?;
+    match fs::remove_file(&paths.enabled_file) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     let topo = load_topology(paths).ok();
-    let role = topo.as_ref()
-        .and_then(|t| t.peers.get(&machine).map(|p| p.role.clone()));
-    let is_hub = role.as_deref() == Some("hub");
-
-    let dropin_removed = paths.ssh_dropin.exists();
-    remove_ssh_dropin(paths)?;
-    let _ = fs::remove_file(&paths.enabled_file);
-
+    let (machine, _) = deployed_local_target();
+    let is_hub = topo.as_ref().and_then(|t| t.peers.get(&machine)).is_some_and(|p| p.role == "hub");
+    if retire {
+        if !is_hub && (which("nmcli").is_some() || Path::new("/sys/class/net").join(WG_IFACE).exists()) {
+            // Destructive operations must not trust the caller's $USER.
+            // SAFETY: getuid has no preconditions.
+            let (name, _) = crate::infra::passwd_entry(unsafe { libc::getuid() })
+                .context("cannot identify current NetworkManager user")?;
+            retire_nm_wg0("nmcli", &connection_name(topo.as_ref()), &String::from_utf8(name)?)?;
+        }
+        return Ok(("wg retired".to_string(), None));
+    }
     let mut stop_ok = true;
     if which("systemctl").is_some() {
         let (was_active, was_enabled, state) = unit_service_state();
@@ -3618,9 +3683,9 @@ fn off_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
     }
 }
 
-fn cmd_off() -> Result<i32> {
+fn cmd_off(retire: bool) -> Result<i32> {
     let paths = WgPaths::from_env();
-    run_cli_op(off_inner(&paths))
+    run_cli_op(off_inner(&paths, retire))
 }
 
 fn cmd_toggle() -> Result<i32> {
@@ -3633,7 +3698,7 @@ fn cmd_toggle() -> Result<i32> {
         Some("hub") => unit_service_state().0,
         _ => wg0_iface_up() || paths.enabled_file.is_file() || paths.ssh_dropin.is_file(),
     };
-    if is_on { cmd_off() } else { cmd_on() }
+    if is_on { cmd_off(false) } else { cmd_on() }
 }
 
 fn restart_inner(paths: &WgPaths) -> Result<(String, Option<String>)> {
@@ -3801,7 +3866,7 @@ pub fn set_wg_inline(enable: bool) -> Result<String> {
     let (title, _) = if enable {
         on_inner(&paths)?
     } else {
-        off_inner(&paths)?
+        off_inner(&paths, false)?
     };
     Ok(title)
 }
@@ -4055,7 +4120,108 @@ mod tests {
     }
 
     #[test]
+    fn off_keeps_the_profile_but_retirement_deletes_and_verifies_it_while_down() {
+        let dir = env::temp_dir().join(format!("wg-retire-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let bin = dir.join("nmcli");
+        fs::write(&bin, r#"#!/bin/sh
+set -eu
+cd "${0%/*}"
+uuid=11111111-2222-3333-4444-555555555555
+case "$*" in
+    *"connection show id dotfiles-wg")
+        [ ! -e offline ] || exit 8
+        [ -e profile ] || exit 10
+        printf 'connection.uuid:%s\nconnection.id:dotfiles-wg\nconnection.type:wireguard\nconnection.interface-name:wg0\nconnection.permissions:user:alice:\nipv4.addresses:100.64.0.3/24\n' "$uuid" ;;
+    *"connection show id wg0") exit 10 ;;
+    "connection down uuid $uuid") rm up ;;
+    "connection delete uuid $uuid")
+        [ ! -e up ] || exit 1
+        [ -e sticky ] || rm profile ;;
+    "-t -f UUID,TYPE connection show")
+        [ ! -e profile ] || echo "$uuid:wireguard" ;;
+    *) exit 2 ;;
+esac
+"#).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let nmcli = bin.to_str().unwrap();
+        let profile = dir.join("profile");
+        let up = dir.join("up");
+        File::create(&profile).unwrap();
+        File::create(&up).unwrap();
+        down_nm_wg0(nmcli, DEFAULT_CONNECTION_NAME, "alice", || up.exists()).unwrap();
+        assert!(!up.exists() && profile.exists());
+        let retire = || retire_nm_wg0(nmcli, DEFAULT_CONNECTION_NAME, "alice");
+        File::create(dir.join("offline")).unwrap();
+        assert!(retire().unwrap_err().to_string().contains("exit 8"));
+        fs::remove_file(dir.join("offline")).unwrap();
+        assert!(retire_nm_wg0(nmcli, DEFAULT_CONNECTION_NAME, "bob").is_err());
+        assert!(profile.exists());
+        File::create(dir.join("sticky")).unwrap();
+        assert!(retire().unwrap_err().to_string().contains("cannot confirm removal"));
+        fs::remove_file(dir.join("sticky")).unwrap();
+        retire().unwrap();
+        assert!(!profile.exists());
+        retire().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
 
+    #[test]
+    fn retirement_leaves_unrelated_private_wg0_untouched() {
+        let dir = env::temp_dir().join(format!("wg-private-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let bin = dir.join("nmcli");
+        fs::write(&bin, r#"#!/bin/sh
+cd "${0%/*}" || exit 1
+case "$*" in
+    *"connection show id dotfiles-wg") exit 10 ;;
+    *"connection show id wg0")
+        touch queried
+        printf 'connection.uuid:private\nconnection.id:wg0\nconnection.type:wireguard\nconnection.interface-name:wg0\nconnection.permissions:user:alice:\nipv4.addresses:10.8.0.2/24\n' ;;
+    "connection delete uuid private") touch deleted ;;
+    "-t -f UUID,TYPE connection show") echo private:wireguard ;;
+    "-g connection.interface-name connection show uuid private") echo wg0 ;;
+    *) exit 2 ;;
+esac
+"#).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let retire = |id| retire_nm_wg0(bin.to_str().unwrap(), id, "alice").unwrap_err().to_string();
+        assert!(retire(DEFAULT_CONNECTION_NAME).contains("cannot confirm wg0 retirement"));
+        assert!(!dir.join("queried").exists());
+        assert!(retire(WG_IFACE).contains("unrelated NetworkManager profile"));
+        assert!(!dir.join("deleted").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn removes_only_regular_managed_wg_dropins() {
+        let home = env::temp_dir().join(format!("wg-dropin-{}", std::process::id()));
+        let paths = WgPaths::from_home(&home);
+        let path = &paths.ssh_dropin;
+        fs::create_dir(&home).unwrap();
+        write_ssh_dropin_file(&paths, INITIATOR_HEADER).unwrap();
+        for dir in [home.join(".ssh"), home.join(".ssh/config.d")] {
+            assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+        }
+        assert!(remove_ssh_dropin(&paths).unwrap());
+        let target = home.join("target");
+        write_atomic_private(&target, INITIATOR_HEADER).unwrap();
+        std::os::unix::fs::symlink(&target, path).unwrap();
+        assert!(remove_ssh_dropin(&paths).is_err() && path.is_symlink() && target.exists());
+        fs::remove_file(path).unwrap();
+        write_atomic_private(path, "Host mine\n").unwrap();
+        assert!(remove_ssh_dropin(&paths).is_err() && path.exists());
+        for header in [INITIATOR_HEADER, RESPONDER_HEADER] {
+            for header in [header.to_owned(), header.replace("network wg", "host wg")] {
+                write_atomic_private(path, &format!("{header}Host peer\n")).unwrap();
+                assert!(remove_ssh_dropin(&paths).unwrap() && !path.exists());
+                assert!(!remove_ssh_dropin(&paths).unwrap());
+            }
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn formats_nm_wg_gvariant_and_streams_private_key_via_pipe() {
         let gv = format_nm_wg_gvariant(
             "Demo Mesh",
@@ -4077,34 +4243,17 @@ mod tests {
         assert!(gv.contains("'never-default': <true>"));
         assert!(!gv.contains("'uuid':"));
 
-        let valid_out = "connection.uuid:11111111-2222-3333-4444-555555555555\nconnection.type:wireguard\nconnection.interface-name:wg0\nconnection.permissions:user:alice\n";
-        let parsed = parse_nm_profile_meta(valid_out);
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(
-            validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, &parsed, "alice").unwrap().as_deref(),
-            Some("11111111-2222-3333-4444-555555555555")
-        );
-        assert!(validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, &[], "alice").unwrap().is_none());
-        assert!(validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, &parsed, "bob").is_err());
-
-        let wrong_iface = parse_nm_profile_meta(
-            "connection.uuid:11111111-2222-3333-4444-555555555555\nconnection.type:wireguard\nconnection.interface-name:wg1\nconnection.permissions:user:alice\n",
-        );
-        assert!(validate_nm_wg_profile(WG_IFACE, &wrong_iface, "alice").is_err());
-
-        let wrong_type = parse_nm_profile_meta(
-            "connection.uuid:11111111-2222-3333-4444-555555555555\nconnection.type:802-3-ethernet\nconnection.interface-name:wg0\nconnection.permissions:user:alice\n",
-        );
-        assert!(validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, &wrong_type, "alice").is_err());
-
-        let duplicate = parse_nm_profile_meta(&format!("{valid_out}{valid_out}"));
-        assert_eq!(duplicate.len(), 2);
-        assert!(
-            validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, &duplicate, "alice")
-                .unwrap_err()
-                .to_string()
-                .contains("ambiguous NetworkManager profile")
-        );
+        let valid = "connection.uuid:11111111-2222-3333-4444-555555555555\nconnection.id:dotfiles-wg\nconnection.type:wireguard\nconnection.interface-name:wg0\nconnection.permissions:user:alice\nipv4.addresses:100.64.0.3/24\n";
+        let validate = |out: &str| validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, out, "alice");
+        assert_eq!(validate(valid).unwrap(), "11111111-2222-3333-4444-555555555555");
+        assert!(validate("").is_err());
+        assert!(validate_nm_wg_profile(DEFAULT_CONNECTION_NAME, valid, "bob").is_err());
+        assert!(validate(&valid.replace("dotfiles-wg", "wg0")).is_err());
+        assert!(validate(&valid.replace("wg0", "wg1")).is_err());
+        assert!(validate(&valid.replace("wireguard", "802-3-ethernet")).is_err());
+        assert!(validate(&valid.replace("100.64.0.3/24", "10.8.0.2/24")).is_err());
+        assert!(validate(&valid.replace("/24", "/32")).is_err());
+        assert!(validate(&format!("{valid}{valid}")).unwrap_err().to_string().contains("ambiguous NetworkManager profile"));
 
         assert_eq!(format_udp_host_port("198.51.100.1", 28518), "198.51.100.1:28518");
         assert_eq!(format_udp_host_port("2001:db8::1", 28518), "[2001:db8::1]:28518");

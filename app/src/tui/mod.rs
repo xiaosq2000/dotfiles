@@ -119,6 +119,18 @@ pub fn run() -> Result<i32> {
     run_with_tab(Tab::Network)
 }
 
+fn render_dashboard(frame: &mut ratatui::Frame, app: &mut App) {
+    // The shared header reads the doctor label, not the network peer list.
+    let name = &app.snapshot.report.checks.chezmoi.machine;
+    if name.as_deref().is_some_and(|n| adapters::mask_host(app, n)) {
+        let original = app.snapshot.report.checks.chezmoi.machine.replace("***".into());
+        ui::render(frame, app);
+        app.snapshot.report.checks.chezmoi.machine = original;
+    } else {
+        ui::render(frame, app);
+    }
+}
+
 pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
     let initial = build_bootstrap_snapshot();
     let mut app = App::new(initial);
@@ -127,7 +139,7 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
     app.initial_hydrating = true;
     let mut guard = TerminalGuard::enter()?;
     // Render Frame 1 immediately from pure local bootstrap (<5 ms) before spawning hydration.
-    guard.terminal_mut().draw(|f| ui::render(f, &mut app))?;
+    guard.terminal_mut().draw(|f| render_dashboard(f, &mut app))?;
     let mut jobs = Jobs::default();
     jobs.refresh(&mut app, None);
 
@@ -135,7 +147,7 @@ pub fn run_with_tab(initial_tab: Tab) -> Result<i32> {
         jobs.poll(&mut app);
         jobs.schedule(&mut app);
 
-        if let Err(err) = guard.terminal_mut().draw(|f| ui::render(f, &mut app)) {
+        if let Err(err) = guard.terminal_mut().draw(|f| render_dashboard(f, &mut app)) {
             break Err(err.into());
         }
 
@@ -408,14 +420,7 @@ fn handle_key(app: &mut App, code: KeyCode, mods: KeyModifiers, jobs: &mut Jobs)
         KeyCode::Up | KeyCode::Char('k') => app.move_up(),
         KeyCode::Char('J') | KeyCode::PageDown => app.scroll_inspector_down(3),
         KeyCode::Char('K') | KeyCode::PageUp => app.scroll_inspector_up(3),
-        KeyCode::Char('m') => {
-            app.mask_ips = !app.mask_ips;
-            app.status_msg = Some(if app.mask_ips {
-                "Privacy mask: ON (IPs & skill docs hidden)".to_string()
-            } else {
-                "Privacy mask: OFF".to_string()
-            });
-        }
+        KeyCode::Char('m') => app.toggle_privacy(),
         KeyCode::Char('r') => {
             if !app.refreshing {
                 app.status_msg = Some("Refreshing state...".to_string());
@@ -674,6 +679,8 @@ mod tests {
             vpn_service_state: Some("inactive".to_string()),
             vpn_address: None,
             wg_active: None,
+            mesh: None,
+            peers: None,
             alma: None,
         });
 
@@ -781,12 +788,13 @@ mod tests {
                 hostname: "100.64.0.2".to_string(),
                 port: 22,
                 proxy_jump: None,
-                route_kind: "wg0".to_string(),
+                route_class: network::RouteClass::Wg,
                 route_detail: "wg0 via mesh-hub".to_string(),
                 fallback_alias: Some("host-a-mesh-hub".to_string()),
                 wg_address: Some("100.64.0.2".to_string()),
+                mesh_address: None,
                 probe_ip: Some("100.64.0.2".to_string()),
-                is_campus: true,
+                proxy_anchor: None,
                 rtt_ms: Some(5.2),
                 control_path: Some("/tmp/cm-ws".to_string()),
                 mux_state: network::MuxState::Alive { pid: Some(4242) },
@@ -798,12 +806,13 @@ mod tests {
                 hostname: "10.0.0.1".to_string(),
                 port: 22,
                 proxy_jump: None,
-                route_kind: "vpn0".to_string(),
+                route_class: network::RouteClass::CampusVpn,
                 route_detail: "vpn0".to_string(),
                 fallback_alias: None,
                 wg_address: Some("100.64.0.1".to_string()),
+                mesh_address: None,
                 probe_ip: Some("10.0.0.1".to_string()),
-                is_campus: true,
+                proxy_anchor: None,
                 rtt_ms: Some(3.1),
                 control_path: None,
                 mux_state: network::MuxState::None,
@@ -812,6 +821,156 @@ mod tests {
         ];
         snap
     }
+
+    #[test]
+    fn mesh_actions_queue_foreground_commands() {
+        use cards::ActionKey;
+        let mut app = App::new(easytier_fixture());
+        for (key, verb) in [(ActionKey::Toggle, "toggle"), (ActionKey::Restart, "restart")] {
+            adapters::dispatch(&mut app, &mut Jobs::default(), adapters::Control::Mesh, key);
+            let Some(PendingAction::RunCommand { prog, args, pause: PauseMode::OnError, .. }) =
+                app.pending_action.take() else { panic!("expected foreground mesh {verb}") };
+            assert_eq!(prog, current_dotfiles_exe());
+            assert_eq!(args, ["network", "mesh", verb]);
+            assert!(!app.refreshing);
+        }
+    }
+
+    #[test]
+    fn mesh_report_without_peers_can_revoke_but_not_invent_egress() {
+        let mut app = App::new(easytier_fixture());
+        let mut mesh = app.snapshot.network.mesh.clone().unwrap();
+        let update = |app: &mut App, mesh: &crate::mesh::MeshStatusReport| {
+            app.apply_probe_update(ProbeUpdate { mesh: Some(mesh.clone()), ..Default::default() });
+        };
+        update(&mut app, &mesh);
+        let peer = &app.snapshot.network.peers[1];
+        assert_eq!(peer.probe_ip.as_deref(), Some("100.64.11.1"));
+        assert_eq!(peer.route_detail, "mesh0 via host-a");
+        mesh.peers.clear();
+        update(&mut app, &mesh);
+        assert_eq!(app.snapshot.network.peers[1].route_detail, "mesh0 unrouted");
+        assert!(app.snapshot.network.peers[1].probe_ip.is_none());
+        assert!(!app.latency_history.contains_key("cluster"));
+        mesh.state = "inactive".into();
+        update(&mut app, &mesh);
+        assert_eq!(app.snapshot.network.peers[0].route_detail, "mesh0 down");
+    }
+
+    #[test]
+    fn mesh_rtt_is_scoped_to_the_current_route_and_endpoint() {
+        use adapters::{PeerVisualState, classify_peer_visual};
+        let mut app = App::new(easytier_fixture());
+        assert_eq!(app.latency_history["cluster"].stats().latest_ms, Some(3.1));
+        let mut off = app.snapshot.clone();
+        off.network.mesh.as_mut().unwrap().state = "inactive".into();
+        let peer = &mut off.network.peers[1];
+        peer.hostname = "192.0.2.1".into();
+        peer.mesh_address = None;
+        peer.route_class = network::RouteClass::CampusLan;
+        peer.probe_ip = Some(peer.hostname.clone());
+        app.update_snapshot(off, None);
+        for _ in 0..2 {
+            app.apply_probe_update(ProbeUpdate::default());
+            let peer = &app.snapshot.network.peers[1];
+            assert!(matches!(
+                classify_peer_visual(&app, peer),
+                (PeerVisualState::Unrouted, None)
+            ));
+            assert!(!app.latency_history.contains_key("cluster") && peer.rtt_ms.is_none());
+        }
+        let mut net = easytier_fixture().network;
+        net.peers[0].name = "mesh-relay".into();
+        net.peers[0].rtt_ms = None;
+        app.apply_probe_update(ProbeUpdate {
+            mesh: net.mesh,
+            peers: Some(net.peers),
+            rtts: [
+                ("cluster".into(), Some(5.0)),
+                ("@mesh:relay".into(), Some(22.)),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        assert_eq!(app.latency_history["cluster"].stats().latest_ms, Some(5.0));
+        assert_eq!(app.latency_history["cluster"].samples.len(), 1);
+        assert!(app.snapshot.network.peers[0].rtt_ms.is_none());
+        assert!(!app.latency_history.contains_key("mesh-relay"));
+        assert_eq!(
+            app.latency_history["@mesh:relay"].stats().latest_ms,
+            Some(22.0)
+        );
+        let mut peers = app.snapshot.network.peers.clone();
+        peers[1].port += 1;
+        app.apply_probe_update(ProbeUpdate {
+            peers: Some(peers),
+            ..Default::default()
+        });
+        assert!(!app.latency_history.contains_key("cluster"));
+    }
+
+    pub(super) fn easytier_fixture() -> crate::model::FullSnapshot {
+        use crate::mesh::{
+            MeshIntent, MeshLocalInfo, MeshPeerInfo, MeshRelayInfo, MeshStatusReport,
+        };
+        let mut snap = mesh_fixture();
+        snap.data = Some(serde_json::from_value(serde_json::json!({
+            "host": "host-b",
+            "hosts": {
+                "host-b": {"bundles":["mesh"],"trust":"personal","manageSystem":true},
+                "host-a": {"bundles":["mesh"],"trust":"personal","manageSystem":true},
+                "cluster": {"bundles":["dev"],"trust":"shared"}
+            },
+            "network": {"mesh":{"proxies":{"host-a":["cluster"]}}},
+            "vpns": {"campus": {"campus_ssh_host":"cluster","clients":["host-b"]}}
+        })).unwrap());
+        let net = &mut snap.network;
+        net.wg = None;
+        net.wg_topology = None;
+        net.underlay.mode = "off-campus".into();
+        net.vpn.as_mut().unwrap().entries[0].state = "off".into();
+        let mesh = MeshStatusReport {
+            intent: Some(MeshIntent::Auto),
+            state: "active".into(),
+            interface: true,
+            ssh: true,
+            rpc_partial: false,
+            ssh_revision: None,
+            local: Some(MeshLocalInfo {
+                hostname: "host-b".into(),
+                ipv4: "100.64.10.3".parse().unwrap(),
+                version: "v2.7.2".into(),
+            }),
+            peers: vec![MeshPeerInfo {
+                hostname: "host-a".into(),
+                ipv4: "100.64.10.2".parse().unwrap(),
+                route: "mesh-direct",
+                rtt_ms: Some(12.),
+                proxy_cidrs: vec!["100.64.11.1/32".into()],
+            }],
+            relays: vec![MeshRelayInfo {
+                name: "relay.example".into(),
+                rtt_ms: Some(22.),
+            }],
+        };
+        for (p, (name, ip)) in net
+            .peers
+            .iter_mut()
+            .zip([("host-a", "100.64.10.2"), ("cluster", "100.64.11.1")])
+        {
+            p.name = name.into();
+            p.alias = name.into();
+            p.hostname = ip.into();
+            p.wg_address = None;
+            p.fallback_alias = None;
+            p.route_class = network::RouteClass::MeshDirect;
+            p.mesh_address = Some(ip.into());
+            p.refresh_mesh_route(&mesh, Some("mesh0"));
+        }
+        net.mesh = Some(mesh);
+        snap
+    }
+
     pub(super) fn relay_fixture() -> crate::model::FullSnapshot {
         let mut snap = build_bootstrap_snapshot();
         snap.data = None;
@@ -900,11 +1059,11 @@ mod tests {
 
         let snap = mesh_fixture();
         assert_eq!(
-            network::semantic_route_label(&snap.network, "wg0"),
+            network::semantic_route_label(&snap.network, network::RouteClass::Wg),
             "test mesh"
         );
         assert_eq!(
-            network::semantic_route_label(&snap.network, "vpn0"),
+            network::semantic_route_label(&snap.network, network::RouteClass::CampusVpn),
             "campus vpn"
         );
 
@@ -1191,7 +1350,6 @@ mod tests {
                 crate::model::HostSpec {
                     description: "Test host-b".to_string(),
                     bundles: Some(vec!["core".to_string(), "agents".to_string()]),
-                    herdr_machines: vec!["host-a".to_string(), "mesh-hub".to_string()],
                     ..Default::default()
                 },
             );
@@ -1200,7 +1358,6 @@ mod tests {
                 crate::model::HostSpec {
                     description: "Test host-a".to_string(),
                     bundles: Some(vec!["core".to_string(), "agents".to_string()]),
-                    herdr_machines: vec!["mesh-hub".to_string()],
                     ..Default::default()
                 },
             );
@@ -1212,7 +1369,11 @@ mod tests {
                     ..Default::default()
                 },
             );
+            let mut network = crate::model::NetworkSpec::default();
+            network.herdr.required.insert("host-b".into(), vec!["host-a".into(), "mesh-hub".into()]);
+            network.herdr.required.insert("host-a".into(), vec!["mesh-hub".into()]);
             crate::model::ChezmoiData {
+                network,
                 host: "host-b".to_string(),
                 theme: "rose-pine".to_string(),
                 hosts,
@@ -1230,7 +1391,7 @@ mod tests {
         snap.network.peers = Vec::new();
         snap.herdr.machine = "host-b".to_string();
         snap.herdr.dev_selected = true;
-        snap.herdr.declared = declared.clone();
+        snap.herdr.required_peers = declared.clone();
         snap.herdr.health = HerdrLocalHealth {
             installed: true,
             binary: Some("/usr/local/bin/herdr".to_string()),
@@ -1245,14 +1406,14 @@ mod tests {
             stale_env_bin: None,
             list_error: None,
         };
-        snap.herdr.entries = build_federation_entries(&declared, &saved, &[]);
+        snap.herdr.entries = build_federation_entries(&declared, &[], &saved, &[]);
 
         let mut app = App::new(snap);
         assert_eq!(app.tab, Tab::Network);
         assert_eq!(app.network_idx, 0);
         assert_eq!(
             app.network_items[0],
-            NetworkItemKind::HerdrFederation("saved:ssh:host-a".to_string())
+            NetworkItemKind::HerdrFederation("declared:host-a".to_string())
         );
         assert_eq!(
             app.network_items[1],
@@ -1266,8 +1427,8 @@ mod tests {
 
         let saved_screen = render_text(&mut app, 110, 34);
         let fed_pos = saved_screen
-            .find("Herdr Federation")
-            .expect("Herdr Federation header");
+            .find("Herdr Machines")
+            .expect("Herdr Machines header");
         let hosts_pos = saved_screen.find("Hosts").expect("Hosts header");
         assert!(fed_pos < hosts_pos, "{saved_screen}");
         assert!(saved_screen.contains("Herdr · host-a"), "{saved_screen}");
@@ -1354,7 +1515,7 @@ mod tests {
         let mut non_dev_app = App::new(non_dev_snap);
         let non_dev_screen = render_text(&mut non_dev_app, 110, 34);
         assert!(
-            !non_dev_screen.contains("Herdr Federation"),
+            !non_dev_screen.contains("Herdr Machines"),
             "{non_dev_screen}"
         );
         assert!(non_dev_screen.contains("Hosts"), "{non_dev_screen}");
@@ -1399,6 +1560,7 @@ mod tests {
                 description: "Test desktop".to_string(),
                 bundles: Some(vec!["core".to_string(), "dev".to_string()]),
                 manage_system: Some(true),
+                herdr_server: Some(false),
                 docs: ".agents/skills/machines/references/host-a.md".to_string(),
                 ..Default::default()
             },
@@ -1452,7 +1614,8 @@ mod tests {
         let screen = render_text(&mut app, 120, 34);
         assert!(screen.contains("Managed Hosts"), "{screen}");
         assert!(screen.contains("Profiles"), "{screen}");
-        assert!(!screen.contains("Herdr Federation"), "{screen}");
+        assert!(!screen.contains("Herdr Machines"), "{screen}");
+        assert!(screen.contains("no-herdr"), "{screen}");
         assert!(screen.contains("Host A Overview"), "{screen}");
         assert!(screen.contains("RTX 4080"), "{screen}");
         app.snapshot.data.as_mut().unwrap().overlay.attached = true;

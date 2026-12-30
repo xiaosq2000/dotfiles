@@ -258,7 +258,8 @@ if has mosh; then
             pixi_hosts=$(<"$hosts_file")
         fi
         for host in ${=pixi_hosts}; do
-            if [[ ${target_host##*@} == "$host" ]]; then
+            if [[ ${target_host##*@} == "$host" || ${target_host##*@} == "${host}-mesh" ||
+                  ${target_host##*@} == "${host}-campus" ]]; then
                 use_pixi=1
                 break
             fi

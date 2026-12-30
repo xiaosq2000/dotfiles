@@ -1,7 +1,7 @@
 //! In-process control handlers. Only Jobs and suspended-terminal actions run probes or commands.
-use super::Control;
+use super::{Control, tunnel_toast};
 use crate::tui::{
-    app::{App, PauseMode, PendingAction},
+    app::{App, PauseMode, PendingAction, Toast},
     cards::ActionKey,
     clean_mux_in_tui, current_dotfiles_exe, edit_config,
     jobs::{Jobs, Update},
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
     use ActionKey::*;
     match (kind, key) {
-        (Control::Tunnel, Toggle) => {
+        (Control::Tunnel, Toggle | Restart) => {
             let Some(ts) = &app.snapshot.network.tunnel else {
                 return;
             };
@@ -26,31 +26,25 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
                 app.status_msg = Some("No reverse SSH tunnel targets configured.".to_string());
                 return;
             }
-            let any_running = ts
+            let enable = !ts
                 .entries
                 .iter()
                 .any(|e| network::tunnel_is_running_or_retrying(&e.service_state));
-            let enable = !any_running;
-            app.status_msg = Some(if enable {
-                format!("Starting reverse SSH tunnel(s): {}...", targets.join(", "))
-            } else {
-                format!("Stopping reverse SSH tunnel(s): {}...", targets.join(", "))
-            });
+            let (action, pending, done) = match key {
+                Restart => ("restart", "Restarting", "Restarted"),
+                _ if enable => ("start", "Starting", "Started"),
+                _ => ("stop", "Stopping", "Stopped"),
+            };
+            app.show_toast(tunnel_toast(app, &targets, pending));
+            let success = tunnel_toast(app, &targets, done);
+            let failure = tunnel_toast(app, &targets, &format!("Failed to {action}"));
             jobs.change(app, move || {
-                let ok = matches!(network::set_tunnel_targets(&targets, enable), Ok(true));
-                if ok {
-                    format!(
-                        "Reverse SSH tunnel(s) ({}): {}",
-                        targets.join(", "),
-                        if enable { "ON" } else { "OFF" }
-                    )
+                let result = if key == Restart {
+                    network::restart_tunnel_targets(&targets)
                 } else {
-                    format!(
-                        "Failed to {} reverse SSH tunnel(s): {}",
-                        if enable { "start" } else { "stop" },
-                        targets.join(", ")
-                    )
-                }
+                    network::set_tunnel_targets(&targets, enable)
+                };
+                if matches!(result, Ok(true)) { success } else { failure }
             });
         }
         (Control::Vpn, Toggle) => {
@@ -80,13 +74,13 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
                 } else {
                     format!("campus VPN ({})", targets.join(", "))
                 };
-                app.status_msg = Some(format!("Disconnecting {display}..."));
+                let [pending, success, failure] = super::vpn_disconnect_toasts(&display);
+                app.show_toast(pending);
                 jobs.change(app, move || {
-                    let ok = crate::vpn::set_vpn_targets_off(&targets, &catalog);
-                    if ok {
-                        format!("{display}: OFF")
+                    if crate::vpn::set_vpn_targets_off(&targets, &catalog) {
+                        success
                     } else {
-                        format!("Failed to disconnect {display}")
+                        failure
                     }
                 });
             } else {
@@ -102,36 +96,45 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
                 });
             }
         }
+        (Control::Mesh, Toggle | Restart) => {
+            let verb = if key == Toggle { "toggle" } else { "restart" };
+            app.pending_action = Some(PendingAction::RunCommand {
+                label: format!("dotfiles network mesh {verb}"),
+                prog: current_dotfiles_exe(),
+                args: vec!["network".into(), "mesh".into(), verb.into()],
+                pause: PauseMode::OnError,
+            });
+        }
         (Control::Wg, Toggle) => {
             let Some(wg) = &app.snapshot.network.wg else {
                 return;
             };
             let wg_name = app.snapshot.network.wg_name().to_owned();
             if wg.state == "uninitialized" {
-                app.status_msg = Some(format!(
-                    "{wg_name} uninitialized: run `dotfiles network wg bootstrap` on an initiator host."
-                ));
+                let hint = "uninitialized: run `dotfiles network wg bootstrap` on an initiator host.";
+                app.show_toast(Toast::private(format!("{wg_name} {hint}"), format!("WireGuard {hint}")));
                 return;
             }
             let enable = !(wg.active
                 || wg.enabled
                 || matches!(wg.service_state.as_str(), "activating" | "reloading"));
-            app.status_msg = Some(if enable {
-                format!("Enabling {wg_name}...")
-            } else {
-                format!("Disabling {wg_name}...")
-            });
+            let verb = if enable { "Enabling" } else { "Disabling" };
+            app.show_toast(Toast::private(
+                format!("{verb} {wg_name}..."),
+                format!("{verb} WireGuard..."),
+            ));
             jobs.change(app, move || match crate::wg::set_wg_inline(enable) {
                 Ok(title) => {
-                    if !enable {
-                        format!("{wg_name}: OFF (fallback active)")
+                    let state = if !enable {
+                        "OFF (fallback active)"
                     } else if title.contains("standby") {
-                        format!("{wg_name}: STANDBY (armed for campus)")
+                        "STANDBY (armed for campus)"
                     } else {
-                        format!("{wg_name}: ON")
-                    }
+                        "ON"
+                    };
+                    Toast::private(format!("{wg_name}: {state}"), format!("WireGuard: {state}"))
                 }
-                Err(err) => format!("Failed to toggle {wg_name}: {err:#}"),
+                Err(err) => super::wg_failure(&wg_name, "toggle", &err),
             });
         }
         (Control::Alma, Toggle) => {
@@ -160,37 +163,15 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
                 }
             });
         }
-        (Control::Tunnel, Restart) => {
-            let Some(ts) = &app.snapshot.network.tunnel else {
-                return;
-            };
-            let targets: Vec<String> = ts.entries.iter().map(|e| e.target.clone()).collect();
-            if targets.is_empty() {
-                app.status_msg = Some("No reverse SSH tunnel targets configured.".to_string());
-                return;
-            }
-            app.status_msg = Some(format!(
-                "Restarting reverse SSH tunnel(s): {}...",
-                targets.join(", ")
-            ));
-            jobs.change(app, move || {
-                let ok = matches!(network::restart_tunnel_targets(&targets), Ok(true));
-                if ok {
-                    format!("Restarted reverse SSH tunnel(s): {}.", targets.join(", "))
-                } else {
-                    format!(
-                        "Failed to restart reverse SSH tunnel(s): {}.",
-                        targets.join(", ")
-                    )
-                }
-            });
-        }
         (Control::Wg, Restart) => {
             let wg_name = app.snapshot.network.wg_name().to_owned();
-            app.status_msg = Some(format!("Restarting {wg_name}..."));
+            app.show_toast(Toast::private(
+                format!("Restarting {wg_name}..."),
+                "Restarting WireGuard...".into(),
+            ));
             jobs.change(app, move || match crate::wg::restart_wg_inline() {
-                Ok(_) => format!("Restarted {wg_name}."),
-                Err(err) => format!("Failed to restart {wg_name}: {err:#}"),
+                Ok(_) => Toast::private(format!("Restarted {wg_name}."), "Restarted WireGuard.".into()),
+                Err(err) => super::wg_failure(&wg_name, "restart", &err),
             });
         }
         (Control::Alma, Restart) => {
@@ -205,10 +186,10 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
             jobs.run(app, || {
                 match crate::alma::ensure_relay_url_file_for_edit() {
                     Ok(path) => Update::Foreground(edit_config(path)),
-                    Err(err) => Update::Message {
-                        raw: format!("Failed to prepare Alma relay URL file: {err:#}"),
-                        masked: None,
-                    },
+                    Err(err) => Update::Message(Toast::private(
+                        format!("Failed to prepare Alma relay URL file: {err:#}"),
+                        "Failed to prepare Alma relay URL file.".into(),
+                    )),
                 }
             });
         }
@@ -222,7 +203,7 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
                 .as_deref()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home_dir().join(".local/share/chezmoi"));
-            match crate::overlay::edit_path(&source_root, ".chezmoidata/vpns.toml") {
+            match crate::overlay::edit_path(&source_root, ".chezmoidata/network.toml") {
                 Ok(path) => app.pending_action = Some(edit_config(path)),
                 Err(err) => app.status_msg = Some(format!("VPN edit rejected: {err}")),
             }
@@ -287,11 +268,7 @@ fn refresh_hardware(
     jobs.run(app, move || {
         let message = work();
         let report = collect_refreshed_host_report(custom_home.as_deref(), &fallback_trusted);
-        Update::Hardware {
-            report: Box::new(report),
-            message,
-            masked_message: None,
-        }
+        Update::Hardware(Box::new(report), message.into())
     });
 }
 
@@ -394,26 +371,21 @@ pub fn dispatch_provider(
                             custom_home.as_deref(),
                             &fallback_trusted,
                         );
-                        let (message, masked_message) = match outcome {
-                            ActionOutcome::Success { message } => {
-                                (message, Some("Hardware action completed.".to_string()))
-                            }
-                            ActionOutcome::Failed { message, .. } => (
+                        let toast = match outcome {
+                            ActionOutcome::Success { message } =>
+                                Toast::private(message, "Hardware action completed.".into()),
+                            ActionOutcome::Failed { message, .. } => Toast::private(
                                 format!("{provider_id} {action_id} failed: {message}"),
-                                Some("Hardware action failed.".to_string()),
+                                "Hardware action failed.".into(),
                             ),
                             ActionOutcome::NeedsForeground => unreachable!(),
                         };
-                        Update::Hardware {
-                            report: Box::new(report),
-                            message,
-                            masked_message,
-                        }
+                        Update::Hardware(Box::new(report), toast)
                     }
-                    Err(err) => Update::Message {
-                        raw: format!("{provider_id} {action_id} blocked: {err:#}"),
-                        masked: Some("Hardware action failed.".to_string()),
-                    },
+                    Err(err) => Update::Message(Toast::private(
+                        format!("{provider_id} {action_id} blocked: {err:#}"),
+                        "Hardware action failed.".into(),
+                    )),
                 }
             });
         }

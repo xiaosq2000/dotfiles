@@ -36,10 +36,10 @@ fn nss_lookup<T>(mut lookup: impl FnMut(&mut [u8]) -> Result<T, i32>) -> Option<
     }
 }
 
-fn is_sole_member_private_group(uid: u32, gid: u32) -> bool {
+pub(crate) fn passwd_entry(uid: u32) -> Option<(Vec<u8>, u32)> {
     // SAFETY: The result and scratch space are live for the lookup. Copy the
     // NUL-terminated name before the scratch buffer is released.
-    let user = nss_lookup(|buf| unsafe {
+    nss_lookup(|buf| unsafe {
         let mut pw = std::mem::MaybeUninit::uninit();
         let mut result = std::ptr::null_mut();
         let rc = libc::getpwuid_r(
@@ -56,8 +56,11 @@ fn is_sole_member_private_group(uid: u32, gid: u32) -> bool {
             CStr::from_ptr((*result).pw_name).to_bytes().to_vec(),
             (*result).pw_gid,
         ))
-    });
-    let Some((name, primary_gid)) = user else {
+    })
+}
+
+fn is_sole_member_private_group(uid: u32, gid: u32) -> bool {
+    let Some((name, primary_gid)) = passwd_entry(uid) else {
         return false;
     };
     // SAFETY: On success gr_mem is a NULL-terminated array of C strings.
@@ -317,6 +320,8 @@ struct Fleet {
     #[serde(default)]
     hosts: BTreeMap<String, HostSpec>,
     #[serde(default)]
+    network: crate::model::NetworkSpec,
+    #[serde(default)]
     vpns: BTreeMap<String, VpnProfileSpec>,
     #[serde(default)]
     wireguard: WireguardDefaults,
@@ -494,24 +499,18 @@ pub fn deployed_context_strict(home: &Path) -> Option<(String, ChezmoiData)> {
     let mut ctx = read_context(&dir.join("context.json"))?;
     if !in_jail && let Some(fleet) = read_fleet(&dir.join("fleet.json"), &ctx) {
         // Retain authoritative profiles and active-host security fields from context.json.
-        // Only merge explicitly permitted fleet enrichment fields (sibling hosts, vpns,
-        // wireguard defaults, and active-host network metadata).
         let active_host = ctx.data.host.clone();
         let mut merged_hosts = fleet.hosts;
         if !active_host.is_empty()
             && let Some(mut auth_host) = ctx.data.hosts.get(&active_host).cloned()
         {
-            if let Some(fleet_host) = merged_hosts.get(&active_host) {
-                auth_host.vpns = fleet_host.vpns.clone();
-                auth_host.wg = fleet_host.wg;
-                auth_host.tunnels = fleet_host.tunnels.clone();
-                auth_host.network_order = fleet_host.network_order;
-                auth_host.network_tier = fleet_host.network_tier.clone();
-                auth_host.herdr_machines = fleet_host.herdr_machines.clone();
-            }
+            // Transitional WG authorization still requires an accepted private fleet.
+            auth_host.wg = merged_hosts[&active_host].wg;
             merged_hosts.insert(active_host, auth_host);
         }
         ctx.data.hosts = merged_hosts;
+        ctx.data.fleet_loaded = true;
+        ctx.data.network = fleet.network;
         ctx.data.vpns = fleet.vpns;
         ctx.data.wireguard = fleet.wireguard;
     }
@@ -775,9 +774,9 @@ mod tests {
                 "profile": "",
                 "profiles": fleet_profiles,
                 "hosts": {
-                    "box": {"profile": "server", "trust": "shared", "vpns": ["campus"], "wg": true}
+                    "box": {"profile": "server", "trust": "shared", "wg": true}
                 },
-                "vpns": {"campus": {"provider": "ivanti-nc", "portal": "https://vpn.example.edu"}},
+                "vpns": {"campus": {"clients": ["box"], "provider": "ivanti-nc", "portal": "https://vpn.example.edu"}},
                 "wireguard": {}
             });
             fs::write(cfg.join("context.json"), ctx_json.to_string()).unwrap();
@@ -793,7 +792,15 @@ mod tests {
             serde_json::json!({"server": {"description": "Server", "bundles": ["core"], "manageSystem": false}}),
         );
         let ctx_ok = read_context(&cfg.join("context.json")).unwrap();
-        assert!(read_fleet(&cfg.join("fleet.json"), &ctx_ok).is_some());
+        let path = cfg.join("fleet.json");
+        assert!(read_fleet(&path, &ctx_ok).is_some());
+
+        // The generation digest excludes network relationships, so a pre-cut v2 fleet can match.
+        let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        legacy["vpns"]["campus"].as_object_mut().unwrap().remove("clients");
+        legacy["hosts"]["box"]["vpns"] = serde_json::json!(["campus"]);
+        fs::write(&path, legacy.to_string()).unwrap();
+        assert!(read_fleet(&path, &ctx_ok).is_none());
 
         // 2. Tampering fleet.profiles.server.bundles while preserving generation is rejected.
         write_pair(

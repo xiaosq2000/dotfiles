@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import pwd
 import re
 import stat
 import tempfile
@@ -24,6 +25,8 @@ from .common import (
 )
 
 DEFAULT_MANIFEST_PATH = "/var/lib/dotfiles/managed-system-files"
+MESH_CORE = "/usr/local/libexec/dotfiles/easytier-core"
+MESH_TEMPLATE = "/etc/systemd/system/dotfiles-mesh@.service"
 INITRAMFS_PREFIXES = (
     "/etc/udev/rules.d/",
     "/etc/modprobe.d/",
@@ -84,11 +87,12 @@ def _classify_system_path(
     has_desired_sshd: bool = False,
     test_root_prefix: str = "",
 ) -> None:
-    if dst.startswith("/etc/systemd/"):
+    logical = dst.removeprefix(test_root_prefix) if (is_prune and test_root_prefix) else dst
+    if logical.startswith("/etc/systemd/"):
         tr.systemd_reload = True
     if dst.startswith("/etc/systemd/logind.conf.d/"):
         tr.logind_conf = True
-    if dst.startswith("/etc/NetworkManager/conf.d/"):
+    if logical.startswith("/etc/NetworkManager/conf.d/"):
         tr.nm_conf = True
     if dst.startswith("/etc/udev/rules.d/"):
         tr.udev = True
@@ -101,7 +105,6 @@ def _classify_system_path(
     if dst in ("/etc/logid.cfg", "/etc/systemd/system/logid.service") or dst.startswith("/etc/systemd/system/logid.service.d/"):
         tr.logid = True
 
-    logical = dst.removeprefix(test_root_prefix) if (is_prune and test_root_prefix) else dst
     if logical.startswith(("/etc/ssh/sshd_config.d/", "/etc/systemd/system/ssh.socket.d/")):
         if not is_prune or has_desired_sshd:
             tr.sshd_activate = True
@@ -114,8 +117,8 @@ def _classify_system_path(
             tr.oc_keepalive_build = True
 
     if is_prune:
-        (tr.prune_polkit if dst.startswith(("/usr/share/polkit-1/rules.d/", "/etc/polkit-1/rules.d/")) else tr.prune_other).append(dst)
-        if UNIT_NAME_RE.match(dst):
+        (tr.prune_polkit if logical.startswith(("/usr/share/polkit-1/rules.d/", "/etc/polkit-1/rules.d/")) else tr.prune_other).append(dst)
+        if UNIT_NAME_RE.match(logical):
             tr.disable_units.append(Path(dst).name)
         if DROPIN_FILE_RE.match(dst):
             tr.dropin_dirs.add(str(Path(dst).parent))
@@ -129,6 +132,101 @@ def _classify_system_path(
         tr.sysctl_files.append(dst)
     if dst == "/usr/bin/openconnect":
         tr.check_distro_openconnect = True
+
+
+def _template_instances(ctx: ReconcileContext, systemctl: str, template: str) -> dict[str, set[str]]:
+    """Collect running instances and their independent persistent/runtime enablement scopes."""
+    prefix, suffix = template.split("@", 1)
+    instances: dict[str, set[str]] = {}
+
+    def matches(unit: str) -> bool:
+        return unit != template and unit.startswith(prefix + "@") and unit.endswith(suffix)
+
+    # Pattern/state-filtered listings can return rc=1 for zero matches. Query
+    # the full tables so an actual enumeration failure always blocks pruning.
+    for command in ("list-units", "list-unit-files"):
+        result = run_cmd([systemctl, command, "--no-legend", "--no-pager", "--plain", "--full"], env=ctx.env)
+        if result.returncode:
+            raise OSError(f"cannot enumerate {template} via {command}: {cmd_err(result)}")
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            if not fields or not matches(fields[0]):
+                continue
+            unit = fields[0]
+            if command == "list-units":
+                if len(fields) < 3:
+                    raise OSError(f"missing active state for {unit}")
+                if fields[2] in ("active", "activating", "reloading", "deactivating", "refreshing"):
+                    instances.setdefault(unit, set())
+            elif len(fields) < 2:
+                raise OSError(f"missing enablement state for {unit}")
+            elif fields[1] in ("enabled", "enabled-runtime"):
+                instances.setdefault(unit, set()).add(fields[1])
+
+    # list-unit-files can show only the indirect template, not inactive
+    # instances enabled through target dependency links. Check both scopes.
+    policy = ctx.config.get("system_policy") or {}
+    root = Path(policy.get("test_root_prefix") or "/")
+    for scope in ("etc", "run"):
+        state = "enabled" if scope == "etc" else "enabled-runtime"
+        base = root / scope / "systemd/system"
+        try:
+            entries = list(base.iterdir())
+        except FileNotFoundError:
+            continue
+        for entry in entries:
+            mode = entry.lstat().st_mode
+            if stat.S_ISLNK(mode) and matches(entry.name) and entry.readlink() != Path("/dev/null"):
+                instances.setdefault(entry.name, set()).add(state)
+            elif stat.S_ISDIR(mode) and entry.name.endswith((".wants", ".requires", ".upholds")):
+                for link in entry.iterdir():
+                    if matches(link.name) and stat.S_ISLNK(link.lstat().st_mode) and link.readlink() != Path("/dev/null"):
+                        instances.setdefault(link.name, set()).add(state)
+    return instances
+
+
+def _stopped_state(ctx: ReconcileContext, systemctl: str, unit: str) -> str:
+    result = run_cmd([systemctl, "show", "-p", "ActiveState", "-p", "MainPID", unit], env=ctx.env)
+    props = result.stdout.splitlines()
+    states = [line.removeprefix("ActiveState=") for line in props if line.startswith("ActiveState=")]
+    pids = [line for line in props if line.startswith("MainPID=")]
+    if result.returncode or len(states) != 1 or ((unit.endswith(".service") or pids) and pids != ["MainPID=0"]):
+        raise OSError(f"cannot verify exit of {unit}")
+    return states[0]
+
+
+def _retire_template(ctx: ReconcileContext, sudo: str, systemctl: str | None, template: str) -> None:
+    if not systemctl:
+        raise OSError(f"cannot retire {template} without systemctl")
+    instances = _template_instances(ctx, systemctl, template)
+    for unit in sorted(instances):
+        result = run_cmd([sudo, "-n", "systemctl", "stop", unit], env=ctx.env)
+        if result.returncode:
+            raise OSError(f"systemctl stop {unit} failed: {cmd_err(result)}")
+        state = _stopped_state(ctx, systemctl, unit)
+        if state == "failed":
+            # stop can leave a failed unit latched after EX_CONFIG. Reset only
+            # this instance, and only after verifying that the process exited.
+            result = run_cmd([sudo, "-n", "systemctl", "reset-failed", unit], env=ctx.env)
+            if result.returncode:
+                raise OSError(f"systemctl reset-failed {unit} failed: {cmd_err(result)}")
+            state = _stopped_state(ctx, systemctl, unit)
+        if state != "inactive":
+            raise OSError(f"cannot verify exit of {unit}")
+    for unit, scopes in sorted(instances.items()):
+        for state, flags in (("enabled", []), ("enabled-runtime", ["--runtime"])):
+            if state in scopes:
+                result = run_cmd([sudo, "-n", "systemctl", "disable", *flags, unit], env=ctx.env)
+                if result.returncode:
+                    raise OSError(f"cannot disable {unit} ({state}): {cmd_err(result)}")
+    # A successful disable alone does not prove that all enablement links disappeared.
+    if _template_instances(ctx, systemctl, template):
+        raise OSError(f"active or enabled instances remain for {template}")
+
+
+def _persistently_enabled(ctx: ReconcileContext, systemctl: str, unit: str) -> bool:
+    result = run_cmd([systemctl, "is-enabled", unit], env=ctx.env)
+    return result.returncode == 0 and result.stdout.strip() == "enabled"
 
 
 def _is_distro_openconnect(ctx: ReconcileContext) -> bool:
@@ -211,7 +309,7 @@ def _reconcile_oc_keepalive(
             r_cc = run_cmd([cc, "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", str(probe("/usr/share/dotfiles/openconnect-keepalive.c")), "-o", ka_tmp, "-ldl"], env=ctx.env)
             if r_cc.returncode != 0:
                 return DomainOutcome("system", status="error", summary="failed to compile openconnect-keepalive.so", issues=[r_cc.stderr.strip()])
-            r_inst = run_cmd([sudo, "-n", "install", "-D", "-o", "root", "-g", "root", "-m", "0644", ka_tmp, "/usr/lib/dotfiles/libopenconnect-keepalive.so"], env=ctx.env)
+            r_inst = run_cmd([sudo, "-n", "install", "-D", "-T", "-o", "root", "-g", "root", "-m", "0644", ka_tmp, "/usr/lib/dotfiles/libopenconnect-keepalive.so"], env=ctx.env)
             if r_inst.returncode != 0:
                 return DomainOutcome("system", status="error", summary="failed to install openconnect-keepalive.so", issues=[r_inst.stderr.strip()])
             actions.append("built /usr/lib/dotfiles/libopenconnect-keepalive.so")
@@ -281,11 +379,7 @@ def _raise_walk_error(exc: OSError) -> None:
 
 def _collect_desired_system_files(source_dir: Path, target: str, kind: str, bundles: list[str], private: Path | None):
     sys_root = source_dir / "system"
-    if kind == "host":
-        roots = [sys_root / b for b in bundles if b != target]
-        roots.append(sys_root / target)
-    else:
-        roots = [sys_root / b for b in bundles]
+    roots = [sys_root / b for b in bundles]
     if private:
         for folder in ("bundles", "hosts"):
             if (private / folder).is_symlink():
@@ -338,6 +432,41 @@ def _build_manifest_text(desired_paths: list[str], logind_sha: str | None, initr
         lines.append(f"# initramfs-sha256: {initramfs_sha}")
     lines.extend(desired_paths)
     return "\n".join(lines) + "\n"
+
+
+def _install_mesh_core(ctx: ReconcileContext, sudo: str, content: bytes) -> None:
+    """Publish the validated snapshot without ever truncating the live binary."""
+    def checked(*args: str) -> str:
+        result = run_cmd([sudo, "-n", *args], env=ctx.env)
+        if result.returncode:
+            raise OSError(cmd_err(result) or f"{args[0]} failed")
+        return result.stdout.strip()
+
+    directory = str(Path(MESH_CORE).parent)
+    checked("install", "-d", "-o", "root", "-g", "root", "-m", "0755", directory)
+    stage = checked("mktemp", f"{directory}/.easytier-core.tmp.XXXXXX")
+    if not re.fullmatch(re.escape(directory) + r"/\.easytier-core\.tmp\.[a-zA-Z0-9_]+", stage):
+        raise OSError("invalid EasyTier staging path")
+    try:
+        # Never ask root to reopen the mutable Fetch symlink after validation.
+        with tempfile.TemporaryFile() as snapshot:
+            snapshot.write(content)
+            snapshot.flush()
+            source = f"/proc/{os.getpid()}/fd/{snapshot.fileno()}"
+            checked("install", "-o", "root", "-g", "root", "-m", "0755", "-T", source, stage)
+        checked("mv", "-fT", stage, MESH_CORE)
+    except BaseException:
+        run_cmd([sudo, "-n", "rm", "-f", stage], env=ctx.env)
+        raise
+
+
+def _managed_file(path: Path, mode: int, test_root_prefix: str) -> bool:
+    try:
+        meta = path.lstat()
+    except OSError:
+        return False
+    return (stat.S_ISREG(meta.st_mode) and stat.S_IMODE(meta.st_mode) == mode
+            and (bool(test_root_prefix) or meta.st_uid == meta.st_gid == 0))
 
 
 def _publish_manifest(ctx: ReconcileContext, sudo: str, manifest_path: str, content: str) -> bool:
@@ -424,10 +553,30 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
         if private:
             return DomainOutcome("system", "deferred", msg, "private_system_unavailable", "Restore private system/ and run dotfiles sync")
         return DomainOutcome("system", status="error", summary=msg, reason="source_unavailable", issues=[msg])
-    desired_paths = sorted(by_dst)
+    mesh_pending = False
+    if ctx.has_bundle("mesh"):
+        core = ctx.home / ".local/opt/dotfiles/easytier/current/easytier-core"
+        try:
+            fd = os.open(core, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                mode = os.fstat(fd).st_mode
+                if not stat.S_ISREG(mode) or not mode & 0o111 or not os.access(core, os.X_OK):
+                    raise OSError("expected a regular executable")
+                by_dst[MESH_CORE] = (core, 0o755, stream.read())
+        except FileNotFoundError:
+            mesh_pending = True
+        except OSError as exc:
+            msg = f"system-files: invalid EasyTier binary ({exc})"
+            return DomainOutcome("system", status="error", summary=msg, issues=[msg])
+
+    # A temporarily missing Fetch payload must not retire an already installed daemon.
+    desired = set(by_dst)
+    if mesh_pending and MESH_CORE in manifest_entries:
+        desired.add(MESH_CORE)
+    desired_paths = sorted(desired)
 
     def _prefix_digest(prefixes: str | tuple[str, ...]) -> str:
-        parts = [f"{dst}={sha256_bytes(by_dst[dst][2])}" for dst in desired_paths if dst.startswith(prefixes)]
+        parts = [f"{dst}={sha256_bytes(by_dst[dst][2])}" for dst in sorted(by_dst) if dst.startswith(prefixes)]
         return sha256_bytes(",".join(parts).encode("utf-8")) if parts else ""
 
     expected_logind_sha = _prefix_digest("/etc/systemd/logind.conf.d/")
@@ -454,28 +603,28 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
         return Path(f"{test_root_prefix}{path}") if (test_root_prefix and not path.startswith(test_root_prefix)) else Path(path)
 
     files_to_install: list[tuple[Path, str, int]] = []
-    for dst in desired_paths:
+    for dst in sorted(by_dst):
         src, expected_mode, content = by_dst[dst]
         probe = _probe(dst)
         matches = False
-        if probe.is_file():
+        if _managed_file(probe, expected_mode, test_root_prefix):
             with contextlib.suppress(OSError):
-                matches = (probe.stat().st_mode & 0o777) == expected_mode and probe.read_bytes() == content
+                matches = probe.read_bytes() == content
         if not matches:
             files_to_install.append((src, dst, expected_mode))
             _classify_system_path(tr, dst, is_prune=False, content=content, has_desired_sshd=has_desired_sshd)
 
     if "/usr/share/dotfiles/openconnect-keepalive.c" in by_dst:
         so_probe, src_probe = _probe("/usr/lib/dotfiles/libopenconnect-keepalive.so"), _probe("/usr/share/dotfiles/openconnect-keepalive.c")
-        if not so_probe.exists() or (src_probe.exists() and so_probe.stat().st_mtime < src_probe.stat().st_mtime):
+        if not _managed_file(so_probe, 0o644, test_root_prefix) or (src_probe.exists() and so_probe.stat().st_mtime < src_probe.stat().st_mtime):
             tr.oc_keepalive_build = True
 
-    prune_candidates = [old for old in manifest_entries if old not in by_dst] + [
+    prune_candidates = [old for old in manifest_entries if old not in desired] + [
         str(item.get("path") or "")
         for item in superseded
         if isinstance(item, dict)
         and item.get("path")
-        and str(item["path"]) not in by_dst
+        and str(item["path"]) not in desired
         and (not item.get("replaced_by") or str(item["replaced_by"]) in by_dst)
     ]
     prune_files = sorted(
@@ -487,6 +636,12 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
             and not (p.is_dir() and not p.is_symlink())
         }
     )
+    # A loaded template may outlive a manually deleted unit file.
+    templates_to_retire = {
+        Path(old).name for old in prune_candidates
+        if is_prune_path_allowed(old, allowed_prefixes) and UNIT_NAME_RE.match(old.removeprefix(test_root_prefix))
+        and "@." in Path(old).name
+    }
     for old in prune_files:
         _classify_system_path(tr, old, is_prune=True, has_desired_sshd=has_desired_sshd, test_root_prefix=test_root_prefix)
     if tr.logind_conf or tr.initramfs:
@@ -509,8 +664,25 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
             if pkg_id == "openssh-server" and has_desired_sshd:
                 tr.sshd_activate = True
 
-    if not (files_to_install or prune_files or missing_pkgs or manifest_needs_write or tr.oc_keepalive_build or tr.oc_keepalive_prune or tr.initramfs):
-        return DomainOutcome("system", status="ok", summary="up to date")
+    systemctl = resolve_tool("systemctl", ctx.env, ctx.home)
+    mesh_unit = ctx.has_bundle("mesh") and MESH_TEMPLATE in by_dst
+    mesh_instance = None
+    if mesh_unit and systemctl:
+        mesh_instance = f"dotfiles-mesh@{pwd.getpwuid(os.getuid()).pw_name}.service"
+        if any(dst == MESH_TEMPLATE for _, dst, _ in files_to_install) or not _persistently_enabled(ctx, systemctl, mesh_instance):
+            tr.units.append(mesh_instance)
+
+    def _completed(actions: list[str]) -> DomainOutcome:
+        if mesh_pending:
+            return DomainOutcome("system", status="deferred", summary="EasyTier binary pending", reason="mesh_binary_pending",
+                                 retry_hint="Run dotfiles sync after fetch completes", actions=actions)
+        if mesh_unit and not systemctl:
+            return DomainOutcome("system", "deferred", "systemctl unavailable", "systemctl_missing",
+                                 "Run dotfiles sync on a systemd host", actions=actions)
+        return DomainOutcome("system", status="ok", summary=", ".join(actions) if actions else "up to date", actions=actions)
+
+    if not (files_to_install or prune_files or missing_pkgs or manifest_needs_write or tr.oc_keepalive_build or tr.oc_keepalive_prune or tr.initramfs or tr.units):
+        return _completed([])
 
     skip_env = ctx.no_sudo or ctx.env.get("DOTFILES_SKIP_SYSTEM") == "1"
     sudo = resolve_tool("sudo", ctx.env, ctx.home)
@@ -520,6 +692,8 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
         pending_desc = [
             *(f"install {dst}" for _, dst, _ in files_to_install),
             *(f"remove {old}" for old in prune_files),
+            *(f"enable {unit}" for unit in tr.units if "@" in unit),
+            *(["await EasyTier binary from Fetch"] if mesh_pending else []),
             *(f"package {pkg_id}" for pkg_id, _ in missing_pkgs),
             *(["build /usr/lib/dotfiles/libopenconnect-keepalive.so"] if tr.oc_keepalive_build else []),
             *(["remove /usr/lib/dotfiles/libopenconnect-keepalive.so"] if tr.oc_keepalive_prune else []),
@@ -584,15 +758,30 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
         return _err("failed to write pre-mutation pending manifest", ["manifest publish failed"], include_actions=False)
 
     for src, dst, mode in files_to_install:
-        r = run_cmd([sudo, "-n", "install", "-D", "-o", "root", "-g", "root", "-m", f"{mode:o}", str(src), dst], env=ctx.env)
-        if r.returncode != 0:
-            msg = f"system-files: failed to install {dst}: {cmd_err(r)}"
+        try:
+            if dst == MESH_CORE:
+                _install_mesh_core(ctx, sudo, by_dst[dst][2])
+            else:
+                r = run_cmd([sudo, "-n", "install", "-D", "-T", "-o", "root", "-g", "root", "-m", f"{mode:o}", str(src), dst], env=ctx.env)
+                if r.returncode != 0:
+                    raise OSError(cmd_err(r))
+        except OSError as exc:
+            msg = f"system-files: failed to install {dst}: {exc}"
             ctx.warn(msg)
             _flush_partial_manifest(only_if_installed=True)
             return _err(msg, [msg])
         installed_paths.add(dst)
         actions.append(f"installed {dst}")
         ctx.log(f"system-files: installed {dst}")
+
+    # Keep the entire control plane and its ownership records on teardown failure.
+    for template in sorted(templates_to_retire):
+        try:
+            _retire_template(ctx, sudo, systemctl, template)
+        except OSError as exc:
+            _flush_partial_manifest(only_if_installed=True)
+            return _err(f"refusing to prune {template}", [str(exc)])
+        tr.systemd_reload = True
 
     for old in tr.prune_polkit:
         if (p_pol := _probe(old)).exists() or p_pol.is_symlink():
@@ -604,9 +793,10 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
             actions.append(f"removed {old}")
             ctx.log(f"system-files: removed {old}")
 
-    systemctl = resolve_tool("systemctl", ctx.env, ctx.home)
     failed_disable_units: set[str] = set()
     for unit in tr.disable_units:
+        if "@." in unit:
+            continue
         if not systemctl:
             msg = f"systemctl not found; refusing to unlink {unit} without disabling it"
             ctx.warn(f"system-files: {msg}")
@@ -620,7 +810,7 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
         p_old = _probe(old)
         if not (p_old.exists() or p_old.is_symlink()):
             continue
-        if UNIT_NAME_RE.match(old) and Path(old).name in failed_disable_units:
+        if UNIT_NAME_RE.match(old.removeprefix(test_root_prefix)) and Path(old).name in failed_disable_units:
             ctx.warn(f"system-files: skipping unlink of {old} because systemctl disable --now failed")
             skipped_prune_paths.add(old)
             continue
@@ -682,7 +872,9 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
 
     if systemctl:
         for unit in tr.units:
-            _sys_checked(ctx, [sudo, "-n", "systemctl", "enable", unit], f"systemctl enable {unit}", issues)
+            enabled = _sys_checked(ctx, [sudo, "-n", "systemctl", "enable", unit], f"systemctl enable {unit}", issues)
+            if enabled and unit == mesh_instance and not _persistently_enabled(ctx, systemctl, unit):
+                issues.append(f"systemctl enable {unit} did not establish persistent enablement")
         for timer in tr.timers:
             _sys_checked(ctx, [sudo, "-n", "systemctl", "start", timer], f"systemctl start {timer}", issues)
     for sf in tr.sysctl_files:
@@ -753,4 +945,4 @@ def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:
     if initramfs_deferred is not None:
         reason, summary, hint = initramfs_deferred
         return DomainOutcome("system", status="deferred", summary=summary, reason=reason, retry_hint=hint, actions=actions)
-    return DomainOutcome("system", status="ok", summary=", ".join(actions) if actions else "up to date", actions=actions)
+    return _completed(actions)
