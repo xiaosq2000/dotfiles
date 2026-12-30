@@ -1,0 +1,7 @@
+interface:
+  display_name: "Shipyard"
+  short_description: "Run HITL autonomous multi-agent shipping with parallel PR slices and UAT"
+  default_prompt: "Use $shipyard to plan, build, review, and prepare this change for UAT."
+
+policy:
+  allow_implicit_invocation: false
