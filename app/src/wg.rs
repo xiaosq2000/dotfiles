@@ -3641,17 +3641,18 @@ fn off_inner(paths: &WgPaths, retire: bool) -> Result<(String, Option<String>)> 
         _ => {}
     }
     let topo = load_topology(paths).ok();
-    if retire {
-        // Destructive operations must not trust the caller's $USER.
-        // SAFETY: getuid has no preconditions.
-        let (name, _) = crate::infra::passwd_entry(unsafe { libc::getuid() })
-            .context("cannot identify current NetworkManager user")?;
-        retire_nm_wg0("nmcli", &connection_name(topo.as_ref()), &String::from_utf8(name)?)?;
-        return Ok(("wg retired".to_string(), None));
-    }
-
     let (machine, _) = deployed_local_target();
     let is_hub = topo.as_ref().and_then(|t| t.peers.get(&machine)).is_some_and(|p| p.role == "hub");
+    if retire {
+        if !is_hub && (which("nmcli").is_some() || Path::new("/sys/class/net").join(WG_IFACE).exists()) {
+            // Destructive operations must not trust the caller's $USER.
+            // SAFETY: getuid has no preconditions.
+            let (name, _) = crate::infra::passwd_entry(unsafe { libc::getuid() })
+                .context("cannot identify current NetworkManager user")?;
+            retire_nm_wg0("nmcli", &connection_name(topo.as_ref()), &String::from_utf8(name)?)?;
+        }
+        return Ok(("wg retired".to_string(), None));
+    }
     let mut stop_ok = true;
     if which("systemctl").is_some() {
         let (was_active, was_enabled, state) = unit_service_state();

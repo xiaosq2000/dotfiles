@@ -11,7 +11,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from .common import DomainOutcome, ReconcileContext, resolve_tool, run_cmd
+from .common import DomainOutcome, ReconcileContext, resolve_engine, resolve_tool, run_cmd
 
 COMPANION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
@@ -291,7 +291,7 @@ def reconcile_companions(ctx: ReconcileContext) -> list[DomainOutcome]:
             ctx.warn(f"companions: {err}")
         return [_invalid_config_outcome("companions", global_errors, "companion config error(s)")]
 
-    engine = (ctx.env.get("DOTFILES_ENGINE_BIN") or "").strip() or resolve_tool("dotfiles", ctx.env, ctx.home)
+    engine = resolve_engine(ctx.env, ctx.home)
     for cid in ordered_ids:
         if errs := id_errors[cid]:
             for err in errs:
