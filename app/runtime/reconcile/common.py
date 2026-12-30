@@ -164,6 +164,14 @@ def resolve_tool(name: str, env: dict[str, str], home: Path) -> str | None:
     return shutil.which(name, path=env.get("PATH"))
 
 
+def resolve_engine(env: dict[str, str], home: Path) -> str | None:
+    """Resolve the invoking dotfiles binary, honoring DOTFILES_ENGINE_BIN first."""
+    cand = (env.get("DOTFILES_ENGINE_BIN") or "").strip()
+    if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
+        return cand
+    return resolve_tool("dotfiles", env, home)
+
+
 class ConfigError(ValueError):
     """Raised when reconcile.json is missing, unreadable, or malformed."""
 

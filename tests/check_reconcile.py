@@ -80,7 +80,7 @@ class ReconcileEnv:
             "DOTFILES_SYSTEM_ENGINE_BIN": str(self.home / "system-bin/dotfiles"),
             "PATH": os.pathsep.join(parts),
         }
-        if HAS_ENGINE:
+        if HAS_ENGINE and not (self.stubs / "dotfiles").exists() and not (self.home / ".local/share/mise/shims/dotfiles").exists():
             base["DOTFILES_ENGINE_BIN"] = str(ENGINE)
         base.update(extra)
         return base
@@ -2274,6 +2274,7 @@ echo '{json.dumps(reply)}' ''')
 
         if not HAS_ENGINE:
             return  # Provider output validation, size limits and timeouts belong to Rust.
+        (env.stubs / "dotfiles").unlink(missing_ok=True)
 
         valid = {"schema_version": 1, "status": "ok", "summary": "done"}
         for patch in ({"schema_version": 2}, {"status": "unknown"}, {"actions": [1]}, {"issues": None}, {"summary": False}, {}):
@@ -2310,7 +2311,7 @@ def test_companions_boundary_and_transfer() -> None:
         env.stub_systemctl(log=sc_log, list_units=("wg.service", "alma-server.service", "ssh-tunnel@foo.service", "vpn@corp.service"), active_units=("wg.service", "alma-server.service", "ssh-tunnel@foo.service", "vpn@corp.service"))
         reconcile_d = env.make_reconcile_d()
         if HAS_ENGINE:
-            env.stub_dotfiles(log=df_log)
+            env.stub_dotfiles(body=f'if [ "$1" = __companion ]; then exec "{ENGINE}" "$@"; fi\necho "$*" >> "{df_log}"\nexit 0')
         else:
             env.stub_dotfiles(body=f'''if [ "$1" != __companion ]; then
     echo "$*" >> "{df_log}"

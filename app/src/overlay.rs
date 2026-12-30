@@ -332,7 +332,7 @@ fn system_edit_path(
             return resolve(root, &candidate);
         }
     }
-    if (!spec.is_profile && bundle == spec.name) || spec.bundles.iter().any(|b| b == bundle) {
+    if spec.bundles.iter().any(|b| b == bundle) {
         let rel = format!("system/{bundle}/{rest}");
         if system_file(public, &rel)? {
             return resolve(public, &rel);
@@ -375,6 +375,7 @@ impl Prepared {
             "bundles": spec.bundles,
             "manage_system": spec.manage_system,
             "wg": spec.wg,
+            "mesh": spec.mesh(),
             "alma": spec.alma(),
             "tunnels": data.network.tunnels_for(&data.host),
             "vpns": data.vpns_for(&data.host)

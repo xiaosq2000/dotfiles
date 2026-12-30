@@ -19,6 +19,7 @@ from .common import (
     ReconcileContext,
     error_item_record,
     format_cmd_failure,
+    resolve_engine,
     resolve_tool,
     run_checked,
     run_cmd,
@@ -468,7 +469,7 @@ def _read_alma_desired_enabled(ctx: ReconcileContext) -> bool:
 
 
 def _installed_dotfiles_version(ctx: ReconcileContext) -> str:
-    if df_bin := resolve_tool("dotfiles", ctx.env, ctx.home):
+    if df_bin := resolve_engine(ctx.env, ctx.home):
         res = run_cmd([df_bin, "--version"], env=ctx.env, timeout=5)
         if res.returncode == 0 and res.stdout.strip():
             return res.stdout.strip().split()[-1]
@@ -518,7 +519,7 @@ def _reconcile_mesh_dropin(ctx: ReconcileContext, actions: list[str]) -> dict[st
         return None
     if ctx.dry_run:
         actions.append(f"refresh {dropin.name}")
-    elif df_bin := resolve_tool("dotfiles", ctx.env, ctx.home):
+    elif df_bin := resolve_engine(ctx.env, ctx.home):
         if run_cmd([df_bin, "network", "mesh", "refresh-ssh"], env=ctx.env, timeout=15).returncode:
             raise OSError("failed to refresh mesh aliases; run 'dotfiles network mesh refresh-ssh'")
         actions.append(f"refreshed {dropin.name}")
@@ -537,7 +538,7 @@ def _refresh_wg_dropin(ctx: ReconcileContext, actions: list[str], issues: list[s
     if ctx.dry_run:
         actions.append("refresh 10-dotfiles-wg.conf")
         return True
-    if df_bin := resolve_tool("dotfiles", ctx.env, ctx.home):
+    if df_bin := resolve_engine(ctx.env, ctx.home):
         if run_cmd([df_bin, "network", "wg", "refresh-ssh"], env=ctx.env, timeout=15).returncode == 0:
             actions.append("refreshed 10-dotfiles-wg.conf")
             return True
@@ -944,10 +945,7 @@ def reconcile_user_services(
                 return _err(msg, [msg], state={**prev_state, "items": items})
             loaded_units = {line.split()[0] for line in (lu.stdout or "").splitlines() if line.strip()}
 
-        df_bin = None
-        if (do_vpns and vpn_plan.managed) or wg_plan.removed:
-            engine = ctx.env.get("DOTFILES_ENGINE_BIN")
-            df_bin = engine if engine and Path(engine).is_file() and os.access(engine, os.X_OK) else resolve_tool("dotfiles", ctx.env, ctx.home)
+        df_bin = resolve_engine(ctx.env, ctx.home) if ((do_vpns and vpn_plan.managed) or wg_plan.removed) else None
         run = _ServiceRun(ctx, systemctl, loaded_units, user_unit_dir, wants_dir, actions, df_bin, prev_digests, pending)
 
         if do_tunnels:

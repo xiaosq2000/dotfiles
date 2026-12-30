@@ -553,39 +553,40 @@ exec "{chezmoi}" "$@"''')
             dropin.parent.mkdir(mode=0o700)
             sync = ["--domain", "user-services"]
             upgrade = ["--trigger", "mise", "--tool", "dotfiles"]
-            env.run(sync)
+            stub_env = env.env(DOTFILES_ENGINE_BIN="")
+            env.run(sync, env=stub_env)
             self.assertFalse(dropin.exists())
             managed = "# Managed by dotfiles network mesh\n"
             dropin.write_text(managed)
-            env.run([*sync, "--dry-run"])
-            env.run(["--trigger", "fetch", "--tool", "easytier"])
+            env.run([*sync, "--dry-run"], env=stub_env)
+            env.run(["--trigger", "fetch", "--tool", "easytier"], env=stub_env)
             self.assertEqual(log.read_text().splitlines(), ["network mesh refresh-ssh"])
             for args in (sync, upgrade):
-                result = env.run_json(args)[1]["domains"]["user-services"]
+                result = env.run_json(args, env=stub_env)[1]["domains"]["user-services"]
                 self.assertEqual(result["state"]["items"]["mesh"]["status"], "ok")
             env.stub_cmd("dotfiles", "exit 1")
-            failed = env.run_json(upgrade, check=False)[1]["domains"]["user-services"]
+            failed = env.run_json(upgrade, env=stub_env, check=False)[1]["domains"]["user-services"]
             self.assertEqual(failed["state"]["items"]["mesh"]["status"], "error")
             self.assertEqual(dropin.read_text(), managed)
             env.write_cfg({"bundles": []})
             env.stub_cmd("dotfiles", 'echo "$*" >> "$HOME/calls"')
-            env.run([*sync, "--dry-run"])
-            env.run(upgrade)
+            env.run([*sync, "--dry-run"], env=stub_env)
+            env.run(upgrade, env=stub_env)
             self.assertEqual(log.read_text().splitlines(), ["network mesh refresh-ssh"] * 4)
             self.assertTrue(dropin.exists())  # Only the CLI may remove it when installed.
             tool.unlink()
             dropin.write_text("handwritten")
-            self.assertEqual(env.run(sync, check=False).returncode, 1)
+            self.assertEqual(env.run(sync, env=stub_env, check=False).returncode, 1)
             self.assertEqual(dropin.read_text(), "handwritten")
             dropin.unlink()
             other = env.home / "other"
             other.write_text(managed)
             dropin.symlink_to(other)
-            self.assertEqual(env.run(sync, check=False).returncode, 1)
+            self.assertEqual(env.run(sync, env=stub_env, check=False).returncode, 1)
             self.assertTrue(dropin.is_symlink())
             dropin.unlink()
             dropin.write_text(managed)
-            env.run(sync)
+            env.run(sync, env=stub_env)
             self.assertFalse(dropin.exists())
 
     def test_fetch_without_tools_merges_all_routes(self):
