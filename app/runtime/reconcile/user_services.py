@@ -494,19 +494,18 @@ def _alma_runtime_version(ctx: ReconcileContext) -> str:
     return version.stdout.strip() if version.returncode == 0 else ""
 
 
-def _remove_managed_mesh_dropin(dropin: Path, actions: list[str]) -> None:
+def _remove_managed_dropin(dropin: Path, actions: list[str], headers: tuple[bytes, ...]) -> None:
     """Fallback only when the lifecycle CLI is unavailable."""
-    header = b"# Managed by dotfiles network mesh"
     for directory in (dropin.parent.parent, dropin.parent):
         meta = directory.lstat()
         if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_mode & 0o022:
-            raise OSError("unsafe mesh SSH directory")
+            raise OSError(f"unsafe SSH directory for {dropin.name}")
     meta = dropin.lstat()
     if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid():
-        raise OSError("refusing to remove unmanaged mesh SSH drop-in")
+        raise OSError(f"refusing to remove unmanaged {dropin.name}")
     with os.fdopen(os.open(dropin, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
-        if not os.path.samestat(meta, os.fstat(f.fileno())) or f.readline(len(header) + 1).rstrip(b"\n") != header:
-            raise OSError("refusing to remove unmanaged mesh SSH drop-in")
+        if not os.path.samestat(meta, os.fstat(f.fileno())) or f.readline(max(map(len, headers)) + 1).rstrip(b"\n") not in headers:
+            raise OSError(f"refusing to remove unmanaged {dropin.name}")
         dropin.unlink()
     actions.append(f"removed {dropin.name}")
 
@@ -524,7 +523,7 @@ def _reconcile_mesh_dropin(ctx: ReconcileContext, actions: list[str]) -> dict[st
             raise OSError("failed to refresh mesh aliases; run 'dotfiles network mesh refresh-ssh'")
         actions.append(f"refreshed {dropin.name}")
     elif not selected:
-        _remove_managed_mesh_dropin(dropin, actions)
+        _remove_managed_dropin(dropin, actions, (b"# Managed by dotfiles network mesh",))
     else:
         return {"status": "deferred", "reason": "mesh_cli_missing", "summary": "mesh SSH refresh needs dotfiles",
                 "retry_hint": "Run `dotfiles sync` after installing dotfiles"}
@@ -560,31 +559,68 @@ def _reconcile_vpns(run: _ServiceRun, plan: _TemplatedPlan, phase: str, issues: 
     _reconcile_templated_units(run, plan, phase, issues, teardown=_vpn_off, restart_if_inactive=False)
 
 
+_WG_RETIRE = "retire wg (wg.service, nm wg0, 10-dotfiles-wg.conf)"
+_WG_HEADERS = (
+    b"# Managed by `dotfiles network wg` (kernel L3 wg0). Removed automatically on `wg off`.",
+    b"# Managed by `dotfiles network wg` (role: responder, kernel L3 wg0). Removed automatically on `wg off`.",
+)
+
+
+def _retire_wg_without_cli(run: _ServiceRun) -> None:
+    """Remove managed aliases, but never guess which NetworkManager UUID to delete."""
+    ctx = run.ctx
+    with contextlib.suppress(FileNotFoundError):
+        _remove_managed_dropin(ctx.home / ".ssh/config.d/10-dotfiles-wg.conf", run.actions, _WG_HEADERS)
+    state = ctx.state_dir / "wg"
+    if state.is_symlink():
+        raise OSError("refusing symlinked wg state directory")
+    (state / "enabled").unlink(missing_ok=True)
+    nmcli = resolve_tool("nmcli", ctx.env, ctx.home)
+    if not nmcli:
+        raise OSError("nmcli missing; cannot verify wg0 retirement")
+    inventory = run_cmd([nmcli, "-t", "-f", "UUID,TYPE", "connection", "show"], env=ctx.env, timeout=10)
+    if inventory.returncode:
+        raise OSError("cannot list NetworkManager profiles to verify wg0 retirement")
+    for line in inventory.stdout.splitlines():
+        uuid, _, kind = line.partition(":")
+        if not uuid or not kind or ":" in kind:
+            raise OSError("invalid NetworkManager inventory")
+        if kind == "wireguard":
+            probe = run_cmd([nmcli, "-g", "connection.interface-name", "connection", "show", "uuid", uuid], env=ctx.env, timeout=10)
+            if probe.returncode or probe.stdout.strip() in ("", "wg0") or "\n" in probe.stdout.strip():
+                raise OSError("cannot confirm wg0 retirement; install dotfiles and run `dotfiles sync`")
+
+
 def _reconcile_wg(run: _ServiceRun, plan: _SingleUnitPlan, phase: str, issues: list[str]) -> bool:
-    if phase == "pre":
-        if not plan.removed:
-            return False
-        wg_needs_off = False
+    if phase != "pre":
+        return plan.selected and plan.changed and _reconcile_network_unit(run, "wg.service", "wg", plan.previously_managed, issues)
+    if not plan.removed:
+        return False
+    try:
+        # The CLI stops the keeper under its lifecycle lock, even if it started
+        # after list-units. Only the thin fallback needs to stop it here.
         if "wg.service" in run.loaded_units:
-            if not _stop_and_reset_unit(run, "wg.service", issues):
-                return False
-            wg_needs_off = True
-        dropin = run.ctx.home / ".ssh/config.d/10-dotfiles-wg.conf"
-        if wg_needs_off or dropin.exists():
             if run.df_bin:
-                run.actions.append("wg off")
-                if not run.ctx.dry_run and not run_checked(run.ctx, [run.df_bin, "network", "wg", "off"], "failed to run 'dotfiles network wg off'", issues, warn_prefix="user-services", timeout=15):
-                    return False
-            else:
-                _remove_file_or_link(dropin, run.ctx.dry_run, run.actions)
+                run.actions.append("stop wg.service")
+            elif not _stop_and_reset_unit(run, "wg.service", issues):
+                return False
+        run.actions.append(_WG_RETIRE)
+        if not run.ctx.dry_run and run.df_bin:
+            if not run_checked(
+                run.ctx, [run.df_bin, "network", "wg", "off", "--retire"],
+                "failed to retire wg", issues, warn_prefix="user-services", timeout=30,
+            ):
+                return False
+        elif not run.ctx.dry_run:
+            _retire_wg_without_cli(run)
         if plan.wants_to_remove:
             run.actions.append("disable wg.service")
             _remove_file_or_link(run.wants_dir / "wg.service", run.ctx.dry_run, run.actions)
         if plan.unit_to_remove:
             _remove_file_or_link(run.user_unit_dir / "wg.service", run.ctx.dry_run, run.actions)
-        return False
-
-    return plan.selected and plan.changed and _reconcile_network_unit(run, "wg.service", "wg", plan.previously_managed, issues)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
+        issues.append(f"failed to retire wg: {exc}")
+    return False
 
 
 def _reconcile_alma(run: _ServiceRun, plan: _SingleUnitPlan, phase: str, issues: list[str]) -> None:
@@ -913,6 +949,8 @@ def reconcile_user_services(
     wg_restarted = False
     if needs_systemd and not bus_ok:
         deferred_state = dict(prev_state)
+        if ctx.dry_run and wg_plan.removed:
+            actions.append(_WG_RETIRE)
         if do_wg and has_wg and wg_dropin_changed and _refresh_wg_dropin(ctx, actions, sub_issues["wg"]):
             deferred_state["digests"] = {**prev_digests, **{k: expected_digests[k] for k in ("wg-cli", "wg-ssh-config") if k in expected_digests}}
         msg = "user systemd bus unavailable; live unit reload deferred"

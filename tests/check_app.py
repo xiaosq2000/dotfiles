@@ -1794,6 +1794,7 @@ exit 0
     stub_sc.write_text(
         f'#!/bin/sh\n'
         f'case "$2" in\n'
+        f'  list-units) if [ -f "{sc_state}" ]; then echo "wg.service loaded active running WG"; fi; exit 0 ;;\n'
         f'  enable) touch "{sc_state}"; exit 0 ;;\n'
         f'  disable|stop) rm -f "{sc_state}"; exit 0 ;;\n'
         f'  restart|try-restart) [ -f "{sc_state}" ] && exit 0; exit 0 ;;\n'
@@ -1846,6 +1847,10 @@ exit 0
         f'      exit 10\n'
         f'    fi\n'
         f'    ;;\n'
+        f'  "connection delete uuid 11111111-2222-3333-4444-555555555555")\n'
+        f'    rm "{nm_conn_created}"; exit $? ;;\n'
+        f'  "-t -f UUID,TYPE connection show")\n'
+        f'    if [ -f "{nm_conn_created}" ]; then echo 11111111-2222-3333-4444-555555555555:wireguard; fi; exit 0 ;;\n'
         f'  *"connection up uuid 11111111-2222-3333-4444-555555555555"*)\n'
         f'    printf "%s\\n" "$@" > "{nm_up_argv}"\n'
         f'    last=""\n'
@@ -2017,6 +2022,12 @@ exit 0
     subprocess.run([*CMD, "network", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
     assert not dropin.exists(), "wg off must remove 10-dotfiles-wg.conf"
     assert not (nm_sys_net / "wg0").exists(), "wg off must bring wg0 down"
+    assert nm_conn_created.exists(), "ordinary off must preserve the profile"
+    topology = topo_path.read_bytes()
+    for _ in range(2):
+        subprocess.run([*CMD, "network", "wg", "off", "--retire"], env=wg_env, capture_output=True, check=True)
+        assert not nm_conn_created.exists() and not dropin.exists()
+        assert wg_pk.read_text().strip() == gen_priv and topo_path.read_bytes() == topology
 
     # Legacy user-owned `wg0` NM profile is renamed in-place to `Test Mesh` preserving its UUID.
     gdbus_log.write_text("", encoding="utf-8")
@@ -2043,6 +2054,9 @@ exit 0
     assert "Host mesh-hub-wg\n" in ws_dropin_txt
     subprocess.run([*CMD, "network", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
     assert not dropin.exists(), "responder wg off must remove 10-dotfiles-wg.conf"
+    sc_state.touch()
+    subprocess.run([*CMD, "network", "wg", "off", "--retire"], env=wg_env, capture_output=True, check=True)
+    assert not sc_state.exists() and not nm_conn_created.exists()
     deploy_wg_host("host-b")
 
     # Unrelated NM profile named `Test Mesh` must be refused instead of overwritten.
