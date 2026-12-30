@@ -178,6 +178,27 @@ pub(super) struct Browser {
     pub before_search: Option<usize>,
 }
 
+pub(super) struct Toast {
+    raw: String,
+    masked: Option<String>,
+}
+
+impl From<String> for Toast {
+    fn from(raw: String) -> Self {
+        Self { raw, masked: None }
+    }
+}
+
+impl Toast {
+    pub fn private(raw: String, masked: String) -> Self {
+        Self { raw, masked: Some(masked) }
+    }
+
+    fn display(&self, mask: bool) -> &str {
+        if mask { self.masked.as_ref().unwrap_or(&self.raw) } else { &self.raw }
+    }
+}
+
 pub struct App {
     pub snapshot: FullSnapshot,
     pub preview_user: String,
@@ -234,9 +255,7 @@ pub struct App {
     pub user_interacted: bool,
     pub tick: usize,
     pub status_msg: Option<String>,
-    // Both forms survive a privacy toggle, even if the action finished earlier.
-    host_status: Option<(String, String)>,
-    last_toast: Option<String>,
+    last_toast: Option<Toast>,
     toast_tick: usize,
     toast_age: usize,
     pub should_quit: bool,
@@ -305,7 +324,6 @@ impl App {
             user_interacted: false,
             tick: 0,
             status_msg: None,
-            host_status: None,
             last_toast: None,
             toast_tick: 0,
             toast_age: 0,
@@ -603,7 +621,6 @@ impl App {
 
     pub fn refresh_connections(&mut self) {
         let mut prev_net_item = self.network_items.get(self.network_idx).cloned();
-        // Build public Edge identities before projecting either card presentation.
         self.topology = TopologyGraph::build(self, adapters::topology(self));
         let cards = adapters::connections(self);
         if let Some(NetworkItemKind::Connection(i)) = prev_net_item {
@@ -684,7 +701,7 @@ impl App {
 
     pub fn apply_herdr_probe_update(&mut self, upd: HerdrProbeUpdate) {
         if let Some(err) = upd.error {
-            self.status_msg = Some(format!("Herdr probe failed: {err}"));
+            self.show_toast(Toast::private(format!("Herdr probe failed: {err}"), "Herdr probe failed.".into()));
             return;
         }
         for entry in &mut self.snapshot.herdr.entries {
@@ -937,28 +954,28 @@ impl App {
         self.active_theme_palette
     }
 
-    pub fn set_host_status(&mut self, messages: (String, String)) {
-        let (raw, masked) = &messages;
-        self.status_msg = Some(if self.mask_ips { masked } else { raw }.clone());
-        self.host_status = Some(messages);
+    pub(super) fn show_toast(&mut self, toast: Toast) {
+        self.status_msg = Some(toast.display(self.mask_ips).into());
+        self.last_toast = Some(toast);
+        self.toast_age = 0;
+        self.toast_tick = self.tick;
     }
 
-    pub fn remask_host_status(&mut self) -> bool {
-        if let Some((raw, masked)) = &self.host_status
-            && self.status_msg.as_ref() == Some(if self.mask_ips { raw } else { masked })
-        {
-            self.status_msg = Some(if self.mask_ips { masked } else { raw }.clone());
-            return true;
-        }
-        self.host_status = None;
-        false
+    pub(super) fn toggle_privacy(&mut self) {
+        self.mask_ips = !self.mask_ips;
+        self.status_msg = Some(match &self.last_toast {
+            Some(t) if t.masked.is_some() && self.status_msg.as_deref() == Some(t.display(!self.mask_ips)) =>
+                t.display(self.mask_ips).into(),
+            _ if self.mask_ips => "Privacy mask: ON (IPs & skill docs hidden)".into(),
+            _ => "Privacy mask: OFF".into(),
+        });
     }
 
     pub fn expire_toast(&mut self) {
         let elapsed = self.tick.wrapping_sub(self.toast_tick);
         self.toast_tick = self.tick;
-        if self.last_toast != self.status_msg {
-            self.last_toast.clone_from(&self.status_msg);
+        if self.last_toast.as_ref().map(|t| t.display(self.mask_ips)) != self.status_msg.as_deref() {
+            self.last_toast = self.status_msg.clone().map(Toast::from);
             self.toast_age = 0;
         } else if self.status_msg.is_some()
             && !(self.refreshing
@@ -970,7 +987,6 @@ impl App {
             self.toast_age = self.toast_age.saturating_add(elapsed);
             if self.toast_age >= 55 {
                 self.status_msg = None;
-                self.host_status = None;
                 self.last_toast = None;
             }
         }

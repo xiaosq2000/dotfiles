@@ -1,5 +1,5 @@
 //! One receiver per kind of work. Replacing a receiver invalidates older replies.
-use super::app::{App, PendingAction, Tab, UpgradeProbeUpdate};
+use super::app::{App, PendingAction, Tab, Toast, UpgradeProbeUpdate};
 use super::docs::{MachineDocAvailability, discover_machine_docs, discover_shared_network_docs};
 use crate::doctor::build_snapshot;
 use crate::herdr::{self, HerdrProbeUpdate};
@@ -43,29 +43,17 @@ impl Dashboard {
     }
 }
 
-pub(super) enum SnapshotMessage {
-    Plain(String),
-    Hosts((String, String)),
-}
-
 pub(super) enum Update {
-    Snapshot(Box<Dashboard>, Option<SnapshotMessage>),
+    Snapshot(Box<Dashboard>, Option<Toast>),
     Theme {
         generation: u64,
         slug: String,
         result: anyhow::Result<String>,
     },
-    Hardware {
-        report: Box<HostReport>,
-        message: String,
-        masked_message: Option<String>,
-    },
-    Mux(Vec<(String, MuxState)>, (String, String)),
+    Hardware(Box<HostReport>, Toast),
+    Mux(Vec<(String, MuxState)>, Toast),
     Foreground(PendingAction),
-    Message {
-        raw: String,
-        masked: Option<String>,
-    },
+    Message(Toast),
 }
 
 #[derive(Default)]
@@ -132,28 +120,12 @@ impl Jobs {
     }
 
     pub(super) fn refresh(&mut self, app: &mut App, message: Option<String>) {
-        self.run(app, move || {
-            Update::Snapshot(
-                Box::new(Dashboard::load()),
-                message.map(SnapshotMessage::Plain),
-            )
-        });
+        self.run(app, move || Update::Snapshot(Box::new(Dashboard::load()), message.map(Toast::from)));
     }
 
-    pub(super) fn change(&mut self, app: &mut App, work: impl FnOnce() -> String + Send + 'static) {
+    pub(super) fn change<T: Into<Toast>>(&mut self, app: &mut App, work: impl FnOnce() -> T + Send + 'static) {
         self.run(app, move || {
-            let message = SnapshotMessage::Plain(work());
-            Update::Snapshot(Box::new(Dashboard::load()), Some(message))
-        });
-    }
-
-    pub(super) fn change_hosts(
-        &mut self,
-        app: &mut App,
-        work: impl FnOnce() -> (String, String) + Send + 'static,
-    ) {
-        self.run(app, move || {
-            let message = SnapshotMessage::Hosts(work());
+            let message = work().into();
             Update::Snapshot(Box::new(Dashboard::load()), Some(message))
         });
     }
@@ -169,10 +141,8 @@ impl Jobs {
                 app.machine_docs = dashboard.docs;
                 app.shared_network_docs = dashboard.shared;
                 app.update_snapshot(dashboard.state, dashboard.catalog);
-                match message {
-                    Some(SnapshotMessage::Plain(raw)) => app.status_msg = Some(raw),
-                    Some(SnapshotMessage::Hosts(messages)) => app.set_host_status(messages),
-                    None => {}
+                if let Some(message) = message {
+                    app.show_toast(message);
                 }
             }
             Update::Theme { generation, slug, result } => {
@@ -201,29 +171,15 @@ impl Jobs {
                         peer.mux_state = state;
                     }
                 }
-                app.set_host_status(message);
+                app.show_toast(message);
             }
-            Update::Hardware {
-                report,
-                message,
-                masked_message,
-            } => {
+            Update::Hardware(report, message) => {
                 app.snapshot.host = *report;
                 app.refresh_hardware();
-                app.status_msg = Some(if app.mask_ips {
-                    masked_message.unwrap_or(message)
-                } else {
-                    message
-                });
+                app.show_toast(message);
             }
             Update::Foreground(action) => app.pending_action = Some(action),
-            Update::Message { raw, masked } => {
-                app.status_msg = Some(if app.mask_ips {
-                    masked.unwrap_or(raw)
-                } else {
-                    raw
-                });
-            }
+            Update::Message(message) => app.show_toast(message),
         }
     }
 
@@ -446,10 +402,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         jobs.run(&mut app, move || {
             rx.recv().unwrap();
-            Update::Message {
-                raw: "done".into(),
-                masked: None,
-            }
+            Update::Message("done".to_owned().into())
         });
         jobs.poll(&mut app);
         assert!(app.refreshing);

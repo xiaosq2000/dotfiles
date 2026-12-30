@@ -1,7 +1,7 @@
 //! In-process control handlers. Only Jobs and suspended-terminal actions run probes or commands.
-use super::Control;
+use super::{Control, tunnel_toast};
 use crate::tui::{
-    app::{App, PauseMode, PendingAction},
+    app::{App, PauseMode, PendingAction, Toast},
     cards::ActionKey,
     clean_mux_in_tui, current_dotfiles_exe, edit_config,
     jobs::{Jobs, Update},
@@ -35,28 +35,16 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
                 _ if enable => ("start", "Starting", "Started"),
                 _ => ("stop", "Stopping", "Stopped"),
             };
-            let raw = targets.join(", ");
-            let masked = targets
-                .iter()
-                .map(|name| super::host_label_for(app, name, true))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let progress = |names: &str| format!("{pending} reverse SSH tunnel(s): {names}...");
-            app.set_host_status((progress(&raw), progress(&masked)));
-            jobs.change_hosts(app, move || {
+            app.show_toast(tunnel_toast(app, &targets, pending));
+            let success = tunnel_toast(app, &targets, done);
+            let failure = tunnel_toast(app, &targets, &format!("Failed to {action}"));
+            jobs.change(app, move || {
                 let result = if key == Restart {
                     network::restart_tunnel_targets(&targets)
                 } else {
                     network::set_tunnel_targets(&targets, enable)
                 };
-                let message = |names: &str| {
-                    if matches!(result, Ok(true)) {
-                        format!("{done} reverse SSH tunnel(s): {names}.")
-                    } else {
-                        format!("Failed to {action} reverse SSH tunnel(s): {names}.")
-                    }
-                };
-                (message(&raw), message(&masked))
+                if matches!(result, Ok(true)) { success } else { failure }
             });
         }
         (Control::Vpn, Toggle) => {
@@ -109,16 +97,12 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
             }
         }
         (Control::Mesh, Toggle | Restart) => {
-            app.status_msg = Some("Updating EasyTier Mesh...".into());
-            jobs.change(app, move || {
-                let result = if key == Toggle {
-                    crate::mesh::toggle_mesh_inline()
-                } else {
-                    crate::mesh::restart_mesh_inline()
-                };
-                result.unwrap_or_else(|_| {
-                    "Mesh change failed; check `dotfiles network mesh status`".into()
-                })
+            let verb = if key == Toggle { "toggle" } else { "restart" };
+            app.pending_action = Some(PendingAction::RunCommand {
+                label: format!("dotfiles network mesh {verb}"),
+                prog: current_dotfiles_exe(),
+                args: vec!["network".into(), "mesh".into(), verb.into()],
+                pause: PauseMode::OnError,
             });
         }
         (Control::Wg, Toggle) => {
@@ -199,10 +183,10 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
             jobs.run(app, || {
                 match crate::alma::ensure_relay_url_file_for_edit() {
                     Ok(path) => Update::Foreground(edit_config(path)),
-                    Err(err) => Update::Message {
-                        raw: format!("Failed to prepare Alma relay URL file: {err:#}"),
-                        masked: None,
-                    },
+                    Err(err) => Update::Message(Toast::private(
+                        format!("Failed to prepare Alma relay URL file: {err:#}"),
+                        "Failed to prepare Alma relay URL file.".into(),
+                    )),
                 }
             });
         }
@@ -281,11 +265,7 @@ fn refresh_hardware(
     jobs.run(app, move || {
         let message = work();
         let report = collect_refreshed_host_report(custom_home.as_deref(), &fallback_trusted);
-        Update::Hardware {
-            report: Box::new(report),
-            message,
-            masked_message: None,
-        }
+        Update::Hardware(Box::new(report), message.into())
     });
 }
 
@@ -388,26 +368,21 @@ pub fn dispatch_provider(
                             custom_home.as_deref(),
                             &fallback_trusted,
                         );
-                        let (message, masked_message) = match outcome {
-                            ActionOutcome::Success { message } => {
-                                (message, Some("Hardware action completed.".to_string()))
-                            }
-                            ActionOutcome::Failed { message, .. } => (
+                        let toast = match outcome {
+                            ActionOutcome::Success { message } =>
+                                Toast::private(message, "Hardware action completed.".into()),
+                            ActionOutcome::Failed { message, .. } => Toast::private(
                                 format!("{provider_id} {action_id} failed: {message}"),
-                                Some("Hardware action failed.".to_string()),
+                                "Hardware action failed.".into(),
                             ),
                             ActionOutcome::NeedsForeground => unreachable!(),
                         };
-                        Update::Hardware {
-                            report: Box::new(report),
-                            message,
-                            masked_message,
-                        }
+                        Update::Hardware(Box::new(report), toast)
                     }
-                    Err(err) => Update::Message {
-                        raw: format!("{provider_id} {action_id} blocked: {err:#}"),
-                        masked: Some("Hardware action failed.".to_string()),
-                    },
+                    Err(err) => Update::Message(Toast::private(
+                        format!("{provider_id} {action_id} blocked: {err:#}"),
+                        "Hardware action failed.".into(),
+                    )),
                 }
             });
         }

@@ -10,6 +10,76 @@ fn buffer_row(buf: &ratatui::buffer::Buffer, y: u16, w: u16) -> String {
     (0..w).map(|x| buf[(x, y)].symbol()).collect()
 }
 
+fn edge_fixture() -> crate::model::FullSnapshot {
+    let mut snap = super::tests::easytier_fixture();
+    snap.data.as_mut().unwrap().hosts.insert(
+        "edge-demo".into(),
+        serde_json::from_value(serde_json::json!({
+            "trust": "public", "networkTier": "edge", "bundles": []
+        })).unwrap(),
+    );
+    snap
+}
+
+#[test]
+fn mesh_privacy_covers_machines_herdr_and_live_tunnel_toasts_without_rpc() {
+    use super::{adapters, app::{App, NetworkItemKind, Tab}};
+    use crate::herdr::{HerdrFederationEntry, HerdrProbeUpdate};
+    use crossterm::event::KeyCode;
+
+    let mut snap = edge_fixture();
+    snap.network.mesh = None;
+    let local = snap.data.as_mut().unwrap().hosts.get_mut("host-b").unwrap();
+    local.tunnels = vec!["100.64.11.1".into(), "EDGE-DEMO".into()];
+    local.herdr_machines = vec!["edge-demo".into()];
+    snap.herdr.dev_selected = true;
+    snap.herdr.entries = vec![HerdrFederationEntry {
+        key: "saved:ssh:edge-demo".into(),
+        name: "edge-demo".into(),
+        target: "user@100.64.11.1".into(),
+        profile_id: Some("ssh:edge-demo".into()),
+        declared: true,
+        saved: true,
+        enabled: true,
+        probe_error: Some("edge-demo unreachable at 100.64.10.2".into()),
+        ..Default::default()
+    }];
+    let mut app = App::new(snap);
+    let hidden = |app: &mut App| {
+        let text = screen(app).join("\n").to_lowercase();
+        for token in ["edge-demo", "100.64.10.", "100.64.11.", "user@", "unreachable at"] {
+            assert!(!text.contains(token), "{text}");
+        }
+    };
+    app.set_tab(Tab::Machines);
+    assert!(screen(&mut app).join("\n").contains("edge-demo"));
+    press(&mut app, KeyCode::Char('m'));
+    for name in ["host-b", "edge-demo"] {
+        app.machine_idx = app.machine_names.iter().position(|n| n == name).unwrap();
+        hidden(&mut app);
+    }
+    app.set_tab(Tab::Network);
+    app.network_idx = app.network_items.iter().position(NetworkItemKind::is_herdr).unwrap();
+    hidden(&mut app);
+    press(&mut app, KeyCode::Char('m'));
+    assert!(screen(&mut app).join("\n").contains("unreachable at 100.64.10.2"));
+    app.apply_herdr_probe_update(HerdrProbeUpdate {
+        error: Some("edge-demo: 100.64.10.2".into()), ..Default::default()
+    });
+    press(&mut app, KeyCode::Char('m'));
+    assert_eq!(app.status_msg.as_deref(), Some("Herdr probe failed."));
+    app.snapshot.report.checks.chezmoi.machine = Some("edge-demo".into());
+    hidden(&mut app);
+    let targets = ["100.64.11.1".into(), "EDGE-DEMO".into()];
+    app.show_toast(adapters::tunnel_toast(&app, &targets, "Restarted"));
+    hidden(&mut app);
+    press(&mut app, KeyCode::Char('m'));
+    assert!(app.status_msg.as_deref().unwrap().contains("100.64.11.1, EDGE-DEMO"));
+    press(&mut app, KeyCode::Char('m'));
+    hidden(&mut app);
+    assert!(app.status_msg.as_deref().unwrap().contains("Restarted reverse SSH tunnel"));
+}
+
 #[test]
 fn easytier_card_and_both_topologies_mask_addresses_and_relay() {
     use crate::tui::{
@@ -17,9 +87,7 @@ fn easytier_card_and_both_topologies_mask_addresses_and_relay() {
         app::{App, Tab, TopologyView},
         cards::{ActionKey, State},
         tests::easytier_fixture,
-        ui,
     };
-    use ratatui::{Terminal, backend::TestBackend};
 
     let mut app = App::new(easytier_fixture());
     app.set_tab(Tab::Network);
@@ -47,15 +115,7 @@ fn easytier_card_and_both_topologies_mask_addresses_and_relay() {
         classify_peer_visual(&app, cluster).0,
         PeerVisualState::Live
     ));
-    let (w, h) = (160, 50);
-    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-    let mut render = |app: &mut App| {
-        terminal.draw(|f| ui::render(f, app)).unwrap();
-        (0..h)
-            .map(|y| buffer_row(terminal.backend().buffer(), y, w))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+    let render = |app: &mut App| screen(app).join("\n");
     let screen = render(&mut app);
     for label in [
         "EasyTier Mesh",
@@ -101,9 +161,7 @@ fn bootstrap_peer_inspector_reports_mesh_checking() {
     use super::{
         app::{App, NetworkItemKind, Tab},
         tests::easytier_fixture,
-        ui,
     };
-    use ratatui::{Terminal, backend::TestBackend};
     let mut snap = easytier_fixture();
     let mesh = snap.network.mesh.as_mut().unwrap();
     mesh.state = "checking".into();
@@ -117,12 +175,7 @@ fn bootstrap_peer_inspector_reports_mesh_checking() {
         .position(|item| matches!(item, NetworkItemKind::Peer(name) if name == "cluster"))
         .unwrap();
     app.mask_ips = true;
-    let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
-    terminal.draw(|f| ui::render(f, &mut app)).unwrap();
-    let screen = (0..50)
-        .map(|y| buffer_row(terminal.backend().buffer(), y, 160))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let screen = screen(&mut app).join("\n");
     assert!(
         screen.contains("mesh0 checking") && !screen.contains("mesh0 inactive"),
         "{screen}"
@@ -135,23 +188,13 @@ fn mux_results_and_tunnel_targets_follow_live_privacy_toggles() {
         app::{App, NetworkItemKind, Tab},
         clean_mux_in_tui, handle_key,
         jobs::Jobs,
-        tests::easytier_fixture,
-        ui,
     };
     use crate::network::{TunnelEntry, TunnelStatus};
     use crossterm::event::{KeyCode, KeyModifiers};
-    use ratatui::{Terminal, backend::TestBackend};
     use std::time::{Duration, Instant};
 
-    let mut snap = easytier_fixture();
+    let mut snap = edge_fixture();
     let name = "edge-demo";
-    snap.data.as_mut().unwrap().hosts.insert(
-        name.into(),
-        serde_json::from_value(serde_json::json!({
-            "trust": "public", "networkTier": "edge", "bundles": []
-        }))
-        .unwrap(),
-    );
     snap.network.mesh.as_mut().unwrap().relays.clear();
     let peer = &mut snap.network.peers[0];
     peer.name = name.into();
@@ -192,13 +235,8 @@ fn mux_results_and_tunnel_targets_follow_live_privacy_toggles() {
     let toggle = |app: &mut App, jobs: &mut Jobs| {
         handle_key(app, KeyCode::Char('m'), KeyModifiers::NONE, jobs);
     };
-    let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
-    let mut check = |app: &mut App, expected: &str| {
-        terminal.draw(|f| ui::render(f, app)).unwrap();
-        let screen = (0..50)
-            .map(|y| buffer_row(terminal.backend().buffer(), y, 160))
-            .collect::<Vec<_>>()
-            .join("\n");
+    let check = |app: &mut App, expected: &str| {
+        let screen = screen(app).join("\n");
         assert!(screen.contains(expected), "{screen}");
         assert_eq!(
             screen.to_ascii_lowercase().contains(name),
@@ -236,23 +274,12 @@ fn declared_edge_is_private_even_when_relay_rpc_disappears() {
     use super::{
         adapters,
         app::{App, NetworkItemKind, Tab, TopologyView},
-        handle_key,
-        jobs::Jobs,
         tests::easytier_fixture,
-        ui,
     };
-    use crossterm::event::{KeyCode, KeyModifiers};
-    use ratatui::{Terminal, backend::TestBackend};
+    use crossterm::event::KeyCode;
 
-    let mut snap = easytier_fixture();
+    let mut snap = edge_fixture();
     let name = "edge-demo";
-    snap.data.as_mut().unwrap().hosts.insert(
-        name.into(),
-        serde_json::from_value(serde_json::json!({
-            "trust": "public", "networkTier": "edge", "bundles": []
-        }))
-        .unwrap(),
-    );
     let mut peer = snap.network.peers[0].clone();
     peer.name = name.into();
     peer.alias = name.into();
@@ -270,21 +297,9 @@ fn declared_edge_is_private_even_when_relay_rpc_disappears() {
         .iter()
         .position(|k| matches!(k, NetworkItemKind::Peer(id) if id == name))
         .unwrap();
-    let mut terminal = Terminal::new(TestBackend::new(160, 50)).unwrap();
-    let mut render = |app: &mut App| {
-        terminal.draw(|f| ui::render(f, app)).unwrap();
-        (0..50)
-            .map(|y| buffer_row(terminal.backend().buffer(), y, 160))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+    let render = |app: &mut App| screen(app).join("\n");
     assert!(render(&mut app).contains(name));
-    handle_key(
-        &mut app,
-        KeyCode::Char('m'),
-        KeyModifiers::NONE,
-        &mut Jobs::default(),
-    );
+    press(&mut app, KeyCode::Char('m'));
     assert!(app.mask_ips);
     for phase in 0..4 {
         if phase == 1 {
@@ -416,7 +431,7 @@ fn tui_visible_tabs_render_and_hit_test() {
 
 fn screen(app: &mut super::App) -> Vec<String> {
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(150, 42)).unwrap();
-    term.draw(|f| super::ui::render(f, app)).unwrap();
+    term.draw(|f| super::render_dashboard(f, app)).unwrap();
     (0..42)
         .map(|y| {
             (0..150)

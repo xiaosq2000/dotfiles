@@ -1973,7 +1973,8 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         }
     });
 
-    let mesh = crate::mesh::evaluate_mesh_doctor(&home, bundles.iter().any(|b| b == "mesh"));
+    let mesh = bundles.iter().any(|b| b == "mesh")
+        .then(|| crate::mesh::evaluate_mesh_doctor(&home, network.mesh.as_ref()));
     let herdr_check = crate::herdr::evaluate_herdr_doctor(&herdr_rep);
 
     let mut statuses = vec![

@@ -3,7 +3,7 @@ use crate::tui::app::{App, ClickTarget, MachineListEntry, PauseMode, PendingActi
 use crate::tui::docs::{MachineDocAvailability, MachineDocPage, render_markdown_lines};
 use crate::tui::theme::TuiTheme;
 use crate::tui::widgets::{
-    ListLayout, RenderCtx, display_width, kv, push_rows, render_inspector_panel,
+    ListLayout, RenderCtx, display_width, kv, render_inspector_panel,
     render_pane_header, render_selectable_list, section_heading, split_pane_header,
     split_workspace,
 };
@@ -141,10 +141,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 } else if !is_virtual {
                     status.push(Span::styled(format!(" · {bundle_count}b"), p.fg));
                 }
+                let label = adapters::host_label(app, name);
                 let title = if is_virtual {
-                    Span::styled(name.clone(), p.fg)
+                    Span::styled(label.to_owned(), p.fg)
                 } else {
-                    layout.title(name)
+                    layout.title(label)
                 };
                 let icon = if is_cur { "◉" } else { " " };
                 items.push(layout.single_line_row(idx, (icon, p.ok), title, Line::from(status)));
@@ -202,11 +203,8 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 .data
                 .as_ref()
                 .and_then(|d| d.resolve_target(&host_name).ok());
-            let t = if s.as_ref().is_some_and(|m| m.is_profile) {
-                format!("Profile · {host_name}")
-            } else {
-                format!("Host · {host_name}")
-            };
+            let kind = if s.as_ref().is_some_and(|m| m.is_profile) { "Profile" } else { "Host" };
+            let t = format!("{kind} · {}", adapters::host_label(app, &host_name));
             (host_name, s, t)
         }
         MachineListEntry::SharedNetwork => (
@@ -216,11 +214,35 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         ),
     };
     let availability = app.selected_machine_docs();
+    let labels = |names: &[String], sep: &str| {
+        names.iter().map(|n| adapters::host_label(app, n)).collect::<Vec<_>>().join(sep)
+    };
 
-    // Compact profile summary metadata chips.
+    let push_pixi = |lines: &mut Vec<Line<'static>>| {
+        if app.mask_ips {
+            return;
+        }
+        let local = app.snapshot.data.as_ref().filter(|_| current == name);
+        let Some(pixi) = local.and_then(|d| d.effective_pixi.as_ref()).or_else(|| spec.as_ref().map(|s| &s.pixi)) else {
+            return;
+        };
+        if !pixi.cache_dir.is_empty() || !pixi.detached_environments.is_empty() {
+            lines.push(Line::raw(""));
+            lines.push(section_heading("Pixi Relocations (RW in agent-jail)", p));
+            for (key, path) in [
+                ("cacheDir", &pixi.cache_dir),
+                ("detachedEnvs", &pixi.detached_environments),
+                ("repodataDir", &pixi.repodata_dir),
+            ] {
+                if !path.is_empty() {
+                    lines.push(kv(key, path, p));
+                }
+            }
+        }
+    };
     let mut profile_header_lines: Vec<Line<'static>> = Vec::new();
     if let Some(ref s) = spec {
-        if !s.description.is_empty() {
+        if !app.mask_ips && !s.description.is_empty() {
             profile_header_lines.push(Line::from(Span::styled(
                 s.description.clone(),
                 Style::default().fg(p.fg_bright),
@@ -236,8 +258,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             meta.push(format!("{:?}", s.trust).to_ascii_lowercase());
         }
         adapters::machine_tags(s, &mut meta);
+        if !s.tunnels.is_empty() {
+            meta.push(format!("tunnel:{}", labels(&s.tunnels, ",")));
+        }
         if !s.herdr_machines.is_empty() {
-            meta.push(format!("herdr:{}", s.herdr_machines.join(",")));
+            meta.push(format!("herdr:{}", labels(&s.herdr_machines, ",")));
         }
         let bundles_txt = if s.bundles.is_empty() {
             "(none)".to_string()
@@ -267,7 +292,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             if body.height as usize >= profile_header_lines.len() + 4 {
                 pinned.append(&mut profile_header_lines);
             }
-            if body.height >= 3 {
+            if !app.mask_ips && body.height >= 3 {
                 let bar = Rect {
                     y: body.y + pinned.len() as u16,
                     height: 2,
@@ -282,7 +307,6 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 ));
             }
 
-            // Build scrollable body lines (privacy masked OR live Markdown).
             let mut doc_lines = profile_header_lines;
             if app.mask_ips {
                 doc_lines.push(Line::raw(""));
@@ -295,12 +319,9 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 ]));
                 doc_lines.push(Line::raw(""));
                 doc_lines.push(Line::from(Span::styled(
-                    format!("Encrypted skill docs for `{name}` are hidden while screen-sharing."),
+                    "Encrypted skill docs are hidden while screen-sharing.",
                     Style::default().fg(p.fg_bright),
                 )));
-                let page_names: Vec<&str> = pages.iter().map(|pg| pg.label.as_str()).collect();
-                doc_lines.push(kv("Available Pages", &page_names.join(" · "), p));
-                doc_lines.push(kv("Active Source", &active_page.rel_path, p));
             } else {
                 match app.machine_doc_cache.get(&active_page.abs_path) {
                     None => doc_lines.push(Line::raw("Loading document…")),
@@ -314,30 +335,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                         )));
                     }
                 }
-                let eff_pixi = if current == name {
-                    app.snapshot
-                        .data
-                        .as_ref()
-                        .and_then(|d| d.effective_pixi.as_ref())
-                        .or_else(|| spec.as_ref().map(|s| &s.pixi))
-                } else {
-                    spec.as_ref().map(|s| &s.pixi)
-                };
-                if let Some(pixi) = eff_pixi
-                    && (!pixi.cache_dir.is_empty() || !pixi.detached_environments.is_empty())
-                {
-                    doc_lines.push(Line::raw(""));
-                    doc_lines.push(section_heading("Pixi Relocations (RW in agent-jail)", p));
-                    if !pixi.cache_dir.is_empty() {
-                        doc_lines.push(kv("cacheDir", &pixi.cache_dir, p));
-                    }
-                    if !pixi.detached_environments.is_empty() {
-                        doc_lines.push(kv("detachedEnvs", &pixi.detached_environments, p));
-                    }
-                    if !pixi.repodata_dir.is_empty() {
-                        doc_lines.push(kv("repodataDir", &pixi.repodata_dir, p));
-                    }
-                }
+                push_pixi(&mut doc_lines);
                 doc_lines.push(Line::raw(""));
                 doc_lines.push(Line::from(Span::styled(
                     if app.snapshot.data.as_ref().is_some_and(|d| d.overlay.attached) {
@@ -354,7 +352,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         other => {
             let mut lines: Vec<Line<'static>> = Vec::new();
             if let Some(ref s) = spec {
-                lines.push(kv("Target", &name, p));
+                lines.push(kv("Target", adapters::host_label(app, &name), p));
                 lines.push(kv(
                     "Kind",
                     if s.is_profile {
@@ -370,17 +368,21 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     lines.push(kv("Profile", prof, p));
                 }
                 lines.push(kv("Trust", &format!("{:?}", s.trust).to_ascii_lowercase(), p));
-                lines.push(kv("Role", &s.description, p));
+                if !app.mask_ips {
+                    lines.push(kv("Role", &s.description, p));
+                }
                 lines.push(kv(
                     "System (/)",
                     if s.manage_system { "managed" } else { "~ only" },
                     p,
                 ));
-                push_rows(&mut lines, &adapters::machine_rows(s), app, p);
-                if !s.herdr_machines.is_empty() {
-                    lines.push(kv("Herdr Peers", &s.herdr_machines.join(" · "), p));
+                if !s.tunnels.is_empty() {
+                    lines.push(kv("Tunnels", &labels(&s.tunnels, " · "), p));
                 }
-                if !s.docs.is_empty() {
+                if !s.herdr_machines.is_empty() {
+                    lines.push(kv("Herdr Peers", &labels(&s.herdr_machines, " · "), p));
+                }
+                if !app.mask_ips && !s.docs.is_empty() {
                     lines.push(kv("Skill Doc", &s.docs, p));
                 }
                 lines.push(Line::raw(""));
@@ -393,28 +395,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     },
                     Style::default().fg(p.vcs),
                 )));
-                let eff_pixi = if current == name {
-                    app.snapshot
-                        .data
-                        .as_ref()
-                        .and_then(|d| d.effective_pixi.as_ref())
-                        .unwrap_or(&s.pixi)
-                } else {
-                    &s.pixi
-                };
-                if !eff_pixi.cache_dir.is_empty() || !eff_pixi.detached_environments.is_empty() {
-                    lines.push(Line::raw(""));
-                    lines.push(section_heading("Pixi Relocations (RW in agent-jail)", p));
-                    if !eff_pixi.cache_dir.is_empty() {
-                        lines.push(kv("cacheDir", &eff_pixi.cache_dir, p));
-                    }
-                    if !eff_pixi.detached_environments.is_empty() {
-                        lines.push(kv("detachedEnvs", &eff_pixi.detached_environments, p));
-                    }
-                    if !eff_pixi.repodata_dir.is_empty() {
-                        lines.push(kv("repodataDir", &eff_pixi.repodata_dir, p));
-                    }
-                }
+                push_pixi(&mut lines);
             }
             if matches!(other, MachineDocAvailability::EncryptedUnavailable) {
                 lines.push(Line::raw(""));
@@ -478,7 +459,7 @@ fn edit_machine_doc_in_tui(app: &mut App) {
         Err(err) => { app.status_msg = Some(err.to_string()); return; }
         Ok(Some(_)) => {
             app.pending_action = Some(PendingAction::RunCommand {
-                label: format!("dotfiles overlay edit --tier {} --apply ~/{}", tier.name(), page.rel_path),
+                label: format!("dotfiles overlay edit --tier {} --apply ~/{}", tier.name(), if app.mask_ips { "***" } else { &page.rel_path }),
                 prog: crate::tui::current_dotfiles_exe(),
                 args: vec!["overlay".into(), "edit".into(), "--tier".into(), tier.name().into(), "--apply".into(), page.abs_path.display().to_string()],
                 pause: PauseMode::Never,
@@ -494,7 +475,7 @@ fn edit_machine_doc_in_tui(app: &mut App) {
     app.pending_action = Some(PendingAction::RunCommand {
         label: format!(
             "{editor} ~/{} (run `chezmoi re-add` to persist)",
-            page.rel_path
+            if app.mask_ips { "***" } else { &page.rel_path }
         ),
         prog: editor,
         args: vec![page.abs_path.to_string_lossy().into_owned()],

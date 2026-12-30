@@ -731,26 +731,13 @@ fn mesh_ready(unit: &str) -> bool {
     })
 }
 
-fn service_action_captured(unit: &str, action: &str) -> Result<()> {
-    // capture closes stdin and drains both output pipes off the TUI terminal.
-    let result = capture(
-        Command::new("systemctl").args(["--no-ask-password", action, unit]),
-        Duration::from_secs(15),
-    );
-    ensure!(
-        matches!(result, Some((0, _, _))),
-        "Mesh service change failed; check authorization and service status"
-    );
-    Ok(())
-}
-
-fn control(home: &Path, action: MeshAction, change: fn(&str, &str) -> Result<()>) -> Result<()> {
+fn control(home: &Path, action: MeshAction) -> Result<()> {
     control_with(
         home,
         action,
         load_manifest,
         |unit| crate::platform::unit_is_active(unit, false).1,
-        change,
+        service_action,
         mesh_ready,
         ssh_user,
     )
@@ -1080,6 +1067,9 @@ fn includes_mesh_dropin(home: &Path, config: &str) -> bool {
 // First paint cannot run ssh -G. Read only generated alias/address pairs,
 // never the manifest or arbitrary SSH includes.
 pub(crate) fn bootstrap_aliases(home: &Path) -> BTreeMap<String, (Ipv4Addr, u16)> {
+    if !home.join(DROPIN).is_file() {
+        return BTreeMap::new();
+    }
     let Ok(Some(config)) = crate::infra::read_config_file(&home.join(".ssh/config"), 0o022) else {
         return BTreeMap::new();
     };
@@ -1117,18 +1107,6 @@ pub(crate) fn bootstrap_aliases(home: &Path) -> BTreeMap<String, (Ipv4Addr, u16)
         }
     }
     aliases
-}
-
-pub fn toggle_mesh_inline() -> Result<String> {
-    ensure!(!in_agent_jail(), "Mesh changes require an unjailed session");
-    control(&home_dir(), MeshAction::Toggle, service_action_captured)?;
-    Ok("Mesh intent updated".into())
-}
-
-pub fn restart_mesh_inline() -> Result<String> {
-    ensure!(!in_agent_jail(), "Mesh changes require an unjailed session");
-    control(&home_dir(), MeshAction::Restart, service_action_captured)?;
-    Ok("Mesh restarted".into())
 }
 
 fn probe(home: &Path) -> MeshStatusReport {
@@ -1187,11 +1165,11 @@ fn probe(home: &Path) -> MeshStatusReport {
     status
 }
 
-pub fn evaluate_mesh_doctor(home: &Path, selected: bool) -> Option<MeshDoctorCheck> {
-    if !selected {
-        return None;
-    }
-    let report = probe(home);
+pub fn evaluate_mesh_doctor(home: &Path, report: Option<&MeshStatusReport>) -> MeshDoctorCheck {
+    let report = match report {
+        Some(report) if report.state != "checking" => report,
+        _ => &probe(home),
+    };
     let mut issues = Vec::new();
     if !in_agent_jail() {
         match report.intent {
@@ -1216,15 +1194,15 @@ pub fn evaluate_mesh_doctor(home: &Path, selected: bool) -> Option<MeshDoctorChe
             }
         }
     }
-    Some(MeshDoctorCheck {
+    MeshDoctorCheck {
         status: if issues.is_empty() { "ok" } else { "warn" }.into(),
         intent: report.intent_label().into(),
-        state: report.state,
+        state: report.state.clone(),
         interface: report.interface,
         ssh: report.ssh,
         peers: report.peers.len(),
         issues,
-    })
+    }
 }
 
 pub fn cmd_mesh(action: Option<MeshAction>) -> Result<i32> {
@@ -1278,7 +1256,7 @@ pub fn cmd_mesh(action: Option<MeshAction>) -> Result<i32> {
                 .unwrap_or(1));
         }
         MeshAction::Init => init(&home)?,
-        action => control(&home, action, service_action)?,
+        action => control(&home, action)?,
     }
     Ok(0)
 }
@@ -1396,55 +1374,6 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
             });
             assert_eq!(user.as_deref(), Some("fallback"));
         }
-    }
-
-    #[test]
-    fn inline_mesh_action_is_noninteractive_and_captures_systemctl() {
-        if std::env::var_os("TEST_MESH_CAPTURE_CHILD").is_some() {
-            let err = toggle_mesh_inline().unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                "Mesh service change failed; check authorization and service status"
-            );
-            return;
-        }
-        let home = Home::new();
-        let stub = home.0.join("systemctl");
-        fs::write(
-            &stub,
-            r#"#!/bin/sh
-case "$*" in
-    *is-active*) echo active; exit 0 ;;
-esac
-echo sentinel-stdout
-echo sentinel-stderr >&2
-[ "$1 $2" = "--no-ask-password stop" ] && ! read -r line && : > "$HOME/captured"
-exit 1
-"#,
-        )
-        .unwrap();
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
-        let result = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "mesh::tests::inline_mesh_action_is_noninteractive_and_captures_systemctl",
-                "--nocapture",
-            ])
-            .env_clear()
-            .env("HOME", &home.0)
-            .env("PATH", &home.0)
-            .env("TEST_MESH_CAPTURE_CHILD", "1")
-            .output()
-            .unwrap();
-        for stream in [&result.stdout, &result.stderr] {
-            assert!(!String::from_utf8_lossy(stream).contains("sentinel-"));
-        }
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(home.0.join("captured").is_file());
     }
 
     #[test]

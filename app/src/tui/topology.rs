@@ -102,7 +102,6 @@ pub struct TopologyGraph {
     orders: BTreeMap<String, Option<u32>>,
     /// Parallel logical channels share one corridor entry.
     edges: BTreeMap<Link, Vec<TopologyEdge>>,
-    public_edges: BTreeSet<String>,
     /// Runtime ProxyJump links are drawn, but never participate in layout.
     jump_edges: BTreeSet<Link>,
     layout: Geometry,
@@ -383,10 +382,6 @@ impl TopologyGraph {
             .filter(|key| !self.jump_edges.contains(*key))
     }
 
-    pub(super) fn public_mesh_edge(&self, id: &str) -> bool {
-        self.nodes.contains_key("@mesh") && self.public_edges.contains(&id.to_ascii_lowercase())
-    }
-
     pub fn build(app: &App, parts: Vec<TopologyContribution>) -> Self {
         let net = &app.snapshot.network;
         let mut graph = Self::default();
@@ -429,9 +424,6 @@ impl TopologyGraph {
                 (NodeState::Offline, None)
             };
             let tier = infer_tier(spec, false, hub_or_targets.contains(id));
-            if tier == Tier::Edge && spec.is_some_and(|s| s.trust == crate::model::Trust::Public) {
-                graph.public_edges.insert(id.to_ascii_lowercase());
-            }
             graph.tiers.insert(id.into(), tier);
             graph.orders.insert(id.into(), spec.and_then(|s| s.network_order));
             graph.nodes.insert(
@@ -1290,10 +1282,8 @@ impl TopologyNode {
     fn display_label(&self, app: &App) -> &str {
         if self.id == "@mesh" && app.mask_ips {
             "Mesh Relay"
-        } else if adapters::mask_host(app, &self.id) {
-            "Edge Relay"
         } else {
-            &self.label
+            adapters::host_label(app, &self.label)
         }
     }
 
@@ -1633,7 +1623,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(app.topology.layout, before);
-        assert_eq!(app.topology.nodes["@mesh"].label, "Mesh Relay");
+        assert_eq!(app.topology.nodes["@mesh"].display_label(&app), "Mesh Relay");
         assert_eq!(channel(&app, "@mesh", "host-a", "mesh").label, "mesh relay");
         assert_eq!(
             channel(&app, "host-a", "cluster", "mesh").label,
@@ -1984,7 +1974,7 @@ mod tests {
         current.peers.push(anchor);
         refresh(&mut app, &current);
         let peer = &app.snapshot.network.peers[0];
-        assert!(peer.mesh_proxy && peer.via_mesh() && peer.probe_ip.is_none());
+        assert!(peer.via_mesh() && peer.probe_ip.is_none());
         // RTT jitter must not run ssh -G again.
         app.snapshot.network.peers[0].alias = "cached".into();
         current.peers[0].rtt_ms = Some(99.);
