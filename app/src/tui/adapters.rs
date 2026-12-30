@@ -193,7 +193,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                 .iter()
                 .any(|e| tunnel_is_running_or_retrying(&e.service_state));
             let (state, lbl) = if !t.template_present {
-                (State::Warn, "missing")
+                (State::Warn, "not deployed")
             } else if all_active {
                 (State::On, "on")
             } else if any_running {
@@ -353,6 +353,10 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                 if vs.entries.len() == 1 {
                     vpn_title = title;
                 }
+                lines.push(CardRow::Dim(
+                    "On-demand institutional SSL VPN for campus-only services (Space to toggle)."
+                        .into(),
+                ));
                 lines.push(CardRow::kv(
                     "Template",
                     if vs.template_present {
@@ -506,15 +510,22 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
         }
         Control::Wg => {
             if let Some(wg) = &net.wg {
+                lines.push(CardRow::Dim(
+                    "Legacy WireGuard overlay tunnel (wg0) — press Space to toggle.".into(),
+                ));
                 lines.push(CardRow::kv("Backend", &wg.backend));
                 lines.push(CardRow::kv(
                     "State",
                     &format!("{} ({})", wg.state, wg.service_state),
                 ));
-                lines.push(CardRow::kv(
-                    "Role",
-                    wg.role.as_deref().unwrap_or("uninitialized"),
-                ));
+                let mode_desc = match wg.role.as_deref() {
+                    Some("responder") => "responder (accepts incoming WG)",
+                    Some("initiator") => "initiator (connects to hub)",
+                    Some("hub") => "hub (relays WG traffic)",
+                    Some(other) => other,
+                    None => "uninitialized",
+                };
+                lines.push(CardRow::kv("Mode", mode_desc));
                 if let Some(addr) = &wg.address {
                     let mtu_str = wg.mtu.map(|m| format!(" · MTU {m}")).unwrap_or_default();
                     lines.push(CardRow::kv(
@@ -526,7 +537,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                     lines.push(CardRow::kv("Route", &private(route, mask)));
                 }
                 if let Some(linger) = &wg.linger {
-                    lines.push(CardRow::kv("Linger", linger));
+                    lines.push(CardRow::kv("Boot Linger", linger));
                 }
                 if matches!(wg.role.as_deref(), Some("initiator") | Some("responder")) {
                     lines.push(CardRow::kv(
@@ -551,7 +562,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                     .then(|| format!("{} inactive — press Space to enable", net.wg_name()));
                 card.rtt_ms = wg.rtt_ms.map(|ms| ms as f64);
                 card.latency_key = Some("wg-hub".into());
-                card.latency_title = Some("Mesh Hub RTT".into());
+                card.latency_title = Some("WireGuard Hub RTT".into());
                 card.latency_paused_msg = paused;
                 card.latency_warn_ms = Some(CAMPUS_WARN_RTT_MS);
                 card.interface = Some(("wg".into(), "WireGuard Interface".into()));
@@ -560,12 +571,16 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
         }
         Control::Tunnel => {
             if let Some(ts) = &net.tunnel {
+                lines.push(CardRow::Dim(
+                    "Background reverse SSH tunnel keeping this host reachable via a jump host."
+                        .into(),
+                ));
                 lines.push(CardRow::kv(
                     "Template",
                     if ts.template_present {
                         "~/.config/systemd/user/ssh-tunnel@.service"
                     } else {
-                        "missing (run `dotfiles sync`)"
+                        "not deployed (run `dotfiles sync`)"
                     },
                 ));
                 lines.push(CardRow::kv(
@@ -592,6 +607,10 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
         }
         Control::Alma => {
             if let Some(a) = &net.alma {
+                lines.push(CardRow::Dim(
+                    "Sandboxed mobile relay bridging your iPhone Alma client to local Herdr panes."
+                        .into(),
+                ));
                 lines.push(CardRow::kv(
                     "Service",
                     &format!(
@@ -604,12 +623,12 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                     ),
                 ));
                 if let Some(linger) = &a.linger {
-                    lines.push(CardRow::kv("Linger", linger));
+                    lines.push(CardRow::kv("Boot Linger", linger));
                 }
                 lines.push(CardRow::kv(
                     "Sandbox",
                     if a.sandbox_present {
-                        "bwrap pid+allowlist · ALMA_TOOL_APPROVAL=deny"
+                        "Bubblewrap isolated · remote tool approval denied"
                     } else {
                         "missing (reinstall the matching dotfiles release, e.g. mise install)"
                     },

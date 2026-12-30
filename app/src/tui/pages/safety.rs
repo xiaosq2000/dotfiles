@@ -55,20 +55,20 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         "checking...".to_string()
     } else if !sec.loose_ssh_keys.is_empty() {
         format!(
-            "age {} · {} loose SSH key(s)",
+            "{} · {} loose SSH key(s)",
             sec.age_identity_mode
                 .as_deref()
-                .map(clean_mode)
-                .unwrap_or("absent"),
+                .map(|m| format!("age key {}", clean_mode(m)))
+                .unwrap_or_else(|| "no age key".to_string()),
             sec.loose_ssh_keys.len()
         )
     } else {
         format!(
-            "age {} · policy {}",
+            "{} · policy {}",
             sec.age_identity_mode
                 .as_deref()
-                .map(clean_mode)
-                .unwrap_or("absent"),
+                .map(|m| format!("age key {}", clean_mode(m)))
+                .unwrap_or_else(|| "no age key".to_string()),
             if sec.policy_json_valid {
                 "valid"
             } else {
@@ -99,9 +99,9 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             ag.agent_jail_backends.join(", ")
         };
         if let Some((_, summary, _)) = &sandbox {
-            format!("jail {backends} · {notify_ok_count}/4 notify · {summary}")
+            format!("sandbox {backends} · {notify_ok_count}/4 notify · {summary}")
         } else {
-            format!("jail {backends} · {notify_ok_count}/4 notify")
+            format!("sandbox {backends} · {notify_ok_count}/4 notify")
         }
     };
 
@@ -125,9 +125,9 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             "checking...".to_string()
         } else {
             let home_part = if cz.drifted_count == 0 {
-                "~ clean".to_string()
+                "home clean".to_string()
             } else {
-                format!("~ {} drift", cz.drifted_count)
+                format!("home {} changed", cz.drifted_count)
             };
             let pending_n = rec.deferred_domains.len() + usize::from(has_upgrade_pending);
             let setup_part = if !rec.error_domains.is_empty() {
@@ -140,25 +140,25 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 None
             };
             let sys_part = if sys.skipped {
-                "/ unmanaged".to_string()
+                "sys unmanaged".to_string()
             } else if sys.drifted_files.is_empty()
                 && sys.pending_enables.is_empty()
                 && sys.missing_packages.is_empty()
                 && sys.prune_files.is_empty()
             {
                 if sys.needs_initramfs {
-                    "/ initramfs pending".to_string()
+                    "sys initramfs".to_string()
                 } else if sys.manifest_needs_update {
-                    "/ manifest pending".to_string()
+                    "sys manifest".to_string()
                 } else {
-                    format!("/ {} files ok", sys.managed_files)
+                    format!("sys {} files ok", sys.managed_files)
                 }
             } else {
                 let n = sys.drifted_files.len()
                     + sys.prune_files.len()
                     + sys.missing_packages.len()
                     + sys.pending_enables.len();
-                format!("/ {n} pending")
+                format!("sys {n} pending")
             };
             match setup_part {
                 Some(r) => format!("{home_part} · {r} · {sys_part}"),
@@ -182,11 +182,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
     } else {
         match &sg.network_route {
             Some(route) => format!(
-                "diff {} · route {route}",
+                "git diff: {} · route {route}",
                 sg.git_diff_algorithm.as_deref().unwrap_or("?")
             ),
             None => format!(
-                "diff {} · zoxide {}",
+                "git diff: {} · zoxide {}",
                 sg.git_diff_algorithm.as_deref().unwrap_or("?"),
                 if sg.zoxide.is_some() { "on" } else { "off" }
             ),
@@ -256,6 +256,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
     let mut lines: Vec<Line<'static>> = Vec::new();
     let title = match SafetySection::ALL[selected_idx] {
         SafetySection::Secrets => {
+            lines.push(Line::styled(
+                "Checks age decryption key permissions, SSH key modes, and sandbox secret masks.",
+                Style::default().fg(p.fg_muted),
+            ));
+            lines.push(Line::raw(""));
             let age_val = if sec.age_identity_present {
                 sec.age_identity_mode
                     .as_deref()
@@ -275,7 +280,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 p,
             ));
             lines.push(kv(
-                "Loose SSH Keys",
+                "Permissive SSH",
                 &sec.loose_ssh_keys.len().to_string(),
                 p,
             ));
@@ -291,10 +296,10 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             if let Some(policy) = &app.snapshot.policy {
                 lines.push(Line::raw(""));
                 lines.push(section_heading("Secret Masking Policy (policy.json)", p));
-                lines.push(kv("Age Key Rel", &policy.secrets.age_identity, p));
-                lines.push(kv("Masked Dirs", &policy.secrets.masked_dirs.join(", "), p));
+                lines.push(kv("Age Key Path", &policy.secrets.age_identity, p));
+                lines.push(kv("Hidden Dirs", &policy.secrets.masked_dirs.join(", "), p));
                 lines.push(kv(
-                    "Masked Files",
+                    "Hidden Files",
                     &format!(
                         "{} entries + ~/.ssh private keys",
                         policy.secrets.masked_files.len()
@@ -323,6 +328,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             "Secrets & Policy"
         }
         SafetySection::Sandboxes => {
+            lines.push(Line::styled(
+                "Verifies OS sandbox isolation (Bubblewrap/Landlock) for coding agents and Alma relay.",
+                Style::default().fg(p.fg_muted),
+            ));
+            lines.push(Line::raw(""));
             push_jail_summary(&mut lines, app, ctx, right.width as usize);
             if ag.status == "loading" {
                 lines.push(Line::from(Span::styled(
@@ -350,7 +360,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     p,
                 ));
                 lines.push(kv(
-                    "gh-agent PAT",
+                    "GitHub Token",
                     if ag.gh_agent_configured {
                         "~/.config/gh-agent/hosts.yml (token present)"
                     } else {
@@ -409,14 +419,14 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     lines.push(section_heading("Jail Boundaries (policy.json)", p));
                     if !policy.jail.hide_system_dirs.is_empty() {
                         lines.push(kv(
-                            "Hidden Sys",
+                            "Hidden System",
                             &policy.jail.hide_system_dirs.join(", "),
                             p,
                         ));
                     }
-                    lines.push(kv("Common RW", &policy.jail.common_rw_dirs.join(", "), p));
+                    lines.push(kv("Writable (Shared)", &policy.jail.common_rw_dirs.join(", "), p));
                     if !policy.jail.machine_rw_dirs.is_empty() {
-                        lines.push(kv("Pixi RW", &policy.jail.machine_rw_dirs.join(", "), p));
+                        lines.push(kv("Writable (Pixi)", &policy.jail.machine_rw_dirs.join(", "), p));
                     }
                 }
                 if !ag.issues.is_empty() {
@@ -434,6 +444,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             "Sandboxes & Hooks"
         }
         SafetySection::Drift => {
+            lines.push(Line::styled(
+                "Compares your dotfiles source repo against live home (~) and system (/) files.",
+                Style::default().fg(p.fg_muted),
+            ));
+            lines.push(Line::raw(""));
             lines.push(section_heading("Home (~ · chezmoi)", p));
             lines.push(kv("Machine", cz.machine.as_deref().unwrap_or("-"), p));
             lines.push(kv("Source", cz.source_path.as_deref().unwrap_or("-"), p));
@@ -497,7 +512,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     p,
                 ));
                 if !rec.shadowed_mise_bins.is_empty() {
-                    lines.push(kv("Shadowed Bins", &rec.shadowed_mise_bins.join(", "), p));
+                    lines.push(kv("Shadowed Binaries", &rec.shadowed_mise_bins.join(", "), p));
                 }
 
                 let mut rendered_domain_keys: Vec<&str> = Vec::new();
@@ -689,9 +704,9 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 lines.push(kv("Managed Files", &sys.managed_files.to_string(), p));
                 lines.push(kv("Drifted Files", &sys.drifted_files.len().to_string(), p));
                 if !sys.pending_enables.is_empty() {
-                    lines.push(kv("Enable Pending", &sys.pending_enables.len().to_string(), p));
+                    lines.push(kv("Pending Units", &sys.pending_enables.len().to_string(), p));
                 }
-                lines.push(kv("Prune Pending", &sys.prune_files.len().to_string(), p));
+                lines.push(kv("Stale Files", &sys.prune_files.len().to_string(), p));
                 lines.push(kv(
                     "Missing Pkgs",
                     &sys.missing_packages.len().to_string(),
@@ -760,6 +775,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             "Drift · ~ & /"
         }
         SafetySection::Hygiene => {
+            lines.push(Line::styled(
+                "Checks shell startup environment, git diff defaults, and PATH integrity.",
+                Style::default().fg(p.fg_muted),
+            ));
+            lines.push(Line::raw(""));
             if sg.status == "loading" {
                 lines.push(Line::from(Span::styled(
                     "Checking live state...",
@@ -772,7 +792,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     p,
                 ));
                 lines.push(kv(
-                    "XDG git/config",
+                    "Git Config (XDG)",
                     if sg.git_xdg_config {
                         "deployed"
                     } else {
@@ -781,15 +801,15 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     p,
                 ));
                 lines.push(kv(
-                    "diff.algorithm",
+                    "Git Diff Algo",
                     sg.git_diff_algorithm.as_deref().unwrap_or("-"),
                     p,
                 ));
                 lines.push(kv(
-                    "diff.external",
+                    "External Diff",
                     sg.git_diff_external
                         .as_deref()
-                        .unwrap_or("(unset — native)"),
+                        .unwrap_or("none (built-in git diff)"),
                     p,
                 ));
                 lines.push(kv(

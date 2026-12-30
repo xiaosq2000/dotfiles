@@ -377,8 +377,8 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                         badges.push(route_lbl.to_string());
                     }
                     match peer.mux_state {
-                        MuxState::Alive { .. } => badges.push("ssh mux".to_string()),
-                        MuxState::Stale => badges.push("ssh mux!".to_string()),
+                        MuxState::Alive { .. } => badges.push("ssh active".to_string()),
+                        MuxState::Stale => badges.push("ssh stale".to_string()),
                         MuxState::None => {}
                     }
                     if !peer.mosh_pids.is_empty() {
@@ -431,7 +431,14 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
     let title = match app.network_items.get(app.network_idx) {
         Some(NetworkItemKind::LocalHost) => {
             lines.push(kv("Host", machine, p));
-            lines.push(kv("Access Mode", &net.underlay.mode, p));
+            let access_mode = match net.underlay.mode.as_str() {
+                "direct" => "direct (public internet)",
+                "campus-lan" => "campus-lan (campus network)",
+                "vpn" => "vpn (campus SSL VPN)",
+                "offline" => "offline",
+                other => other,
+            };
+            lines.push(kv("Network Access", access_mode, p));
             lines.push(kv(
                 "Default Route",
                 net.underlay.default_iface.as_deref().unwrap_or("none"),
@@ -441,10 +448,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 push_rows(&mut lines, &[row], app, p);
             }
             lines.push(Line::raw(""));
-            lines.push(section_heading(
-                "Interfaces & Live Throughput (/proc/net/dev)",
-                p,
-            ));
+            lines.push(section_heading("Network Interfaces & Live Traffic", p));
             if net.underlay.interfaces.is_empty() {
                 lines.push(Line::from(Span::styled(
                     "  No active network interfaces detected.",
@@ -518,7 +522,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 } else if peer.campus_paused(&net.underlay.mode) {
                     Some("campus route unavailable")
                 } else if peer.probe_ip.is_none() {
-                    Some("indirect route (no direct L3 ICMP probe IP)")
+                    Some("Indirect route (ping unavailable without direct IP)")
                 } else {
                     None
                 };
@@ -532,7 +536,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 );
 
                 lines.push(Line::raw(""));
-                lines.push(section_heading("Active Sessions (SSH Mux & Mosh)", p));
+                lines.push(section_heading("Active Sessions (SSH & Mosh)", p));
                 let mux_str = match &peer.mux_state {
                     MuxState::Alive { pid: Some(pid) } => {
                         format!("active (pid {pid}) — press 'x' to close")
@@ -541,9 +545,9 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     MuxState::Stale => "stale socket detected — press 'x' to clean".to_string(),
                     MuxState::None => "none".to_string(),
                 };
-                lines.push(kv("ControlMaster", &mux_str, p));
+                lines.push(kv("SSH Multiplexer", &mux_str, p));
                 if let Some(cp) = &peer.control_path {
-                    lines.push(kv("ControlPath", if app.mask_ips { "***" } else { cp }, p));
+                    lines.push(kv("SSH Socket Path", if app.mask_ips { "***" } else { cp }, p));
                 }
                 let mosh_str = if peer.mosh_pids.is_empty() {
                     "none".to_string()

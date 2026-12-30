@@ -18,7 +18,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         ctx,
         lhdr,
         "Hardware Controls",
-        format!("{} active", app.hardware_cards.len()),
+        format!("{} controls", app.hardware_cards.len()),
     );
 
     let layout = ListLayout::new(lbody, p);
