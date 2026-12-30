@@ -260,6 +260,9 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         if !s.is_profile {
             meta.push(format!("{:?}", s.trust).to_ascii_lowercase());
         }
+        if !s.is_profile && !s.herdr_server {
+            meta.push("herdr-server:off".into());
+        }
         adapters::machine_tags(s, &mut meta);
         let vpns = data.map(|d| d.vpns_for(&name)).unwrap_or_default();
         if !vpns.is_empty() {

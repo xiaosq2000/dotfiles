@@ -116,7 +116,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
     if has_upgrade_pending {
         drift_status = combine_status(drift_status, "warn");
     }
-    let drift_summary =
+    let herdr = checks.herdr.as_ref();
+    if let Some(check) = herdr {
+        drift_status = combine_status(drift_status, &check.status);
+    }
+    let mut drift_summary =
         if cz.status == "loading" || rec.status == "loading" || sys.status == "loading" {
             "checking...".to_string()
         } else {
@@ -161,6 +165,10 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 None => format!("{home_part} · {sys_part}"),
             }
         };
+
+    if let Some(check) = herdr.filter(|check| check.status != "ok") {
+        drift_summary.push_str(if check.status == "error" { " · herdr err" } else { " · herdr warn" });
+    }
 
     let hygiene_status = if tc.shadow_dotfiles_bin.is_some() {
         combine_status(sg.status.as_str(), "warn")
@@ -716,6 +724,37 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                             Style::default().fg(p.warn),
                         )));
                     }
+                }
+            }
+            if let Some(check) = herdr {
+                lines.push(Line::raw(""));
+                lines.push(section_heading("Herdr Federation & Plugin", p));
+                let binary = if !check.installed {
+                    "missing (run `mise install`)"
+                } else if check.local_bin_symlink_ok {
+                    "~/.local/bin/herdr ok"
+                } else {
+                    "symlink missing or broken (run `dotfiles sync`)"
+                };
+                lines.push(kv("Binary", binary, p));
+                lines.push(kv("Nav/SB Plugin", if check.plugin_ok {
+                    "dotfiles.herdr-nav enabled (overlay ready)"
+                } else {
+                    "needs sync or enable"
+                }, p));
+                let mut summary = format!("{}/{} enabled", check.enabled_count, check.saved_count);
+                if !check.missing_declared.is_empty() {
+                    summary.push_str(&format!(" · {} missing", check.missing_declared.len()));
+                }
+                if check.available_count > 0 {
+                    summary.push_str(&format!(" · {} available", check.available_count));
+                }
+                lines.push(kv("Federation", &summary, p));
+                for issue in &check.issues {
+                    lines.push(Line::styled(
+                        format!("{}  {}", glyph_for_status(&check.status, app), masked_text(issue, app.mask_ips)),
+                        ctx.status_color(&check.status),
+                    ));
                 }
             }
             "Drift · ~ & /"

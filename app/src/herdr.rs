@@ -1,8 +1,8 @@
-use crate::infra::{find_tool, home_dir, deployed_context_strict, which, xdg_config_home};
-use crate::process::{run_capture, run_probe};
+use crate::infra::{deployed_context_strict, find_tool, home_dir, in_agent_jail, which, xdg_config_home};
 use crate::model::{ChezmoiData, HerdrDoctorCheck};
+use crate::process::{run_capture, run_probe};
 use crate::ui::{Spinner, Ui};
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,7 +17,7 @@ pub const SCROLLBACK_PANE_ID: &str = "scrollback";
 
 #[derive(Subcommand, Debug)]
 pub enum HerdrAction {
-    /// Show Herdr federation status, local symlink/plugin health, and declared machines (default)
+    /// Show Herdr health, required machines, opt-in fleet peers and saved profiles (default)
     Status {
         /// Actively probe SSH reachability via `herdr machine status --json`
         #[arg(short = 'p', long)]
@@ -119,6 +119,34 @@ pub struct HerdrLocalHealth {
     pub list_error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HerdrOrigin {
+    Required,
+    Fleet,
+    #[default]
+    Extra,
+}
+
+impl HerdrOrigin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Required => "declared",
+            Self::Fleet => "fleet",
+            Self::Extra => "extra",
+        }
+    }
+
+    // Preserve the existing status JSON without a second source of truth.
+    fn serialize_fields<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut fields = serializer.serialize_struct("Origin", 2)?;
+        fields.serialize_field("origin", self)?;
+        fields.serialize_field("declared", &(*self == Self::Required))?;
+        fields.end()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct HerdrFederationEntry {
     pub key: String,
@@ -127,7 +155,8 @@ pub struct HerdrFederationEntry {
     pub session: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
-    pub declared: bool,
+    #[serde(flatten, serialize_with = "HerdrOrigin::serialize_fields")]
+    pub origin: HerdrOrigin,
     pub saved: bool,
     pub enabled: bool,
     pub selected: bool,
@@ -137,12 +166,19 @@ pub struct HerdrFederationEntry {
     pub probe_error: Option<String>,
 }
 
+impl HerdrFederationEntry {
+    pub fn matches_peer(&self, peer: &str) -> bool {
+        self.target == peer
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct HerdrReport {
     pub machine: String,
     pub dev_selected: bool,
     pub health: HerdrLocalHealth,
-    pub declared: Vec<String>,
+    #[serde(rename = "declared")]
+    pub required_peers: Vec<String>,
     pub entries: Vec<HerdrFederationEntry>,
     pub probed: bool,
 }
@@ -153,12 +189,10 @@ pub struct HerdrProbeUpdate {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SyncPlan {
-    pub to_add: Vec<String>,
-    pub already_enabled: Vec<(String, SavedHerdrMachine)>,
-    pub already_disabled: Vec<(String, SavedHerdrMachine)>,
-    pub extra_saved: Vec<SavedHerdrMachine>,
+impl HerdrReport {
+    fn available_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.origin == HerdrOrigin::Fleet && !e.saved).count()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -323,149 +357,77 @@ pub fn run_tui_herdr_probe() -> HerdrProbeUpdate {
     }
 }
 
-fn pick_declared_match<'a>(
-    decl: &str,
+fn pick_saved_match<'a>(
+    peer: &str,
     saved: &'a [SavedHerdrMachine],
     used_ids: &BTreeSet<String>,
 ) -> Option<&'a SavedHerdrMachine> {
-    let candidates: Vec<&SavedHerdrMachine> = saved
-        .iter()
-        .filter(|s| !used_ids.contains(&s.id) && (s.label == decl || s.target == decl))
-        .collect();
-    if candidates.is_empty() {
-        return None;
-    }
-    candidates
-        .iter()
-        .copied()
-        .find(|s| s.label == decl && (s.session.is_empty() || s.session == "default"))
-        .or_else(|| candidates.iter().copied().find(|s| s.label == decl))
-        .or_else(|| {
-            candidates
-                .iter()
-                .copied()
-                .find(|s| s.session.is_empty() || s.session == "default")
-        })
-        .or_else(|| candidates.first().copied())
+    // Match strictly by SSH target; prefer matching label, then default session.
+    saved.iter()
+        .filter(|m| !used_ids.contains(&m.id) && m.target == peer)
+        .min_by_key(|m| (m.label != peer, !m.session.is_empty() && m.session != "default"))
 }
 
 pub fn build_federation_entries(
-    declared: &[String],
+    required: &[String],
+    fleet: &[String],
     saved: &[SavedHerdrMachine],
     probes: &[HerdrMachineProbe],
 ) -> Vec<HerdrFederationEntry> {
-    let probe_map: BTreeMap<&str, &HerdrMachineProbe> =
-        probes.iter().map(|p| (p.id.as_str(), p)).collect();
-    let mut used_ids = BTreeSet::new();
-    let mut entries = Vec::new();
-
-    for decl in declared {
-        if let Some(m) = pick_declared_match(decl, saved, &used_ids) {
-            used_ids.insert(m.id.clone());
-            let probe = probe_map.get(m.id.as_str()).copied();
-            entries.push(HerdrFederationEntry {
-                key: format!("saved:{}", m.id),
-                name: if m.label.is_empty() {
-                    m.target.clone()
-                } else {
-                    m.label.clone()
-                },
-                target: m.target.clone(),
-                session: if m.session.is_empty() {
-                    "default".to_string()
-                } else {
-                    m.session.clone()
-                },
-                profile_id: Some(m.id.clone()),
-                declared: true,
-                saved: true,
-                enabled: m.enabled,
-                selected: m.selected,
-                probe_status: probe.map(|p| p.status.clone()),
-                probe_error: probe.and_then(|p| p.error.clone()),
-            });
-        } else {
-            entries.push(HerdrFederationEntry {
-                key: format!("declared:{decl}"),
-                name: decl.clone(),
-                target: decl.clone(),
-                session: "default".to_string(),
-                profile_id: None,
-                declared: true,
-                saved: false,
-                enabled: false,
-                selected: false,
-                probe_status: None,
-                probe_error: None,
-            });
-        }
-    }
-
-    let mut extras: Vec<&SavedHerdrMachine> = saved
-        .iter()
-        .filter(|s| !used_ids.contains(&s.id))
-        .collect();
-    extras.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
-    for m in extras {
-        let probe = probe_map.get(m.id.as_str()).copied();
-        entries.push(HerdrFederationEntry {
-            key: format!("saved:{}", m.id),
-            name: if m.label.is_empty() {
-                m.target.clone()
-            } else {
-                m.label.clone()
-            },
+    let probe_map: BTreeMap<_, _> = probes.iter().map(|p| (&p.id, p)).collect();
+    let saved_entry = |m: &SavedHerdrMachine, origin, key| {
+        let probe = probe_map.get(&m.id);
+        HerdrFederationEntry {
+            key,
+            name: if m.label.is_empty() { &m.target } else { &m.label }.clone(),
             target: m.target.clone(),
-            session: if m.session.is_empty() {
-                "default".to_string()
-            } else {
-                m.session.clone()
-            },
+            session: if m.session.is_empty() { "default".into() } else { m.session.clone() },
             profile_id: Some(m.id.clone()),
-            declared: false,
+            origin,
             saved: true,
             enabled: m.enabled,
             selected: m.selected,
             probe_status: probe.map(|p| p.status.clone()),
             probe_error: probe.and_then(|p| p.error.clone()),
-        });
+        }
+    };
+    let mut used_ids = BTreeSet::new();
+    let mut seen_peers = BTreeSet::new();
+    let mut entries = Vec::new();
+    for (origin, peers) in [(HerdrOrigin::Required, required), (HerdrOrigin::Fleet, fleet)] {
+        for peer in peers {
+            if !seen_peers.insert(peer) {
+                continue;
+            }
+            // The sidebar key must survive hydration and adding a saved profile.
+            let key = format!("{}:{peer}", origin.label());
+            if let Some(m) = pick_saved_match(peer, saved, &used_ids) {
+                used_ids.insert(m.id.clone());
+                entries.push(saved_entry(m, origin, key));
+            } else {
+                entries.push(HerdrFederationEntry {
+                    key,
+                    name: peer.clone(),
+                    target: peer.clone(),
+                    session: "default".into(),
+                    origin,
+                    ..Default::default()
+                });
+            }
+        }
     }
-
+    let mut extras: Vec<_> = saved.iter().filter(|s| !used_ids.contains(&s.id)).collect();
+    extras.sort_by_key(|m| (&m.label, &m.id));
+    entries.extend(extras.into_iter().map(|m| {
+        saved_entry(m, HerdrOrigin::Extra, format!("saved:{}", m.id))
+    }));
     entries
 }
 
-pub fn plan_sync(declared: &[String], saved: &[SavedHerdrMachine]) -> SyncPlan {
-    let mut used_ids = BTreeSet::new();
-    let mut to_add = Vec::new();
-    let mut already_enabled = Vec::new();
-    let mut already_disabled = Vec::new();
-
-    for decl in declared {
-        if let Some(m) = pick_declared_match(decl, saved, &used_ids) {
-            used_ids.insert(m.id.clone());
-            if m.enabled {
-                already_enabled.push((decl.clone(), m.clone()));
-            } else {
-                already_disabled.push((decl.clone(), m.clone()));
-            }
-        } else {
-            to_add.push(decl.clone());
-        }
-    }
-
-    let mut extra_saved: Vec<SavedHerdrMachine> = saved
-        .iter()
-        .filter(|s| !used_ids.contains(&s.id))
-        .cloned()
-        .collect();
-    extra_saved.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
-
-    SyncPlan {
-        to_add,
-        already_enabled,
-        already_disabled,
-        extra_saved,
-    }
+fn missing_required(entries: &[HerdrFederationEntry]) -> impl Iterator<Item = &String> {
+    entries.iter()
+        .filter(|e| e.origin == HerdrOrigin::Required && !e.saved)
+        .map(|e| &e.target)
 }
 
 pub fn resolve_saved_machine<'a>(
@@ -546,38 +508,74 @@ fn machine_selects_herdr(target: &str, data: &ChezmoiData) -> bool {
         || data.effective_selection(target).mise.contains("herdr")
 }
 
-fn current_machine_herdr_meta(data: Option<&ChezmoiData>) -> (String, bool, Vec<String>) {
-    let Some(d) = data else {
-        return (String::new(), false, Vec::new());
-    };
-    let name = d.active_target_name().to_string();
-    let dev_selected = machine_selects_herdr(&name, d);
-    let declared = d.network.herdr_required_for(&d.host).to_vec();
-    (name, dev_selected, declared)
+/// In-memory candidates only. Never run ssh -G on Frame 1 or during completion.
+fn eligible_fleet_peers(data: &ChezmoiData) -> Vec<String> {
+    let Ok(active) = data.active_target() else { return Vec::new() };
+    if active.is_profile || !machine_selects_herdr(&active.name, data) {
+        return Vec::new();
+    }
+    let required = data.network.herdr_required_for(&active.name);
+    let mut peers: Vec<_> = data.resolved_hosts().into_iter()
+        .filter(|peer| peer.name != active.name
+            && peer.herdr_server
+            && active.trust >= peer.trust
+            && !required.contains(&peer.name)
+            && machine_selects_herdr(&peer.name, data))
+        .map(|peer| peer.name)
+        .collect();
+    // resolved_hosts follows the alphabetical BTreeMap order; keep ties stable.
+    peers.sort_by_key(|name| data.network.order_index(name));
+    peers
 }
 
-/// Zero-subprocess bootstrap report for instant TUI Frame 1 (<5 ms).
-pub fn collect_bootstrap_report(data: Option<&ChezmoiData>) -> HerdrReport {
-    let home = home_dir();
-    let (machine, dev_selected, declared) = current_machine_herdr_meta(data);
-    let health = inspect_local_health(&home, find_herdr_bin(&home));
-    let entries = build_federation_entries(&declared, &[], &[]);
+fn configured_peers(home: &Path, candidates: &[String]) -> Vec<String> {
+    if candidates.is_empty() || !home.join(".ssh/config").is_file() {
+        return Vec::new();
+    }
+    let mut peers = Vec::new();
+    // Bound concurrent OpenSSH processes and collect in inventory order.
+    for batch in candidates.chunks(8) {
+        std::thread::scope(|scope| {
+            let lookups: Vec<_> = batch.iter().map(|alias| scope.spawn(move || {
+                let cfg = crate::ssh_config::resolve(home, alias)?;
+                // ssh -G succeeds even for unknown aliases.
+                (cfg.hostname != *alias || cfg.proxy_jump.is_some()).then(|| alias.clone())
+            })).collect();
+            peers.extend(lookups.into_iter().filter_map(|job| job.join().ok().flatten()));
+        });
+    }
+    peers
+}
+
+fn required_peers(data: Option<&ChezmoiData>) -> &[String] {
+    data.map(|d| d.network.herdr_required_for(&d.host)).unwrap_or_default()
+}
+
+fn local_report(home: &Path, data: Option<&ChezmoiData>) -> HerdrReport {
     HerdrReport {
-        machine,
-        dev_selected,
-        health,
-        declared,
-        entries,
-        probed: false,
+        machine: data.map(|d| d.active_target_name().to_owned()).unwrap_or_default(),
+        dev_selected: data.is_some_and(|d| machine_selects_herdr(d.active_target_name(), d)),
+        health: inspect_local_health(home, find_herdr_bin(home)),
+        required_peers: required_peers(data).to_vec(),
+        ..Default::default()
     }
 }
 
-/// Collect local Herdr health + saved federation entries (passive unless `probe == true`).
+/// Zero-subprocess bootstrap report for instant TUI Frame 1.
+pub fn collect_bootstrap_report(data: Option<&ChezmoiData>) -> HerdrReport {
+    let mut report = local_report(&home_dir(), data);
+    let fleet = data.map(eligible_fleet_peers).unwrap_or_default();
+    report.entries = build_federation_entries(&report.required_peers, &fleet, &[], &[]);
+    report
+}
+
+/// Collect local health and configured aliases; only --probe contacts saved peers.
 pub fn collect_report_from_data(data: Option<&ChezmoiData>, probe: bool) -> HerdrReport {
     let home = home_dir();
-    let (machine, dev_selected, declared) = current_machine_herdr_meta(data);
-    let mut health = inspect_local_health(&home, find_herdr_bin(&home));
-
+    let mut report = local_report(&home, data);
+    let health = &mut report.health;
+    let candidates = data.map(eligible_fleet_peers).unwrap_or_default();
+    let fleet = configured_peers(&home, &candidates);
     let saved = match health.binary.as_deref() {
         Some(bin) => match list_saved_machines(bin) {
             Ok(list) => list,
@@ -599,15 +597,14 @@ pub fn collect_report_from_data(data: Option<&ChezmoiData>, probe: bool) -> Herd
         Vec::new()
     };
 
-    let entries = build_federation_entries(&declared, &saved, &probes);
-    HerdrReport {
-        machine,
-        dev_selected,
-        health,
-        declared,
-        entries,
-        probed: probe && !probes.is_empty(),
-    }
+    let fleet_entries = if health.list_error.is_some() { &[][..] } else { &fleet[..] };
+    report.entries = if health.list_error.is_some() {
+        Vec::new()
+    } else {
+        build_federation_entries(&report.required_peers, fleet_entries, &saved, &probes)
+    };
+    report.probed = probe && !probes.is_empty();
+    report
 }
 
 /// Offline health evaluation for `dotfiles doctor` (never issues SSH probes).
@@ -649,12 +646,7 @@ pub fn evaluate_herdr_doctor(report: &HerdrReport) -> Option<HerdrDoctorCheck> {
         ));
     }
 
-    let missing_declared: Vec<String> = report
-        .entries
-        .iter()
-        .filter(|e| e.declared && !e.saved)
-        .map(|e| e.name.clone())
-        .collect();
+    let missing_declared: Vec<_> = missing_required(&report.entries).cloned().collect();
     if h.installed && h.list_error.is_none() && !missing_declared.is_empty() {
         issues.push(format!(
             "missing declared Herdr machine(s): {} (run `dotfiles network herdr sync`)",
@@ -676,7 +668,8 @@ pub fn evaluate_herdr_doctor(report: &HerdrReport) -> Option<HerdrDoctorCheck> {
         installed: h.installed,
         local_bin_symlink_ok: h.local_bin_symlink_ok,
         plugin_ok,
-        declared_count: report.declared.len(),
+        declared_count: report.required_peers.len(),
+        available_count: report.available_count(),
         saved_count,
         enabled_count,
         missing_declared,
@@ -684,7 +677,13 @@ pub fn evaluate_herdr_doctor(report: &HerdrReport) -> Option<HerdrDoctorCheck> {
     })
 }
 
+fn ensure_mutation_allowed() -> Result<()> {
+    ensure!(!in_agent_jail(), "Herdr changes are disabled inside agent-jail");
+    Ok(())
+}
+
 pub fn set_machine_enabled(profile_id: &str, enable: bool) -> Result<(), String> {
+    ensure_mutation_allowed().map_err(|e| e.to_string())?;
     let home = home_dir();
     let Some(bin) = find_herdr_bin(&home) else {
         return Err("herdr not found on PATH".to_string());
@@ -704,13 +703,18 @@ pub fn set_machine_enabled(profile_id: &str, enable: bool) -> Result<(), String>
 }
 
 pub fn completion_candidates(data: Option<&ChezmoiData>) -> Vec<(String, String)> {
-    let report = collect_report_from_data(data, false);
+    let saved = find_herdr_bin(&home_dir())
+        .and_then(|bin| list_saved_machines(&bin).ok())
+        .unwrap_or_default();
+    let required = required_peers(data);
+    let fleet = data.map(eligible_fleet_peers).unwrap_or_default();
+    let entries = build_federation_entries(required, &fleet, &saved, &[]);
     let mut seen = BTreeSet::new();
     let mut items = Vec::new();
-    for entry in &report.entries {
+    for entry in &entries {
         if seen.insert(entry.name.clone()) {
             let desc = if !entry.saved {
-                format!("declared (not added, target={})", entry.target)
+                format!("{} (not added, target={})", entry.origin.label(), entry.target)
             } else if entry.enabled {
                 format!("saved enabled (target={}, session={})", entry.target, entry.session)
             } else {
@@ -719,14 +723,10 @@ pub fn completion_candidates(data: Option<&ChezmoiData>) -> Vec<(String, String)
             items.push((entry.name.clone(), desc));
         }
     }
-    if let Some(d) = data {
-        for spec in d.resolved_hosts() {
-            if spec.name != d.active_target_name()
-                && machine_selects_herdr(&spec.name, d)
-                && seen.insert(spec.name.clone())
-            {
-                items.push((spec.name, spec.description));
-            }
+    // Keep aliases completable even if a saved profile uses a custom label.
+    for peer in required.iter().chain(&fleet) {
+        if seen.insert(peer.clone()) {
+            items.push((peer.clone(), "Herdr SSH target".into()));
         }
     }
     items
@@ -777,10 +777,10 @@ fn print_status_pretty(report: &HerdrReport) {
     } else {
         "plugin outdated".to_string()
     };
-    let declared_part = if report.declared.is_empty() {
+    let declared_part = if report.required_peers.is_empty() {
         "no declared peers".to_string()
     } else {
-        format!("declared: {}", report.declared.join(", "))
+        format!("declared: {}", report.required_peers.join(", "))
     };
     u.print_submeta(&format!("{bin_part} · {plugin_part} · {declared_part}"));
     println!();
@@ -798,7 +798,9 @@ fn print_status_pretty(report: &HerdrReport) {
     }
 
     for entry in &report.entries {
-        let (icon_kind, state_txt) = if !entry.saved {
+        let (icon_kind, state_txt) = if !entry.saved && entry.origin == HerdrOrigin::Fleet {
+            ("off", u.cyan("available"))
+        } else if !entry.saved {
             ("off", u.yellow("not added"))
         } else if !entry.enabled {
             ("off", u.dim("disabled"))
@@ -811,10 +813,9 @@ fn print_status_pretty(report: &HerdrReport) {
         } else {
             ("on", u.green("enabled"))
         };
-        let origin = if entry.declared {
-            u.cyan("declared")
-        } else {
-            u.dim("extra")
+        let origin = match entry.origin {
+            HerdrOrigin::Extra => u.dim(entry.origin.label()),
+            _ => u.cyan(entry.origin.label()),
         };
         let mut details = vec![state_txt, origin, u.dim(&format!("ssh:{}", entry.target))];
         if entry.session != "default" {
@@ -834,11 +835,13 @@ fn print_status_pretty(report: &HerdrReport) {
         }
     }
 
-    let missing_count = report
-        .entries
-        .iter()
-        .filter(|e| e.declared && !e.saved)
-        .count();
+    let missing_count = missing_required(&report.entries).count();
+    let available_count = report.available_count();
+    if available_count > 0 {
+        u.print_submeta(&format!(
+            "{available_count} fleet peer(s) available — opt in with `dotfiles network herdr add <host>`."
+        ));
+    }
     if missing_count > 0 {
         println!();
         u.print_submeta(&format!(
@@ -877,12 +880,14 @@ fn sync_targets(data: &ChezmoiData) -> Result<&[String]> {
 }
 
 fn cmd_sync(dry_run: bool) -> Result<i32> {
-    let (_, data) = deployed_context_strict(&home_dir())
+    let home = home_dir();
+    let (_, data) = deployed_context_strict(&home)
         .ok_or_else(|| anyhow::anyhow!("missing deployed context; run dotfiles sync"))?;
     let declared = sync_targets(&data)?;
     let herdr_bin = require_herdr_bin()?;
     let saved = list_saved_machines(&herdr_bin).map_err(|e| anyhow::anyhow!(e))?;
-    let plan = plan_sync(declared, &saved);
+    let entries = build_federation_entries(declared, &[], &saved, &[]);
+    let to_add: Vec<_> = missing_required(&entries).collect();
     let u = Ui::stdout();
     let active = data.active_target_name();
 
@@ -895,31 +900,30 @@ fn cmd_sync(dry_run: bool) -> Result<i32> {
         (!active.is_empty()).then_some(active),
     );
 
-    for (name, _) in &plan.already_enabled {
-        u.print_detail("ok", &format!("{name:<16} already saved (enabled)"));
-    }
-    for (name, _) in &plan.already_disabled {
-        u.print_detail("dim", &format!("{name:<16} already saved (disabled — kept)"));
-    }
-    for extra in &plan.extra_saved {
-        let lbl = if extra.label.is_empty() {
-            extra.id.as_str()
-        } else {
-            extra.label.as_str()
-        };
-        u.print_detail("dim", &format!("{lbl:<16} extra saved machine (kept)"));
+    for entry in &entries {
+        let name = &entry.name;
+        let origin = entry.origin.label();
+        if entry.saved {
+            let state = if entry.enabled { "enabled" } else { "disabled" };
+            u.print_detail("dim", &format!("{name:<16} {origin} saved ({state} — kept)"));
+        } else if entry.origin == HerdrOrigin::Fleet {
+            u.print_detail("dim", &format!(
+                "{name:<16} fleet peer available (opt-in; run `dotfiles network herdr add {name}`)"
+            ));
+        }
     }
 
-    if plan.to_add.is_empty() {
-        u.print_ok(
-            "All declared Herdr machines are already present.",
-            None,
-        );
+    if to_add.is_empty() {
+        u.print_ok(if declared.is_empty() {
+            "No required Herdr machines; fleet peers stay opt-in."
+        } else {
+            "All declared Herdr machines are already present."
+        }, None);
         return Ok(0);
     }
 
     if dry_run {
-        for target in &plan.to_add {
+        for target in to_add {
             u.print_detail(
                 "warn",
                 &format!("{target:<16} would run `herdr machine add {target} --label {target}`"),
@@ -929,7 +933,7 @@ fn cmd_sync(dry_run: bool) -> Result<i32> {
     }
 
     let mut failed = Vec::new();
-    for target in &plan.to_add {
+    for target in to_add {
         println!();
         u.print_step(&format!("Adding Herdr machine '{target}'"), None);
         let status = Command::new(&herdr_bin)
@@ -1046,10 +1050,11 @@ fn cmd_remove(target: &str, yes: bool) -> Result<i32> {
 }
 
 pub fn cmd_herdr(action: Option<HerdrAction>) -> Result<i32> {
-    match action.unwrap_or(HerdrAction::Status {
-        probe: false,
-        json: false,
-    }) {
+    let action = action.unwrap_or(HerdrAction::Status { probe: false, json: false });
+    if !matches!(action, HerdrAction::Status { .. }) {
+        ensure_mutation_allowed()?;
+    }
+    match action {
         HerdrAction::Status { probe, json } => cmd_status(probe, json),
         HerdrAction::Sync { dry_run } => cmd_sync(dry_run),
         HerdrAction::Add {
@@ -1128,14 +1133,16 @@ mod tests {
             "lab2".to_string(),
         ];
         let saved = sample_saved();
-        let plan = plan_sync(&declared, &saved);
-        assert_eq!(plan.to_add, vec!["lab2"]);
-        assert_eq!(plan.already_enabled.len(), 1);
-        assert_eq!(plan.already_enabled[0].0, "host-a");
-        assert_eq!(plan.already_disabled.len(), 1);
-        assert_eq!(plan.already_disabled[0].0, "mesh-hub");
-        assert_eq!(plan.extra_saved.len(), 1);
-        assert_eq!(plan.extra_saved[0].label, "host-a/train");
+        let fleet = ["host-a".into(), "optional".into()];
+        let entries = build_federation_entries(&declared, &fleet, &saved, &[]);
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].origin, HerdrOrigin::Required);
+        assert_eq!(missing_required(&entries).collect::<Vec<_>>(), ["lab2"]);
+        assert!(entries[0].enabled);
+        assert!(entries[1].saved && !entries[1].enabled);
+        assert_eq!(entries[3].origin, HerdrOrigin::Fleet);
+        assert_eq!(entries[4].origin, HerdrOrigin::Extra);
+        assert_eq!(entries[4].name, "host-a/train");
     }
 
     #[test]
@@ -1213,8 +1220,8 @@ mod tests {
                 stale_env_bin: None,
                 list_error: None,
             },
-            declared: declared.clone(),
-            entries: build_federation_entries(&declared, &saved, &[]),
+            required_peers: declared.clone(),
+            entries: build_federation_entries(&declared, &["optional".into()], &saved, &[]),
             probed: false,
         };
         let chk_ok = evaluate_herdr_doctor(&report_ok).expect("dev selected");
@@ -1222,11 +1229,12 @@ mod tests {
         assert!(chk_ok.issues.is_empty());
         assert_eq!(chk_ok.saved_count, 2);
         assert_eq!(chk_ok.enabled_count, 1);
+        assert_eq!(chk_ok.available_count, 1);
 
         // Missing declared machine + broken symlink triggers warn with distinct hints.
         let mut report_warn = report_ok.clone();
         report_warn.health.local_bin_symlink_ok = false;
-        report_warn.entries = build_federation_entries(&declared, &saved[..1], &[]);
+        report_warn.entries = build_federation_entries(&declared, &[], &saved[..1], &[]);
         let chk_warn = evaluate_herdr_doctor(&report_warn).expect("dev selected");
         assert_eq!(chk_warn.status, "warn");
         assert_eq!(chk_warn.missing_declared, vec!["mesh-hub"]);
@@ -1281,6 +1289,125 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn discovery_data() -> ChezmoiData {
+        serde_json::from_value(serde_json::json!({
+            "host": "local",
+            "hosts": {
+                "local": {"trust":"shared", "bundles":["agents"]},
+                "required": {"trust":"shared", "bundles":["agents"]},
+                "higher": {"trust":"personal", "bundles":["agents"]},
+                "off": {"trust":"public", "bundles":["agents"], "herdrServer":false},
+                "plain": {"trust":"shared", "bundles":[]},
+                "alpha": {"trust":"shared", "bundles":["agents"]},
+                "beta": {"trust":"public", "bundles":["agents"]},
+                "jump": {"trust":"shared", "bundles":["agents"]},
+                "first": {"trust":"public", "bundles":["agents"]}
+            },
+            "network": {
+                "order":["higher", "first", "required", "jump"],
+                "herdr":{"required":{"local":["required"]}}
+            }
+        })).unwrap()
+    }
+
+    #[test]
+    fn herdr_fleet_respects_trust_selection_opt_out_order_and_required_precedence() {
+        let mut data = discovery_data();
+        assert_eq!(eligible_fleet_peers(&data), ["first", "jump", "alpha", "beta"]);
+        data.hosts.get_mut("alpha").unwrap().software.exclude_mise.insert("herdr".into());
+        assert_eq!(eligible_fleet_peers(&data), ["first", "jump", "beta"]);
+        data.local.exclude_mise.insert("herdr".into());
+        assert!(eligible_fleet_peers(&data).is_empty());
+        data.local.exclude_mise.clear();
+        data.host.clear();
+        data.profile = "public".into();
+        data.profiles.insert("public".into(), Default::default());
+        assert!(eligible_fleet_peers(&data).is_empty());
+    }
+
+    #[test]
+    fn herdr_bootstrap_completion_discovery_and_jail_boundaries() {
+        // Isolate PATH and jail state without changing the parallel test process.
+        if std::env::var_os("HERDR_TEST_CHILD").is_none() {
+            let home = std::env::temp_dir().join(format!("herdr-discovery-{}", std::process::id()));
+            fs::create_dir(&home).unwrap();
+            fs::create_dir(home.join(".ssh")).unwrap();
+            fs::write(home.join(".ssh/config"), "").unwrap();
+            for (name, script) in [
+                ("herdr", r#"echo "$@" >> "$HOME/herdr.log"
+echo '[{"id":"work","label":"custom","target":"first","enabled":true}]'"#),
+                ("ssh", r#"[ "$3" = -G ] || exit 1
+echo "$4" >> "$HOME/ssh.log"
+case "$4" in
+  first|alpha) echo hostname 192.0.2.1 ;;
+  jump) echo hostname jump; echo proxyjump first ;;
+  *) echo "hostname $4" ;;
+esac"#),
+            ] {
+                let path = home.join(name);
+                fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            for jail in ["1", "0"] {
+                let out = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "herdr::tests::herdr_bootstrap_completion_discovery_and_jail_boundaries", "--nocapture"])
+                    .env_clear()
+                    .env("HOME", &home)
+                    .env("PATH", &home)
+                    .env("HERDR_TEST_CHILD", "1")
+                    .env("DOTFILES_AGENT_JAIL", jail)
+                    .output().unwrap();
+                assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                    "{}", String::from_utf8_lossy(&out.stderr));
+            }
+            fs::remove_dir_all(home).unwrap();
+            return;
+        }
+        let home = home_dir();
+        if in_agent_jail() {
+            use HerdrAction::*;
+            for action in [
+                Sync { dry_run: false }, Sync { dry_run: true },
+                Add { target: "first".into(), label: None, session: None },
+                Remove { target: "first".into(), yes: true },
+                Enable { target: "first".into() }, Disable { target: "first".into() },
+                Reconnect { target: "first".into() },
+            ] {
+                assert!(cmd_herdr(Some(action)).unwrap_err().to_string().contains("agent-jail"));
+            }
+            assert!(set_machine_enabled("work", true).unwrap_err().contains("agent-jail"));
+            assert!(!home.join("herdr.log").exists());
+            return;
+        }
+
+        let data = discovery_data();
+        let boot = collect_bootstrap_report(Some(&data));
+        assert!(!home.join("herdr.log").exists());
+        assert_eq!(boot.entries.len(), 5);
+        let names: Vec<_> = completion_candidates(Some(&data)).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["required", "custom", "jump", "alpha", "beta", "first"]);
+        assert!(!home.join("ssh.log").exists());
+
+        let report = collect_report_from_data(Some(&data), false);
+        assert_eq!(report.entries.len(), 4); // bare hostname beta isn't configured
+        assert_eq!(report.entries[0].origin, HerdrOrigin::Required);
+        assert!(report.entries[1].saved);
+        assert_eq!(report.entries[1].name, "custom");
+        for (before, after) in boot.entries.iter().zip(&report.entries) {
+            assert_eq!(before.key, after.key);
+            assert_eq!(before.origin, after.origin);
+        }
+        assert_eq!(report.available_count(), 2);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["entries"][0]["declared"], true);
+        assert_eq!(json["entries"][1]["origin"], "fleet");
+        assert_eq!(json["entries"][1]["declared"], false);
+        let calls = fs::read_to_string(home.join("ssh.log")).unwrap();
+        let mut aliases: Vec<_> = calls.lines().collect();
+        aliases.sort();
+        assert_eq!(aliases, ["alpha", "beta", "first", "jump"]);
     }
 
     #[test]

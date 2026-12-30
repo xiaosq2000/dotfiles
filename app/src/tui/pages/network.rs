@@ -1,11 +1,11 @@
+use crate::herdr::HerdrOrigin;
 use crate::network::{
     InterfaceInfo, InterfaceRateState, LatencySeries, MuxCleanResult, MuxState, SparkSampleKind,
     format_bytes, format_ms, format_rate, semantic_route_label, warn_rtt_threshold_ms,
 };
 use crate::tui::adapters::{self, PeerVisualState, classify_peer_visual, private};
-use crate::tui::app::{App, NetworkItemKind, PauseMode, PendingAction, Toast, TopologyView};
+use crate::tui::app::{App, NetworkItemKind, PauseMode, Toast, TopologyView};
 use crate::tui::cards::ControlCard;
-use crate::tui::current_dotfiles_exe;
 use crate::tui::jobs::{Jobs, Update};
 use crate::tui::theme::TuiTheme;
 use crate::tui::widgets::{
@@ -17,7 +17,7 @@ use crate::{herdr, network};
 use crossterm::event::KeyCode;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 fn render_topology_canvas(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rect) {
@@ -289,23 +289,10 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         }
 
         if let NetworkItemKind::HerdrFederation(key) = kind {
-            let g = app.glyphs;
             if let Some(entry) = app.snapshot.herdr.entries.iter().find(|e| &e.key == key) {
-                let (icon, col, state_lbl) = if !entry.saved {
-                    ("+", p.warn, "not added".to_string())
-                } else if !entry.enabled {
-                    (g.off, p.fg_muted, "disabled".to_string())
-                } else if let Some(st) = herdr_status(app, entry) {
-                    match st {
-                        "ready" | "connected" | "online" | "ok" => (g.on, p.ok, st.to_string()),
-                        "disabled" => (g.off, p.fg_muted, st.to_string()),
-                        _ => (g.warn, p.warn, st.to_string()),
-                    }
-                } else {
-                    (g.on, p.ok, "enabled".to_string())
-                };
-                let origin = if entry.declared { "declared" } else { "extra" };
-                let mut status = vec![Span::styled(state_lbl, col)];
+                let (icon, col, state_lbl) = herdr_state(app, entry, p);
+                let origin = entry.origin.label();
+                let mut status = vec![Span::styled(state_lbl.to_owned(), col)];
                 if layout.content_width() >= 2 + 8 + status[0].width() + 3 + display_width(origin) {
                     status.push(Span::styled(format!(" · {origin}"), p.info));
                 }
@@ -400,6 +387,9 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                         } else {
                             format!("mosh×{}", peer.mosh_pids.len())
                         });
+                    }
+                    if let Some(badge) = app.herdr_peer_badge(&peer.name) {
+                        badges.push(badge.into());
                     }
                     (
                         ic,
@@ -509,6 +499,16 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                     push_rows(&mut lines, &[row], app, p);
                 }
 
+                let entries: Vec<_> = app.herdr_entries_for_peer(&peer.name).collect();
+                for entry in &entries {
+                    let (_, _, state) = herdr_state(app, entry, p);
+                    let mut detail = format!("{state} ({})", entry.origin.label());
+                    if entries.len() > 1 {
+                        detail.push_str(&format!(" · {}", herdr_label(app, entry)));
+                    }
+                    lines.push(kv("Herdr", &detail, p));
+                }
+
                 let paused_note = if peer.via_mesh() && peer.unrouted(net) {
                     Some(match peer.route_detail.as_str() {
                         "mesh0 checking" => "mesh0 checking",
@@ -573,21 +573,36 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 lines.push(kv("Remote Session", &masked_text(&entry.session, app.mask_ips), p));
                 lines.push(kv(
                     "Origin",
-                    if entry.declared {
-                        "declared in network.herdr.required"
-                    } else {
-                        "manual / extra saved machine"
+                    match entry.origin {
+                        HerdrOrigin::Required => "declared in network.herdr.required",
+                        HerdrOrigin::Fleet => "auto-discovered fleet peer (SSH + Herdr)",
+                        HerdrOrigin::Extra => "manual / extra saved machine",
                     },
                     p,
                 ));
-                let state_desc = if !entry.saved {
-                    "not added (press Space to add, or s to sync all)"
+                let state_desc = if !entry.saved && entry.origin == HerdrOrigin::Fleet {
+                    "available (opt-in — press Space to add)"
+                } else if !entry.saved {
+                    "not added (Space to add, s to sync required peers)"
                 } else if entry.enabled {
                     "saved · enabled"
                 } else {
                     "saved · disabled (preserved by sync)"
                 };
                 lines.push(kv("State", state_desc, p));
+                if let Some(peer) = net.peers.iter().find(|peer| entry.matches_peer(&peer.name)) {
+                    let (state, rtt) = classify_peer_visual(app, peer);
+                    let live = match state {
+                        PeerVisualState::Live | PeerVisualState::Warn => {
+                            rtt.map(format_ms).unwrap_or_else(|| "live".into())
+                        }
+                        PeerVisualState::Unreachable => "unreachable".into(),
+                        PeerVisualState::Unrouted => "unrouted".into(),
+                        PeerVisualState::Pending => "checking".into(),
+                    };
+                    let route = private(&peer.route_detail, app.mask_ips);
+                    lines.push(kv("Live Route", &format!("{route} · {live}"), p));
+                }
                 if let Some(id) = &entry.profile_id {
                     lines.push(kv("Profile ID", &masked_text(id, app.mask_ips), p));
                 }
@@ -712,9 +727,7 @@ pub(super) fn handle_key(app: &mut App, code: KeyCode, jobs: &mut Jobs) -> bool 
             }
         }
         KeyCode::Char('s') => {
-            if app.snapshot.herdr.dev_selected
-                && (!app.snapshot.herdr.declared.is_empty() || app.selected_herdr_entry().is_some())
-            {
+            if can_sync_herdr(app) {
                 herdr_command(app, "sync", []);
             }
         }
@@ -725,10 +738,13 @@ pub(super) fn handle_key(app: &mut App, code: KeyCode, jobs: &mut Jobs) -> bool 
             jobs.probe_network(app);
         }
         KeyCode::Char('x') => {
-            if let Some(entry) = app.selected_herdr_entry()
-                && let Some(id) = entry.profile_id.clone()
-            {
-                herdr_command(app, "remove", [id]);
+            if app.network_items.get(app.network_idx).is_some_and(NetworkItemKind::is_herdr) {
+                if let Some(entry) = app.selected_herdr_entry()
+                    && entry.saved
+                    && let Some(id) = entry.profile_id.clone()
+                {
+                    herdr_command(app, "remove", [id]);
+                }
             } else {
                 clean_mux_in_tui(app, jobs);
             }
@@ -750,13 +766,14 @@ pub(super) fn footer_hints(app: &App) -> Vec<(&'static str, &str)> {
             if let Some(entry) = app.selected_herdr_entry() {
                 if !entry.saved {
                     hints.push(("Space", "add"));
-                    hints.push(("s", "sync"));
                 } else {
                     hints.push(("Space", if entry.enabled { "disable" } else { "enable" }));
                     hints.push(("p", "probe"));
                     hints.push(("R", "reconnect"));
-                    hints.push(("s", "sync"));
                     hints.push(("x", "remove"));
+                }
+                if can_sync_herdr(app) {
+                    hints.push(("s", "sync"));
                 }
             }
         }
@@ -783,13 +800,41 @@ pub(crate) fn toggle_topology(app: &mut App) {
     });
 }
 
+fn can_sync_herdr(app: &App) -> bool {
+    app.selected_herdr_entry().is_some() && !app.snapshot.herdr.required_peers.is_empty()
+}
+
 fn herdr_label<'a>(app: &App, entry: &'a herdr::HerdrFederationEntry) -> &'a str {
     if app.mask_ips
-        && (!entry.declared || adapters::mask_host(app, &entry.target) || entry.name != entry.target)
+        && (entry.origin != HerdrOrigin::Required || adapters::mask_host(app, &entry.target) || entry.name != entry.target)
     {
         "***"
     } else {
         adapters::host_label(app, &entry.name)
+    }
+}
+
+fn herdr_state<'a>(
+    app: &App,
+    entry: &'a herdr::HerdrFederationEntry,
+    p: TuiTheme,
+) -> (&'static str, Color, &'a str) {
+    let g = app.glyphs;
+    if !entry.saved {
+        return if entry.origin == HerdrOrigin::Fleet {
+            (g.off, p.info, "available")
+        } else {
+            ("+", p.warn, "not added")
+        };
+    }
+    if !entry.enabled {
+        return (g.off, p.fg_muted, "disabled");
+    }
+    match herdr_status(app, entry) {
+        None => (g.on, p.ok, "enabled"),
+        Some(st @ ("ready" | "connected" | "online" | "ok")) => (g.on, p.ok, st),
+        Some("disabled") => (g.off, p.fg_muted, "disabled"),
+        Some(st) => (g.warn, p.warn, st),
     }
 }
 
@@ -830,12 +875,7 @@ fn activate_herdr_entry_in_tui(app: &mut App, jobs: &mut Jobs) {
 fn herdr_command(app: &mut App, verb: &str, params: impl IntoIterator<Item = String>) {
     let mut args = vec!["network".into(), "herdr".into(), verb.into()];
     args.extend(params);
-    app.pending_action = Some(PendingAction::RunCommand {
-        label: format!("dotfiles network herdr {verb}"),
-        prog: current_dotfiles_exe(),
-        args,
-        pause: PauseMode::Always,
-    });
+    app.queue_runtime(format!("dotfiles network herdr {verb}"), args, PauseMode::Always);
 }
 
 pub(crate) fn clean_mux_in_tui(app: &mut App, jobs: &mut Jobs) {

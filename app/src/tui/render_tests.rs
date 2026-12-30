@@ -23,6 +23,133 @@ fn edge_fixture() -> crate::model::FullSnapshot {
 }
 
 #[test]
+fn herdr_fleet_links_hosts_routes_and_actions_without_sync_or_mux_cleanup() {
+    use super::app::{App, NetworkItemKind, PendingAction, Tab, TopologyView};
+    use crate::herdr::{SavedHerdrMachine, build_federation_entries};
+    use crossterm::event::KeyCode;
+
+    let mut snap = super::tests::mesh_fixture();
+    let saved = SavedHerdrMachine {
+        id: "ssh:work".into(),
+        target: "host-a".into(),
+        label: "work 192.0.2.7".into(),
+        ..Default::default()
+    };
+    snap.herdr.dev_selected = true;
+    snap.herdr.required_peers.clear();
+    snap.herdr.entries = build_federation_entries(
+        &[], &["host-a".into(), "mesh-hub".into()], &[saved], &[],
+    );
+    let mut app = App::new(snap);
+    app.set_tab(Tab::Network);
+    app.topology_view = TopologyView::Layered;
+    app.network_idx = app.network_items.iter().position(NetworkItemKind::is_herdr).unwrap() + 1;
+    let text = screen(&mut app).join("\n");
+    for token in ["available · fleet", "auto-discovered fleet peer", "Live Route", "vpn0"] {
+        assert!(text.contains(token), "{token}: {text}");
+    }
+    let footer = text.lines().last().unwrap();
+    assert!(footer.contains("add") && !footer.contains("sync"), "{footer}");
+    app.status_msg = Some("idle".into());
+    for key in ['x', 's'] {
+        press(&mut app, KeyCode::Char(key));
+        assert_eq!(app.status_msg.as_deref(), Some("idle"));
+        assert!(app.pending_action.is_none() && !app.refreshing);
+    }
+    press(&mut app, KeyCode::Char(' '));
+    assert!(matches!(app.pending_action.take(), Some(PendingAction::RunCommand { args, .. })
+        if args == ["network", "herdr", "add", "mesh-hub", "--label", "mesh-hub"]));
+
+    app.network_idx -= 1;
+    press(&mut app, KeyCode::Char('s'));
+    assert!(app.pending_action.is_none());
+    let entry = &mut app.snapshot.herdr.entries[0];
+    entry.probe_error = Some("secret endpoint 192.0.2.8".into());
+    entry.probe_status = Some("failure 192.0.2.9".into());
+    let raw = screen(&mut app).join("\n");
+    assert!(raw.contains("secret endpoint") && raw.contains("work 192.0.2.7"), "{raw}");
+    press(&mut app, KeyCode::Char('m'));
+    let masked = screen(&mut app).join("\n");
+    assert!(masked.contains("Herdr · ***") && masked.contains("unavailable"), "{masked}");
+    assert!(!masked.contains("192.0.2.") && !masked.contains("secret endpoint"), "{masked}");
+    app.network_idx += 1;
+    let masked = screen(&mut app).join("\n");
+    assert!(masked.contains("Herdr · ***") && !masked.contains("Herdr · mesh-hub"), "{masked}");
+
+    app.network_idx = app.network_items.iter()
+        .position(|i| *i == NetworkItemKind::Peer("host-a".into())).unwrap();
+    let text = screen(&mut app).join("\n");
+    assert!(text.contains("herdr off") && text.contains("disabled (fleet)"), "{text}");
+    assert!(!text.contains("192.0.2."), "{text}");
+
+    // Extra sessions must not bypass the label/status mask in Peer Telemetry.
+    let extra = SavedHerdrMachine {
+        id: "ssh:private".into(),
+        target: "host-a".into(),
+        label: "private-session".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    app.snapshot.herdr.entries.extend(build_federation_entries(&[], &[], &[extra], &[]));
+    app.user_interacted = true;
+    app.refresh_connections();
+    let text = screen(&mut app).join("\n");
+    assert!(text.contains("enabled (extra) · ***"), "{text}");
+    assert!(!text.contains("private-session") && !text.contains("192.0.2."), "{text}");
+}
+
+#[test]
+fn herdr_server_opt_out_and_safety_drift_are_visible_and_masked() {
+    use super::app::{App, SafetySection, Tab};
+    use crate::model::HerdrDoctorCheck;
+    use crossterm::event::KeyCode;
+
+    let mut snap = super::tests::easytier_fixture();
+    snap.data.as_mut().unwrap().hosts.get_mut("host-a").unwrap().herdr_server = Some(false);
+    snap.report.status = "warn".into();
+    let checks = &mut snap.report.checks;
+    checks.chezmoi.status = "ok".into();
+    checks.system.status = "ok".into();
+    checks.reconcile.status = "ok".into();
+    checks.agents.status = "ok".into();
+    checks.secrets.status = "ok".into();
+    checks.shell_git.status = "ok".into();
+    checks.herdr = Some(HerdrDoctorCheck {
+        status: "warn".into(),
+        installed: true,
+        local_bin_symlink_ok: true,
+        plugin_ok: true,
+        declared_count: 1,
+        saved_count: 1,
+        enabled_count: 0,
+        available_count: 2,
+        missing_declared: vec!["private-peer".into()],
+        issues: vec!["missing private-peer".into()],
+    });
+    let mut app = App::new(snap);
+    app.set_tab(Tab::Machines);
+    app.machine_idx = app.machine_names.iter().position(|name| name == "host-a").unwrap();
+    let text = screen(&mut app).join("\n");
+    assert!(text.lines().any(|l| l.contains("Herdr Server") && l.contains("disabled")), "{text}");
+
+    app.set_tab(Tab::Safety);
+    app.safety_idx = SafetySection::ALL.iter().position(|s| *s == SafetySection::Drift).unwrap();
+    let text = screen(&mut app).join("\n");
+    for token in ["3/4 ok", "herdr warn", "Herdr Federation & Plugin", "0/1 enabled", "1 missing",
+                  "2 available", "missing private-peer"] {
+        assert!(text.contains(token), "{token}: {text}");
+    }
+    press(&mut app, KeyCode::Char('m'));
+    assert!(!screen(&mut app).join("\n").contains("private-peer"));
+    let check = app.snapshot.report.checks.herdr.as_mut().unwrap();
+    check.status = "ok".into();
+    check.issues.clear();
+    check.missing_declared.clear();
+    let text = screen(&mut app).join("\n");
+    assert!(text.contains("4/4 ok") && !text.contains("herdr warn"), "{text}");
+}
+
+#[test]
 fn mesh_privacy_covers_machines_herdr_and_live_tunnel_toasts_without_rpc() {
     use super::{adapters, app::{App, NetworkItemKind, Tab}};
     use crate::herdr::{HerdrFederationEntry, HerdrProbeUpdate};
@@ -39,7 +166,7 @@ fn mesh_privacy_covers_machines_herdr_and_live_tunnel_toasts_without_rpc() {
         name: "edge-demo".into(),
         target: "user@100.64.11.1".into(),
         profile_id: Some("ssh:edge-demo".into()),
-        declared: true,
+        origin: crate::herdr::HerdrOrigin::Required,
         saved: true,
         enabled: true,
         probe_error: Some("edge-demo unreachable at 100.64.10.2".into()),
