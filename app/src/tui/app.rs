@@ -1,5 +1,5 @@
 use super::{adapters, cards::ControlCard, topology::TopologyGraph};
-use crate::herdr::{HerdrFederationEntry, HerdrProbeUpdate};
+use crate::herdr::{HerdrFederationEntry, HerdrOrigin, HerdrProbeUpdate};
 use crate::model::{FullSnapshot, ThemeSpec};
 use crate::network::{InterfaceRateState, LatencySeries, NetDevBytes};
 use crate::tui::docs::{MachineDocAvailability, MachineDocPage};
@@ -656,7 +656,11 @@ impl App {
         } else if !self.user_interacted {
             self.network_idx = 0;
         } else {
-            self.network_idx = self.network_idx.min(self.network_items.len() - 1);
+            self.network_idx = self
+                .network_items
+                .iter()
+                .position(|k| matches!(k, NetworkItemKind::LocalHost))
+                .unwrap_or(0);
         }
 
         let now = Instant::now();
@@ -744,6 +748,23 @@ impl App {
             return None;
         };
         self.snapshot.herdr.entries.iter().find(|e| &e.key == key)
+    }
+
+    pub fn herdr_entries_for_peer<'a>(&'a self, peer: &'a str) -> impl Iterator<Item = &'a HerdrFederationEntry> {
+        self.snapshot.herdr.entries.iter().filter(move |e| {
+            self.snapshot.herdr.dev_selected && e.matches_peer(peer)
+        })
+    }
+
+    pub fn herdr_peer_badge(&self, peer: &str) -> Option<&'static str> {
+        self.herdr_entries_for_peer(peer)
+            .max_by_key(|e| (e.saved, e.enabled, e.origin == HerdrOrigin::Required))
+            .map(|e| match (e.saved, e.enabled, e.origin) {
+                (true, true, _) => "herdr",
+                (true, false, _) => "herdr off",
+                (false, _, HerdrOrigin::Required) => "herdr +",
+                _ => "herdr avail",
+            })
     }
 
     pub fn selected_machine_entry(&self) -> Option<&MachineListEntry> {

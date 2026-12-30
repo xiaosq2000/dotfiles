@@ -2560,8 +2560,11 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
             } else {
                 u.yellow(&fed)
             });
-        } else {
+        } else if hc.available_count == 0 {
             h_parts.push(u.dim("no peers declared"));
+        }
+        if hc.available_count > 0 {
+            h_parts.push(u.dim(&format!("{} available", hc.available_count)));
         }
         u.print_status_row(&hc.status, "herdr", &h_parts.join(&sep));
         for issue in &hc.issues {
@@ -2819,6 +2822,7 @@ mod tests {
             local_bin_symlink_ok: true,
             plugin_ok: true,
             declared_count: 1,
+            available_count: 0,
             saved_count: 0,
             enabled_count: 0,
             missing_declared: vec!["mesh-hub".to_string()],
@@ -2836,6 +2840,7 @@ mod tests {
             local_bin_symlink_ok: false,
             plugin_ok: true,
             declared_count: 0,
+            available_count: 0,
             saved_count: 0,
             enabled_count: 0,
             missing_declared: vec![],

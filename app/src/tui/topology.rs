@@ -854,6 +854,10 @@ impl TopologyGraph {
                     name.push_str(" · mosh");
                 }
             }
+            if let Some(badge) = app.herdr_peer_badge(&n.id) {
+                name.push_str(" · ");
+                name.push_str(badge);
+            }
             if route.is_empty() {
                 route = "unrouted".into();
             }
@@ -1019,6 +1023,9 @@ impl TopologyNode {
         match app.network_items.get(app.network_idx) {
             Some(NetworkItemKind::LocalHost) => self.state == NodeState::Local,
             Some(NetworkItemKind::Peer(id)) => *id == self.id,
+            Some(NetworkItemKind::HerdrFederation(_)) => app
+                .selected_herdr_entry()
+                .is_some_and(|entry| entry.matches_peer(&self.id)),
             Some(NetworkItemKind::Connection(_)) => app
                 .selected_card()
                 .is_some_and(|c| Some(&c.id) == self.card.as_ref()),
@@ -1089,6 +1096,43 @@ mod tests {
             assert_eq!(line.spans[1].style.fg, Some(text));
             assert_eq!(line.spans[2].style.fg, Some(stroke));
         }
+    }
+
+    #[test]
+    fn herdr_selection_tracks_peer_and_local_badges_without_changing_layout() {
+        use crate::herdr::{SavedHerdrMachine, build_federation_entries};
+
+        let mut app = App::new(mesh_fixture());
+        let fleet = ["host-a".into(), "mesh-hub".into()];
+        let layout = app.topology.layout.nodes.clone();
+        app.snapshot.herdr.dev_selected = true;
+        app.snapshot.herdr.entries = build_federation_entries(&[], &fleet, &[], &[]);
+        app.refresh_connections();
+        app.network_idx = app.network_items.iter().position(NetworkItemKind::is_herdr).unwrap();
+        app.user_interacted = true;
+        let p = app.active_palette();
+        for (saved, badge) in [(None, "herdr avail"), (Some(false), "herdr off"), (Some(true), "herdr")] {
+            let profiles = saved.map(|enabled| SavedHerdrMachine {
+                id: "ssh:a".into(),
+                label: "work".into(),
+                target: "host-a".into(),
+                enabled,
+                ..Default::default()
+            });
+            app.snapshot.herdr.entries = build_federation_entries(&[], &fleet, profiles.as_slice(), &[]);
+            app.refresh_connections();
+            assert_eq!(app.topology.layout.nodes, layout);
+            assert_eq!(app.topology.nodes["host-a"].border_style(&app, p).fg, Some(p.primary));
+            assert!(!app.topology.nodes["mesh-hub"].selected(&app));
+            let area = Rect::new(0, 0, 100, 12);
+            let mut buf = Buffer::empty(area);
+            app.topology.draw(&mut buf, area, &app, p, TopologyView::Local);
+            let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+            assert!(text.contains(&format!(" · {badge} ")), "{text}");
+        }
+        app.network_idx += 1;
+        assert!(app.topology.nodes["mesh-hub"].selected(&app));
+        assert!(!app.topology.nodes["host-a"].selected(&app));
     }
 
     #[test]

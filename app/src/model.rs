@@ -979,6 +979,7 @@ pub struct HerdrDoctorCheck {
     pub local_bin_symlink_ok: bool,
     pub plugin_ok: bool,
     pub declared_count: usize,
+    pub available_count: usize,
     pub saved_count: usize,
     pub enabled_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

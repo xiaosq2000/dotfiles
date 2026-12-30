@@ -1391,7 +1391,7 @@ mod tests {
         snap.network.peers = Vec::new();
         snap.herdr.machine = "host-b".to_string();
         snap.herdr.dev_selected = true;
-        snap.herdr.declared = declared.clone();
+        snap.herdr.required_peers = declared.clone();
         snap.herdr.health = HerdrLocalHealth {
             installed: true,
             binary: Some("/usr/local/bin/herdr".to_string()),
@@ -1406,14 +1406,14 @@ mod tests {
             stale_env_bin: None,
             list_error: None,
         };
-        snap.herdr.entries = build_federation_entries(&declared, &saved, &[]);
+        snap.herdr.entries = build_federation_entries(&declared, &[], &saved, &[]);
 
         let mut app = App::new(snap);
         assert_eq!(app.tab, Tab::Network);
         assert_eq!(app.network_idx, 0);
         assert_eq!(
             app.network_items[0],
-            NetworkItemKind::HerdrFederation("saved:ssh:host-a".to_string())
+            NetworkItemKind::HerdrFederation("declared:host-a".to_string())
         );
         assert_eq!(
             app.network_items[1],
@@ -1560,6 +1560,7 @@ mod tests {
                 description: "Test desktop".to_string(),
                 bundles: Some(vec!["core".to_string(), "dev".to_string()]),
                 manage_system: Some(true),
+                herdr_server: Some(false),
                 docs: ".agents/skills/machines/references/host-a.md".to_string(),
                 ..Default::default()
             },
@@ -1614,6 +1615,7 @@ mod tests {
         assert!(screen.contains("Managed Hosts"), "{screen}");
         assert!(screen.contains("Profiles"), "{screen}");
         assert!(!screen.contains("Herdr Federation"), "{screen}");
+        assert!(screen.contains("herdr-server:off"), "{screen}");
         assert!(screen.contains("Host A Overview"), "{screen}");
         assert!(screen.contains("RTX 4080"), "{screen}");
         app.snapshot.data.as_mut().unwrap().overlay.attached = true;
