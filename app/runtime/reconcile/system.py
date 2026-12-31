@@ -448,11 +448,15 @@ def _install_mesh_core(ctx: ReconcileContext, sudo: str, content: bytes) -> None
     if not re.fullmatch(re.escape(directory) + r"/\.easytier-core\.tmp\.[a-zA-Z0-9_]+", stage):
         raise OSError("invalid EasyTier staging path")
     try:
-        # Never ask root to reopen the mutable Fetch symlink after validation.
-        with tempfile.TemporaryFile() as snapshot:
-            snapshot.write(content)
-            snapshot.flush()
-            source = f"/proc/{os.getpid()}/fd/{snapshot.fileno()}"
+        # Never ask root to reopen the mutable Fetch symlink after validation,
+        # and avoid /proc/<pid>/fd/<n> because uutils coreutils `install -T`
+        # rejects unlinked fd symlinks when overwriting an existing mktemp target.
+        with tempfile.TemporaryDirectory(prefix="dotfiles-mesh-stage-") as stage_dir:
+            os.chmod(stage_dir, 0o700)
+            source = os.path.join(stage_dir, "easytier-core")
+            fd = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as snapshot:
+                snapshot.write(content)
             checked("install", "-o", "root", "-g", "root", "-m", "0755", "-T", source, stage)
         checked("mv", "-fT", stage, MESH_CORE)
     except BaseException:

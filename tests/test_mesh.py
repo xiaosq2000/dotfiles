@@ -746,8 +746,28 @@ esac
             self.assertNotIn("restart", log.read_text())
             operations = log.read_text()
             self.assertIn("mktemp /usr/local/libexec/dotfiles/.easytier-core.tmp.", operations)
-            self.assertIn("install -o root -g root -m 0755 -T /proc/", operations)
+            install_lines = [line for line in operations.splitlines()
+                             if line.startswith("install -o root -g root -m 0755 -T ")]
+            self.assertTrue(install_lines, operations)
+            for line in install_lines:
+                self.assertNotIn("/proc/", line)
+                self.assertNotIn("easytier/current/", line)
+                self.assertIn("dotfiles-mesh-stage-", line)
             self.assertIn("mv -fT /usr/local/libexec/dotfiles/.easytier-core.tmp.", operations)
+            # Exercise the real host `install -T` against an existing mktemp target
+            # (catches uutils coreutils /proc/fd ENOENT regressions).
+            with tempfile.TemporaryDirectory(prefix="dotfiles-mesh-real-install-") as real_td:
+                real_dst = Path(real_td) / ".easytier-core.tmp.existing"
+                real_dst.write_bytes(b"old")
+                real_src = Path(real_td) / "easytier-core"
+                real_src.write_bytes(b"new-binary")
+                real_src.chmod(0o600)
+                res = subprocess.run(
+                    ["install", "-m", "0755", "-T", str(real_src), str(real_dst)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(real_dst.read_bytes(), b"new-binary")
             before = installed.stat().st_ino
             core.write_bytes(b"next")
             count = env.home / "moves"
