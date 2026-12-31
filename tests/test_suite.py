@@ -177,6 +177,9 @@ class UnitChecks(unittest.TestCase):
     def test_reconcile_engine(self):
         _run_script([sys.executable, str(TESTS / "check_reconcile.py")])
 
+    def test_mesh_offline(self):
+        _run_script([sys.executable, "-m", "unittest", "tests.test_mesh"])
+
     def test_zotero_pmlr(self):
         _run_script([sys.executable, str(TESTS / "check_zotero_pmlr.py")])
 

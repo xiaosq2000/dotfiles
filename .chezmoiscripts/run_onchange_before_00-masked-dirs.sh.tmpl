@@ -25,18 +25,32 @@ machine flags (zero $HOME lstat probes). Idempotent and hermetic.
 # dirs: {{ join "," $dirs }}
 set -eu
 umask 022
+
+home={{ $.chezmoi.homeDir | squote }}
+ensure_dir() {
+    rem=$1
+    cur=$home
+    while [ -n "$rem" ]; do
+        case "$rem" in
+            */*) part=${rem%%/*}; rem=${rem#*/} ;;
+            *)   part=$rem; rem="" ;;
+        esac
+        [ -n "$part" ] || continue
+        cur="$cur/$part"
+        if [ -L "$cur" ]; then
+            echo "masked-dirs: refusing symlink at $cur" >&2
+            exit 1
+        fi
+        if [ -e "$cur" ] && [ ! -d "$cur" ]; then
+            echo "masked-dirs: refusing non-directory at $cur" >&2
+            exit 1
+        fi
+        [ -d "$cur" ] || mkdir "$cur"
+    done
+    chmod a-st,u=rwx,go= "$cur"
+}
 {{-   range $rel := $dirs }}
 
-dir={{ joinPath $.chezmoi.homeDir $rel | squote }}
-if [ -L "$dir" ]; then
-    echo "masked-dirs: refusing symlink at $dir" >&2
-    exit 1
-fi
-if [ -e "$dir" ] && [ ! -d "$dir" ]; then
-    echo "masked-dirs: refusing non-directory at $dir" >&2
-    exit 1
-fi
-mkdir -p "$dir"
-chmod 0700 "$dir"
+ensure_dir {{ $rel | squote }}
 {{-   end }}
 {{- end -}}

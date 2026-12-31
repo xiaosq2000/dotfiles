@@ -737,44 +737,53 @@ esac
             core.write_bytes(b"payload")
             self.assertEqual(env.run(args, check=False).returncode, 1)
             core.chmod(0o755)
-            for version in (b"payload", b"upgrade"):
+            poison_tmp = env.home / "poison-tmpdir"
+            poison_tmp.mkdir()
+            for version in (b"\x00\xffpayload\x00", b"upgrade\x00\xfe"):
                 core.write_bytes(version)
-                env.run(args)
+                # Point TMPDIR/TEMP/TMP at an existing user dir and assert _install_mesh_core never writes to it.
+                env.run(
+                    args,
+                    env=env.env(
+                        TMPDIR=str(poison_tmp),
+                        TEMP=str(poison_tmp),
+                        TMP=str(poison_tmp),
+                    ),
+                )
                 self.assertEqual(installed.read_bytes(), version)
                 self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
                 self.assertIn(system.MESH_CORE, manifest.read_text())
+                self.assertEqual(list(poison_tmp.iterdir()), [])
             self.assertNotIn("restart", log.read_text())
             operations = log.read_text()
             self.assertIn("mktemp /usr/local/libexec/dotfiles/.easytier-core.tmp.", operations)
-            install_lines = [line for line in operations.splitlines()
-                             if line.startswith("install -o root -g root -m 0755 -T ")]
-            self.assertTrue(install_lines, operations)
-            for line in install_lines:
-                self.assertNotIn("/proc/", line)
-                self.assertNotIn("easytier/current/", line)
-                self.assertIn("dotfiles-mesh-stage-", line)
+            self.assertIn("tee /usr/local/libexec/dotfiles/.easytier-core.tmp.", operations)
+            self.assertIn("chown 0:0 /usr/local/libexec/dotfiles/.easytier-core.tmp.", operations)
+            self.assertIn("chmod 0755 /usr/local/libexec/dotfiles/.easytier-core.tmp.", operations)
             self.assertIn("mv -fT /usr/local/libexec/dotfiles/.easytier-core.tmp.", operations)
-            # Exercise the real host `install -T` against an existing mktemp target
-            # (catches uutils coreutils /proc/fd ENOENT regressions).
-            with tempfile.TemporaryDirectory(prefix="dotfiles-mesh-real-install-") as real_td:
-                real_dst = Path(real_td) / ".easytier-core.tmp.existing"
-                real_dst.write_bytes(b"old")
-                real_src = Path(real_td) / "easytier-core"
-                real_src.write_bytes(b"new-binary")
-                real_src.chmod(0o600)
-                res = subprocess.run(
-                    ["install", "-m", "0755", "-T", str(real_src), str(real_dst)],
-                    capture_output=True, text=True, check=False,
-                )
-                self.assertEqual(res.returncode, 0, res.stderr)
-                self.assertEqual(real_dst.read_bytes(), b"new-binary")
+            for forbidden in ("/proc/", "easytier/current/", "poison-tmpdir"):
+                self.assertNotIn(forbidden, operations)
+            for line in operations.splitlines():
+                if "easytier-core" in line:
+                    self.assertNotIn("/tmp/", line)
             before = installed.stat().st_ino
+            for fail_kwargs, payload in (
+                ({"fail_tee": True}, b"tee-failed-payload"),
+                ({"fail_chown": True}, b"chown-failed-payload"),
+                ({"fail_chmod": True}, b"chmod-failed-payload"),
+            ):
+                core.write_bytes(payload)
+                _write_sudo_stub(env.stubs, root, log=log, **fail_kwargs)
+                self.assertEqual(env.run(args, check=False).returncode, 1)
+                self.assertEqual(installed.read_bytes(), b"upgrade\x00\xfe")
+                self.assertEqual(installed.stat().st_ino, before)
+                self.assertEqual(list(installed.parent.glob(".easytier-core.tmp.*")), [])
             core.write_bytes(b"next")
             count = env.home / "moves"
             count.write_text("0")
             _write_sudo_stub(env.stubs, root, log=log, mv_count=count, fail_mv_n=1)
             self.assertEqual(env.run(args, check=False).returncode, 1)
-            self.assertEqual(installed.read_bytes(), b"upgrade")
+            self.assertEqual(installed.read_bytes(), b"upgrade\x00\xfe")
             self.assertEqual(installed.stat().st_ino, before)
             self.assertEqual(list(installed.parent.glob(".easytier-core.tmp.*")), [])
             env.run(args)
@@ -846,3 +855,107 @@ esac
             self.assertLess(operations.index(f"rm -f {system.MESH_TEMPLATE}"), operations.index("daemon-reload"))
             self.assertFalse(unit.exists() or rule.exists() or installed.exists())
             self.assertNotIn(system.MESH_CORE, manifest.read_text())
+
+    def test_write_root_file_streams_without_tempfiles_and_cleans_up(self):
+        with ReconcileEnv() as env:
+            root, log = env.home / "root", env.home / "sudo.log"
+            manifest = env.home / "var/lib/dotfiles/managed-system-files"
+            installed = root / system.MESH_CORE[1:]
+            ro_tmp = env.home / "ro-tmpdir"
+            ro_tmp.mkdir()
+            ro_tmp.chmod(0o500)
+            try:
+                ro_env = env.env(TMPDIR=str(ro_tmp), TEMP=str(ro_tmp), TMP=str(ro_tmp))
+                ctx = cli._make_context(ro_env, {}, "sync")
+                self.assertEqual(ctx.env["TMPDIR"], str(ro_tmp))
+                self.assertEqual(ctx.env["TEMP"], str(ro_tmp))
+                self.assertEqual(ctx.env["TMP"], str(ro_tmp))
+                sudo = str(_write_sudo_stub(env.stubs, root, log=log))
+
+                def forbid_tempfile(*_a, **_kw):
+                    raise AssertionError("privileged publication must not create local temp files")
+
+                with (
+                    patch.dict(os.environ, {"TMPDIR": str(ro_tmp), "TEMP": str(ro_tmp), "TMP": str(ro_tmp)}),
+                    patch.object(tempfile, "mkstemp", side_effect=forbid_tempfile),
+                    patch.object(tempfile, "TemporaryFile", side_effect=forbid_tempfile),
+                    patch.object(tempfile, "TemporaryDirectory", side_effect=forbid_tempfile),
+                ):
+                    binary_v1 = b"\x00\xff\xfeelf-mesh-v1\x00"
+                    system._install_mesh_core(ctx, sudo, binary_v1)
+                    self.assertEqual(installed.read_bytes(), binary_v1)
+                    self.assertEqual(stat.S_IMODE(installed.stat().st_mode), 0o755)
+                    ops = log.read_text().splitlines()
+                    self.assertEqual(len(ops), 6, ops)
+                    self.assertEqual(ops[0], "install -d -o root -g root -m 0755 /usr/local/libexec/dotfiles")
+                    self.assertEqual(ops[1], "mktemp /usr/local/libexec/dotfiles/.easytier-core.tmp.XXXXXX")
+                    self.assertTrue(ops[2].startswith("tee /usr/local/libexec/dotfiles/.easytier-core.tmp."))
+                    stage = ops[2].split()[1]
+                    self.assertEqual(ops[3], f"chown 0:0 {stage}")
+                    self.assertEqual(ops[4], f"chmod 0755 {stage}")
+                    self.assertEqual(ops[5], f"mv -fT {stage} {system.MESH_CORE}")
+
+                    log.write_text("")
+                    manifest_v1 = "# Managed by dotfiles\n/usr/local/libexec/dotfiles/easytier-core\n"
+                    self.assertTrue(system._publish_manifest(ctx, sudo, str(manifest), manifest_v1))
+                    self.assertEqual(manifest.read_text(), manifest_v1)
+                    self.assertEqual(stat.S_IMODE(manifest.stat().st_mode), 0o644)
+                    m_ops = log.read_text().splitlines()
+                    self.assertEqual(len(m_ops), 6, m_ops)
+                    self.assertEqual(m_ops[0], f"install -d -o root -g root -m 0755 {manifest.parent}")
+                    self.assertEqual(m_ops[1], f"mktemp {manifest.parent}/.managed-system-files.tmp.XXXXXX")
+                    m_stage = m_ops[2].split()[1]
+                    self.assertEqual(m_ops[2], f"tee {m_stage}")
+                    self.assertEqual(m_ops[3], f"chown 0:0 {m_stage}")
+                    self.assertEqual(m_ops[4], f"chmod 0644 {m_stage}")
+                    self.assertEqual(m_ops[5], f"mv -fT {m_stage} {manifest}")
+
+                    core_ino = installed.stat().st_ino
+                    manifest_ino = manifest.stat().st_ino
+                    for label, stub_kwargs in (
+                        ("tee", {"fail_tee": True}),
+                        ("chown", {"fail_chown": True}),
+                        ("chmod", {"fail_chmod": True}),
+                        ("mv", {"fail_mv_n": 1}),
+                    ):
+                        with self.subTest(step=label):
+                            mv_counter = env.home / f"mv-{label}"
+                            mv_counter.write_text("0")
+                            extra = {"mv_count": mv_counter} if "fail_mv_n" in stub_kwargs else {}
+                            sudo = str(_write_sudo_stub(env.stubs, root, log=log, **stub_kwargs, **extra))
+                            log.write_text("")
+                            with self.assertRaises(OSError):
+                                system._install_mesh_core(ctx, sudo, b"bad-core")
+                            self.assertEqual(installed.read_bytes(), binary_v1)
+                            self.assertEqual(installed.stat().st_ino, core_ino)
+                            self.assertEqual(list(installed.parent.glob(".easytier-core.tmp.*")), [])
+                            self.assertIn("rm -f /usr/local/libexec/dotfiles/.easytier-core.tmp.", log.read_text())
+
+                            mv_counter.write_text("0")
+                            log.write_text("")
+                            self.assertFalse(system._publish_manifest(ctx, sudo, str(manifest), "bad-manifest\n"))
+                            self.assertEqual(manifest.read_text(), manifest_v1)
+                            self.assertEqual(manifest.stat().st_ino, manifest_ino)
+                            self.assertEqual(list(manifest.parent.glob(".managed-system-files.tmp.*")), [])
+                            self.assertIn(f"rm -f {manifest.parent}/.managed-system-files.tmp.", log.read_text())
+            finally:
+                ro_tmp.chmod(0o700)
+
+    def test_fetch_creates_private_state_dir_under_group_umask(self):
+        with ReconcileEnv() as env:
+            cfg = env.home / ".config/dotfiles/downloads.json"
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            cfg.write_text('{"platform": "linux-amd64", "selected": [], "resources": {}}\n', encoding="utf-8")
+            fetch_bin = ROOT / "app/runtime/dotfiles-fetch"
+            res = subprocess.run(
+                ["sh", "-c", f'umask 002 && "{sys.executable}" "{fetch_bin}" status'],
+                env=env.env(),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            for rel in (".local/state", ".local/state/dotfiles"):
+                mode = stat.S_IMODE((env.home / rel).stat().st_mode)
+                self.assertEqual(mode, 0o700, (rel, oct(mode)))
+            self.assertEqual(mesh.read_intent(env.home), "auto")

@@ -16,7 +16,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -517,7 +517,7 @@ fn write_runtime_state(paths: &VpnPaths, id: &str, update: impl FnOnce(&mut VpnR
     let Some(parent) = path.parent() else {
         return;
     };
-    if fs::create_dir_all(parent).is_err() {
+    if fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).is_err() {
         return;
     }
     let _state_lock = OpenOptions::new()
@@ -1140,7 +1140,10 @@ fn launch_chrome(
     parsed_portal: &ParsedUrl,
     headless: bool,
 ) -> Result<(Child, DevTools), VpnError> {
-    fs::create_dir_all(profile)
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(profile)
         .map_err(|e| VpnError::Message(format!("could not create {}: {e}", profile.display())))?;
     let _ = fs::set_permissions(profile, fs::Permissions::from_mode(0o700));
 
@@ -3339,7 +3342,10 @@ fn maybe_notify(summary: &str, body: &str) {
 fn acquire_supervisor_lock(paths: &VpnPaths, id: &str) -> Result<Option<File>, VpnError> {
     let path = paths.supervisor_lock_path(id);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
             .map_err(|e| VpnError::Message(format!("could not create lock dir: {e}")))?;
     }
     let fh = OpenOptions::new()
@@ -3366,7 +3372,10 @@ fn acquire_supervisor_lock(paths: &VpnPaths, id: &str) -> Result<Option<File>, V
 fn acquire_connect_lock(paths: &VpnPaths, id: &str) -> Result<File, VpnError> {
     let path = paths.connect_lock_path(id);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
             .map_err(|e| VpnError::Message(format!("could not create lock dir: {e}")))?;
     }
     let fh = OpenOptions::new()
@@ -6279,5 +6288,37 @@ function syncBtn() {
             "mosh-client",
             b"mosh-client\x00100.64.0.2\x0060001\x00"
         ));
+    }
+
+    #[test]
+    fn vpn_locks_create_private_state_ancestors() {
+        for (idx, acquire) in [
+            ("supervisor", true),
+            ("connect", false),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "dotfiles-vpn-lock-perms-{}-{idx}",
+                std::process::id(),
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            let paths = VpnPaths::under_root(&root);
+            if acquire {
+                let guard = acquire_supervisor_lock(&paths, "demo").unwrap();
+                assert!(guard.is_some());
+            } else {
+                let _guard = acquire_connect_lock(&paths, "demo").unwrap();
+            }
+            for dir in [
+                root.join(".local"),
+                root.join(".local/state"),
+                root.join(".local/state/dotfiles"),
+                root.join(".local/state/dotfiles/vpn"),
+            ] {
+                let mode = fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "{idx}: {} had mode {:o}", dir.display(), mode);
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }

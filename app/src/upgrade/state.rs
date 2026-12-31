@@ -129,7 +129,7 @@ fn safe(path: &Path) -> Result<()> {
 pub(crate) fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     safe(path)?;
     let parent = path.parent().context("missing parent directory")?;
-    fs::create_dir_all(parent)?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
     let temp = parent.join(format!(".upgrade-{}-{}.tmp", std::process::id(), now_ns()));
     let mut file = OpenOptions::new()
         .write(true)
@@ -394,6 +394,28 @@ fh.close()
         assert!(reacquired.is_some());
         drop(reacquired);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn atomic_creates_private_parent_directories() {
+        let base = std::env::temp_dir().join(format!(
+            "dotfiles-atomic-dir-{}-{}",
+            std::process::id(),
+            now_ns()
+        ));
+        let target = base.join(".local/state/dotfiles/upgrade-pending.json");
+        atomic(&target, b"{}\n").unwrap();
+        for dir in [
+            base.join(".local"),
+            base.join(".local/state"),
+            base.join(".local/state/dotfiles"),
+        ] {
+            let mode = fs::symlink_metadata(&dir).unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{} had mode {:o}", dir.display(), mode);
+        }
+        let file_mode = fs::symlink_metadata(&target).unwrap().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -7,6 +7,7 @@ import os
 import pwd
 import re
 import stat
+import subprocess
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -434,34 +435,50 @@ def _build_manifest_text(desired_paths: list[str], logind_sha: str | None, initr
     return "\n".join(lines) + "\n"
 
 
-def _install_mesh_core(ctx: ReconcileContext, sudo: str, content: bytes) -> None:
-    """Publish the validated snapshot without ever truncating the live binary."""
-    def checked(*args: str) -> str:
-        result = run_cmd([sudo, "-n", *args], env=ctx.env)
-        if result.returncode:
-            raise OSError(cmd_err(result) or f"{args[0]} failed")
-        return result.stdout.strip()
+def _write_root_file(ctx: ReconcileContext, sudo: str, target: str, content: bytes, mode: str) -> None:
+    """Atomically publish in-memory bytes to a root-owned path without local temp files."""
+    def checked(*args: str, stdin_bytes: bytes | None = None) -> str:
+        if stdin_bytes is None:
+            result = run_cmd([sudo, "-n", *args], env=ctx.env)
+            if result.returncode:
+                raise OSError(cmd_err(result) or f"{args[0]} failed")
+            return result.stdout.strip()
+        proc = subprocess.run(
+            [sudo, "-n", *args],
+            input=stdin_bytes,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=ctx.env,
+            check=False,
+        )
+        if proc.returncode:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise OSError(err or f"{args[0]} failed")
+        return ""
 
-    directory = str(Path(MESH_CORE).parent)
+    target_path = Path(target)
+    directory = str(target_path.parent)
+    name = target_path.name
     checked("install", "-d", "-o", "root", "-g", "root", "-m", "0755", directory)
-    stage = checked("mktemp", f"{directory}/.easytier-core.tmp.XXXXXX")
-    if not re.fullmatch(re.escape(directory) + r"/\.easytier-core\.tmp\.[a-zA-Z0-9_]+", stage):
-        raise OSError("invalid EasyTier staging path")
+    stage = checked("mktemp", f"{directory}/.{name}.tmp.XXXXXX")
+    if not re.fullmatch(re.escape(directory) + r"/\." + re.escape(name) + r"\.tmp\.[a-zA-Z0-9_]+", stage):
+        raise OSError(f"invalid staging path for {name}")
     try:
-        # Never ask root to reopen the mutable Fetch symlink after validation,
-        # and avoid /proc/<pid>/fd/<n> because uutils coreutils `install -T`
-        # rejects unlinked fd symlinks when overwriting an existing mktemp target.
-        with tempfile.TemporaryDirectory(prefix="dotfiles-mesh-stage-") as stage_dir:
-            os.chmod(stage_dir, 0o700)
-            source = os.path.join(stage_dir, "easytier-core")
-            fd = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as snapshot:
-                snapshot.write(content)
-            checked("install", "-o", "root", "-g", "root", "-m", "0755", "-T", source, stage)
-        checked("mv", "-fT", stage, MESH_CORE)
+        # Stream the validated in-memory bytes directly into the root-owned
+        # staging file over a kernel pipe: never asks root to reopen a mutable
+        # user pathname or an unlinked /proc/<pid>/fd symlink (broken on uutils).
+        checked("tee", stage, stdin_bytes=content)
+        checked("chown", "0:0", stage)
+        checked("chmod", mode, stage)
+        checked("mv", "-fT", stage, target)
     except BaseException:
         run_cmd([sudo, "-n", "rm", "-f", stage], env=ctx.env)
         raise
+
+
+def _install_mesh_core(ctx: ReconcileContext, sudo: str, content: bytes) -> None:
+    """Publish the validated snapshot without ever truncating the live binary."""
+    _write_root_file(ctx, sudo, MESH_CORE, content, "0755")
 
 
 def _managed_file(path: Path, mode: int, test_root_prefix: str) -> bool:
@@ -474,27 +491,11 @@ def _managed_file(path: Path, mode: int, test_root_prefix: str) -> bool:
 
 
 def _publish_manifest(ctx: ReconcileContext, sudo: str, manifest_path: str, content: str) -> bool:
-    manifest_dir = str(Path(manifest_path).parent)
-    fd, tmp_local = tempfile.mkstemp(prefix="dotfiles-manifest-")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-        if run_cmd([sudo, "-n", "install", "-d", "-o", "root", "-g", "root", "-m", "0755", manifest_dir], env=ctx.env).returncode != 0:
-            return False
-        r_tmp = run_cmd([sudo, "-n", "mktemp", f"{manifest_dir}/.managed-system-files.tmp.XXXXXX"], env=ctx.env)
-        if r_tmp.returncode != 0 or not r_tmp.stdout.strip():
-            return False
-        stage = r_tmp.stdout.strip()
-        if (
-            run_cmd([sudo, "-n", "install", "-o", "root", "-g", "root", "-m", "0644", tmp_local, stage], env=ctx.env).returncode == 0
-            and run_cmd([sudo, "-n", "mv", "-fT", stage, manifest_path], env=ctx.env).returncode == 0
-        ):
-            return True
-        run_cmd([sudo, "-n", "rm", "-f", stage], env=ctx.env)
+        _write_root_file(ctx, sudo, manifest_path, content.encode("utf-8"), "0644")
+    except OSError:
         return False
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_local)
+    return True
 
 
 def reconcile_system(ctx: ReconcileContext) -> DomainOutcome:

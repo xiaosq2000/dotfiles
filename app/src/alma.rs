@@ -13,7 +13,7 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -296,7 +296,11 @@ fn ensure_private_dir(path: &Path, base: &Path) -> Result<()> {
             bail!("refusing non-directory at {}", path.display());
         }
     } else {
-        fs::create_dir_all(path).with_context(|| format!("create {}", path.display()))?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .with_context(|| format!("create {}", path.display()))?;
     }
     verify_no_symlink_ancestry(path, base)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))

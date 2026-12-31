@@ -146,7 +146,7 @@ pub fn save(home: &Path, ov: &JailOverrides) -> Result<()> {
     validate(ov)?;
     let path = default_overrides_path(home);
     let dir = path.parent().unwrap();
-    fs::create_dir_all(dir.parent().unwrap())?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.parent().unwrap())?;
     check_parent(&path)?;
     if lstat(dir)?.is_none() {
         fs::DirBuilder::new().mode(0o700).create(dir)?;
