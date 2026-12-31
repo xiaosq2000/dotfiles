@@ -90,6 +90,10 @@ pub struct CardAction {
 /// particular, a device name can occur on either side of a key/value pair.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Presentation {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub heading: String,
     pub subtitle: String,
     pub rows: Vec<CardRow>,
 }
@@ -97,10 +101,8 @@ pub struct Presentation {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ControlCard {
     pub id: String,
-    pub title: String,
     pub state: State,
     pub state_label: String,
-    pub heading: String,
     #[serde(flatten)]
     pub content: Presentation,
     pub masked: Option<Presentation>,
@@ -113,6 +115,16 @@ pub struct ControlCard {
     pub actions: Vec<CardAction>,
 }
 impl ControlCard {
+    pub fn title(&self, mask: bool) -> &str {
+        let title = &self.presentation(mask).title;
+        if title.is_empty() { &self.content.title } else { title }
+    }
+
+    pub fn heading(&self, mask: bool) -> &str {
+        let heading = &self.presentation(mask).heading;
+        if heading.is_empty() { &self.content.heading } else { heading }
+    }
+
     pub fn presentation(&self, mask: bool) -> &Presentation {
         if mask && let Some(masked) = &self.masked {
             masked

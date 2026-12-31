@@ -3,6 +3,7 @@ mod actions;
 use super::{app::{App, Toast}, cards::*, topology::TopologyContribution};
 use crate::{
     host,
+    vpn::VpnEntry,
     network::{
         CAMPUS_WARN_RTT_MS, MESH_RELAY_KEY, RouteClass, PeerStatus, ProbeUpdate, WAN_WARN_RTT_MS, format_ms,
         mask_client_device_name, tunnel_is_running_or_retrying,
@@ -11,7 +12,7 @@ use crate::{
 };
 pub use actions::{dispatch, dispatch_provider};
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
+use std::{borrow::Cow, time::Instant};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -38,11 +39,11 @@ impl Control {
         };
         ControlCard {
             id: format!("{self:?}").to_ascii_lowercase(),
-            title: title.into(),
             state,
             state_label: label.into(),
-            heading: String::new(),
             content: Presentation {
+                title: title.into(),
+                heading: title.into(),
                 subtitle,
                 rows: vec![],
             },
@@ -74,9 +75,20 @@ pub fn hardware(h: &host::HostReport) -> Vec<ControlCard> {
         .collect()
 }
 
-pub(super) const VPN_TITLE: &str = "Campus SSL VPN";
+const VPN_TITLE: &str = "Institutional VPN";
+const MESH_TITLE: &str = "Private Mesh";
+const WG_MASKED_TITLE: &str = "Legacy Mesh";
+const TUNNEL_TITLE: &str = "Reverse Tunnel";
 
-fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
+fn vpn_card_id(local_entries: &[VpnEntry], id: &str) -> String {
+    if matches!(local_entries, [entry] if entry.id == id) {
+        "vpn".into()
+    } else {
+        format!("vpn:{id}")
+    }
+}
+
+fn connection(app: &App, kind: Control, idx: usize, mask: bool) -> ControlCard {
     let net = &app.snapshot.network;
     let machine = if net.machine.is_empty() {
         app.snapshot
@@ -92,20 +104,22 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
     let (state, label, title, subtitle) = match kind {
         Control::Vpn => {
             let v = net.vpn.as_ref().expect("vpn present");
-            let first = v.entries.first();
-            let title_name = first
-                .map(|e| e.name.as_str())
-                .filter(|s| !mask && !s.is_empty())
-                .unwrap_or(VPN_TITLE)
-                .to_string();
-            let st = first.map(|e| e.state.as_str()).unwrap_or("off");
-            let tr = first.and_then(|e| e.transport.as_deref());
-            let rtt = first.and_then(|e| e.rtt_ms);
+            let entry = &v.entries[idx];
+            let title_name = if mask && v.entries.len() > 1 {
+                format!("{VPN_TITLE} {}", idx + 1)
+            } else if mask || entry.name.trim().is_empty() {
+                VPN_TITLE.into()
+            } else {
+                entry.name.trim().into()
+            };
+            let st = entry.state.as_str();
+            let tr = entry.transport.as_deref();
+            let rtt = entry.rtt_ms;
             let (state, lbl, sub) = if !v.openconnect_plugin {
                 (
                     State::Warn,
                     "missing".to_string(),
-                    "ssl vpn · plugin unavailable".to_string(),
+                    "openconnect · plugin unavailable".to_string(),
                 )
             } else {
                 match st {
@@ -115,9 +129,9 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                             .map(|ms| format!("{ms}ms"))
                             .unwrap_or_else(|| "on".to_string());
                         let sub_txt = if degraded {
-                            "ssl vpn · connected · tls".to_string()
+                            "openconnect · connected · tls".to_string()
                         } else {
-                            "ssl vpn · connected".to_string()
+                            "openconnect · connected".to_string()
                         };
                         (
                             if degraded { State::Warn } else { State::On },
@@ -128,12 +142,12 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                     "standby" => (
                         State::Info,
                         "standby".to_string(),
-                        "ssl vpn · on campus lan".to_string(),
+                        "openconnect · on campus lan".to_string(),
                     ),
                     "connecting" | "needs-auth" | "stalled" => {
-                        (State::Warn, st.to_string(), "ssl vpn".to_string())
+                        (State::Warn, st.to_string(), "openconnect".to_string())
                     }
-                    _ => (State::Muted, String::new(), "ssl vpn".to_string()),
+                    _ => (State::Muted, String::new(), "openconnect".to_string()),
                 }
             };
             (state, lbl, title_name, sub)
@@ -147,11 +161,20 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
             } else {
                 State::Muted
             };
+            let name = app.snapshot.data.as_ref()
+                .map(|d| d.network.mesh.name.trim())
+                .filter(|s| !mask && !s.is_empty())
+                .unwrap_or(MESH_TITLE);
+            let subtitle = if m.active() {
+                format!("easytier · mesh0 · {} peers", m.peers.len())
+            } else {
+                format!("easytier · {}", if m.state.is_empty() { "off" } else { &m.state })
+            };
             (
                 state,
                 m.state.clone(),
-                "EasyTier Mesh".into(),
-                format!("mesh0 · {} peers", m.peers.len()),
+                name.into(),
+                subtitle,
             )
         }
         Control::Wg => {
@@ -183,7 +206,8 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                 ),
                 _ => (State::Muted, String::new(), "wireguard".to_string()),
             };
-            (state, lbl, net.wg_name().to_string(), sub)
+            let title = if mask { WG_MASKED_TITLE } else { net.wg_name() };
+            (state, lbl, title.into(), sub)
         }
         Control::Tunnel => {
             let t = net.tunnel.as_ref().expect("tunnel present");
@@ -208,11 +232,11 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                 .collect::<Vec<_>>()
                 .join(" · ");
             let sub = if targets.is_empty() {
-                "reverse tunnel".to_string()
+                "ssh · reverse".to_string()
             } else {
-                format!("reverse · {targets}")
+                format!("ssh · {targets}")
             };
-            (state, lbl.to_string(), "SSH Tunnel".to_string(), sub)
+            (state, lbl.to_string(), TUNNEL_TITLE.into(), sub)
         }
         Control::Alma => {
             let a = net.alma.as_ref().expect("alma present");
@@ -227,7 +251,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                 .enumerate()
                 .find(|(_, c)| c.connected)
                 .map(|(i, c)| mask_client_device_name(&c.name, i, mask));
-            let badge = |pr: &crate::alma::AlmaProviderSummary| host_label_for(app, &pr.machine, mask).to_owned();
+            let badge = |pr: &crate::alma::AlmaProviderSummary| host_label_for(app, &pr.machine, mask).into_owned();
             let active = a
                 .providers
                 .iter()
@@ -249,7 +273,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                     rtt.map(format_ms).unwrap_or_else(|| "on".to_string()),
                     match live_first {
                         Some(name) => format!("{host_tag} · {name}"),
-                        None => format!("{host_tag} · herdr bridge"),
+                        None => format!("{host_tag} · herdr"),
                     },
                 ),
                 "standby" if remote_on || live_first.is_some() => {
@@ -261,7 +285,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                     let badge = if remote_active_hosts.is_empty() {
                         rtt.map(format_ms).unwrap_or_else(|| "on".to_string())
                     } else {
-                        format!("{remote_tag}:on")
+                        "remote:on".to_string()
                     };
                     (
                         State::On,
@@ -278,30 +302,30 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                     if !a.clients.is_empty() {
                         format!("{host_tag} · {} paired (idle)", a.clients.len())
                     } else {
-                        format!("{host_tag} · herdr bridge")
+                        format!("{host_tag} · herdr")
                     },
                 ),
                 "unpaired" => (
                     State::Warn,
                     "unpaired".to_string(),
-                    "run `dotfiles net alma pair`".to_string(),
+                    "unpaired".to_string(),
                 ),
                 "starting" => (
                     State::Warn,
                     "starting".to_string(),
-                    "herdr bridge · starting".to_string(),
+                    "starting".to_string(),
                 ),
                 "degraded" => (
                     State::Warn,
                     "degraded".to_string(),
-                    "herdr bridge · check unit".to_string(),
+                    "degraded · check unit".to_string(),
                 ),
                 "uninstalled" if !remote_active_hosts.is_empty() => {
                     let remote_tag = remote_active_hosts.join("+");
                     if remote_on || live_first.is_some() {
                         (
                             State::On,
-                            format!("{remote_tag}:on"),
+                            "remote:on".to_string(),
                             match live_first {
                                 Some(name) => format!("local unsynced · {remote_tag} · {name}"),
                                 None => format!("local unsynced · {remote_tag} active"),
@@ -310,7 +334,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                     } else {
                         (
                             State::Info,
-                            format!("{remote_tag}:idle"),
+                            "remote:idle".to_string(),
                             format!("local unsynced · {remote_tag} standby"),
                         )
                     }
@@ -318,14 +342,14 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                 "uninstalled" => (
                     State::Muted,
                     "not synced".to_string(),
-                    "herdr bridge · run fetch sync".to_string(),
+                    "not synced".to_string(),
                 ),
                 _ if !remote_active_hosts.is_empty() => {
                     let remote_tag = remote_active_hosts.join("+");
                     if remote_on || live_first.is_some() {
                         (
                             State::On,
-                            format!("{remote_tag}:on"),
+                            "remote:on".to_string(),
                             match live_first {
                                 Some(name) => format!("local off · {remote_tag} · {name}"),
                                 None => format!("local off · {remote_tag} active"),
@@ -334,97 +358,92 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                     } else {
                         (
                             State::Info,
-                            format!("{remote_tag}:idle"),
+                            "remote:idle".to_string(),
                             format!("local off · {remote_tag} standby"),
                         )
                     }
                 }
-                _ => (State::Muted, String::new(), format!("{} · stopped", a.role)),
+                _ => (State::Muted, String::new(), "stopped".into()),
             };
-            (state, lbl, crate::alma::ALMA_DISPLAY_NAME.to_string(), sub)
+            (state, lbl, crate::alma::ALMA_DISPLAY_NAME.to_string(), format!("alma · {sub}"))
         }
     };
     let mut card = kind.card(state, &label, &title, subtitle);
     let lines = &mut card.content.rows;
-    card.heading = match kind {
+    match kind {
         Control::Vpn => {
-            let mut vpn_title = VPN_TITLE.to_string();
-            if let Some(vs) = &net.vpn {
-                if vs.entries.len() == 1 {
-                    vpn_title = title;
-                }
-                lines.push(CardRow::Dim(
-                    "On-demand institutional SSL VPN for campus-only services (Space to toggle)."
-                        .into(),
-                ));
-                lines.push(CardRow::kv(
-                    "Template",
-                    if vs.template_present {
-                        "~/.config/systemd/user/vpn@.service"
-                    } else {
-                        "missing (run `dotfiles sync`)"
-                    },
-                ));
-                lines.push(CardRow::kv(
-                    "NM Plugin",
-                    if vs.openconnect_plugin {
-                        "network-manager-openconnect (present)"
-                    } else {
-                        "missing (run `dotfiles sync`)"
-                    },
-                ));
-                lines.push(CardRow::kv(
-                    "Browser",
+            let vs = net.vpn.as_ref().expect("vpn present");
+            let e = &vs.entries[idx];
+            lines.push(CardRow::Dim(
+                "On-demand institutional SSL VPN for campus-only services (Space to toggle)."
+                    .into(),
+            ));
+            lines.push(CardRow::kv(
+                "Template",
+                if vs.template_present {
+                    "~/.config/systemd/user/vpn@.service"
+                } else {
+                    "missing (run `dotfiles sync`)"
+                },
+            ));
+            lines.push(CardRow::kv(
+                "NM Plugin",
+                if vs.openconnect_plugin {
+                    "network-manager-openconnect (present)"
+                } else {
+                    "missing (run `dotfiles sync`)"
+                },
+            ));
+            lines.push(CardRow::kv(
+                "Browser",
+                if mask {
+                    if vs.browser.is_some() { "present" } else { "missing" }
+                } else {
                     vs.browser
                         .as_deref()
-                        .unwrap_or("missing (install Google Chrome)"),
-                ));
-                lines.push(CardRow::Text(String::new()));
-                lines.push(CardRow::section("Configured Profiles"));
-                for e in &vs.entries {
-                    let mut detail =
-                        format!("{} · {} · unit {}", e.state, e.provider, e.service_state);
-                    if let Some(addr) = &e.address {
-                        detail.push_str(&format!(" · {}", private(addr, mask)));
-                    }
-                    if let Some(tr) = &e.transport {
-                        detail.push_str(&format!(" · {tr}"));
-                    }
-                    if let Some(ms) = e.rtt_ms {
-                        detail.push_str(&format!(" · {ms}ms"));
-                    }
-                    let profile = if mask {
-                        e.id.clone()
-                    } else {
-                        format!("{} ({})", e.id, e.name)
-                    };
-                    lines.push(CardRow::kv(&profile, &detail));
-                    lines.push(CardRow::kv("  Portal", &private(&e.portal, mask)));
-                    if let Some(note) = &e.detail {
-                        lines.push(CardRow::Warn(if mask {
-                            "details hidden".into()
-                        } else {
-                            note.clone()
-                        }));
-                    }
-                }
-                let vpn_paused = vs
-                    .entries
-                    .first()
-                    .filter(|e| e.state != "on")
-                    .map(|e| format!("VPN {} — press Space to connect", e.state));
-                card.latency_key = Some("vpn".into());
-                card.latency_title = Some("Campus DNS RTT".into());
-                card.latency_paused_msg = vpn_paused;
-                card.latency_warn_ms = Some(CAMPUS_WARN_RTT_MS);
-                card.rtt_ms = vs
-                    .entries
-                    .first()
-                    .and_then(|e| e.rtt_ms)
-                    .map(|ms| ms as f64);
+                        .unwrap_or("missing (install Google Chrome)")
+                },
+            ));
+            lines.push(CardRow::Text(String::new()));
+            lines.push(CardRow::section("Configured Profile"));
+            let mut detail =
+                format!("{} · {} · unit {}", e.state, e.provider, e.service_state);
+            if let Some(addr) = &e.address {
+                detail.push_str(&format!(" · {}", private(addr, mask)));
+            }
+            if let Some(tr) = &e.transport {
+                detail.push_str(&format!(" · {tr}"));
+            }
+            if let Some(ms) = e.rtt_ms {
+                detail.push_str(&format!(" · {ms}ms"));
+            }
+            let profile = if mask {
+                "profile".into()
+            } else {
+                format!("{} ({})", e.id, e.name)
+            };
+            lines.push(CardRow::kv(&profile, &detail));
+            lines.push(CardRow::kv("  Portal", &private(&e.portal, mask)));
+            if let Some(note) = &e.detail {
+                lines.push(CardRow::Warn(if mask {
+                    "details hidden".into()
+                } else {
+                    note.clone()
+                }));
+            }
+            card.id = vpn_card_id(&vs.entries, &e.id);
+            card.latency_key = Some(format!("@vpn:{}", e.id));
+            card.latency_title = Some("Campus DNS RTT".into());
+            card.latency_paused_msg = match e.state.as_str() {
+                "on" => None,
+                "off" | "needs-auth" => Some(format!("VPN {} — press Space to connect", e.state)),
+                st => Some(format!("VPN {st}")),
+            };
+            card.latency_warn_ms = Some(CAMPUS_WARN_RTT_MS);
+            card.rtt_ms = e.rtt_ms.map(|ms| ms as f64);
+            if vs.entries.len() == 1 {
                 card.interface = Some(("vpn".into(), "Tunnel Interface".into()));
             }
-            vpn_title
         }
         Control::Mesh => {
             let m = net.mesh.as_ref().expect("mesh present");
@@ -480,7 +499,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
             if !m.relays.is_empty() {
                 lines.push(CardRow::section("Relays"));
                 for relay in &m.relays {
-                    lines.push(CardRow::kv(&private(&relay.name, mask), &rtt(relay.rtt_ms)));
+                    lines.push(CardRow::kv(&host_label_for(app, &relay.name, mask), &rtt(relay.rtt_ms)));
                 }
             }
             if !m.peers.is_empty() {
@@ -506,7 +525,6 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
             card.latency_warn_ms = Some(CAMPUS_WARN_RTT_MS);
             card.latency_paused_msg = (!m.active()).then(|| "Mesh inactive".into());
             card.rtt_ms = crate::network::mesh_rtt_ms(m);
-            "EasyTier Mesh".into()
         }
         Control::Wg => {
             if let Some(wg) = &net.wg {
@@ -559,7 +577,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                     }));
                 }
                 let paused = (!wg.active)
-                    .then(|| format!("{} inactive — press Space to enable", net.wg_name()));
+                    .then(|| "WireGuard inactive — press Space to enable".into());
                 card.rtt_ms = wg.rtt_ms.map(|ms| ms as f64);
                 card.latency_key = Some("wg-hub".into());
                 card.latency_title = Some("WireGuard Hub RTT".into());
@@ -567,7 +585,6 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                 card.latency_warn_ms = Some(CAMPUS_WARN_RTT_MS);
                 card.interface = Some(("wg".into(), "WireGuard Interface".into()));
             }
-            net.wg_name().to_string()
         }
         Control::Tunnel => {
             if let Some(ts) = &net.tunnel {
@@ -592,7 +609,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                 for e in &ts.entries {
                     let target = host_label_for(app, &e.target, mask);
                     lines.push(CardRow::kv(
-                        target,
+                        &target,
                         &format!(
                             "{} ({}) · Host tunnel-{} · boot {}",
                             tunnel_state_label(&e.service_state),
@@ -603,7 +620,6 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                     ));
                 }
             }
-            "Reverse SSH Tunnel".to_string()
         }
         Control::Alma => {
             if let Some(a) = &net.alma {
@@ -688,7 +704,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                 lines.push(CardRow::section("Service Providers (Fleet)"));
                 if a.providers.is_empty() {
                     lines.push(CardRow::kv(
-                        host_label_for(app, machine, mask),
+                        &host_label_for(app, machine, mask),
                         &format!("{} · {} · local", a.role, a.state),
                     ));
                 } else {
@@ -731,11 +747,11 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                         };
                         let mut meta = vec![st_lbl.to_string(), dev.platform.clone()];
                         if let Some(tr) = &dev.transport {
-                            meta.push(format!("via {tr}"));
+                            meta.push(format!("via {}", private(tr, mask)));
                         }
                         if let Some(h) = &dev.host {
                             let h = if mask && !a.providers.iter().any(|pr| pr.machine == *h) {
-                                "***"
+                                "***".into()
                             } else {
                                 host_label_for(app, h, mask)
                             };
@@ -748,7 +764,7 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                 let paused_note = if !a.binary_present {
                     Some("alma-server not synced — run `dotfiles fetch sync`".to_string())
                 } else if !a.active {
-                    Some("Alma Relay stopped — press Space to start".to_string())
+                    Some(format!("{} stopped — press Space to start", crate::alma::ALMA_DISPLAY_NAME))
                 } else if a.relay_url.is_none() {
                     Some(
                         "No relay URL set — press e to configure Cloudflare Workers URL"
@@ -763,18 +779,56 @@ fn connection(app: &App, kind: Control, mask: bool) -> ControlCard {
                 card.latency_warn_ms = Some(WAN_WARN_RTT_MS);
                 card.rtt_ms = a.rtt_ms;
             }
-            "Alma Mobile Relay".to_string()
         }
     };
     card
 }
 
-pub fn route_card(peer: &PeerStatus) -> Option<&'static str> {
+fn local_vpns(app: &App) -> &[VpnEntry] {
+    app.snapshot.network.vpn.as_ref().map_or(&[], |v| &v.entries)
+}
+
+// Prefer the declared campus endpoint. A route class alone cannot distinguish
+// two active profiles, so never infer ownership from their ordering.
+fn peer_vpn<'a>(app: &'a App, peer: &PeerStatus) -> Option<&'a VpnEntry> {
+    let entries = local_vpns(app);
+    if let [entry] = entries {
+        return Some(entry);
+    }
+    let matches: Vec<_> = entries.iter().filter(|e| {
+        app.snapshot.data.as_ref().and_then(|d| d.vpns.get(&e.id))
+            .is_some_and(|v| v.campus_ssh_host == peer.name)
+    }).collect();
+    if let [entry] = matches.as_slice() {
+        return Some(entry);
+    }
+    if !matches.is_empty() {
+        let mut active = matches.into_iter().filter(|e| e.state == "on");
+        let entry = active.next()?;
+        return active.next().is_none().then_some(entry);
+    }
+    let mut active = entries.iter().filter(|e| e.state == "on");
+    let entry = active.next()?;
+    active.next().is_none().then_some(entry)
+}
+
+pub(super) fn peer_route(app: &App, peer: &PeerStatus, mask: bool) -> String {
     match peer.route_class {
-        RouteClass::Mesh | RouteClass::MeshDirect | RouteClass::MeshRelay => Some("mesh"),
-        RouteClass::Wg => Some("wg"),
-        RouteClass::CampusVpn => Some("vpn"),
-        RouteClass::SshTunnel => Some("tunnel"),
+        RouteClass::Wg if mask => "wireguard".into(),
+        RouteClass::CampusVpn if mask => "vpn".into(),
+        RouteClass::CampusVpn => peer_vpn(app, peer)
+            .filter(|e| !e.id.is_empty())
+            .map_or_else(|| "vpn".into(), |e| format!("{} vpn", e.id.to_lowercase())),
+        route => crate::network::semantic_route_label(&app.snapshot.network, route),
+    }
+}
+
+pub fn route_card(app: &App, peer: &PeerStatus) -> Option<String> {
+    match peer.route_class {
+        RouteClass::Mesh | RouteClass::MeshDirect | RouteClass::MeshRelay => Some("mesh".into()),
+        RouteClass::Wg => Some("wg".into()),
+        RouteClass::CampusVpn => peer_vpn(app, peer).map(|e| vpn_card_id(local_vpns(app), &e.id)),
+        RouteClass::SshTunnel => Some("tunnel".into()),
         _ => None,
     }
 }
@@ -819,40 +873,70 @@ pub(super) fn mesh_fleet(app: &App, hosts: &[crate::model::ResolvedTarget]) -> b
             && hosts.iter().any(|s| s.mesh()))
 }
 
-fn private_host(snapshot: &crate::model::FullSnapshot, name: &str) -> Option<&'static str> {
-    if name.parse::<std::net::IpAddr>().is_ok() || name.contains(['@', ':', '/', '[', ']']) {
-        return Some("***");
+fn sensitive_address(name: &str) -> bool {
+    name.parse::<std::net::IpAddr>().is_ok() || name.contains(['@', ':', '/', '[', ']'])
+}
+
+fn numbered(label: &'static str, idx: usize, count: usize) -> Cow<'static, str> {
+    if count == 1 {
+        label.into()
+    } else {
+        format!("{label} {}", idx + 1).into()
     }
-    if snapshot.network.mesh.as_ref().is_some_and(|m| {
-        m.relays.iter().any(|r| !r.name.is_empty() && r.name.eq_ignore_ascii_case(name))
-    }) {
-        return Some("Edge Relay");
+}
+
+fn private_host<'a>(snapshot: &crate::model::FullSnapshot, name: &'a str) -> Cow<'a, str> {
+    if sensitive_address(name) {
+        return "***".into();
     }
-    let data = snapshot.data.as_ref()?;
-    let relay = data.network.mesh.relays.iter().any(|id| id.eq_ignore_ascii_case(name));
-    let public = data.hosts.iter().any(|(id, spec)| {
-        id.eq_ignore_ascii_case(name) && spec.trust.unwrap_or_default() == crate::model::Trust::Public
-    });
-    (relay || public).then_some("Edge Relay")
+    let data = snapshot.data.as_ref();
+    let mut relays = Vec::new();
+    let configured = data.into_iter().flat_map(|d| &d.network.mesh.relays);
+    let mut live: Vec<_> = snapshot.network.mesh.iter()
+        .flat_map(|m| m.relays.iter().map(|r| &r.name))
+        .collect();
+    live.sort_by_key(|id| id.to_ascii_lowercase());
+    for id in configured.chain(live) {
+        if !id.trim().is_empty() && !sensitive_address(id)
+            && !relays.iter().any(|r: &&str| r.eq_ignore_ascii_case(id))
+        {
+            relays.push(id.as_str());
+        }
+    }
+    if let Some(idx) = relays.iter().position(|r| r.eq_ignore_ascii_case(name)) {
+        return numbered("Edge Relay", idx, relays.len());
+    }
+    if let Some(data) = data {
+        let mut public: Vec<_> = data.hosts.iter()
+            .filter(|(id, spec)| spec.trust.unwrap_or_default() == crate::model::Trust::Public
+                && !relays.iter().any(|r| r.eq_ignore_ascii_case(id)))
+            .map(|(id, _)| id)
+            .collect();
+        public.sort_by_key(|id| (data.network.order_index(id), *id));
+        if let Some(idx) = public.iter().position(|id| id.eq_ignore_ascii_case(name)) {
+            return numbered("Cloud VPS", idx, public.len());
+        }
+    }
+    name.into()
 }
 
 pub fn mask_host(app: &App, name: &str) -> bool {
-    app.mask_ips && private_host(&app.snapshot, name).is_some()
+    app.mask_ips && private_host(&app.snapshot, name) != name
 }
 
-pub fn host_label<'a>(app: &App, name: &'a str) -> &'a str {
+pub fn host_label<'a>(app: &App, name: &'a str) -> Cow<'a, str> {
     host_label_for(app, name, app.mask_ips)
 }
 
-pub fn host_label_for<'a>(app: &App, name: &'a str, mask: bool) -> &'a str {
-    if mask { private_host(&app.snapshot, name).unwrap_or(name) } else { name }
+pub fn host_label_for<'a>(app: &App, name: &'a str, mask: bool) -> Cow<'a, str> {
+    if mask { private_host(&app.snapshot, name) } else { name.into() }
 }
 
-pub(super) fn vpn_disconnect_toasts(display: &str) -> [Toast; 3] {
+pub(super) fn vpn_disconnect_toasts(display: &str, masked: &str) -> [Toast; 3] {
     [
-        Toast::private(format!("Disconnecting {display}..."), "Disconnecting campus VPN...".into()),
-        Toast::private(format!("{display}: OFF"), "Campus VPN: OFF".into()),
-        Toast::private(format!("Failed to disconnect {display}"), "Failed to disconnect campus VPN".into()),
+        Toast::private(format!("Disconnecting {display}..."), format!("Disconnecting {masked}...")),
+        Toast::private(format!("{display}: OFF"), format!("{masked}: OFF")),
+        Toast::private(format!("Failed to disconnect {display}"), format!("Failed to disconnect {masked}")),
     ]
 }
 
@@ -979,7 +1063,7 @@ pub(super) fn topology(app: &App) -> Vec<TopologyContribution> {
                         "stalled" | "needs-auth" => EdgeState::Warn,
                         _ => EdgeState::Off,
                     });
-                link(client, &vpn.campus_ssh_host, "vpn", &format!("{id} vpn"), state);
+                link(client, &vpn.campus_ssh_host, &vpn_card_id(local_vpns(app), id), &format!("{id} vpn"), state);
             }
         }
         for (name, targets) in &data.network.tunnels {
@@ -1069,21 +1153,28 @@ pub(super) fn topology(app: &App) -> Vec<TopologyContribution> {
 }
 pub fn connections(app: &App) -> Vec<ControlCard> {
     let n = &app.snapshot.network;
-    [
-        (n.vpn.is_some(), Control::Vpn),
+    let mut cards = Vec::new();
+    let mut add = |kind, idx| {
+        let mut card = connection(app, kind, idx, false);
+        card.masked = Some(connection(app, kind, idx, true).content);
+        cards.push(card);
+    };
+    if let Some(vs) = &n.vpn {
+        for (idx, _) in vs.entries.iter().enumerate() {
+            add(Control::Vpn, idx);
+        }
+    }
+    for (present, kind) in [
         (n.mesh.is_some(), Control::Mesh),
         (n.wg.is_some(), Control::Wg),
         (n.tunnel.is_some(), Control::Tunnel),
         (n.alma.is_some(), Control::Alma),
-    ]
-    .into_iter()
-    .filter(|(present, _)| *present)
-    .map(|(_, kind)| {
-        let mut card = connection(app, kind, false);
-        card.masked = Some(connection(app, kind, true).content);
-        card
-    })
-    .collect()
+    ] {
+        if present {
+            add(kind, 0);
+        }
+    }
+    cards
 }
 
 impl App {
@@ -1132,24 +1223,15 @@ impl App {
                 peer.mosh_pids = pids.clone();
             }
         }
-        if let Some(vs) = &mut net.vpn
-            && let Some(e) = vs.entries.first_mut()
-            && let Some(st) = upd.vpn_state
-        {
-            e.state = st;
-            e.transport = upd.vpn_transport;
-            e.detail = upd.vpn_detail;
-            e.address = upd.vpn_address;
-            if let Some(svc) = upd.vpn_service_state {
-                e.service_state = svc;
+        if let Some(vpn) = upd.vpn {
+            for entry in &vpn.entries {
+                if entry.rtt_ms.is_some() || entry.state == "stalled" {
+                    let rtt = entry.rtt_ms.filter(|_| entry.state != "stalled");
+                    self.latency_history.entry(format!("@vpn:{}", entry.id))
+                        .or_default().push(rtt.map(|ms| ms as f64));
+                }
             }
-            e.rtt_ms = upd.vpn_rtt_ms;
-            if let Some(ms) = upd.vpn_rtt_ms {
-                self.latency_history
-                    .entry("vpn".to_string())
-                    .or_default()
-                    .push(Some(ms as f64));
-            }
+            net.vpn = Some(vpn);
         }
         if let Some(mut live_alma) = upd.alma {
             if live_alma.rtt_ms.is_none()

@@ -148,9 +148,9 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 }
                 let label = adapters::host_label(app, name);
                 let title = if is_virtual {
-                    Span::styled(label.to_owned(), p.fg)
+                    Span::styled(label.into_owned(), p.fg)
                 } else {
-                    layout.title(label)
+                    layout.title(&label)
                 };
                 let icon = if is_cur { "◉" } else { " " };
                 items.push(layout.single_line_row(idx, (icon, p.ok), title, Line::from(status)));
@@ -271,7 +271,11 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         adapters::machine_tags(s, &mut meta);
         let vpns = data.map(|d| d.vpns_for(&name)).unwrap_or_default();
         if !vpns.is_empty() {
-            meta.push(format!("vpn:{}", vpns.join(",")));
+            meta.push(if app.mask_ips {
+                format!("vpn×{}", vpns.len())
+            } else {
+                format!("vpn:{}", vpns.join(","))
+            });
         }
         if !tunnels.is_empty() {
             meta.push(format!("tunnel:{}", labels(tunnels, ",")));
@@ -367,7 +371,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
         other => {
             let mut lines: Vec<Line<'static>> = Vec::new();
             if let Some(ref s) = spec {
-                lines.push(kv("Target", adapters::host_label(app, &name), p));
+                lines.push(kv("Target", &adapters::host_label(app, &name), p));
                 lines.push(kv(
                     "Kind",
                     if s.is_profile {

@@ -328,7 +328,7 @@ impl ListLayout {
         self.two_line_card(
             index,
             (icon, color),
-            &card.title,
+            card.title(app.mask_ips),
             Span::styled(card.state_label.clone(), color),
             (&card.presentation(app.mask_ips).subtitle, self.p.fg),
         )

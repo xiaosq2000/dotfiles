@@ -5,7 +5,7 @@
 {{-   end -}}
 {{-   $net := get . "network" | default dict -}}
 {{-   if omit $net "order" "mesh" "tunnels" "herdr" -}}{{ fail "unsupported field in [network]" }}{{- end -}}
-{{-   range $key, $allowed := dict "mesh" (list "relays" "proxies") "herdr" (list "required") -}}
+{{-   range $key, $allowed := dict "mesh" (list "name" "relays" "proxies") "herdr" (list "required") -}}
 {{-     if hasKey $net $key -}}
 {{-       $table := get $net $key -}}
 {{-       if not (kindIs "map" $table) -}}{{ fail (printf "network.%s must be a table" $key) }}{{- end -}}
@@ -15,6 +15,10 @@
 {{-     end -}}
 {{-   end -}}
 {{-   $mesh := get $net "mesh" | default dict -}}
+{{-   if hasKey $mesh "name" -}}
+{{-     $name := get $mesh "name" -}}
+{{-     if not (and (kindIs "string" $name) (trim $name)) -}}{{ fail "network.mesh.name must be a non-empty string" }}{{- end -}}
+{{-   end -}}
 {{-   $herdr := get $net "herdr" | default dict -}}
 {{-   $lists := dict "network.order" (dig "order" list $net) "network.mesh.relays" (dig "relays" list $mesh) -}}
 {{-   $symbol := `^[A-Za-z0-9_][A-Za-z0-9_-]*$` -}}

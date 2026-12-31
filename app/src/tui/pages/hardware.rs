@@ -40,7 +40,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let Some(card) = app.selected_card() {
         push_card(&mut lines, card, app, p);
-        let title = card.heading.clone();
+        let title = card.heading(app.mask_ips).to_owned();
         render_inspector_panel(frame, app, ctx, right, &title, Vec::new(), lines);
     }
 }

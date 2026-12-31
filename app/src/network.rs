@@ -426,12 +426,7 @@ pub struct ProbeUpdate {
     pub rtts: BTreeMap<String, Option<f64>>,
     pub mux_states: BTreeMap<String, MuxState>,
     pub mosh_by_peer: BTreeMap<String, Vec<u32>>,
-    pub vpn_rtt_ms: Option<u64>,
-    pub vpn_state: Option<String>,
-    pub vpn_transport: Option<String>,
-    pub vpn_detail: Option<String>,
-    pub vpn_service_state: Option<String>,
-    pub vpn_address: Option<String>,
+    pub vpn: Option<vpn::VpnStatusReport>,
     pub wg_active: Option<bool>,
     pub mesh: Option<MeshStatusReport>,
     pub peers: Option<Vec<PeerStatus>>,
@@ -1824,20 +1819,7 @@ pub(crate) fn run_probe_cycle_with_mesh(
         mosh_by_peer.insert(p.name.clone(), match_mosh_pids(p, &mosh_sessions));
     }
 
-    let (vpn_rtt_ms, vpn_state, vpn_transport, vpn_detail, vpn_service_state, vpn_address) =
-        vpn::collect_vpn(vpns, vpn_catalog, false)
-            .and_then(|v| v.entries.into_iter().next())
-            .map(|e| {
-                (
-                    e.rtt_ms,
-                    Some(e.state),
-                    e.transport,
-                    e.detail,
-                    Some(e.service_state),
-                    e.address,
-                )
-            })
-            .unwrap_or((None, None, None, None, None, None));
+    let vpn = vpn::collect_vpn(vpns, vpn_catalog, false);
 
     let wg_up = report.wg.as_ref().map(|w| {
         if w.backend == "nm-wireguard" {
@@ -1882,12 +1864,7 @@ pub(crate) fn run_probe_cycle_with_mesh(
         rtts,
         mux_states,
         mosh_by_peer,
-        vpn_rtt_ms,
-        vpn_state,
-        vpn_transport,
-        vpn_detail,
-        vpn_service_state,
-        vpn_address,
+        vpn,
         wg_active: wg_up,
         mesh,
         peers: refreshed,
