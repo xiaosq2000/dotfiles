@@ -244,7 +244,9 @@ def render(manifest, host):
         'encryption_algorithm = "aes-gcm"',
         'private_mode = true',
         'latency_first = true',
-        'enable_kcp_proxy = false',
+        'enable_kcp_proxy = true',
+        'enable_udp_fec = true',
+        'enable_udp_fec_kcp = true',
         'enable_quic_proxy = false',
         'no_tun = false',
     ])

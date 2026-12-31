@@ -388,7 +388,8 @@ ipv4 = "192.0.2.2/24"
             self.assertEqual(parsed["listeners"], ["udp://0.0.0.0:0", "tcp://0.0.0.0:0"])
             self.assertEqual(parsed["proxy_network"], [{"cidr": "198.51.100.1/32", "mapped_cidr": "203.0.113.1/32", "allow": ["tcp", "udp", "icmp"]}])
             self.assertEqual(parsed["flags"], {"dev_name": "mesh0", "encryption_algorithm": "aes-gcm", "private_mode": True,
-                                               "latency_first": True, "enable_kcp_proxy": False, "enable_quic_proxy": False, "no_tun": False})
+                                               "latency_first": True, "enable_kcp_proxy": True, "enable_udp_fec": True,
+                                               "enable_udp_fec_kcp": True, "enable_quic_proxy": False, "no_tun": False})
 
 
 class CapabilityTests(unittest.TestCase):
