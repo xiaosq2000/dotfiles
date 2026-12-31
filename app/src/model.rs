@@ -94,6 +94,8 @@ pub struct NetworkSpec {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MeshSpec {
+    #[serde(default, deserialize_with = "mesh_name", skip_serializing_if = "String::is_empty")]
+    pub name: String,
     pub relays: Vec<String>,
     pub proxies: BTreeMap<String, Vec<String>>,
 }
@@ -102,6 +104,15 @@ pub struct MeshSpec {
 #[serde(default, deny_unknown_fields)]
 pub struct HerdrSpec {
     pub required: BTreeMap<String, Vec<String>>,
+}
+
+fn mesh_name<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let name = String::deserialize(de)?;
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(serde::de::Error::custom("network.mesh.name must be a non-empty string"));
+    }
+    Ok(name.into())
 }
 
 impl NetworkSpec {
@@ -1213,6 +1224,18 @@ pub struct FullSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_name_is_optional_but_must_be_nonblank() {
+        let parse = |s: &str| serde_json::from_str::<MeshSpec>(s);
+        let default = parse("{}").unwrap();
+        assert!(default.name.is_empty());
+        assert!(parse(&serde_json::to_string(&default).unwrap()).is_ok());
+        assert_eq!(parse(r#"{"name":"  Example Mesh  "}"#).unwrap().name, "Example Mesh");
+        for invalid in [r#"{"name":""}"#, r#"{"name":"  "}"#, r#"{"name":42}"#, r#"{"name":null}"#] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn retired_host_relationships_are_rejected_even_when_empty() {

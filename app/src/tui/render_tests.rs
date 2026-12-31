@@ -233,6 +233,251 @@ fn wg_errors_follow_live_privacy_toggles() {
 }
 
 #[test]
+fn connection_legacy_json_keeps_flat_fields_and_mask_fallbacks() {
+    use super::cards::ControlCard;
+    let legacy = serde_json::json!({
+        "id": "vpn", "title": "Example", "heading": "Inspector",
+        "state": "Off", "state_label": "", "subtitle": "original", "rows": [],
+        "masked": {"subtitle": "hidden", "rows": []},
+        "actions": [{"key": "Toggle", "label": "toggle", "execution": {"Builtin": "vpn"}}]
+    });
+    let card: ControlCard = serde_json::from_value(legacy).unwrap();
+    assert_eq!(card.title(true), "Example");
+    assert_eq!(card.heading(true), "Inspector");
+    assert_eq!(card.presentation(true).subtitle, "hidden");
+    let json = serde_json::to_value(card).unwrap();
+    assert_eq!(json["title"], "Example");
+    assert_eq!(json["heading"], "Inspector");
+    assert!(json.get("content").is_none());
+    assert_eq!(json["actions"][0]["execution"]["Builtin"], "vpn");
+}
+
+fn topology_buffer(app: &super::App, view: super::app::TopologyView) -> ratatui::buffer::Buffer {
+    let area = ratatui::layout::Rect::new(0, 0, 180, 40);
+    assert_eq!(app.topology.view(view, area), view);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    app.topology.draw(&mut buf, area, app, app.active_palette(), view);
+    buf
+}
+
+fn topology_text(app: &super::App, view: super::app::TopologyView) -> String {
+    let buf = topology_buffer(app, view);
+    (0..buf.area.height).map(|y| buffer_row(&buf, y, buf.area.width))
+        .collect::<Vec<_>>().join("\n")
+}
+
+fn two_vpns() -> crate::model::FullSnapshot {
+    let mut snap = super::tests::easytier_fixture();
+    let data = snap.data.as_mut().unwrap();
+    let spec = data.vpns.remove("campus").unwrap();
+    let entries = &mut snap.network.vpn.as_mut().unwrap().entries;
+    entries.push(entries[0].clone());
+    for (i, (id, name)) in [("slotx", "Example X"), ("sloty", "Example Y")].iter().enumerate() {
+        let peer = &mut snap.network.peers[i];
+        peer.route_class = crate::network::RouteClass::CampusVpn;
+        peer.proxy_anchor = None;
+        let mut profile = spec.clone();
+        profile.campus_ssh_host = peer.name.clone();
+        data.vpns.insert(id.to_string(), profile);
+        entries[i].id = id.to_string();
+        entries[i].name = format!(" {name} ");
+        entries[i].rtt_ms = None;
+    }
+    snap
+}
+
+#[test]
+fn connection_vpns_dispatch_probe_and_highlight_independently() {
+    use super::app::{App, PendingAction, Tab, TopologyView};
+    use crossterm::event::KeyCode;
+    let mut app = App::new(two_vpns());
+    app.set_tab(Tab::Network);
+    for (i, (id, name)) in [("slotx", "Example X"), ("sloty", "Example Y")].into_iter().enumerate() {
+        app.network_idx = i;
+        let card = app.selected_card().unwrap();
+        assert_eq!(card.id, format!("vpn:{id}"));
+        assert_eq!(card.title(false), name);
+        assert_eq!(card.title(true), format!("Institutional VPN {}", i + 1));
+        assert_eq!(card.latency_key, Some(format!("@vpn:{id}")));
+        assert!(card.interface.is_none());
+        let raw = serde_json::to_string(&card.content).unwrap();
+        assert!(raw.contains(id) && !raw.contains(if i == 0 { "sloty" } else { "slotx" }));
+        for view in [TopologyView::Layered, TopologyView::Local] {
+            let buf = topology_buffer(&app, view);
+            let token = format!("{id} vpn");
+            let selected = (0..buf.area.height).any(|y| {
+                let row = buffer_row(&buf, y, buf.area.width);
+                row.find(&token).is_some_and(|start| {
+                    let x = row[..start].chars().count() as u16;
+                    buf[(x, y)].fg == app.active_palette().primary
+                        && buf[(x, y)].modifier.contains(ratatui::style::Modifier::BOLD)
+                })
+            });
+            assert!(selected, "{token}: {}", topology_text(&app, view));
+        }
+        press(&mut app, KeyCode::Char('m'));
+        press(&mut app, KeyCode::Enter);
+        let Some(PendingAction::RunCommand { args, label, .. }) = app.pending_action.take() else {
+            panic!("expected foreground VPN connect");
+        };
+        assert_eq!(args, ["network", "vpn", "on", id]);
+        assert_eq!(label, format!("Connect Institutional VPN {}", i + 1));
+        press(&mut app, KeyCode::Char('m'));
+    }
+
+    let mut vpn = app.snapshot.network.vpn.clone().unwrap();
+    // Idle ("off") probes must not record false packet-loss samples.
+    app.apply_probe_update(crate::network::ProbeUpdate {
+        vpn: Some(vpn.clone()), ..Default::default()
+    });
+    assert!(!app.latency_history.contains_key("@vpn:slotx"));
+    for (i, entry) in vpn.entries.iter_mut().enumerate() {
+        entry.state = "on".into();
+        entry.rtt_ms = Some(10 + i as u64);
+    }
+    app.apply_probe_update(crate::network::ProbeUpdate {
+        vpn: Some(vpn.clone()), ..Default::default()
+    });
+    assert_eq!(app.latency_history["@vpn:slotx"].samples.back(), Some(&Some(10.)));
+    assert_eq!(app.latency_history["@vpn:sloty"].samples.back(), Some(&Some(11.)));
+    vpn.entries[1].state = "stalled".into();
+    vpn.entries[0].transport = Some("tls".into());
+    app.apply_probe_update(crate::network::ProbeUpdate {
+        vpn: Some(vpn), ..Default::default()
+    });
+    assert_eq!(app.connection_cards[0].content.subtitle, "openconnect · connected · tls");
+    assert_eq!(app.connection_cards[1].state_label, "stalled");
+    assert_eq!(app.latency_history["@vpn:sloty"].samples.back(), Some(&None));
+    assert!(!app.latency_history.contains_key("vpn"));
+}
+
+#[test]
+fn connection_privacy_hides_cached_names_routes_profiles_and_badges() {
+    use super::app::{App, Tab, TopologyView};
+    use crossterm::event::KeyCode;
+    let mut snap = two_vpns();
+    snap.network.vpn.as_mut().unwrap().browser = Some("/opt/privatebrowser/bin/chrome".into());
+    let data = snap.data.as_mut().unwrap();
+    data.network.mesh.name = "Example Net".into();
+    data.hosts.get_mut("host-b").unwrap().wg = true;
+    data.wireguard.hub = Some("host-a".into());
+    snap.network.wg = super::tests::mesh_fixture().network.wg;
+    snap.network.wg.as_mut().unwrap().active = false;
+    snap.network.wg_connection_name = "Example Link".into();
+    snap.network.peers[0].route_class = crate::network::RouteClass::Wg;
+    let mut app = App::new(snap);
+    app.set_tab(Tab::Network);
+    let views = [TopologyView::Layered, TopologyView::Local];
+    for (i, (raw, masked)) in [
+        ("Example X", "Institutional VPN 1"), ("Example Y", "Institutional VPN 2"),
+        ("Example Net", "Private Mesh"), ("Example Link", "Legacy Mesh"),
+    ].into_iter().enumerate() {
+        app.network_idx = i;
+        let card = app.selected_card().unwrap();
+        for (mask, title) in [(false, raw), (true, masked)] {
+            assert_eq!(card.presentation(mask).title, title);
+            assert_eq!(card.presentation(mask).heading, title);
+        }
+    }
+    for view in views {
+        assert!(topology_text(&app, view).contains("example link"));
+    }
+    let hidden = |text: &str| {
+        for token in ["slotx", "sloty", "example x", "example y", "example net", "example link", "privatebrowser"] {
+            assert!(!text.to_lowercase().contains(token), "{token}: {text}");
+        }
+    };
+    press(&mut app, KeyCode::Char('m'));
+    assert_eq!(app.selected_card().unwrap().latency_paused_msg.as_deref(),
+        Some("WireGuard inactive — press Space to enable"));
+    for card in &app.connection_cards {
+        hidden(&serde_json::to_string(card.presentation(true)).unwrap());
+    }
+    for view in views {
+        app.topology_view = view;
+        let map = topology_text(&app, view);
+        hidden(&map);
+        assert!(map.contains("wireguard"), "{map}");
+        for i in 0..app.network_items.len() {
+            app.network_idx = i;
+            hidden(&screen(&mut app).join("\n"));
+        }
+    }
+    use super::docs::{MachineDocAvailability, MachineDocPage};
+    app.machine_docs.insert("host-b".into(), MachineDocAvailability::Available(vec![MachineDocPage {
+        slug: "overview".into(),
+        label: "Overview".into(),
+        rel_path: "overview.md".into(),
+        abs_path: Default::default(),
+    }]));
+    app.set_tab(Tab::Machines);
+    app.machine_idx = app.machine_names.iter().position(|id| id == "host-b").unwrap();
+    let masked = screen(&mut app).join("\n");
+    hidden(&masked);
+    assert!(masked.contains("vpn×2"), "{masked}");
+    press(&mut app, KeyCode::Char('m'));
+    assert!(screen(&mut app).join("\n").contains("vpn:slotx,sloty"));
+}
+
+#[test]
+fn connection_public_hosts_keep_distinct_labels_across_views() {
+    use super::{adapters, app::{App, NetworkItemKind, Tab, TopologyView}};
+    use crossterm::event::KeyCode;
+    let mut snap = edge_fixture();
+    let hosts = [("edge-demo", "Edge Relay"), ("cloud-b", "Cloud VPS 1"), ("cloud-a", "Cloud VPS 2")];
+    let data = snap.data.as_mut().unwrap();
+    data.network.order = vec!["cloud-b".into()];
+    snap.network.mesh.as_mut().unwrap().relays[0].name = "EDGE-DEMO".into();
+    for (id, _) in hosts {
+        data.hosts.insert(id.into(), data.hosts["edge-demo"].clone());
+        let mut peer = snap.network.peers[0].clone();
+        peer.name = id.into();
+        peer.alias = id.into();
+        peer.route_class = crate::network::RouteClass::WanDirect;
+        snap.network.peers.push(peer);
+    }
+    let mut alma = super::tests::relay_fixture().network.alma.unwrap();
+    alma.state = "off".into();
+    alma.providers[0].machine = "cloud-b".into();
+    alma.providers[0].is_local = false;
+    snap.network.alma = Some(alma);
+    let mut app = App::new(snap);
+    app.set_tab(Tab::Network);
+    assert!(topology_text(&app, TopologyView::Local).contains("alma via cloud-b"));
+    press(&mut app, KeyCode::Char('m'));
+    let check = |text: &str| {
+        for (id, label) in hosts {
+            assert!(text.contains(label) && !text.to_lowercase().contains(id), "{text}");
+        }
+    };
+    for view in [TopologyView::Layered, TopologyView::Local] {
+        check(&topology_text(&app, view));
+    }
+    for (id, label) in hosts {
+        app.set_tab(Tab::Machines);
+        app.machine_idx = app.machine_names.iter().position(|n| n == id).unwrap();
+        let machines = screen(&mut app).join("\n");
+        check(&machines);
+        assert!(machines.contains(&format!("Host · {label}")));
+        app.set_tab(Tab::Network);
+        app.network_idx = app.network_items.iter()
+            .position(|k| matches!(k, NetworkItemKind::Peer(n) if n == id)).unwrap();
+        let network = screen(&mut app).join("\n");
+        check(&network);
+        assert!(network.contains(&format!("Peer Telemetry · {label}")), "{network}");
+    }
+    app.snapshot.data = None;
+    let live = &mut app.snapshot.network.mesh.as_mut().unwrap().relays;
+    for name in ["extra", "alpha", "ALPHA", "", "tcp://hidden"] {
+        live.push(crate::mesh::MeshRelayInfo { name: name.into(), rtt_ms: None });
+    }
+    assert_eq!(adapters::host_label(&app, "tcp://hidden"), "***");
+    assert_eq!(adapters::host_label(&app, "ALPHA"), "Edge Relay 1");
+    assert_eq!(adapters::host_label(&app, "edge-demo"), "Edge Relay 2");
+    assert_eq!(adapters::host_label(&app, "extra"), "Edge Relay 3");
+}
+
+#[test]
 fn vpn_profile_and_disconnect_toasts_follow_live_privacy_toggles() {
     use super::{App, Tab, adapters, tests::easytier_fixture};
     use crossterm::event::KeyCode;
@@ -244,11 +489,11 @@ fn vpn_profile_and_disconnect_toasts_follow_live_privacy_toggles() {
     app.set_tab(Tab::Network);
     app.network_idx = app.connection_cards.iter().position(|c| c.id == "vpn").unwrap();
     assert!(screen(&mut app).join("\n").contains(name));
-    for toast in adapters::vpn_disconnect_toasts(name) {
+    for toast in adapters::vpn_disconnect_toasts(name, "Institutional VPN") {
         app.show_toast(toast);
         press(&mut app, KeyCode::Char('m'));
         let masked = screen(&mut app).join("\n");
-        assert!(masked.contains("Campus SSL VPN"), "{masked}");
+        assert!(masked.contains("Institutional VPN"), "{masked}");
         assert!(!masked.contains("192.0.2.8"), "{masked}");
         press(&mut app, KeyCode::Char('m'));
         assert!(app.status_msg.as_deref().unwrap().contains(name));
@@ -272,7 +517,7 @@ fn easytier_card_and_both_topologies_mask_addresses_and_relay() {
         .position(|c| c.id == "mesh")
         .unwrap();
     let card = app.selected_card().unwrap();
-    assert_eq!(card.title, "EasyTier Mesh");
+    assert_eq!(card.title(false), "Private Mesh");
     assert!(matches!(card.state, State::On));
     assert_eq!(
         card.actions.iter().map(|a| a.key).collect::<Vec<_>>(),
@@ -294,7 +539,7 @@ fn easytier_card_and_both_topologies_mask_addresses_and_relay() {
     let render = |app: &mut App| screen(app).join("\n");
     let screen = render(&mut app);
     for label in [
-        "EasyTier Mesh",
+        "Private Mesh",
         "Mesh RTT",
         "100.64.11.1/32",
         "relay.example",
@@ -1127,7 +1372,7 @@ fn control_cards_keep_all_controls_and_foreground_modes() {
     ] {
         app.hardware_idx = i;
         let panel = screen(&mut app).join("\n");
-        assert!(panel.contains(&app.hardware_cards[i].heading));
+        assert!(panel.contains(app.hardware_cards[i].heading(false)));
         press(&mut app, Char(key));
         if key == 'e' && super::tests::jailed_edit(&app) {
             continue;
@@ -1166,7 +1411,7 @@ fn control_cards_keep_all_controls_and_foreground_modes() {
         app.network_idx = i;
         let card = app.connection_cards[i].clone();
         let raw = screen(&mut app).join("\n");
-        assert!(raw.contains(&card.heading));
+        assert!(raw.contains(card.heading(false)));
         if let Some(title) = &card.latency_title {
             assert!(raw.contains(title));
         }
@@ -1224,7 +1469,7 @@ fn control_card_subtitles_select_the_corresponding_item() {
                 row.split('│')
                     .next()
                     .unwrap_or_default()
-                    .contains(&second.title)
+                    .contains(second.title(false))
             })
             .expect("second card");
         app.inspector_scroll = 5;
@@ -2130,7 +2375,7 @@ exit 1
     app.set_tab(Tab::Hardware);
     let card_ids: Vec<&str> = app.hardware_cards.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(card_ids, vec!["keymap", "battery"]);
-    assert_eq!(app.hardware_cards[0].title, "External Keymap");
+    assert_eq!(app.hardware_cards[0].title(false), "External Keymap");
     assert_eq!(app.hardware_cards[1].state_label, "error");
 
     // 4. Privacy mask (`m`) toggles both subtitle and inspector rows of external card.

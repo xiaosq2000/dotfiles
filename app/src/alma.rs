@@ -22,7 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const ALMA_UNIT: &str = "alma-server.service";
-pub const ALMA_DISPLAY_NAME: &str = "Alma Relay";
+pub const ALMA_DISPLAY_NAME: &str = "Mobile Bridge";
 pub const ALMA_DEFAULT_PORT: u16 = 23001;
 pub const ALMA_DEFAULT_RELAY_URL: &str = "https://relay.alma.now";
 pub const ALMA_PAYLOAD_BIN_REL: &str = ".local/opt/dotfiles/alma-server/current/bin/alma-server";

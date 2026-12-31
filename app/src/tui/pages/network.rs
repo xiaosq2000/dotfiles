@@ -1,7 +1,7 @@
 use crate::herdr::HerdrOrigin;
 use crate::network::{
     InterfaceInfo, InterfaceRateState, LatencySeries, MuxCleanResult, MuxState, SparkSampleKind,
-    format_bytes, format_ms, format_rate, semantic_route_label, warn_rtt_threshold_ms,
+    format_bytes, format_ms, format_rate, warn_rtt_threshold_ms,
 };
 use crate::tui::adapters::{self, PeerVisualState, classify_peer_visual, private};
 use crate::tui::app::{App, NetworkItemKind, PauseMode, Toast, TopologyView};
@@ -235,23 +235,12 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
     };
     render_pane_header(frame, ctx, lhdr, "Network", live_rate_hint);
 
-    let machine = adapters::host_label(
-        app,
-        if net.machine.is_empty() {
-            app.snapshot
-                .report
-                .checks
-                .chezmoi
-                .machine
-                .as_deref()
-                .unwrap_or("host")
-        } else {
-            net.machine.as_str()
-        },
-    );
-
-    // Cached masked presentations cover rows and subtitles, not card titles or headings.
-    let hide_vpn_name = |card: &ControlCard| app.mask_ips && card.id == "vpn";
+    let raw_machine = if net.machine.is_empty() {
+        app.snapshot.report.checks.chezmoi.machine.as_deref().unwrap_or("host")
+    } else {
+        &net.machine
+    };
+    let machine = adapters::host_label(app, raw_machine);
     let layout = ListLayout::new(lbody, p);
     let has_connections = app.network_items.iter().any(NetworkItemKind::is_connection);
     let has_herdr = app.network_items.iter().any(NetworkItemKind::is_herdr);
@@ -304,7 +293,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 items.push(layout.single_line_row(
                     idx,
                     (icon, col),
-                    layout.title(herdr_label(app, entry)),
+                    layout.title(&herdr_label(app, entry)),
                     Line::from(status),
                 ));
             } else {
@@ -337,17 +326,6 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 };
                 ("◉", c, st_lbl.to_string(), machine.to_string(), rate_txt)
             }
-            NetworkItemKind::Connection(i) if hide_vpn_name(&app.connection_cards[*i]) => {
-                let card = &app.connection_cards[*i];
-                let (icon, color) = crate::tui::widgets::visual(app, p, card.state);
-                (
-                    icon,
-                    color,
-                    card.state_label.clone(),
-                    adapters::VPN_TITLE.into(),
-                    card.presentation(true).subtitle.clone(),
-                )
-            }
             NetworkItemKind::Connection(i) => {
                 items.push(layout.control_card(idx, &app.connection_cards[*i], app));
                 continue;
@@ -372,7 +350,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                         }
                     };
                     let mut badges: Vec<String> = Vec::new();
-                    let route_lbl = semantic_route_label(net, peer.route_class);
+                    let route_lbl = adapters::peer_route(app, peer, app.mask_ips);
                     if !route_lbl.is_empty() {
                         badges.push(route_lbl.to_string());
                     }
@@ -430,7 +408,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
     let mut lines: Vec<Line<'static>> = Vec::new();
     let title = match app.network_items.get(app.network_idx) {
         Some(NetworkItemKind::LocalHost) => {
-            lines.push(kv("Host", machine, p));
+            lines.push(kv("Host", &machine, p));
             let access_mode = match net.underlay.mode.as_str() {
                 "direct" => "direct (public internet)",
                 "campus-lan" => "campus-lan (campus network)",
@@ -444,7 +422,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 net.underlay.default_iface.as_deref().unwrap_or("none"),
                 p,
             ));
-            if let Some(row) = adapters::service(app, machine, true) {
+            if let Some(row) = adapters::service(app, raw_machine, true) {
                 push_rows(&mut lines, &[row], app, p);
             }
             lines.push(Line::raw(""));
@@ -471,11 +449,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
             let card = &app.connection_cards[*i];
             push_card(&mut lines, card, app, p);
             push_card_telemetry(&mut lines, card, app, p);
-            if hide_vpn_name(card) {
-                adapters::VPN_TITLE.into()
-            } else {
-                card.heading.clone()
-            }
+            card.heading(app.mask_ips).to_owned()
         }
         Some(NetworkItemKind::Peer(name)) => {
             if let Some(peer) = net.peers.iter().find(|pr| pr.name == *name) {
@@ -563,7 +537,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 lines.push(kv("Mosh Clients", &mosh_str, p));
             }
             if adapters::mask_host(app, name) {
-                "Peer Telemetry · Edge Relay".into()
+                format!("Peer Telemetry · {}", adapters::host_label(app, name))
             } else {
                 "Peer Telemetry".into()
             }
@@ -583,7 +557,7 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                 lines.push(Line::styled(summary, Style::default().fg(p.fg_muted)));
                 lines.push(Line::raw(""));
                 let label = herdr_label(app, entry);
-                lines.push(kv("Label", label, p));
+                lines.push(kv("Label", &label, p));
                 lines.push(kv("SSH Target", &masked_text(&entry.target, app.mask_ips), p));
                 lines.push(kv("Remote Session", &masked_text(&entry.session, app.mask_ips), p));
                 lines.push(kv(
@@ -819,11 +793,11 @@ fn can_sync_herdr(app: &App) -> bool {
     app.selected_herdr_entry().is_some() && !app.snapshot.herdr.required_peers.is_empty()
 }
 
-fn herdr_label<'a>(app: &App, entry: &'a herdr::HerdrFederationEntry) -> &'a str {
+fn herdr_label<'a>(app: &App, entry: &'a herdr::HerdrFederationEntry) -> std::borrow::Cow<'a, str> {
     if app.mask_ips
         && (entry.origin != HerdrOrigin::Required || adapters::mask_host(app, &entry.target) || entry.name != entry.target)
     {
-        "***"
+        "***".into()
     } else {
         adapters::host_label(app, &entry.name)
     }
@@ -909,7 +883,7 @@ pub(crate) fn clean_mux_in_tui(app: &mut App, jobs: &mut Jobs) {
         .filter_map(|peer| {
             Some((
                 peer.name.clone(),
-                adapters::host_label_for(app, &peer.name, true).to_owned(),
+                adapters::host_label_for(app, &peer.name, true).into_owned(),
                 peer.alias.clone(),
                 peer.control_path.clone()?,
             ))
@@ -921,7 +895,7 @@ pub(crate) fn clean_mux_in_tui(app: &mut App, jobs: &mut Jobs) {
         let message = |name: &str| format!("No SSH ControlPath configured for {name}.");
         app.show_toast(Toast::private(
             message(name),
-            message(adapters::host_label_for(app, name, true)),
+            message(&adapters::host_label_for(app, name, true)),
         ));
         return;
     }

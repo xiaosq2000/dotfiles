@@ -308,12 +308,15 @@ impl ProviderRecord {
 
     pub fn to_control_card(&self) -> ControlCard {
         let content = Presentation {
+            title: self.title.clone(),
+            heading: self.heading.clone(),
             subtitle: self.subtitle.clone(),
             rows: self.rows.iter().map(WireCardRow::to_card_row).collect(),
         };
         let masked = self.masked.as_ref().map(|m| Presentation {
             subtitle: m.subtitle.clone().unwrap_or_default(),
             rows: m.rows.iter().map(WireCardRow::to_card_row).collect(),
+            ..Presentation::default()
         });
         let actions = self
             .actions
@@ -337,10 +340,8 @@ impl ProviderRecord {
 
         ControlCard {
             id: self.id.clone(),
-            title: self.title.clone(),
             state: self.state.into(),
             state_label: self.state_label.clone(),
-            heading: self.heading.clone(),
             content,
             masked,
             latency_key: None,

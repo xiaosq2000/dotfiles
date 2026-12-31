@@ -352,6 +352,7 @@ herdrServer = false
     vpn = private / "network.toml"
     vpn.write_text("""
 [network.mesh]
+name = "Example Mesh"
 relays = ["relay"]
 [network.mesh.proxies]
 anchor = ["demo-box"]
@@ -376,6 +377,7 @@ clients = ["demo-box"]
     merged = json.loads(subprocess.check_output(command + ["data"], env=environment))
     assert merged["hosts"]["demo-box"]["profile"] == "minimal"
     assert merged["hosts"]["demo-box"]["description"] == "Second"
+    assert merged["network"]["mesh"]["name"] == "Example Mesh"
     assert json.loads(render(web_search)) == {
         **defaults, "summaryModel": "local", "queryRewriteModel": "shared",
         "pdf": {"enabled": False, "provider": "custom"}, "custom": {"enabled": True},
@@ -407,6 +409,9 @@ clients = ["demo-box"]
         ("vpns.toml", "", "private overlay data/vpns.toml is retired"),
         ("zz-bad.toml", 'network.order = ["192.0.2.1"]', "network.order"),
         ("zz-bad.toml", 'network.order = ["relay", "relay"]', "network.order: duplicate host ID"),
+        ("zz-bad.toml", 'network.mesh.name = ""', "network.mesh.name"),
+        ("zz-bad.toml", 'network.mesh.name = "  "', "network.mesh.name"),
+        ("zz-bad.toml", "network.mesh.name = 42", "network.mesh.name"),
         ("zz-bad.toml", 'network.mesh.relays = ["relay", "relay"]', "network.mesh.relays: duplicate host ID"),
         ("zz-bad.toml", 'network.mesh.proxies.anchor = ["relay", "relay"]', "network.mesh.proxies.anchor: duplicate host ID"),
         ("zz-bad.toml", 'network.tunnels.anchor = ["relay", "relay"]', "network.tunnels.anchor: duplicate host ID"),

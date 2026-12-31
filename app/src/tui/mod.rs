@@ -668,20 +668,17 @@ mod tests {
 
         let mut app = App::new(snap);
         app.set_tab(Tab::Network);
+        let mut vpn = app.snapshot.network.vpn.clone().unwrap();
+        let entry = &mut vpn.entries[0];
+        entry.state = "needs-auth".into();
+        entry.transport = None;
+        entry.rtt_ms = None;
+        entry.detail = Some("Duo interactive approval required".into());
+        entry.service_state = "inactive".into();
+        entry.address = None;
         app.apply_probe_update(ProbeUpdate {
-            rtts: std::collections::BTreeMap::new(),
-            mux_states: std::collections::BTreeMap::new(),
-            mosh_by_peer: std::collections::BTreeMap::new(),
-            vpn_rtt_ms: None,
-            vpn_state: Some("needs-auth".to_string()),
-            vpn_transport: None,
-            vpn_detail: Some("Duo interactive approval required".to_string()),
-            vpn_service_state: Some("inactive".to_string()),
-            vpn_address: None,
-            wg_active: None,
-            mesh: None,
-            peers: None,
-            alma: None,
+            vpn: Some(vpn),
+            ..Default::default()
         });
 
         let entry = &app.snapshot.network.vpn.as_ref().unwrap().entries[0];
@@ -712,7 +709,7 @@ mod tests {
             Some(PendingAction::RunCommand {
                 label, args, pause, ..
             }) => {
-                assert_eq!(label, "dotfiles network vpn on campus");
+                assert_eq!(label, "Connect Institutional VPN");
                 assert_eq!(
                     args,
                     vec![
@@ -1097,7 +1094,7 @@ mod tests {
         assert!(
             conn_pos < campus_pos && campus_pos < mesh_pos && mesh_pos < hosts_pos && hosts_pos < local_pos
         );
-        assert!(vpn_screen.contains("ssl vpn · connected"), "{vpn_screen}");
+        assert!(vpn_screen.contains("openconnect · connected"), "{vpn_screen}");
         assert!(vpn_screen.contains("wireguard · active"), "{vpn_screen}");
         assert!(vpn_screen.contains("test mesh"), "{vpn_screen}");
         assert!(vpn_screen.contains("Campus"), "{vpn_screen}");
@@ -1192,11 +1189,11 @@ mod tests {
         assert!(screen.contains("Topology · Global"), "{screen}");
         assert!(screen.contains("v local routes"), "{screen}");
         assert!(screen.contains("Connections"), "{screen}");
-        assert!(screen.contains("Alma Relay"), "{screen}");
+        assert!(screen.contains("Mobile Bridge"), "{screen}");
         assert!(screen.contains("alma relay"), "{screen}");
         assert!(!screen.contains("┼ relay ▼"), "{screen}");
         assert!(screen.contains("Demo's iPhone"), "{screen}");
-        assert!(screen.contains("Alma Mobile Relay"), "{screen}");
+        assert!(screen.contains("alma · host-a"), "{screen}");
         assert!(screen.contains("Service Providers (Fleet)"), "{screen}");
         assert!(screen.contains("Paired & Connected Clients"), "{screen}");
         assert!(screen.contains("https://relay.secret.example.com/private/path"), "{screen}");
@@ -1274,7 +1271,7 @@ mod tests {
         app.refresh_connections();
         let lap_screen = render_text(&mut app, 110, 42);
         assert!(lap_screen.contains("alma relay"), "{lap_screen}");
-        assert!(lap_screen.contains("host-b:on"), "{lap_screen}");
+        assert!(lap_screen.contains("remote:on"), "{lap_screen}");
         assert!(lap_screen.contains("local off · host-b"), "{lap_screen}");
         assert!(lap_screen.contains("+1"), "{lap_screen}");
         assert!(lap_screen.contains("╰"), "{lap_screen}");
@@ -1296,7 +1293,7 @@ mod tests {
         standby_alma.providers[0].active = true;
         app.refresh_connections();
         let standby_screen = render_text(&mut app, 110, 42);
-        assert!(standby_screen.contains("host-b:on"), "{standby_screen}");
+        assert!(standby_screen.contains("remote:on"), "{standby_screen}");
         assert!(standby_screen.contains("local idle · host-b"), "{standby_screen}");
         assert!(!standby_screen.contains("paired (idle)"), "{standby_screen}");
     }

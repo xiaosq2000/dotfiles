@@ -51,47 +51,35 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
             let Some(vs) = &app.snapshot.network.vpn else {
                 return;
             };
-            let targets: Vec<String> = vs.entries.iter().map(|e| e.id.clone()).collect();
-            if targets.is_empty() {
-                app.status_msg = Some("No campus VPN profiles configured.".to_string());
-                return;
-            }
-            let any_active = vs.entries.iter().any(|e| {
-                matches!(
-                    e.state.as_str(),
-                    "on" | "standby" | "connecting" | "stalled"
-                )
-            });
-            if any_active {
+            let Some(card) = app.selected_card() else { return };
+            let entry = match card.id.as_str() {
+                "vpn" => vs.entries.first(),
+                id => id.strip_prefix("vpn:").and_then(|id| vs.entries.iter().find(|e| e.id == id)),
+            };
+            let Some(entry) = entry else { return };
+            let target_id = entry.id.clone();
+            if matches!(entry.state.as_str(), "on" | "standby" | "connecting" | "stalled") {
                 let catalog = app
                     .snapshot
                     .data
                     .as_ref()
                     .map(|d| d.vpns.clone())
                     .unwrap_or_default();
-                let display = if vs.entries.len() == 1 && !vs.entries[0].name.is_empty() {
-                    vs.entries[0].name.clone()
-                } else {
-                    format!("campus VPN ({})", targets.join(", "))
-                };
-                let [pending, success, failure] = super::vpn_disconnect_toasts(&display);
+                let [pending, success, failure] =
+                    super::vpn_disconnect_toasts(card.title(false), card.title(true));
                 app.show_toast(pending);
                 jobs.change(app, move || {
-                    if crate::vpn::set_vpn_targets_off(&targets, &catalog) {
+                    if crate::vpn::set_vpn_targets_off(&[target_id], &catalog) {
                         success
                     } else {
                         failure
                     }
                 });
             } else {
-                let exe = current_dotfiles_exe();
-                let mut args = vec!["network".to_string(), "vpn".to_string(), "on".to_string()];
-                let target_id = targets[0].clone();
-                args.push(target_id.clone());
                 app.pending_action = Some(PendingAction::RunCommand {
-                    label: format!("dotfiles network vpn on {target_id}"),
-                    prog: exe,
-                    args,
+                    label: format!("Connect {}", card.title(true)),
+                    prog: current_dotfiles_exe(),
+                    args: vec!["network".into(), "vpn".into(), "on".into(), target_id],
                     pause: PauseMode::OnError,
                 });
             }

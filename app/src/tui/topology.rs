@@ -63,6 +63,16 @@ pub struct TopologyEdge {
     pub card: Option<String>,
 }
 
+impl TopologyEdge {
+    fn display_label(&self, mask: bool) -> &str {
+        match self.card.as_deref() {
+            Some("wg") if mask => "wireguard",
+            Some(id) if mask && id.starts_with("vpn") => "vpn",
+            _ => &self.label,
+        }
+    }
+}
+
 pub enum TopologyContribution {
     Node(TopologyNode),
     Edge(TopologyEdge),
@@ -348,7 +358,7 @@ impl TopologyGraph {
                     rtt,
                     card: None,
                     route: peer
-                        .map(|p| semantic_route_label(net, p.route_class))
+                        .map(|p| adapters::peer_route(app, p, false))
                         .unwrap_or_default(),
                 },
             );
@@ -570,11 +580,11 @@ impl TopologyGraph {
                     let ch = if matches!(edge.state, EdgeState::Active | EdgeState::Warn) { '━' } else { '╌' };
                     let start = if edge.label == "direct" { "◀" } else { "" };
                     let styles = edge_styles(edge.state, selected, p);
-                    let bar = fill_labeled(&edge.label, corridor_w, ch, (start, "▶"), styles);
+                    let bar = fill_labeled(edge.display_label(app.mask_ips), corridor_w, ch, (start, "▶"), styles);
                     buf.set_line(left_x, oy + (*row as u16) * ROW_STEP + 1, &bar, corridor_w);
                 } else {
                     self.draw_bus_corridor(
-                        buf, (oy, right_oy), (left_x, spine_x, right_x), &group, selected_card, p,
+                        buf, (oy, right_oy), (left_x, spine_x, right_x), &group, app, p,
                     );
                     spine_x += 1;
                 }
@@ -632,7 +642,7 @@ impl TopologyGraph {
                     buf.set_string(x, y, pipe, stroke);
                 }
             }
-            let caption = format!(" {}", edge.label);
+            let caption = format!(" {}", edge.display_label(app.mask_ips));
             let width = Line::raw(&caption).width() as u16;
             let x = if (y1 == y2 || right == area.right()) && stem + 1 + width <= area.right() {
                 stem + 1
@@ -697,9 +707,10 @@ impl TopologyGraph {
         (oy, right_oy): (u16, u16),
         (left_x, spine_x, right_x): (u16, u16, u16),
         edges: &[CorridorEdge<'_>],
-        selected_card: Option<&str>,
+        app: &App,
         p: TuiTheme,
     ) {
+        let selected_card = app.selected_card().map(|c| c.id.as_str());
         let left_span = spine_x - left_x;
         let right_span = right_x.saturating_sub(spine_x + 1) as usize;
 
@@ -757,7 +768,7 @@ impl TopologyGraph {
             let ch = if active { '━' } else { '╌' };
             let bidir = edge.card.as_deref() == Some("wg") || edge.card.as_deref() == Some("tunnel");
             let start = if bidir && left_span >= 4 { "◀" } else { "" };
-            let text = fill_labeled(&edge.label, left_span, ch, (start, ""), styles);
+            let text = fill_labeled(edge.display_label(app.mask_ips), left_span, ch, (start, ""), styles);
             buf.set_line(left_x, y, &text, left_span);
         }
 
@@ -844,9 +855,14 @@ impl TopologyGraph {
             .enumerate()
         {
             let y = area.y + i as u16 + 1;
-            let mut route = n.route.clone();
-            let mut name = n.display_label(app).to_owned();
-            if let Some(peer) = net.peers.iter().find(|peer| peer.name == n.id) {
+            let peer = net.peers.iter().find(|peer| peer.name == n.id);
+            let mut route = match (app.mask_ips, peer) {
+                (true, Some(peer)) => adapters::peer_route(app, peer, true),
+                (true, None) if n.id == "@alma" => "alma relay".into(),
+                _ => n.route.clone(),
+            };
+            let mut name = n.display_label(app).into_owned();
+            if let Some(peer) = peer {
                 if matches!(peer.mux_state, MuxState::Alive { .. }) {
                     name.push_str(" · mux");
                 }
@@ -868,9 +884,9 @@ impl TopologyGraph {
             };
             let label = format!("  {branch}── {route:<20} ── {} {name}", n.dot());
             let style = if let Some(card) = app.selected_card()
-                && net.peers.iter().any(|peer| {
-                    peer.name == n.id && adapters::route_card(peer) == Some(card.id.as_str())
-                }) {
+                && let Some(peer) = peer
+                && adapters::route_card(app, peer).as_deref() == Some(&card.id)
+            {
                 highlight(p.primary, true, p)
             } else if n.state == NodeState::Offline {
                 n.text_style(app, p)
@@ -1011,12 +1027,8 @@ fn highlight(color: Color, selected: bool, p: TuiTheme) -> Style {
 }
 
 impl TopologyNode {
-    fn display_label(&self, app: &App) -> &str {
-        if self.id == "@mesh" && app.mask_ips {
-            "Mesh Relay"
-        } else {
-            adapters::host_label(app, &self.label)
-        }
+    fn display_label(&self, app: &App) -> std::borrow::Cow<'_, str> {
+        adapters::host_label(app, &self.label)
     }
 
     fn selected(&self, app: &App) -> bool {
@@ -1453,7 +1465,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(app.topology.layout, before);
-        assert_eq!(app.topology.nodes["@mesh"].display_label(&app), "Mesh Relay");
+        assert_eq!(app.topology.nodes["@mesh"].display_label(&app), "Edge Relay");
         assert_eq!(channel(&app, "@mesh", "host-a", "mesh").label, "mesh relay");
         assert_eq!(
             channel(&app, "host-a", "cluster", "mesh").label,
