@@ -92,7 +92,7 @@ The mesh connects only `trust = "personal"` (`manageSystem = true`) hosts over `
   - `dotfiles network mesh init` generates a starter `manifest.toml` and matching zero-secret VPS `relay.toml` locally using `/dev/urandom` (never overwriting existing files or printing `network_secret` to stdout; zero remote SSH mutations), and guides the user to encrypt it with `dotfiles overlay add --tier personal ~/.local/share/dotfiles/personal/mesh/manifest.toml`.
 - **Upgradable EasyTier packaging & empirically verified `v2.7.2` transport/RPC invariants:**
   - Declare `[downloads.easytier]` without a hardcoded `tag` (matching `alma-server` and `kitty` so `dotfiles upgrade easytier` / `dotfiles upgrade @mesh` works interactively with `downloads.lock.json` SHA256 tracking; baseline verified on `v2.7.2`).
-  - Runtime client config enforces `dev_name = "mesh0"`, `encryption_algorithm = "aes-gcm"`, `private_mode = true` (verified compatible with a foreign `private_mode = false` blind relay on `v2.7.2`), `latency_first = true`, ephemeral local P2P listeners (`listeners = ["udp://0.0.0.0:0", "tcp://0.0.0.0:0"]`), and `enable_kcp_proxy = false` / `enable_quic_proxy = false` by default (MTU defaults to `1360` with encryption; tune only if soak reveals fragmentation).
+  - Runtime client config enforces `dev_name = "mesh0"`, `encryption_algorithm = "aes-gcm"`, `private_mode = true` (verified compatible with a foreign `private_mode = false` blind relay on `v2.7.2`), `latency_first = true`, ephemeral UDP and TCP P2P listeners, KCP proxying with UDP FEC, and `enable_quic_proxy = false` by default (MTU defaults to `1360` with encryption; tune only if soak reveals fragmentation).
   - **CLI-enforced RPC loopback binding (`v2.7.2` critical invariant):** `easytier-core v2.7.2` ignores `rpc_portal` and `rpc_portal_whitelist` keys in TOML and falls back to `0.0.0.0:15888`, while `easytier-cli -o json node` returns plaintext `network_secret`. Both client and relay launchers **must** pass `-r 127.0.0.1:<port> --rpc-portal-whitelist 127.0.0.1/32` on the command line (verified to bind strictly `127.0.0.1%lo:<port>`).
   - Public relay VPS runs `--no-tun` under systemd `DynamicUser=yes` with `LoadCredential=relay.toml:/etc/easytier/relay.toml` (`CapabilityBoundingSet=`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateDevices=yes`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX`, `MemoryMax=128M`) on one custom high TCP+UDP port (`>1024`) with an unrelated dummy local identity, `[flags] private_mode = false`, `relay_all_peer_rpc = false`, and `relay_network_whitelist = "<real-network-name>"` (verified on `v2.7.2` to drop non-whitelisted handshakes immediately).
 
@@ -101,10 +101,8 @@ The mesh connects only `trust = "personal"` (`manageSystem = true`) hosts over `
 1. **Encrypted fleet manifest (`~/.local/share/dotfiles/personal/mesh/manifest.toml`, `0600` in `dotfiles-private/personal/`):**
    ```toml
    schema_version = 1
-   relay_peers = [
-       "tcp://<relay-public-ip>:<high-port>",
-       "udp://<relay-public-ip>:<high-port>",
-   ]
+   # Add a TCP relay peer only if UDP is blocked.
+   relay_peers = ["udp://<relay-public-ip>:<high-port>"]
 
    [identity]
    network_name = "<32-hex-chars-128-bit>"
@@ -133,8 +131,6 @@ The mesh connects only `trust = "personal"` (`manageSystem = true`) hosts over `
    network_secret = "<from-manifest>"
 
    [[peer]]
-   uri = "tcp://<relay-public-ip>:<high-port>"
-   [[peer]]
    uri = "udp://<relay-public-ip>:<high-port>"
 
    # Emitted only for nodes declaring `proxies`:
@@ -148,7 +144,9 @@ The mesh connects only `trust = "personal"` (`manageSystem = true`) hosts over `
    encryption_algorithm = "aes-gcm"
    private_mode = true
    latency_first = true
-   enable_kcp_proxy = false
+   enable_kcp_proxy = true
+   enable_udp_fec = true
+   enable_udp_fec_kcp = true
    enable_quic_proxy = false
    no_tun = false
    ```

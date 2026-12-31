@@ -405,7 +405,8 @@ fn init(home: &Path) -> Result<()> {
     let name = random_hex(16)?;
     let client = format!(
         r#"schema_version = 1
-relay_peers = ["tcp://relay.invalid:12345", "udp://relay.invalid:12345"]
+# Add a TCP relay peer only if UDP is blocked.
+relay_peers = ["udp://relay.invalid:12345"]
 
 [identity]
 network_name = "{name}"
@@ -1524,6 +1525,8 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
         let text = fs::read_to_string(&path).unwrap();
         let m = parse_manifest(&text, "anchor").unwrap();
         let example = fs::read_to_string(&relay).unwrap();
+        assert_eq!(m.relay_peers, ["udp://relay.invalid:12345"]);
+        assert!(example.contains("tcp://") && example.contains("udp://"));
         assert_eq!(m.identity.network_name.len(), 32);
         assert_eq!(m.identity.network_secret.len(), 64);
         assert_eq!(example.matches(&m.identity.network_name).count(), 1);
