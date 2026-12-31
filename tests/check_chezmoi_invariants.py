@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -860,6 +861,67 @@ def main() -> int:
         assert retired_ref.is_file() and retired_ref.read_text(encoding="utf-8") == "preserve-me-while-keyless\n", (
             "keyless chezmoi apply deleted retired machine reference despite .agents/skills/machines/** ignore"
         )
+
+        # 8. Verify 00-masked-dirs.sh.tmpl creates 0700 mesh state dirs under Ubuntu umask 0002,
+        #    tightens pre-existing 0775/setgid/sticky state dirs, and refuses symlinks/non-dirs.
+        mesh_base = Path(tmp) / "masked-mesh"
+        mesh_home = mesh_base / "home"
+        mesh_home.mkdir(parents=True)
+        mesh_override = {
+            "host": "mesh-box",
+            "profile": "",
+            "hosts": {
+                "mesh-box": {
+                    "profile": "desktop",
+                    "extra_bundles": ["mesh"],
+                    "trust": "personal",
+                    "manageSystem": True,
+                }
+            },
+            "network": {"order": ["mesh-box"]},
+            "vpns": {},
+        }
+        mesh_script_txt = subprocess.check_output(
+            [
+                real_cz, "execute-template",
+                "--source", str(ROOT),
+                "--destination", str(mesh_home),
+                "--override-data", json.dumps(mesh_override),
+                "--file", str(ROOT / ".chezmoiscripts/run_onchange_before_00-masked-dirs.sh.tmpl"),
+            ],
+            env={**env, "HOME": str(mesh_home), "XDG_CONFIG_HOME": str(mesh_home / ".config")},
+            text=True,
+        )
+        assert ".local/state/dotfiles" in mesh_script_txt and ".local/state/dotfiles/mesh" in mesh_script_txt
+        mesh_script = mesh_base / "masked-dirs.sh"
+        mesh_script.write_text(mesh_script_txt, encoding="utf-8")
+        mesh_env = {**env, "HOME": str(mesh_home), "XDG_STATE_HOME": str(mesh_base / "alt-state")}
+
+        # 8a. Fresh layout under umask 0002 + relocated XDG_STATE_HOME
+        r = subprocess.run(["sh", "-c", f"umask 002 && sh '{mesh_script}'"], env=mesh_env, capture_output=True, text=True, check=False)
+        assert r.returncode == 0, r.stderr
+        for rel in (".local", ".local/state"):
+            assert stat.S_IMODE((mesh_home / rel).stat().st_mode) & 0o022 == 0
+        for rel in (".local/state/dotfiles", ".local/state/dotfiles/mesh"):
+            assert stat.S_IMODE((mesh_home / rel).stat().st_mode) == 0o700
+
+        # 8b. Upgraded host with pre-existing 03775 (setgid+sticky+group-write) state dirs
+        for rel in (".local/state/dotfiles", ".local/state/dotfiles/mesh"):
+            (mesh_home / rel).chmod(0o3775)
+        r = subprocess.run(["sh", str(mesh_script)], env=mesh_env, capture_output=True, text=True, check=False)
+        assert r.returncode == 0, r.stderr
+        for rel in (".local/state/dotfiles", ".local/state/dotfiles/mesh"):
+            assert stat.S_IMODE((mesh_home / rel).stat().st_mode) == 0o700
+
+        # 8c. Symlinked ancestor refuses without mutating decoy
+        decoy = mesh_base / "decoy"
+        decoy.mkdir()
+        decoy.chmod(0o775)
+        shutil.rmtree(mesh_home / ".local/state")
+        (mesh_home / ".local/state").symlink_to(decoy)
+        r = subprocess.run(["sh", str(mesh_script)], env=mesh_env, capture_output=True, text=True, check=False)
+        assert r.returncode != 0 and "refusing symlink" in r.stderr, (r.returncode, r.stderr)
+        assert stat.S_IMODE(decoy.stat().st_mode) == 0o775 and not (decoy / "dotfiles").exists()
 
     print("Chezmoi behavioral invariants (config encryption, keyless managed, hermetic masked-dirs, secrets & user-services reconcile) passed.")
     return 0

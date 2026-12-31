@@ -248,6 +248,9 @@ def _write_sudo_stub(
     log: Path | None = None,
     mv_count: Path | None = None,
     fail_mv_n: int = 0,
+    fail_tee: bool = False,
+    fail_chown: bool = False,
+    fail_chmod: bool = False,
     routed_cmds: tuple[str, ...] = ("systemctl", "sysctl", "udevadm", "update-initramfs", "dracut"),
 ) -> Path:
     """Create a Python sudo stub mapping /etc/... writes into fake_root."""
@@ -258,6 +261,9 @@ stubs = Path({str(stubs)!r})
 log = Path({str(log)!r}) if {log is not None!r} else None
 mv_count = Path({str(mv_count)!r}) if {mv_count is not None!r} else None
 fail_mv_n = {fail_mv_n!r}
+fail_tee = {fail_tee!r}
+fail_chown = {fail_chown!r}
+fail_chmod = {fail_chmod!r}
 routed = {set(routed_cmds)!r}
 args = sys.argv[1:]
 if args and args[0] == "-n":
@@ -287,6 +293,23 @@ if cmd == "mktemp":
     fd, name = tempfile.mkstemp(dir=str(p), prefix=template.name.removesuffix("XXXXXX"))
     os.close(fd)
     print(template.parent / Path(name).name)
+    sys.exit(0)
+if cmd == "tee":
+    if fail_tee:
+        print("tee fail", file=sys.stderr)
+        sys.exit(1)
+    dst = map_p(args[-1])
+    sys.exit(subprocess.call(["tee", str(dst)]))
+if cmd == "chown":
+    if fail_chown:
+        print("chown fail", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
+if cmd == "chmod":
+    if fail_chmod:
+        print("chmod fail", file=sys.stderr)
+        sys.exit(1)
+    os.chmod(map_p(args[-1]), int(args[1], 8))
     sys.exit(0)
 if cmd == "mv":
     if mv_count is not None:

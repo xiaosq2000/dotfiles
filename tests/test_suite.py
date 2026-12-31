@@ -177,6 +177,9 @@ class UnitChecks(unittest.TestCase):
     def test_reconcile_engine(self):
         _run_script([sys.executable, str(TESTS / "check_reconcile.py")])
 
+    def test_mesh_offline(self):
+        _run_script([sys.executable, "-m", "unittest", "tests.test_mesh"])
+
     def test_zotero_pmlr(self):
         _run_script([sys.executable, str(TESTS / "check_zotero_pmlr.py")])
 
@@ -354,6 +357,8 @@ class ChezmoiChecks(unittest.TestCase):
             real_rm = shutil.which("rm") or "/bin/rm"
             real_rmdir = shutil.which("rmdir") or "/bin/rmdir"
             real_mktemp = shutil.which("mktemp") or "/usr/bin/mktemp"
+            real_tee = shutil.which("tee") or "/usr/bin/tee"
+            real_chmod = shutil.which("chmod") or "/bin/chmod"
             real_mv = shutil.which("mv") or "/bin/mv"
 
             (crash_stub / "sudo").write_text(
@@ -401,6 +406,21 @@ class ChezmoiChecks(unittest.TestCase):
                 f'  case "$1" in\n'
                 f'    {root!s}/*|{crash_root!s}/*) exec {real_mktemp!r} "$1" ;;\n'
                 '    *) echo "unexpected sudo mktemp path: $1" >&2; exit 99 ;;\n'
+                '  esac\n'
+                'fi\n'
+                'if [ "$1" = "tee" ]; then\n'
+                '  shift\n'
+                f'  case "$1" in\n'
+                f'    {root!s}/*|{crash_root!s}/*) exec {real_tee!r} "$1" ;;\n'
+                '    *) echo "unexpected sudo tee path: $1" >&2; exit 99 ;;\n'
+                '  esac\n'
+                'fi\n'
+                'if [ "$1" = "chown" ]; then exit 0; fi\n'
+                'if [ "$1" = "chmod" ]; then\n'
+                '  shift\n'
+                f'  case "$2" in\n'
+                f'    {root!s}/*|{crash_root!s}/*) exec {real_chmod!r} "$1" "$2" ;;\n'
+                '    *) echo "unexpected sudo chmod path: $2" >&2; exit 99 ;;\n'
                 '  esac\n'
                 'fi\n'
                 'if [ "$1" = "mv" ]; then\n'
@@ -770,6 +790,9 @@ class ChezmoiChecks(unittest.TestCase):
                 f'  exec {real_install!r} -D -m "$mode" "$src" "$target"\n'
                 "fi\n"
                 f'if [ "$1" = "mktemp" ]; then shift; exec {real_mktemp!r} "$1"; fi\n'
+                f'if [ "$1" = "tee" ]; then shift; exec {real_tee!r} "$1"; fi\n'
+                'if [ "$1" = "chown" ]; then exit 0; fi\n'
+                f'if [ "$1" = "chmod" ]; then shift; exec {real_chmod!r} "$@"; fi\n'
                 f'if [ "$1" = "mv" ]; then shift; exec {real_mv!r} "$@"; fi\n'
                 f'if [ "$1" = "rm" ]; then shift; exec {real_rm!r} "$@"; fi\n'
                 "exit 0\n",
@@ -878,6 +901,9 @@ class ChezmoiChecks(unittest.TestCase):
                 f'  exec {real_install!r} -D -m "$mode" "$src" "$target"\n'
                 "fi\n"
                 f'if [ "$1" = "mktemp" ]; then shift; exec {real_mktemp!r} "$1"; fi\n'
+                f'if [ "$1" = "tee" ]; then shift; exec {real_tee!r} "$1"; fi\n'
+                'if [ "$1" = "chown" ]; then exit 0; fi\n'
+                f'if [ "$1" = "chmod" ]; then shift; exec {real_chmod!r} "$@"; fi\n'
                 'if [ "$1" = "mv" ]; then\n'
                 f'  n=$(( $(cat {str(p08_mv_count)!r}) + 1 ))\n'
                 f'  echo "$n" > {str(p08_mv_count)!r}\n'
