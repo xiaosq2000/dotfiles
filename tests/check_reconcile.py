@@ -34,15 +34,31 @@ if str(LIBEXEC) not in sys.path:
     sys.path.insert(0, str(LIBEXEC))
 
 
+_LOCK_SHIM = (
+    "import functools, runpy, sys\n"
+    "from pathlib import Path\n"
+    "lb, exe = Path(sys.argv[1]), sys.argv[2]\n"
+    "sys.argv = sys.argv[2:]\n"
+    "p = str(Path(exe).resolve().parent)\n"
+    "sys.path.insert(0, p)\n"
+    "import reconcile.common as rc\n"
+    "rc.node_lock = functools.partial(rc.node_lock, _tmp_base=lb)\n"
+    "runpy.run_path(exe, run_name='__main__')\n"
+)
+
+
 def run_rec(
     args: list[str],
     env: dict[str, str],
     check: bool = True,
     cwd: Path | None = None,
     executable: Path = RECONCILE,
+    *,
+    lock_base: Path,
 ) -> subprocess.CompletedProcess[str]:
+    cmd = [sys.executable, "-B", "-c", _LOCK_SHIM, str(lock_base), str(executable), *args]
     return subprocess.run(
-        [sys.executable, "-B", str(executable), *args],
+        cmd,
         env=env,
         cwd=str(cwd) if cwd else None,
         text=True,
@@ -62,6 +78,8 @@ class ReconcileEnv:
         self.stubs.mkdir()
         self.cfg_path = self.home / ".config/dotfiles/reconcile.json"
         self.state_path = self.home / ".local/state/dotfiles/reconcile-state.json"
+        self.lock_base = self.home / ".lock-base"
+        self.lock_base.mkdir(mode=0o700)
 
     def __enter__(self) -> ReconcileEnv:  # noqa: PYI034
         return self
@@ -226,7 +244,14 @@ class ReconcileEnv:
         argv = list(args)
         if with_cfg and "--config" not in argv and (not argv or argv[0] != "skills"):
             argv.extend(("--config", str(self.cfg_path)))
-        return run_rec(argv, env=self.env() if env is None else env, check=check, cwd=cwd, executable=self.reconcile)
+        return run_rec(
+            argv,
+            env=self.env() if env is None else env,
+            check=check,
+            cwd=cwd,
+            executable=self.reconcile,
+            lock_base=self.lock_base,
+        )
 
     def run_json(
         self,
@@ -2349,9 +2374,10 @@ echo '{"domain":"companion:demo","status":"ok","summary":"preview","actions":[],
 [ "$DOTFILES_RECONCILE_ACTIVE$DOTFILES_UPGRADE_BATCH$DOTFILES_NO_SUDO$DOTFILES_NO_EXTERNALS" = 1111 ]
 echo '{"schema_version":1,"status":"ok","summary":"preview"}' ''', directory=directory)
         secrets = env.env(GH_TOKEN="test", GITHUB_TOKEN="test", AWS_SECRET_ACCESS_KEY="test")
-        with node_lock(env.env()):
+        with node_lock(env.env(), _tmp_base=env.lock_base):
             dry = subprocess.run(
-                [sys.executable, "-B", str(RECONCILE), *args, "--dry-run", "--no-sudo", "--no-externals", "--json"],
+                [sys.executable, "-B", "-c", _LOCK_SHIM, str(env.lock_base), str(RECONCILE),
+                 *args, "--dry-run", "--no-sudo", "--no-externals", "--json"],
                 env=secrets, text=True, capture_output=True, check=True, timeout=5,
             )
         assert json.loads(dry.stdout)["domains"][domain]["summary"] == "preview" and not env.state_path.exists()
@@ -2710,6 +2736,21 @@ def test_node_lock_hardening() -> None:
         os.chmod(b_ok / f"dotfiles-{uid}", 0o755)
         with node_lock({}, nonblocking=True, _tmp_base=b_ok) as acq2:
             assert acq2 is True and ((b_ok / f"dotfiles-{uid}").stat().st_mode & 0o777) == 0o700
+
+        # Fixture run_rec locks isolate per env without cross-env contention.
+        fetch_cmd = ["--trigger", "fetch", "--json"]
+        with (
+            ReconcileEnv("dotfiles-lock-a-") as env_a,
+            ReconcileEnv("dotfiles-lock-b-") as env_b,
+        ):
+            with node_lock(env_a.env(), _tmp_base=env_a.lock_base) as acq_a:
+                assert acq_a is True
+                out_held = json.loads(env_a.run(fetch_cmd, with_cfg=False).stdout)
+                assert not out_held.get("error")
+                out_other = json.loads(env_b.run(fetch_cmd, with_cfg=False).stdout)
+                assert out_other.get("error")
+            out_after = json.loads(env_a.run(fetch_cmd, with_cfg=False).stdout)
+            assert out_after.get("error")
 
         def _must_reject(lock_base: Path) -> None:
             try:

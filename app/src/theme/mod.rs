@@ -80,6 +80,7 @@ mod tests {
             .env("HOME", &home)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_DATA_HOME")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY");
         setup(&mut child, &home);
@@ -320,9 +321,14 @@ esac
         let context = home.join(".config/dotfiles/context.json");
         let seed = r#"{"schema_version":2,"theme":"one","host":"dev","profile":"","hosts":{"dev":{"bundles":[]}},"source_dir":"src","working_tree":"work"}"#;
         fs::write(&context, seed).unwrap();
+        fs::set_permissions(&context, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
             resolve_active_theme(&home, Some("one")).as_deref(),
             Some("two")
+        );
+        assert_eq!(
+            crate::infra::deployed_context_strict(&home).unwrap().1.theme,
+            "two"
         );
         assert_eq!(crate::infra::deployed_context(&home).1.theme, "two");
         let inode = current.symlink_metadata().unwrap().ino();
