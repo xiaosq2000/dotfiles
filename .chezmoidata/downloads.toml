@@ -78,6 +78,12 @@ github = "subframe7536/maple-font"
 asset = "MapleMono-NF-CN-unhinted.zip"
 fonts = ["*.ttf"]
 
+[downloads.allo]
+tags = { roles = ["font"], features = ["sans-serif"] }
+github = "joshpuckett/allo"
+asset = "Allo-*.zip"
+fonts = ["*/fonts/otf/*.otf", "*/fonts/variable/*.ttf"]
+
 # These upstreams publish fonts in the repository without release assets, so
 # they follow a branch. The archive's other formats are left out.
 [downloads.fira]

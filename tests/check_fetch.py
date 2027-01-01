@@ -147,12 +147,17 @@ def zip_(path, files):
             archive.writestr(name, content)
 
 
-# Font archives whose layout the catalog's globs depend on. The first member of
-# each is the only one the catalog installs; the rest are upstream's other
-# formats, which must stay out.
+# Archive paths mapped to whether the catalog should install each file.
 FONT_ARCHIVES = {
-    "newsreader": ["Newsreader-master/fonts/static/ttf/Newsreader72pt-Regular.ttf",
-                   "Newsreader-master/fonts/variable/ttf/Newsreader[opsz,wght].ttf"],
+    "allo": {
+        "Allo-1.2.5/fonts/otf/Allo-Regular.otf": True,
+        "Allo-1.2.5/fonts/variable/AlloVariable.ttf": True,
+        "Allo-1.2.5/fonts/webfonts/AlloVariable.woff2": False,
+    },
+    "newsreader": {
+        "Newsreader-master/fonts/static/ttf/Newsreader72pt-Regular.ttf": True,
+        "Newsreader-master/fonts/variable/ttf/Newsreader[opsz,wght].ttf": False,
+    },
 }
 
 
@@ -309,7 +314,10 @@ def fixtures(box, catalog):
     for identifier, spec in catalog.items():
         if "fonts" in spec:
             installed = sorted(p.name for p in (fonts / identifier).iterdir())
-            assert len(installed) == 1 and installed[0].endswith((".otf", ".ttf")), (identifier, installed)
+            if identifier in FONT_ARCHIVES:
+                assert installed == sorted(Path(p).name for p, keep in FONT_ARCHIVES[identifier].items() if keep), identifier
+            else:
+                assert len(installed) == 1 and installed[0].endswith((".otf", ".ttf")), (identifier, installed)
             assert lock[identifier]["font_files"] == {p.name: p.stat().st_size for p in (fonts / identifier).iterdir()}
         else:
             assert "font_files" not in lock[identifier]
@@ -334,10 +342,6 @@ def fixtures(box, catalog):
     assert (fonts / "maple-mono/Fixture.ttf").exists() and (fonts / "maple-mono/README.md").exists()
     shutil.move(box.base / "api-offline", box.base / "api")
     box.fetch("sync", manifest=everything)
-
-    # The slide typefaces install their static files and nothing else.
-    for identifier, members in FONT_ARCHIVES.items():
-        assert sorted(p.name for p in (fonts / identifier).iterdir()) == [Path(members[0]).name], identifier
 
     # Update moves kitty to a new release and keeps one previous version. The
     # terminfo copy follows it into 78, which it wrote, but not into x, which
