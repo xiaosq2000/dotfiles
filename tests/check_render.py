@@ -171,8 +171,9 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
             assert replacements["zotero"]["path"] == "/usr/bin/zotero"
             groups = rec_cfg["upgrade_catalog"]["groups"]
             assert groups["zotero"]["members"] == ["mise:zotero-mcp-server"]
-            assert "plugins" not in groups and len(groups["fonts"]["members"]) == 8
-            assert len(downloads["resources"]) == len(groups["fetch"]["members"]) == 9
+            assert "plugins" not in groups and len(groups["fonts"]["members"]) == 9
+            assert "fetch:allo" in groups["fonts"]["members"]
+            assert len(downloads["resources"]) == len(groups["fetch"]["members"]) == 10
             assert not {"better-bibtex", "extra-meta", "arxiv-workflow"} & downloads["resources"].keys()
             assert set(rec_cfg["zotero_plugins"]) == {
                 "better-bibtex@iris-advies.com", "extra-meta@dotfiles.local", "arxiv@allanchain.github.com",
