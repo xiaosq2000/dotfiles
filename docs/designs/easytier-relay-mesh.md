@@ -94,7 +94,7 @@ The mesh connects only `trust = "personal"` (`manageSystem = true`) hosts over `
   - Declare `[downloads.easytier]` without a hardcoded `tag` (matching `alma-server` and `kitty` so `dotfiles upgrade easytier` / `dotfiles upgrade @mesh` works interactively with `downloads.lock.json` SHA256 tracking; baseline verified on `v2.7.2`).
   - Runtime client config enforces `dev_name = "mesh0"`, `encryption_algorithm = "aes-gcm"`, `private_mode = true` (verified compatible with a foreign `private_mode = false` blind relay on `v2.7.2`), `latency_first = true`, ephemeral UDP and TCP P2P listeners, KCP proxying with UDP FEC, and `enable_quic_proxy = false` by default (MTU defaults to `1360` with encryption; tune only if soak reveals fragmentation).
   - **CLI-enforced RPC loopback binding (`v2.7.2` critical invariant):** `easytier-core v2.7.2` ignores `rpc_portal` and `rpc_portal_whitelist` keys in TOML and falls back to `0.0.0.0:15888`, while `easytier-cli -o json node` returns plaintext `network_secret`. Both client and relay launchers **must** pass `-r 127.0.0.1:<port> --rpc-portal-whitelist 127.0.0.1/32` on the command line (verified to bind strictly `127.0.0.1%lo:<port>`).
-  - Public relay VPS runs `--no-tun` under systemd `DynamicUser=yes` with `LoadCredential=relay.toml:/etc/easytier/relay.toml` (`CapabilityBoundingSet=`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateDevices=yes`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX`, `MemoryMax=128M`) on one custom high TCP+UDP port (`>1024`) with an unrelated dummy local identity, `[flags] private_mode = false`, `relay_all_peer_rpc = false`, and `relay_network_whitelist = "<real-network-name>"` (verified on `v2.7.2` to drop non-whitelisted handshakes immediately).
+  - Public relay VPS runs `--no-tun` under systemd `DynamicUser=yes` with `LoadCredential=relay.toml:/etc/easytier/relay.toml` (`CapabilityBoundingSet=`, `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateDevices=yes`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX`, `MemoryMax=128M`) on one custom high TCP+UDP port (`>1024`) with an unrelated dummy local identity, `[flags] private_mode = false`, `relay_all_peer_rpc = false`, `enable_relay_foreign_network_kcp = true`, and `relay_network_whitelist = "<real-network-name>"` (verified on `v2.7.2` to drop non-whitelisted handshakes immediately).
 
 ### 4.6 Concrete Schemas and Reference Templates (Implementation Handover)
 
@@ -167,6 +167,7 @@ The mesh connects only `trust = "personal"` (`manageSystem = true`) hosts over `
    no_tun = true
    private_mode = false
    relay_all_peer_rpc = false
+   enable_relay_foreign_network_kcp = true
    relay_network_whitelist = "<real-32-hex-network-name>"
    ```
    ```ini
