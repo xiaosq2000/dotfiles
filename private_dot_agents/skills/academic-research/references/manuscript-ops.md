@@ -36,7 +36,7 @@ Avoid switching `dev <-> main` inside a single working tree where
    - `scripts/audit-overleaf.py --root .` (or `--git-ref publish/<topic>`)
    - `scripts/lint-manuscript.py --root . --log build/main.log`
 6. Push `publish/<topic>` and squash-merge into `main` only when authorized, using natural human commit messages (overriding `git-shipping` Conventional Commits on `main`). Never force-push `main` or an Overleaf remote, and coordinate pushes during active coauthor review.
-7. Bring coauthor edits from `main` back into `dev` by explicit file copy or manuscript-only commit, then remove the sibling worktree.
+7. Sync coauthor edits from `main` back into `dev` via explicit file copy or manuscript-only commit. Leave `../<paper>-publish` in place unless the user explicitly authorizes worktree removal.
 
 ## 3. LaTeX authoring, build, and desk-reject template lock
 

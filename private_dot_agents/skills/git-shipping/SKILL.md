@@ -1,24 +1,31 @@
 ---
 name: git-shipping
-description: Draft commit messages, commit, push, create or remove worktrees, and open or merge pull requests in any Git repository.
+description: Draft commit messages, commit, push, create or remove worktrees, and open or merge pull requests in any Git repository. Use only for requested Git, worktree, or PR actions, never for automatic delivery.
 ---
 
 # Git shipping
 
-A repository's `AGENTS.md` overrides these defaults, including base branch,
-scopes, checks, worktree location, and autonomous PR or merge cadence on
-integration branches.
+Treat `inspect`, `edit`, `commit`, `push`, `open` (PR), `merge`, and `cleanup`
+(worktree removal or branch deletion) as distinct authorizations:
 
-Unless repository `AGENTS.md` or an explicit user-approved session contract
-grants autonomous shipping on a non-protected integration branch (such as
-`feat/<topic>`), do only the steps the user asked for. Creating a branch does
-not mean pushing it, and opening a PR does not mean merging it. Never push to
-or merge into a protected base or release branch (such as `main` or `dev`)
-without explicit approval.
+- Perform only the actions allowed by your assigned role and explicitly
+  authorized in the current request or an explicit user-approved contract.
+- Never push directly to or merge into a protected base or release branch (such
+  as `main`, `master`, `dev`, or `release/*`) without explicit user approval for
+  that target action.
+- Follow repository-specific worktree, commit, check, and publication rules,
+  including contract-approved integration-branch cadence. Repository rules
+  may customize authorized mechanics or add stricter checks, never weaken user
+  approvals, role limits, protected-branch gates, history-safety rules, or
+  cleanup authorization.
 
 ## Commits
 
-- Check `git status`, then stage by path only the files of one logical change.
+- Check `git status` and `git diff`, then stage by explicit path
+  (`git add -- <paths>`, never `git add -A` or `git add .`) only the files of
+  one small, focused, reversible logical change. Keep unrelated edits,
+  untracked scratch files, worktrees, and secrets unstaged, and verify
+  `git diff --staged` matches what was tested.
 - Write `<type>(<scope>): <summary>` in Conventional Commits. Reuse a scope from
   `git log --oneline`, or leave it out for a change across the repository.
 - Keep the summary imperative, 72 characters or fewer, with no period. Add a
@@ -28,44 +35,63 @@ without explicit approval.
 - Let hooks run, and skip them only when the user asks. If a hook fails, fix
   the cause and commit again.
 
-## Worktrees
+## Worktrees and cleanup
 
-| Step | Command |
+| Action | Command (only when authorized) |
 | --- | --- |
-| Create | `git worktree add .worktrees/<topic> -b <type>/<topic> [<base-ref>]` |
-| Remove | `git worktree remove .worktrees/<topic>`, then `git branch -d <type>/<topic>` |
+| Create worktree | `git worktree add .worktrees/<topic> -b <type>/<topic> [<base-ref>]` |
 
-- Place worktrees outside the repository (e.g., `../` or `/tmp`) when repo
-  `AGENTS.md` requires it; otherwise check that `.gitignore` lists `.worktrees/`.
-- Before removing a worktree, check for uncommitted and untracked files. Force
-  removal only when git refuses because a submodule was initialized and
-  `git status` in the worktree is clean.
-- After a squash merge, remove the worktree first, verify the PR merged and the
-  branch has no later commits, then delete the local branch with `git branch -D`.
+- Place worktrees outside the repository (e.g., `../` or `/tmp`) when
+  repository `AGENTS.md` requires it; otherwise confirm `.gitignore` (or
+  `.git/info/exclude`) ignores `.worktrees/` so worktrees are never staged.
+- Never auto-delete local or remote branches or remove worktrees, even when a
+  PR is merged. Require explicit cleanup authorization naming the target
+  worktree or branch scope.
+- Before any authorized cleanup, verify all three gates:
+  1. **Ownership**: the worktree or branch belongs to the current task or was
+     explicitly named by the user for cleanup, and the current shell is outside
+     `<worktree-path>`.
+  2. **Clean state**: `git -C <worktree-path> status --porcelain` is empty and
+     no merge, rebase, or bisect is in progress. Preserve dirty and untracked
+     work; never force. If `git worktree remove` refuses, leave it intact and report.
+  3. **Incorporation and squash ancestry**: do not rely on `git branch -d`
+     alone, which can pass against an unmerged upstream tracking ref. Check
+     incorporation against the updated `<target>` ref and distinguish regular
+     ancestry from squash merges:
+     - **Merge or fast-forward**: confirm
+       `git merge-base --is-ancestor <branch> <target>`, then delete an
+       authorized local branch with `git branch -d <branch>`.
+     - **Squash merge**: `<target>` records a single new commit without
+       `<branch>` as a parent, so commit ancestry is absent. Confirm the PR
+       merged into `<target>` with `headRefOid` matching the exact `<branch>`
+       tip SHA (no later commits) and no unincorporated changes.
+       If `git branch -d <branch>` refuses, keep the local branch ref and report.
+- Delete a remote branch (`git push <remote> --delete <branch>`) only when
+  remote branch cleanup is explicitly authorized and its exact remote tip SHA
+  is verified as incorporated into `<target>`.
 
 ## Push and PR
 
-- Keep one PR to one verified, reversible logical unit: iterate on the topic
-  branch until local checks, CI, and (for PRs targeting a protected base branch)
-  target-environment validation pass, then squash-merge once. For slice PRs
-  targeting a feature integration branch (`feat/<topic>`), rely on automated
-  checks and runtime proof per slice, and run full target-environment UAT before
-  merging `feat/<topic>` into the base branch.
-- Split into separate PRs only when changes are orthogonal and should be
-  independently revertible.
-- Push a new branch with `git push -u origin <branch>`. When rebasing an
-  unshared slice branch onto an updated integration branch, use
-  `git push --force-with-lease`. Never force-push a shared or protected branch.
-- Open the PR with `gh pr create` against the target branch (use
-  `--base <target>` for a non-default or integration branch; otherwise the
-  default branch or `AGENTS.md` base branch) using a Conventional Commit title,
-  a 1-2 sentence TL;DR, and concrete verification results. Follow
-  `.github/PULL_REQUEST_TEMPLATE.md` when present.
-- Wait for required checks (`gh pr checks <n> --watch`) to pass before merging;
-  if an integration branch has no remote CI workflow configured, require full
-  local verification gates to pass instead.
-- Merge by squash with `gh pr merge <n> --squash --delete-branch` (omit
-  `--delete-branch` if the branch is checked out in a separate worktree).
+- Keep one PR to one small, focused, verified, reversible logical unit; split
+  orthogonal changes into separate independently revertible PRs.
+- Push a new branch (when authorized) with `git push -u origin <branch>` and
+  follow-up commits with `git push`. Never rewrite history after push, rebase a
+  published branch, or force-push.
+- If the target branch moves, merge the updated target forward (`git merge <target-ref>`) or cut a fresh
+  branch from the updated target, only as authorized, then reverify the
+  composed tree with required checks before pushing, opening, or merging.
+- Open the PR (when authorized) with `gh pr create` against the target branch
+  (`--base <target>` for a non-default or integration branch; otherwise the
+  repository default or `AGENTS.md` base branch) using a Conventional Commit
+  title, a 1-2 sentence TL;DR, and concrete check and CI verification evidence.
+  Follow `.github/PULL_REQUEST_TEMPLATE.md` when present.
+- Before an authorized merge, wait for required remote CI checks to pass on the
+  current PR head SHA (`gh pr checks <n> --watch`); if the target branch has no
+  remote CI workflow configured, require the repository's full local
+  verification gates to pass on the exact head tree instead (plus any required
+  target-environment validation before merging into a protected base branch).
+- Merge (when authorized) with `gh pr merge <n> --squash` (or the strategy
+  specified by `AGENTS.md`), omitting `--delete-branch`.
 
-Report the branch, the checks and their results, and the commit, PR URL or
-merge state.
+Report the actions taken, branch and commit SHA, check and CI results, and PR
+URL, merge state, or cleanup status.
