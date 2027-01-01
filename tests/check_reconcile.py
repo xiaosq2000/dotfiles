@@ -62,6 +62,8 @@ class ReconcileEnv:
         self.stubs.mkdir()
         self.cfg_path = self.home / ".config/dotfiles/reconcile.json"
         self.state_path = self.home / ".local/state/dotfiles/reconcile-state.json"
+        self.lock_base = self.home / ".lock-base"
+        self.lock_base.mkdir(mode=0o700)
 
     def __enter__(self) -> ReconcileEnv:  # noqa: PYI034
         return self
@@ -78,6 +80,7 @@ class ReconcileEnv:
             "XDG_CONFIG_HOME": str(self.home / ".config"),
             "XDG_STATE_HOME": str(self.home / ".local/state"),
             "XDG_DATA_HOME": str(self.home / ".local/share"),
+            "DOTFILES_RECONCILE_LOCK_BASE": str(self.lock_base),
             "DOTFILES_SYSTEM_ENGINE_BIN": str(self.home / "system-bin/dotfiles"),
             "PATH": os.pathsep.join(parts),
         }
@@ -2710,6 +2713,19 @@ def test_node_lock_hardening() -> None:
         os.chmod(b_ok / f"dotfiles-{uid}", 0o755)
         with node_lock({}, nonblocking=True, _tmp_base=b_ok) as acq2:
             assert acq2 is True and ((b_ok / f"dotfiles-{uid}").stat().st_mode & 0o777) == 0o700
+
+        # DOTFILES_RECONCILE_LOCK_BASE isolates test locks without contending on /tmp and rejects relative paths.
+        b_env = base / "env-iso"
+        b_env.mkdir()
+        with node_lock({}, nonblocking=False, _tmp_base=b_ok) as acq_main:
+            assert acq_main is True
+            with node_lock({"DOTFILES_RECONCILE_LOCK_BASE": str(b_env)}, nonblocking=True) as acq_env:
+                assert acq_env is True
+        try:
+            with node_lock({"DOTFILES_RECONCILE_LOCK_BASE": "relative/lock"}, nonblocking=True):
+                raise AssertionError("expected OSError for relative DOTFILES_RECONCILE_LOCK_BASE")
+        except OSError:
+            pass
 
         def _must_reject(lock_base: Path) -> None:
             try:

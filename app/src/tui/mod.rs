@@ -752,6 +752,7 @@ mod tests {
             }],
         });
 
+        snap.network.mesh = None;
         snap.network.tunnel = None;
         snap.network.alma = None;
         snap.herdr.dev_selected = false;
@@ -947,6 +948,7 @@ mod tests {
         snap.report.checks.chezmoi.machine = Some("host-a".into());
         snap.network.machine = "host-a".to_string();
         snap.network.vpn = None;
+        snap.network.mesh = None;
         snap.network.tunnel = None;
         snap.network.peers = Vec::new();
         snap.herdr.dev_selected = false;
@@ -1092,6 +1094,7 @@ mod tests {
         let mut host_only_snap = build_bootstrap_snapshot();
         host_only_snap.network.machine = "edge-node".to_string();
         host_only_snap.network.vpn = None;
+        host_only_snap.network.mesh = None;
         host_only_snap.network.tunnel = None;
         host_only_snap.network.alma = None;
         host_only_snap.network.peers = Vec::new();
@@ -1334,6 +1337,7 @@ mod tests {
         let mut snap = build_bootstrap_snapshot();
         snap.data = Some(make_test_data());
         snap.network.vpn = None;
+        snap.network.mesh = None;
         snap.network.tunnel = None;
         snap.network.alma = None;
         snap.herdr.dev_selected = false;
@@ -1460,6 +1464,7 @@ mod tests {
         // Non-dev host omits Herdr Federation section on Network tab.
         let mut non_dev_snap = build_bootstrap_snapshot();
         non_dev_snap.data = Some(make_test_data());
+        non_dev_snap.network.mesh = None;
         non_dev_snap.herdr.dev_selected = false;
         let mut non_dev_app = App::new(non_dev_snap);
         let non_dev_screen = render_text(&mut non_dev_app, 110, 34);
