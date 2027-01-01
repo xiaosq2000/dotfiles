@@ -1,201 +1,164 @@
 ---
 name: shipyard
 description: >-
-  Manual-only HITL autonomous shipping orchestrator with MIT Axiomatic Design review,
-  parallel PR slices, blind red-team review, taste-decision logging, and UAT gating.
-  Use ONLY when the user explicitly invokes /shipyard, $shipyard, or /skill:shipyard,
-  or explicitly asks to run the shipyard workflow. Do not auto-invoke.
+  Manual-only HITL shipping coordinator with role isolation, fan-out slice DAGs,
+  mandatory blind red-team review, significant-decision logging, and UAT/release
+  gates. Use ONLY on explicit /shipyard, $shipyard, /skill:shipyard, or explicit
+  user request. Do not auto-invoke.
 disable-model-invocation: true
 ---
 
 # Shipyard
 
-High-autonomy, parallel, HITL-gated delivery protocol for features, refactors,
-overnight builds, and releases: **Contract → Dual Review & DAG → Parallel Slice
-Loop → UAT Handoff**.
+Manual-only, human-gated coordination workflow: **Contract & Pre-G1 Review →
+Fan-Out Slice Loop → Serial Additive Integration → G3 UAT (→ Optional G4
+Release)**.
 
-- **Composition**: delegate Git, worktree, PR, and CI operations to
-  `git-shipping` and repository `AGENTS.md`; delegate sibling-pane agent control
-  to `herdr`; layer any active domain skill (e.g., `academic-research`) or
-  repository `AGENTS.md` for domain verification proofs, resource ceilings,
-  audit paths, and hard exclusions. Do not duplicate their mechanics here.
-- **Safety**: never bypass configured sandboxing/jail, credential isolation, or
-  protected branch rules. Never silently skip Red-Team review; fall back to the
-  HITL relay pack when automated channels are blocked.
-- **References**:
-  - [references/prompts.md](references/prompts.md): role briefs and G3 handoff
-    template.
-  - [references/commands.md](references/commands.md): concrete CLI command
-    recipes (channel probing, worker dispatch, diff export, HITL relay pack, and
-    integration commands).
+## Single-Owner Delegation
 
-## Roles & Isolation Boundaries
+Never duplicate delegated mechanics:
+- **Shipyard (`SKILL.md`)**: coordination, role isolation, G1–G4 human boundaries,
+  fail-closed channels, fan-out DAG, review triage, decisions, and UAT scope.
+- **[references/prompts.md](references/prompts.md)** &
+  **[references/commands.md](references/commands.md)**: role briefs/G3 template
+  and private staging, worker dispatch, scope check, and serial integration CLI
+  recipes.
+- **[../engineering/SKILL.md](../engineering/SKILL.md)**: orthogonality,
+  simplicity, subtraction, reuse, code hygiene, and verification rigor.
+- **[../git-shipping/SKILL.md](../git-shipping/SKILL.md)** &
+  **[../herdr/SKILL.md](../herdr/SKILL.md)**: Git/worktree/PR/CI mechanics and
+  multiplexer pane control.
+- **Repo & domain**: `AGENTS.md` and user-activated domain skills supply
+  verification commands, hard constraints, and domain human sign-offs.
 
-| Role | Execution profile | Owns | Boundary |
-| --- | --- | --- | --- |
-| **Orchestrator** | Primary high-reasoning agent | Sole HITL owner; contract, DAG slicing, dispatch, sanity/unslop pass, fact-check verdicts, decision log, Git/PR/CI, G3 handoff | Direct edits only for tiny mechanical fixes (never feature work) |
-| **Architect** | Independent read-only subagent | Design and full-series diff review via MIT Axiomatic Design | Strictly read-only |
-| **Implementer** | Isolated coding worker (high reasoning) | Code, tests, local gates, runtime proof, taste-decision reporting | Read-write in slice worktree only; never push, merge, or release |
-| **Red-Team** | Independent read-only reviewer (highest reasoning) | Blind design-risk and per-PR diff review for real defects | Strictly read-only, fresh session per round, zero implementation rationale; bound by Trust Boundary + Evidence Bar |
+## Roles & Least-Authority Isolation
 
-Resolve concrete tools and model slugs from user/repository `AGENTS.md` or the
-Phase 0 contract.
+Resolve models/tools from `AGENTS.md` or the Phase 0 contract.
 
-## Design Axioms (MIT Axiomatic Design)
+| Role | Single owner of | Least-authority boundary |
+|---|---|---|
+| **Orchestrator** | HITL gates, contract, DAG, private staging, dispatch, scope/hygiene checks, fact-check verdicts, `decisions.md`, Git/PR/CI, handoffs | No repo edits before G1; post-G1 edits limited to tiny mechanical fixes (no feature coding) |
+| **Architect** | Slice orthogonality & simplification ([../engineering/SKILL.md](../engineering/SKILL.md)) | Read tools only (`read,grep,find,ls`); no write/edit/shell, extensions, MCP, or delegation |
+| **Implementer** | Slice code, tests, local gates, runtime proof, significant-decision report | Read-write in assigned slice worktree & declared scope only; no MCP/delegation; never push, merge, remove worktrees/branches, or release |
+| **Red-Team** | Mandatory blind failure-mode & diff defect review | Read tools only (`read,grep,find,ls`); fresh session/round; no extensions/MCP/shell/delegation; zero rationale |
 
-Apply Nam Pyo Suh's two axioms to architecture review and PR slicing:
+- **Mandatory Blind Red-Team**: required in every topology and cadence; **never skipped**, even on CLI, model, quota, Herdr, or
+  sandbox failure.
+- **Private channel-specific staging**: never use arbitrary shared paths
+  (`/tmp/<topic>-review`), never share full session JSON, and keep Orchestrator
+  state (`decisions.md`, raw outputs) invisible to workers and reviewers. Create
+  fresh `0700` `mktemp -d` directories per dispatch visible only to intended
+  participants; never assume `/tmp` crosses jails and never weaken sandbox,
+  mount, or credential restrictions.
 
-1. **Independence Axiom**: map each functional requirement to an orthogonal
-   module, config, or interface so changing one leaves others untouched.
-   Orthogonal file and interface boundaries define which slices can run in parallel.
-2. **Information Axiom**: among independent designs, pick minimum complexity
-   (fewest concepts, states, branches, and special cases). This governs both
-   subtraction and human reviewability.
+## Topologies, Gates (G1–G4) & Channels
 
-## Branch Topology & HITL Gates
+`<base>` comes from `AGENTS.md` or remote `HEAD`. Preserve Git safety
+([../git-shipping/SKILL.md](../git-shipping/SKILL.md)): no repo edits before **G1**,
+explicit human approval for `<base>` merge (**G3**) and release (**G4**), and no
+rewriting published history or automatic branch/worktree removal.
 
-Base branch defaults to the repository's default branch, or the base branch
-declared in repository `AGENTS.md`, and stays lean — never merge into it without
-G3 approval.
+- **`Series`**: push `feat/<topic>` from `<base>`, run disjoint-scope slice
+  worktrees (`feat/<topic>-<nn>-<slug>`) in parallel DAG waves, integrate
+  serially and additively into `feat/<topic>`, then open one final PR
+  (`feat/<topic>` → `<base>`) stopping at **G3**.
+- **`Single-PR`**: one branch off `<base>` with explicit scope → PR targeting
+  `<base>` stopping at **G3** (skip Phase 1 **Architect** only when the design
+  path is uniquely determined).
 
-- **Series (multi-PR)**: branch `feat/<topic>` from `<base>` and push it as the
-  integration target. Run orthogonal slices concurrently in separate worktrees
-  (`feat/<topic>-<nn>-<slug>`, placed per `git-shipping` / repository `AGENTS.md`).
-  Auto squash-merge passing slice PRs into `feat/<topic>` sequentially (rebase
-  and re-verify on integration). After all slices land and pass full-series
-  Architect review, open one final PR (`feat/<topic>` → `<base>`) for remote CI
-  and stop at **G3**.
-- **Single-PR**: branch directly from `<base>`, open PR targeting `<base>`, and
-  stop at **G3**. Call Architect before coding when design trade-offs exist;
-  skip only when the design path is uniquely determined.
+| Gate | Trigger | Deliverable | Human boundary |
+|---|---|---|---|
+| **G1 Pre-Edit** | Before edits or implementation dispatch | Contract, pre-G1 review, slice DAG | Approve scope, trust boundary, cadence, DAG |
+| **G2 Breaker** | Circuit breaker fires | Concise facts + options (recommended first) | Decide now (`interactive`) or at G3 (`overnight`) |
+| **G3 UAT & Merge** | Final PR → `<base>` passes proof & CI | ROI handoff ([references/prompts.md](references/prompts.md)) | Run UAT; explicitly approve `<base>` merge |
+| **G4 Release** *(opt)* | Post-G3 (only if in G1 contract) | Release PR/plan + green CI | Explicitly approve release merge/tag/publish |
 
-| Gate | Trigger | Orchestrator deliverable | Human action |
-| --- | --- | --- | --- |
-| **G1 Approval** | Before first code edit | 6-item contract + review summary & slice DAG (when applicable) | Approve scope, trust boundary, cadence, and slices |
-| **G2 Circuit Breaker** | Any breaker fires | 1-paragraph fact summary + 2–3 options (recommended first) | Decide path (or resolved at G3 if `overnight`) |
-| **G3 UAT & Merge** | Final PR → `<base>` has green CI | ROI-ordered handoff (Decision Log, parked items, Human UAT, PR table) | Run UAT and approve merge into `<base>` |
-| **G4 Release** *(optional)* | After G3 (only if in contract) | `chore(release)` PR + green CI | Approve merge and tag/push |
+Run autonomously between gates. Dispatch via
+[references/commands.md](references/commands.md) in fail-closed order:
+1. **Headless `pi` (primary)**: one fresh `--no-session --no-mcp -p` run per
+   brief; capture final text in a fresh Orchestrator-private file (no session
+   JSON). Non-zero exit **or** missing current-turn `HANDOFF_START`/`HANDOFF_END`
+   markers blocks even with output.
+2. **Interactive `herdr` fallback**: fresh pane and `pi` session per brief/round
+   ([../herdr/SKILL.md](../herdr/SKILL.md)). Never trust terminal tail: require
+   clean completion status (`herdr agent get`) plus verified complete current-turn
+   `HANDOFF_START`..`HANDOFF_END` handoff, else reject and use HITL.
+3. **HITL Relay Pack**: stage stripped packet in a fresh host-visible private
+   directory (do not assume jailed `/tmp` reaches host), pause (`interactive`)
+   or park at **G2** (`overnight`), and resume only from verified output.
 
-Between gates, execute autonomously without interrupting the user.
+## Phases
 
-## Worker Dispatch & Channel Fallback (Fail-Closed)
+### Phase 0: Contract & Breakers
 
-Select the first available channel; never silently skip Red-Team review:
+Read `AGENTS.md` (read-only) and draft the **G1** contract: (1) **Goal**; (2)
+**Topology & cadence** (`Series` or `Single-PR`; `interactive` default or
+`overnight`; `<base>` and `feat/<topic>`); (3) **Trust boundary** (in-scope vs.
+out-of-scope threats—no speculative guards); (4) **Verification & runtime
+proof** (repo gates + real behavioral execution); (5) **Explicit scope &
+fan-out DAG** (disjoint file/interface ownership per wave, independently
+revertible); (6) **Authorization** (serial additive integration into
+`feat/<topic>`, stopping at **G3**, plus **G4** only if contracted).
 
-1. **Direct headless worker**: non-interactive CLI dispatch executed inside the
-   target worktree. Enforce an explicit read-only tool allowlist and a fresh
-   ephemeral session for every Red-Team round.
-2. **Sibling `herdr` pane**: when direct headless execution is unavailable and
-   running inside Herdr (`herdr` skill), launch a fresh sibling pane/session per
-   role and per Red-Team round; never reuse the Implementer session for review.
-3. **HITL Relay Pack**: when sandbox or credential isolation blocks channels 1
-   and 2, write a self-contained brief, clean diff, and exact copy-paste command
-   to `/tmp/<topic>-review/`, pause, and resume once the user returns the output.
+**G2 breakers**: a third review-fix or CI-retry round would be needed, or a verified `P0` remains
+after round 2; out-of-scope file/interface/schema/dependency edit,
+trust-boundary breach, or hard repo/domain violation; colliding/tangled scopes;
+or blocked verification/Blind Red-Team (credentials, sandbox, outage, unverified
+handoff).
 
-Use the verified CLI recipes in [references/commands.md](references/commands.md)
-rather than probing flags ad hoc.
+**Cadence**: `interactive` pauses immediately on G2/HITL. `overnight` parks any
+G2-blocked slice intact on its branch (never merging unreviewed code, guessing
+irreversible choices, or skipping Red-Team), skips DAG dependents, continues
+independent waves, and surfaces parked slices at **G3**.
 
-## Phase 0: Contract Before Code
+### Phase 1: Pre-G1 Review & DAG
 
-Read repository `AGENTS.md` (plus roadmap or active domain skill if present),
-then draft 6 concise items for **G1**:
+Resolve ambiguity in one concise turn. Stage a rationale-free design draft in separate private
+packets and run **Architect** + **Blind Red-Team** in parallel (only Architect may be skipped for a uniquely determined single-PR design). Finalize the
+disjoint-scope wave DAG and **stop at G1**.
 
-1. **Goal**: one-sentence user-facing change or deletion.
-2. **Mode & cadence**: `Series` or `Single-PR`; `interactive` (default) or
-   `overnight`; `<base>` and `feat/<topic>` (if `Series`).
-3. **Trust boundary**: explicit in-scope vs. out-of-scope threats (grounded in
-   repository `AGENTS.md` or system architecture).
-4. **Verification & runtime proof**: repo gates plus at least one real
-   behavioral check (execution, dry-run diff, or integration probe, plus any
-   active domain-skill proof stages).
-5. **Slicing & reviewability**: slice by orthogonal concepts and human
-   reviewability — each slice owns one coherent, independently revertible
-   concern; split or simplify whenever orthogonal concepts become tangled.
-6. **Authorization & stop point**: default authorizes auto squash-merge of
-   passing slices into `feat/<topic>` and stops at **G3**; state explicitly if
-   **G4** is included.
+### Phase 2: Slice Loop & Serial Additive Integration
 
-**Circuit breakers (G2)**:
-- A slice exceeds 2 review-fix or CI-retry rounds, or still has a verified `P0`
-  after 2 rounds.
-- A fix alters out-of-contract public interfaces, external schemas, migrations,
-  or dependencies, crosses the trust boundary, or violates an active domain
-  skill's hard boundary.
-- A slice becomes conceptually tangled and cannot be cleanly simplified or split
-  for human review.
-- Verification or review is blocked by sandbox, credentials, or external outages.
+Keep Orchestrator-private `decisions.md`: escalate irreversible/cross-boundary
+choices to **G2**; resolve reversible choices toward minimal complexity
+([../engineering/SKILL.md](../engineering/SKILL.md)) and log **significant
+decisions only** (real behavioral, interface, or operational alternatives—no
+routine conventions or numeric busywork).
 
-**Overnight isolation**: in `overnight` mode, if a slice hits G2, park it on its
-own branch (never force-merge or guess across irreversible boundaries), skip
-dependent slices, continue orthogonal slices, and surface all parked items at G3.
+Run wave by wave (parallel within a wave; dependent waves branch from
+`feat/<topic>` after upstream integration + reverification):
+1. **Implement**: dispatch Implementer in slice worktree with goal,
+   allowed/out-of-scope paths, trust boundary, proof commands, and
+   significant-decision reporting.
+2. **Scope, hygiene & proof**: verify `git diff --name-only` stays in scope,
+   strip dead code/drift ([../engineering/SKILL.md](../engineering/SKILL.md)),
+   verify gates + runtime proof, and update `decisions.md`.
+3. **Mandatory Blind Red-Team**: stage clean diff + stripped brief (zero
+   rationale or `decisions.md`) in a fresh private packet; run a fresh read-only
+   Red-Team session.
+4. **Fact-check & verdicts**: verify `P0`/`P1` findings against code (never
+   forward raw output) and assign **`Fix`** (verified defect), **`Simplify`**
+   (delete state or branches instead of adding guards), or **`Reject`** (out-of-boundary, no concrete trigger, or
+   guard cost > risk; log rationale, add no guard).
+5. **Additive patch & serial integration**: commit `Fix`/`Simplify` forward only
+   (no rebase, published amend, or force-push), re-verify scope + gates + proof,
+   and run at most one fresh Blind Red-Team re-review if a `P0` was fixed or
+   semantics changed (**max 2 rounds**, else **G2**). In `Single-PR`, open the PR and stop at G3 after verification. In `Series`, merge
+   `origin/feat/<topic>` forward if advanced and re-run proof, confirm remote
+   and PR head SHAs match expected SHA, merge serially into `feat/<topic>`
+   keeping worktrees/branches intact, and reverify `feat/<topic>`.
+6. **Series closing (`Series` only)**: run end-to-end gates + proof on
+   `feat/<topic>`, run **Architect** on `<base>...feat/<topic>` to strip
+   cross-slice glue (plus Blind Red-Team on any behavioral closing fix), open
+   final PR → `<base>`, and stop at **G3**.
 
-## Phase 1: Alignment, Dual Review & Slice DAG
+### Phase 3: G3 UAT & Optional G4 Release
 
-1. Resolve ambiguous product or architecture choices in one concise round.
-2. Save a clean design draft to `/tmp/<topic>-review/design.md` (no justification
-   history) and run **Architect** (MIT axioms + subtraction) and **Red-Team**
-   (in-boundary failure modes) in parallel.
-3. Build a dependency DAG of independently revertible PR slices grouped into
-   parallel waves (non-overlapping file sets per wave), then stop at **G1**.
-
-## Phase 2: Parallel Slice Loop & Review Triage
-
-Maintain `/tmp/<topic>-review/decisions.md` across all waves:
-- Irreversible or cross-boundary choices hit **G2** (never guessed silently).
-- Reversible local taste and design decisions not specified in the user's prompt
-  are resolved by the Information Axiom (simplest option) and appended
-  immediately with the other options considered.
-
-Run wave by wave (parallel within each orthogonal wave, sequential on integration):
-
-1. **Implement**: dispatch Implementer with spec, file scope, trust boundary,
-   runtime proof command, and mandatory taste-decision reporting.
-2. **Sanity & unslop (Orchestrator)**: inspect diff stat and conceptual focus,
-   verify local gates and runtime proof output, strip dead code, scope drift,
-   and filler comments, and append decisions to `decisions.md`.
-3. **Blind Red-Team**: export clean diff + stripped brief (goal, trust boundary,
-   evidence bar — zero implementation rationale) to `/tmp/<topic>-review/pr-<n>.diff`
-   and run a fresh read-only Red-Team reviewer.
-4. **Fact-check & 3-way verdict (Orchestrator)**: never forward raw Red-Team
-   output straight to Implementer. Verify each `P0`/`P1` against source code,
-   drop hallucinations/speculation, and assign:
-   - **`Fix`**: verified correctness, data-safety, or in-boundary security bug.
-   - **`Simplify`**: eliminate the failure mode by removing branches, state, or
-     abstractions instead of adding guards.
-   - **`Reject`**: out of trust boundary, lacks a concrete trigger path, or
-     defensive complexity exceeds risk. Log a 1-line rationale; add no guard.
-5. **Patch & integrate**: dispatch approved `Fix`/`Simplify` items only (or
-   apply tiny mechanical fixes directly). Re-run gates and runtime proof;
-   re-review at most once if `P0` or semantics changed (max 2 rounds). Open PR
-   per `git-shipping`, verify CI (or full local gates if `feat/<topic>` has no
-   remote CI), and auto squash-merge Series slices into `feat/<topic>`.
-6. **Series closing pass (`Series` only)**: run full gates + end-to-end proof on
-   `feat/<topic>`, run **Architect** on `<base>...feat/<topic>` to strip cross-PR
-   glue, then open the final PR targeting `<base>`.
-
-## Phase 3: UAT Handoff & Release Gate (G3 → Optional G4)
-
-1. Push every verifiable check into Phase 2 automated proof. Limit the Human UAT
-   checklist (`<= 5` items; 0 commands for pure internal refactors) strictly to
-   what agents cannot or must not verify:
-   - Privileged operations, live credentials, or irreversible external side effects.
-   - Perceptual/ergonomic UX, rendered visual artifacts, or live hardware/network
-     behavior.
-   - Active domain-skill human gates (e.g., experiment or publication sign-off).
-   - Taste/design trade-offs (`Decision Log`), critical `Reject`/`Simplify`
-     verdicts, and trunk accountability.
-2. Deliver the ROI-ordered G3 handoff via [references/prompts.md](references/prompts.md).
-3. Merge into `<base>` only on explicit user approval; run **G4** only when in
-   contract and after G3 sign-off.
-
-## Domain Overlays
-
-When an active domain skill (such as `academic-research`) or repository
-`AGENTS.md` applies, layer its contracts onto Shipyard without duplicating them
-here:
-
-- Map Phase 2 runtime proof and G3 UAT to that domain's staged verification and
-  human inspection gates.
-- Escalate domain-critical assumptions or resource/compute ceilings to **G2**;
-  log reversible local defaults in `decisions.md`.
-- Follow domain-specified audit persistence paths and hard exclusions.
+Automate verifiable checks in Phase 2. Restrict G3 Human UAT strictly to
+human-only boundaries: live credentials, privileged/irreversible external
+actions, perceptual UX/visual/hardware checks, active domain-skill human
+sign-offs, and review of significant decisions, `Simplify`/`Reject` trade-offs,
+and `<base>` accountability (no commands for pure internal refactors). Deliver
+G3 handoff ([references/prompts.md](references/prompts.md)); merge into `<base>`
+only on explicit human approval, and run **G4** only if contracted at G1 with
+separate explicit human approval.
