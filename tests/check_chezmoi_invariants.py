@@ -58,6 +58,8 @@ FORBIDDEN_MANAGED_PREFIXES = (
     ".local/share/dotfiles/wg",
     ".local/share/dotfiles/alma",
     ".config/dotfiles/alma",
+    ".config/dotfiles/mesh",
+    ".config/dotfiles/mesh-relay",
     ".config/dotfiles/wireguard",
     ".local/bin/herdr",
 )
@@ -118,7 +120,8 @@ def main() -> int:
 
         for key, value in (
             ("exclude_mise", "dotfiles"), ("exclude_mise", "chezmoi"), ("exclude_packages", "mise"),
-            ("exclude_downloads", "alma-server"), ("extra_packages", "bad]"), ("exclude_packages", "bad name"),
+            ("exclude_downloads", "easytier"), ("exclude_downloads", "alma-server"),
+            ("extra_packages", "bad]"), ("exclude_packages", "bad name"),
             ("extra_mise", "missing"), ("exclude_mise", "missing"),
             ("extra_downloads", "missing"), ("exclude_downloads", "missing"),
         ):
@@ -127,7 +130,10 @@ def main() -> int:
             result = subprocess.run(
                 base_cmd + [
                     "--override-data",
-                    '{"host":"demo","hosts":{"demo":{"profile":"desktop","extra_bundles":["alma"],"trust":"personal"}}}',
+                    json.dumps({"host": "demo", "hosts": {"demo": {
+                        "profile": "desktop", "trust": "personal",
+                        "extra_bundles": ["mesh-relay" if value == "easytier" else "alma"],
+                    }}}),
                     "execute-template",
                     '{{ includeTemplate "software-selection" . }}',
                 ],
@@ -195,6 +201,7 @@ def main() -> int:
                     )
             assert ".config/systemd/user/wg.service" not in managed
             assert ".config/systemd/user/alma-server.service" not in managed
+            assert ".config/systemd/user/dotfiles-mesh-relay.service" not in managed
             assert ".local/bin/alma-server" not in managed
             prefix = ".local/libexec/dotfiles/"
             helpers = {target.removeprefix(prefix) for target in managed if target.startswith(prefix)}
@@ -896,6 +903,17 @@ def main() -> int:
         mesh_script = mesh_base / "masked-dirs.sh"
         mesh_script.write_text(mesh_script_txt, encoding="utf-8")
         mesh_env = {**env, "HOME": str(mesh_home), "XDG_STATE_HOME": str(mesh_base / "alt-state")}
+
+        relay_override = {"host": "relay-b", "profile": "", "hosts": {"relay-b": {
+            "bundles": ["mesh-relay"], "trust": "shared", "manageSystem": False,
+        }}}
+        relay_script = subprocess.check_output([
+            real_cz, "execute-template", "--source", str(ROOT), "--destination", str(mesh_home),
+            "--override-data", json.dumps(relay_override),
+            "--file", str(ROOT / ".chezmoiscripts/run_onchange_before_00-masked-dirs.sh.tmpl"),
+        ], env=mesh_env, text=True)
+        subprocess.run(["sh"], input=relay_script, text=True, env=mesh_env, check=True)
+        assert stat.S_IMODE((mesh_home / ".config/dotfiles/mesh-relay").stat().st_mode) == 0o700
 
         # 8a. Fresh layout under umask 0002 + relocated XDG_STATE_HOME
         r = subprocess.run(["sh", "-c", f"umask 002 && sh '{mesh_script}'"], env=mesh_env, capture_output=True, text=True, check=False)

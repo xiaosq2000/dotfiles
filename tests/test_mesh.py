@@ -22,7 +22,7 @@ from unittest.mock import patch
 if __package__:  # Match unittest discover -s tests for direct tests.test_mesh runs.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_repo_invariants as invariants
-from check_reconcile import ROOT, ReconcileEnv, _write_sudo_stub
+from check_reconcile import ENGINE, HAS_ENGINE, ROOT, ReconcileEnv, _write_sudo_stub
 from app.runtime.reconcile import cli, common, system
 
 try:
@@ -37,6 +37,119 @@ spec = importlib.util.spec_from_loader(loader.name, loader)
 assert spec is not None
 mesh = importlib.util.module_from_spec(spec)
 loader.exec_module(mesh)
+
+
+class MeshRelayTests(unittest.TestCase):
+    unit = "dotfiles-mesh-relay.service"
+    sync = ["--domain", "user-services"]
+    fetch = ["--trigger", "fetch", "--tool", "easytier"]
+
+    def setUp(self):
+        self.env = self.enterContext(ReconcileEnv())
+        self.cfg = {"trust": "shared", "manage_system": False, "bundles": ["mesh-relay"],
+                    "digests": {"mesh_relay_unit": "unit-a"}}
+        self.env.write_cfg(self.cfg)
+        home = self.env.home
+        (home / ".config").chmod(0o755)
+        self.env.cfg_path.parent.chmod(0o700)
+        self.log = home / "calls"
+        self.env.stub_systemctl(log=self.log)
+        self.binary = home / ".local/opt/dotfiles/easytier/current/easytier-core"
+        self.binary.parent.mkdir(parents=True)
+        self.config = home / ".config/dotfiles/mesh-relay/relay.toml"
+        self.service = home / ".config/systemd/user" / self.unit
+        self.service.parent.mkdir(parents=True)
+        self.link = self.service.parent / "default.target.wants" / self.unit
+        shutil.copyfile(ROOT / "private_dot_config/systemd/user" / self.unit, self.service)
+
+    def ready(self):
+        self.binary.write_text("core-a")
+        self.binary.chmod(0o755)
+        self.config.parent.mkdir(mode=0o700, exist_ok=True)
+        self.config.write_text("# relay")
+        self.config.chmod(0o600)
+
+    def outcome(self, args=None):
+        return self.env.run_json(args or self.sync, check=False)[1]["domains"]["user-services"]
+
+    def test_defer_without_bus_and_reject_unsafe_config(self):
+        self.assertEqual(self.outcome()["reason"], "mesh_relay_binary_missing")
+        self.assertEqual(stat.S_IMODE(self.config.parent.stat().st_mode), 0o700)
+        self.binary.write_text("not executable")
+        self.assertEqual(self.outcome(self.fetch)["reason"], "mesh_relay_binary_missing")
+        self.binary.chmod(0o755)
+        self.assertEqual(self.outcome()["reason"], "mesh_relay_config_missing")
+        self.ready()
+        for path, mode in [(self.config, 0o644), (self.config.parent, 0o755), (self.config.parent.parent, 0o775)]:
+            old = path.stat().st_mode
+            path.chmod(mode)
+            self.assertEqual(self.outcome()["status"], "error")
+            path.chmod(old)
+        for path in (self.config, self.config.parent, self.config.parent.parent):
+            real = path.rename(path.with_suffix(".real"))
+            path.symlink_to(real)
+            self.assertEqual(self.outcome()["status"], "error")
+            path.unlink()
+            real.rename(path)
+        self.assertFalse(self.log.exists())
+        self.assertFalse(self.link.is_symlink())
+
+    def test_enable_restart_and_retire(self):
+        self.ready()
+        self.assertIn("-r 127.0.0.1:23004 --rpc-portal-whitelist 0.0.0.0/32 --no-tun\n", self.service.read_text())
+        self.assertEqual(self.outcome()["status"], "ok")
+        self.assertEqual(self.link.resolve(strict=True), self.service)
+        self.assertIn(f"--user start {self.unit}", self.log.read_text())
+        self.env.stub_systemctl(log=self.log, active_units=(self.unit,), list_units=(self.unit,))
+        self.log.write_text("")
+        self.assertEqual(self.outcome()["status"], "ok")
+        self.assertNotIn("daemon-reload", self.log.read_text())
+        self.cfg["digests"] = {"mesh_relay_unit": "unit-b"}
+        self.env.write_cfg(self.cfg)
+        for count, args in enumerate((self.sync, self.sync, self.fetch), 1):
+            if count == 2:
+                self.config.write_text("# changed")
+            if count == 3:
+                self.binary.write_text("core-b")
+            self.assertEqual(self.outcome(args)["status"], "ok")
+            self.assertEqual(self.log.read_text().count(f"--user restart {self.unit}"), count)
+        self.env.write_cfg({"bundles": []})
+        self.assertEqual(self.outcome()["status"], "ok")
+        for action in ("stop", "reset-failed"):
+            self.assertIn(f"--user {action} {self.unit}", self.log.read_text())
+        self.assertFalse(self.link.is_symlink())
+        self.assertFalse(self.service.exists())
+        self.assertTrue(self.config.exists())
+
+    @unittest.skipUnless(HAS_ENGINE, "requires built dotfiles CLI")
+    def test_client_status_projects_latency_next_hop(self):
+        self.env.stub_systemctl(body="echo active")
+        self.env.stub_cmd("easytier-cli", """case "$5" in
+  peer) echo '[{"hostname":"anchor","ipv4":"192.0.2.1","cost":"relay","lat_ms":512}]' ;;
+  route) echo '[{"ipv4":"192.0.2.1","next_hop_hostname":"relay-b","next_hop_hostname_lat_first":"PublicServer_edge-a"}]' ;;
+esac""", directory=self.binary.parent)
+        status = subprocess.check_output([ENGINE, "network", "mesh", "status"], env=self.env.env(), text=True)
+        self.assertIn("mesh-relay (via edge-a): anchor 192.0.2.1 12.0 ms", status)
+
+    def test_companion_handoff_preserves_unit_and_enablement(self):
+        self.ready()
+        self.assertEqual(self.outcome()["status"], "ok")
+        self.log.write_text("")
+        self.env.write_cfg({"companions": [{"id": "other", "owns": [f"service:{self.unit}"]}]})
+        self.assertEqual(self.outcome()["status"], "ok")
+        self.assertEqual(self.log.read_text(), "")
+        self.assertEqual(self.link.resolve(strict=True), self.service)
+
+    def test_first_enable_failure_never_strands_wants_link(self):
+        self.ready()
+        for failure in ("daemon-reload", "start"):
+            self.env.write_cfg(self.cfg)
+            self.env.stub_systemctl(body=f'case "$2" in is-active) exit 3;; {failure}) exit 1;; esac\nexit 0')
+            self.assertEqual(self.outcome()["status"], "error")
+            self.assertFalse(self.link.is_symlink())
+            self.env.write_cfg({"bundles": []})
+            self.assertEqual(self.outcome()["status"], "ok")
+            self.assertFalse(self.link.is_symlink())
 
 
 class LauncherTests(unittest.TestCase):
@@ -543,7 +656,7 @@ exec "{chezmoi}" "$@"''')
                 self.assertIn(f"personal {action} failed", report["domains"]["overlay"]["summary"])
 
     def test_mesh_dropin_refresh_and_deselection_without_user_bus(self):
-        self.assertNotIn("easytier", cli.FETCH_ROUTES)
+        self.assertEqual(cli.FETCH_ROUTES["easytier"], (("user-services", frozenset({"mesh-relay"})),))
         with ReconcileEnv() as env:
             env.write_cfg({"trust": "personal", "manage_system": True, "bundles": ["mesh"]})
             log = env.home / "calls"

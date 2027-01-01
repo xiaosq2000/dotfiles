@@ -83,6 +83,12 @@ tests
 .local/share/dotfiles/alma
 .config/dotfiles/alma
 
+# Mesh configuration is provisioned locally, never by chezmoi.
+.config/dotfiles/mesh
+.config/dotfiles/mesh/**
+.config/dotfiles/mesh-relay
+.config/dotfiles/mesh-relay/**
+
 # Local-only personal vault (rbw), SOPS keys, and scoped agent GitHub CLI credentials.
 .config/rbw
 .config/rbw/**
@@ -159,6 +165,7 @@ tests
 # Optional files may be selected by bundles defined only in private data or omitted in thin fixtures.
 {{ range $path := list
     ".config/systemd/user/alma-server.service"
+    ".config/systemd/user/dotfiles-mesh-relay.service"
     ".local/bin/alma-server"
     ".local/libexec/dotfiles/refresh-rate-on-power"
     ".config/systemd/user/refresh-rate-on-power.service"

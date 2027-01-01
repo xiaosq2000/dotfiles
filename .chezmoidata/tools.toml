@@ -21,6 +21,7 @@
 #   research  LaTeX formatting, ML/Colab CLIs, and FFmpeg media tools
 #   desktop   GUI terminal (kitty), PDF viewer (zathura), Zotero, core fonts, notifications
 #   cjk       CJK fonts and Fcitx5 Chinese input method
+#   mesh-relay Rootless EasyTier relay (concrete hosts only)
 #   mesh      EasyTier overlay (personal hosts with manageSystem = true only)
 #   alma      sandboxed Alma outbound mobile relay (personal hosts with manageSystem = true only)
 #
@@ -215,6 +216,14 @@ mise = []
 downloads = ["easytier"]
 system_packages = []
 config = []
+
+[bundles.mesh-relay]
+description = "Rootless EasyTier relay without a TUN device or mesh credentials."
+packages = []
+mise = []
+downloads = ["easytier"]
+system_packages = []
+config = [".config/systemd/user/dotfiles-mesh-relay.service"]
 
 [bundles.alma]
 description = "Sandboxed Alma outbound mobile relay (personal single-user hosts with manageSystem = true only)."

@@ -39,6 +39,7 @@ pub fn default_policy() -> PolicyFile {
                 ".local/share/dotfiles/alma",
                 ".config/dotfiles/alma",
                 ".config/dotfiles/mesh",
+                ".config/dotfiles/mesh-relay",
                 ".local/share/dotfiles/mesh",
                 ".config/dotfiles/wireguard",
                 ".local/share/dotfiles/personal",
@@ -594,6 +595,7 @@ mod tests {
         assert_eq!(policy.jail.blocked_tcp_ports, [22, 23001, 23004, 65535]);
         assert_eq!(policy.jail.hide_system_dirs, expected.jail.hide_system_dirs);
         assert!(policy.secrets.masked_dirs.contains(&".config/dotfiles/mesh".into()));
+        assert!(policy.secrets.masked_dirs.contains(&".config/dotfiles/mesh-relay".into()));
         assert!(policy.jail.home_ro_dirs.is_empty() && policy.jail.common_rw_dirs.is_empty());
         assert_eq!(policy.jail.home_ro_files, expected.jail.home_ro_files);
         assert_eq!(policy.jail.hide_home_dirs, expected.jail.hide_home_dirs);

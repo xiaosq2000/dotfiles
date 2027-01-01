@@ -304,6 +304,42 @@ fn load_manifest(home: &Path, host: &str) -> Result<Manifest> {
     parse_manifest(&text, host)
 }
 
+pub(crate) fn relay_config_present(home: &Path) -> Result<bool> {
+    let check = || -> Result<()> {
+        // Walk from / allowing root-owned sticky parents (e.g. /tmp in tests) above $HOME.
+        let mut dir = OpenOptions::new().read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_PATH).open("/")?;
+        let mut rel = PathBuf::new();
+        let home_depth = home.strip_prefix("/")?.components().count();
+        for (i, part) in home.strip_prefix("/")?.join(".config/dotfiles/mesh-relay").components().enumerate() {
+            let Component::Normal(name) = part else { bail!("invalid mesh-relay path") };
+            rel.push(name);
+            dir = OpenOptions::new().read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_PATH)
+                .open(child(&dir, name.to_str().context("invalid mesh-relay path")?))?;
+            let meta = dir.metadata()?;
+            let sticky_root = i + 1 < home_depth && meta.uid() == 0 && meta.mode() & 0o1000 != 0;
+            ensure!(meta.uid() == 0 || meta.uid() == uid(), "unsafe mesh-relay directory owner");
+            ensure!(meta.mode() & 0o022 == 0 || sticky_root, "unsafe mesh-relay directory permissions");
+        }
+        let meta = dir.metadata()?;
+        ensure!(meta.uid() == uid() && meta.mode() & 0o7777 == 0o700,
+            "mesh-relay directory must be owned by you with mode 0700");
+        let file = OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(child(&dir, "relay.toml"))?;
+        let meta = file.metadata()?;
+        ensure!(meta.is_file() && meta.uid() == uid() && meta.mode() & 0o7777 == 0o600,
+            "relay.toml must be a regular file owned by you with mode 0600");
+        Ok(())
+    };
+    match check() {
+        Ok(()) => Ok(true),
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::NotFound) => Ok(false),
+        Err(e) => Err(e.context("unsafe ~/.config/dotfiles/mesh-relay/relay.toml (require safe ancestors, no symlinks, 0700 directory and 0600 file)")),
+    }
+}
+
 pub fn check_mesh_secret_permissions(home: &Path, in_jail: bool) -> Vec<String> {
     let dir = home.join(PERSONAL);
     let path = dir.join("manifest.toml");
@@ -330,6 +366,12 @@ pub fn check_mesh_secret_permissions(home: &Path, in_jail: bool) -> Vec<String> 
         _ => issues.push(format!(
             "~/{PERSONAL}/manifest.toml requires mode 0600, safe ancestors and no symlinks"
         )),
+    }
+    if !in_jail
+        && !matches!(fs::symlink_metadata(home.join(".config/dotfiles/mesh-relay")), Err(e) if e.kind() == ErrorKind::NotFound)
+        && let Err(e) = relay_config_present(home)
+    {
+        issues.push(format!("{e:#}"));
     }
     issues
 }
@@ -843,8 +885,20 @@ pub struct MeshPeerInfo {
     pub hostname: String,
     pub ipv4: Ipv4Addr,
     pub route: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
     pub rtt_ms: Option<f64>,
     pub proxy_cidrs: Vec<String>,
+}
+
+impl MeshPeerInfo {
+    pub fn route_label(&self, display: impl FnOnce(&str) -> String) -> String {
+        if self.route == "mesh-relay" && let Some(relay) = &self.relay {
+            format!("mesh-relay (via {})", display(relay))
+        } else {
+            self.route.to_owned()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -937,6 +991,7 @@ impl MeshStatusReport {
                 });
             } else if let Some(ipv4) = ip {
                 let route = routes.get(&ipv4).copied().unwrap_or(&Value::Null);
+                let mut relay = None;
                 let kind = if cost == "p2p" {
                     "mesh-direct"
                 } else if cost.starts_with("relay") {
@@ -944,13 +999,18 @@ impl MeshStatusReport {
                     if !routes_ok || route.is_null() {
                         self.rpc_partial = true;
                         rtt_ms = None;
-                    } else if route["next_hop_hostname"]
-                        .as_str()
-                        .is_some_and(|h| h.starts_with("PublicServer_"))
-                        && let Some(ms) = &mut rtt_ms
-                        && *ms >= 500.
+                    } else if let Some(hop) = ["next_hop_hostname_lat_first", "next_hop_hostname"]
+                        .into_iter()
+                        .find_map(|key| route[key].as_str().filter(|s| !matches!(*s, "" | "-")))
                     {
-                        *ms -= 500.;
+                        let public = hop.strip_prefix("PublicServer_");
+                        if public.is_some() && let Some(ms) = &mut rtt_ms && *ms >= 500. {
+                            *ms -= 500.;
+                        }
+                        if !matches!(hop, "Local" | "DIRECT") {
+                            let name = label(public.unwrap_or(hop));
+                            relay = (!name.is_empty()).then_some(name);
+                        }
                     }
                     "mesh-relay"
                 } else {
@@ -973,6 +1033,7 @@ impl MeshStatusReport {
                     ipv4,
                     hostname: label(name),
                     route: kind,
+                    relay,
                     rtt_ms,
                     proxy_cidrs,
                 });
@@ -1219,7 +1280,7 @@ pub fn cmd_mesh(action: Option<MeshAction>) -> Result<i32> {
                 for peer in report.peers {
                     println!(
                         "{}: {} {} {} {}",
-                        peer.route,
+                        peer.route_label(str::to_owned),
                         peer.hostname,
                         peer.ipv4,
                         rtt(peer.rtt_ms),
@@ -1772,6 +1833,30 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
             *changes.borrow(),
             ["start", "start", "start", "restart", "stop", "start"]
         );
+    }
+
+    #[test]
+    fn next_hop_prefers_latency_route_and_filters_rpc_sentinels() {
+        let peer = json!({"hostname":"anchor","ipv4":"192.0.2.1","lat_ms":512,"cost":"relay(2)"});
+        for (first, fallback, expected, ms) in [
+            ("PublicServer_edge-a", "relay-b", Some("edge-a"), 12.),
+            ("", "relay-b", Some("relay-b"), 512.),
+            ("-", "PublicServer_edge-a", Some("edge-a"), 12.),
+            ("direct", "-", Some("direct"), 512.),
+            ("Local", "relay-b", None, 512.),
+            ("DIRECT", "relay-b", None, 512.),
+            ("-", "", None, 512.),
+            ("bad label", "-", None, 512.),
+        ] {
+            let route = json!({"ipv4":"192.0.2.1","next_hop_hostname_lat_first":first,"next_hop_hostname":fallback});
+            let mut report = MeshStatusReport::default();
+            report.parse_rpc(std::slice::from_ref(&peer), &[route], true);
+            let p = &report.peers[0];
+            assert_eq!(p.relay.as_deref(), expected);
+            assert_eq!(p.rtt_ms, Some(ms));
+            assert_eq!(p.route_label(str::to_owned), expected.map_or_else(|| "mesh-relay".into(), |r| format!("mesh-relay (via {r})")));
+            assert_eq!(serde_json::to_value(p).unwrap().get("relay").is_some(), expected.is_some());
+        }
     }
 
     #[test]

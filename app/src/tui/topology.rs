@@ -10,7 +10,7 @@ use super::{
     theme::TuiTheme,
     ui::truncate_to_width,
 };
-use crate::model::{ResolvedTarget, Trust};
+use crate::model::{ChezmoiData, ResolvedTarget, Trust};
 use crate::network::{MuxState, RouteClass, format_ms, semantic_route_label};
 use ratatui::{
     buffer::Buffer,
@@ -25,6 +25,20 @@ pub enum Rank {
     Ingress = 0,
     Core = 1,
     Target = 2,
+}
+
+pub(super) fn node_rank(id: &str, spec: Option<&ResolvedTarget>, data: Option<&ChezmoiData>, local_machine: &str) -> Rank {
+    if data.is_some_and(|d| d.network.mesh.relays.iter().any(|r| r == id)) {
+        return if spec.is_none_or(|s| s.trust == Trust::Public) { Rank::Ingress } else { Rank::Target };
+    }
+    if spec.is_some_and(|s| s.mesh() || s.alma() || s.trust == Trust::Personal)
+        || data.is_some_and(|d| d.network.tunnels.contains_key(id) || !d.vpns_for(id).is_empty())
+        || (spec.is_none() && id == local_machine)
+    {
+        Rank::Core
+    } else {
+        Rank::Target
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,16 +351,7 @@ impl TopologyGraph {
             } else {
                 (NodeState::Offline, None)
             };
-            let rank = if data.is_some_and(|d| d.network.mesh.relays.iter().any(|r| r == id)) {
-                Rank::Ingress
-            } else if spec.is_some_and(|s| s.mesh() || s.alma() || s.trust == Trust::Personal)
-                || data.is_some_and(|d| d.network.tunnels.contains_key(id) || !d.vpns_for(id).is_empty())
-                || (spec.is_none() && id == net.machine)
-            {
-                Rank::Core
-            } else {
-                Rank::Target
-            };
+            let rank = node_rank(id, spec, data, &net.machine);
             graph.ranks.insert(id.into(), rank);
             graph.orders.insert(id.into(), data.map_or(usize::MAX, |d| d.network.order_index(id)));
             graph.nodes.insert(
@@ -481,6 +486,28 @@ impl TopologyGraph {
         graph
     }
 
+    fn corridor_edges(&self, col: usize, selected_card: Option<&str>) -> Vec<CorridorEdge<'_>> {
+        // Observed and declared channels may describe the same wire in opposite directions.
+        let mut pairs = BTreeMap::new();
+        for ((from, to), channels) in &self.edges {
+            let (Some(a), Some(b)) = (self.layout.placements.get(from), self.layout.placements.get(to)) else {
+                continue;
+            };
+            let (left, right, id) = if a.col == col && b.col == col + 1 {
+                (a.row, b.row, to)
+            } else if b.col == col && a.col == col + 1 {
+                (b.row, a.row, from)
+            } else {
+                continue;
+            };
+            let (_, candidates) = pairs.entry((left, right)).or_insert_with(|| (id.as_str(), Vec::new()));
+            candidates.extend(channels);
+        }
+        pairs.into_iter().filter_map(|((left, right), (id, channels))| {
+            best_edge(channels, selected_card).map(|edge| (left, id, right, edge))
+        }).collect()
+    }
+
     fn fit_mode(&self, body: Rect) -> Option<Scale> {
         for scale in [Scale::Wide, Scale::Standard, Scale::Compact] {
             let (_, _, _, w, h) = layout_dimensions(self, &self.layout, scale);
@@ -542,26 +569,7 @@ impl TopologyGraph {
             let left_x = ox + col_x[c] + col_w[c];
             let right_x = ox + col_x[c + 1];
 
-            // Gather all edges connecting Col `c` and Col `c+1` (in either direction).
-            let mut corridor_edges: Vec<CorridorEdge<'_>> = vec![];
-            for ((from, to), chans) in &self.edges {
-                let (Some(pf), Some(pt)) =
-                    (self.layout.placements.get(from), self.layout.placements.get(to))
-                else {
-                    continue;
-                };
-                if pf.col == c
-                    && pt.col == c + 1
-                    && let Some(best) = best_edge(chans, selected_card)
-                {
-                    corridor_edges.push((pf.row, to, pt.row, best));
-                } else if pf.col == c + 1
-                    && pt.col == c
-                    && let Some(best) = best_edge(chans, selected_card)
-                {
-                    corridor_edges.push((pt.row, from, pf.row, best));
-                }
-            }
+            let corridor_edges = self.corridor_edges(c, selected_card);
             if corridor_edges.is_empty() {
                 continue;
             }
@@ -994,8 +1002,8 @@ fn edge_rank(e: &TopologyEdge, selected_card: Option<&str>) -> (bool, u8, bool) 
     )
 }
 
-fn best_edge<'a>(chans: &'a [TopologyEdge], selected_card: Option<&str>) -> Option<&'a TopologyEdge> {
-    chans.iter().min_by_key(|e| edge_rank(e, selected_card))
+fn best_edge<'a>(chans: impl IntoIterator<Item = &'a TopologyEdge>, selected_card: Option<&str>) -> Option<&'a TopologyEdge> {
+    chans.into_iter().min_by_key(|e| edge_rank(e, selected_card))
 }
 
 fn edge_styles(state: EdgeState, selected: bool, p: TuiTheme) -> (Style, Style) {
@@ -1573,6 +1581,53 @@ mod tests {
         connect(&mut app, "west");
         assert_eq!(state(&app, "east"), EdgeState::Info);
         assert_eq!(state(&app, "west"), EdgeState::Info);
+    }
+
+    #[test]
+    fn next_hop_switches_between_ingress_and_target_without_duplicate_wires() {
+        let mut snap = crate::tui::tests::easytier_fixture();
+        let data = snap.data.as_mut().unwrap();
+        let m = snap.network.mesh.as_mut().unwrap();
+        m.peers[0].route = "mesh-relay";
+        m.relays.clear();
+        for (name, trust) in [("edge-a", Trust::Public), ("relay-b", Trust::Shared)] {
+            data.network.mesh.relays.push(name.into());
+            data.hosts.insert(name.into(), crate::model::HostSpec {
+                bundles: Some(vec!["mesh-relay".into()]), trust: Some(trust), ..Default::default()
+            });
+            m.relays.push(crate::mesh::MeshRelayInfo { name: name.into(), rtt_ms: None });
+        }
+        data.network.tunnels.insert("relay-b".into(), vec!["cluster".into()]);
+        let mut app = App::new(snap);
+        for (hop, a, b) in [
+            ("EDGE-A", EdgeState::Active, EdgeState::Info),
+            ("relay-b", EdgeState::Info, EdgeState::Active),
+        ] {
+            app.snapshot.network.mesh.as_mut().unwrap().peers[0].relay = Some(hop.into());
+            app.refresh_connections();
+            let g = &app.topology;
+            assert_eq!(g.ranks["edge-a"], Rank::Ingress);
+            assert_eq!(g.ranks["relay-b"], Rank::Target);
+            for host in ["host-a", "host-b"] {
+                assert_eq!(g.edges[&("edge-a".into(), host.into())][0].state, a);
+                assert_eq!(g.edges[&(host.into(), "relay-b".into())][0].state, b);
+            }
+        }
+        let net = &mut app.snapshot.network;
+        net.machine = "relay-b".into();
+        let peer = net.peers.iter_mut().find(|p| p.name == "host-a").unwrap();
+        peer.route_class = RouteClass::WanDirect;
+        peer.proxy_jump = None;
+        app.snapshot.data.as_mut().unwrap().network.mesh.proxies.entry("host-a".into()).or_default().push("relay-b".into());
+        app.snapshot.network.mesh.as_mut().unwrap().relays.clear();
+        app.refresh_connections();
+        let g = &app.topology;
+        assert!(g.edges.contains_key(&("relay-b".into(), "host-a".into())));
+        let left = &g.layout.placements["host-a"];
+        let wires = g.corridor_edges(left.col, Some("mesh"));
+        let mut matching = wires.iter().filter(|w| w.0 == left.row && w.1 == "relay-b");
+        assert_eq!(matching.next().unwrap().3.label, "mesh proxy");
+        assert!(matching.next().is_none());
     }
 
     #[test]

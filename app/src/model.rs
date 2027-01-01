@@ -238,11 +238,21 @@ impl ChezmoiData {
             docs: host.docs.clone(),
             pixi: host.pixi.clone(),
         };
-        if resolved.mesh() {
+        anyhow::ensure!(
+            !(resolved.mesh() && resolved.mesh_relay()),
+            "hosts.{name}: mesh and mesh-relay are mutually exclusive"
+        );
+        if self.network.mesh.relays.iter().any(|id| id == name) {
+            anyhow::ensure!(
+                !resolved.mesh() && (trust == Trust::Public || resolved.mesh_relay()),
+                "network.mesh.relays: {name} must not select mesh and must have public trust or select mesh-relay"
+            );
+        }
+        if resolved.mesh() || resolved.mesh_relay() {
             let excludes_core = |s: &SoftwareOverrides| s.exclude_downloads.iter().any(|id| id == "easytier");
             anyhow::ensure!(
                 !excludes_core(&host.software) && (name != self.host || !excludes_core(&self.local)),
-                "exclude_downloads cannot remove easytier while the mesh bundle is selected"
+                "exclude_downloads cannot remove easytier while mesh or mesh-relay is selected"
             );
         }
         Ok(resolved)
@@ -282,10 +292,10 @@ impl ChezmoiData {
                 bundles.push(b.clone());
             }
         }
-        for bundle in ["alma", "mesh"] {
+        for bundle in ["alma", "mesh", "mesh-relay"] {
             anyhow::ensure!(
                 !bundles.iter().any(|b| b == bundle),
-                "profiles.{name}: {bundle} bundle is only allowed on concrete personal hosts"
+                "profiles.{name}: {bundle} bundle is only allowed on concrete hosts"
             );
         }
         Ok(ResolvedTarget {
@@ -560,6 +570,10 @@ impl ResolvedTarget {
         self.has_bundle("mesh")
     }
 
+    pub fn mesh_relay(&self) -> bool {
+        self.has_bundle("mesh-relay")
+    }
+
     pub fn alma(&self) -> bool {
         self.has_bundle("alma")
     }
@@ -829,6 +843,8 @@ pub struct DoctorChecks {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mesh: Option<MeshDoctorCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub mesh_relay: Option<MeshRelayDoctorCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub herdr: Option<HerdrDoctorCheck>,
 }
 
@@ -1006,6 +1022,15 @@ pub struct MeshDoctorCheck {
     pub interface: bool,
     pub ssh: bool,
     pub peers: usize,
+    pub issues: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MeshRelayDoctorCheck {
+    pub status: String,
+    pub state: String,
+    pub binary: bool,
+    pub config: bool,
     pub issues: Vec<String>,
 }
 
@@ -1242,6 +1267,37 @@ mod tests {
         for key in ["networkTier", "networkOrder", "vpns", "tunnels", "herdrMachines"] {
             assert!(serde_json::from_value::<HostSpec>(serde_json::json!({(key): null})).is_err());
         }
+    }
+
+    #[test]
+    fn mesh_relay_is_host_only_and_does_not_require_system_access() {
+        let mut data = ChezmoiData { host: "relay-b".into(), ..Default::default() };
+        let relay = vec!["mesh-relay".to_string()];
+        data.profiles.insert("bad".into(), ProfileSpec { bundles: relay.clone(), ..Default::default() });
+        assert!(data.resolve_profile("bad").is_err());
+        data.network.mesh.relays.push(data.host.clone());
+        let mut spec = HostSpec { bundles: Some(relay), ..Default::default() };
+        for trust in [Trust::Public, Trust::Shared, Trust::Personal] {
+            for manage in [false, true] {
+                spec.trust = Some(trust);
+                spec.manage_system = Some(manage);
+                data.hosts.insert(data.host.clone(), spec.clone());
+                assert!(data.active_target().unwrap().mesh_relay());
+            }
+        }
+        data.local.exclude_downloads.insert("easytier".into());
+        assert!(data.active_target().is_err());
+        spec.software.exclude_downloads = std::mem::take(&mut data.local.exclude_downloads);
+        data.hosts.insert(data.host.clone(), spec.clone());
+        assert!(data.active_target().is_err());
+        spec.software.exclude_downloads.clear();
+        spec.bundles = Some(vec![]);
+        data.hosts.insert(data.host.clone(), spec.clone());
+        assert!(data.active_target().is_err());
+        data.network.mesh.relays.clear();
+        spec.bundles = Some(vec!["mesh".into(), "mesh-relay".into()]);
+        data.hosts.insert(data.host.clone(), spec);
+        assert!(data.active_target().is_err());
     }
 
     #[test]

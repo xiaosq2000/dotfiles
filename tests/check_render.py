@@ -531,6 +531,26 @@ clients = ["demo-box"]
     assert mesh_rec["mesh"] and "easytier" in mesh_rec["selection"]["downloads"]
     assert mesh_rec["upgrade_catalog"]["groups"]["mesh"]["members"] == ["fetch:easytier"]
     assert mesh_rec["digests"]["system_tree"]
+    relay = {"profile": "minimal", "trust": "shared", "manageSystem": False, "extra_bundles": ["mesh-relay"]}
+    relay_override = {"validate": True, "host": "relay-b", "profile": "", "hosts": {"relay-b": relay},
+                      "network": {"mesh": {"relays": ["relay-b"]}}}
+    relay_cmd = command + ["--override-data", json.dumps(relay_override)]
+    rec = json.loads(subprocess.check_output(
+        relay_cmd + ["execute-template", "-f", str(ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl")],
+        env=environment, text=True,
+    ))
+    assert not rec["manage_system"] and not rec["mesh"] and "mesh_relay" not in rec
+    assert "mesh-relay" in rec["bundles"] and "easytier" in rec["selection"]["downloads"]
+    assert rec["digests"]["mesh_relay_unit"] and not rec["digests"]["system_tree"]
+    managed = subprocess.check_output(relay_cmd + ["managed"], env=environment, text=True).splitlines()
+    assert ".config/systemd/user/dotfiles-mesh-relay.service" in managed
+    subprocess.run(relay_cmd + ["execute-template", '{{ includeTemplate "effective-network" . }}'],
+                   env=environment, capture_output=True, check=True)
+    bad_relay = {**relay_override, "hosts": {"relay-b": {**relay, "extra_bundles": []}}}
+    invalid = subprocess.run(command + ["--override-data", json.dumps(bad_relay), "execute-template",
+                                        '{{ includeTemplate "effective-network" . }}'],
+                             env=environment, text=True, capture_output=True)
+    assert invalid.returncode and "public trust" in invalid.stderr, invalid
     collision = {"host": "mesh", "profile": "", "hosts": {"mesh": {"bundles": [], "manageSystem": True}}}
     no_mesh = json.loads(subprocess.check_output(
         command + ["--override-data", json.dumps(collision), "execute-template", "-f",
@@ -541,6 +561,11 @@ clients = ["demo-box"]
     for override in (
         {"profile": "bad", "host": "", "profiles": {"bad": {"bundles": ["mesh"]}}},
         {**mesh_override, "profiles": {"minimal": {"bundles": ["mesh"]}}},
+        {"profile": "bad", "host": "", "profiles": {"bad": {"bundles": ["mesh-relay"]}}},
+        {**mesh_override, "profiles": {"minimal": {"bundles": ["mesh-relay"]}}},
+        {**mesh_override, "hosts": {"box": {**mesh_spec, "extra_bundles": ["mesh", "mesh-relay"]}}},
+        {**relay_override, "local": {"exclude_downloads": ["easytier"]}},
+        {**relay_override, "hosts": {"relay-b": {**relay, "exclude_downloads": ["easytier"]}}},
         {**mesh_override, "local": {"exclude_downloads": ["easytier"]}},
         *({**mesh_override, "hosts": {"box": {**mesh_spec, **patch}}} for patch in (
             {"trust": "shared"}, {"manageSystem": False}, {"mesh": False}, {"exclude_downloads": ["easytier"]},

@@ -71,8 +71,8 @@
 {{-     fail (printf "exclude_mise cannot remove %s selected by a bundle" $id) -}}
 {{-   end -}}
 {{- end -}}
-{{- if and $h.mesh (has "easytier" $excluded.downloads) -}}
-{{-   fail "exclude_downloads cannot remove easytier while the mesh bundle is selected" -}}
+{{- if and (or $h.mesh (has "mesh-relay" $h.bundles)) (has "easytier" $excluded.downloads) -}}
+{{-   fail "exclude_downloads cannot remove easytier while mesh or mesh-relay is selected" -}}
 {{- end -}}
 {{- if and $h.alma (has "alma-server" $excluded.downloads) -}}
 {{-   fail "exclude_downloads cannot remove alma-server while the alma bundle is selected" -}}

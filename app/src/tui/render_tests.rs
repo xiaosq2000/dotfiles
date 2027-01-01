@@ -501,6 +501,65 @@ fn vpn_profile_and_disconnect_toasts_follow_live_privacy_toggles() {
 }
 
 #[test]
+fn multi_relay_mask_covers_hosts_topologies_and_route_only_next_hops() {
+    use super::{adapters, app::{App, NetworkItemKind, Tab, TopologyView}};
+    use crossterm::event::KeyCode;
+    let mut snap = super::tests::easytier_fixture();
+    let data = snap.data.as_mut().unwrap();
+    let mesh = snap.network.mesh.as_mut().unwrap();
+    mesh.relays.clear();
+    for (id, trust) in [("edge-a", "public"), ("relay-b", "shared")] {
+        data.hosts.insert(id.into(), serde_json::from_value(serde_json::json!({
+            "trust": trust, "bundles": ["mesh-relay"]
+        })).unwrap());
+        data.network.mesh.relays.push(id.into());
+        mesh.relays.push(crate::mesh::MeshRelayInfo { name: id.into(), rtt_ms: None });
+        let mut peer = snap.network.peers[0].clone();
+        peer.name = id.into();
+        peer.alias = id.into();
+        peer.route_class = crate::network::RouteClass::WanDirect;
+        snap.network.peers.push(peer);
+    }
+    mesh.peers[0].route = "mesh-relay";
+    mesh.peers[0].relay = Some("RELAY-B".into());
+    let mut app = App::new(snap);
+    app.set_tab(Tab::Network);
+    let inspector = |app: &App| {
+        let card = app.connection_cards.iter().find(|c| c.id == "mesh").unwrap();
+        serde_json::to_string(card.presentation(app.mask_ips)).unwrap()
+    };
+    assert!(inspector(&app).contains("mesh-relay (via RELAY-B)"));
+    press(&mut app, KeyCode::Char('m'));
+    let check = |text: String| {
+        for (id, label) in [("edge-a", "Edge Relay 1"), ("relay-b", "Edge Relay 2")] {
+            assert!(!text.to_lowercase().contains(id) && text.contains(label), "{text}");
+        }
+    };
+    assert!(inspector(&app).contains("mesh-relay (via Edge Relay 2)"));
+    check(inspector(&app));
+    for view in [TopologyView::Layered, TopologyView::Local] {
+        check(topology_text(&app, view));
+    }
+    for id in ["edge-a", "relay-b"] {
+        app.set_tab(Tab::Machines);
+        app.machine_idx = app.machine_names.iter().position(|n| n == id).unwrap();
+        check(screen(&mut app).join("\n"));
+        app.set_tab(Tab::Network);
+        app.network_idx = app.network_items.iter()
+            .position(|k| matches!(k, NetworkItemKind::Peer(n) if n == id)).unwrap();
+        check(screen(&mut app).join("\n"));
+    }
+    app.snapshot.network.mesh.as_mut().unwrap().peers[0].relay = Some("route-only".into());
+    app.refresh_connections();
+    assert_eq!(adapters::host_label(&app, "ROUTE-ONLY"), "Edge Relay 3");
+    assert!(inspector(&app).contains("via Edge Relay 3") && !inspector(&app).contains("route-only"));
+    // Sanitized context.json omits network.mesh.relays; mesh-relay bundle hosts still mask.
+    app.snapshot.data.as_mut().unwrap().network.mesh.relays.clear();
+    app.snapshot.network.mesh = None;
+    assert_eq!(adapters::host_label(&app, "relay-b"), "Edge Relay 2");
+}
+
+#[test]
 fn easytier_card_and_both_topologies_mask_addresses_and_relay() {
     use crate::tui::{
         adapters::{PeerVisualState, classify_peer_visual},

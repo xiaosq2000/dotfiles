@@ -1,0 +1,16 @@
+[Unit]
+Description=EasyTier zero-secret rootless mesh relay (--no-tun)
+After=network-online.target
+Wants=network-online.target
+ConditionFileIsExecutable=%h/.local/opt/dotfiles/easytier/current/easytier-core
+ConditionPathExists=%h/.config/dotfiles/mesh-relay/relay.toml
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+ExecStart=%h/.local/opt/dotfiles/easytier/current/easytier-core -c %h/.config/dotfiles/mesh-relay/relay.toml -r 127.0.0.1:23004 --rpc-portal-whitelist 0.0.0.0/32 --no-tun
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=default.target

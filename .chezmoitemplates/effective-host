@@ -58,6 +58,9 @@
 {{-     if and (hasKey $p "description") (not (kindIs "string" $p.description)) -}}
 {{-       fail (printf "profiles.%s.description must be a string" $parentName) -}}
 {{-     end -}}
+{{-     if has "mesh-relay" $p.bundles -}}
+{{-       fail (printf "profiles.%s: mesh-relay requires a concrete host" $parentName) -}}
+{{-     end -}}
 {{-     if has "mesh" $p.bundles -}}
 {{-       fail (printf "profiles.%s: mesh bundle is only allowed on concrete personal hosts" $parentName) -}}
 {{-     end -}}
@@ -100,6 +103,9 @@
 {{-     fail (printf "hosts.%s: invalid trust %q (expected public, shared or personal)" $hostName $trust) -}}
 {{-   end -}}
 {{-   $hasMesh := has "mesh" $effBundles -}}
+{{-   if and $hasMesh (has "mesh-relay" $effBundles) -}}
+{{-     fail (printf "hosts.%s: mesh and mesh-relay are mutually exclusive" $hostName) -}}
+{{-   end -}}
 {{-   if and $hasMesh (or (ne $trust "personal") (not $manageSystem)) -}}
 {{-     fail (printf "hosts.%s: mesh bundle requires trust = \"personal\" and manageSystem = true" $hostName) -}}
 {{-   end -}}
@@ -165,6 +171,9 @@
 {{-     if not (has $b $effBundles) -}}
 {{-       $effBundles = append $effBundles $b -}}
 {{-     end -}}
+{{-   end -}}
+{{-   if has "mesh-relay" $effBundles -}}
+{{-     fail (printf "profiles.%s: mesh-relay requires a concrete host" $profileName) -}}
 {{-   end -}}
 {{-   if has "mesh" $effBundles -}}
 {{-     fail (printf "profiles.%s: mesh bundle is only allowed on concrete personal hosts" $profileName) -}}

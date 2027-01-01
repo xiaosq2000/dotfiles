@@ -358,6 +358,7 @@ def check_sandbox_wrapper_isolation(
 
 FORBIDDEN_TRACKED_MESH_PREFIXES = (
     ".config/dotfiles/mesh",
+    ".config/dotfiles/mesh-relay",
     ".local/share/dotfiles/mesh",
     ".local/share/dotfiles/personal/mesh",
     ".local/state/dotfiles/mesh",
@@ -454,6 +455,8 @@ def check_encrypted_files_and_policy(tracked: list[tuple[str, str]], policy: dic
                 fail(f"{rel}: working-tree file begins with an age ciphertext header")
 
     for path in ("private_dot_config/dotfiles/private_mesh/config",
+                 "private_dot_config/dotfiles/mesh-relay/relay.toml",
+                 "private_dot_config/dotfiles/private_mesh-relay/relay.toml",
                  "dot_local/share/dotfiles/mesh/file",
                  "dot_local/share/dotfiles/private_personal/mesh/manifest.toml",
                  "dot_local/state/dotfiles/mesh/enabled"):
@@ -727,8 +730,8 @@ def check_chezmoidata_invariants(profiles: dict, tools: dict, downloads: dict, v
         for b in spec.get("bundles", []):
             if b not in bundles:
                 fail(f"profiles.{p_name}: unknown bundle {b!r}")
-            if b in ("alma", "mesh"):
-                fail(f"profiles.{p_name}: {b} bundle is only allowed on concrete personal hosts")
+            if b in ("alma", "mesh", "mesh-relay"):
+                fail(f"profiles.{p_name}: {b} bundle is only allowed on concrete hosts")
         if "manageSystem" in spec and not isinstance(spec["manageSystem"], bool):
             fail(f"profiles.{p_name}.manageSystem must be a boolean")
 
