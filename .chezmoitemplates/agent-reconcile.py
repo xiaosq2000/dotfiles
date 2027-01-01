@@ -408,18 +408,28 @@ def reconcile_pi_settings(raw, spec):
         after = {"$schema": PI_SETTINGS_SCHEMA, **after}
 
     wanted = {name: f"npm:{name}" for name in pi_cfg.get("packages", [])}
+    # Pi treats npm and Git as distinct installs. Keep the repository alias
+    # even after a temporary pin is lifted so we never load both copies.
+    git_names = {}
+    for name, pin in pi_cfg.get("gitPackages", {}).items():
+        repo = pin["repo"]
+        if name not in wanted or not re.fullmatch(r"github\.com/[\w.-]+/[\w.-]+", repo):
+            raise ValueError(f"invalid Git package: {name}")
+        git_names[f"git:{repo}"] = name
+        if "commit" in pin:
+            if not re.fullmatch(r"[0-9a-f]{40}", pin["commit"]):
+                raise ValueError(f"expected full Git commit for {name}")
+            wanted[name] = f"git:{repo}@{pin['commit']}"
+
     merged = []
     seen = set()
     for entry in packages:
         source = entry.get("source") if isinstance(entry, dict) else entry
-        name = next(
-            (
-                n
-                for n in wanted
-                if isinstance(source, str) and (source == f"npm:{n}" or source.startswith(f"npm:{n}@"))
-            ),
-            None,
-        )
+        name = None
+        if isinstance(source, str):
+            name = git_names.get(source.partition("@")[0])
+            if name is None:
+                name = next((n for n in wanted if source == f"npm:{n}" or source.startswith(f"npm:{n}@")), None)
         if name is None:
             merged.append(entry)
         elif name not in seen:

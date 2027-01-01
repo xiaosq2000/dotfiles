@@ -30,7 +30,7 @@ def run_reconcile(target, raw, spec):
     )
 
 
-base_spec = {
+base_spec: dict = {
     "agents": AGENTS,
     "bundles": ["core", "dev", "desktop"],
     "claude_profile": "strict",
@@ -68,7 +68,11 @@ strict = json.loads(run_reconcile("claude-settings", "", {**overlay_spec, "claud
 assert strict["env"]["DISABLE_TELEMETRY"] == "1"
 pi = json.loads(run_reconcile("pi-settings", json.dumps({"defaultTools": AGENTS["pi"]["defaultTools"]}), overlay_spec).stdout)
 assert json.loads(run_reconcile("pi-settings", '{"defaultTools":[]}', overlay_spec).stdout)["defaultTools"] == []
-assert pi["packages"] == [f"npm:{name}" for name in [*AGENTS["pi"]["packages"], "shared", "local"]]
+toolkit_repo = "git:github.com/awoaCrim/pi-openai-toolkit"
+toolkit_pin = AGENTS["pi"]["gitPackages"]["pi-openai-toolkit"]
+toolkit_source = f"{toolkit_repo}@{toolkit_pin['commit']}" if "commit" in toolkit_pin else "npm:pi-openai-toolkit"
+pi_wanted = [toolkit_source if name == "pi-openai-toolkit" else f"npm:{name}" for name in AGENTS["pi"]["packages"]]
+assert pi["packages"] == [*pi_wanted, "npm:shared", "npm:local"]
 assert pi["skills"] == [*AGENTS["pi"]["skills"], "extra"]
 assert pi["enabledModels"] == ["local"] and pi["defaultTools"] == ["+read"] and pi["selfUpdateCommand"] == []
 assert pi["subagents"]["modelScope"] == {"allow": ["local"]}
@@ -213,7 +217,6 @@ assert run_reconcile("agy-mcp", am_res.stdout, mcp_spec).stdout == am_res.stdout
 # 5. Pi settings: preserves interactive model/thinking prefs and local/object packages,
 #    deduplicates pinned specs, merges declarative runtime settings,
 #    and preserves local model choices.
-pi_wanted = [f"npm:{name}" for name in AGENTS["pi"]["packages"]]
 pi_first_name = AGENTS["pi"]["packages"][0]
 pi_second_name = AGENTS["pi"]["packages"][1]
 pi_local_pkg = {"source": "npm:local-only", "extensions": []}
@@ -259,10 +262,10 @@ assert pi_out["theme"] == "local-theme"
 assert pi_out["npmCommand"] == ["pnpm"]
 assert pi_out["packages"] == [
     pi_local_pkg,
-    f"npm:{pi_first_name}",
+    pi_wanted[0],
     f"npm:{pi_first_name}-extra",
-    {"source": f"npm:{pi_second_name}", "skills": ["-disabled-skill"]},
-    *[src for src in pi_wanted if src not in {f"npm:{pi_first_name}", f"npm:{pi_second_name}"}],
+    {"source": pi_wanted[1], "skills": ["-disabled-skill"]},
+    *pi_wanted[2:],
 ], pi_out["packages"]
 assert pi_out["defaultTools"] == ["+grep", *AGENTS["pi"]["defaultTools"]], pi_out["defaultTools"]
 assert pi_out["skills"] == ["~/.custom-skills", *AGENTS["pi"]["skills"]], pi_out["skills"]
@@ -280,6 +283,28 @@ assert "agentOverridesByProvider" not in pi_out["subagents"]
 assert run_reconcile("pi-settings", pi_res.stdout, base_spec).stdout == pi_res.stdout
 compact_pi = json.dumps(pi_out, separators=(",", ":"))
 assert run_reconcile("pi-settings", compact_pi, base_spec).stdout == compact_pi
+
+# A Git pin replaces npm in place, keeps resource filters, and can return to npm.
+pin_spec = copy.deepcopy(base_spec)
+pin = pin_spec["agents"]["pi"]["gitPackages"]["pi-openai-toolkit"]
+pin["commit"] = "a" * 40
+unrelated = f"{toolkit_repo}-extra@v1"
+mixed = json.dumps({"packages": [
+    {"source": "npm:pi-openai-toolkit", "extensions": []},
+    f"{toolkit_repo}@old", unrelated, "npm:pi-openai-toolkit@1.0.0",
+]})
+pinned = run_reconcile("pi-settings", mixed, pin_spec).stdout
+assert json.loads(pinned)["packages"] == [
+    {"source": f"{toolkit_repo}@{'a' * 40}", "extensions": []}, unrelated, *pi_wanted[1:],
+]
+assert run_reconcile("pi-settings", pinned, pin_spec).stdout == pinned
+pin["commit"] = "main"
+invalid_pin = run_reconcile("pi-settings", pinned, pin_spec)
+assert invalid_pin.stdout == pinned and "unchanged" in invalid_pin.stderr
+del pin["commit"]
+assert json.loads(run_reconcile("pi-settings", pinned, pin_spec).stdout)["packages"] == [
+    {"source": "npm:pi-openai-toolkit", "extensions": []}, unrelated, *pi_wanted[1:],
+]
 
 # Explicit empty defaultTools opt-out and per-agent modelScope.agents are preserved.
 pi_optout_in = json.dumps({
