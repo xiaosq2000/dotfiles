@@ -56,6 +56,7 @@ masked_dirs = [
     ".local/share/dotfiles/alma",
     ".config/dotfiles/alma",
     ".config/dotfiles/mesh",
+    ".config/dotfiles/mesh-relay",
     ".local/share/dotfiles/mesh",
     ".config/dotfiles/wireguard",
     ".local/share/dotfiles/personal",

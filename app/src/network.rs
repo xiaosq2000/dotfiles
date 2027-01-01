@@ -1936,6 +1936,7 @@ mod tests {
                 hostname: "anchor".into(),
                 ipv4: "100.64.10.2".parse().unwrap(),
                 route: "mesh-direct",
+                relay: None,
                 rtt_ms: Some(8.0),
                 proxy_cidrs: vec![
                     "100.64.11.1/32".into(),
@@ -2033,6 +2034,7 @@ mod tests {
                 hostname: "anchor".into(),
                 ipv4: "192.0.2.2".parse().unwrap(),
                 route: "mesh-direct",
+                relay: None,
                 rtt_ms: None,
                 proxy_cidrs: vec![format!("{address}/32")],
             }],
@@ -2114,6 +2116,7 @@ mod tests {
             hostname: "relay-anchor".into(),
             ipv4: "100.64.10.2".parse().unwrap(),
             route: "mesh",
+            relay: None,
             rtt_ms: None,
             proxy_cidrs: vec![format!("{address}/32")],
         });
@@ -2168,6 +2171,7 @@ mod tests {
                 hostname: "anchor".into(),
                 ipv4: "192.0.2.1".parse().unwrap(),
                 route: "mesh-direct",
+                relay: None,
                 rtt_ms: None,
                 proxy_cidrs: vec!["127.0.0.1/32".into()],
             }],
@@ -2459,7 +2463,7 @@ Inter-|   Receive                                                |  Transmit
         assert_eq!(mesh_rtt_ms(&mesh), Some(7.));
         mesh.peers = [28., 11.].map(|ms| mesh::MeshPeerInfo {
             hostname: String::new(), ipv4: Ipv4Addr::LOCALHOST, route: "mesh-direct",
-            rtt_ms: Some(ms), proxy_cidrs: vec![],
+            relay: None, rtt_ms: Some(ms), proxy_cidrs: vec![],
         }).into();
         assert_eq!(mesh_rtt_ms(&mesh), Some(11.));
         mesh.interface = false;

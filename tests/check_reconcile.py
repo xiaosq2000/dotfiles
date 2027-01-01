@@ -346,6 +346,22 @@ sys.exit(0)
 
 
 def test_cli_scoping_and_fail_closed() -> None:
+    with ReconcileEnv() as env:
+        relay = {"bundles": ["mesh-relay"], "trust": "shared", "manage_system": False}
+        env.write_cfg(relay)
+        (env.home / ".config").chmod(0o755)
+        env.cfg_path.parent.chmod(0o700)
+        args = ["--domain", "user-services"]
+        assert env.run_json(args)[1]["domains"]["user-services"]["reason"] == "mesh_relay_binary_missing"
+        for invalid in (
+            {**relay, "kind": "profile", "host": "", "trust": "public"},
+            {"trust": "personal", "manage_system": True, "bundles": ["mesh", "mesh-relay"]},
+            {**relay, "selection": {"downloads": []}},
+        ):
+            env.write_cfg(invalid)
+            res = env.run(args, check=False)
+            assert res.returncode != 0 and "mesh-relay" in res.stderr, res
+
     with ReconcileEnv("dotfiles-rec-scope-") as env:
         env.write_cfg({"target": "desktop", "kind": "profile", "host": "", "profile": "desktop", "bundles": ["core", "dev", "agents", "desktop"]})
 

@@ -12,6 +12,9 @@ machine flags (zero $HOME lstat probes). Idempotent and hermetic.
 {{-   $dirs = append $dirs ".local/share/dotfiles/alma" -}}
 {{-   $dirs = append $dirs ".config/dotfiles/alma" -}}
 {{- end -}}
+{{- if has "mesh-relay" $h.bundles -}}
+{{-   $dirs = append $dirs ".config/dotfiles/mesh-relay" -}}
+{{- end -}}
 {{- if $h.mesh -}}
 {{-   $dirs = append $dirs ".local/state/dotfiles" -}}
 {{-   $dirs = append $dirs ".local/state/dotfiles/mesh" -}}

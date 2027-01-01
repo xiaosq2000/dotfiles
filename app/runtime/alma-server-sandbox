@@ -124,6 +124,7 @@ DEFAULT_POLICY = {
             ALMA_OWN_DATA_REL,
             ".config/dotfiles/alma",
             ".config/dotfiles/mesh",
+            ".config/dotfiles/mesh-relay",
             ".local/share/dotfiles/mesh",
             ".config/dotfiles/wireguard",
             ".local/share/dotfiles/personal",

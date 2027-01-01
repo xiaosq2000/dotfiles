@@ -509,7 +509,10 @@ fn connection(app: &App, kind: Control, idx: usize, mask: bool) -> ControlCard {
                         &private(&peer.hostname, mask),
                         &format!(
                             "{} · {} · {}",
-                            peer.route,
+                            peer.route_label(|r| {
+                                let label = host_label_for(app, r, mask);
+                                if mask && label == r { private(r, true) } else { label.into_owned() }
+                            }),
                             private(&peer.ipv4.to_string(), mask),
                             rtt(peer.rtt_ms)
                         ),
@@ -891,16 +894,21 @@ fn private_host<'a>(snapshot: &crate::model::FullSnapshot, name: &'a str) -> Cow
     }
     let data = snapshot.data.as_ref();
     let mut relays = Vec::new();
-    let configured = data.into_iter().flat_map(|d| &d.network.mesh.relays);
+    let configured = data.into_iter().flat_map(|d| d.network.mesh.relays.iter().map(String::as_str));
+    let mut bundle_relays: Vec<&str> = data.into_iter().flat_map(|d| {
+        d.hosts.keys().filter(|id| d.resolve_host(id).is_ok_and(|s| s.mesh_relay())).map(String::as_str)
+    }).collect();
+    bundle_relays.sort_by_key(|id| (data.map_or(usize::MAX, |d| d.network.order_index(id)), *id));
     let mut live: Vec<_> = snapshot.network.mesh.iter()
-        .flat_map(|m| m.relays.iter().map(|r| &r.name))
+        .flat_map(|m| m.relays.iter().map(|r| r.name.as_str())
+            .chain(m.peers.iter().filter_map(|p| p.relay.as_deref())))
         .collect();
     live.sort_by_key(|id| id.to_ascii_lowercase());
-    for id in configured.chain(live) {
+    for id in configured.chain(bundle_relays).chain(live) {
         if !id.trim().is_empty() && !sensitive_address(id)
             && !relays.iter().any(|r: &&str| r.eq_ignore_ascii_case(id))
         {
-            relays.push(id.as_str());
+            relays.push(id);
         }
     }
     if let Some(idx) = relays.iter().position(|r| r.eq_ignore_ascii_case(name)) {
@@ -957,7 +965,7 @@ pub(super) fn tunnel_toast(app: &App, targets: &[String], verb: &str) -> Toast {
 
 pub(super) fn topology(app: &App) -> Vec<TopologyContribution> {
     use super::topology::{
-        EdgeState, NodeState, TopologyContribution::*, TopologyEdge, TopologyNode,
+        EdgeState, NodeState, Rank, TopologyContribution::*, TopologyEdge, TopologyNode, node_rank,
     };
     let net = &app.snapshot.network;
     let data = app.snapshot.data.as_ref();
@@ -1004,31 +1012,7 @@ pub(super) fn topology(app: &App) -> Vec<TopologyContribution> {
         } else {
             relays.iter().map(String::as_str).collect()
         };
-        for spec in resolved_hosts.iter().filter(|s| s.mesh()) {
-            let name = &spec.name;
-            let relayed = active_mesh.is_some_and(|m| m.peers.iter().any(|p| {
-                RouteClass::from_mesh(p) == RouteClass::MeshRelay && (name == &net.machine || p.hostname.eq_ignore_ascii_case(name))
-            })) || net.peers.iter().any(|p| {
-                p.route_class == RouteClass::MeshRelay && (name == &net.machine
-                    || p.proxy_anchor.as_ref().unwrap_or(&p.name).eq_ignore_ascii_case(name))
-            });
-            for &from in &ingress {
-                let connected = live_relays.iter().any(|r| {
-                    from == "@mesh" || (ingress.len() == 1 && live_relays.len() == 1)
-                        || r.name.eq_ignore_ascii_case(from)
-                });
-                // The RPC projection retains route class, not the next hop. With multiple
-                // live relays a relayed route cannot identify which one carries traffic.
-                let state = if connected && relayed && live_relays.len() == 1 {
-                    EdgeState::Active
-                } else if connected {
-                    EdgeState::Info
-                } else {
-                    EdgeState::Off
-                };
-                link(from, name, "mesh", "mesh relay", state);
-            }
-        }
+        // Proxy wins a same-state tie when the SSH target also runs a relay.
         if let Some(data) = data {
             for (anchor, targets) in &data.network.mesh.proxies {
                 for target in targets {
@@ -1038,6 +1022,52 @@ pub(super) fn topology(app: &App) -> Vec<TopologyContribution> {
                     });
                     link(anchor, target, "mesh", "mesh proxy", if active { EdgeState::Active } else { EdgeState::Off });
                 }
+            }
+        }
+        for &from in &ingress {
+            let matched = live_relays.iter().find(|r| {
+                from == "@mesh" || (ingress.len() == 1 && live_relays.len() == 1)
+                    || r.name.eq_ignore_ascii_case(from)
+            });
+            let via = |hop: Option<&str>| {
+                matched.is_some_and(|r| hop.map_or(live_relays.len() == 1, |name| {
+                    if from == "@mesh" {
+                        live_relays.iter().any(|lr| !lr.name.is_empty() && name.eq_ignore_ascii_case(&lr.name))
+                    } else {
+                        (!r.name.is_empty() && name.eq_ignore_ascii_case(&r.name))
+                            || name.eq_ignore_ascii_case(from)
+                    }
+                }))
+            };
+            let relay_spec = resolved_hosts.iter().find(|s| s.name == from);
+            let left = from == "@mesh" || node_rank(from, relay_spec, data, &net.machine) == Rank::Ingress;
+            for spec in resolved_hosts.iter().filter(|s| s.mesh()) {
+                let host = &spec.name;
+                let involves = |name: &str| host == &net.machine || name.eq_ignore_ascii_case(host);
+                let active = active_mesh.is_some_and(|m| {
+                    m.peers.iter().any(|p| {
+                        RouteClass::from_mesh(p) == RouteClass::MeshRelay && involves(&p.hostname)
+                            && via(p.relay.as_deref())
+                    }) || net.peers.iter().any(|p| {
+                        let anchor = p.proxy_anchor.as_ref().unwrap_or(&p.name);
+                        if p.route_class != RouteClass::MeshRelay || !involves(anchor) {
+                            return false;
+                        }
+                        let ip = p.probe_ip.as_deref().and_then(|s| s.parse().ok());
+                        let route = m.peers.iter().find(|r| r.hostname.eq_ignore_ascii_case(anchor) || Some(r.ipv4) == ip)
+                            .or_else(|| m.proxy_anchor(ip?));
+                        via(route.and_then(|r| r.relay.as_deref()))
+                    })
+                });
+                let state = if active {
+                    EdgeState::Active
+                } else if matched.is_some() {
+                    EdgeState::Info
+                } else {
+                    EdgeState::Off
+                };
+                let (src, dst) = if left { (from, host.as_str()) } else { (host.as_str(), from) };
+                link(src, dst, "mesh", "mesh relay", state);
             }
         }
     }

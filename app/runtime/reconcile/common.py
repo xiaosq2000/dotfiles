@@ -236,6 +236,19 @@ def validate_config(data: Any, path: Path) -> dict[str, Any]:
     trust = effective_trust(data)
     if kind == "profile" and trust != "public":
         raise ConfigError(f"{path}: profiles must use public trust")
+    if "mesh-relay" in data["bundles"]:
+        if kind != "host":
+            raise ConfigError(f"{path}: mesh-relay requires a concrete host")
+        if "mesh" in data["bundles"]:
+            raise ConfigError(f"{path}: mesh and mesh-relay are mutually exclusive")
+    selection = data.get("selection")
+    if (
+        ("mesh" in data["bundles"] or "mesh-relay" in data["bundles"])
+        and isinstance(selection, dict)
+        and isinstance(selection.get("downloads"), list)
+        and "easytier" not in selection["downloads"]
+    ):
+        raise ConfigError(f"{path}: mesh and mesh-relay require easytier in selection.downloads")
     for bundle in ("alma", "mesh"):
         selected = bundle in data["bundles"]
         if bundle in data and data[bundle] is not selected:

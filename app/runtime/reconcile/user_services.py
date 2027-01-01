@@ -1,4 +1,4 @@
-"""User-services domain: user systemd units, WG drop-in, and Alma live process verification."""
+"""User systemd units, network drop-ins, and live payload verification."""
 
 from __future__ import annotations
 
@@ -26,6 +26,8 @@ from .common import (
 )
 from .handoff import evaluate_service_handoff, parse_companion_ownership
 
+_RELAY_UNIT = "dotfiles-mesh-relay.service"
+_RELAY_DIR = Path(".config/dotfiles/mesh-relay")
 VALID_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _BUS_DEFERRED_REC: dict[str, Any] = {
     "status": "deferred",
@@ -263,6 +265,7 @@ def _key_in_only(key: str, only: set[str]) -> bool:
         or ("vpns" in only and key in ("vpn-unit", "vpns-config"))
         or ("wg" in only and key.startswith("wg-"))
         or ("alma" in only and key.startswith("alma-"))
+        or ("mesh-relay" in only and key.startswith("mesh-relay-"))
     )
 
 
@@ -281,17 +284,19 @@ def _build_final_state(
     vpns: list[str],
     has_wg: bool,
     has_alma: bool,
+    has_mesh_relay: bool,
     merged_digests: dict[str, str],
     items: dict[str, dict[str, Any]],
     only: set[str] | None,
 ) -> dict[str, Any]:
     if only is None:
-        return {"tunnels": tunnels, "vpns": vpns, "wg": has_wg, "alma": has_alma, "digests": merged_digests, "items": items}
+        return {"tunnels": tunnels, "vpns": vpns, "wg": has_wg, "alma": has_alma, "mesh_relay": has_mesh_relay, "digests": merged_digests, "items": items}
     return {
         "tunnels": tunnels if "tunnels" in only else list(prev_state.get("tunnels") or []),
         "vpns": vpns if "vpns" in only else list(prev_state.get("vpns") or []),
         "wg": has_wg if "wg" in only else bool(prev_state.get("wg")),
         "alma": has_alma if "alma" in only else bool(prev_state.get("alma")),
+        "mesh_relay": has_mesh_relay if "mesh-relay" in only else bool(prev_state.get("mesh_relay")),
         "digests": merged_digests,
         "items": items,
     }
@@ -392,11 +397,50 @@ def _reconcile_tunnels(run: _ServiceRun, plan: _TemplatedPlan, phase: str, issue
 # --- Companion-extractable service group (vpns, wg, alma; M4 boundary) --------------------------
 
 
+def _opt_artifact_id(home: Path, pkg: str, rel_bin: str) -> str:
+    path = home / ".local/opt/dotfiles" / pkg / "current" / rel_bin
+    if not os.access(path, os.X_OK):
+        return "absent"
+    return _sha256_regular_fd(path) or "absent"
+
+
+def _relay_config_digest(home: Path) -> str:
+    """Pin each ancestor from / and hash only the verified descriptor, never a reopened path."""
+    uid = os.getuid()
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+    home_parts = home.parts[1:]
+    try:
+        with contextlib.ExitStack() as stack:
+            parent = None
+            for idx, part in enumerate(("/", *home_parts, *_RELAY_DIR.parts)):
+                parent = os.open(part, flags, dir_fd=parent)
+                stack.callback(os.close, parent)
+                meta = os.fstat(parent)
+                sticky_root = 0 < idx < len(home_parts) and meta.st_uid == 0 and bool(meta.st_mode & stat.S_ISVTX)
+                if meta.st_uid not in (0, uid) or (meta.st_mode & 0o022 and not sticky_root):
+                    raise OSError("unsafe owner or writable mesh-relay ancestor")
+                if idx == len(home_parts) + len(_RELAY_DIR.parts) and (
+                    meta.st_uid != uid or stat.S_IMODE(meta.st_mode) != 0o700
+                ):
+                    raise OSError("mesh-relay must be owned by you with mode 0700")
+            fd = os.open("relay.toml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            stack.callback(os.close, fd)
+            meta = os.fstat(fd)
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != uid or stat.S_IMODE(meta.st_mode) != 0o600:
+                raise OSError("relay.toml must be a regular file owned by you with mode 0600")
+            digest = hashlib.sha256()
+            while chunk := os.read(fd, 1 << 20):
+                digest.update(chunk)
+            return digest.hexdigest()
+    except FileNotFoundError:
+        return "absent"
+
+
 def alma_artifact_id(home: Path) -> str:
     """Compute a FIFO-safe cryptographic identity for the installed alma-server payload."""
     cur_path = home / ".local/opt/dotfiles/alma-server/current"
-    bin_sha = _sha256_regular_fd(cur_path / "bin/alma-server")
-    if bin_sha is None:
+    bin_sha = _opt_artifact_id(home, "alma-server", "bin/alma-server")
+    if bin_sha == "absent":
         return "absent"
     rel = ""
     with contextlib.suppress(OSError):
@@ -416,18 +460,18 @@ def alma_artifact_id(home: Path) -> str:
     return f"rel:{rel}:ver:{ver}:sha256:{bin_sha}" if (rel or ver) else f"sha256:{bin_sha}"
 
 
-def _alma_running_stale_release(ctx: ReconcileContext, systemctl: str) -> str | None:
-    """Return a reason string if any process in alma-server.service runs a non-current release."""
-    alma_root = ctx.home / ".local/opt/dotfiles/alma-server"
-    cur_path = alma_root / "current"
+def _user_unit_running_stale(ctx: ReconcileContext, systemctl: str, unit: str, pkg: str) -> str | None:
+    """Return a reason string if any process in the unit runs a non-current release."""
+    pkg_root = ctx.home / ".local/opt/dotfiles" / pkg
+    cur_path = pkg_root / "current"
     if not cur_path.exists():
         return None
     want_dir = os.path.realpath(str(cur_path))
     want_prefix = want_dir.rstrip("/") + "/"
-    root_prefix = os.path.realpath(str(alma_root)).rstrip("/") + "/"
+    root_prefix = os.path.realpath(str(pkg_root)).rstrip("/") + "/"
 
     pids: set[int] = set()
-    cg = run_cmd([systemctl, "--user", "show", "-p", "ControlGroup", "--value", "alma-server.service"], env=ctx.env, timeout=5)
+    cg = run_cmd([systemctl, "--user", "show", "-p", "ControlGroup", "--value", unit], env=ctx.env, timeout=5)
     if cg.returncode == 0 and cg.stdout.strip():
         rel_cg = cg.stdout.strip().lstrip("/")
         for base in (Path("/sys/fs/cgroup"), Path("/sys/fs/cgroup/systemd")):
@@ -439,7 +483,7 @@ def _alma_running_stale_release(ctx: ReconcileContext, systemctl: str) -> str | 
                         with contextlib.suppress(OSError):
                             pids.update(int(ln.strip()) for ln in (Path(dirpath) / "cgroup.procs").read_text(encoding="utf-8").splitlines() if ln.strip().isdigit())
     if not pids:
-        mp = run_cmd([systemctl, "--user", "show", "-p", "MainPID", "--value", "alma-server.service"], env=ctx.env, timeout=5)
+        mp = run_cmd([systemctl, "--user", "show", "-p", "MainPID", "--value", unit], env=ctx.env, timeout=5)
         if mp.returncode == 0 and mp.stdout.strip().isdigit() and int(mp.stdout.strip()) > 0:
             pids.add(int(mp.stdout.strip()))
 
@@ -631,13 +675,14 @@ def reconcile_user_services(
     prev_entry: dict[str, Any] | None = None,
     only: set[str] | None = None,
 ) -> DomainOutcome:
-    """Reconcile user systemd units, enablement links, WG drop-in, and Alma live version."""
+    """Reconcile user units, enablement links, network drop-ins, and running payloads."""
     run_all = only is None
     do_refresh = run_all or "refresh" in only
     do_tunnels = run_all or "tunnels" in only
     do_vpns = run_all or "vpns" in only
     do_wg = run_all or "wg" in only
     do_mesh = run_all or "mesh" in only
+    do_mesh_relay = run_all or "mesh-relay" in only
     do_alma = run_all or "alma" in only
 
     prev_state = (prev_entry or {}).get("state")
@@ -670,6 +715,9 @@ def reconcile_user_services(
 
     refresh_owner = _companion_owner_for_unit(companion_owned, "refresh-rate-on-power.service")
     wg_owner = _companion_owner_for_unit(companion_owned, "wg.service")
+    relay_owner = _companion_owner_for_unit(companion_owned, _RELAY_UNIT)
+    has_mesh_relay = do_mesh_relay and ctx.has_bundle("mesh-relay") and relay_owner is None
+    prev_relay = bool(prev_state.get("mesh_relay"))
     alma_owner = _companion_owner_for_unit(companion_owned, "alma-server.service")
     has_refresh = ctx.config.get("refresh_service") is True and refresh_owner is None if do_refresh else False
     has_wg = ctx.config.get("wg") is True and wg_owner is None if do_wg else False
@@ -706,6 +754,28 @@ def reconcile_user_services(
     ssh_config_missing = do_tunnels and bool(tunnels) and ssh_config_digest == "absent"
 
     expected_digests: dict[str, str] = {}
+    relay_deferred = None
+    if has_mesh_relay:
+        try:
+            config_id = _relay_config_digest(ctx.home)
+        except OSError as exc:
+            msg = f"unsafe mesh-relay/relay.toml or ancestor (no symlinks allowed): {exc}"
+            items["mesh-relay"] = error_item_record([msg], reason="service_failed", plural_noun="service")
+            return _err(msg, [msg], state={**prev_state, "items": items})
+        binary_id = _opt_artifact_id(ctx.home, "easytier", "easytier-core")
+        if binary_id == "absent" or config_id == "absent":
+            missing = "binary" if binary_id == "absent" else "config"
+            relay_deferred = {
+                "status": "deferred", "reason": f"mesh_relay_{missing}_missing",
+                "summary": f"mesh-relay {missing} missing", "issues": [],
+                "retry_hint": ("Run `dotfiles sync` without `--no-externals`" if missing == "binary"
+                               else "Provision ~/.config/dotfiles/mesh-relay/relay.toml (0600) and run `dotfiles sync`"),
+            }
+        expected_digests.update({
+            "mesh-relay-unit": str(digests.get("mesh_relay_unit") or ""),
+            "mesh-relay-bin": binary_id,
+            "mesh-relay-config": config_id,
+        })
     if do_refresh and has_refresh:
         expected_digests.update({"refresh-unit": str(digests.get("refresh_unit") or ""), "refresh-helper": str(digests.get("refresh_helper") or "")})
     if do_tunnels and tunnels:
@@ -804,12 +874,23 @@ def reconcile_user_services(
         runtime_version=alma_runtime,
     )
 
+    relay_ready = has_mesh_relay and relay_deferred is None
+    relay_plan = _SingleUnitPlan(
+        changed=relay_ready and (not prev_relay or any(
+            prev_digests.get(k) != v for k, v in expected_digests.items() if k.startswith("mesh-relay-")
+        )),
+        missing_link=relay_ready and _needs_symlink(wants_dir / _RELAY_UNIT, f"../{_RELAY_UNIT}"),
+        removed=do_mesh_relay and evaluate_service_handoff(
+            _RELAY_UNIT, selected=has_mesh_relay, previously_managed=prev_relay, companion_owner=relay_owner,
+        ).allowed,
+    )
     private_dirs_needed = [
+        *([ctx.home / _RELAY_DIR] if has_mesh_relay else []),
         *([ctx.xdg_data / "dotfiles/vpn"] if do_vpns and vpns else []),
         *([ctx.xdg_data / "dotfiles/wg"] if do_wg and has_wg else []),
         *([ctx.xdg_data / "dotfiles/alma", ctx.xdg_config / "dotfiles/alma"] if do_alma and has_alma else []),
     ]
-    sub_issues: dict[str, list[str]] = {k: [] for k in ("refresh", "tunnels", "vpns", "wg", "mesh", "alma")}
+    sub_issues: dict[str, list[str]] = {k: [] for k in ("refresh", "tunnels", "vpns", "wg", "mesh", "mesh-relay", "alma")}
 
     # This item needs neither a user bus nor a systemd restart.
     try:
@@ -827,6 +908,7 @@ def reconcile_user_services(
             ("tunnels", do_tunnels, bool(tunnel_plan.removed_units or tunnel_plan.changed or tunnel_plan.missing_links), _SSH_MISSING_REC if ssh_config_missing else None, bool(tunnels)),
             ("vpns", do_vpns, bool(vpn_plan.removed_units or vpn_plan.changed), None, bool(vpns)),
             ("mesh", do_mesh, False, mesh_deferred, ctx.has_bundle("mesh")),
+            ("mesh-relay", do_mesh_relay, relay_plan.removed or relay_ready, relay_deferred, has_mesh_relay),
             ("wg", do_wg, bool(wg_plan.removed or wg_plan.changed), wg_deferred, has_wg),
             ("alma", do_alma, bool(alma_plan.removed or alma_plan.changed or alma_plan.missing_link or (has_alma and not alma_enabled and alma_plan.wants_to_remove)), alma_deferred, has_alma),
         )
@@ -868,11 +950,19 @@ def reconcile_user_services(
     needs_systemd = bool(
         refresh_changed or tunnel_plan.removed_units or tunnel_plan.changed or tunnel_plan.missing_links
         or vpn_plan.removed_units or vpn_plan.changed or wg_plan.removed or wg_plan.changed
+        or relay_plan.removed or relay_plan.changed or relay_plan.missing_link
         or alma_plan.removed or alma_plan.changed or alma_plan.missing_link or (do_alma and has_alma and not alma_enabled and alma_plan.wants_to_remove)
     )
-    has_scoped_unit = (do_refresh and has_refresh) or (do_tunnels and bool(tunnels)) or (do_vpns and bool(vpns)) or (do_wg and has_wg) or (do_alma and has_alma)
+    has_other_units = bool(has_refresh or tunnels or vpns or has_wg or has_alma)
+    has_scoped_unit = has_mesh_relay or has_other_units
     persisted_tunnels = tunnel_plan.prev_builtin if ssh_config_missing else tunnels
     persisted_wg = (prev_wg and wg_owner is None) if wg_topology_missing else has_wg
+
+    def _final_state() -> dict[str, Any]:
+        return _build_final_state(
+            prev_state, persisted_tunnels, vpns, persisted_wg, has_alma, has_mesh_relay,
+            _merge_digests(prev_digests, expected_digests, only), items, only,
+        )
 
     if not has_scoped_unit and not needs_systemd:
         _update_in_scope_items()
@@ -882,30 +972,41 @@ def reconcile_user_services(
                 "user-services", status="ok", summary=", ".join(actions) or "up to date", actions=actions, state=state_out)
         if run_all:
             return DomainOutcome("user-services", status="ok", summary="no user services declared", reason="not_selected", state={"items": {}})
-        scoped_state = _build_final_state(prev_state, persisted_tunnels, vpns, persisted_wg, has_alma, _merge_digests(prev_digests, expected_digests, only), items, only)
+        scoped_state = _final_state()
         return DomainOutcome("user-services", status="ok", summary="up to date", reason="not_selected", state=prev_state if ctx.dry_run else scoped_state)
 
     # Probe user systemd bus BEFORE mutating any wants/ symlinks or unit files.
-    systemctl = resolve_tool("systemctl", ctx.env, ctx.home)
+    probe_bus = needs_systemd or relay_ready or has_other_units
+    systemctl = resolve_tool("systemctl", ctx.env, ctx.home) if probe_bus else None
     bus_ok = bool(systemctl and run_cmd([systemctl, "--user", "show-environment"], env=ctx.env, timeout=5).returncode == 0)
 
-    if alma_plan.runtime_version and bus_ok and systemctl:
-        alma_active = _unit_is_active(ctx, systemctl, "alma-server.service", sub_issues["alma"])
-        if alma_active is True:
-            if alma_stale_reason := _alma_running_stale_release(ctx, systemctl):
-                alma_plan.changed = needs_systemd = True
-                ctx.log(f"user-services: alma-server stale ({alma_stale_reason}); restarting")
-        elif alma_active is False:
-            alma_plan.changed = needs_systemd = True
-        else:
-            items["alma"] = error_item_record(sub_issues["alma"], reason="service_failed", plural_noun="service")
-            return _err(sub_issues["alma"][0], list(sub_issues["alma"]), state={**prev_state, "items": items})
+    relay_active = False
+    if bus_ok and systemctl:
+        for key, unit, pkg, ready, plan in (
+            ("alma", "alma-server.service", "alma-server", bool(alma_plan.runtime_version), alma_plan),
+            ("mesh-relay", _RELAY_UNIT, "easytier", relay_ready, relay_plan),
+        ):
+            if not ready:
+                continue
+            active = _unit_is_active(ctx, systemctl, unit, sub_issues[key])
+            if active is None:
+                items[key] = error_item_record(sub_issues[key], reason="service_failed", plural_noun="service")
+                return _err(sub_issues[key][0], list(sub_issues[key]), state={**prev_state, "items": items})
+            if key == "mesh-relay":
+                relay_active = active
+            if not active:
+                plan.changed = needs_systemd = True
+            elif stale := _user_unit_running_stale(ctx, systemctl, unit, pkg):
+                plan.changed = needs_systemd = True
+                ctx.log(f"user-services: {pkg} stale ({stale}); restarting")
+    elif relay_ready:
+        needs_systemd = True
 
     if not needs_systemd and not wg_dropin_changed:
         for d in private_dirs_needed:
             _ensure_private_dir(d, ctx.dry_run, actions)
         _update_in_scope_items()
-        final_state = _build_final_state(prev_state, persisted_tunnels, vpns, persisted_wg, has_alma, _merge_digests(prev_digests, expected_digests, only), items, only)
+        final_state = _final_state()
         state_out = prev_state if ctx.dry_run else final_state
         return _deferred_missing(state_out) or DomainOutcome("user-services", status="ok", summary=", ".join(actions) if actions else "up to date", actions=actions, state=state_out)
 
@@ -933,6 +1034,7 @@ def reconcile_user_services(
             *(["ssh-tunnel@*.service"] if do_tunnels and (tunnels or tunnel_plan.removed_units) else []),
             *(["vpn@*.service"] if do_vpns and (vpns or vpn_plan.removed_units) else []),
             *(["wg.service"] if do_wg and (has_wg or wg_plan.removed) else []),
+            *([_RELAY_UNIT] if relay_plan.removed else []),
             *(["alma-server.service"] if do_alma and (has_alma or alma_plan.removed) else []),
         ]
         loaded_units: set[str] = set()
@@ -960,6 +1062,11 @@ def reconcile_user_services(
             }
             persisted_wg = prev_wg
             expected_digests.update({k: v for k, v in prev_digests.items() if k.startswith("wg-")})
+        if relay_plan.removed and (
+            _RELAY_UNIT not in loaded_units or _stop_and_reset_unit(run, _RELAY_UNIT, sub_issues["mesh-relay"])
+        ):
+            _remove_file_or_link(wants_dir / _RELAY_UNIT, ctx.dry_run, actions)
+            _remove_file_or_link(user_unit_dir / _RELAY_UNIT, ctx.dry_run, actions)
         if do_alma:
             _reconcile_alma(run, alma_plan, "pre", sub_issues["alma"])
 
@@ -981,6 +1088,12 @@ def reconcile_user_services(
             wg_restarted = _reconcile_network_unit(run, "wg.service", "wg", wg_plan.previously_managed, sub_issues["wg"])
         if do_alma:
             _reconcile_alma(run, alma_plan, "post", sub_issues["alma"])
+        if relay_ready:
+            # Publish enablement only after reload and start have succeeded.
+            if relay_plan.changed:
+                _change_unit(run, "restart" if relay_active else "start", _RELAY_UNIT, sub_issues["mesh-relay"])
+            if relay_plan.missing_link and not sub_issues["mesh-relay"]:
+                _ensure_symlink(wants_dir / _RELAY_UNIT, f"../{_RELAY_UNIT}", ctx.dry_run, actions)
 
     if do_wg and has_wg and wg_dropin_changed and not wg_restarted:
         _refresh_wg_dropin(ctx, actions, sub_issues["wg"])
@@ -991,7 +1104,7 @@ def reconcile_user_services(
     if pending:
         groups = set(pending)
         expected_digests = {k: v for k, v in expected_digests.items() if not _key_in_only(k, groups)}
-    final_state = prev_state if ctx.dry_run else _build_final_state(prev_state, persisted_tunnels, vpns, persisted_wg, has_alma, _merge_digests(prev_digests, expected_digests, only), items, only)
+    final_state = prev_state if ctx.dry_run else _final_state()
     if issues:
         partial_state = _build_final_state(
             prev_state,
@@ -999,6 +1112,7 @@ def reconcile_user_services(
             vpns if (do_vpns and not sub_issues["vpns"]) else prev_vpns,
             persisted_wg if (do_wg and not sub_issues["wg"]) else prev_wg,
             has_alma if (do_alma and not sub_issues["alma"]) else prev_alma,
+            has_mesh_relay if (do_mesh_relay and not sub_issues["mesh-relay"]) else prev_relay,
             prev_digests,
             items,
             only,

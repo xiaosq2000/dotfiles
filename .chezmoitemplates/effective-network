@@ -52,7 +52,7 @@
 {{-       if not (and (kindIs "string" $id) (regexMatch $symbol $id) (hasKey $.hosts $id)) -}}{{ fail (printf "%s: expected a symbolic host ID, got %v" $key $id) }}{{- end -}}
 {{-       if hasPrefix "network.mesh." $key -}}
 {{-         $target := includeTemplate "effective-host" (dict "host" $id "hosts" $.hosts "profiles" $.profiles "bundles" $.bundles) | fromJson -}}
-{{-         if or $target.mesh (and (eq $key "network.mesh.relays") (ne $target.trust "public")) -}}{{ fail (printf "%s: %s must not select mesh and relays must have public trust" $key $id) }}{{- end -}}
+{{-         if or $target.mesh (and (eq $key "network.mesh.relays") (ne $target.trust "public") (not (has "mesh-relay" $target.bundles))) -}}{{ fail (printf "%s: %s must not select mesh and relays must have public trust or select mesh-relay" $key $id) }}{{- end -}}
 {{-       end -}}
 {{-     end -}}
 {{-   end -}}

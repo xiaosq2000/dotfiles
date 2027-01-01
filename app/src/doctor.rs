@@ -2,7 +2,7 @@ use crate::overlay::{self, State};
 use crate::mesh::CORE as MESH_CORE;
 use crate::model::{Trust,
     AgentEntry, AgentsCheck, ChezmoiCheck, ChezmoiData, DEFAULT_SYSTEM_MANIFEST_PATH,
-    DoctorChecks, DoctorReport, FetchItemStatus, FullSnapshot, LooseKey, PolicyFile,
+    DoctorChecks, DoctorReport, FetchItemStatus, FullSnapshot, LooseKey, MeshRelayDoctorCheck, PolicyFile,
     ReconcileCheck, ReconcileDomainSummary, SecretsCheck, SetupState, ShellGitCheck, SystemCheck,
     SystemPolicy, ToolchainCheck, domain_display_name, ordered_domain_entries,
     project_domain_state, unique_domain_issues,
@@ -982,18 +982,18 @@ fn find_zotero_cli_packaged_skill(home: &Path, xdg_data: &Path) -> Option<PathBu
     None
 }
 
-fn check_alma_running_stale(home: &Path) -> Option<String> {
-    let alma_root = home.join(".local/opt/dotfiles/alma-server");
-    let cur_path = alma_root.join("current");
+fn check_opt_unit_running_stale(home: &Path, unit: &str, pkg: &str) -> Option<String> {
+    let pkg_root = home.join(".local/opt/dotfiles").join(pkg);
+    let cur_path = pkg_root.join("current");
     if !cur_path.exists() {
         return None;
     }
-    let processes = crate::platform::active_user_processes("alma-server.service")?;
-    let alma_root_real = fs::canonicalize(&alma_root).ok()?;
+    let processes = crate::platform::active_user_processes(unit)?;
+    let pkg_root_real = fs::canonicalize(&pkg_root).ok()?;
     let cur_real = fs::canonicalize(&cur_path).ok()?;
     let root_prefix = format!(
         "{}/",
-        alma_root_real.to_string_lossy().trim_end_matches('/')
+        pkg_root_real.to_string_lossy().trim_end_matches('/')
     );
     let want_prefix = format!("{}/", cur_real.to_string_lossy().trim_end_matches('/'));
     let cur_link_prefix = format!("{}/", cur_path.to_string_lossy().trim_end_matches('/'));
@@ -1006,7 +1006,7 @@ fn check_alma_running_stale(home: &Path) -> Option<String> {
                 && (target.ends_with(" (deleted)") || !clean.starts_with(&want_prefix))
             {
                 return Some(format!(
-                    "alma-server.service pid {pid} running stale binary {target} (expected under {}; run `dotfiles sync`)",
+                    "{unit} pid {pid} running stale binary {target} (expected under {}; run `dotfiles sync`)",
                     cur_real.display()
                 ));
             }
@@ -1022,7 +1022,7 @@ fn check_alma_running_stale(home: &Path) -> Option<String> {
                     && !tok.starts_with(&cur_link_prefix)
                 {
                     return Some(format!(
-                        "alma-server.service pid {pid} running stale payload {tok} (expected under {}; run `dotfiles sync`)",
+                        "{unit} pid {pid} running stale payload {tok} (expected under {}; run `dotfiles sync`)",
                         cur_real.display()
                     ));
                 }
@@ -1030,6 +1030,39 @@ fn check_alma_running_stale(home: &Path) -> Option<String> {
         }
     }
     None
+}
+
+fn check_mesh_relay(home: &Path, in_jail: bool, probe: impl FnOnce() -> (String, Option<String>)) -> MeshRelayDoctorCheck {
+    let binary = is_executable(&home.join(".local/opt/dotfiles/easytier/current/easytier-core"));
+    let mut issues = Vec::new();
+    if !binary {
+        issues.push("missing executable easytier-core; run `dotfiles sync`".into());
+    }
+    let (config, state) = if in_jail {
+        (false, "masked".into())
+    } else {
+        let config = match crate::mesh::relay_config_present(home) {
+            Ok(true) => true,
+            Ok(false) => {
+                issues.push("missing ~/.config/dotfiles/mesh-relay/relay.toml".into());
+                false
+            }
+            Err(e) => {
+                issues.push(format!("{e:#}"));
+                false
+            }
+        };
+        let (state, stale) = probe();
+        if state != "active" {
+            issues.push("dotfiles-mesh-relay.service is not active; run `dotfiles sync`".into());
+        }
+        issues.extend(stale);
+        (config, state)
+    };
+    MeshRelayDoctorCheck {
+        status: if issues.is_empty() { "ok" } else { "warn" }.into(),
+        state, binary, config, issues,
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -1205,7 +1238,7 @@ pub fn check_reconcile_with_xdg(
     let alma_enabled_host = data.is_some_and(|d| {
         d.active_target().is_ok_and(|m| m.alma())
     });
-    if alma_enabled_host && let Some(msg) = check_alma_running_stale(home) {
+    if alma_enabled_host && let Some(msg) = check_opt_unit_running_stale(home, "alma-server.service", "alma-server") {
         alma_running_stale = true;
         issues.push(msg);
     }
@@ -1695,6 +1728,7 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
             system,
             wg: None,
             mesh: None,
+            mesh_relay: None,
             herdr: None,
         },
     };
@@ -1977,24 +2011,19 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         .then(|| crate::mesh::evaluate_mesh_doctor(&home, network.mesh.as_ref()));
     let herdr_check = crate::herdr::evaluate_herdr_doctor(&herdr_rep);
 
-    let mut statuses = vec![
-        chezmoi.status.as_str(),
-        reconcile.status.as_str(),
-        secrets.status.as_str(),
-        toolchain.status.as_str(),
-        shell_git.status.as_str(),
-        agents.status.as_str(),
-        system.status.as_str(),
-    ];
-    if let Some(check) = &mesh {
-        statuses.push(check.status.as_str());
-    }
-    if let Some(wg_check) = &wg {
-        statuses.push(wg_check.status.as_str());
-    }
-    if let Some(hc) = &herdr_check {
-        statuses.push(hc.status.as_str());
-    }
+    let mesh_relay = bundles.iter().any(|b| b == "mesh-relay").then(|| {
+        check_mesh_relay(&home, crate::infra::in_agent_jail(), || {
+            let unit = "dotfiles-mesh-relay.service";
+            let (active, state) = crate::platform::user_unit_state(unit);
+            let stale = if active { check_opt_unit_running_stale(&home, unit, "easytier") } else { None };
+            (state, stale)
+        })
+    });
+    let checks = DoctorChecks {
+        chezmoi, reconcile, secrets, toolchain, shell_git, agents, system, wg,
+        mesh, mesh_relay, herdr: herdr_check,
+    };
+    let statuses = checks.statuses();
     let overall = if statuses.contains(&"error") {
         "error"
     } else if statuses.contains(&"warn") {
@@ -2006,18 +2035,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
 
     let report = DoctorReport {
         status: overall,
-        checks: DoctorChecks {
-            chezmoi,
-            reconcile,
-            secrets,
-            toolchain,
-            shell_git,
-            agents,
-            system,
-            wg,
-            mesh,
-            herdr: herdr_check,
-        },
+        checks,
     };
 
     FullSnapshot {
@@ -2031,7 +2049,25 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
     }
 }
 
+impl DoctorChecks {
+    fn statuses(&self) -> Vec<&str> {
+        let mut statuses = vec![
+            self.chezmoi.status.as_str(), self.reconcile.status.as_str(),
+            self.secrets.status.as_str(), self.toolchain.status.as_str(),
+            self.shell_git.status.as_str(), self.agents.status.as_str(), self.system.status.as_str(),
+        ];
+        statuses.extend(self.wg.iter().map(|c| c.status.as_str()));
+        statuses.extend(self.mesh.iter().map(|c| c.status.as_str()));
+        statuses.extend(self.mesh_relay.iter().map(|c| c.status.as_str()));
+        statuses.extend(self.herdr.iter().map(|c| c.status.as_str()));
+        statuses
+    }
+}
+
 pub fn warning_footer_hint(checks: &DoctorChecks) -> String {
+    if checks.statuses().contains(&"error") {
+        return "inspect findings above".to_string();
+    }
     let has_upgrade_pending = checks
         .toolchain
         .pending_markers
@@ -2073,6 +2109,7 @@ pub fn warning_footer_hint(checks: &DoctorChecks) -> String {
             .issues
             .iter()
             .any(|i| i.contains("dotfiles sync"))
+        || checks.mesh_relay.as_ref().is_some_and(|m| m.issues.iter().any(|i| i.contains("dotfiles sync")))
         || checks.mesh.as_ref().is_some_and(|m| m.issues.iter().any(|i| i.contains("dotfiles sync")))
         || checks
             .wg
@@ -2504,6 +2541,12 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
             u.print_detail(&mesh.status, issue);
         }
     }
+    if let Some(relay) = &report.checks.mesh_relay {
+        u.print_status_row(&relay.status, "mesh-relay", &relay.state);
+        for issue in &relay.issues {
+            u.print_detail(&relay.status, issue);
+        }
+    }
     if let Some(wg) = &report.checks.wg {
         let mut wg_parts = vec![match wg.state.as_str() {
             "on" => u.green("on"),
@@ -2573,24 +2616,7 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
     }
 
     if report.status != "ok" {
-        let mut statuses = vec![
-            cz.status.as_str(),
-            rec.status.as_str(),
-            sec.status.as_str(),
-            tc.status.as_str(),
-            sg.status.as_str(),
-            ag.status.as_str(),
-            sys.status.as_str(),
-        ];
-        if let Some(mesh) = &report.checks.mesh {
-            statuses.push(mesh.status.as_str());
-        }
-        if let Some(wg) = &report.checks.wg {
-            statuses.push(wg.status.as_str());
-        }
-        if let Some(hc) = &report.checks.herdr {
-            statuses.push(hc.status.as_str());
-        }
+        let statuses = report.checks.statuses();
         let errors = statuses.iter().filter(|&&s| s == "error").count();
         let warns = statuses.iter().filter(|&&s| s == "warn").count();
         let mut counts = Vec::new();
@@ -2602,19 +2628,20 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
         }
         println!();
         let summary = counts.join(&sep);
+        let hint = warning_footer_hint(&report.checks);
         if errors > 0 {
             println!(
                 "  {} {}  {}",
                 u.red(u.glyphs.err),
                 u.bold_red(&summary),
-                u.dim("inspect findings above")
+                u.dim(&hint)
             );
         } else {
             println!(
                 "  {} {}  {}",
                 u.yellow(u.glyphs.warn),
                 u.bold_yellow(&summary),
-                u.dim(&warning_footer_hint(&report.checks))
+                u.dim(&hint)
             );
         }
     }
@@ -2714,8 +2741,49 @@ mod tests {
             },
             wg: None,
             mesh: None,
+            mesh_relay: None,
             herdr: None,
         }
+    }
+
+    #[test]
+    fn mesh_relay_doctor_checks_payload_permissions_and_live_state_outside_jail() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let home = std::env::temp_dir().join(format!("dotfiles-relay-check-{}", std::process::id()));
+        let bin = home.join(".local/opt/dotfiles/easytier/current/easytier-core");
+        let dir = home.join(".config/dotfiles/mesh-relay");
+        let config = dir.join("relay.toml");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        for path in [&home, &home.join(".config"), &home.join(".config/dotfiles"), &dir] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let check = || super::check_mesh_relay(&home, false, || ("active".into(), None));
+        let mut checks = clean_checks();
+        checks.mesh_relay = Some(check());
+        assert!(checks.statuses().contains(&"warn"));
+        assert!(warning_footer_hint(&checks).contains("dotfiles sync"));
+        fs::write(&bin, "").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&config, "").unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(check().status, "ok");
+        assert_eq!(super::check_mesh_relay(&home, false, || ("inactive".into(), None)).status, "warn");
+        assert_eq!(super::check_mesh_relay(&home, false, || ("active".into(), Some("stale".into()))).status, "warn");
+        for (path, mode, restore) in [(&config, 0o644, 0o600), (&dir, 0o755, 0o700), (&home, 0o775, 0o700)] {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(!check().config);
+            assert!(!crate::mesh::check_mesh_secret_permissions(&home, false).is_empty());
+            fs::set_permissions(path, fs::Permissions::from_mode(restore)).unwrap();
+        }
+        fs::remove_file(&config).unwrap();
+        symlink(&bin, config).unwrap();
+        assert_eq!(check().status, "warn");
+        assert!(crate::mesh::check_mesh_secret_permissions(&home, true).is_empty());
+        let jailed = super::check_mesh_relay(&home, true, || panic!("systemd probe in jail"));
+        assert_eq!(jailed.state, "masked");
+        assert_eq!(jailed.status, "ok");
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

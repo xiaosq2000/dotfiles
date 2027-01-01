@@ -942,6 +942,7 @@ mod tests {
                 hostname: "host-a".into(),
                 ipv4: "100.64.10.2".parse().unwrap(),
                 route: "mesh-direct",
+                relay: None,
                 rtt_ms: Some(12.),
                 proxy_cidrs: vec!["100.64.11.1/32".into()],
             }],

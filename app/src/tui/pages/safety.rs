@@ -120,6 +120,10 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
     if let Some(check) = herdr {
         drift_status = combine_status(drift_status, &check.status);
     }
+    let mesh_relay = checks.mesh_relay.as_ref();
+    if let Some(relay) = mesh_relay {
+        drift_status = combine_status(drift_status, &relay.status);
+    }
     let mut drift_summary =
         if cz.status == "loading" || rec.status == "loading" || sys.status == "loading" {
             "checking...".to_string()
@@ -739,6 +743,19 @@ pub(super) fn render(frame: &mut Frame, app: &mut App, ctx: RenderCtx, area: Rec
                             Style::default().fg(p.warn),
                         )));
                     }
+                }
+            }
+            if let Some(relay) = mesh_relay {
+                lines.push(Line::raw(""));
+                lines.push(section_heading("Mesh Relay", p));
+                lines.push(kv("Service", &relay.state, p));
+                lines.push(kv("Binary", if relay.binary { "present" } else { "missing" }, p));
+                lines.push(kv("Config", if relay.config { "present" } else { "missing / masked" }, p));
+                for issue in &relay.issues {
+                    lines.push(Line::from(Span::styled(
+                        format!("{}  {issue}", app.glyphs.warn),
+                        Style::default().fg(p.warn),
+                    )));
                 }
             }
             if let Some(check) = herdr {
