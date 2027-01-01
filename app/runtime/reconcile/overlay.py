@@ -92,7 +92,7 @@ def _command(ctx, tier, directory):
         db.chmod(0o600)
     data = dict(target=ctx.target, host=str(ctx.config.get("host") or ""), profile=str(ctx.config.get("profile") or ""),
                 trust=ctx.trust, bundles=ctx.bundles, manageSystem=bool(ctx.config.get("manage_system")),
-                wg=bool(ctx.config.get("wg")), alma=bool(ctx.config.get("alma") or ctx.has_bundle("alma")),
+                alma=bool(ctx.config.get("alma") or ctx.has_bundle("alma")),
                 tunnels=ctx.config.get("tunnels") or [], vpns=ctx.config.get("vpns") or [])
     text = ('umask = 0o022\nencryption = "age"\nuseBuiltinAge = true\n[age]\n'
             f'identity = {json.dumps(str(ctx.home.joinpath(*identity)), ensure_ascii=False)}\n'
@@ -362,7 +362,7 @@ def _preflight(ctx, temp, adding=None, targets=(), *, personal_paths=None):
     claimed = _managed(ctx, public)
     protected = {ctx.home / ".secrets", ctx.private, ctx.state_dir, ctx.home / ".local/state/dotfiles"}
     for config in (ctx.xdg_config, ctx.home / ".config"):
-        protected.update(config / p for p in ("chezmoi", "dotfiles/alma", "rbw", "sops"))
+        protected.update(config / p for p in ("chezmoi", "dotfiles/alma", "dotfiles/wireguard", "rbw", "sops"))
         protected.update(config / "dotfiles" / f for f in ("policy.json", "context.json", "reconcile.json", "fleet.json", "local.toml"))
     for data in (ctx.xdg_data, ctx.home / ".local/share"):
         protected.update(data / p for p in ("dotfiles-private", "dotfiles/wg", "dotfiles/alma", "rbw"))

@@ -18,9 +18,7 @@ mod theme;
 mod tui;
 mod ui;
 mod upgrade;
-mod underlay;
 mod vpn;
-mod wg;
 
 use std::process::ExitCode;
 

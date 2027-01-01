@@ -226,7 +226,7 @@ def validate_config(data: Any, path: Path) -> dict[str, Any]:
     for retired in ("sudo", "virtual", "hardware_providers"):
         if retired in data:
             raise ConfigError(f"{path}: retired field {retired!r} is not allowed in schema v3")
-    for bf in ("manage_system", "mesh", "alma", "alma_always_on", "wg", "refresh_service", "overlay_attached"):
+    for bf in ("manage_system", "mesh", "alma", "alma_always_on", "refresh_service", "overlay_attached"):
         if bf in data and type(data[bf]) is not bool:
             raise ConfigError(f"{path}: field {bf!r} must be a boolean, got {data[bf]!r}")
     if not isinstance(data.get("bundles"), list):

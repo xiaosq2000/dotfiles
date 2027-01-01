@@ -80,7 +80,6 @@ pub struct TopologyEdge {
 impl TopologyEdge {
     fn display_label(&self, mask: bool) -> &str {
         match self.card.as_deref() {
-            Some("wg") if mask => "wireguard",
             Some(id) if mask && id.starts_with("vpn") => "vpn",
             _ => &self.label,
         }
@@ -774,7 +773,7 @@ impl TopologyGraph {
             }
             let styles = edge_styles(edge.state, is_sel, p);
             let ch = if active { '━' } else { '╌' };
-            let bidir = edge.card.as_deref() == Some("wg") || edge.card.as_deref() == Some("tunnel");
+            let bidir = edge.card.as_deref() == Some("tunnel");
             let start = if bidir && left_span >= 4 { "◀" } else { "" };
             let text = fill_labeled(edge.display_label(app.mask_ips), left_span, ch, (start, ""), styles);
             buf.set_line(left_x, y, &text, left_span);
@@ -1096,7 +1095,7 @@ mod tests {
     use crate::{
         model::ChezmoiData,
         tui::{
-            tests::{mesh_fixture, relay_fixture},
+            tests::{campus_fixture, relay_fixture},
             ui,
         },
     };
@@ -1122,7 +1121,7 @@ mod tests {
     fn herdr_selection_tracks_peer_and_local_badges_without_changing_layout() {
         use crate::herdr::{SavedHerdrMachine, build_federation_entries};
 
-        let mut app = App::new(mesh_fixture());
+        let mut app = App::new(campus_fixture());
         let fleet = ["host-a".into(), "mesh-hub".into()];
         let layout = app.topology.layout.nodes.clone();
         app.snapshot.herdr.dev_selected = true;
@@ -1157,7 +1156,7 @@ mod tests {
 
     #[test]
     fn offline_nodes_separate_frames_from_layered_and_local_text() {
-        let mut app = App::new(mesh_fixture());
+        let mut app = App::new(campus_fixture());
         app.network_idx = app
             .network_items
             .iter()
@@ -1188,7 +1187,7 @@ mod tests {
     }
 
     fn fleet(extra: bool) -> App {
-        let mut snapshot = mesh_fixture();
+        let mut snapshot = campus_fixture();
         let merged = format!(
             "{}\n{}",
             include_str!("../../../.chezmoidata/profiles.toml"),
@@ -1204,7 +1203,6 @@ mod tests {
                 "macbook".into(),
                 crate::model::HostSpec {
                     bundles: Some(vec!["core".into()]),
-                    wg: true,
                     trust: Some(Trust::Personal),
                     ..Default::default()
                 },
@@ -1333,7 +1331,7 @@ mod tests {
 
     #[test]
     fn two_nodes_and_disconnected_profiles() {
-        let mut snapshot = mesh_fixture();
+        let mut snapshot = campus_fixture();
         let mut data = ChezmoiData::default();
         data.hosts.insert(
             "host-b".into(),
@@ -1389,7 +1387,7 @@ mod tests {
     }
 
     #[test]
-    fn declared_roles_and_sparse_edges_override_trust_and_wg() {
+    fn declared_roles_and_sparse_edges_override_trust() {
         let mut snap = crate::tui::tests::easytier_fixture();
         let d = snap.data.as_mut().unwrap();
         d.hosts.get_mut("host-b").unwrap().bundles.as_mut().unwrap().push("alma".into());
@@ -1402,7 +1400,6 @@ mod tests {
         d.network.mesh.relays.push("edge".into());
         d.network.tunnels.insert("tunneler".into(), vec!["cluster".into()]);
         d.vpns.get_mut("campus").unwrap().clients.push("client".into());
-        d.wireguard.hub = Some("outbound".into());
         let app = App::new(snap);
         let g = &app.topology;
         assert!(!g.nodes.contains_key("@mesh"));
@@ -1422,7 +1419,7 @@ mod tests {
     }
 
     #[test]
-    fn mesh_and_vpn_without_wg_keep_three_ranks_stable() {
+    fn mesh_and_vpn_keep_three_ranks_stable() {
         use crate::tui::tests::easytier_fixture;
         let mut app = App::new(easytier_fixture());
         let before = app.topology.layout.clone();
@@ -1431,7 +1428,6 @@ mod tests {
         assert_eq!(app.topology.ranks["host-a"], Rank::Core);
         assert_eq!(app.topology.ranks["cluster"], Rank::Target);
         assert_eq!(app.topology.nodes["@mesh"].card.as_deref(), Some("mesh"));
-        assert!(app.snapshot.network.wg.is_none() && app.snapshot.network.wg_topology.is_none());
         let channel = |app: &App, from: &str, to: &str, id: &str| {
             app.topology.edges[&(from.into(), to.into())]
                 .iter()
@@ -1976,7 +1972,6 @@ mod tests {
         let states = before_states(&app);
         let n = &mut app.snapshot.network;
         n.vpn.as_mut().unwrap().entries[0].state = "off".into();
-        n.wg.as_mut().unwrap().active = false;
         let relay = n.alma.as_mut().unwrap();
         relay.active = false;
         relay.state = "off".into();

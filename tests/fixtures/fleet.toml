@@ -1,9 +1,4 @@
 # Synthetic fleet for network, trust and hardware tests.
-[wireguard]
-hub = "mesh-hub"
-responder = "host-a"
-connection_name = "Test Mesh"
-
 [network]
 order = ["mesh-hub", "host-a", "lab-node", "host-b", "edge-node"]
 
@@ -36,7 +31,6 @@ hardware_providers = ["dgpu", "battery", "refresh"]
 profile = "desktop"
 extra_bundles = ["crypto", "keyring", "alma"]
 trust = "personal"
-wg = true
 almaAlwaysOn = true
 docs = ".agents/skills/machines/references/host-a.md"
 
@@ -44,14 +38,12 @@ docs = ".agents/skills/machines/references/host-a.md"
 profile = "desktop"
 extra_bundles = ["crypto", "keyring", "alma", "hw-input", "hw-power"]
 trust = "personal"
-wg = true
 docs = ".agents/skills/machines/references/host-b.md"
 
 [hosts.mesh-hub]
 profile = "server"
 extra_bundles = ["crypto"]
 trust = "shared"
-wg = true
 
 [hosts.lab-node]
 profile = "server"

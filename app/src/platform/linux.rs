@@ -165,15 +165,21 @@ fn parse_default_physical_iface(route_txt: &str) -> Option<String> {
     fallback
 }
 
+/// Pure layer-3 interfaces have no link-layer address, regardless of their name.
+pub(crate) fn is_l3_tunnel(name: &str) -> bool {
+    fs::read_to_string(format!("/sys/class/net/{name}/type"))
+        .is_ok_and(|kind| kind.trim().parse() == Ok(libc::ARPHRD_NONE))
+}
+
 fn is_tunnel_iface(name: &str) -> bool {
     name.starts_with("tun")
         || name.starts_with("vpn")
-        || name.starts_with("wg")
         || name.starts_with("mesh")
         || name.starts_with("docker")
         || name.starts_with("br-")
         || name.starts_with("veth")
         || name.starts_with("virbr")
+        || is_l3_tunnel(name)
 }
 
 pub(crate) fn read_iface_ipv4_addrs() -> BTreeMap<String, String> {
@@ -205,7 +211,7 @@ pub(crate) fn read_iface_up(name: &str) -> bool {
         if st == "up" {
             return true;
         }
-        // TUN/WireGuard devices frequently report `unknown` when IFF_UP is set.
+        // Tunnel devices frequently report `unknown` when IFF_UP is set.
         if st == "unknown"
             && let Ok(flags) = fs::read_to_string(format!("/sys/class/net/{name}/flags"))
             && let Ok(val) = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16)
@@ -312,14 +318,6 @@ pub(crate) fn user_unit_state(unit: &str) -> (bool, String) {
         out
     };
     (st == "active", st)
-}
-
-pub(crate) fn user_unit_enabled(unit: &str) -> bool {
-    if which("systemctl").is_none() {
-        return false;
-    }
-    let (rc, out, _) = run_probe("systemctl", &["--user", "is-enabled", unit]);
-    rc == 0 && out == "enabled"
 }
 
 fn collect_cgroup_pids(dir: &Path, depth: usize, pids: &mut BTreeSet<u32>) {

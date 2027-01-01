@@ -3,13 +3,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub struct WireguardDefaults {
-    pub hub: Option<String>,
-    pub responder: Option<String>,
-    pub connection_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ChezmoiData {
     #[serde(default)]
     pub collections: Vec<Collection>,
@@ -18,9 +11,9 @@ pub struct ChezmoiData {
     #[serde(default)]
     pub software_defaults: BTreeMap<String, Tagged>,
     #[serde(default)]
-    pub wireguard: WireguardDefaults,
-    #[serde(default)]
     pub network: NetworkSpec,
+    #[serde(rename = "wireguard", default, skip_serializing, deserialize_with = "reject_wireguard")]
+    pub _retired_wireguard: (),
     /// Only set after accepting the private fleet paired with the deployed context.
     #[serde(skip)]
     pub fleet_loaded: bool,
@@ -233,7 +226,6 @@ impl ChezmoiData {
             software: host.software.clone(),
             manage_system,
             herdr_server: host.herdr_server.unwrap_or(true),
-            wg: host.wg,
             alma_always_on: host.alma_always_on,
             docs: host.docs.clone(),
             pixi: host.pixi.clone(),
@@ -504,8 +496,6 @@ pub struct HostSpec {
     pub manage_system: Option<bool>,
     #[serde(rename = "herdrServer", default, skip_serializing_if = "Option::is_none")]
     pub herdr_server: Option<bool>,
-    #[serde(default)]
-    pub wg: bool,
     #[serde(rename = "almaAlwaysOn", default)]
     pub alma_always_on: bool,
     #[serde(default)]
@@ -522,7 +512,9 @@ pub struct HostSpec {
     pub legacy_alma: Option<serde_json::Value>,
     #[serde(rename = "mesh", default, skip_serializing)]
     pub legacy_mesh: Option<serde_json::Value>,
-    // Host extensions are allowed, but silently dropping old subscriptions can authorize WG.
+    #[serde(rename = "wg", default, skip_serializing, deserialize_with = "reject_wg")]
+    pub _retired_wg: (),
+    // Host extensions are allowed, but retired relationship keys must fail closed.
     #[serde(
         rename = "networkTier",
         alias = "networkOrder",
@@ -534,6 +526,18 @@ pub struct HostSpec {
         deserialize_with = "reject_host_relationship"
     )]
     pub _retired_network: (),
+}
+
+pub(crate) fn reject_wireguard<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "[wireguard] is retired in Phase 3B; remove it and use [network.mesh]",
+    ))
+}
+
+fn reject_wg<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "wg is retired in Phase 3B; remove wg from data/hosts.toml (use the mesh bundle on eligible personal hosts)",
+    ))
 }
 
 fn reject_host_relationship<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
@@ -551,7 +555,6 @@ pub struct ResolvedTarget {
     pub software: SoftwareOverrides,
     pub manage_system: bool,
     pub herdr_server: bool,
-    pub wg: bool,
     pub alma_always_on: bool,
     pub docs: String,
     pub pixi: PixiRelocation,
@@ -839,8 +842,6 @@ pub struct DoctorChecks {
     pub agents: AgentsCheck,
     pub system: SystemCheck,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub wg: Option<WgDoctorCheck>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub mesh: Option<MeshDoctorCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mesh_relay: Option<MeshRelayDoctorCheck>,
@@ -1031,23 +1032,6 @@ pub struct MeshRelayDoctorCheck {
     pub state: String,
     pub binary: bool,
     pub config: bool,
-    pub issues: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct WgDoctorCheck {
-    pub status: String,
-    pub state: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub route: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hub_reachable: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub linger: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rtt_ms: Option<u64>,
     pub issues: Vec<String>,
 }
 
@@ -1259,6 +1243,16 @@ mod tests {
         assert_eq!(parse(r#"{"name":"  Example Mesh  "}"#).unwrap().name, "Example Mesh");
         for invalid in [r#"{"name":""}"#, r#"{"name":"  "}"#, r#"{"name":42}"#, r#"{"name":null}"#] {
             assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn retired_wg_is_rejected_even_when_disabled() {
+        let err = serde_json::from_str::<ChezmoiData>(r#"{"wireguard":{}}"#).unwrap_err();
+        assert!(err.to_string().contains("[wireguard] is retired"));
+        for value in [serde_json::json!(false), serde_json::json!(true), serde_json::Value::Null] {
+            let err = serde_json::from_value::<HostSpec>(serde_json::json!({"wg": value})).unwrap_err();
+            assert!(err.to_string().contains("wg is retired in Phase 3B"));
         }
     }
 

@@ -98,7 +98,7 @@ enum Commands {
         action: Option<hardware::HostAction>,
     },
 
-    /// Manage network topology, VPN, WireGuard mesh, tunnels, Alma relay, Herdr federation, and SSH mux
+    /// Manage network topology, VPN, EasyTier mesh, tunnels, Alma relay, Herdr federation, and SSH mux
     #[command(visible_alias = "net")]
     Network {
         #[command(subcommand)]
@@ -455,7 +455,7 @@ _dotfiles_dynamic_reconcile() {
         'toolchain:pixi, mise, sheldon, and dotfiles-fetch'
         'skills:zotero-cli skill sync and shared ~/.agents/skills symlinks'
         'integrations:pnpm, herdr, source repo, and Zotero profile'
-        'user-services:User systemd units, WG drop-in, and Alma live version'
+        'user-services:User systemd units, mesh SSH aliases, and Alma live version'
         'system:Root-owned / system files, packages, and initramfs'
         'companions:Declared companion ownership checks'
     )
@@ -616,29 +616,6 @@ mod tests {
             .render_help()
             .to_string();
         assert!(rec_help.contains("Reconcile"), "{rec_help}");
-
-        // Hidden `network wg refresh-ssh` parses cleanly without appearing in `wg --help`.
-        assert!(matches!(
-            Cli::try_parse_from(["dotfiles", "network", "wg", "refresh-ssh"])
-                .unwrap()
-                .command,
-            Some(Commands::Network {
-                action: Some(super::network::NetworkAction::Wg {
-                    action: Some(crate::wg::WgAction::RefreshSsh)
-                })
-            })
-        ));
-        let wg_help = cmd
-            .find_subcommand_mut("network")
-            .expect("network subcommand")
-            .find_subcommand_mut("wg")
-            .expect("wg subcommand")
-            .render_help()
-            .to_string();
-        assert!(
-            !wg_help.contains("refresh-ssh"),
-            "wg --help must hide internal refresh-ssh: {wg_help}"
-        );
 
         let hw_help = cmd
             .find_subcommand_mut("hardware")

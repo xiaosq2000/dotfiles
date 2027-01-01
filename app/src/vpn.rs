@@ -3187,35 +3187,6 @@ pub fn resolve_campus_probe_endpoint(profile: &ResolvedVpnProfile) -> Option<Str
     )
 }
 
-pub fn has_active_campus_vpn(vpns: &[String]) -> bool {
-    if vpns.is_empty() {
-        return false;
-    }
-    let (catalog, _) = load_local_catalog_and_configured();
-    if let Some(report) = collect_vpn(vpns, &catalog, false) {
-        return report
-            .entries
-            .iter()
-            .any(|e| e.nm_state.as_deref() == Some("activated"));
-    }
-    false
-}
-
-pub fn resolve_ssh_campus_endpoint_pub(ssh_alias: &str) -> Option<String> {
-    resolve_campus_with("", ssh_alias, resolve_ssh_campus_endpoint)
-}
-
-pub fn is_fast_path_ready(target: Option<&str>) -> bool {
-    try_ensure_fast_path(target)
-}
-
-pub fn ensure_campus_for_wg(target: Option<&str>, probe: Option<String>) -> Result<i32> {
-    cmd_vpn(Some(VpnAction::Ensure {
-        target: target.map(str::to_string),
-        probe,
-    }))
-}
-
 fn parse_route_get_dev(out: &str) -> Option<&str> {
     let mut parts = out.split_whitespace();
     parts.find(|s| *s == "dev")?;
@@ -3225,7 +3196,8 @@ fn parse_route_get_dev(out: &str) -> Option<&str> {
 fn is_physical_lan_dev(dev: &str) -> bool {
     !dev.is_empty()
         && dev != "lo"
-        && !["mesh", "vpn", "tun", "tap", "wg", "ppp"]
+        && !crate::platform::is_l3_tunnel(dev)
+        && !["mesh", "vpn", "tun", "tap", "ppp"]
             .iter()
             .any(|prefix| dev.starts_with(prefix))
 }
@@ -3490,7 +3462,6 @@ fn connect_profile_unlocked(
         st.last_verified_epoch = verified;
         st.detail = None;
     });
-    crate::wg::sync_wg_for_campus_change(true);
     Ok(rtt)
 }
 
@@ -3535,7 +3506,6 @@ fn cmd_supervise(target: &str) -> Result<i32> {
     let mut notified_esp_degraded = false;
     let mut saw_esp_this_session = false;
     let mut esp_recovery_attempts: u32 = 0;
-    let mut campus_standby_synced = false;
 
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
         let nm_state = match nm_connection_state_checked(&profile.name) {
@@ -3549,7 +3519,6 @@ fn cmd_supervise(target: &str) -> Result<i32> {
 
         match nm_state.as_deref() {
             Some("activated") => {
-                campus_standby_synced = false;
                 if is_directly_on_campus(&profile, true) {
                     eprintln!(
                         "vpn-supervise({}): direct campus LAN detected; disconnecting tunnel into standby",
@@ -3564,8 +3533,6 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                             st.detail = Some("on campus network".to_string());
                         });
                     }
-                    crate::wg::sync_wg_for_campus_change(true);
-                    campus_standby_synced = true;
                     esp_degraded_since = None;
                     notified_esp_degraded = false;
                     saw_esp_this_session = false;
@@ -3742,7 +3709,6 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                 last_probe = None;
 
                 if !has_non_vpn_default_route() {
-                    campus_standby_synced = false;
                     saw_esp_this_session = false;
                     esp_recovery_attempts = 0;
                     profile.write_state(&paths, |st| {
@@ -3764,14 +3730,9 @@ fn cmd_supervise(target: &str) -> Result<i32> {
                         st.last_verified_epoch = None;
                         st.detail = Some("on campus network".to_string());
                     });
-                    if !campus_standby_synced {
-                        crate::wg::sync_wg_for_campus_change(true);
-                        campus_standby_synced = true;
-                    }
                     sleep_interruptible(Duration::from_secs(15));
                     continue;
                 }
-                campus_standby_synced = false;
 
                 // Background recovery strictly runs headless; never pop a GUI window unprompted.
                 let keep_tcp = resolve_disable_udp(false) || nm_vpn_udp_disabled(&profile.name);
@@ -4134,7 +4095,6 @@ pub fn set_vpn_targets_off(targets: &[String], catalog: &BTreeMap<String, VpnPro
         let _ = stop_supervisor_unit(id);
         all_ok &= disconnect_target(&paths, &target).is_ok();
     }
-    crate::wg::sync_wg_for_campus_change(false);
     all_ok
 }
 
@@ -4331,7 +4291,6 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                     &format!("vpn {} standby", profile.id),
                     Some("already on campus LAN — supervisor armed for off-campus transitions"),
                 );
-                crate::wg::sync_wg_for_campus_change(true);
                 return Ok(0);
             }
 
@@ -4386,7 +4345,6 @@ fn run_user_action(action: VpnAction) -> Result<i32, VpnError> {
                 }
             }
             let joined = ids.join(", ");
-            crate::wg::sync_wg_for_campus_change(false);
             if any_changed {
                 u.print_ok("vpn off", Some(&joined));
             } else {
@@ -4795,7 +4753,7 @@ echo '# Managed by dotfiles network mesh' > "$HOME/.ssh/config.d/10-dotfiles-mes
                 .is_some_and(is_physical_lan_dev)
         );
         assert_eq!(classify_route("unreachable"), RouteKind::Other);
-        for dev in ["mesh0", "wg0", "lo", "tap1", "ppp0"] {
+        for dev in ["mesh0", "lo", "tap1", "ppp0"] {
             assert_eq!(classify_route(&format!("dev {dev}")), RouteKind::Other);
         }
         for dev in ["vpn0", "tun2"] {
@@ -4809,7 +4767,6 @@ echo '# Managed by dotfiles network mesh' > "$HOME/.ssh/config.d/10-dotfiles-mes
             "vpn0",
             "tun1",
             "tap0",
-            "wg0",
             "ppp0",
         ] {
             assert!(!is_physical_lan_dev(dev));

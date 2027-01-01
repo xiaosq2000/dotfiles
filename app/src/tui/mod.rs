@@ -725,12 +725,11 @@ mod tests {
         }
     }
 
-    pub(super) fn mesh_fixture() -> crate::model::FullSnapshot {
+    pub(super) fn campus_fixture() -> crate::model::FullSnapshot {
         let mut snap = build_bootstrap_snapshot();
         snap.data = None;
         snap.report.checks.chezmoi.machine = Some("host-b".into());
         snap.network.machine = "host-b".to_string();
-        snap.network.wg_connection_name = "Test Mesh".to_string();
         snap.network.underlay.mode = "vpn".to_string();
         snap.network.vpn = Some(crate::vpn::VpnStatusReport {
             template_present: true,
@@ -753,28 +752,6 @@ mod tests {
             }],
         });
 
-        snap.network.wg = Some(crate::wg::WgStatusReport {
-            machine: "host-b".to_string(),
-            role: Some("initiator".to_string()),
-            backend: "nm-wireguard".to_string(),
-            state: "on".to_string(),
-            active: true,
-            enabled: true,
-            service_state: "active".to_string(),
-            unit_present: false,
-            sing_box: None,
-            key_present: true,
-            topology_present: true,
-            address: Some("100.64.0.3/32".to_string()),
-            mtu: Some(1280),
-            dropin_present: true,
-            dropin_stale: false,
-            route: Some("kernel wg0".to_string()),
-            hub_reachable: Some(true),
-            rtt_ms: Some(4),
-            linger: None,
-            detail: None,
-        });
         snap.network.tunnel = None;
         snap.network.alma = None;
         snap.herdr.dev_selected = false;
@@ -782,15 +759,14 @@ mod tests {
             network::PeerStatus {
                 name: "host-a".to_string(),
                 alias: "host-a".to_string(),
-                hostname: "100.64.0.2".to_string(),
+                hostname: "10.0.0.2".to_string(),
                 port: 22,
                 proxy_jump: None,
-                route_class: network::RouteClass::Wg,
-                route_detail: "wg0 via mesh-hub".to_string(),
+                route_class: network::RouteClass::CampusVpn,
+                route_detail: "vpn0".to_string(),
                 fallback_alias: Some("host-a-mesh-hub".to_string()),
-                wg_address: Some("100.64.0.2".to_string()),
                 mesh_address: None,
-                probe_ip: Some("100.64.0.2".to_string()),
+                probe_ip: Some("10.0.0.2".to_string()),
                 proxy_anchor: None,
                 rtt_ms: Some(5.2),
                 control_path: Some("/tmp/cm-ws".to_string()),
@@ -806,7 +782,6 @@ mod tests {
                 route_class: network::RouteClass::CampusVpn,
                 route_detail: "vpn0".to_string(),
                 fallback_alias: None,
-                wg_address: Some("100.64.0.1".to_string()),
                 mesh_address: None,
                 probe_ip: Some("10.0.0.1".to_string()),
                 proxy_anchor: None,
@@ -910,7 +885,7 @@ mod tests {
         use crate::mesh::{
             MeshIntent, MeshLocalInfo, MeshPeerInfo, MeshRelayInfo, MeshStatusReport,
         };
-        let mut snap = mesh_fixture();
+        let mut snap = campus_fixture();
         snap.data = Some(serde_json::from_value(serde_json::json!({
             "host": "host-b",
             "hosts": {
@@ -922,8 +897,6 @@ mod tests {
             "vpns": {"campus": {"campus_ssh_host":"cluster","clients":["host-b"]}}
         })).unwrap());
         let net = &mut snap.network;
-        net.wg = None;
-        net.wg_topology = None;
         net.underlay.mode = "off-campus".into();
         net.vpn.as_mut().unwrap().entries[0].state = "off".into();
         let mesh = MeshStatusReport {
@@ -959,7 +932,6 @@ mod tests {
             p.name = name.into();
             p.alias = name.into();
             p.hostname = ip.into();
-            p.wg_address = None;
             p.fallback_alias = None;
             p.route_class = network::RouteClass::MeshDirect;
             p.mesh_address = Some(ip.into());
@@ -975,7 +947,6 @@ mod tests {
         snap.report.checks.chezmoi.machine = Some("host-a".into());
         snap.network.machine = "host-a".to_string();
         snap.network.vpn = None;
-        snap.network.wg = None;
         snap.network.tunnel = None;
         snap.network.peers = Vec::new();
         snap.herdr.dev_selected = false;
@@ -1055,11 +1026,7 @@ mod tests {
                 .join("\n")
         };
 
-        let snap = mesh_fixture();
-        assert_eq!(
-            network::semantic_route_label(&snap.network, network::RouteClass::Wg),
-            "test mesh"
-        );
+        let snap = campus_fixture();
         assert_eq!(
             network::semantic_route_label(&snap.network, network::RouteClass::CampusVpn),
             "campus vpn"
@@ -1071,7 +1038,6 @@ mod tests {
             app.network_items,
             vec![
                 NetworkItemKind::Connection(0),
-                NetworkItemKind::Connection(1),
                 NetworkItemKind::LocalHost,
                 NetworkItemKind::Peer("host-a".to_string()),
                 NetworkItemKind::Peer("mesh-hub".to_string()),
@@ -1089,15 +1055,12 @@ mod tests {
             .join("\n");
         let conn_pos = list.find("Connections").expect("Connections header");
         let campus_pos = list.find("Campus").expect("Campus row");
-        let mesh_pos = list.find("Test Mesh").expect("Test Mesh row");
         let hosts_pos = list.find("Hosts").expect("Hosts header");
         let local_pos = list.find("this host").expect("local host row");
         assert!(
-            conn_pos < campus_pos && campus_pos < mesh_pos && mesh_pos < hosts_pos && hosts_pos < local_pos
+            conn_pos < campus_pos && campus_pos < hosts_pos && hosts_pos < local_pos
         );
         assert!(vpn_screen.contains("openconnect · connected"), "{vpn_screen}");
-        assert!(vpn_screen.contains("wireguard · active"), "{vpn_screen}");
-        assert!(vpn_screen.contains("test mesh"), "{vpn_screen}");
         assert!(vpn_screen.contains("Campus"), "{vpn_screen}");
         let vpn_footer = vpn_screen.lines().last().unwrap_or("");
         assert!(
@@ -1107,18 +1070,8 @@ mod tests {
         assert!(vpn_footer.contains("edit"), "{vpn_footer}");
         assert!(!vpn_footer.contains("probe"), "{vpn_footer}");
 
-        // Selected: Wg (Test Mesh)
-        app.network_idx = 1;
-        let wg_screen = render_text(&mut app, 110, 34);
-        assert!(wg_screen.contains("Test Mesh"), "{wg_screen}");
-        let wg_footer = wg_screen.lines().last().unwrap_or("");
-        assert!(
-            wg_footer.contains("toggle") && wg_footer.contains("restart"),
-            "{wg_footer}"
-        );
-
         // Selected: LocalHost (host-b)
-        app.network_idx = 2;
+        app.network_idx = 1;
         let local_screen = render_text(&mut app, 110, 34);
         assert!(local_screen.contains("Local Interfaces"), "{local_screen}");
         let local_footer = local_screen.lines().last().unwrap_or("");
@@ -1126,7 +1079,7 @@ mod tests {
         assert!(!local_footer.contains("toggle"), "{local_footer}");
 
         // Selected: Peer (host-a with active ssh mux)
-        app.network_idx = 3;
+        app.network_idx = 2;
         let peer_screen = render_text(&mut app, 110, 34);
         assert!(peer_screen.contains("Peer Telemetry"), "{peer_screen}");
         let peer_footer = peer_screen.lines().last().unwrap_or("");
@@ -1139,7 +1092,6 @@ mod tests {
         let mut host_only_snap = build_bootstrap_snapshot();
         host_only_snap.network.machine = "edge-node".to_string();
         host_only_snap.network.vpn = None;
-        host_only_snap.network.wg = None;
         host_only_snap.network.tunnel = None;
         host_only_snap.network.alma = None;
         host_only_snap.network.peers = Vec::new();
@@ -1382,7 +1334,6 @@ mod tests {
         let mut snap = build_bootstrap_snapshot();
         snap.data = Some(make_test_data());
         snap.network.vpn = None;
-        snap.network.wg = None;
         snap.network.tunnel = None;
         snap.network.alma = None;
         snap.herdr.dev_selected = false;

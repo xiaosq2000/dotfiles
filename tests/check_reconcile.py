@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pwd
 import shutil
 import subprocess
 import sys
@@ -545,7 +546,7 @@ def test_overlay() -> None:
                         "external_exact_dir/.chezmoiignore", "create_private_readonly_empty_executable_modify_dot_rc",
                         "dot_agents/sub/.chezmoiignore", "dot_config/chezmoi/.chezmoiignore",
                         "dot_local/share/dotfiles/personal/.chezmoiignore", "dot_local/share/dotfiles/wg/private.key",
-                        "dot_config/rbw/config.json"):
+                        "dot_config/dotfiles/wireguard/topology.toml", "dot_config/rbw/config.json"):
                 root = shared if bad.startswith("dot_local/") else personal
                 path = root / bad
                 path.parent.mkdir(exist_ok=True, parents=True)
@@ -1173,10 +1174,10 @@ def test_handoff_apt_and_direct_contracts() -> None:
     from reconcile.system import INITRAMFS_PREFIXES
 
     assert INITRAMFS_PREFIXES == ("/etc/udev/rules.d/", "/etc/modprobe.d/", "/etc/dracut.conf.d/", "/etc/initramfs-tools/")
-    assert evaluate_service_handoff("wg.service", selected=False, previously_managed=True, companion_owner="net") == HandoffDecision(False, RemovalIntent.TRANSFER, "companion_owned", "net")
-    assert evaluate_service_handoff("wg.service", selected=False, previously_managed=True, companion_owner=None) == HandoffDecision(True, RemovalIntent.DESELECT, "deselected")
-    assert evaluate_service_handoff("wg.service", selected=False, previously_managed=False, companion_owner=None) == HandoffDecision(False, RemovalIntent.DESELECT, "not_retirable")
-    assert evaluate_service_handoff("wg.service", selected=True, previously_managed=True, companion_owner=None) == HandoffDecision(False, RemovalIntent.DESELECT, "not_retirable")
+    assert evaluate_service_handoff("example.service", selected=False, previously_managed=True, companion_owner="net") == HandoffDecision(False, RemovalIntent.TRANSFER, "companion_owned", "net")
+    assert evaluate_service_handoff("example.service", selected=False, previously_managed=True, companion_owner=None) == HandoffDecision(True, RemovalIntent.DESELECT, "deselected")
+    assert evaluate_service_handoff("example.service", selected=False, previously_managed=False, companion_owner=None) == HandoffDecision(False, RemovalIntent.DESELECT, "not_retirable")
+    assert evaluate_service_handoff("example.service", selected=True, previously_managed=True, companion_owner=None) == HandoffDecision(False, RemovalIntent.DESELECT, "not_retirable")
 
     # End-to-end real dotfiles-fetch + APT handoff (unpacked retry, extra_paths continuity, & Fetch->Mise proof).
     with ReconcileEnv("dotfiles-apt-handoff-") as env:
@@ -1336,11 +1337,13 @@ def test_handoff_apt_and_direct_contracts() -> None:
         assert not verify_independent_replacement(shim, (forbidden,))
         assert verify_independent_replacement(shim, (forbidden,), allowed_roots=(allowed,))
 
-    if shutil.which("chezmoi"):
-        rendered_dl = subprocess.check_output(
-            ["chezmoi", "--source", str(ROOT), "--no-tty", "--override-data", json.dumps({"profile": "desktop", "host": ""}), "execute-template", "--file", str(ROOT / "private_dot_config/dotfiles/downloads.json.tmpl")],
-            text=True,
-        )
+    if chezmoi := shutil.which("chezmoi"):
+        with ReconcileEnv() as env:
+            rendered_dl = subprocess.check_output(
+                [chezmoi, "--source", str(ROOT), "--no-tty", "--override-data", json.dumps({"profile": "desktop", "host": ""}),
+                 "execute-template", "--file", str(ROOT / "private_dot_config/dotfiles/downloads.json.tmpl")],
+                env=env.env(), text=True,
+            )
         dl_obj = json.loads(rendered_dl)
         assert dl_obj["system_replacements"]["zotero"]["extra_paths"] == ["/usr/share/applications/zotero.desktop"]
         assert dl_obj["mise_replacements"].get("agy") == "agy" and dl_obj["mise_replacements"].get("ripgrep") == "rg"
@@ -1682,87 +1685,222 @@ class WgRetirementTests(unittest.TestCase):
     def setUp(self) -> None:
         self.env = env = self.enterContext(ReconcileEnv())
         self.log = env.home / "systemctl.log"
-        env.stub_systemctl(log=self.log)
-        self.digests = {"wg-unit": "previous", "wg-topology": "deployed", "wg-cli": "installed"}
-        env.write_state({"user-services": {"status": "ok", "state": {"wg": True, "digests": self.digests}}})
-        env.write_cfg({"wg": False})
+        self.addCleanup(os.umask, os.umask(0o022))
+        env.stub_systemctl(log=self.log, list_units=("wg.service",))
+        env.write_state({"user-services": {"status": "ok", "state": {"wg": True, "digests": {"wg-unit": "old"}}}})
+        env.write_cfg({})
+        self.unit = env.home / ".config/systemd/user/wg.service"
+        self.want = self.unit.parent / "default.target.wants/wg.service"
+        self.dropin = env.home / ".ssh/config.d/10-dotfiles-wg.conf"
+        self.want.parent.mkdir(parents=True)
+        self.unit.write_text("""[Unit]
+Description=WireGuard L3 mesh
+After=network-online.target
+StartLimitIntervalSec=0
 
-    def assert_pending(self, environ: dict[str, str]) -> None:
-        _, result = self.env.run_json(self.args, env=environ)
+[Service]
+Type=simple
+Environment="PATH=%h/.local/share/mise/shims:%h/.local/opt/dotfiles/bin:%h/.pixi/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=/usr/bin/env dotfiles network wg run
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=default.target
+""")
+        self.want.symlink_to("../wg.service")
+        self.dropin.parent.mkdir(parents=True)
+        self.dropin.write_text("# Managed by `dotfiles network wg` (kernel L3 wg0). Removed automatically on `wg off`.\nHost peer\n")
+        self.marker = env.state_path.parent / "wg/enabled"
+        self.marker.parent.mkdir()
+        self.marker.write_text("1\n")
+        self.calls = env.home / "nm.log"
+        self.profile = env.home / "profile"
+        self.uuid = "11111111-2222-3333-4444-555555555555"
+        self.metadata = f"{self.uuid}\ndotfiles-wg\nwireguard\nwg0\nuser:{pwd.getpwuid(os.getuid()).pw_name}:\n100.64.0.2/24\n"
+        env.stub_cmd("nmcli", f'''echo "$*" >> "{self.calls}"
+case "$*" in
+  "-t -f UUID,TYPE,DEVICE,NAME connection show")
+    [ ! -e "{self.marker}" ] || exit 1
+    [ -e "$HOME/error" ] && exit 8
+    [ -f "{self.profile}" ] || exit 0
+    awk 'NR == 2 {{print "{self.uuid}:wireguard::" $0}}' "{self.profile}";;
+  *"connection show uuid {self.uuid}") cat "{self.profile}";;
+  "connection delete uuid {self.uuid}") [ -e "$HOME/retain" ] || rm "{self.profile}";;
+  *) exit 1;;
+esac''')
+
+    def assert_pending(self) -> None:
+        result = self.env.run_json(self.args)[1]
         assert result["status"] == "deferred", result
         state = self.env.read_state()["domains"]["user-services"]["state"]
-        assert state["wg"] is True and state["digests"] == self.digests
-        assert state["items"]["wg"]["status"] == "deferred"
+        assert state["wg"] is True and state["items"]["wg"]["status"] == "deferred"
         assert state["items"]["wg"]["reason"] == "wg_retirement_pending"
 
-    def test_unloaded_without_dropin_previews_retries_and_converges(self) -> None:
+    def test_preview_nm_failure_retry_and_one_shot(self) -> None:
         env = self.env
-        calls = env.home / "calls"
-        env.stub_dotfiles(body="exit 0")
-        engine = env.stub_cmd("matched-engine", f'echo "$*" >> "{calls}"\n[ -f "$HOME/ready" ]')
-        environ = env.env(DOTFILES_ENGINE_BIN=str(engine))
+        self.profile.write_text(self.metadata)
+        key = env.home / ".local/share/dotfiles/wg/private.key"
+        key.parent.mkdir(parents=True)
+        key.write_text("keep")
         before = env.state_path.read_bytes()
-        _, preview = env.run_json([*self.args, "--dry-run"], env=environ)
-        assert preview["actions"] == ["retire wg (wg.service, nm wg0, 10-dotfiles-wg.conf)"], preview
-        assert not calls.exists() and env.state_path.read_bytes() == before
-        assert "daemon-reload" not in self.log.read_text() and "stop " not in self.log.read_text()
+        assert "retire legacy wg" in env.run_json([*self.args, "--dry-run"])[1]["actions"]
+        assert env.state_path.read_bytes() == before and not self.calls.exists()
+        assert self.marker.exists() and self.unit.exists() and self.want.is_symlink() and self.dropin.exists()
+        assert "stop " not in self.log.read_text() and "disable " not in self.log.read_text()
 
-        self.assert_pending(environ)
-        assert calls.read_text().splitlines() == ["network wg off --retire"]
-        (env.home / "ready").touch()
-        assert env.run_json(self.args, env=environ)[1]["status"] == "ok"
+        error = env.home / "error"
+        error.touch()
+        self.assert_pending()
+        assert self.profile.exists() and "delete" not in self.calls.read_text()
+        assert not self.marker.exists()
+        error.unlink()
+        assert env.run_json(self.args)[1]["status"] == "ok"
+        assert "stop wg.service" in self.log.read_text() and "disable wg.service" not in self.log.read_text()
+        assert not self.unit.exists() and not self.want.is_symlink() and not self.dropin.exists()
+        assert not self.profile.exists() and key.read_text() == "keep"
         state = env.read_state()["domains"]["user-services"]["state"]
         assert state["wg"] is False and "wg" not in state["items"] and not state["digests"]
-        assert env.run_json(self.args, env=environ)[1]["actions"] == []
-        assert calls.read_text().splitlines() == ["network wg off --retire"] * 2
+        calls = self.calls.read_text(), self.log.read_text()
+        assert calls[0].count(f"connection delete uuid {self.uuid}") == 1
+        assert env.run_json(self.args)[1]["actions"] == []
+        assert calls == (self.calls.read_text(), self.log.read_text())
+        assert env.read_state()["domains"]["user-services"]["state"]["wg"] is False
 
-    def test_missing_cli_defers_without_mutating_wg(self) -> None:
+    def test_non_nm_hub_needs_no_nmcli_unless_wg0_exists(self) -> None:
+        from unittest.mock import patch
+        from reconcile.cli import _make_context
+        from reconcile.user_services import reconcile_user_services
+
         env = self.env
-        env.stub_systemctl(log=self.log, list_units=("wg.service",))
-        env.stub_cmd("nmcli", 'echo called > "$HOME/nmcli.log"')
-        isolated = env.env(include_sys_path=False, DOTFILES_ENGINE_BIN=str(env.cfg_path))
-        dropin = env.home / ".ssh/config.d/10-dotfiles-wg.conf"
-        enabled = env.state_path.parent / "wg/enabled"
-        unit = env.home / ".config/systemd/user/wg.service"
-        for path in (dropin, enabled, unit):
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            path.touch()
-        dropin.write_text("# Managed by `dotfiles network wg` (kernel L3 wg0). Removed automatically on `wg off`.\nHost peer\n")
-        self.assert_pending(isolated)
-        assert dropin.is_file() and enabled.is_file() and unit.is_file()
-        assert "stop wg.service" not in self.log.read_text() and not (env.home / "nmcli.log").exists()
+        (env.stubs / "nmcli").unlink()
+        ctx = _make_context(env.env(include_sys_path=False), {"trust": "shared"}, "sync", quiet=True)
+        prev = env.read_state()["domains"]["user-services"]
+        interface = env.home / "wg0"
+        with patch("reconcile.user_services._WG_INTERFACE", interface):
+            interface.touch()
+            assert reconcile_user_services(ctx, prev).status == "deferred"
+            interface.unlink()
+            result = reconcile_user_services(ctx, prev)
+            assert result.status == "ok" and result.state and result.state["wg"] is False
+            assert not self.marker.exists()
 
-        calls = env.home / "calls"
-        env.stub_dotfiles(log=calls)
-        assert env.run_json(self.args, env=isolated)[1]["status"] == "ok"
-        assert calls.read_text().splitlines() == ["network wg off --retire"]
-        assert not unit.exists()
+    def test_mise_hook_preserves_legacy_ownership(self) -> None:
+        self.env.run_json(["--trigger", "mise", "--tool", "dotfiles"])
+        state = self.env.read_state()["domains"]["user-services"]["state"]
+        assert state["wg"] is True and state["digests"]["wg-unit"] == "old"
+        assert self.marker.exists() and not self.log.exists() and not self.calls.exists()
+
+    def test_only_sync_can_retire_legacy_service(self) -> None:
+        for trigger in ("manual", "chezmoi"):
+            self.env.run_json(["--trigger", trigger, "--domain", "user-services"])
+            assert self.env.read_state()["domains"]["user-services"]["state"]["wg"] is True
+            assert self.marker.exists() and not self.log.exists() and not self.calls.exists()
+
+    def test_unmanaged_service_files_block_teardown(self) -> None:
+        self.want.unlink()
+        self.want.write_text("unmanaged")
+        self.assert_pending()
+        assert self.want.read_text() == "unmanaged"
+        self.want.unlink()
+        self.want.symlink_to("../other.service")
+        self.assert_pending()
+        assert self.want.is_symlink()
+        self.want.unlink()
+        self.unit.write_text("[Unit]\nDescription=unmanaged\n")
+        self.assert_pending()
+        assert self.unit.exists() and self.marker.exists() and not self.calls.exists()
+        assert "stop " not in self.log.read_text() and "disable " not in self.log.read_text()
+
+    def test_unsafe_marker_blocks_teardown(self) -> None:
+        self.marker.unlink()
+        self.marker.symlink_to(self.unit)
+        self.assert_pending()
+        assert self.marker.is_symlink() and self.unit.exists() and not self.calls.exists()
+
+    def test_unit_inventory_and_reload_failures_stay_pending(self) -> None:
+        for command in ("list-units", "daemon-reload"):
+            self.env.stub_systemctl(body=f'[ "$2" != "{command}" ]')
+            self.assert_pending()
+
+    def test_topology_cannot_authorize_custom_profile_removal(self) -> None:
+        self.profile.write_text(self.metadata.replace("dotfiles-wg", "Demo Mesh"))
+        self.assert_pending()
+        assert self.profile.exists() and "delete" not in self.calls.read_text()
+        topology = self.env.home / ".config/dotfiles/wireguard/topology.toml"
+        topology.parent.mkdir()
+        topology.write_text('connection_name = "Demo Mesh"\n')
+        self.assert_pending()
+        assert topology.exists() and self.profile.exists() and "delete" not in self.calls.read_text()
+
+    def test_unrelated_wireguard_interface_is_untouched(self) -> None:
+        self.profile.write_text(self.metadata.replace("dotfiles-wg", "Other").replace("wg0", "wg1"))
+        assert self.env.run_json(self.args)[1]["status"] == "ok"
+        assert self.profile.exists() and "delete" not in self.calls.read_text()
+
+    def test_exact_managed_headers(self) -> None:
+        for command in ("network", "host"):
+            for role in ("", "role: responder, ", None):
+                header = f"# Managed by dotfiles {command} wg"
+                if role is not None:
+                    header = f"# Managed by `dotfiles {command} wg` ({role}kernel L3 wg0). Removed automatically on `wg off`."
+                self.dropin.write_text(header + "\nHost peer\n")
+                self.env.write_state({"user-services": {"status": "ok", "state": {"wg": True}}})
+                assert self.env.run_json(self.args)[1]["status"] == "ok", header
+                assert not self.dropin.exists()
+
+    def test_false_success_cannot_clear_retirement(self) -> None:
+        self.profile.write_text(self.metadata)
+        (self.env.home / "retain").touch()
+        self.assert_pending()
+        assert self.profile.exists() and "connection delete uuid" in self.calls.read_text()
+
+    def test_only_boolean_ownership_authorizes_cleanup(self) -> None:
+        for value in (False, 1, "true"):
+            self.env.write_state({"user-services": {"status": "ok", "state": {"wg": value}}})
+            assert self.env.run_json(self.args)[1]["status"] == "ok"
+            assert not self.log.exists() and not self.calls.exists()
+            assert self.unit.exists() and self.want.is_symlink() and self.dropin.exists()
+
+    def test_refuses_unsafe_aliases_and_unverified_profiles(self) -> None:
+        for header in ("# unmanaged", "# Managed by dotfiles network wg until migration; now manual"):
+            self.dropin.write_text(header + "\n")
+            self.assert_pending()
+            assert self.dropin.is_file()
+        self.dropin.unlink()
+        self.dropin.symlink_to("missing")
+        self.assert_pending()
+        assert self.dropin.is_symlink() and not self.calls.exists()
+        self.dropin.unlink()
+        self.dropin.write_text("# Managed by dotfiles host wg\nHost peer\n")
+        for bad in (self.metadata * 2, self.metadata.replace(self.uuid, "aaaaaaaa-2222-3333-4444-555555555555"),
+                    self.metadata.replace("user:", "user:other-"),
+                    self.metadata.replace("100.64.0.", "100.64.10."), self.metadata.replace("wg0", "wg1")):
+            self.profile.write_text(bad)
+            self.assert_pending()
+            assert self.profile.exists() and "delete" not in self.calls.read_text()
+        self.profile.unlink()
+        assert self.env.run_json(self.args)[1]["status"] == "ok"
+        assert not self.dropin.exists()
 
 
 def test_network_service_plans() -> None:
     with ReconcileEnv() as env:
         log, df_log = env.home / "systemctl.log", env.home / "dotfiles.log"
         env.stub_dotfiles(log=df_log)
-        units = ("vpn@campus.service", "wg.service")
+        units = ("vpn@campus.service",)
         env.stub_systemctl(log=log, list_units=units, active_units=units)
-        topo = env.home / ".config/dotfiles/wireguard/topology.toml"
-        topo.parent.mkdir(parents=True)
-        topo.write_text('hub = "hub"\n')
-        dropin = env.home / ".ssh/config.d/10-dotfiles-wg.conf"
-        dropin.parent.mkdir(parents=True)
-        dropin.write_text("# drop-in\n")
-        config = {"vpns": ["campus"], "wg": True, "digests": {"vpn_unit": "v1", "vpns_config": "c1", "wg_unit": "w1"}}
+        config = {"vpns": ["campus"], "digests": {"vpn_unit": "v1", "vpns_config": "c1"}}
         env.write_cfg(config)
         args = ["--domain", "user-services"]
         _, preview = env.run_json([*args, "--dry-run"])
-        assert preview["status"] == "deferred" and "refresh 10-dotfiles-wg.conf" in preview["actions"]
+        assert preview["status"] == "deferred"
         assert not env.state_path.exists() and not df_log.exists()
         for _ in range(2):
             _, result = env.run_json(args)
             assert result["status"] == "deferred"
             items = env.read_state()["domains"]["user-services"]["state"]["items"]
-            for group in ("vpns", "wg"):
-                assert items[group]["reason"] == "missing_service_digests"
+            assert items["vpns"]["reason"] == "missing_service_digests"
             assert "restart" not in log.read_text() and "stop " not in log.read_text()
 
         env.stub_systemctl(log=log)
@@ -1773,10 +1911,9 @@ def test_network_service_plans() -> None:
         assert not any(action in log.read_text() for action in ("enable ", "start ", "stop ", "disable "))
         digests = env.read_state()["domains"]["user-services"]["state"]["digests"]
         assert digests["vpn-unit"] == "v1" and digests["vpns-config"] == "c1"
-        assert digests["wg-unit"] == "w1" and digests["wg-topology"] == hashlib.sha256(topo.read_bytes()).hexdigest()
 
         env.stub_systemctl(log=log, list_units=units, active_units=units)
-        env.write_cfg({**config, "digests": {"vpn_unit": "v2", "vpns_config": "c1", "wg_unit": "w2"}})
+        env.write_cfg({**config, "digests": {"vpn_unit": "v2", "vpns_config": "c1"}})
         _, preview = env.run_json([*args, "--dry-run"])
         for unit in units:
             assert f"restart {unit}" in preview["actions"]
@@ -1788,41 +1925,35 @@ def test_network_service_plans() -> None:
         wants.mkdir(parents=True)
         for unit in units:
             (wants / unit).symlink_to(f"../{unit}")
-        env.write_cfg({"wg": False, "vpns": []})
+        env.write_cfg({"vpns": []})
         _, preview = env.run_json([*args, "--dry-run"])
-        assert {"vpn off campus", "retire wg (wg.service, nm wg0, 10-dotfiles-wg.conf)"} <= set(preview["actions"])
+        assert "vpn off campus" in preview["actions"]
         for unit in units:
             assert {f"stop {unit}", f"disable {unit}"} <= set(preview["actions"])
             assert (wants / unit).is_symlink()
-        assert "stop " not in log.read_text() and " off" not in df_log.read_text()
+        assert "stop " not in log.read_text() and not df_log.exists()
 
 
 def test_user_services_scoping_bus_and_errors() -> None:
-    # 1. Narrow hook preserves unrelated digests, bus_ok=False preserves wants/ while refreshing WG drop-in, restart error fails.
+    # 1. Narrow hooks and missing bus preserve unrelated digests and wants/ links.
     with ReconcileEnv("dotfiles-rec-usvc-") as env:
-        wg_log, sc_mode = env.home / "wg.log", env.home / "sc.mode"
+        sc_mode = env.home / "sc.mode"
         sc_mode.write_text("ok")
         shim = env.home / ".local/share/mise/shims/dotfiles"
         shim.parent.mkdir(parents=True)
-        shim.symlink_to(env.stub_dotfiles(version="0.13.0", log=wg_log))
+        shim.symlink_to(env.stub_dotfiles(version="0.13.0"))
         env.stub_systemctl(
             body=(
                 f'mode=$(cat "{sc_mode}")\n'
                 'if [ "$2" = "show-environment" ]; then [ "$mode" = "nobus" ] && exit 1 || exit 0; fi\n'
-                'if [ "$2" = "is-active" ]; then [ "$mode" = "fail-wg" ] && exit 0 || exit 3; fi\n'
-                'if [ "$2" = "restart" ] && [ "$mode" = "fail-wg" ]; then echo "boom" >&2; exit 1; fi\n'
+                'if [ "$2" = "is-active" ]; then [ "$mode" = "fail-restart" ] && exit 0 || exit 3; fi\n'
+                'if [ "$2" = "restart" ] && [ "$mode" = "fail-restart" ]; then echo "boom" >&2; exit 1; fi\n'
                 "exit 0"
             )
         )
-        topo = env.home / ".config/dotfiles/wireguard/topology.toml"
-        topo.parent.mkdir(parents=True)
-        topo.write_text('hub = "hub"\n')
         ssh_cfg = env.home / ".ssh/config"
         ssh_cfg.parent.mkdir(parents=True)
         ssh_cfg.write_text("Host demo-v1\n")
-        dropin = env.home / ".ssh/config.d/10-dotfiles-wg.conf"
-        dropin.parent.mkdir(parents=True)
-        dropin.write_text("# wg dropin\n")
         wants = env.home / ".config/systemd/user/default.target.wants"
         wants.mkdir(parents=True)
         old_t_want = wants / "ssh-tunnel@old.service"
@@ -1831,11 +1962,10 @@ def test_user_services_scoping_bus_and_errors() -> None:
         env.write_cfg({
             "bundles": ["core", "alma"],
             "refresh_service": True,
-            "wg": True,
             "alma": True,
             "tunnels": [],
             "vpns": [],
-            "digests": {"refresh_unit": "ref-v2", "refresh_helper": "refh-v1", "wg_unit": "wgu-v1", "alma_unit": "au-v1", "alma_policy": "ap-v2"},
+            "digests": {"refresh_unit": "ref-v2", "refresh_helper": "refh-v1", "alma_unit": "au-v1", "alma_policy": "ap-v2"},
         })
         env.write_state({
             "user-services": {
@@ -1845,15 +1975,10 @@ def test_user_services_scoping_bus_and_errors() -> None:
                     "items": {"legacy": {"status": "error", "issues": ["retired service"]}},
                     "tunnels": ["old"],
                     "vpns": [],
-                    "wg": True,
                     "alma": True,
                     "digests": {
                         "refresh-unit": "ref-v1",
                         "refresh-helper": "refh-v1",
-                        "wg-unit": "wgu-v1",
-                        "wg-topology": hashlib.sha256(topo.read_bytes()).hexdigest(),
-                        "wg-cli": "0.13.0",
-                        "wg-ssh-config": hashlib.sha256(ssh_cfg.read_bytes()).hexdigest(),
                         "alma-unit": "au-v1",
                         "alma-policy": "ap-v1",
                         "alma-bin": "absent",
@@ -1863,39 +1988,36 @@ def test_user_services_scoping_bus_and_errors() -> None:
             }
         })
 
-        # Narrow WG hook preserves unrelated pending digests.
+        # Narrow dotfiles hook preserves unrelated pending digests.
         env.run_json(["--trigger", "mise", "--tool", "dotfiles"])
         services = env.read_state()["domains"]["user-services"]
         assert services["status"] == "ok" and "legacy" not in services["state"]["items"], services
         saved = services["state"]["digests"]
         assert saved["refresh-unit"] == "ref-v1" and saved["alma-policy"] == "ap-v1"
 
-        # bus_ok=False preserves wants/ symlinks (including not creating Alma wants) while running `dotfiles network wg refresh-ssh`.
+        # No bus: preserve wants/ symlinks without creating new ones.
         env.install_alma_bin("v1")
         cfg_data = json.loads(env.cfg_path.read_text())
-        cfg_data["digests"]["wg_unit"] = "wgu-v2"
         cfg_data["tunnels"] = ["new"]
         cfg_data["alma_always_on"] = True
         env.cfg_path.write_text(json.dumps(cfg_data))
         ssh_cfg.write_text("Host demo-v2\n")
-        ssh_sha2 = hashlib.sha256(ssh_cfg.read_bytes()).hexdigest()
         sc_mode.write_text("nobus")
         _, p_nobus = env.run_json(["--domain", "user-services"])
         assert p_nobus["status"] == "deferred" and p_nobus["domains"]["user-services"]["reason"] == "no_systemd_bus"
         assert old_t_want.is_symlink() and not os.path.lexists(wants / "ssh-tunnel@new.service")
         assert not os.path.lexists(wants / "alma-server.service")
-        assert wg_log.read_text().splitlines() == ["network wg refresh-ssh"]
         saved_nb = env.read_state()["domains"]["user-services"]["state"]["digests"]
-        assert saved_nb["wg-ssh-config"] == ssh_sha2 and saved_nb["wg-unit"] == "wgu-v1"
+        assert saved_nb == saved
 
-        # Failed wg restart returns error and does not advance digests.
-        sc_mode.write_text("fail-wg")
+        # A restart failure does not advance digests.
+        sc_mode.write_text("fail-restart")
         r_fail, p_fail = env.run_json(["--domain", "user-services"], check=False)
         assert r_fail.returncode == 1 and p_fail["status"] == "error"
-        assert env.read_state()["domains"]["user-services"]["state"]["digests"]["wg-unit"] == "wgu-v1"
+        assert env.read_state()["domains"]["user-services"]["state"]["digests"] == saved
 
     # 2. Fetch trigger never touches wg.service; unmanaged units preserved; list-units/stop/is-active/off errors fail closed;
-    #    scoped Alma recovery clears Alma deferral/error without clearing unrelated WG error; partial failure preserves succeeded ownership.
+    #    scoped Alma recovery preserves unrelated VPN errors and succeeded ownership.
     with ReconcileEnv("dotfiles-rec-usvc2-") as env:
         sc_log, sc_mode, df_mode, df_log = env.home / "sc.log", env.home / "sc.mode", env.home / "df.mode", env.home / "df.log"
         sc_mode.write_text("ok")
@@ -1906,7 +2028,6 @@ def test_user_services_scoping_bus_and_errors() -> None:
                 'if [ "$2" = "show-environment" ]; then exit 0; fi\n'
                 'if [ "$2" = "list-units" ]; then\n'
                 '  if [ "$mode" = "list-fail" ]; then echo "dbus err" >&2; exit 1; fi\n'
-                '  echo "wg.service loaded active running WG"\n'
                 '  echo "alma-server.service loaded active running Alma"\n'
                 '  echo "ssh-tunnel@custom.service loaded active running Custom"\n'
                 '  echo "vpn@custom.service loaded active running CustomVPN"\n'
@@ -1914,9 +2035,9 @@ def test_user_services_scoping_bus_and_errors() -> None:
                 'if [ "$2" = "stop" ] && [ "$mode" = "stop-fail" ]; then echo "stop denied" >&2; exit 1; fi\n'
                 'if [ "$2" = "is-active" ]; then\n'
                 '  if [ "$mode" = "ia-err" ] && [ "$4" = "alma-server.service" ]; then echo "bus err" >&2; exit 1; fi\n'
-                '  if [ "$mode" = "wg-fail" ] && [ "$4" = "wg.service" ]; then exit 0; fi\n  exit 3\nfi\n'
-                'if [ "$2" = "restart" ] && [ "$mode" = "wg-fail" ]; then\n'
-                '  for a in "$@"; do if [ "$a" = "wg.service" ]; then echo "wg fail" >&2; exit 1; fi; done\nfi\nexit 0'
+                '  if [ "$mode" = "vpn-fail" ] && [ "$4" = "vpn@managed.service" ]; then exit 0; fi\n  exit 3\nfi\n'
+                'if [ "$2" = "restart" ] && [ "$mode" = "vpn-fail" ]; then\n'
+                '  for a in "$@"; do if [ "$a" = "vpn@managed.service" ]; then echo "vpn fail" >&2; exit 1; fi; done\nfi\nexit 0'
             )
         )
         working_engine = env.stub_dotfiles(
@@ -1949,13 +2070,13 @@ def test_user_services_scoping_bus_and_errors() -> None:
         custom_v = wants / "vpn@custom.service"
         custom_v.symlink_to("../vpn@.service")
 
-        # Unmanaged wg.service (prev_wg=False, wg=False) never touched.
-        env.write_cfg({"wg": False, "alma": False, "tunnels": [], "vpns": []})
+        # Without a prior ownership record, never sweep legacy units.
+        env.write_cfg({"alma": False, "tunnels": [], "vpns": []})
         env.run_json(["--trigger", "mise", "--tool", "dotfiles"])
         assert wg_unit.is_file() and wg_want.is_symlink() and not sc_log.exists()
 
         # Absent Alma binary -> deferred/alma_binary_missing.
-        env.write_cfg({"bundles": ["core", "alma"], "wg": False, "alma": True, "alma_always_on": True, "tunnels": [], "vpns": [], "digests": {"alma_unit": "a1"}})
+        env.write_cfg({"bundles": ["core", "alma"], "alma": True, "alma_always_on": True, "tunnels": [], "vpns": [], "digests": {"alma_unit": "a1"}})
         _, p_miss = env.run_json(["--domain", "user-services"])
         assert p_miss["status"] == "deferred" and p_miss["domains"]["user-services"]["reason"] == "alma_binary_missing"
 
@@ -1977,7 +2098,7 @@ def test_user_services_scoping_bus_and_errors() -> None:
         # Fetch trigger ignores invalid non-target vpns=["bad/vpn"], starts Alma, never touches wg.service;
         # full run rejects "bad/vpn" while preserving WG digests.
         env.write_state({"user-services": {"status": "ok", "state": {"tunnels": [], "vpns": [], "wg": True, "alma": False, "digests": {"wg-unit": "keep-wg"}}}})
-        env.write_cfg({"bundles": ["core", "alma"], "wg": False, "alma": True, "alma_always_on": True, "tunnels": [], "vpns": ["bad/vpn"], "digests": {"alma_unit": "a1"}})
+        env.write_cfg({"bundles": ["core", "alma"], "alma": True, "alma_always_on": True, "tunnels": [], "vpns": ["bad/vpn"], "digests": {"alma_unit": "a1"}})
         sc_log.write_text("")
         _, p_f = env.run_json(["--trigger", "fetch", "--tool", "alma-server"])
         assert p_f["status"] == "ok" and wg_unit.is_file() and wg_want.is_symlink() and wg_dropin.is_file()
@@ -1990,14 +2111,14 @@ def test_user_services_scoping_bus_and_errors() -> None:
         assert saved_f["wg"] is True and saved_f["digests"]["wg-unit"] == "keep-wg"
 
         # list-units failure, stop failure, & is-active bus error fail closed without unlinking; Alma recovery clears Alma error.
-        env.write_state({"user-services": {"status": "ok", "state": {"tunnels": [], "vpns": [], "wg": False, "alma": True, "digests": {}}}})
-        env.write_cfg({"wg": False, "alma": False, "tunnels": [], "vpns": []})
+        env.write_state({"user-services": {"status": "ok", "state": {"tunnels": [], "vpns": [], "alma": True, "digests": {}}}})
+        env.write_cfg({"alma": False, "tunnels": [], "vpns": []})
         for mode in ("list-fail", "stop-fail"):
             sc_mode.write_text(mode)
             assert env.run(["--domain", "user-services", "--json"], check=False).returncode == 1
             assert alma_unit.is_file() and alma_want.is_symlink()
 
-        env.write_cfg({"bundles": ["core", "alma"], "wg": False, "alma": True, "alma_always_on": True, "tunnels": [], "vpns": [], "digests": {"alma_unit": "a1"}})
+        env.write_cfg({"bundles": ["core", "alma"], "alma": True, "alma_always_on": True, "tunnels": [], "vpns": [], "digests": {"alma_unit": "a1"}})
         sc_mode.write_text("ia-err")
         assert env.run_json(["--trigger", "fetch", "--tool", "alma-server"], check=False)[1]["status"] == "error"
         assert env.read_state()["domains"]["user-services"]["status"] == "error"
@@ -2005,37 +2126,34 @@ def test_user_services_scoping_bus_and_errors() -> None:
         assert env.run_json(["--trigger", "fetch", "--tool", "alma-server"])[1]["status"] == "ok"
         assert env.read_state()["domains"]["user-services"]["status"] == "ok"
 
-        # Unmanaged custom tunnel/vpn preserved; failing wg off / vpn off preserves unit files.
-        env.write_state({"user-services": {"status": "ok", "state": {"tunnels": ["managed_t"], "vpns": ["managed"], "wg": True, "alma": False, "digests": {}, "items": {}}}})
-        env.write_cfg({"tunnels": [], "vpns": [], "wg": False, "alma": False})
+        # Unmanaged custom tunnel/vpn preserved; failed VPN teardown preserves unit files.
+        env.write_state({"user-services": {"status": "ok", "state": {"tunnels": ["managed_t"], "vpns": ["managed"], "alma": False, "digests": {}, "items": {}}}})
+        env.write_cfg({"tunnels": [], "vpns": [], "alma": False})
         df_mode.write_text("off-fail")
         sc_log.write_text("")
         teardown_env = env.env(DOTFILES_ENGINE_BIN=str(working_engine))
         assert env.run(["--domain", "user-services", "--json"], env=teardown_env, check=False).returncode == 1
         items = env.read_state()["domains"]["user-services"]["state"]["items"]
-        assert items["wg"]["status"] == "deferred" and items["vpns"]["status"] == "error"
+        assert items["vpns"]["status"] == "error"
         assert wg_unit.is_file() and vpn_unit.is_file() and custom_t.is_symlink() and custom_v.is_symlink()
         assert "stop ssh-tunnel@custom.service" not in sc_log.read_text() and "stop vpn@custom.service" not in sc_log.read_text()
 
-        # Partial failure preserves succeeded tunnel ownership; early Alma probe error & Alma recovery preserve unresolved WG error.
-        topo = env.home / ".config/dotfiles/wireguard/topology.toml"
-        topo.parent.mkdir(parents=True, exist_ok=True)
-        topo.write_text('hub = "hub"\n')
+        # Partial failure preserves tunnel ownership; Alma recovery preserves unresolved VPN error.
         ssh_cfg = env.home / ".ssh/config"
         ssh_cfg.parent.mkdir(parents=True, exist_ok=True)
         ssh_cfg.write_text("Host tunnel-dev\n")
         df_mode.write_text("ok")
-        sc_mode.write_text("wg-fail")
-        env.write_state({"user-services": {"status": "ok", "state": {"tunnels": [], "vpns": [], "wg": True, "alma": False, "digests": {"wg-unit": "old", "wg-topology": "old"}}}})
-        env.write_cfg({"tunnels": ["dev"], "vpns": [], "wg": True, "alma": False, "digests": {"tunnel_unit": "t1", "wg_unit": "w1"}})
+        sc_mode.write_text("vpn-fail")
+        env.write_state({"user-services": {"status": "ok", "state": {"tunnels": [], "vpns": ["managed"], "alma": False, "digests": {"vpn-unit": "old", "vpns-config": "old"}}}})
+        env.write_cfg({"tunnels": ["dev"], "vpns": ["managed"], "alma": False, "digests": {"tunnel_unit": "t1", "vpn_unit": "v1"}})
         assert env.run(["--domain", "user-services", "--json"], check=False).returncode == 1
         st_a = env.read_state()["domains"]["user-services"]["state"]
-        assert st_a["tunnels"] == ["dev"] and st_a["items"]["wg"]["status"] == "error"
+        assert st_a["tunnels"] == ["dev"] and st_a["items"]["vpns"]["status"] == "error"
 
         sc_mode.write_text("ia-err")
-        env.write_cfg({"bundles": ["core", "alma"], "tunnels": [], "vpns": [], "wg": True, "alma": True, "alma_always_on": True, "digests": {"wg_unit": "w1", "alma_unit": "a1"}})
+        env.write_cfg({"bundles": ["core", "alma"], "tunnels": [], "vpns": ["managed"], "alma": True, "alma_always_on": True, "digests": {"vpn_unit": "v1", "alma_unit": "a1"}})
         assert env.run(["--domain", "user-services", "--json"], check=False).returncode == 1
-        assert env.read_state()["domains"]["user-services"]["state"]["items"]["wg"]["status"] == "error"
+        assert env.read_state()["domains"]["user-services"]["state"]["items"]["vpns"]["status"] == "error"
 
         sc_mode.write_text("ok")
         _, r_c = env.run_json(["--trigger", "fetch"])
@@ -2079,95 +2197,65 @@ def test_alma_rendered_policy_restart() -> None:
 def test_user_services_deployed_digests() -> None:
     with ReconcileEnv("dotfiles-rec-digests-") as env:
         sc_log, df_log = env.home / "sc.log", env.home / "df.log"
-        env.stub_systemctl(log=sc_log, list_units=("wg.service", "ssh-tunnel@demo.service"), active_units=("wg.service",))
+        env.stub_systemctl(log=sc_log, list_units=("ssh-tunnel@demo.service",))
         env.stub_dotfiles(log=df_log)
         custom_xdg = env.home / "custom-xdg"
         wants = custom_xdg / "systemd/user/default.target.wants"
         wants.mkdir(parents=True)
         (wants / "ssh-tunnel@demo.service").symlink_to("../ssh-tunnel@.service")
-        dropin = env.home / ".ssh/config.d/10-dotfiles-wg.conf"
-        dropin.parent.mkdir(parents=True)
-        dropin.write_text("# dropin\n")
 
         cfg = env.write_cfg(
             {
                 "bundles": ["core", "secrets"],
                 "tunnels": ["demo"],
                 "vpns": [],
-                "wg": True,
                 "alma": False,
-                "digests": {"tunnel_unit": "tu-1", "wg_unit": "wgu-1"},
+                "digests": {"tunnel_unit": "tu-1"},
             },
             path=custom_xdg / "dotfiles/reconcile.json",
         )
         env.write_state({
             "user-services": {
                 "status": "ok",
-                "state": {"tunnels": ["demo"], "vpns": [], "wg": True, "alma": False, "digests": {"tunnel-unit": "tu-1", "ssh-config": "old-sha", "wg-unit": "wgu-1"}},
+                "state": {"tunnels": ["demo"], "vpns": [], "alma": False, "digests": {"tunnel-unit": "tu-1", "ssh-config": "old-sha"}},
             }
         })
         xdg_env = env.env(XDG_CONFIG_HOME=str(custom_xdg))
 
-        # 1. Missing, 0-byte, and symlinked topology.toml / .ssh/config all defer without restarting running tunnel.
+        # 1. Missing and 0-byte .ssh/config defer without restarting the running tunnel.
         _, r1 = env.run_json(["--domain", "user-services", "--config", str(cfg)], env=xdg_env)
         assert r1["status"] == "deferred" and r1["domains"]["user-services"]["reason"] == "ssh_config_missing"
-        assert r1["domains"]["user-services"]["state"]["items"]["wg"]["reason"] == "wg_topology_missing"
         assert not (sc_log.exists() and "restart" in sc_log.read_text()) and not df_log.exists()
 
-        topo = env.home / ".config/dotfiles/wireguard/topology.toml"
-        topo.parent.mkdir(parents=True)
-        outside = env.home / "outside.toml"
-        outside.write_text('hub = "outside"\n')
-        topo.symlink_to(outside)
         ssh_cfg = env.home / ".ssh/config"
+        ssh_cfg.parent.mkdir(parents=True)
         ssh_cfg.write_bytes(b"")
         _, r1b = env.run_json(["--domain", "user-services", "--config", str(cfg)], env=xdg_env)
-        assert r1b["status"] == "deferred" and r1b["domains"]["user-services"]["state"]["digests"]["wg-topology"] == "absent"
+        assert r1b["status"] == "deferred"
         assert r1b["domains"]["user-services"]["state"]["digests"]["ssh-config"] == "absent"
-        topo.unlink()
-        topo.write_bytes(b"")
-        _, r1c = env.run_json(["--domain", "user-services", "--config", str(cfg)], env=xdg_env)
-        assert r1c["status"] == "deferred" and r1c["domains"]["user-services"]["state"]["digests"]["wg-topology"] == "absent"
 
-        # 2. Restoring plaintext restarts the tunnel, but "absent" is not a WG baseline.
-        topo.write_text('hub = "peer-hub"\n')
+        # 2. Restoring plaintext restarts the tunnel.
         ssh_cfg.write_text("Host tunnel-demo\n  HostName 10.0.0.1\n")
-        # Plant a DIFFERENT topology under custom_xdg to prove WG ignores XDG_CONFIG_HOME.
-        xdg_topo = custom_xdg / "dotfiles/wireguard/topology.toml"
-        xdg_topo.parent.mkdir(parents=True, exist_ok=True)
-        xdg_topo.write_text('hub = "wrong-xdg"\n')
-        want_topo_sha = hashlib.sha256(topo.read_bytes()).hexdigest()
         want_ssh_sha = hashlib.sha256(ssh_cfg.read_bytes()).hexdigest()
 
         sc_log.write_text("")
         df_log.write_text("")
         _, r_unlock = env.run_json(["--domain", "user-services", "--config", str(cfg)], env=xdg_env)
-        assert r_unlock["status"] == "deferred"
+        assert r_unlock["status"] == "ok"
         state = r_unlock["domains"]["user-services"]["state"]
-        assert state["items"]["wg"]["reason"] == "missing_service_digests"
-        assert "wg-topology" not in state["digests"] and state["digests"]["ssh-config"] == want_ssh_sha
-        assert "restart --no-block wg.service" not in sc_log.read_text() and "stop wg.service" not in sc_log.read_text()
+        assert state["digests"]["ssh-config"] == want_ssh_sha
         assert "restart --no-block ssh-tunnel@demo.service" in sc_log.read_text()
 
-        # Once WG is inactive, record the baseline without starting it.
-        env.stub_systemctl(log=sc_log)
-        sc_log.write_text("")
-        _, baseline = env.run_json(["--domain", "user-services", "--config", str(cfg)], env=xdg_env)
-        assert baseline["status"] == "ok" and baseline["domains"]["user-services"]["state"]["digests"]["wg-topology"] == want_topo_sha
-        assert "start " not in sc_log.read_text() and "enable " not in sc_log.read_text()
-        env.stub_systemctl(log=sc_log, list_units=("wg.service", "ssh-tunnel@demo.service"), active_units=("wg.service",))
         sc_log.write_text("")
         _, r_unlock_noop = env.run_json(["--domain", "user-services", "--config", str(cfg)], env=xdg_env)
         assert r_unlock_noop["status"] == "ok" and "restart" not in sc_log.read_text()
 
-        # 3. Changing plaintext .ssh/config refreshes WG drop-in & restarts tunnel (NOT wg.service), then idempotent no-op.
+        # 3. Changing plaintext .ssh/config restarts the tunnel once.
         ssh_cfg.write_text("Host tunnel-demo\n  HostName 10.0.0.2\n")
         sc_log.write_text("")
         df_log.write_text("")
         _, r3 = env.run_json(["--domain", "user-services", "--config", str(cfg)], env=xdg_env)
         assert r3["status"] == "ok" and "restart --no-block ssh-tunnel@demo.service" in sc_log.read_text()
-        assert "restart --no-block wg.service" not in sc_log.read_text()
-        assert df_log.read_text().splitlines() == ["network wg refresh-ssh"]
 
         sc_log.write_text("")
         df_log.write_text("")
@@ -2399,7 +2487,6 @@ echo '{{"domain":"companion:example-net","status":"deferred","summary":"missing"
         # 2. Declared-but-missing companion reports deferred/companion_not_installed; hook triggers ignore companions;
         #    built-in user-services preserves all companion-owned units untouched.
         comp_cfg = {
-            "wg": False,
             "alma": False,
             "tunnels": [],
             "vpns": [],
@@ -2420,7 +2507,7 @@ echo '{{"domain":"companion:example-net","status":"deferred","summary":"missing"
         assert env.run_json(["--domain", "user-services"])[1]["status"] == "ok"
         assert not sc_log.exists() and not df_log.exists() and all(p.exists() or p.is_symlink() for p in seeded)
 
-        # 3. Only declared companions execute; Transfer preserves units even if wg=True.
+        # 3. Only declared companions execute; transferred units remain untouched.
         env.write_state({"user-services": prev_usvc})
         comp_ran = env.home / "comp-ran"
         body = f'touch "{comp_ran}"\n' + '''echo '{"schema_version":1,"status":"ok","summary":"ready"}' '''
@@ -2430,10 +2517,6 @@ echo '{{"domain":"companion:example-net","status":"deferred","summary":"missing"
         assert comp_ran.exists() and not rogue_ran.exists() and "companion:rogue-companion" not in p_tr["domains"]
         comp_ran.unlink()
         assert not sc_log.exists() and not df_log.exists() and all(p.exists() or p.is_symlink() for p in seeded)
-
-        env.write_cfg({**comp_cfg, "wg": True})
-        assert env.run_json(["--domain", "user-services"])[1]["status"] == "ok" and not sc_log.exists()
-        env.write_cfg(comp_cfg)
 
         # 4. Unsafe reconcile.d (0775 / symlink) and unsafe leaf (symlink / 0644 / 0775) fail closed as unsafe_companion_path.
         if HAS_ENGINE:
@@ -2468,13 +2551,13 @@ echo '{{"domain":"companion:example-net","status":"deferred","summary":"missing"
         _ow, ws_errs = parse_companion_ownership([{"id": "net", "owns": [" service:wg.service"]}])
         assert ws_errs, "parse_companion_ownership must reject leading whitespace"
 
-        env.write_cfg({"wg": False, "companions": [{"id": "net", "owns": [" service:wg.service"]}, {"id": "rogue-companion"}]})
+        env.write_cfg({"companions": [{"id": "net", "owns": [" service:wg.service"]}, {"id": "rogue-companion"}]})
         r_ws, p_ws = env.run_json(["--domain", "companions"], check=False)
         assert r_ws.returncode == 1 and p_ws["domains"]["companion:net"]["reason"] == "invalid_companion_config", p_ws
         assert p_ws["domains"]["companion:rogue-companion"]["reason"] == "invalid_companion_config" and not rogue_ran.exists(), p_ws
 
         env.write_state({"user-services": prev_usvc})
-        env.write_cfg({"wg": False, "companions": [{"id": "Bad-ID", "owns": ["service:wg.service"]}]})
+        env.write_cfg({"companions": [{"id": "Bad-ID", "owns": ["service:wg.service"]}]})
         r_bad, p_bad = env.run_json(["--domain", "user-services"], check=False)
         assert r_bad.returncode == 1 and p_bad["domains"]["user-services"]["reason"] == "invalid_companion_config"
         assert not sc_log.exists() and env.read_state()["domains"]["user-services"]["state"]["wg"] is True
@@ -2553,24 +2636,24 @@ def test_first_boot_matrix() -> None:
             "trust": "personal",
             "bundles": ["core", "crypto", "keyring"],
             "manage_system": True,
-            "wg": True,
+            "tunnels": ["demo"],
             "source_dir": str(src_root),
             "system_policy": {"manifest_path": str(manifest), "allowed_prune_prefixes": ["/etc/sysctl.d/"], "test_root_prefix": str(fake_root)},
             "secrets": {"ageRecipient": "age1matchedrecipient", "ageIdentity": ".config/chezmoi/key.txt", "bitwardenItem": "chezmoi age identity"},
             "selection": {"packages": [], "mise": ["ripgrep"], "downloads": []},
             "mise_bins": {"ripgrep": "rg"},
-            "digests": {"mise_config": "m1", "wg_unit": "w1"},
+            "digests": {"mise_config": "m1", "tunnel_unit": "t1"},
         })
 
         _, r_lock = env.run_json(["--trigger", "sync"])
-        assert r_lock["domains"]["secrets"]["reason"] == "vault_locked" and r_lock["domains"]["user-services"]["reason"] == "wg_topology_missing"
+        assert r_lock["domains"]["secrets"]["reason"] == "vault_locked" and r_lock["domains"]["user-services"]["reason"] == "ssh_config_missing"
         assert r_lock["domains"]["system"]["status"] == "ok" and r_lock["domains"]["toolchain"]["status"] == "ok"
         assert (fake_root / "etc/sysctl.d/90-test.conf").is_file()
 
         rbw_state.write_text("unlocked")
-        topo = env.home / ".config/dotfiles/wireguard/topology.toml"
-        topo.parent.mkdir(parents=True)
-        topo.write_text('hub = "peer"\n')
+        ssh_cfg = env.home / ".ssh/config"
+        ssh_cfg.parent.mkdir(parents=True)
+        ssh_cfg.write_text("Host demo\n")
         tc_log.write_text("")
         sudo_log.write_text("")
 
@@ -2599,7 +2682,7 @@ def test_first_boot_matrix() -> None:
         sudo_called = env.home / "sudo-called"
         env.stub_cmd("sudo", f'touch "{sudo_called}"\nexit 1')
         env.stub_cmd("systemctl", "exit 1")
-        env.write_cfg({"target": "rootless-node", "kind": "host", "host": "rootless-node", "manage_system": False, "wg": False, "alma": False, "tunnels": [], "vpns": [], "selection": {"packages": [], "mise": [], "downloads": []}})
+        env.write_cfg({"target": "rootless-node", "kind": "host", "host": "rootless-node", "manage_system": False, "alma": False, "tunnels": [], "vpns": [], "selection": {"packages": [], "mise": [], "downloads": []}})
         _, p_rl = env.run_json(["--trigger", "sync"])
         assert p_rl["status"] == "ok" and p_rl["domains"]["system"]["status"] == "skipped" and p_rl["domains"]["system"]["reason"] == "not_selected"
         assert not sudo_called.exists()
@@ -2672,16 +2755,17 @@ def test_node_lock_hardening() -> None:
 
 
 def test_chezmoi_hooks_and_single_pass_verify() -> None:
-    if not shutil.which("chezmoi"):
+    if not (chezmoi := shutil.which("chezmoi")):
         return
 
     # 1. run_onchange_after_10-reconcile.sh.tmpl short-circuit guards & flag forwarding.
-    rendered = subprocess.check_output(
-        ["chezmoi", "--source", str(ROOT), "--no-tty", "--override-data", json.dumps({"profile": "container", "host": ""}), "execute-template", "--file", str(ROOT / ".chezmoiscripts/run_onchange_after_10-reconcile.sh.tmpl")],
-        text=True,
-    )
-    with tempfile.TemporaryDirectory(prefix="dotfiles-hook-after-") as tmp:
-        home = Path(tmp)
+    with ReconcileEnv("dotfiles-hook-after-") as fixture:
+        home = fixture.home
+        rendered = subprocess.check_output(
+            [chezmoi, "--source", str(ROOT), "--no-tty", "--override-data", json.dumps({"profile": "container", "host": ""}),
+             "execute-template", "--file", str(ROOT / ".chezmoiscripts/run_onchange_after_10-reconcile.sh.tmpl")],
+            env=fixture.env(), text=True,
+        )
         script = home / "10-reconcile.sh"
         # Exercise the full-source fallback without modifying the actual runtime.
         source = f'CHEZMOI_SOURCE_DIR="{ROOT}"'

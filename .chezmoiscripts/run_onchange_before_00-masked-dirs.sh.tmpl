@@ -5,9 +5,6 @@ machine flags (zero $HOME lstat probes). Idempotent and hermetic.
 {{- $h := includeTemplate "effective-host" . | fromJson -}}
 {{- $network := includeTemplate "effective-network" . | fromJson -}}
 {{- $dirs := list -}}
-{{- if $h.wg -}}
-{{-   $dirs = append $dirs ".local/share/dotfiles/wg" -}}
-{{- end -}}
 {{- if $h.alma -}}
 {{-   $dirs = append $dirs ".local/share/dotfiles/alma" -}}
 {{-   $dirs = append $dirs ".config/dotfiles/alma" -}}

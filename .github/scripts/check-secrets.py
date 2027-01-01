@@ -15,6 +15,9 @@ _DEFAULT_PROTECTED = (
     "private_dot_ssh/",
     "private_dot_agents/skills/private_machines/references/",
     "private_dot_config/dotfiles/private_wireguard/",
+    "private_dot_config/dotfiles/wireguard/",
+    "dot_local/share/dotfiles/private_wg/",
+    "dot_local/share/dotfiles/wg/",
 )
 _DEFAULT_HOME_EXCEPTIONS = {
     "private_dot_config/btop/modify_btop.conf",

@@ -347,7 +347,7 @@ def check_zshrc_invariants() -> None:
             "PATH": f"{old_dir}:/usr/bin:/bin",
         }
         chain_res = subprocess.run(
-            [zsh, "-o", "noglobalrcs", "-c", dotfiles_fn + "\ndotfiles sync --update && dotfiles network wg bootstrap\n"],
+            [zsh, "-o", "noglobalrcs", "-c", dotfiles_fn + "\ndotfiles sync --update && dotfiles network mesh status\n"],
             env=upgrade_env,
             stdin=subprocess.DEVNULL,
             text=True,
@@ -356,13 +356,13 @@ def check_zshrc_invariants() -> None:
         )
         assert chain_res.stdout.strip().splitlines() == [
             "0.7.2:sync --update",
-            "0.8.0:network wg bootstrap",
+            "0.8.0:network mesh status",
         ], f"same-chain self-upgrade stayed on stale binary: {chain_res.stdout!r}"
 
         (pkg / "global").unlink()
         (pkg / "global").symlink_to("./0.7.2")
         update_chain_res = subprocess.run(
-            [zsh, "-o", "noglobalrcs", "-c", dotfiles_fn + "\ndotfiles update && dotfiles network wg bootstrap\n"],
+            [zsh, "-o", "noglobalrcs", "-c", dotfiles_fn + "\ndotfiles update && dotfiles network mesh status\n"],
             env=upgrade_env,
             stdin=subprocess.DEVNULL,
             text=True,
@@ -371,7 +371,7 @@ def check_zshrc_invariants() -> None:
         )
         assert update_chain_res.stdout.strip().splitlines() == [
             "0.7.2:update",
-            "0.8.0:network wg bootstrap",
+            "0.8.0:network mesh status",
         ], f"same-chain `dotfiles update` self-upgrade stayed on stale binary: {update_chain_res.stdout!r}"
 
         # Verify `dotfiles update` triggers `rehash` so newly installed tools are visible immediately.

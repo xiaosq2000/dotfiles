@@ -54,8 +54,7 @@ tests
 # are harmless, so they stay addable.
 .ssh/id_*
 !.ssh/id_*.pub
-# WireGuard SSH drop-in managed by `dotfiles network wg`, and fast Herdr link
-# managed by `dotfiles reconcile`.
+# Legacy SSH drop-in pending retirement, and local Herdr link.
 .ssh/config.d/10-dotfiles-wg.conf
 .local/bin/herdr
 
@@ -73,9 +72,11 @@ tests
 # and that mistake is unrecoverable once pushed.
 .secrets
 
-# Local-only WireGuard private keys live under ~/.local/share/dotfiles/wg
-# (0700) and must never be added to this public repository.
+# Historical WireGuard keys and topology remain private after retirement.
 .local/share/dotfiles/wg
+.local/share/dotfiles/wg/**
+.config/dotfiles/wireguard
+.config/dotfiles/wireguard/**
 
 # Local-only Alma pairing secrets, operator relay URL, and session data live
 # under ~/.local/share/dotfiles/alma and ~/.config/dotfiles/alma (0700) and must
@@ -136,8 +137,6 @@ tests
 .ssh/config
 .agents/skills/machines
 .agents/skills/machines/**
-.config/dotfiles/wireguard
-.config/dotfiles/wireguard/**
 {{ end -}}
 
 {{ if not $network.tunnels -}}
@@ -145,10 +144,6 @@ tests
 {{ end -}}
 {{ if not $network.vpns -}}
 .config/systemd/user/vpn@.service
-{{ end -}}
-{{ if not $h.wg -}}
-.config/systemd/user/wg.service
-.config/dotfiles/wireguard
 {{ end -}}
 
 # Configuration the active target's bundles do not select, from the `config`

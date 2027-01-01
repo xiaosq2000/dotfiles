@@ -1,4 +1,7 @@
 {{- /* Validate the merged catalog once at init. Project only subscriptions at render time. */ -}}
+{{- if hasKey . "wireguard" -}}
+{{-   fail "[wireguard] is retired in Phase 3B; remove it and use [network.mesh]" -}}
+{{- end -}}
 {{- if get . "validate" -}}
 {{-   range $key := list "network" "vpns" -}}
 {{-     if and (hasKey $ $key) (not (kindIs "map" (get $ $key))) -}}{{ fail (printf "%s must be a table" $key) }}{{- end -}}

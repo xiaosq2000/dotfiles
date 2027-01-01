@@ -129,7 +129,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         assert context["profiles"] == profiles and context["hosts"] == {}
         assert context["themes"] == themes and "vpns" not in context and "wireguard" not in context
         fleet = json.loads(entries[".config/dotfiles/fleet.json"]["contents"])
-        assert set(fleet) == {"schema_version", "generation", "host", "profile", "profiles", "hosts", "network", "vpns", "wireguard"}
+        assert set(fleet) == {"schema_version", "generation", "host", "profile", "profiles", "hosts", "network", "vpns"}
         assert fleet["schema_version"] == 2 and fleet["generation"] == context["generation"]
         assert fleet["profile"] == prof and fleet["host"] == ""
         assert fleet["profiles"] == profiles and fleet["hosts"] == {} and not fleet["vpns"]
@@ -140,14 +140,14 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-render-") as temporary:
         policy["jail"].pop("machine_rw_dirs")
         assert policy == effective_policy(ROOT)
         assert {".secrets", ".config/rbw", ".local/share/dotfiles/vpn",
-                ".local/share/dotfiles/wg", ".local/share/dotfiles/alma",
+                ".local/share/dotfiles/wg", ".config/dotfiles/wireguard", ".local/share/dotfiles/alma",
                 ".config/dotfiles/alma", ".local/state/dotfiles/overlay"} <= set(policy["secrets"]["masked_dirs"])
         assert ".config/chezmoi/key.txt" in policy["secrets"]["masked_files"]
         assert {23001, 23004} <= set(policy["jail"]["blocked_tcp_ports"])
         assert "/run/dbus" in policy["jail"]["hide_system_dirs"]
         rec_cfg = json.loads(entries[".config/dotfiles/reconcile.json"]["contents"])
         assert not rec_cfg["mesh"] and "easytier" not in rec_cfg["selection"]["downloads"]
-        assert not rec_cfg["alma_always_on"] and not fleet["wireguard"]
+        assert not rec_cfg["alma_always_on"] and "wg" not in rec_cfg and "wg_unit" not in rec_cfg["digests"]
         assert not entries.get(".config/dotfiles/mosh-pixi-hosts", {}).get("contents", "").strip()
         assert rec_cfg["digests"]["vpns_config"] == ""
         assert rec_cfg["schema_version"] == 3 and not rec_cfg["overlay_attached"]
@@ -396,6 +396,7 @@ clients = ["demo-box"]
     context = json.loads(render("private_dot_config/dotfiles/context.json.tmpl"))
     assert context["hosts"]["demo-box"]["herdrServer"] is False
     assert not {"network", "vpns", "wireguard"}.intersection(context)
+    assert "wg" not in context["hosts"]["demo-box"] and "wg" not in rec
     assert rec["vpns"] == ["example"] and rec["tunnels"] == ["relay"]
     canonical = json.dumps(merged["vpns"], sort_keys=True, separators=(",", ":")).encode()
     assert rec["digests"]["vpns_config"] == "json:" + hashlib.sha256(canonical).hexdigest()
@@ -406,6 +407,8 @@ clients = ["demo-box"]
         assert result.returncode and "data/network.toml" in result.stderr, result
         bad.unlink()
     for file, entry, error in (
+        ("legacy.toml", "hosts.relay.wg = false", "wg is retired in Phase 3B"),
+        ("legacy.toml", "[wireguard]", "[wireguard] is retired in Phase 3B"),
         ("vpns.toml", "", "private overlay data/vpns.toml is retired"),
         ("zz-bad.toml", 'network.order = ["192.0.2.1"]', "network.order"),
         ("zz-bad.toml", 'network.order = ["relay", "relay"]', "network.order: duplicate host ID"),
