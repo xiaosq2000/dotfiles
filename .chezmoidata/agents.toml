@@ -75,10 +75,8 @@ ask = [
 #   exposure = "codemode"      # optional Pi-only exposure override
 [agents.mcp]
 
-# Shared Pi npm packages (unpinned; auto-installed by Pi on startup and upgraded
-# via `pi update --extensions`, like Neovim's lazy.nvim) and declarative Pi
-# runtime settings. Interactive preferences (defaultProvider, defaultModel,
-# defaultThinkingLevel) stay owned by Pi locally.
+# Pi auto-installs shared packages on startup. Unpinned npm sources follow
+# `pi update --extensions`. Interactive model and thinking preferences stay local.
 [agents.pi]
 packages = [
     "pi-openai-toolkit",
@@ -91,6 +89,12 @@ defaultTools = ["+codemode"]
 selfUpdateCommand = ["mise", "upgrade", "github:earendil-works/pi"]
 # Exclude desktop-synced Claude/Codex app skills that rely on unavailable MCPs.
 skills = ["!~/.agents/skills/synced/**"]
+
+# Upstream PR #29 fixes Remote V2 compaction near the context limit.
+# Once published on npm, remove only commit; keep repo to migrate Git installs back.
+[agents.pi.gitPackages.pi-openai-toolkit]
+repo = "github.com/awoaCrim/pi-openai-toolkit"
+commit = "3dac255dffa39fac66c13c6f3d12b701feecfe7d"
 
 [agents.pi.notices]
 cacheMisses = true
