@@ -434,6 +434,7 @@ network_secret = "{}"
 no_tun = true
 private_mode = false
 relay_all_peer_rpc = false
+enable_relay_foreign_network_kcp = true
 relay_network_whitelist = "{name}"
 "#,
         random_hex(16)?,
@@ -1527,6 +1528,7 @@ remote = {{ cidr = "198.51.100.2/32", mapped = "203.0.113.2/32" }}
         let example = fs::read_to_string(&relay).unwrap();
         assert_eq!(m.relay_peers, ["udp://relay.invalid:12345"]);
         assert!(example.contains("tcp://") && example.contains("udp://"));
+        assert!(example.contains("enable_relay_foreign_network_kcp = true"));
         assert_eq!(m.identity.network_name.len(), 32);
         assert_eq!(m.identity.network_secret.len(), 64);
         assert_eq!(example.matches(&m.identity.network_name).count(), 1);
