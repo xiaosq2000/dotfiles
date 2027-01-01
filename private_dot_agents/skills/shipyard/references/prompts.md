@@ -1,118 +1,103 @@
-# Shipyard Prompt & Handoff Templates
+# Shipyard Role Briefs & Handoff Templates
 
-Load on demand before dispatching roles or assembling the G3 handoff. Keep
-briefs self-contained and free of conversational history or defensive rationale.
+Single owner for role briefs and G3 handoff ([../SKILL.md](../SKILL.md));
+delegate engineering judgment to
+[../../engineering/SKILL.md](../../engineering/SKILL.md), Git rules to
+[../../git-shipping/SKILL.md](../../git-shipping/SKILL.md), and panes to
+[../../herdr/SKILL.md](../../herdr/SKILL.md). Stage each brief in a fresh
+private directory without history, `decisions.md`, or rationale, using a unique
+`<turn-id>`.
 
-## 1. Architect Review (Read-Only Subagent)
-
-Use for Phase 1 design drafts (`/tmp/<topic>-review/design.md`) and Phase 2
-full-series diffs (`<base>...feat/<topic>`).
+## 1. Architect Review (Read-Only)
 
 ```text
-Role: First-Principles Architect (strictly read-only).
-Target: <design-or-diff-path>
-Goal: <1-sentence goal>
-Trust boundary: <in-scope vs out-of-scope threats>
+Role: Architect (read,grep,find,ls only; no extensions/MCP/shell/write/delegation).
+Turn: <turn-id> | Target: <path> | Goal: <goal>
+Scope & trust boundary: <declared scope; in-scope vs out-of-scope threats>
 
-Audit strictly through MIT Axiomatic Design:
-1. Independence Axiom: where are functional requirements coupled via shared
-   state, leaky interfaces, or overlapping file ownership? (Flag anything that
-   blocks clean parallel PR slicing.)
-2. Information Axiom: count core concepts, state machines, and abstractions.
-   What can be deleted, merged, or replaced with an existing repo helper or
-   approved/existing dependency to solve the same problem with less code?
-3. Top Recommendation: give the single highest-leverage simplification.
+Audit per AGENTS.md and engineering standards:
+1. Orthogonality & Slice Boundaries: coupling, shared state, or file overlap
+   blocking parallel slices or additive integration.
+2. Simplification & Subtraction: abstractions, cross-slice glue, or new code
+   removable or replaceable by existing helpers/approved dependencies.
+3. Top Simplification: single highest-leverage structural reduction.
 
-Output rules: concise bullet points only; skip formatting, naming nitpicks, and
-out-of-boundary defensive suggestions.
+Skip style nits and out-of-boundary guards. Start with unquoted
+"HANDOFF_START <turn-id>" and end with unquoted "HANDOFF_END <turn-id>".
 ```
 
-## 2. Implementer Brief (Coding Worker, Read-Write)
-
-Use for each slice worktree in Phase 2.
+## 2. Implementer Brief (Slice Worktree)
 
 ```text
-Role: Implementer (read-write inside this worktree only).
-Goal: <slice goal>
-Allowed scope: <files / modules in scope>
-Out of scope: <explicit do-not-touch files, interfaces, or refactors>
-Trust boundary: <in-scope vs out-of-scope; do NOT add guards for out-of-scope threats>
+Role: Implementer (read-write in this slice worktree only; no MCP/delegation).
+Turn: <turn-id> | Goal: <slice goal>
+Allowed scope: <exact files/modules>
+Out of scope: <forbidden files, interfaces, schemas, unrelated refactors>
+Trust boundary: <in-scope vs out-of-scope — add NO out-of-scope guards>
 
-Requirements:
-- Reuse existing repo helpers and approved/existing dependencies before writing new code.
-- Keep the mental model simple, orthogonal, and easy to review (MIT Axiomatic Design).
-- Remove dead code, unused branches, and explanatory filler comments before finishing.
-- Do NOT run git push, gh pr merge, version bumps, or release commands.
+Rules:
+- Reuse existing helpers/approved dependencies; keep code minimal, orthogonal,
+  without dead code or filler comments.
+- Edit ONLY Allowed scope. Never run git push, rebase, published commit --amend,
+  branch/worktree removal, PR merge, or release commands.
+- Verify: (1) Local gates: <commands> (2) Runtime proof: <command>
+- Significant Decisions (mandatory): report only significant unprompted design,
+  behavioral, interface, or operational trade-offs + alternatives considered
+  (omit routine naming/formatting).
 
-Required verification before reporting:
-1. Local gates: <exact commands from repo AGENTS.md>
-2. Runtime proof: <exact behavioral command / dry-run / integration probe>
-
-Taste & Design Decisions (MANDATORY):
-While implementing this, keep a running list of the taste and design decisions
-you run into that weren't in this prompt (including any domain defaults required
-by active skills or repo AGENTS.md). Output them for me at the end, along with
-the other options you considered for each one.
-
-Return concisely:
-- Summary of changes & diff stat (touched files and prod vs test scope)
-- Exact commands run and key observed outputs (gates + runtime proof)
-- Running list of unprompted taste/design decisions + alternatives considered
+Start with unquoted "HANDOFF_START <turn-id>" and end with unquoted
+"HANDOFF_END <turn-id>":
+1. Touched files (confirming scope compliance) and summary
+2. Exact verification commands, exit codes, and key runtime proof outputs
+3. Significant unprompted decisions + alternatives considered (or None)
 ```
 
-## 3. Red-Team Blind Review (Independent Reviewer, Read-Only)
+## 3. Blind Red-Team Review (Mandatory, Read-Only)
 
-Save only the clean diff (or design doc) and this brief; omit implementation
-history, previous review threads, and self-justifications.
+Stage ONLY this stripped brief and clean design/diff (no rationale or
+`decisions.md`).
 
 ```text
-Role: Blind Red-Team Reviewer (strictly read-only; fresh session).
-Target: <design-or-diff-path>
-Goal: <1-sentence goal>
-Trust boundary:
-- IN SCOPE: <real threats to check>
-- OUT OF SCOPE (DO NOT report or suggest guards for): <excluded threats>
+Role: Blind Red-Team (fresh session; read,grep,find,ls only; no extensions/MCP/shell/write/delegation).
+Turn: <turn-id> | Target: <path> | Goal: <goal> | Scope: <allowed files>
+Trust boundary: IN SCOPE: <threats> | OUT OF SCOPE (do NOT report/guard): <excluded>
 
 Hard Evidence Bar:
-- Every [P0] or [P1] finding MUST cite exact `file:line` (or design section), a
-  concrete failure or trigger path (or counterexample), and the minimal fix or
-  deletion.
-- Do NOT report speculative or out-of-boundary defensive findings as P0/P1.
-- Prefer eliminating failure modes via simplification over adding defensive checks.
+- Every [P0] or [P1] MUST cite exact file:line (or design section), concrete
+  trigger/counterexample, and minimal fix or deletion.
+- Exclude speculation and out-of-boundary guards; prefer deleting state/branches
+  over adding defensive checks.
 
-Output format:
-1. Findings: `[P0|P1|P2] <file:line> — <concrete trigger path> -> <minimal fix or deletion>`
-   (write `None` if no verified findings exist).
-2. Subtraction ideas (1–3 bullets): branches, state, or wrappers that can be
-   deleted to reduce both risk and code size.
+Start with unquoted "HANDOFF_START <turn-id>" and end with unquoted
+"HANDOFF_END <turn-id>":
+1. Findings: [P0|P1|P2] <file:line> — <trigger> -> <minimal fix/deletion> (or None)
+2. Subtraction opportunities: removable branches, state, or wrappers (or None)
 ```
 
-## 4. G3 UAT & Morning Handoff Template
-
-Present sections in this exact ROI order:
+## 4. G3 UAT & Merge Handoff
 
 ```markdown
-## Shipyard Handoff (G3 — Ready for UAT)
+## Shipyard Handoff (G3 — Ready for Human UAT)
 
-**Final PR**: <url> (`feat/<topic>` → `<base>`) | **CI**: <status>
+**Final PR**: <url> (`<head>` → `<base>`) | **Verified SHA**: `<sha>` | **CI**: <status>
 
-### 1. Taste & Design Decisions Log (Not in Prompt)
-| Decision | Choice made | Alternatives considered | Scope / Reversibility |
-| --- | --- | --- | --- |
-| ... | ... | ... | ... |
+### 1. Significant Decisions Log
+| Decision | Choice | Alternatives | Reversibility |
+|---|---|---|---|
+| <decision or None> | <choice> | <alternatives> | <scope/reversibility> |
 
-### 2. Parked / Blocked Slices *(omit section if none)*
-| Slice / Branch | Circuit breaker hit | Recommended option | Alternatives |
-| --- | --- | --- | --- |
-| ... | ... | ... | ... |
+### 2. Parked / Blocked Slices *(omit if none)*
+| Slice branch | G2 breaker | Recommended | Alternatives |
+|---|---|---|---|
+| <branch> | <breaker> | <recommended> | <alternatives> |
 
-### 3. Human UAT Checklist *(<= 5 items; omit commands if pure internal change)*
-- [ ] `<exact copy-paste command or UI action>` — Expected: `<observable result>`
+### 3. Human UAT Checklist *(human-only; omit commands for pure internal refactors)*
+- [ ] `<action/command>` — Expected: `<outcome>`
 
-### 4. Merged Slices & Triage Verdicts
-| PR | SHA | Diff (files / +/-) | Verdicts (Fix / Simplify / Reject) | Key Simplify / Reject rationale | CI |
-| --- | --- | --- | --- | --- | --- |
-| ... | ... | ... | ... | ... | ... |
+### 4. Integrated Slices & Verdicts
+| Slice/PR | Verified SHA | Scope | Verdicts | Rationale | Proof/CI |
+|---|---|---|---|---|---|
+| <pr> | `<sha>` | <scope> | <Fix/Simplify/Reject> | <rationale> | <status> |
 
-Reply to approve merging `<final PR>` into `<base>` (or request changes on any decision above).
+Reply to explicitly approve merging `<final PR>` into `<base>` (or request changes).
 ```
