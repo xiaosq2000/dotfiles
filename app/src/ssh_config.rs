@@ -10,7 +10,6 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub(crate) const MESH_DROPIN: &str = ".ssh/config.d/10-dotfiles-mesh.conf";
-const WG_DROPIN: &str = ".ssh/config.d/10-dotfiles-wg.conf";
 const CONFIG: &str = ".ssh/config";
 
 #[derive(Debug, Clone, Default)]
@@ -98,14 +97,13 @@ fn stamp(path: PathBuf, expect_dir: bool) -> io::Result<Option<Stamp>> {
     }))
 }
 
-type Revision = [Option<Stamp>; 4];
+type Revision = [Option<Stamp>; 3];
 
 fn revision(home: &Path) -> Option<Revision> {
     Some([
         stamp(home.join(CONFIG), false).ok()?,
         stamp(home.join(".ssh/config.d"), true).ok()?,
         stamp(home.join(MESH_DROPIN), false).ok()?,
-        stamp(home.join(WG_DROPIN), false).ok()?,
     ])
 }
 
@@ -224,7 +222,7 @@ mod tests {
             })
             .is_none()
         );
-        for path in [MESH_DROPIN, WG_DROPIN, CONFIG] {
+        for path in [MESH_DROPIN, CONFIG] {
             for value in ["old", "new"] {
                 let tmp = home.join("next");
                 fs::write(&tmp, value).unwrap();

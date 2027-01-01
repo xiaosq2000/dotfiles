@@ -10,7 +10,7 @@ This is a working plan, not installation instructions. Update it as milestones l
 
 | Area | Change | What is in place |
 | --- | --- | --- |
-| Core boundaries | `#41` | `infra.rs`, `platform/linux.rs`, rendered `context.json`, `[policy.overlays.*]`, `underlay.rs`, declarative host roles. |
+| Core boundaries | `#41` | `infra.rs`, `platform/linux.rs`, rendered `context.json`, `[policy.overlays.*]`, declarative host roles. EasyTier Mesh Phase 3B retired `wg` and `underlay.rs`. |
 | TUI cards & topology | `#42`, `#43` | `ControlCard`, dynamic `Hardware` tab (hidden when empty), 3-tier `topology.rs`, fleet-name check on `ui.rs` and `topology.rs`. |
 | Software & plugins | `#45`, `#46`, `#47` | Consolidated `mise` catalog, native Neovim `vim.pack`, Software collections and a separate `Agents` tab. |
 | Dual-profile baseline | `#49`, M1 | Templates and runtime decoupled from personal/repo-dev files; `tests/fixtures/clean_sample/` and `mise run dual-profile` verify the same binary on a rootless clean sample and an isolated existing profile. |
@@ -26,7 +26,7 @@ This is a working plan, not installation instructions. Update it as milestones l
 ## Architecture decisions (settled)
 
 - **Two dotfiles repositories, zero forks (no `Starter` repo):** keep `app/` and the full generic environment in one public `dotfiles` repo so engine/template contracts stay atomic and every user upgrades cleanly via `git pull --ff-only` / `dotfiles update`. Personal data lives in a separate private overlay repo (`dotfiles-private`).
-- **Keep generic hardware and networking in public `dotfiles`:** `wg`, `vpn`, `alma`, and the five `hardware.d/` providers stay in public `dotfiles` as data-activated optional capabilities after removing personal constants (no `ext-labnet` repo and no speculative `fleet.d/` / `doctor.d/` / `ext/` IPC splits).
+- **Keep generic hardware and networking in public `dotfiles`:** `mesh`, `vpn`, `alma`, and the five `hardware.d/` providers stay in public `dotfiles` as data-activated optional capabilities after removing personal constants (no `ext-labnet` repo and no speculative `fleet.d/` / `doctor.d/` / `ext/` IPC splits).
 - **Keep external ops tools independent:** external VPN/proxy/VPS managers remain separate repositories; `dotfiles` removes hardcoded references to their internal paths or route names.
 - **Zero-trust remote, two cryptographic tiers:** treat even a private GitHub repo as untrusted for plaintext secrets. Never commit root private keys (`shared` Age key, `personal`/SOPS Age keys, signing keys, SSH private keys) to any Git repo; store them in a password manager (e.g., `rbw`) and `0600` local files on authorized solo devices.
 
@@ -117,7 +117,7 @@ Keep the trust bundles until M7. Select hardware and host-specific system files 
 1. **`dotfiles overlay` CLI & pre-apply refresh (`app/src/overlay.rs`):**
    - Implement `dotfiles overlay attach|status|edit|add|chezmoi` as thin wrappers around `~/.local/share/dotfiles-private` and native `chezmoi -S <tier>` invocations.
    - During `dotfiles sync`, refresh `chezmoi.toml` via `chezmoi init` when `local.toml` or an attached, readable private repo's `data/*.toml` changed (skipping `init` if an attached private repo is offline so last-known-good `[data]` is preserved). On `dotfiles sync --update`, `git pull --ff-only` the private repo (fail-open to `Pending` when offline).
-   - Route private write paths ([wg.rs](../app/src/wg.rs), TUI edit hints/actions) to the owning overlay source when attached instead of writing private files back to public `dotfiles`.
+   - Route private write paths (retired `wg.rs`, TUI edit hints/actions) to the owning overlay source when attached instead of writing private files back to public `dotfiles`.
 2. **Native multi-source `overlay` reconcile domain & two-key bootstrap:**
    - Keep `~/.config/chezmoi/key.txt` as the `shared` Age key and add `~/.config/chezmoi/personal.key` for `personal` (two keys total, zero transitional third identity). Only `personal` (`vault`) hosts bootstrap keys via `rbw`; `shared` hosts never sign into personal Bitwarden.
    - Add `app/runtime/reconcile/overlay.py` (`secrets → overlay → system → toolchain → skills → integrations → user-services`), treating `dotfiles-private/shared/` and `dotfiles-private/personal/` as standard `chezmoi` source trees with generated per-tier config (`umask = 0o022`, minimal `[data]`, `useBuiltinAge = true`), independent `--persistent-state` (`~/.local/state/dotfiles/overlay/{shared,personal}.boltdb`), and `--less-interactive --error-on-conflict --no-tty`. Re-verify public `chezmoi verify` after overlay applies; skip missing repos or keys (`Not selected` / `Pending`) without pruning deployed targets.

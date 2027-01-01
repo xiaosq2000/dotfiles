@@ -12,6 +12,9 @@ protected_source_dirs = [
     "private_dot_ssh/",
     "private_dot_agents/skills/private_machines/references/",
     "private_dot_config/dotfiles/private_wireguard/",
+    "private_dot_config/dotfiles/wireguard/",
+    "dot_local/share/dotfiles/private_wg/",
+    "dot_local/share/dotfiles/wg/",
 ]
 # Narrow allowlist for files containing placeholder /home/<name>/ paths.
 home_path_exceptions = [

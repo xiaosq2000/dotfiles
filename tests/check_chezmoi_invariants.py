@@ -7,13 +7,10 @@ Enforces rules previously kept only in prose:
     never leaks non-dotfile repo infrastructure into `~`, and never tracks fetch/runtime-owned paths.
   - `run_onchange_before_00-masked-dirs.sh.tmpl` is 100% static/hermetic and pre-creates 0700 secret dirs.
   - `dotfiles-reconcile --domain secrets` respects `trust` (`public` / `shared` / `personal`) gating and fail-open behavior.
-  - `dotfiles-reconcile --domain user-services` refreshes WG drop-ins
-    without disrupting active `wg.service` on hub/responder.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
@@ -364,158 +361,27 @@ def main() -> int:
         key_file.unlink()
 
         # 4. Verify run_onchange_before_00-masked-dirs.sh.tmpl is 100% static/hermetic:
-        #    renders identically before and after creating 0700 ~/.local/share/dotfiles/wg.
-        wg_before_tmpl = ROOT / ".chezmoiscripts/run_onchange_before_00-masked-dirs.sh.tmpl"
-        render_wg = subprocess.check_output(
+        #    renders identically before and after creating 0700 ~/.local/share/dotfiles/alma.
+        masked_dirs_tmpl = ROOT / ".chezmoiscripts/run_onchange_before_00-masked-dirs.sh.tmpl"
+        render_dirs = subprocess.check_output(
             base_cmd
-            + ["--override-data", json.dumps({"host": "host-a", "profile": ""}), "execute-template", "--file", str(wg_before_tmpl)],
+            + ["--override-data", json.dumps({"host": "host-a", "profile": ""}), "execute-template", "--file", str(masked_dirs_tmpl)],
             env=env,
             text=True,
         )
-        assert render_wg.strip(), "run_onchange_before_00-masked-dirs.sh.tmpl should render for host-a"
-        subprocess.run(["sh", "-s"], input=render_wg, env=env, text=True, check=True, umask=0o002)
-        wg_dir = home / ".local/share/dotfiles/wg"
-        assert wg_dir.parent.stat().st_mode & 0o777 == 0o755
-        assert wg_dir.is_dir() and (wg_dir.stat().st_mode & 0o777) == 0o700, oct(wg_dir.stat().st_mode)
-        render_wg_after = subprocess.check_output(
+        assert render_dirs.strip(), "run_onchange_before_00-masked-dirs.sh.tmpl should render for host-a"
+        subprocess.run(["sh", "-s"], input=render_dirs, env=env, text=True, check=True, umask=0o002)
+        assert not (home / ".local/share/dotfiles/wg").exists()
+        alma_dir = home / ".local/share/dotfiles/alma"
+        assert alma_dir.parent.stat().st_mode & 0o777 == 0o755
+        assert alma_dir.is_dir() and (alma_dir.stat().st_mode & 0o777) == 0o700, oct(alma_dir.stat().st_mode)
+        render_dirs_after = subprocess.check_output(
             base_cmd
-            + ["--override-data", json.dumps({"host": "host-a", "profile": ""}), "execute-template", "--file", str(wg_before_tmpl)],
+            + ["--override-data", json.dumps({"host": "host-a", "profile": ""}), "execute-template", "--file", str(masked_dirs_tmpl)],
             env=env,
             text=True,
         )
-        assert render_wg_after == render_wg, "run_onchange_before_00-masked-dirs must be 100% hermetic/static"
-
-        # 5. Verify `dotfiles-reconcile --domain user-services`
-        #    refreshes existing 10-dotfiles-wg.conf on daemonless initiators (host-b) and on CLI/SSH-config
-        #    updates without disrupting active wg.service on hub/responder.
-        def run_user_units_case(
-            case_name: str,
-            host: str,
-            wg_service_active: bool,
-            has_dropin: bool,
-            seed_digests: dict[str, str],
-        ) -> tuple[list[str], list[str], dict]:
-            case_home = Path(tmp) / f"uu-{case_name}"
-            case_home.mkdir()
-            # Reconcile creates wants links to units normally installed by chezmoi.
-            units = case_home / ".config/systemd/user"
-            units.mkdir(parents=True)
-            spec = hosts[host]
-            if "alma" in spec.get("extra_bundles", []) or "alma" in spec.get("bundles", []):
-                shutil.copyfile(ROOT / "private_dot_config/systemd/user/alma-server.service", units / "alma-server.service")
-            if fleet["network"]["tunnels"].get(host):
-                shutil.copyfile(ROOT / "private_dot_config/systemd/user/ssh-tunnel@.service", units / "ssh-tunnel@.service")
-            stub_bin = case_home / "stub-bin"
-            stub_bin.mkdir()
-            sc_log = case_home / "systemctl.log"
-            df_log = case_home / "dotfiles.log"
-            (stub_bin / "systemctl").write_text(
-                "#!/bin/sh\n"
-                f'printf "%s\\n" "$*" >> "{sc_log}"\n'
-                'if [ "$1" = "--user" ] && [ "$2" = "show-environment" ]; then exit 0; fi\n'
-                'if [ "$1" = "--user" ] && [ "$2" = "list-units" ]; then exit 0; fi\n'
-                'if [ "$1" = "--user" ] && [ "$2" = "is-active" ] && [ "$3" = "--quiet" ] && [ "$4" = "wg.service" ]; then\n'
-                f'    exit {0 if wg_service_active else 3}\n'
-                "fi\n"
-                'if [ "$1" = "--user" ] && [ "$2" = "is-active" ] && [ "$3" = "--quiet" ]; then exit 3; fi\n'
-                "exit 0\n",
-                encoding="utf-8",
-            )
-            (stub_bin / "systemctl").chmod(0o755)
-            mise_shims = case_home / ".local/share/mise/shims"
-            mise_shims.mkdir(parents=True)
-            (mise_shims / "dotfiles").write_text(
-                "#!/bin/sh\n"
-                'if [ "$1" = "--version" ]; then echo "dotfiles 0.13.0"; exit 0; fi\n'
-                'if [ "$1" = "__runtime-check" ]; then exit 0; fi\n'
-                f'printf "%s\\n" "$*" >> "{df_log}"\n'
-                "exit 0\n",
-                encoding="utf-8",
-            )
-            (mise_shims / "dotfiles").chmod(0o755)
-            (case_home / ".local/share/dotfiles/wg").mkdir(parents=True)
-            (case_home / ".local/share/dotfiles/vpn").mkdir(parents=True)
-            topo_path = case_home / ".config/dotfiles/wireguard/topology.toml"
-            topo_path.parent.mkdir(parents=True, exist_ok=True)
-            topo_path.write_text('hub = "mesh-hub"\n', encoding="utf-8")
-            ssh_cfg_path = case_home / ".ssh/config"
-            ssh_cfg_path.parent.mkdir(parents=True, exist_ok=True)
-            ssh_cfg_path.write_text("Host demo\n  HostName 127.0.0.1\n", encoding="utf-8")
-            if has_dropin:
-                dropin_path = case_home / ".ssh/config.d/10-dotfiles-wg.conf"
-                dropin_path.parent.mkdir(parents=True, exist_ok=True)
-                dropin_path.write_text("# legacy dropin\n", encoding="utf-8")
-            state_dir = case_home / ".local/state/dotfiles"
-            state_dir.mkdir(parents=True)
-            state = {"wg": True, "digests": seed_digests}
-            seed = {"schema_version": 1, "domains": {"user-services": {"status": "ok", "state": state}}}
-            (state_dir / "reconcile-state.json").write_text(json.dumps(seed), encoding="utf-8")
-
-            rec_cfg = render_reconcile_cfg(host, case_home / ".config/dotfiles/reconcile.json", case_home)
-            case_env = {
-                "HOME": str(case_home),
-                "XDG_CONFIG_HOME": str(case_home / ".config"),
-                "XDG_STATE_HOME": str(case_home / ".local/state"),
-                "XDG_DATA_HOME": str(case_home / ".local/share"),
-                "PATH": f"{stub_bin}:{os.environ['PATH']}",
-            }
-            res1 = subprocess.run(
-                [sys.executable, "-B", str(RECONCILE), "--domain", "user-services", "--config", str(rec_cfg)],
-                env=case_env,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            assert res1.returncode == 0, (case_name, res1.stdout, res1.stderr)
-            sc_lines = sc_log.read_text(encoding="utf-8").splitlines() if sc_log.exists() else []
-            df_lines = df_log.read_text(encoding="utf-8").splitlines() if df_log.exists() else []
-
-            # Immediate second run must be an idempotent no-op (zero extra restarts or wg on calls).
-            sc_log.write_text("", encoding="utf-8")
-            df_log.write_text("", encoding="utf-8")
-            res2 = subprocess.run(
-                [sys.executable, "-B", str(RECONCILE), "--domain", "user-services", "--config", str(rec_cfg)],
-                env=case_env,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            assert res2.returncode == 0, (case_name, res2.stdout, res2.stderr)
-            assert not any("restart" in line for line in sc_log.read_text(encoding="utf-8").splitlines()), case_name
-            assert df_log.read_text(encoding="utf-8").strip() == "", case_name
-
-            rec_state = json.loads((state_dir / "reconcile-state.json").read_text(encoding="utf-8"))
-            return sc_lines, df_lines, rec_state["domains"]["user-services"]["state"]
-
-        wg_unit_sha = hashlib.sha256((ROOT / "private_dot_config/systemd/user/wg.service").read_bytes()).hexdigest()
-        deployed_topo_sha = hashlib.sha256(b'hub = "mesh-hub"\n').hexdigest()
-        deployed_ssh_sha = hashlib.sha256(b"Host demo\n  HostName 127.0.0.1\n").hexdigest()
-
-        wg_digests = {"wg-unit": wg_unit_sha, "wg-topology": deployed_topo_sha}
-
-        # 5a. Daemonless initiator (host-b) with existing drop-in refreshes via `dotfiles network wg refresh-ssh`.
-        sc_lap, df_lap, st_lap = run_user_units_case("lap-dropin", "host-b", False, True, wg_digests)
-        assert not any("restart --no-block wg.service" in line for line in sc_lap), sc_lap
-        assert "network wg refresh-ssh" in df_lap, df_lap
-        assert st_lap["digests"].get("wg-topology") == deployed_topo_sha, st_lap
-        assert st_lap["digests"].get("wg-ssh-config") == deployed_ssh_sha, st_lap
-        assert "wg-cli" in st_lap["digests"], st_lap
-
-        # 5b. Hub (mesh-hub) with active wg.service and no drop-in does NOT restart wg.service on dropin-only drift.
-        sc_hub, df_hub, _ = run_user_units_case("hub-cli", "mesh-hub", True, False, wg_digests)
-        assert not any("restart --no-block wg.service" in line for line in sc_hub), sc_hub
-        assert "network wg refresh-ssh" not in df_hub, df_hub
-
-        # 5c. Responder (host-a) with changed wg-unit restarts wg.service without redundantly refreshing drop-in.
-        stale_unit_state = {**wg_digests, "wg-unit": "stale"}
-        sc_ws_u, df_ws_u, _ = run_user_units_case("ws-unit", "host-a", True, True, stale_unit_state)
-        assert any("restart --no-block wg.service" in line for line in sc_ws_u), sc_ws_u
-        assert "network wg refresh-ssh" not in df_ws_u, df_ws_u
-
-        # 5d. Responder (host-a) with dropin-only drift refreshes drop-in without restarting wg.service.
-        sc_ws_d, df_ws_d, _ = run_user_units_case("ws-dropin", "host-a", True, True, wg_digests)
-        assert not any("restart --no-block wg.service" in line for line in sc_ws_d), sc_ws_d
-        assert "network wg refresh-ssh" in df_ws_d, df_ws_d
+        assert render_dirs_after == render_dirs, "run_onchange_before_00-masked-dirs must be 100% hermetic/static"
 
         # 6. Minimal source tree without app/, secrets.toml, network.toml, encrypted files, or pixi subtables
         #    renders core templates cleanly, enforces fail-closed guards, and supports `theme --no-externals`.

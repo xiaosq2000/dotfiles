@@ -126,9 +126,8 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
             None
         }
     };
-    let wg_perm_issues = crate::wg::check_wg_secret_permissions(home, in_jail);
     let mesh_perm_issues = crate::mesh::check_mesh_secret_permissions(home, in_jail);
-    let bad_network_mode = !wg_perm_issues.is_empty() || !mesh_perm_issues.is_empty();
+    let bad_network_mode = !mesh_perm_issues.is_empty();
     let before = issues.len();
     if let Err(err) = overlay::state() {
         issues.push(format!("{err:#}"));
@@ -167,7 +166,6 @@ fn check_secrets(home: &Path, data: Option<&ChezmoiData>) -> (SecretsCheck, Opti
         }
     }
     let bad_secrets = issues.len() != before;
-    issues.extend(wg_perm_issues);
     issues.extend(mesh_perm_issues);
     if !loose_keys.is_empty() {
         issues.push(format!(
@@ -1726,7 +1724,6 @@ pub fn build_bootstrap_snapshot() -> FullSnapshot {
             shell_git,
             agents,
             system,
-            wg: None,
             mesh: None,
             mesh_relay: None,
             herdr: None,
@@ -1905,18 +1902,6 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         chezmoi.theme = crate::theme::state::resolve_active_theme(&home, None);
     }
     let bundles = chezmoi.bundles.clone();
-    let (machine_name, vpns, wg_enabled) = data
-        .as_ref()
-        .map(|d| {
-            let (v, w) = d
-                .active_target()
-                .ok()
-                .map(|m| (d.vpns_for(&m.name), m.wg))
-                .unwrap_or_default();
-            (d.active_target_name().to_string(), v, w)
-        })
-        .unwrap_or_default();
-
     // Phase 2: fan out all remaining checks across threads.
     // `dotfiles doctor` skips host controls, fetch catalog, and full SSH peer discovery.
     let (
@@ -1928,15 +1913,12 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         system,
         host,
         network,
-        wg,
         herdr_rep,
     ) = thread::scope(|scope| {
         let home_ref = &home;
         let bundles_ref = &bundles;
         let chezmoi_ref = &chezmoi;
         let data_ref = data.as_ref();
-        let machine_ref = machine_name.as_str();
-        let vpns_ref = &vpns;
 
         let h_sec_tc = scope.spawn(move || {
             let sec_pol = check_secrets(home_ref, data_ref);
@@ -1954,15 +1936,11 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         let h_herdr = scope.spawn(move || crate::herdr::collect_report_from_data(data_ref, false));
 
         if for_doctor_cli {
-            let h_wg = scope.spawn(move || {
-                crate::wg::check_wg_doctor(machine_ref, wg_enabled, vpns_ref, true)
-            });
             let host_data = crate::host::deployed_local_host_data(home_ref);
             let (sec_pol, tc, fetch) = h_sec_tc.join().expect("secrets/toolchain thread");
             let rec = h_reconcile.join().expect("reconcile thread");
             let ag = h_agents.join().expect("agents thread");
             let sys = h_system.join().expect("system thread");
-            let wg_check = h_wg.join().ok().flatten();
             let herdr_rep = h_herdr.join().unwrap_or_default();
             (
                 sec_pol,
@@ -1973,7 +1951,6 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
                 sys,
                 crate::host::collect_bootstrap_report_with_data(host_data.as_ref()),
                 crate::network::NetworkReport::default(),
-                wg_check,
                 herdr_rep,
             )
         } else {
@@ -1990,7 +1967,6 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
             let sys = h_system.join().expect("system thread");
             let host_rep = h_host.join().expect("host thread");
             let net_rep = h_net.join().expect("network thread");
-            let wg_check = net_rep.wg.as_ref().map(crate::wg::evaluate_wg_doctor);
             let herdr_rep = h_herdr.join().unwrap_or_default();
             (
                 sec_pol,
@@ -2001,7 +1977,6 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
                 sys,
                 host_rep,
                 net_rep,
-                wg_check,
                 herdr_rep,
             )
         }
@@ -2020,7 +1995,7 @@ fn build_snapshot_inner(for_doctor_cli: bool) -> FullSnapshot {
         })
     });
     let checks = DoctorChecks {
-        chezmoi, reconcile, secrets, toolchain, shell_git, agents, system, wg,
+        chezmoi, reconcile, secrets, toolchain, shell_git, agents, system,
         mesh, mesh_relay, herdr: herdr_check,
     };
     let statuses = checks.statuses();
@@ -2056,7 +2031,6 @@ impl DoctorChecks {
             self.secrets.status.as_str(), self.toolchain.status.as_str(),
             self.shell_git.status.as_str(), self.agents.status.as_str(), self.system.status.as_str(),
         ];
-        statuses.extend(self.wg.iter().map(|c| c.status.as_str()));
         statuses.extend(self.mesh.iter().map(|c| c.status.as_str()));
         statuses.extend(self.mesh_relay.iter().map(|c| c.status.as_str()));
         statuses.extend(self.herdr.iter().map(|c| c.status.as_str()));
@@ -2111,10 +2085,6 @@ pub fn warning_footer_hint(checks: &DoctorChecks) -> String {
             .any(|i| i.contains("dotfiles sync"))
         || checks.mesh_relay.as_ref().is_some_and(|m| m.issues.iter().any(|i| i.contains("dotfiles sync")))
         || checks.mesh.as_ref().is_some_and(|m| m.issues.iter().any(|i| i.contains("dotfiles sync")))
-        || checks
-            .wg
-            .as_ref()
-            .is_some_and(|w| w.issues.iter().any(|i| i.contains("dotfiles sync")))
         || checks
             .herdr
             .as_ref()
@@ -2528,7 +2498,6 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
         u.print_detail(&sys.status, issue);
     }
 
-    // wireguard
     if let Some(mesh) = &report.checks.mesh {
         let parts = [
             mesh.state.clone(), format!("intent {}", mesh.intent),
@@ -2545,31 +2514,6 @@ pub fn print_doctor_pretty(report: &DoctorReport) {
         u.print_status_row(&relay.status, "mesh-relay", &relay.state);
         for issue in &relay.issues {
             u.print_detail(&relay.status, issue);
-        }
-    }
-    if let Some(wg) = &report.checks.wg {
-        let mut wg_parts = vec![match wg.state.as_str() {
-            "on" => u.green("on"),
-            "standby" => u.cyan("standby"),
-            "uninitialized" => u.dim("uninitialized"),
-            "warn" => u.yellow("warn"),
-            _ => u.dim(&wg.state),
-        }];
-        if let Some(role) = &wg.role {
-            wg_parts.push(u.dim(role));
-        }
-        if let Some(route) = &wg.route {
-            wg_parts.push(u.dim(route));
-        }
-        if let Some(ms) = wg.rtt_ms {
-            wg_parts.push(u.green(&format!("{ms} ms")));
-        }
-        if let Some(linger) = &wg.linger {
-            wg_parts.push(format!("{} {linger}", u.dim("linger")));
-        }
-        u.print_status_row(&wg.status, "wireguard", &wg_parts.join(&sep));
-        for issue in &wg.issues {
-            u.print_detail(&wg.status, issue);
         }
     }
 
@@ -2652,7 +2596,7 @@ mod tests {
     use super::{find_nested_chezmoidata, load_fetch_items, warning_footer_hint};
     use crate::model::{
         AgentsCheck, ChezmoiCheck, ChezmoiData, DoctorChecks, ReconcileCheck,
-        SecretsCheck, ShellGitCheck, SystemCheck, ToolchainCheck, Trust, WgDoctorCheck,
+        SecretsCheck, ShellGitCheck, SystemCheck, ToolchainCheck, Trust,
     };
     use std::collections::BTreeMap;
     use std::fs;
@@ -2739,7 +2683,6 @@ mod tests {
                 needs_initramfs: false,
                 issues: vec![],
             },
-            wg: None,
             mesh: None,
             mesh_relay: None,
             herdr: None,
@@ -2843,39 +2786,7 @@ mod tests {
     }
 
     #[test]
-    fn warning_footer_hint_distinguishes_runtime_wg_warnings_from_sync_drift() {
-        let mut runtime_only = clean_checks();
-        runtime_only.wg = Some(WgDoctorCheck {
-            status: "warn".to_string(),
-            state: "warn".to_string(),
-            role: Some("initiator".to_string()),
-            route: Some("vpn0".to_string()),
-            hub_reachable: Some(false),
-            linger: None,
-            rtt_ms: None,
-            issues: vec![
-                "hub campus endpoint unreachable over vpn0 (tunnel may be stalled — run `dotfiles network vpn on`, or `dotfiles network vpn off` if off-campus)"
-                    .to_string(),
-            ],
-        });
-        assert_eq!(warning_footer_hint(&runtime_only), "inspect findings above");
-
-        let mut wg_missing_unit = clean_checks();
-        wg_missing_unit.wg = Some(WgDoctorCheck {
-            status: "warn".to_string(),
-            state: "warn".to_string(),
-            role: Some("initiator".to_string()),
-            route: None,
-            hub_reachable: None,
-            linger: None,
-            rtt_ms: None,
-            issues: vec!["~/.config/systemd/user/wg.service missing (run `dotfiles sync`)".to_string()],
-        });
-        assert_eq!(
-            warning_footer_hint(&wg_missing_unit),
-            "run `dotfiles sync`"
-        );
-
+    fn warning_footer_hint_distinguishes_runtime_warnings_from_sync_drift() {
         let mut chezmoi_drift = clean_checks();
         chezmoi_drift.chezmoi.status = "warn".to_string();
         assert_eq!(

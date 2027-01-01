@@ -60,7 +60,6 @@ Hermetic declarative manifest for dotfiles-reconcile.
       "refresh_helper" "dot_local/libexec/dotfiles/executable_refresh-rate-on-power"
       "tunnel_unit" "private_dot_config/systemd/user/ssh-tunnel@.service"
       "vpn_unit" "private_dot_config/systemd/user/vpn@.service"
-      "wg_unit" "private_dot_config/systemd/user/wg.service"
       "mesh_relay_unit" "private_dot_config/systemd/user/dotfiles-mesh-relay.service"
       "alma_unit" "private_dot_config/systemd/user/alma-server.service"
       "pre_commit_config" ".pre-commit-config.yaml"
@@ -339,7 +338,6 @@ Hermetic declarative manifest for dotfiles-reconcile.
       "working_tree" .chezmoi.workingTree
       "manage_system" $h.manageSystem
       "refresh_service" (has "refresh" $selection.hardware_providers)
-      "wg" $h.wg
       "mesh" $h.mesh
       "alma" $h.alma
       "alma_always_on" $h.almaAlwaysOn

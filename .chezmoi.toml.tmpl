@@ -189,7 +189,7 @@ so itself when the template no longer matches the generated config.
 {{-   end -}}
 {{- end -}}
 {{- $resolved := includeTemplate "effective-host" (dict "profiles" $profiles "hosts" $hosts "bundles" $bundles "host" $host "profile" $selectedProfile) | fromJson -}}
-{{- $relations := pick $overlay "network" "vpns" -}}
+{{- $relations := pick $overlay "network" "vpns" "wireguard" -}}
 {{- if stat (joinPath .chezmoi.sourceDir ".chezmoidata/network.toml") -}}
 {{-   $relations = mustMergeOverwrite (include ".chezmoidata/network.toml" | fromToml) $relations -}}
 {{- end -}}

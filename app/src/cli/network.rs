@@ -9,13 +9,12 @@ use crate::network::{
 };
 use crate::ui::Ui;
 use crate::vpn::{self, VpnAction};
-use crate::wg::{self, WgAction};
 use anyhow::Result;
 use clap::Subcommand;
 
 #[derive(Subcommand, Debug)]
 pub enum NetworkAction {
-    /// Show network topology, underlay interfaces, VPN, WireGuard, tunnels, and peers (default)
+    /// Show network topology, underlay interfaces, VPN, mesh, tunnels, and peers (default)
     Status {
         /// Emit machine-readable JSON
         #[arg(long)]
@@ -32,11 +31,6 @@ pub enum NetworkAction {
     Mesh {
         #[command(subcommand)]
         action: Option<MeshAction>,
-    },
-    /// Manage WireGuard L3 mesh (kernel wg0 via NetworkManager on peers; sing-box on the hub)
-    Wg {
-        #[command(subcommand)]
-        action: Option<WgAction>,
     },
     /// Control reverse SSH tunnel user services (ssh-tunnel@<target>.service)
     Tunnel {
@@ -323,7 +317,6 @@ pub fn cmd_network(action: Option<NetworkAction>) -> Result<i32> {
         NetworkAction::Tui => crate::tui::run_with_tab(crate::tui::app::Tab::Network),
         NetworkAction::Vpn { action } => vpn::cmd_vpn(action),
         NetworkAction::Mesh { action } => mesh::cmd_mesh(action),
-        NetworkAction::Wg { action } => wg::cmd_wg(action),
         NetworkAction::Tunnel { action } => cmd_tunnel(action.unwrap_or(TunnelAction::Status)),
         NetworkAction::Alma { action } => alma::cmd_alma(action),
         NetworkAction::Herdr { action } => crate::herdr::cmd_herdr(action),
@@ -450,29 +443,6 @@ fn cmd_status(json_out: bool) -> Result<i32> {
             parts.push(u.yellow("partial RPC"));
         }
         u.print_status_row(st, "mesh", &parts.join(&sep));
-    }
-
-    // WireGuard
-    if let Some(wg) = &report.wg {
-        let (st, styled) = match wg.state.as_str() {
-            "on" => ("on", u.green("on")),
-            "standby" => ("ok", u.cyan("standby")),
-            "uninitialized" => ("off", u.dim("uninitialized")),
-            "warn" => ("warn", u.yellow("warn")),
-            _ => ("off", u.dim("off")),
-        };
-        let mut parts = vec![styled];
-        if let Some(role) = &wg.role {
-            parts.push(u.dim(role));
-        }
-        parts.push(u.dim(&wg.backend));
-        if let Some(route) = &wg.route {
-            parts.push(u.dim(route));
-        }
-        if let Some(ms) = wg.rtt_ms {
-            parts.push(u.green(&format!("{ms}ms")));
-        }
-        u.print_status_row(st, "wg", &parts.join(&sep));
     }
 
     // Reverse Tunnel

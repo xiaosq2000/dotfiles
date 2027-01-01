@@ -28,7 +28,7 @@ fn herdr_fleet_links_hosts_routes_and_actions_without_sync_or_mux_cleanup() {
     use crate::herdr::{SavedHerdrMachine, build_federation_entries};
     use crossterm::event::KeyCode;
 
-    let mut snap = super::tests::mesh_fixture();
+    let mut snap = super::tests::campus_fixture();
     let saved = SavedHerdrMachine {
         id: "ssh:work".into(),
         target: "host-a".into(),
@@ -215,24 +215,6 @@ fn mesh_privacy_covers_machines_herdr_and_live_tunnel_toasts_without_rpc() {
 }
 
 #[test]
-fn wg_errors_follow_live_privacy_toggles() {
-    use super::{App, adapters, tests::mesh_fixture};
-
-    let mut app = App::new(mesh_fixture());
-    let err = anyhow::anyhow!("invalid topology address 192.0.2.7");
-    for action in ["toggle", "restart"] {
-        app.mask_ips = true;
-        app.show_toast(adapters::wg_failure("private-link", action, &err));
-        let masked = format!("Failed to {action} WireGuard.");
-        assert_eq!(app.status_msg.as_deref(), Some(masked.as_str()));
-        app.toggle_privacy();
-        assert!(app.status_msg.as_deref().unwrap().contains("192.0.2.7"));
-        app.toggle_privacy();
-        assert_eq!(app.status_msg.as_deref(), Some(masked.as_str()));
-    }
-}
-
-#[test]
 fn connection_legacy_json_keeps_flat_fields_and_mask_fallbacks() {
     use super::cards::ControlCard;
     let legacy = serde_json::json!({
@@ -359,18 +341,12 @@ fn connection_privacy_hides_cached_names_routes_profiles_and_badges() {
     snap.network.vpn.as_mut().unwrap().browser = Some("/opt/privatebrowser/bin/chrome".into());
     let data = snap.data.as_mut().unwrap();
     data.network.mesh.name = "Example Net".into();
-    data.hosts.get_mut("host-b").unwrap().wg = true;
-    data.wireguard.hub = Some("host-a".into());
-    snap.network.wg = super::tests::mesh_fixture().network.wg;
-    snap.network.wg.as_mut().unwrap().active = false;
-    snap.network.wg_connection_name = "Example Link".into();
-    snap.network.peers[0].route_class = crate::network::RouteClass::Wg;
     let mut app = App::new(snap);
     app.set_tab(Tab::Network);
     let views = [TopologyView::Layered, TopologyView::Local];
     for (i, (raw, masked)) in [
         ("Example X", "Institutional VPN 1"), ("Example Y", "Institutional VPN 2"),
-        ("Example Net", "Private Mesh"), ("Example Link", "Legacy Mesh"),
+        ("Example Net", "Private Mesh"),
     ].into_iter().enumerate() {
         app.network_idx = i;
         let card = app.selected_card().unwrap();
@@ -379,17 +355,12 @@ fn connection_privacy_hides_cached_names_routes_profiles_and_badges() {
             assert_eq!(card.presentation(mask).heading, title);
         }
     }
-    for view in views {
-        assert!(topology_text(&app, view).contains("example link"));
-    }
     let hidden = |text: &str| {
-        for token in ["slotx", "sloty", "example x", "example y", "example net", "example link", "privatebrowser"] {
+        for token in ["slotx", "sloty", "example x", "example y", "example net", "privatebrowser"] {
             assert!(!text.to_lowercase().contains(token), "{token}: {text}");
         }
     };
     press(&mut app, KeyCode::Char('m'));
-    assert_eq!(app.selected_card().unwrap().latency_paused_msg.as_deref(),
-        Some("WireGuard inactive — press Space to enable"));
     for card in &app.connection_cards {
         hidden(&serde_json::to_string(card.presentation(true)).unwrap());
     }
@@ -397,7 +368,6 @@ fn connection_privacy_hides_cached_names_routes_profiles_and_badges() {
         app.topology_view = view;
         let map = topology_text(&app, view);
         hidden(&map);
-        assert!(map.contains("wireguard"), "{map}");
         for i in 0..app.network_items.len() {
             app.network_idx = i;
             hidden(&screen(&mut app).join("\n"));
@@ -1330,7 +1300,7 @@ fn control_cards_keep_all_controls_and_foreground_modes() {
         data: None,
     };
 
-    let mut snap = super::tests::mesh_fixture();
+    let mut snap = super::tests::campus_fixture();
     snap.report.checks.chezmoi.source_path = Some(source_dir.to_string_lossy().into_owned());
     snap.host = crate::host::collect_bootstrap_report_with_trusted(&trusted);
     snap.host.provider_home = Some(tmp_home.clone());
@@ -1421,7 +1391,7 @@ fn control_cards_keep_all_controls_and_foreground_modes() {
         ids(&app.hardware_cards),
         ["keymap", "dgpu", "battery", "refresh", "logid"]
     );
-    assert_eq!(ids(&app.connection_cards), ["vpn", "wg", "tunnel", "alma"]);
+    assert_eq!(ids(&app.connection_cards), ["vpn", "tunnel", "alma"]);
     for (i, key, mode, expect_action) in [
         (0, 'e', PauseMode::Never, None),
         (1, ' ', PauseMode::Always, Some("toggle")),
@@ -1466,7 +1436,7 @@ fn control_cards_keep_all_controls_and_foreground_modes() {
         }
     }
     app.set_tab(Tab::Network);
-    for i in 0..4 {
+    for i in 0..app.connection_cards.len() {
         app.network_idx = i;
         let card = app.connection_cards[i].clone();
         let raw = screen(&mut app).join("\n");
@@ -1476,22 +1446,8 @@ fn control_cards_keep_all_controls_and_foreground_modes() {
         }
         press(&mut app, Char('m'));
         let masked = screen(&mut app).join("\n");
-        for private in [
-            app.snapshot
-                .network
-                .wg
-                .as_ref()
-                .unwrap()
-                .address
-                .as_ref()
-                .unwrap(),
-            app.snapshot.network.vpn.as_ref().unwrap().entries[0]
-                .address
-                .as_ref()
-                .unwrap(),
-        ] {
-            assert!(!masked.contains(private));
-        }
+        let address = app.snapshot.network.vpn.as_ref().unwrap().entries[0].address.as_ref().unwrap();
+        assert!(!masked.contains(address));
         press(&mut app, Char('m'));
     }
     press(&mut app, Char('p'));
@@ -1509,7 +1465,7 @@ fn control_card_subtitles_select_the_corresponding_item() {
     use crossterm::event::{MouseButton, MouseEventKind};
     use ratatui::layout::Position;
 
-    let mut snapshot = super::tests::mesh_fixture();
+    let mut snapshot = super::tests::easytier_fixture();
     snapshot.host =
         crate::host::collect_bootstrap_report_with_trusted(&["keymap".into(), "dgpu".into()]);
     let mut app = App::new(snapshot);
@@ -2244,7 +2200,7 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
         assert!(!clean_sw_ids.contains(&personal), "{clean_sw_ids:?}");
     }
 
-    // 2) Representative existing profile (consistent host-b mesh + VPN/WG/Alma + hardware + docs).
+    // 2) Representative existing profile (consistent host-b + VPN/Alma + hardware + docs).
     let mut existing_data = merge_toml(&[
         shared_dir.join("profiles.toml"),
         repo_root.join("tests/fixtures/fleet.toml"),
@@ -2258,7 +2214,7 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
     existing_data.host = "host-b".into();
     existing_data.theme = "rose-pine".into();
 
-    let mut existing_snap = super::tests::mesh_fixture();
+    let mut existing_snap = super::tests::campus_fixture();
     existing_snap.network.alma = super::tests::relay_fixture().network.alma;
     let existing_trusted =
         crate::hardware_providers::trusted_providers_with_overrides(Some(&existing_data), None);
@@ -2289,7 +2245,7 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
         existing_hw_ids,
         vec!["keymap", "logid", "dgpu", "battery", "refresh"]
     );
-    assert!(existing_app.connection_cards.len() >= 3);
+    assert_eq!(existing_app.connection_cards.len(), 2);
     assert!(
         existing_app
             .machine_entries
@@ -2297,7 +2253,7 @@ fn dual_profile_tui_clean_sample_and_representative_existing_profile() {
         "existing profile with declared docs keeps SharedNetwork entry"
     );
 
-    // Privacy masking (`m`) hides sensitive VPN/WG IPs and Alma relay details without breaking controls.
+    // Privacy masking (`m`) hides sensitive VPN IPs and Alma relay details without breaking controls.
     existing_app.set_tab(Tab::Network);
     let alma_idx = existing_app
         .connection_cards

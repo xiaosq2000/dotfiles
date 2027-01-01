@@ -357,6 +357,8 @@ def check_sandbox_wrapper_isolation(
 
 
 FORBIDDEN_TRACKED_MESH_PREFIXES = (
+    ".config/dotfiles/wireguard",
+    ".local/share/dotfiles/wg",
     ".config/dotfiles/mesh",
     ".config/dotfiles/mesh-relay",
     ".local/share/dotfiles/mesh",
@@ -458,6 +460,8 @@ def check_encrypted_files_and_policy(tracked: list[tuple[str, str]], policy: dic
                  "private_dot_config/dotfiles/mesh-relay/relay.toml",
                  "private_dot_config/dotfiles/private_mesh-relay/relay.toml",
                  "dot_local/share/dotfiles/mesh/file",
+                 "private_dot_config/private_dotfiles/private_wireguard/topology.toml",
+                 "dot_local/private_share/dotfiles/private_wg/private_key",
                  "dot_local/share/dotfiles/private_personal/mesh/manifest.toml",
                  "dot_local/state/dotfiles/mesh/enabled"):
         assert _is_forbidden_target(path, FORBIDDEN_TRACKED_MESH_PREFIXES)
@@ -684,17 +688,12 @@ def check_rust_remote_shell_snippets() -> None:
         r'const\s+(REMOTE_[A-Z0-9_]+_SH(?:_TEMPLATE)?)\s*:\s*&str\s*=\s*"((?:\\.|[^"\\])*)"\s*;',
         re.DOTALL,
     )
-    found = 0
     for rs_path in sorted(APP_SRC.rglob("*.rs")):
         rel = rs_path.relative_to(ROOT).as_posix()
         text = rs_path.read_text(encoding="utf-8")
         for match in pattern.finditer(text):
-            found += 1
             const_name = match.group(1)
-            script = _unescape_rust_string(match.group(2)).replace(
-                "__DOTFILES_PATH_PREFIX__",
-                'PATH="$HOME/.local/bin:$PATH"',
-            )
+            script = _unescape_rust_string(match.group(2))
             if re.search(r";\s*\[\s+-[fe]\s+[^\]]+\]\s*&&[^;|&\n]+;\s*done\b", script):
                 fail(
                     f"{rel}:{const_name}: bare `[ -f/-e ... ] && ...; done` exits 1 when the last item is absent"
@@ -712,8 +711,6 @@ def check_rust_remote_shell_snippets() -> None:
                 )
                 if sc.returncode != 0:
                     fail(f"{rel}:{const_name}: shellcheck failed:\n{(sc.stdout + sc.stderr).strip()}")
-    if found < 3:
-        fail(f"expected at least 3 REMOTE_*_SH constants in app/src/, found {found}")
 
 
 def check_chezmoidata_invariants(profiles: dict, tools: dict, downloads: dict, vpns: dict) -> None:
@@ -965,7 +962,6 @@ def check_rust_module_boundaries() -> None:
         "mesh": ("vpn", "network"),
         "vpn": ("network",),
         "herdr": ("network",),
-        "wg": ("vpn",),
     }
     for module, dependencies in forbidden.items():
         source = (APP_SRC / f"{module}.rs").read_text(encoding="utf-8")
@@ -975,7 +971,7 @@ def check_rust_module_boundaries() -> None:
 
     for path in [
         *(APP_SRC / "upgrade").rglob("*.rs"),
-        *(APP_SRC / f"{name}.rs" for name in ("vpn", "wg", "mesh", "alma", "herdr", "network", "host", "hardware_providers", "infra", "overlay")),
+        *(APP_SRC / f"{name}.rs" for name in ("vpn", "mesh", "alma", "herdr", "network", "host", "hardware_providers", "infra", "overlay")),
     ]:
         rel = path.relative_to(ROOT).as_posix()
         if "crate::doctor" in path.read_text(encoding="utf-8"):

@@ -2033,7 +2033,7 @@ def test_scoped_upgrade_ack_isolation() -> None:
         rec_cfg["bundles"] = ["core", "dev", "desktop"]
         rec_cfg["selection"] = {"mise": ["pnpm", "herdr"], "downloads": [], "system_packages": []}
         rec_cfg["herdr_plugin_manifest"] = {}
-        rec_cfg["user_services"] = {"wg": False, "alma": False, "tunnels": [], "vpns": []}
+        rec_cfg["user_services"] = {"alma": False, "tunnels": [], "vpns": []}
         paths["reconcile_json"].write_text(json.dumps(rec_cfg, indent=2), encoding="utf-8")
 
         # Install real-looking herdr binary (resolved by `mise which herdr`) and controllable pnpm stub.

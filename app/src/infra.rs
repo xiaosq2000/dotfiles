@@ -1,5 +1,5 @@
 //! Shared paths, tool lookup and chezmoi data access. No domain probes.
-use crate::model::{ChezmoiData, HostSpec, ProfileSpec, ResolvedTarget, VpnProfileSpec, WireguardDefaults};
+use crate::model::{ChezmoiData, HostSpec, ProfileSpec, ResolvedTarget, VpnProfileSpec};
 use crate::process::run_probe;
 use anyhow::{Context as _, Result, ensure};
 use std::collections::BTreeMap;
@@ -323,8 +323,12 @@ struct Fleet {
     network: crate::model::NetworkSpec,
     #[serde(default)]
     vpns: BTreeMap<String, VpnProfileSpec>,
-    #[serde(default)]
-    wireguard: WireguardDefaults,
+    #[serde(
+        rename = "wireguard",
+        default,
+        deserialize_with = "crate::model::reject_wireguard"
+    )]
+    _retired_wireguard: (),
 }
 
 #[derive(serde::Serialize)]
@@ -502,17 +506,14 @@ pub fn deployed_context_strict(home: &Path) -> Option<(String, ChezmoiData)> {
         let active_host = ctx.data.host.clone();
         let mut merged_hosts = fleet.hosts;
         if !active_host.is_empty()
-            && let Some(mut auth_host) = ctx.data.hosts.get(&active_host).cloned()
+            && let Some(auth_host) = ctx.data.hosts.get(&active_host).cloned()
         {
-            // Transitional WG authorization still requires an accepted private fleet.
-            auth_host.wg = merged_hosts[&active_host].wg;
             merged_hosts.insert(active_host, auth_host);
         }
         ctx.data.hosts = merged_hosts;
         ctx.data.fleet_loaded = true;
         ctx.data.network = fleet.network;
         ctx.data.vpns = fleet.vpns;
-        ctx.data.wireguard = fleet.wireguard;
     }
     project_themes(home, &mut ctx.data);
     Some((ctx.source_dir, ctx.data))
@@ -774,10 +775,9 @@ mod tests {
                 "profile": "",
                 "profiles": fleet_profiles,
                 "hosts": {
-                    "box": {"profile": "server", "trust": "shared", "wg": true}
+                    "box": {"profile": "server", "trust": "shared"}
                 },
                 "vpns": {"campus": {"clients": ["box"], "provider": "ivanti-nc", "portal": "https://vpn.example.edu"}},
-                "wireguard": {}
             });
             fs::write(cfg.join("context.json"), ctx_json.to_string()).unwrap();
             fs::set_permissions(cfg.join("context.json"), fs::Permissions::from_mode(0o644)).unwrap();
@@ -785,7 +785,7 @@ mod tests {
             fs::set_permissions(cfg.join("fleet.json"), fs::Permissions::from_mode(0o600)).unwrap();
         };
 
-        // 1. Valid canonical generation + matching profiles merges vpns/wg cleanly.
+        // 1. Valid canonical generation + matching profiles merges vpns cleanly.
         write_pair(
             &expected_gen,
             &expected_gen,

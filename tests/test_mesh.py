@@ -94,6 +94,32 @@ class MeshRelayTests(unittest.TestCase):
         self.assertFalse(self.log.exists())
         self.assertFalse(self.link.is_symlink())
 
+    def test_relay_reconciles_while_legacy_retirement_is_pending(self):
+        self.ready()
+        self.link.parent.mkdir(mode=0o755)
+        for directory in (self.service.parent.parent, self.service.parent):
+            directory.chmod(0o755)
+        self.env.write_state({"user-services": {"status": "ok", "state": {"wg": True}}})
+        self.env.stub_cmd("nmcli", "exit 1")
+        sync = [*self.sync, "--trigger", "sync"]
+        result = self.outcome(sync)
+        self.assertEqual(result["reason"], "wg_retirement_pending")
+        self.assertTrue(result["state"]["wg"])
+        self.assertTrue(result["state"]["mesh_relay"])
+        self.assertEqual(result["state"]["items"]["mesh-relay"]["status"], "ok")
+        self.assertEqual(self.link.resolve(strict=True), self.service)
+
+        self.env.stub_systemctl(log=self.log, active_units=(self.unit,))
+        self.env.stub_cmd("nmcli", "exit 0")
+        self.config.write_text("# changed")
+        self.assertTrue(self.outcome(self.fetch)["state"]["wg"])
+        self.assertIn(f"--user restart {self.unit}", self.log.read_text())
+        result = self.outcome(sync)
+        self.assertEqual(result["status"], "ok")
+        self.assertFalse(result["state"]["wg"])
+        self.assertTrue(result["state"]["mesh_relay"])
+        self.assertEqual(self.log.read_text().count(f"--user restart {self.unit}"), 1)
+
     def test_enable_restart_and_retire(self):
         self.ready()
         self.assertIn("-r 127.0.0.1:23004 --rpc-portal-whitelist 0.0.0.0/32 --no-tun\n", self.service.read_text())

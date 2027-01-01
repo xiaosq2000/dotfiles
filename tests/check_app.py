@@ -12,7 +12,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 
@@ -121,8 +120,10 @@ for hw_cmd in ("hardware", "hw", "host"):
 
 for net_cmd in ("network", "net"):
     net_help = subprocess.run([*CMD, net_cmd, "--help"], text=True, capture_output=True, check=True)
-    for sub in ("status", "tui", "vpn", "mesh", "wg", "tunnel", "alma", "herdr", "mux"):
+    for sub in ("status", "tui", "vpn", "mesh", "tunnel", "alma", "herdr", "mux"):
         assert sub in net_help.stdout, net_help.stdout
+    assert "wg" not in net_help.stdout.split()
+    assert subprocess.run([*CMD, net_cmd, "wg"], capture_output=True).returncode == 2
 
 with tempfile.TemporaryDirectory(prefix="dotfiles-mesh-cli-") as td:
     home = Path(td)
@@ -183,10 +184,6 @@ vpn_help = subprocess.run([*CMD, "network", "vpn", "--help"], text=True, capture
 for sub in ("status", "on", "off", "toggle", "remember", "forget", "logs"):
     assert sub in vpn_help.stdout, vpn_help.stdout
 
-wg_help = subprocess.run([*CMD, "network", "wg", "--help"], text=True, capture_output=True, check=True)
-for sub in ("status", "init", "bootstrap", "run", "on", "off", "toggle", "restart"):
-    assert sub in wg_help.stdout, wg_help.stdout
-
 alma_help = subprocess.run([*CMD, "network", "alma", "--help"], text=True, capture_output=True, check=True)
 for sub in ("status", "on", "off", "restart", "toggle", "relay", "pair", "unpair"):
     assert sub in alma_help.stdout, alma_help.stdout
@@ -215,9 +212,6 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-overlay-") as tmp:
         return res.stdout
 
     assert json.loads(overlay("status", "--json"))["state"] == "unattached"
-    bootstrap = [*CMD, "network", "wg", "bootstrap", "--local-only", "--hub", "a", "--responder", "b"]
-    blocked = subprocess.run(bootstrap, env={**env, "DOTFILES_AGENT_JAIL": "1"}, capture_output=True, text=True)
-    assert blocked.returncode and "overlay writes blocked" in blocked.stderr, blocked
     (private / "data").mkdir(parents=True)
     key = config.with_name("key.txt")
     subprocess.run(["chezmoi", "age-keygen", "-o", key], env=env, capture_output=True, check=True)
@@ -302,8 +296,6 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-overlay-") as tmp:
     private.rename(home / "offline")
     assert json.loads(overlay("status", "--json"))["state"] == "offline"
     overlay("add", "--tier", "shared", target, fail=True)
-    blocked = subprocess.run(bootstrap, env=env, capture_output=True, text=True)
-    assert blocked.returncode and "overlay unavailable" in blocked.stderr and not (home / ".local/share/dotfiles/wg/private.key").exists(), blocked
     subprocess.run([*CMD, "sync", "--dry-run", "--no-externals"], env=env, capture_output=True, check=True)
     assert config.read_bytes() == before
     state.unlink()
@@ -681,7 +673,6 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
     merged_fleet["hosts"].update(fleet_data["hosts"])
     merged_fleet["vpns"].update(fleet_data.get("vpns", {}))
     merged_fleet["network"] = fleet_data["network"]
-    merged_fleet["wireguard"] = fleet_data.get("wireguard", {})
     fleet_file.write_text(json.dumps(merged_fleet))
     context_file.write_text(context_with_fleet_bundles)
     context_file.chmod(0o644)
@@ -1031,7 +1022,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
         'case " $* " in *" -G "*) echo "hostname 127.0.0.1"; echo "controlpath $HOME/.ssh/mux-demo.sock";; *) exit 1;; esac\n'
     )
     mux_ssh.chmod(0o755)
-    for name in ("nmcli", "systemctl", "ip", "sing-box"):
+    for name in ("nmcli", "systemctl", "ip", "easytier-cli"):
         stub = mux_bin / name
         stub.write_text('#!/bin/sh\ntouch "$HOME/unexpected-mux-probe"\nexit 1\n')
         stub.chmod(0o755)
@@ -1089,6 +1080,7 @@ with tempfile.TemporaryDirectory(prefix="dotfiles-app-") as tmp:
                 "--override-data",
                 json.dumps({**fleet_data, **selector, "theme": "rose-pine"}),
             ],
+            env=env,
             input=(ROOT / "private_dot_config/dotfiles/reconcile.json.tmpl").read_text(encoding="utf-8"),
             text=True,
             capture_output=True,
@@ -1280,7 +1272,7 @@ exit 0
     campus_context["generation"] = canonical_generation(campus_context)
     campus_fleet = {
         "host": "demo", "profile": "", "schema_version": 2, "generation": campus_context["generation"],
-        "wireguard": {}, "profiles": campus_context["profiles"],
+        "profiles": campus_context["profiles"],
         "hosts": {"demo": {"trust": "shared", "bundles": ["crypto"]}},
         "vpns": {"campus": {"clients": ["demo"], "name": "Campus", "campus_ssh_host": "demo", "provider": "ivanti-nc", "portal": "https://vpn.example.edu"}},
     }
@@ -1332,28 +1324,23 @@ exit 0
     template = home / ".local/share/chezmoi/private_dot_config/dotfiles/reconcile.json.tmpl"
     original_template = template.read_text()
     template.write_text(json.dumps({
-        "schema_version": 3, "target": "{{ .profile }}", "kind": "profile", "bundles": ["core"], "vpns": ["campus"], "wg": True,
-        "digests": {"vpn_unit": "new", "vpns_config": "new", "wg_unit": "new"},
+        "schema_version": 3, "target": "{{ .profile }}", "kind": "profile", "bundles": ["core"], "vpns": ["campus"],
+        "digests": {"vpn_unit": "new", "vpns_config": "new"},
     }))
-    topo = home / ".config/dotfiles/wireguard/topology.toml"
-    topo.parent.mkdir(parents=True, exist_ok=True)
-    topo.write_text('hub = "hub"\n')
     rec_state_path.write_text(json.dumps({"schema_version": 1, "domains": {"user-services": {"state": {
-        "vpns": ["campus"], "wg": True,
-        "digests": {"vpn-unit": "old", "vpns-config": "old", "wg-unit": "old", "wg-topology": "old"},
+        "vpns": ["campus"],
+        "digests": {"vpn-unit": "old", "vpns-config": "old"},
     }}}}))
     systemctl = wrapper_dir / "systemctl"
     systemctl.write_text('#!/bin/sh\ncase "$2" in show-environment|list-units|is-active) exit 0;; *) exit 1;; esac\n')
     systemctl.chmod(0o755)
     preview = subprocess.check_output([*CMD, "sync", "--dry-run", "--no-externals"],
                                       env={**test_env, "TMPDIR": str(home)}, text=True)
-    assert "restart vpn@campus.service" in preview and "restart wg.service" in preview, preview
+    assert "restart vpn@campus.service" in preview, preview
     assert not list(home.glob("dotfiles-preview-*.json"))
     template.write_text(original_template)
     rec_state_path.write_text(orig_rec_state)
     systemctl.unlink()
-    topo.unlink()
-    topo.parent.rmdir()
 
     # Offline parity check: `dotfiles update` delegates identically to `dotfiles sync --update`.
     update_stub_dir = home / "update-stubs"
@@ -1771,530 +1758,18 @@ exit 0
     assert sync_upg_marker.is_file(), "dotfiles sync must never consume upgrade-pending.json"
     sync_upg_marker.unlink()
 
-    # WireGuard CLI tests: wg init (canonical path even under non-default XDG_DATA_HOME),
-    # loose private.key detection in doctor, NM kernel wg0 on/off lifecycle for initiator & responder.
-    wg_stub_dir = home / "wg-stubs"
-    wg_stub_dir.mkdir()
-    nm_sys_net = home / "mock-sys-net"
-    nm_sys_net.mkdir()
-    nm_up_argv = home / "nm-up-argv.txt"
-    nm_up_secret = home / "nm-up-secret.txt"
-    gdbus_log = home / "gdbus-calls.txt"
-    stub_sb = wg_stub_dir / "sing-box"
-    stub_sb.write_text(
-        '#!/bin/sh\n'
-        'if [ "$1" = "version" ]; then\n'
-        '  printf "sing-box version 1.14.3\\n\\nTags: with_gvisor,with_wireguard\\n"\n'
-        '  exit 0\n'
-        'fi\nexit 0\n'
-    )
-    stub_sb.chmod(0o755)
-    sc_state = home / "wg-stub-active"
-    stub_sc = wg_stub_dir / "systemctl"
-    stub_sc.write_text(
-        f'#!/bin/sh\n'
-        f'case "$2" in\n'
-        f'  list-units) if [ -f "{sc_state}" ]; then echo "wg.service loaded active running WG"; fi; exit 0 ;;\n'
-        f'  enable) touch "{sc_state}"; exit 0 ;;\n'
-        f'  disable) rm -f "{sc_state}"; exit 0 ;;\n'
-        f'  stop) exit 0 ;;\n'
-        f'  restart|try-restart) [ -f "{sc_state}" ] && exit 0; exit 0 ;;\n'
-        f'  is-active) if [ -f "{sc_state}" ]; then echo active; exit 0; else echo inactive; exit 3; fi ;;\n'
-        f'  is-enabled)\n'
-        f'    if [ -n "$WG_TEST_ENABLE_ERROR" ]; then exit 124; fi\n'
-        f'    if [ -f "{sc_state}" ]; then echo enabled; exit 0; else echo disabled; exit 1; fi ;;\n'
-        f'  *) exit 0 ;;\n'
-        f'esac\n'
-    )
-    stub_sc.chmod(0o755)
-    nm_conn_created = home / "nm-conn-exists"
-    nm_conn_name_file = home / "nm-conn-name"
-    nm_conn_type_file = home / "nm-conn-type"
-    nm_conn_iface_file = home / "nm-conn-iface"
-    stub_gdbus = wg_stub_dir / "gdbus"
-    stub_gdbus.write_text(
-        f'#!/bin/sh\n'
-        f'printf "%s\\n" "$*" >> "{gdbus_log}"\n'
-        f'case "$*" in\n'
-        f'  *GetConnectionByUuid*)\n'
-        f'    echo "(\x27/org/freedesktop/NetworkManager/Settings/42\x27,)"\n'
-        f'    ;;\n'
-        f'  *AddConnection*|*Settings.Connection.Update*)\n'
-        f'    touch "{nm_conn_created}"\n'
-        f'    case "$*" in\n'
-        f'      *"\x27id\x27: <\x27Test Mesh\x27>"*) printf "Test Mesh\\n" > "{nm_conn_name_file}" ;;\n'
-        f'      *"\x27id\x27: <\x27wg0\x27>"*) printf "wg0\\n" > "{nm_conn_name_file}" ;;\n'
-        f'    esac\n'
-        f'    echo wireguard > "{nm_conn_type_file}"\n'
-        f'    echo wg0 > "{nm_conn_iface_file}"\n'
-        f'    echo "(\x27/org/freedesktop/NetworkManager/Settings/42\x27,)"\n'
-        f'    ;;\n'
-        f'esac\n'
-        f'exit 0\n'
-    )
-    stub_gdbus.chmod(0o755)
-    stub_nmcli = wg_stub_dir / "nmcli"
-    stub_nmcli.write_text(
-        f'#!/bin/sh\n'
-        f'case "$*" in\n'
-        f'  *"connection show id "*)\n'
-        f'    req_id=""\n'
-        f'    for a in "$@"; do req_id="$a"; done\n'
-        f'    cur_id=$(cat "{nm_conn_name_file}" 2>/dev/null || true)\n'
-        f'    if [ -f "{nm_conn_created}" ] && [ "$req_id" = "$cur_id" ]; then\n'
-        f'      ctype=$(cat "{nm_conn_type_file}" 2>/dev/null || echo wireguard)\n'
-        f'      ciface=$(cat "{nm_conn_iface_file}" 2>/dev/null || echo wg0)\n'
-        f'      printf "connection.uuid:11111111-2222-3333-4444-555555555555\\nconnection.id:%s\\nconnection.type:%s\\nconnection.interface-name:%s\\nconnection.permissions:user:%s\\nipv4.addresses:100.64.0.3/24\\n" "$cur_id" "$ctype" "$ciface" "${{USER:-testuser}}"\n'
-        f'      exit 0\n'
-        f'    else\n'
-        f'      exit 10\n'
-        f'    fi\n'
-        f'    ;;\n'
-        f'  "connection delete uuid 11111111-2222-3333-4444-555555555555")\n'
-        f'    rm "{nm_conn_created}"; exit $? ;;\n'
-        f'  "-t -f UUID,TYPE connection show")\n'
-        f'    if [ -f "{nm_conn_created}" ]; then echo 11111111-2222-3333-4444-555555555555:wireguard; fi; exit 0 ;;\n'
-        f'  *"connection up uuid 11111111-2222-3333-4444-555555555555"*)\n'
-        f'    printf "%s\\n" "$@" > "{nm_up_argv}"\n'
-        f'    last=""\n'
-        f'    for a in "$@"; do last="$a"; done\n'
-        f'    cat "$last" > "{nm_up_secret}"\n'
-        f'    mkdir -p "{nm_sys_net}/wg0"\n'
-        f'    echo 0x91 > "{nm_sys_net}/wg0/flags"\n'
-        f'    exit 0\n'
-        f'    ;;\n'
-        f'  *"connection down uuid 11111111-2222-3333-4444-555555555555"*)\n'
-        f'    rm -rf "{nm_sys_net}/wg0"\n'
-        f'    exit 0\n'
-        f'    ;;\n'
-        f'esac\n'
-        f'exit 1\n'
-    )
-    stub_nmcli.chmod(0o755)
-    def deploy_wg_host(host_name: str) -> None:
-        ctx_obj = json.loads(context_with_fleet_bundles)
-        ctx_obj["host"] = host_name
-        ctx_obj["profile"] = ""
-        # Mirror context.json.tmpl: strip fleet-only relationships from context.json.
-        ctx_host = {
-            k: v
-            for k, v in fleet_data["hosts"][host_name].items()
-            if k in (
-                "profile", "trust", "description", "bundles", "extra_bundles",
-                "exclude_bundles", "manageSystem", "almaAlwaysOn", "herdrServer", "pixi", "docs",
-                "extra_packages", "exclude_packages", "extra_mise", "exclude_mise",
-                "extra_downloads", "exclude_downloads",
-            )
-        }
-        ctx_obj["hosts"] = {host_name: ctx_host}
-        ctx_obj["generation"] = canonical_generation(ctx_obj)
-        fl_obj = {
-            **merged_fleet,
-            "host": host_name,
-            "profile": "",
-            "profiles": ctx_obj["profiles"],
-            "generation": ctx_obj["generation"],
-        }
-        fleet_file.write_text(json.dumps(fl_obj))
-        fleet_file.chmod(0o600)
-        context_file.write_text(json.dumps(ctx_obj))
-        context_file.chmod(0o644)
-
-    # R2-P1: DOTFILES_HOST alone on a non-WG/non-VPN container target must NOT authorize local wg/vpn mutations.
+    # DOTFILES_HOST must not authorize local VPN mutations on a container target.
     fleet_file.write_text(json.dumps(merged_fleet))
     fleet_file.chmod(0o600)
     context_file.write_text(context_with_fleet_bundles)
     context_file.chmod(0o644)
-    alt_xdg_data = home / "alt-xdg-data"
-    wg_env = {
-        **test_env,
-        "PATH": f"{wg_stub_dir}{os.pathsep}{test_env['PATH']}",
-        "XDG_DATA_HOME": str(alt_xdg_data),
-        "DOTFILES_SING_BOX_BIN": str(stub_sb),
-        "DOTFILES_WG_SSH_USER": "testuser",
-        "DOTFILES_WG_SYS_NET": str(nm_sys_net),
-        "USER": pwd.getpwuid(os.getuid()).pw_name,
-    }
-    denied_wg = subprocess.run(
-        [*CMD, "network", "wg", "on"],
-        env={**wg_env, "DOTFILES_HOST": "host-b"},
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert denied_wg.returncode != 0 and "not configured" in denied_wg.stderr, denied_wg
     denied_vpn = subprocess.run(
         [*CMD, "network", "vpn", "on"],
-        env={**wg_env, "DOTFILES_HOST": "host-b"},
+        env={**test_env, "DOTFILES_HOST": "host-b"},
         text=True,
         capture_output=True,
         check=False,
     )
     assert denied_vpn.returncode != 0, denied_vpn
 
-    deploy_wg_host("host-b")
-
-    init_res = subprocess.run(
-        [*CMD, "network", "wg", "init", "--quiet"],
-        env=wg_env,
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    gen_pub = init_res.stdout.strip()
-    assert len(gen_pub) == 44 and gen_pub.endswith("="), init_res.stdout
-    # Must land in canonical ~/.local/share/dotfiles/wg even when XDG_DATA_HOME is overridden.
-    wg_dir = home / ".local/share/dotfiles/wg"
-    wg_pk = wg_dir / "private.key"
-    gen_priv = wg_pk.read_text().strip()
-    assert gen_priv not in init_res.stdout and gen_priv not in init_res.stderr
-    assert not (alt_xdg_data / "dotfiles/wg/private.key").exists()
-    assert (wg_dir.stat().st_mode & 0o777) == 0o700
-    assert (wg_pk.stat().st_mode & 0o777) == 0o600
-
-    # Loose wg/private.key permissions trigger doctor secrets error.
-    wg_pk.chmod(0o644)
-    wg_loose = subprocess.run(
-        [*CMD, "doctor", "--json"],
-        env=test_env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert wg_loose.returncode == 1, wg_loose
-    assert json.loads(wg_loose.stdout)["checks"]["secrets"]["status"] == "error"
-    wg_pk.chmod(0o600)
-
-    # Bootstrapping initial topology from hub/responder must refuse without writing topology.toml.
-    deploy_wg_host("mesh-hub")
-    hub_boot = subprocess.run(
-        [*CMD, "network", "wg", "bootstrap"],
-        env=wg_env,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    assert hub_boot.returncode == 1, hub_boot
-    assert "hub/responder" in hub_boot.stderr, hub_boot.stderr
-    assert not (home / ".config/dotfiles/wireguard/topology.toml").exists()
-    deploy_wg_host("host-b")
-
-    # Write synthetic topology.toml with loopback hub endpoint (triggers immediate activation in test).
-    topo_path = home / ".config/dotfiles/wireguard/topology.toml"
-    topo_path.parent.mkdir(parents=True, exist_ok=True)
-    topo_path.write_text(
-        'hub = "mesh-hub"\nlisten_port = 28518\nmtu = 1280\n\n'
-        '[peers.mesh-hub]\nrole = "hub"\naddress = "100.64.0.1/32"\n'
-        'public_key = "ECPyqJI2iEt7S/jFHow2QvzQozaWxF6rlbr0fkiAnlI="\n'
-        'endpoint = "127.0.0.1:28518"\n\n'
-        '[peers.host-a]\nrole = "responder"\naddress = "100.64.0.2/32"\n'
-        'public_key = "FCPyqJI2iEt7S/jFHow2QvzQozaWxF6rlbr0fkiAnlI="\n'
-        'ssh_port = 22\npersistent_keepalive = 25\n\n'
-        '[peers.host-b]\nrole = "initiator"\naddress = "100.64.0.3/32"\n'
-        f'public_key = "{gen_pub}"\n'
-    )
-    topo_path.chmod(0o600)
-
-    dropin = home / ".ssh/config.d/10-dotfiles-wg.conf"
-    fleet_file.rename(target)
-    for action in ("on", "restart"):
-        missing = subprocess.run([*CMD, "network", "wg", action], env=wg_env, capture_output=True, text=True)
-        assert missing.returncode and "fleet.json" in missing.stderr and not dropin.exists(), missing
-    target.rename(fleet_file)
-    subprocess.run([*CMD, "network", "wg", "on"], env=wg_env, text=True, capture_output=True, check=True)
-    assert dropin.is_file(), "wg on must write L3 10-dotfiles-wg.conf"
-    lap_txt = dropin.read_text()
-    assert "dotfiles network wg ensure" in lap_txt
-    passive = {**wg_env, "DOTFILES_PASSIVE_PROBE": "1", "DOTFILES_VPN_AUTO": "1"}
-    flags = nm_sys_net / "wg0/flags"
-    flags.write_text("0x0\n")
-    subprocess.run([*CMD, "network", "wg", "ensure"], env=passive, check=True)
-    assert flags.read_text().strip() == "0x0"
-    flags.write_text("0x91\n")
-    assert "Host host-a host-a-wg\n" in lap_txt
-    assert "HostName 100.64.0.2\n" in lap_txt
-    assert "Host host-a-bulk\n" in lap_txt
-    assert "Host mesh-hub-wg\n" in lap_txt and "HostName 100.64.0.1\n" in lap_txt
-    assert (nm_sys_net / "wg0").is_dir(), "wg on must activate kernel wg0 via nmcli"
-    assert gen_priv not in nm_up_argv.read_text(), "private key must never appear in nmcli argv"
-    assert nm_up_secret.read_text() == f"wireguard.private-key:{gen_priv}\n"
-    gdbus_txt = gdbus_log.read_text()
-    assert "AddConnection" in gdbus_txt
-    assert "'id': <'Test Mesh'>" in gdbus_txt and "'interface-name': <'wg0'>" in gdbus_txt
-    assert nm_conn_name_file.read_text().strip() == "Test Mesh"
-
-    subprocess.run([*CMD, "network", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
-    assert not dropin.exists(), "wg off must remove 10-dotfiles-wg.conf"
-    assert not (nm_sys_net / "wg0").exists(), "wg off must bring wg0 down"
-    assert nm_conn_created.exists(), "ordinary off must preserve the profile"
-    topology = topo_path.read_bytes()
-    sc_state.touch()
-    probe_error = subprocess.run(
-        [*CMD, "network", "wg", "off", "--retire"],
-        env={**wg_env, "WG_TEST_ENABLE_ERROR": "1"}, capture_output=True, text=True,
-    )
-    assert probe_error.returncode and "exit 124" in probe_error.stderr, probe_error
-    assert sc_state.exists() and nm_conn_created.exists()
-    for _ in range(2):
-        subprocess.run([*CMD, "network", "wg", "off", "--retire"], env=wg_env, capture_output=True, check=True)
-        assert not sc_state.exists() and not nm_conn_created.exists() and not dropin.exists()
-        assert wg_pk.read_text().strip() == gen_priv and topo_path.read_bytes() == topology
-
-    # Legacy user-owned `wg0` NM profile is renamed in-place to `Test Mesh` preserving its UUID.
-    gdbus_log.write_text("", encoding="utf-8")
-    nm_conn_created.touch()
-    nm_conn_name_file.write_text("wg0\n", encoding="utf-8")
-    nm_conn_type_file.write_text("wireguard\n", encoding="utf-8")
-    nm_conn_iface_file.write_text("wg0\n", encoding="utf-8")
-    subprocess.run([*CMD, "network", "wg", "on"], env=wg_env, text=True, capture_output=True, check=True)
-    mig_log = gdbus_log.read_text()
-    assert "AddConnection" not in mig_log, f"legacy wg0 should update in-place, not add duplicate: {mig_log}"
-    assert "GetConnectionByUuid" in mig_log and "Settings.Connection.Update" in mig_log
-    assert "'id': <'Test Mesh'>" in mig_log and "'interface-name': <'wg0'>" in mig_log
-    assert nm_conn_name_file.read_text().strip() == "Test Mesh"
-    subprocess.run([*CMD, "network", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
-
-    # Responder (`host-a`) `wg on` installs `Host host-b host-b-wg` (100.64.0.3) + `Host mesh-hub-wg`.
-    deploy_wg_host("host-a")
-    subprocess.run([*CMD, "network", "wg", "on"], env=wg_env, text=True, capture_output=True, check=True)
-    ws_dropin_txt = dropin.read_text()
-    assert "dotfiles network wg ensure" in ws_dropin_txt
-    assert "Host host-b host-b-wg\n" in ws_dropin_txt and "Host host-b-bulk\n" in ws_dropin_txt
-    assert "HostName 100.64.0.3\n" in ws_dropin_txt
-    assert "ConnectTimeout 4\n" in ws_dropin_txt
-    assert "Host mesh-hub-wg\n" in ws_dropin_txt
-    subprocess.run([*CMD, "network", "wg", "off"], env=wg_env, text=True, capture_output=True, check=True)
-    assert not dropin.exists(), "responder wg off must remove 10-dotfiles-wg.conf"
-    sc_state.touch()
-    subprocess.run([*CMD, "network", "wg", "off", "--retire"], env=wg_env, capture_output=True, check=True)
-    assert not sc_state.exists() and not nm_conn_created.exists()
-    deploy_wg_host("host-b")
-
-    # Unrelated NM profile named `Test Mesh` must be refused instead of overwritten.
-    nm_conn_created.touch()
-    nm_conn_name_file.write_text("Test Mesh\n", encoding="utf-8")
-    nm_conn_type_file.write_text("802-3-ethernet\n", encoding="utf-8")
-    collide_res = subprocess.run([*CMD, "network", "wg", "on"], env=wg_env, text=True, capture_output=True, check=False)
-    assert collide_res.returncode != 0, collide_res
-    assert "unrelated NetworkManager profile" in collide_res.stderr, collide_res.stderr
-
-    # Unrelated legacy NM profile named `wg0` (wrong interface) must also be refused.
-    nm_conn_name_file.write_text("wg0\n", encoding="utf-8")
-    nm_conn_type_file.write_text("wireguard\n", encoding="utf-8")
-    nm_conn_iface_file.write_text("wg1\n", encoding="utf-8")
-    legacy_collide = subprocess.run([*CMD, "network", "wg", "on"], env=wg_env, text=True, capture_output=True, check=False)
-    assert legacy_collide.returncode != 0, legacy_collide
-    assert "unrelated NetworkManager profile" in legacy_collide.stderr, legacy_collide.stderr
-    nm_conn_name_file.write_text("Test Mesh\n", encoding="utf-8")
-    nm_conn_iface_file.write_text("wg0\n", encoding="utf-8")
-
-# 4. Live 3-node loopback test of the 2-rule `mesh-hub` sing-box subnet hub (`dotfiles network wg run`)
-#    verifying bidirectional TCP + UDP peer relay (SSH + Mosh), hub SSH self-ingress (100.64.0.1),
-#    and rejection of unrelated loopback ports on the hub when sing-box 1.14+ is present locally.
-real_sb = os.environ.get("DOTFILES_SING_BOX_BIN") or shutil.which("sing-box")
-if real_sb and os.access(real_sb, os.X_OK):
-
-    def free_port_lb(kind=socket.SOCK_STREAM):
-        with socket.socket(socket.AF_INET, kind) as s:
-            s.bind(("127.0.0.1", 0))
-            return s.getsockname()[1]
-
-    def start_mock_tcp(banner_bytes):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-        s.listen(8)
-
-        def loop():
-            while True:
-                try:
-                    conn, _ = s.accept()
-                    conn.sendall(banner_bytes)
-                    data = conn.recv(64)
-                    if data:
-                        conn.sendall(b"OK:" + data)
-                    conn.close()
-                except OSError:
-                    break
-
-        threading.Thread(target=loop, daemon=True).start()
-        return s, port
-
-    def start_mock_udp(reply_prefix):
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-
-        def loop():
-            while True:
-                try:
-                    data, addr = s.recvfrom(256)
-                    s.sendto(reply_prefix + data, addr)
-                except OSError:
-                    break
-
-        threading.Thread(target=loop, daemon=True).start()
-        return s, port
-
-    ws_tcp_srv, ws_tcp_port = start_mock_tcp(b"SSH-2.0-MockWs\r\n")
-    hub_tcp_srv, hub_tcp_port = start_mock_tcp(b"SSH-2.0-MockHub\r\n")
-    hub_blocked_srv, hub_blocked_port = start_mock_tcp(b"SECRET-LOOPBACK\r\n")
-    ws_udp_srv, ws_udp_port = start_mock_udp(b"MOSH:")
-    try:
-        with tempfile.TemporaryDirectory(prefix="dotfiles-wg-hub-subnet-") as lb_tmp:
-            lb_root = Path(lb_tmp)
-            hub_udp = free_port_lb(socket.SOCK_DGRAM)
-            lap_tcp_in = free_port_lb(socket.SOCK_STREAM)
-            lap_hub_in = free_port_lb(socket.SOCK_STREAM)
-            lap_hub_blocked_in = free_port_lb(socket.SOCK_STREAM)
-            lap_udp_in = free_port_lb(socket.SOCK_DGRAM)
-
-            node_homes = {}
-            node_privs = {}
-            node_pubs = {}
-            hub_env = None
-            for role_name in ("mesh-hub", "host-a", "host-b"):
-                nh = lb_root / role_name
-                nh.mkdir()
-                node_homes[role_name] = nh
-                config_dir = nh / ".config/dotfiles"
-                config_dir.mkdir(parents=True)
-                lb_ctx = config_dir / "context.json"
-                lb_ctx.write_text(json.dumps({
-                    "schema_version": 2, "host": role_name, "profile": "",
-                    "profiles": tomllib.loads((ROOT / ".chezmoidata/profiles.toml").read_text())["profiles"],
-                    **fleet_data,
-                    "bundles": {**tomllib.loads((ROOT / ".chezmoidata/tools.toml").read_text())["bundles"], **fleet_data.get("bundles", {})},
-                    "source_dir": str(ROOT), "working_tree": str(ROOT),
-                }))
-                lb_ctx.chmod(0o644)
-                nenv = {
-                    **os.environ,
-                    "HOME": str(nh),
-                    "XDG_CONFIG_HOME": str(nh / ".config"),
-                    "XDG_DATA_HOME": str(nh / ".local/share"),
-                    "XDG_STATE_HOME": str(nh / ".local/state"),
-                    "DOTFILES_HOST": role_name,
-                    "DOTFILES_SING_BOX_BIN": str(real_sb),
-                }
-                if role_name == "mesh-hub":
-                    hub_env = nenv
-                r = subprocess.run([*CMD, "network", "wg", "init", "--quiet"], env=nenv, text=True, capture_output=True, check=True)
-                node_pubs[role_name] = r.stdout.strip()
-                node_privs[role_name] = (nh / ".local/share/dotfiles/wg/private.key").read_text().strip()
-
-            topo_text = (
-                f'hub = "mesh-hub"\nlisten_port = {hub_udp}\nmtu = 1280\n\n'
-                f'[peers.mesh-hub]\nrole = "hub"\naddress = "100.64.0.1/32"\npublic_key = "{node_pubs["mesh-hub"]}"\n'
-                f'ssh_port = {hub_tcp_port}\nendpoint = "127.0.0.1:{hub_udp}"\n\n'
-                f'[peers.host-a]\nrole = "responder"\naddress = "100.64.0.2/32"\npublic_key = "{node_pubs["host-a"]}"\n'
-                f'persistent_keepalive = 5\n\n'
-                f'[peers.host-b]\nrole = "initiator"\naddress = "100.64.0.3/32"\npublic_key = "{node_pubs["host-b"]}"\n'
-                f'persistent_keepalive = 5\n'
-            )
-            hub_topo = node_homes["mesh-hub"] / ".config/dotfiles/wireguard/topology.toml"
-            hub_topo.parent.mkdir(parents=True, exist_ok=True)
-            hub_topo.write_text(topo_text)
-            hub_topo.chmod(0o600)
-
-            ws_peer_cfg = {
-                "log": {"level": "error"},
-                "endpoints": [{
-                    "type": "wireguard", "tag": "wg", "system": False, "mtu": 1280,
-                    "address": ["100.64.0.2/32"], "private_key": node_privs["host-a"],
-                    "peers": [{"address": "127.0.0.1", "port": hub_udp, "public_key": node_pubs["mesh-hub"], "allowed_ips": ["100.64.0.0/24"], "persistent_keepalive_interval": 5}],
-                }],
-                "outbounds": [{"type": "direct", "tag": "direct"}],
-                "route": {"auto_detect_interface": False, "final": "direct", "rules": [
-                    {"inbound": ["wg"], "ip_cidr": ["127.0.0.1/32"], "action": "route", "outbound": "direct", "override_address": "127.0.0.1"},
-                ]},
-            }
-            lap_peer_cfg = {
-                "log": {"level": "error"},
-                "inbounds": [
-                    {"type": "direct", "tag": "ws-tcp", "listen": "127.0.0.1", "listen_port": lap_tcp_in, "network": "tcp", "override_address": "100.64.0.2", "override_port": ws_tcp_port},
-                    {"type": "direct", "tag": "ws-udp", "listen": "127.0.0.1", "listen_port": lap_udp_in, "network": "udp", "override_address": "100.64.0.2", "override_port": ws_udp_port},
-                    {"type": "direct", "tag": "hub-tcp", "listen": "127.0.0.1", "listen_port": lap_hub_in, "network": "tcp", "override_address": "100.64.0.1", "override_port": hub_tcp_port},
-                    {"type": "direct", "tag": "hub-blocked", "listen": "127.0.0.1", "listen_port": lap_hub_blocked_in, "network": "tcp", "override_address": "100.64.0.1", "override_port": hub_blocked_port},
-                ],
-                "endpoints": [{
-                    "type": "wireguard", "tag": "wg", "system": False, "mtu": 1280,
-                    "address": ["100.64.0.3/32"], "private_key": node_privs["host-b"],
-                    "peers": [{"address": "127.0.0.1", "port": hub_udp, "public_key": node_pubs["mesh-hub"], "allowed_ips": ["100.64.0.0/24"], "persistent_keepalive_interval": 5}],
-                }],
-                "outbounds": [{"type": "direct", "tag": "direct"}],
-                "route": {"auto_detect_interface": False, "final": "direct", "rules": [
-                    {"inbound": ["ws-tcp", "ws-udp", "hub-tcp", "hub-blocked"], "action": "route", "outbound": "wg"},
-                ]},
-            }
-            ws_cfg_p = lb_root / "ws.json"
-            lap_cfg_p = lb_root / "lap.json"
-            ws_cfg_p.write_text(json.dumps(ws_peer_cfg))
-            lap_cfg_p.write_text(json.dumps(lap_peer_cfg))
-
-            hub_proc = subprocess.Popen([*CMD, "network", "wg", "run"], env=hub_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            ws_proc = subprocess.Popen([str(real_sb), "run", "-c", str(ws_cfg_p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            lap_proc = subprocess.Popen([str(real_sb), "run", "-c", str(lap_cfg_p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            try:
-                def wait_tcp(port, expected_banner, payload):
-                    deadline = time.monotonic() + 8.0
-                    while time.monotonic() < deadline:
-                        try:
-                            with socket.create_connection(("127.0.0.1", port), timeout=0.6) as conn:
-                                conn.settimeout(0.8)
-                                if expected_banner in conn.recv(64):
-                                    conn.sendall(payload)
-                                    if conn.recv(64) == b"OK:" + payload:
-                                        return True
-                        except OSError:
-                            time.sleep(0.25)
-                    return False
-
-                assert wait_tcp(lap_tcp_in, b"SSH-2.0-MockWs", b"TCP_OK\n"), "hub TCP peer relay failed"
-                assert wait_tcp(lap_hub_in, b"SSH-2.0-MockHub", b"HUB_OK\n"), "hub self-ingress failed"
-
-                # Unrelated loopback TCP service on the hub must be rejected.
-                blocked_reached = False
-                try:
-                    with socket.create_connection(("127.0.0.1", lap_hub_blocked_in), timeout=1.0) as conn:
-                        conn.settimeout(1.0)
-                        if b"SECRET-LOOPBACK" in conn.recv(64):
-                            blocked_reached = True
-                except OSError:
-                    blocked_reached = False
-                assert not blocked_reached, "hub must reject non-SSH loopback TCP ports"
-
-                udp_ok = False
-                deadline = time.monotonic() + 6.0
-                while time.monotonic() < deadline:
-                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as cli:
-                        cli.settimeout(0.6)
-                        cli.sendto(b"UDP_MOSH", ("127.0.0.1", lap_udp_in))
-                        try:
-                            if cli.recvfrom(64)[0] == b"MOSH:UDP_MOSH":
-                                udp_ok = True
-                                break
-                        except OSError:
-                            time.sleep(0.25)
-                assert udp_ok, "hub UDP peer relay (Mosh) failed"
-
-                # Duplicate `wg run` on hub must fail cleanly without unlinking live config.
-                dup_run = subprocess.run([*CMD, "network", "wg", "run"], env=hub_env, text=True, capture_output=True, check=False)
-                assert dup_run.returncode != 0, dup_run
-                assert (node_homes["mesh-hub"] / ".local/share/dotfiles/wg/runtime-config.json").is_file()
-            finally:
-                for p in (lap_proc, ws_proc, hub_proc):
-                    p.terminate()
-                lap_proc.wait(timeout=5)
-                ws_proc.wait(timeout=5)
-                hub_out, _ = hub_proc.communicate(timeout=5)
-            assert not (node_homes["mesh-hub"] / ".local/share/dotfiles/wg/runtime-config.json").exists()
-            assert "FATAL" not in (hub_out or ""), hub_out
-    finally:
-        ws_tcp_srv.close()
-        hub_tcp_srv.close()
-        hub_blocked_srv.close()
-        ws_udp_srv.close()
-
-print(f"ok       Rust dotfiles app ({RUST_APP}): help, doctor --json, loose-key detection, agent status, wg mesh, and completion pass")
+print(f"ok       Rust dotfiles app ({RUST_APP}): help, doctor --json, loose-key detection, agent status, mesh, and completion pass")

@@ -374,7 +374,6 @@ impl Prepared {
             "secrets": data.secrets,
             "bundles": spec.bundles,
             "manage_system": spec.manage_system,
-            "wg": spec.wg,
             "mesh": spec.mesh(),
             "alma": spec.alma(),
             "tunnels": data.network.tunnels_for(&data.host),

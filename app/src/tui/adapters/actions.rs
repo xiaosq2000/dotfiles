@@ -93,38 +93,6 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
                 pause: PauseMode::OnError,
             });
         }
-        (Control::Wg, Toggle) => {
-            let Some(wg) = &app.snapshot.network.wg else {
-                return;
-            };
-            let wg_name = app.snapshot.network.wg_name().to_owned();
-            if wg.state == "uninitialized" {
-                let hint = "uninitialized: run `dotfiles network wg bootstrap` on an initiator host.";
-                app.show_toast(Toast::private(format!("{wg_name} {hint}"), format!("WireGuard {hint}")));
-                return;
-            }
-            let enable = !(wg.active
-                || wg.enabled
-                || matches!(wg.service_state.as_str(), "activating" | "reloading"));
-            let verb = if enable { "Enabling" } else { "Disabling" };
-            app.show_toast(Toast::private(
-                format!("{verb} {wg_name}..."),
-                format!("{verb} WireGuard..."),
-            ));
-            jobs.change(app, move || match crate::wg::set_wg_inline(enable) {
-                Ok(title) => {
-                    let state = if !enable {
-                        "OFF (fallback active)"
-                    } else if title.contains("standby") {
-                        "STANDBY (armed for campus)"
-                    } else {
-                        "ON"
-                    };
-                    Toast::private(format!("{wg_name}: {state}"), format!("WireGuard: {state}"))
-                }
-                Err(err) => super::wg_failure(&wg_name, "toggle", &err),
-            });
-        }
         (Control::Alma, Toggle) => {
             let Some(alma) = &app.snapshot.network.alma else {
                 return;
@@ -149,17 +117,6 @@ pub fn dispatch(app: &mut App, jobs: &mut Jobs, kind: Control, key: ActionKey) {
                     Ok(done) => done,
                     Err(err) => format!("Failed to toggle {display}: {err:#}"),
                 }
-            });
-        }
-        (Control::Wg, Restart) => {
-            let wg_name = app.snapshot.network.wg_name().to_owned();
-            app.show_toast(Toast::private(
-                format!("Restarting {wg_name}..."),
-                "Restarting WireGuard...".into(),
-            ));
-            jobs.change(app, move || match crate::wg::restart_wg_inline() {
-                Ok(_) => Toast::private(format!("Restarted {wg_name}."), "Restarted WireGuard.".into()),
-                Err(err) => super::wg_failure(&wg_name, "restart", &err),
             });
         }
         (Control::Alma, Restart) => {

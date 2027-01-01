@@ -19,7 +19,6 @@ use std::{borrow::Cow, time::Instant};
 pub enum Control {
     Vpn,
     Mesh,
-    Wg,
     Tunnel,
     Alma,
 }
@@ -28,7 +27,7 @@ impl Control {
         use ActionKey::*;
         let bindings: &[(ActionKey, &str)] = match self {
             Self::Vpn => &[(Toggle, "toggle"), (Edit, "edit")],
-            Self::Mesh | Self::Wg | Self::Tunnel => &[(Toggle, "toggle"), (Restart, "restart")],
+            Self::Mesh | Self::Tunnel => &[(Toggle, "toggle"), (Restart, "restart")],
             Self::Alma => &[
                 (Toggle, "toggle"),
                 (Restart, "restart"),
@@ -77,7 +76,6 @@ pub fn hardware(h: &host::HostReport) -> Vec<ControlCard> {
 
 const VPN_TITLE: &str = "Institutional VPN";
 const MESH_TITLE: &str = "Private Mesh";
-const WG_MASKED_TITLE: &str = "Legacy Mesh";
 const TUNNEL_TITLE: &str = "Reverse Tunnel";
 
 fn vpn_card_id(local_entries: &[VpnEntry], id: &str) -> String {
@@ -176,38 +174,6 @@ fn connection(app: &App, kind: Control, idx: usize, mask: bool) -> ControlCard {
                 name.into(),
                 subtitle,
             )
-        }
-        Control::Wg => {
-            let w = net.wg.as_ref().expect("wg present");
-            let (state, lbl, sub) = match w.state.as_str() {
-                "on" => (
-                    State::On,
-                    "on".to_string(),
-                    if w.role.as_deref() == Some("hub") {
-                        "wireguard · hub".to_string()
-                    } else {
-                        "wireguard · active".to_string()
-                    },
-                ),
-                "standby" => (
-                    State::Info,
-                    "standby".to_string(),
-                    "wireguard · ready on campus".to_string(),
-                ),
-                "warn" => (
-                    State::Warn,
-                    "degraded".to_string(),
-                    "wireguard · degraded".to_string(),
-                ),
-                "uninitialized" => (
-                    State::Muted,
-                    "setup needed".to_string(),
-                    "wireguard · setup needed".to_string(),
-                ),
-                _ => (State::Muted, String::new(), "wireguard".to_string()),
-            };
-            let title = if mask { WG_MASKED_TITLE } else { net.wg_name() };
-            (state, lbl, title.into(), sub)
         }
         Control::Tunnel => {
             let t = net.tunnel.as_ref().expect("tunnel present");
@@ -529,66 +495,6 @@ fn connection(app: &App, kind: Control, idx: usize, mask: bool) -> ControlCard {
             card.latency_paused_msg = (!m.active()).then(|| "Mesh inactive".into());
             card.rtt_ms = crate::network::mesh_rtt_ms(m);
         }
-        Control::Wg => {
-            if let Some(wg) = &net.wg {
-                lines.push(CardRow::Dim(
-                    "Legacy WireGuard overlay tunnel (wg0) — press Space to toggle.".into(),
-                ));
-                lines.push(CardRow::kv("Backend", &wg.backend));
-                lines.push(CardRow::kv(
-                    "State",
-                    &format!("{} ({})", wg.state, wg.service_state),
-                ));
-                let mode_desc = match wg.role.as_deref() {
-                    Some("responder") => "responder (accepts incoming WG)",
-                    Some("initiator") => "initiator (connects to hub)",
-                    Some("hub") => "hub (relays WG traffic)",
-                    Some(other) => other,
-                    None => "uninitialized",
-                };
-                lines.push(CardRow::kv("Mode", mode_desc));
-                if let Some(addr) = &wg.address {
-                    let mtu_str = wg.mtu.map(|m| format!(" · MTU {m}")).unwrap_or_default();
-                    lines.push(CardRow::kv(
-                        "Peer IP",
-                        &format!("{}{mtu_str}", private(addr, mask)),
-                    ));
-                }
-                if let Some(route) = &wg.route {
-                    lines.push(CardRow::kv("Route", &private(route, mask)));
-                }
-                if let Some(linger) = &wg.linger {
-                    lines.push(CardRow::kv("Boot Linger", linger));
-                }
-                if matches!(wg.role.as_deref(), Some("initiator") | Some("responder")) {
-                    lines.push(CardRow::kv(
-                        "SSH Drop-In",
-                        if wg.dropin_stale {
-                            "~/.ssh/config.d/10-dotfiles-wg.conf (stale — press r to refresh)"
-                        } else if wg.dropin_present {
-                            "~/.ssh/config.d/10-dotfiles-wg.conf (active)"
-                        } else {
-                            "absent (fallback active)"
-                        },
-                    ));
-                }
-                if let Some(note) = &wg.detail {
-                    lines.push(CardRow::Warn(if mask {
-                        "details hidden".into()
-                    } else {
-                        note.clone()
-                    }));
-                }
-                let paused = (!wg.active)
-                    .then(|| "WireGuard inactive — press Space to enable".into());
-                card.rtt_ms = wg.rtt_ms.map(|ms| ms as f64);
-                card.latency_key = Some("wg-hub".into());
-                card.latency_title = Some("WireGuard Hub RTT".into());
-                card.latency_paused_msg = paused;
-                card.latency_warn_ms = Some(CAMPUS_WARN_RTT_MS);
-                card.interface = Some(("wg".into(), "WireGuard Interface".into()));
-            }
-        }
         Control::Tunnel => {
             if let Some(ts) = &net.tunnel {
                 lines.push(CardRow::Dim(
@@ -817,7 +723,6 @@ fn peer_vpn<'a>(app: &'a App, peer: &PeerStatus) -> Option<&'a VpnEntry> {
 
 pub(super) fn peer_route(app: &App, peer: &PeerStatus, mask: bool) -> String {
     match peer.route_class {
-        RouteClass::Wg if mask => "wireguard".into(),
         RouteClass::CampusVpn if mask => "vpn".into(),
         RouteClass::CampusVpn => peer_vpn(app, peer)
             .filter(|e| !e.id.is_empty())
@@ -829,7 +734,6 @@ pub(super) fn peer_route(app: &App, peer: &PeerStatus, mask: bool) -> String {
 pub fn route_card(app: &App, peer: &PeerStatus) -> Option<String> {
     match peer.route_class {
         RouteClass::Mesh | RouteClass::MeshDirect | RouteClass::MeshRelay => Some("mesh".into()),
-        RouteClass::Wg => Some("wg".into()),
         RouteClass::CampusVpn => peer_vpn(app, peer).map(|e| vpn_card_id(local_vpns(app), &e.id)),
         RouteClass::SshTunnel => Some("tunnel".into()),
         _ => None,
@@ -845,14 +749,6 @@ pub fn egress(app: &App) -> String {
             .map(|l| private(&l.ipv4.to_string(), app.mask_ips))
             .unwrap_or_else(|| "active".into());
         return format!("mesh0 {ip}");
-    }
-    if let Some(w) = n.wg.as_ref().filter(|w| w.active) {
-        let ip = w
-            .address
-            .as_deref()
-            .map(|a| private(a, app.mask_ips))
-            .unwrap_or_else(|| "active".into());
-        return format!("{} · wg0 {ip}", w.role.as_deref().unwrap_or("host"));
     }
     let iface = n.underlay.default_iface.as_deref().unwrap_or("–");
     let ip = n
@@ -948,13 +844,6 @@ pub(super) fn vpn_disconnect_toasts(display: &str, masked: &str) -> [Toast; 3] {
     ]
 }
 
-pub(super) fn wg_failure(name: &str, action: &str, err: &anyhow::Error) -> Toast {
-    Toast::private(
-        format!("Failed to {action} {name}: {err:#}"),
-        format!("Failed to {action} WireGuard."),
-    )
-}
-
 pub(super) fn tunnel_toast(app: &App, targets: &[String], verb: &str) -> Toast {
     let message = |mask| {
         let names = targets.iter().map(|t| host_label_for(app, t, mask)).collect::<Vec<_>>();
@@ -969,9 +858,6 @@ pub(super) fn topology(app: &App) -> Vec<TopologyContribution> {
     };
     let net = &app.snapshot.network;
     let data = app.snapshot.data.as_ref();
-    let hub = data
-        .and_then(|d| d.wireguard.hub.as_deref())
-        .or_else(|| net.wg_topology.as_ref().map(|w| w.hub.as_str()));
     let mut parts = vec![];
     let mut providers = std::collections::BTreeSet::new();
     let mut link = |from: &str, to: &str, id: &str, label: &str, state: EdgeState| {
@@ -983,15 +869,6 @@ pub(super) fn topology(app: &App) -> Vec<TopologyContribution> {
             state,
         }));
     };
-    let wg_state = net.wg.as_ref().map_or(EdgeState::Off, |w| {
-        if w.state == "warn" {
-            EdgeState::Warn
-        } else if w.active {
-            EdgeState::Active
-        } else {
-            EdgeState::Off
-        }
-    });
     let resolved_hosts: Vec<_> = data
         .map(crate::model::ChezmoiData::resolved_hosts)
         .unwrap_or_default();
@@ -1075,9 +952,6 @@ pub(super) fn topology(app: &App) -> Vec<TopologyContribution> {
         let name = spec.name.as_str();
         if spec.alma() {
             providers.insert(name);
-        }
-        if spec.wg && let Some(hub) = hub {
-            link(name, hub, "wg", &net.wg_name().to_lowercase(), wg_state);
         }
     }
     if let Some(data) = data {
@@ -1196,7 +1070,6 @@ pub fn connections(app: &App) -> Vec<ControlCard> {
     }
     for (present, kind) in [
         (n.mesh.is_some(), Control::Mesh),
-        (n.wg.is_some(), Control::Wg),
         (n.tunnel.is_some(), Control::Tunnel),
         (n.alma.is_some(), Control::Alma),
     ] {
@@ -1224,11 +1097,6 @@ impl App {
         };
         if net.mesh.is_some() && upd.mesh.is_some() {
             net.mesh = upd.mesh;
-        }
-        if let Some(active) = upd.wg_active
-            && let Some(wg) = &mut net.wg
-        {
-            wg.active = active;
         }
         self.reset_peer_latency(&previous);
         let net = &mut self.snapshot.network;
@@ -1332,9 +1200,6 @@ pub fn machine_tags(s: &crate::model::ResolvedTarget, meta: &mut Vec<String>) {
     if s.mesh() {
         meta.push("mesh".into());
     }
-    if s.wg {
-        meta.push("wg".to_string());
-    }
     if s.alma() {
         meta.push("alma".to_string());
     }
@@ -1412,9 +1277,6 @@ pub fn peer_rows(peer: &PeerStatus, mask: bool) -> Vec<CardRow> {
     )];
     if let Some(ip) = &peer.mesh_address {
         rows.push(CardRow::kv("Mesh Address", &private(ip, mask)));
-    }
-    if let Some(ip) = &peer.wg_address {
-        rows.push(CardRow::kv("WG Address", &private(ip, mask)));
     }
     if let Some(jump) = &peer.proxy_jump {
         rows.push(CardRow::kv("ProxyJump", &private(jump, mask)));

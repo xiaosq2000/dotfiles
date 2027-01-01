@@ -7,6 +7,9 @@
 {{- $hosts := get . "hosts" | default dict -}}
 {{- $bundlesCatalog := get . "bundles" | default dict -}}
 {{- range $name, $spec := $hosts -}}
+{{-   if hasKey $spec "wg" -}}
+{{-     fail (printf "hosts.%s: wg is retired in Phase 3B; remove wg from data/hosts.toml (use the mesh bundle on eligible personal hosts)" $name) -}}
+{{-   end -}}
 {{-   range $key := list "networkTier" "networkOrder" "vpns" "tunnels" "herdrMachines" -}}
 {{-     if hasKey $spec $key -}}
 {{-       fail (printf "hosts.%s.%s is retired; migrate relationships to data/network.toml" $name $key) -}}
@@ -29,7 +32,7 @@
 {{-       fail (printf "hosts.%s: field %q is not allowed in the M7 schema" $hostName $bad) -}}
 {{-     end -}}
 {{-   end -}}
-{{-   range $bf := list "manageSystem" "almaAlwaysOn" "wg" "moshPixi" "herdrServer" -}}
+{{-   range $bf := list "manageSystem" "almaAlwaysOn" "moshPixi" "herdrServer" -}}
 {{-     if and (hasKey $h $bf) (not (kindIs "bool" (index $h $bf))) -}}
 {{-       fail (printf "hosts.%s.%s must be a boolean" $hostName $bf) -}}
 {{-     end -}}
@@ -129,7 +132,6 @@
         "mesh" $hasMesh
         "alma" $hasAlma
         "almaAlwaysOn" $almaAlwaysOn
-        "wg" (get $h "wg" | default false)
         "companions" (get $h "companions" | default list)
         "herdrServer" (dig "herdrServer" true $h)
         "moshPixi" (get $h "moshPixi" | default false)
@@ -193,7 +195,6 @@
         "mesh" false
         "alma" false
         "almaAlwaysOn" false
-        "wg" false
         "companions" list
         "herdrServer" false
         "moshPixi" false
