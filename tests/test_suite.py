@@ -244,6 +244,18 @@ class UnitChecks(unittest.TestCase):
         self.assertTrue(theme.get("font_presets"), "paper_theme.toml missing font_presets")
         self.assertTrue(theme.get("venues"), "paper_theme.toml missing venues")
 
+    def test_herdr_and_shipyard_skill_scripts(self):
+        _run_script([
+            sys.executable,
+            str(ROOT / "private_dot_agents/skills/herdr/scripts/executable_run-job.py"),
+            "--selftest",
+        ])
+        _run_script([
+            sys.executable,
+            str(ROOT / "private_dot_agents/skills/shipyard/scripts/executable_export-pi-report.py"),
+            "--selftest",
+        ])
+
 
 class ChezmoiChecks(unittest.TestCase):
     def test_chezmoi_invariants(self):

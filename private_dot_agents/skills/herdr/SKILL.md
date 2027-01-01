@@ -50,7 +50,15 @@ herdr agent read reviewer --source recent-unwrapped --ansi --lines 120
 - Send UI keys with `herdr agent send-keys <name> esc` / `ctrl+c`. If `blocked`, inspect `agent get`/`agent read` and ask the user before answering.
 - On timeout or `agent_prompt_stalled`, inspect state before retrying — do not blindly re-submit.
 
-**Run a command in a sibling pane:**
+**Run a long-running job in a sibling pane** (preferred: splits a persistent `--no-focus` pane, tees live logs with an exit sentinel, records pane metadata JSON, and verifies startup liveness via `--ready-match` before returning):
+```bash
+python3 ~/.agents/skills/herdr/scripts/run-job.py \
+  --name train-s0 --log runs/train.log --ready-match "step 1" -- \
+  pixi run train
+```
+See [scripts/run-job.py](scripts/run-job.py) (supports `--machine <host>`, `--ready-regex`, `--ready-timeout`).
+
+**Run an ad-hoc command in a sibling pane:**
 ```bash
 herdr pane split --current --direction right --cwd "$PWD" --no-focus
 herdr pane run <pane-id> "mise run check"

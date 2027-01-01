@@ -11,7 +11,9 @@ Phase 0 contract.
 ## 1. Setup & Channel Probing
 
 ```bash
-# Scratch directory for design drafts, clean diffs, briefs, and decision logs
+# Scratch directory for design drafts, clean diffs, briefs, and decision logs.
+# Use a host-visible shared path (e.g., repo-local review/scratch dir) when
+# dispatching host Herdr panes (Channel 2) or a Channel 3 relay pack across sandboxes.
 REVIEW_DIR="/tmp/<topic>-review"
 mkdir -p "$REVIEW_DIR"
 
@@ -105,11 +107,15 @@ herdr agent start "rt-<n>-r1" --kind pi --pane "<rt-pane-id>" -- \
 herdr agent prompt "rt-<n>-r1" \
   "Follow $REVIEW_DIR/rt-<n>.md to review $REVIEW_DIR/pr-<n>.diff" \
   --wait --timeout 300000
-herdr agent read "rt-<n>-r1" --source recent-unwrapped --ansi --lines 200
+# Export the full verbatim report and read-file audit list via scripts/export-pi-report.py
+python3 ~/.agents/skills/shipyard/scripts/export-pi-report.py \
+  --pane "<rt-pane-id>" --out "$REVIEW_DIR/rt-<n>.out.md"
 
 # --- Clean up only panes created by this Shipyard run ---
 herdr pane close "<pane-id>"
 ```
+
+See [../scripts/export-pi-report.py](../scripts/export-pi-report.py) for lossless Channel 2 `pi` capture.
 
 ## 4. Channel 3 — HITL Relay Pack
 
