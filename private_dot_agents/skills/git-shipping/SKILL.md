@@ -35,15 +35,28 @@ Treat `inspect`, `edit`, `commit`, `push`, `open` (PR), `merge`, and `cleanup`
 - Let hooks run, and skip them only when the user asks. If a hook fails, fix
   the cause and commit again.
 
-## Worktrees and cleanup
+## Task worktrees
 
-| Action | Command (only when authorized) |
-| --- | --- |
-| Create worktree | `git worktree add .worktrees/<topic> -b <type>/<topic> [<base-ref>]` |
+- Before writing, check `git rev-parse --show-toplevel`,
+  `git worktree list --porcelain` and `git status --short --branch`.
+  The first entry in the worktree list is the
+  primary worktree (or a bare repository). Switching branches there is not
+  isolation. Clean status does not prove ownership.
+- Reuse a linked worktree only when assigned exclusively to this task.
+  Otherwise, unless local setup is restricted, an edit request permits
+  creating a task worktree, not committing, pushing or cleaning up:
+  `git worktree add -b <task-branch> <new-path> <base-ref>`. Use a fresh
+  path outside the checkout and a fresh branch per writer. Never force a
+  collision. Stop if the base, ownership or visibility is unclear.
+- Verify the new root and HEAD against the intended path and base. Anchor
+  commands and file tools there, including tests that generate artifacts.
+  Report the branch and path so the user can find uncommitted work.
+- Serialize explicitly approved integration or deployment updates to the
+  primary checkout. Recheck its branch, HEAD and clean status immediately
+  before updating; stop on drift. Never move another checkout's branch ref.
 
-- Place worktrees outside the repository (e.g., `../` or `/tmp`) when
-  repository `AGENTS.md` requires it; otherwise confirm `.gitignore` (or
-  `.git/info/exclude`) ignores `.worktrees/` so worktrees are never staged.
+## Cleanup
+
 - Never auto-delete local or remote branches or remove worktrees, even when a
   PR is merged. Require explicit cleanup authorization naming the target
   worktree or branch scope.
