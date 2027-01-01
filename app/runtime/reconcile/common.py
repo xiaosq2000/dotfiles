@@ -452,12 +452,9 @@ def merge_itemized_domain_entry(
 @contextlib.contextmanager
 def node_lock(env: dict[str, str], nonblocking: bool = False, *, _tmp_base: Path | None = None):
     """Acquire a deterministic per-UID node-local mutex (safe on shared NFS $HOME)."""
+    del env
     if _tmp_base is not None:
         tmp_base = _tmp_base
-    elif override := (env.get("DOTFILES_RECONCILE_LOCK_BASE") or "").strip():
-        tmp_base = Path(override)
-        if not tmp_base.is_absolute():
-            raise OSError(f"unsafe relative lock base {override!r}")
     else:
         tmp_base = Path("/tmp")
         if not (tmp_base.is_dir() and os.access(tmp_base, os.W_OK)):
