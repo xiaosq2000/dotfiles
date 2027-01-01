@@ -164,7 +164,7 @@ mise = [
 ]
 downloads = [
     "kitty",
-    "maple-mono",
+    "maple-mono", "allo",
     "fira", "nerd-font-fira-code", "libertinus",
     "source-serif",
     "newsreader",
