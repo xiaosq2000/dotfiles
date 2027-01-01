@@ -1,36 +1,27 @@
 ---
 name: academic-research
 description: >-
-  Design and audit empirical ML/robotics experiments, reproduce and verify
-  baselines fairly, run blind adversarial reviews, generate publication figures
-  and Beamer slides, and draft, refine, or ship LaTeX manuscripts with
-  Overleaf-invisible Git sync. Use when implementing baselines, designing
-  ablations, auditing metrics or proofs, editing academic prose or proofs,
-  building paper figures/slides, or preparing submissions.
+  Design and audit empirical experiments, verify baselines fairly, run blind
+  reviews, build figures and Beamer slides, and draft or ship LaTeX manuscripts
+  with Overleaf-safe Git sync. Use for baselines, ablations, metric or proof
+  audits, academic prose, figures, slides, or submissions.
 ---
 
 # Academic Research
 
-Checked on 2026-12-30.
-
-Choose task references directly. Links are lookup choices, not required reading.
+Load only the reference needed for the task; links are lookups, not required reading.
 
 ## Task router
 
-| Task | Load reference / tool |
-| --- | --- |
-| Experimental design, fair baselines, splits, telemetry, storage | [references/experiments.md](references/experiments.md) |
-| Drafting, math layer, prose cadence, citation claim checks | [references/writing.md](references/writing.md) |
-| Dual-repo layout, Overleaf Git sync, LaTeX build, arXiv bundle | [references/manuscript-ops.md](references/manuscript-ops.md), [scripts/audit-overleaf.py](scripts/audit-overleaf.py), [scripts/lint-manuscript.py](scripts/lint-manuscript.py) |
-| Multi-model blind audit, `SYNTHESIS.md`, forensic verification | [references/audit-and-review.md](references/audit-and-review.md) |
-| Theme SSOT, pure-TikZ/rollout honesty, 16:9 Beamer slides | [references/figures-and-slides.md](references/figures-and-slides.md), [resources/paper_theme.toml](resources/paper_theme.toml) |
+- **Experiments, baselines, pilots, provenance**: [references/experiments.md](references/experiments.md)
+- **Drafting, math, prose, citations**: [references/writing.md](references/writing.md)
+- **Manuscript sync, builds, bundles**: [references/manuscript-ops.md](references/manuscript-ops.md), [scripts/audit-overleaf.py](scripts/audit-overleaf.py), [scripts/lint-manuscript.py](scripts/lint-manuscript.py)
+- **Blind audits, table checks, counterexamples, cold review**: [references/audit-and-review.md](references/audit-and-review.md)
+- **Themes, figures, Beamer slides**: [references/figures-and-slides.md](references/figures-and-slides.md), [resources/paper_theme.toml](resources/paper_theme.toml)
 
-## Cross-skill and repository contracts
+## Autonomy and boundaries
 
-| Boundary | Rule |
-| --- | --- |
-| **`.bib` vs. Zotero** | Never edit, overwrite, regenerate, or delete `.bib` files directly (Better BibTeX exports `.bib` one-way from Zotero). Keep Zotero read-only during routine drafting and builds; when adding or upgrading entries (e.g., arXiv/OpenReview to PMLR), use `zotero-cli` or `zotero-pmlr` with user confirmation. |
-| **Git & worktrees (`git-shipping`)** | Use Conventional Commits in engineering repos and on manuscript `dev`. When squashing `publish/<topic>` into Overleaf-synced `main`, override `git-shipping`: write natural human commit messages and place worktrees outside the repository (`../<paper>-publish`), never inside `.worktrees/`. |
-| **Compute & downloads** | Run multi-seed sweeps and heavy diagnostics in persistent `herdr` panes (or Slurm on cluster hosts). Check `nvidia-smi` foreign UIDs and single-job host PSS RAM before scaling concurrency, and strip metered proxy variables before large downloads. |
-| **Shipyard (`/shipyard`)** | Invoke manually for parallel engineering in `<code-repo>` (multi-baseline implementation, training/eval/figure pipelines, forensic scripts, and Stage 1–3 pilots up to single-seed `seed=0` in `overnight` mode inside a persistent `herdr` pane after GPU/RAM checks). Log unprompted local hyperparameter, preprocessing, or plotting defaults in Shipyard's Decision Log; escalate changes affecting baseline fairness, splits, metrics, or theorem hypotheses to G2; archive Pre-GPU/pre-submission audits under `<code-repo>/reviews/YYYY-MM-DD-<stage>-audit/` (keep routine slice diffs in `/tmp/`). Never use it to rewrite human-authored manuscript prose, launch unapproved multi-seed Stage 4 sweeps, or bypass `publish/<topic>` Overleaf sync. |
-| **Project vs. global scope** | Keep project-specific notation, banned terms, and page-layout locks in each repository's own `AGENTS.md`, not in shared skills. |
+- **Bibliography**: Keep `.bib` files strictly read-only (never edit, overwrite, regenerate, or delete). Keep Zotero read-only by default; never modify it implicitly, and require explicit human confirmation before adding or upgrading items via `zotero-cli` or `zotero-pmlr`.
+- **Autonomy**: Get prior human approval on critical design choices (fairness, splits, metrics, claims), before scaling compute, and before review fanout. Never auto-invoke `/shipyard`, launch unapproved sweeps, or rewrite human prose unasked.
+- **Published manuscripts**: Never edit Overleaf-synced `main` during audits, enable Git LFS, or bypass the external-worktree `publish/<topic>` flow and natural-commit rules in `references/manuscript-ops.md` (overriding `git-shipping` defaults on published branches).
+- **Compute and scope**: Run long jobs in persistent `herdr` panes or a cluster scheduler after resource checks. Check `nvidia-smi` for other GPU users and measure single-job host RAM and VRAM before scaling concurrency. Verify direct non-metered routing before large downloads. Keep project notation, filenames, schemas, and layout rules in repo instructions (e.g., `AGENTS.md`), not shared skills.

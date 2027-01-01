@@ -1,25 +1,22 @@
 # Experimental Rigor and Fair Baselines
 
-Checked on 2026-12-25.
+## 1. Fairness, approval, and observability
 
-## 1. Principles
+- **Baseline fidelity and budgets**: Verify baselines against both paper and upstream code, tune them to their genuine best, and name adapted variants explicitly. Equalize capacity and budgets where compatible; equal update steps may not equal compute, wall time, or data/interaction budgets. If controlled settings conflict with a baseline's native regime (e.g., horizon, frozen encoders, loss scaling), get human approval to run both native and matched arms rather than handicapping prior work. Include matched-backbone pretrained or oracle references where informative.
+- **Human gates and negative results**: Get prior human approval on critical design choices (fairness trade-offs, split units, metrics, selection rules) and before scaling compute. Report negative, null, or baseline-favoring results honestly without post-hoc metric shopping.
+- **Config precedence and live logging**: Enforce deterministic config precedence (e.g., defaults < config file < CLI overrides) and log the resolved config at startup. Stream losses, gradients, resource curves, and qualitative samples (e.g., predictions or rollouts) live to a tracker (offline-synced if air-gapped), keeping immutable local raw logs authoritative for tables.
 
-- **Elevate baselines, credit prior work**: Tune strong baselines toward their genuine best and give prior work full credit—strong baselines sharpen the value of our own contribution.
-- **Holistic fairness with human judgment**: Fair comparison follows scientific principles, not dogmatic uniformity. When controlled variables conflict with a baseline's native regime (e.g., reward shift, encoder training, horizon), involve the human researcher and run both arms explicitly rather than handicapping a method.
-- **Human-friendly observability**: Stream every pilot and full run continuously to a visual tracker (e.g., W&B—offline+sync on air-gapped nodes—or TensorBoard) with per-term losses/grads, system RAM/VRAM curves, and demo/rollout media so humans can inspect data and dynamics quickly, while keeping local immutable raw files (`metrics.jsonl`, `summary.json`, manifest) as SSOT for paper tables.
-
-## 2. Staged workflow and deliverables
+## 2. Staged pilots (default for training workloads)
 
 | Stage | Deliverable | Promotion gate |
 | --- | --- | --- |
-| **1. Spec & pre-GPU check** (`0` GPU) | Baseline fidelity note (paper + official repo) and isolated CPU checks | Runtime checks fail fast; task-only gradient nonzero; remind human if an independent audit is warranted before multi-hour runs |
-| **2. Real-update pilot** (`5–10` min GPU) | Live-tracked pilot on real checkpoint/env (~100–250 updates), 4–8 demo/rollout previews, and resource profile (wall time, VRAM, host RAM slope) | Step-0 matches prior; loss terms balanced; post-update rollouts survive; `--mem`, worker recycling, and queue type sized from measurements |
-| **3. Single-seed pilot** (`seed=0`) | Full-horizon live run (task curves, per-term losses/grads, resource curves, rollout media) | Baselines tuned to native best first; no step-0 winner masking collapse; human inspects curves/media, decides whether to scale to multi-seed, and is reminded whether a multi-agent review is needed |
-| **4. Multi-seed confirmation** (`N×` runs) | Clean-`CODE_SHA` raw shards and verified manifest | Frozen configs, paired seeds/initial states, zero tuning on confirmation seeds |
+| **1. Spec & dry-run** | Paper/code fidelity check and isolated sanity probes | Fail-fast checks pass (e.g., nonzero task gradients); confirm whether blind audit is needed |
+| **2. Real-update pilot** | Actual startup with real updates, eval, live logs, samples, and resource profile | Real startup verified (never command `echo` or config dumps); per-arm durable progress confirmed before concurrency, resume, or stress tests; memory, worker recycling, shared-host contention, and queue policy (preemptible only with verified resume) sized from measurements |
+| **3. Full-horizon pilot** | Complete single run per arm with live curves and qualitative outputs | Native baselines verified; initial state matches any pretrained prior; early checkpoints do not mask collapse; human reviews outputs and approves scaling |
+| **4. Scaled confirmation** | Paired replicates on clean commit with verified manifest | Frozen configs, paired initial conditions, zero tuning on confirmation runs |
 
-## 3. Hard boundaries
+## 3. Splits, metrics, and provenance
 
-- **Parity & upper bounds**: Equalize capacity, encodings, and update budgets when structurally compatible; name adapted variants explicitly. Run privileged/oracle references with identical backbones and wrappers.
-- **Splits & selection**: Isolate episode/scene-clustered `train`, `val_select`, and paired `test_eval` with zero hash intersection. Treat any inspected `test_eval` panel as dev evidence and hold out fresh confirmation seeds/panels. Select one `val_select` operating point per method via one pre-declared rule over clean a priori grids; keep ablations single-variable and tables grouped (*Pretrained Prior* / *Privileged Reference* / *Learned Baselines + Proposed*).
-- **Metrics & physical honesty**: Never substitute offline/held-out proxies for closed-loop evaluation. Record post-clip actions and post-step outcomes (`success + violation + other == 1.0`, unfiltered `All` + tail quantiles, verified physical units, uniform `ddof=1` SD and 95% CIs). Use scale-aware divergence aborts on bounded targets, never hardcoded constants or win-rate assertions.
-- **Fail-fast provenance & compute hygiene**: Stamp real `git_sha`, `git_dirty`, schema, and hyperparameters everywhere. Enforce trusted SHA-256, training-budget metadata, and `is_preflight == False` on all staged/auxiliary checkpoints at load and verification time. Keep heavy artifacts outside git (`results/storage_manifest.json`) and never enable Git LFS in Overleaf repos. Use preemptible queues only for verified-resumable workloads; check foreign GPU UIDs, recycle leaking worker pools, and unset metered proxies before downloads.
+- **Independent-unit splits and selection**: Split training, validation, and held-out sets by independent unit (e.g., scene, episode, subject, or document) with zero overlap. Freeze one pre-declared validation selection rule over fixed grids before evaluation; keep ablations single-variable. Once inspected during development, a held-out set becomes dev evidence—new random seeds on reused evaluation data are not fresh confirmation.
+- **Real behavior and meaningful statistics**: Measure target end-to-end behavior directly rather than proxies (e.g., closed-loop post-clip outcomes in control rather than offline loss). Report meaningful uncertainty matched to the sampling unit, separating within-run noise from cross-run variance, and use scale-aware divergence guards rather than fixed-score assertions.
+- **Provenance and manifests**: Stamp every run and artifact with `git_sha`, `git_dirty`, and resolved hyperparameters. Track heavy artifacts outside git via a manifest; validate checksums and training-budget metadata on load and verification, and refuse preflight or smoke-test artifacts in real runs or tables.
